@@ -23,7 +23,13 @@
 //!   TPM structure parsers and the chain walk;
 //! - `5`: an MDS3 BLOB (`vti_webauthn::rp::mds`): the JWS, its header, the
 //!   `x5c` chain and the payload;
-//! - `6`: a configured trust root, as DER and as PEM.
+//! - `6`: a configured trust root, as DER and as PEM;
+//! - `7`: a CRL (`vti_webauthn::rp::crl`): split as a CRL file (DER or PEM
+//!   `X509 CRL` blocks), each parsed and verified against the FIDO MDS root
+//!   as its issuer, and checked as the CRLs of a fixed signing chain under
+//!   the same root (the cross-signed GlobalSign R46 certificate of the live
+//!   chain; seed `7-crl.der` is GlobalSign's R3 CRL, which covers it) — the CRL parser, its extensions and entries, and the
+//!   revocation walk.
 //!
 //! The vectors are `webauthn-rs` 0.5.5's golden Ed25519 ceremony
 //! (`vti-webauthn/tests/fixtures/webauthn-rs-0.5.5/golden_ed25519.json`). The
@@ -40,6 +46,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use vti_webauthn::rp::ceremony::MemoryStore;
 
+use vti_webauthn::rp::crl::{self, SigningChain};
 use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, FIDO_MDS_ROOT_DER, MdsBlob};
 use vti_webauthn::rp::{
     AttestationTrustStore, Base64UrlData, ConfiguredRoot, Passkey, PasskeyAuthentication,
@@ -178,6 +185,15 @@ fn authenticate(v: Value) {
     }
 }
 
+/// A signing chain of one certificate under the FIDO MDS root: GlobalSign
+/// Root R46, cross-signed by R3 (the last certificate of the live BLOB's
+/// `x5c`, valid to 2029-03-18). `None` if it no longer validates at the
+/// fuzzer's fixed time.
+static CRL_CHAIN: LazyLock<Option<SigningChain>> = LazyLock::new(|| {
+    let cert = include_bytes!("../../vti-webauthn/tests/fixtures/mds/globalsign-r46-cross-r3.der");
+    SigningChain::from_chain(vec![cert.to_vec()], &[FIDO_MDS_ROOT_DER], 1_800_000_000).ok()
+});
+
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
@@ -248,6 +264,24 @@ fuzz_target!(|data: &[u8]| {
                 1_800_000_000,
             );
             let _ = FIXED.trust.load_blob(rest, 1_800_000_000);
+            let _ = SigningChain::from_jws(rest, &[FIDO_MDS_ROOT_DER], 1_800_000_000);
+        }
+        7 => {
+            let now = 1_800_000_000;
+            let _ = crl::verify_crl(rest, FIDO_MDS_ROOT_DER, now);
+            if let Ok(crls) = crl::crls_from_bytes(rest) {
+                for der in &crls {
+                    let _ = crl::verify_crl(der, FIDO_MDS_ROOT_DER, now);
+                }
+                if let Some(chain) = CRL_CHAIN.as_ref() {
+                    let _ = chain.check_revocation(&crls, now);
+                    for i in 0..chain.len() {
+                        if let Some(der) = crls.first() {
+                            let _ = chain.verify_crl(i, der, now);
+                        }
+                    }
+                }
+            }
         }
         6 => {
             let _ = ConfiguredRoot::from_der(rest.to_vec(), None, &[]);

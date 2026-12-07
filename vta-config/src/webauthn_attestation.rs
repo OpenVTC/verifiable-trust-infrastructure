@@ -35,9 +35,10 @@ pub struct WebauthnAttestationConfig {
     /// always return no attestation whatever is asked. `"none"` asks for
     /// nothing and shows no prompt.
     pub passkey_vm: AttestationConveyance,
-    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service (on by
-    /// default; set `enabled = false` where the VTA has no egress, as in an
-    /// enclave, or to trust only `trust_roots`).
+    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service. Off by
+    /// default: nothing is fetched unless `enabled = true` is set, and a
+    /// `blob_file` (a BLOB the operator supplies) turns it on without any
+    /// network access. Off, only `trust_roots` are trusted.
     pub mds: MdsConfig,
     /// `[[webauthn.attestation.trust_roots]]`: further roots, for private or
     /// enterprise authenticators.
@@ -60,8 +61,9 @@ impl WebauthnAttestationConfig {
         AttestationTrustConfig::new(self.mds.clone(), self.trust_roots.clone())
     }
 
-    /// The trust store this configuration describes (no BLOB loaded yet).
-    /// A configured root that cannot be read is an error.
+    /// The trust store this configuration describes (no BLOB loaded yet),
+    /// metadata off unless `enabled = true` or a `blob_file` is set. A
+    /// configured root that cannot be read is an error.
     pub fn build_store(&self) -> Result<AttestationTrustStore, AttestationConfigError> {
         self.trust().build_store()
     }
@@ -85,7 +87,7 @@ mod tests {
         // A section holding only the trust settings keeps the default.
         let cfg = parse("[mds]\nenabled = false\n");
         assert_eq!(cfg.passkey_vm, AttestationConveyance::Direct);
-        assert!(!cfg.mds.enabled);
+        assert_eq!(cfg.mds.enabled, Some(false));
     }
 
     #[test]
@@ -115,7 +117,7 @@ mod tests {
     fn the_trust_half_is_carried_unchanged() {
         let cfg = parse("passkey_vm = \"none\"\n[mds]\nenabled = false\nrefresh_hours = 6\n");
         let trust = cfg.trust();
-        assert!(!trust.mds.enabled);
+        assert_eq!(trust.mds.enabled, Some(false));
         assert_eq!(trust.mds.refresh_hours, 6);
         assert!(trust.trust_roots.is_empty());
         cfg.build_store()

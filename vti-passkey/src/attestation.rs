@@ -10,12 +10,20 @@
 //!   `[[…attestation.trust_roots]]` into an
 //!   [`AttestationTrustStore`]. A configured root that cannot be read fails
 //!   startup — an operator who named a root meant it.
-//! - [`spawn_mds_refresh`] loads the BLOB cached in the host's store (so a
-//!   restart without network still verifies), then fetches the configured URL
-//!   on an interval. Every fetch failure **fails open**: the held BLOB stays
-//!   in use until its `nextUpdate`, after which attestations are recorded
-//!   unverified (`metadataUnavailable`) — registrations never wait on, or
-//!   fail because of, the metadata service.
+//! - [`spawn_mds_refresh`] loads the BLOB cached in the host's store, then
+//!   fetches the configured URL on an interval — or, with
+//!   [`MdsConfig::blob_file`], re-reads a file the operator keeps current
+//!   instead, and touches no network. Every failure **fails open**: the held
+//!   BLOB stays in use until its `nextUpdate`, after which attestations are
+//!   recorded unverified (`metadataUnavailable`) — registrations never wait
+//!   on, or fail because of, the metadata service.
+//! - Before a BLOB is used, the revocation of its signing chain is checked by
+//!   CRL ([`vti_webauthn::rp::crl`]; MDS3 §3.1.7 step 4): fetched from the
+//!   certificates' distribution points, or read from
+//!   [`MdsConfig::crl_files`] in file mode — only once the BLOB has fully
+//!   verified. A BLOB whose status cannot be determined is not used; one
+//!   whose chain is revoked is not used, and the BLOB held is dropped only if
+//!   its own chain is revoked too (the serial floor survives the drop).
 //!
 //! ## Network behaviour (vti-stack-development-guide R1.x)
 //!
@@ -29,8 +37,19 @@
 //! ([`RETRY_MIN`] doubling to [`RETRY_MAX`], never past the regular
 //! interval). No lock is held across an await; the loop survives every
 //! error and stops on the host's shutdown signal.
+//!
+//! The CRLs are fetched the same way — the same client, timeouts
+//! ([`CRL_TIMEOUT`] at most), a cap of
+//! [`MAX_CRL_LEN`](vti_webauthn::rp::crl::MAX_CRL_LEN), redirects re-checked —
+//! except that the URL is `http`, as CRLs are published (the issuer's
+//! signature is what makes one trustworthy): a public host only, no
+//! userinfo, guarded DNS.
 
-use std::path::PathBuf;
+mod revocation;
+
+pub use revocation::{CRL_TIMEOUT, CrlCache};
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +57,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use vti_common::store::KeyspaceHandle;
 use vti_webauthn::rp::mds::{DEFAULT_MDS_SIGNER, DEFAULT_MDS_URL, MAX_BLOB_LEN, MdsError};
-use vti_webauthn::rp::{AttestationConveyance, AttestationTrustStore, ConfiguredRoot};
+use vti_webauthn::rp::{
+    AttestationConveyance, AttestationTrustStore, ConfiguredRoot, VerifiedMdsBlob,
+};
 
 /// The key the last accepted BLOB is cached under, in the host's passkey
 /// keyspace (excluded from backups on both hosts: it is re-fetched).
@@ -63,10 +84,37 @@ pub const RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
 #[non_exhaustive]
 pub struct MdsConfig {
     /// Use FIDO metadata. Off, only `trust_roots` are trusted and nothing
-    /// is fetched.
-    pub enabled: bool,
-    /// The BLOB's URL. Must be `https` on a public host.
+    /// is fetched. Unset, it is on only when [`Self::blob_file`] is set:
+    /// **no host fetches anything from the network by default**. `true`
+    /// without a `blob_file` fetches the BLOB from [`Self::url`] and its
+    /// CRLs from their distribution points. An explicit setting always wins
+    /// (`false` with a `blob_file` reads nothing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// The BLOB's URL. Must be `https` on a public host. Not used, and must
+    /// be left at its default, with [`Self::blob_file`].
     pub url: String,
+    /// Read the BLOB from this file instead of fetching it, for a host
+    /// without egress (air-gapped, or an enclave). The operator downloads
+    /// the BLOB (from `url`'s default) and keeps the file current; it is
+    /// re-read every `refresh_hours` and verified exactly as a fetched BLOB
+    /// (signature, root, `signer_name`, `nextUpdate`, serial floor), at
+    /// most `max_bytes`. Nothing is fetched in this mode — not the BLOB, not
+    /// CRLs — and the store's BLOB cache is neither read nor written. A file
+    /// that is missing, unreadable or does not verify is logged and
+    /// recorded; attestations are then recorded unverified, as with an
+    /// unreachable metadata service. Startup never fails because of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_file: Option<PathBuf>,
+    /// With [`Self::blob_file`] only: CRLs (DER, or PEM `X509 CRL` blocks)
+    /// covering the BLOB's signing chain, the leaf's and every
+    /// intermediate's, re-read with the BLOB and verified as fetched CRLs
+    /// are (issuer signature, `thisUpdate`/`nextUpdate`). When given, a
+    /// certificate none of them covers (or a CRL past its `nextUpdate`)
+    /// makes the BLOB unusable. When empty, revocation is **not checked**
+    /// in file mode: a warning is logged once and the BLOB is used.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crl_files: Vec<PathBuf>,
     /// The DNS name the BLOB's signing certificate must carry (its subject
     /// alternative name `dNSName`, or CN when it has none), compared
     /// exactly. The official BLOB is fetched from `mds3.fidoalliance.org`
@@ -90,13 +138,39 @@ pub struct MdsConfig {
 impl Default for MdsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: None,
             url: DEFAULT_MDS_URL.to_string(),
+            blob_file: None,
+            crl_files: Vec::new(),
             signer_name: DEFAULT_MDS_SIGNER.to_string(),
             discard_cache: false,
             refresh_hours: 24,
             timeout_secs: 120,
             max_bytes: MAX_BLOB_LEN,
+        }
+    }
+}
+
+impl MdsConfig {
+    /// Whether metadata is used: [`Self::enabled`]; when it is unset, on
+    /// only if [`Self::blob_file`] is set (naming a BLOB file is asking for
+    /// it). Off by default, so nothing is fetched unless an operator sets
+    /// `enabled = true`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(self.blob_file.is_some())
+    }
+
+    /// Whether the BLOB (and its CRLs) are fetched over the network: metadata
+    /// is on and no [`Self::blob_file`] is set.
+    pub fn fetches_online(&self) -> bool {
+        self.is_enabled() && self.blob_file.is_none()
+    }
+
+    /// Where the BLOB comes from, for logs: the URL, or `file <path>`.
+    pub fn source(&self) -> String {
+        match &self.blob_file {
+            Some(f) => format!("file {}", f.display()),
+            None => self.url.clone(),
         }
     }
 }
@@ -148,8 +222,11 @@ impl AttestationTrustConfig {
         Self { mds, trust_roots }
     }
 
-    /// The trust store this configuration describes (no BLOB loaded yet).
+    /// The trust store this configuration describes (no BLOB loaded yet),
+    /// metadata on only as [`MdsConfig::is_enabled`] says: off unless a
+    /// `blob_file` or `enabled = true` is set.
     pub fn build_store(&self) -> Result<AttestationTrustStore, AttestationConfigError> {
+        let mds_enabled = self.mds.is_enabled();
         let mut roots = Vec::new();
         for (i, r) in self.trust_roots.iter().enumerate() {
             let pem = match (&r.pem, &r.pem_file) {
@@ -170,9 +247,27 @@ impl AttestationTrustConfig {
                 .map_err(|e| AttestationConfigError(format!("trust_roots[{i}]: {e}")))?;
             roots.extend(got);
         }
-        if self.mds.enabled {
-            vta_sdk::http::guard_public_url(&self.mds.url)
-                .map_err(|e| AttestationConfigError(format!("mds.url: {e}")))?;
+        if !self.mds.crl_files.is_empty() && self.mds.blob_file.is_none() {
+            return Err(AttestationConfigError(
+                "mds.crl_files applies only with mds.blob_file; remove it, or set mds.blob_file"
+                    .into(),
+            ));
+        }
+        if mds_enabled {
+            if self.mds.blob_file.is_some() {
+                // The file is not opened here: one that cannot be read must
+                // not fail startup (see `MdsConfig::blob_file`).
+                if self.mds.url != DEFAULT_MDS_URL {
+                    return Err(AttestationConfigError(
+                        "mds.url and mds.blob_file are exclusive: the BLOB is either fetched \
+                         or read from a file. Remove one of them"
+                            .into(),
+                    ));
+                }
+            } else {
+                vta_sdk::http::guard_public_url(&self.mds.url)
+                    .map_err(|e| AttestationConfigError(format!("mds.url: {e}")))?;
+            }
             if self.mds.max_bytes == 0 || self.mds.max_bytes > MAX_BLOB_LEN {
                 return Err(AttestationConfigError(format!(
                     "mds.max_bytes must be 1..={MAX_BLOB_LEN}"
@@ -184,7 +279,7 @@ impl AttestationTrustConfig {
                 ));
             }
         }
-        AttestationTrustStore::new(self.mds.enabled, roots)
+        AttestationTrustStore::new(mds_enabled, roots)
             .with_mds_signer(self.mds.signer_name.clone())
             .map_err(|e| AttestationConfigError(format!("mds.signer_name: {e}")))
     }
@@ -217,6 +312,44 @@ pub fn effective_conveyance(
              setting (a requirement asks for \"direct\") or set require.{setting} = \"any\""
         ))),
         _ => Ok(AttestationConveyance::Direct),
+    }
+}
+
+/// Why no passkey registered from now on can meet `requirement` under
+/// `trust`, or `None` when one can. `setting` names the requirement in the
+/// host's config (`"[webauthn.require] admin"`), for the message.
+///
+/// FIDO metadata is off unless the operator turns it on, so a `certified`
+/// requirement (or `attested` with no configured root) left over from a
+/// configuration that relied on it would otherwise go unnoticed: existing
+/// passkeys keep qualifying on their stored records, and only the next
+/// registration finds that nothing can. Hosts log this at startup; it never
+/// refuses a boot, since passkeys already held may still qualify.
+pub fn requirement_unmeetable(
+    setting: &str,
+    requirement: vti_webauthn::rp::AttestationRequirement,
+    trust: &AttestationTrustConfig,
+) -> Option<String> {
+    use vti_webauthn::rp::AttestationRequirement as R;
+    let mds = trust.mds.is_enabled();
+    let roots = !trust.trust_roots.is_empty();
+    const TURN_ON: &str = "set `blob_file` (a BLOB you supply, no network) or `enabled = true` \
+                           (fetched online) under [webauthn.attestation.mds]";
+    match requirement {
+        R::Certified if !mds => Some(format!(
+            "{setting} = \"certified\" needs FIDO metadata, which is off: no passkey \
+             registered now can meet it. To meet it, {TURN_ON}"
+        )),
+        R::Attested if !mds && !roots => Some(format!(
+            "{setting} = \"attested\" needs FIDO metadata or a configured trust root, and \
+             neither is set: no passkey registered now can meet it. To meet it, {TURN_ON}, \
+             or add [[webauthn.attestation.trust_roots]]"
+        )),
+        R::Configured if !roots => Some(format!(
+            "{setting} = \"configured\" needs a configured trust root, and none is set: no \
+             passkey registered now can meet it. Add [[webauthn.attestation.trust_roots]]"
+        )),
+        _ => None,
     }
 }
 
@@ -265,16 +398,16 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// [`AttestationTrustStore::load_blob`] off the async workers: verifying
+/// [`AttestationTrustStore::verify_blob`] off the async workers: verifying
 /// and parsing a BLOB of about 11 MB is CPU work of tens of milliseconds.
-async fn load_blob_blocking(
+async fn verify_blocking(
     store: &Arc<AttestationTrustStore>,
     blob: Vec<u8>,
-) -> (Vec<u8>, Result<u64, String>) {
+) -> (Vec<u8>, Result<VerifiedMdsBlob, String>) {
     let store = Arc::clone(store);
     tokio::task::spawn_blocking(move || {
         let r = store
-            .load_blob(&blob, now())
+            .verify_blob(&blob, now())
             .map_err(|e: MdsError| e.to_string());
         (blob, r)
     })
@@ -282,17 +415,102 @@ async fn load_blob_blocking(
     .unwrap_or_else(|e| (Vec::new(), Err(format!("verifying the BLOB panicked: {e}"))))
 }
 
-/// Load the BLOB cached in `cache` into `store`, if there is one and it is
-/// still current. Returns whether one was loaded.
-pub async fn load_cached_blob(store: &Arc<AttestationTrustStore>, cache: &KeyspaceHandle) -> bool {
+/// Why a BLOB was not taken: the BLOB held was found revoked too (and is
+/// dropped), or anything else (the BLOB held stays).
+enum Refusal {
+    Revoked(String),
+    Other(String),
+}
+
+impl Refusal {
+    fn message(&self) -> &str {
+        match self {
+            Self::Revoked(m) | Self::Other(m) => m,
+        }
+    }
+
+    /// Record the refusal in `store` (dropping its BLOB on a revocation).
+    fn record(&self, store: &AttestationTrustStore) {
+        match self {
+            Self::Revoked(m) => store.discard_blob(m.clone(), now()),
+            Self::Other(m) => store.record_failure(m.clone(), now()),
+        }
+    }
+}
+
+/// Verify `blob` fully (signature, signer, `nextUpdate`, serial floor),
+/// then check its signing chain for revocation as `crls` says, then hold
+/// it. Returns the bytes (for the cache) and the serial held.
+///
+/// A revoked BLOB is refused. The BLOB held is dropped only when its own
+/// signing chain, re-checked, is revoked — a revoked certificate on a new
+/// BLOB says nothing about one signed under another leaf, and junk bytes
+/// never get this far.
+async fn take_blob(
+    store: &Arc<AttestationTrustStore>,
+    blob: Vec<u8>,
+    crls: revocation::Crls<'_>,
+) -> Result<(Vec<u8>, u64), Refusal> {
+    let (blob, verified) = verify_blocking(store, blob).await;
+    let verified = verified.map_err(Refusal::Other)?;
+    match revocation::check(verified.signing_chain(), crls).await {
+        Ok(()) => {}
+        Err(revocation::Finding::Undetermined(e)) => return Err(Refusal::Other(e)),
+        Err(revocation::Finding::Revoked(e)) => {
+            let held = store.held_signing_chain();
+            let held_revoked = match &held {
+                Some(chain) => matches!(
+                    revocation::check(chain, crls).await,
+                    Err(revocation::Finding::Revoked(_))
+                ),
+                None => false,
+            };
+            return Err(if held_revoked {
+                Refusal::Revoked(format!(
+                    "{e}; the BLOB held is signed under a revoked chain too, and is dropped"
+                ))
+            } else {
+                Refusal::Other(e)
+            });
+        }
+    }
+    let serial = store
+        .hold_blob(verified, now())
+        .map_err(|e| Refusal::Other(e.to_string()))?;
+    Ok((blob, serial))
+}
+
+/// The line logged when a BLOB with a new serial is taken.
+fn log_loaded(store: &AttestationTrustStore, serial: u64, source: &str) {
+    let next_update = store.status(now()).next_update.unwrap_or_default();
+    tracing::info!(
+        serial,
+        next_update = %next_update,
+        source = %source,
+        "FIDO metadata (MDS) loaded: serial {serial}, nextUpdate {next_update}"
+    );
+}
+
+/// Load the BLOB cached in `cache` into `store`, if there is one, it is
+/// still current and its signing chain is not revoked (its CRLs fetched as
+/// `cfg` says, through `crls`). Returns whether one was loaded.
+pub async fn load_cached_blob(
+    store: &Arc<AttestationTrustStore>,
+    cfg: &MdsConfig,
+    cache: &KeyspaceHandle,
+    crls: &CrlCache,
+) -> bool {
     match cache.get_raw(MDS_CACHE_KEY).await {
-        Ok(Some(blob)) => match load_blob_blocking(store, blob).await.1 {
-            Ok(serial) => {
-                tracing::info!(serial, "FIDO metadata loaded from the store's cache");
+        Ok(Some(blob)) => match take_blob(store, blob, revocation::Crls::Fetch(cfg, crls)).await {
+            Ok((_, serial)) => {
+                log_loaded(store, serial, "the store's cache");
                 true
             }
             Err(e) => {
-                tracing::warn!(error = %e, "cached FIDO metadata not usable");
+                tracing::warn!(error = %e.message(), "cached FIDO metadata not usable");
+                if let Refusal::Revoked(_) = e {
+                    e.record(store);
+                }
                 false
             }
         },
@@ -304,15 +522,20 @@ pub async fn load_cached_blob(store: &Arc<AttestationTrustStore>, cache: &Keyspa
     }
 }
 
-/// Fetch the BLOB once: the configured URL, redirects re-guarded, the body
-/// capped.
-pub async fn fetch_blob(cfg: &MdsConfig) -> Result<Vec<u8>, String> {
+/// Fetch `url` with the hardened foreign-fetch client: every URL (the
+/// first and each redirect's) passes `guard` first, at most
+/// [`MAX_REDIRECTS`] redirects, the whole request within `timeout`, the body
+/// at most `max` bytes, read chunk by chunk.
+pub(crate) async fn fetch_capped(
+    url: &str,
+    timeout: Duration,
+    max: usize,
+    guard: fn(&str) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
     let client = vta_sdk::http::foreign_fetch_client();
-    let timeout = Duration::from_secs(cfg.timeout_secs);
-    let max = cfg.max_bytes.min(MAX_BLOB_LEN);
-    let mut url = cfg.url.clone();
+    let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        vta_sdk::http::guard_public_url(&url).map_err(|e| e.to_string())?;
+        guard(&url)?;
         let resp = client
             .get(&url)
             .timeout(timeout)
@@ -336,7 +559,7 @@ pub async fn fetch_blob(cfg: &MdsConfig) -> Result<Vec<u8>, String> {
             return Err(format!("{url} answered {status}"));
         }
         if resp.content_length().is_some_and(|n| n > max as u64) {
-            return Err(format!("{url} offers a BLOB over the {max}-byte cap"));
+            return Err(format!("{url} offers a body over the {max}-byte cap"));
         }
         return vta_sdk::http::read_body_capped(resp, max)
             .await
@@ -345,17 +568,115 @@ pub async fn fetch_blob(cfg: &MdsConfig) -> Result<Vec<u8>, String> {
     Err(format!("more than {MAX_REDIRECTS} redirects"))
 }
 
-/// One refresh: fetch, verify and hold, and cache what was accepted. Every
-/// failure is recorded in the store's status and returned.
+/// Fetch the BLOB once: the configured URL, redirects re-guarded, the body
+/// capped.
+pub async fn fetch_blob(cfg: &MdsConfig) -> Result<Vec<u8>, String> {
+    fetch_capped(
+        &cfg.url,
+        Duration::from_secs(cfg.timeout_secs),
+        cfg.max_bytes.min(MAX_BLOB_LEN),
+        |u| vta_sdk::http::guard_public_url(u).map_err(|e| e.to_string()),
+    )
+    .await
+}
+
+/// Read `path`, a regular file of at most `max` bytes.
+pub(crate) async fn read_file_capped(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let shown = path.display();
+        // Refuse anything but a regular file before opening it: opening a
+        // FIFO for reading blocks until a writer appears, which would hang
+        // the refresh task. The open itself is non-blocking too (Unix), in
+        // case the path is swapped between the check and the open; the file
+        // is checked again once open.
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(format!("{shown} is not a regular file")),
+            Err(e) => return Err(format!("opening {shown}: {e}")),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let f = opts
+            .open(&path)
+            .map_err(|e| format!("opening {shown}: {e}"))?;
+        let meta = f.metadata().map_err(|e| format!("reading {shown}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{shown} is not a regular file"));
+        }
+        if meta.len() > max as u64 {
+            return Err(format!("{shown} is over the {max}-byte cap"));
+        }
+        let mut buf = Vec::new();
+        f.take(max as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("reading {shown}: {e}"))?;
+        if buf.len() > max {
+            return Err(format!("{shown} is over the {max}-byte cap"));
+        }
+        Ok(buf)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("reading the file panicked: {e}")))
+}
+
+/// What one refresh did, logged and recorded.
+fn finish_refresh(
+    store: &AttestationTrustStore,
+    before: Option<u64>,
+    source: &str,
+    result: Result<u64, Refusal>,
+) -> Result<u64, String> {
+    match result {
+        Ok(serial) if before != Some(serial) => {
+            log_loaded(store, serial, source);
+            Ok(serial)
+        }
+        Ok(serial) => {
+            tracing::debug!("FIDO metadata unchanged");
+            Ok(serial)
+        }
+        Err(e) => {
+            e.record(store);
+            tracing::warn!(
+                error = %e.message(),
+                source = %source,
+                "FIDO metadata refresh failed; attestation trust continues on what is held"
+            );
+            Err(e.message().to_string())
+        }
+    }
+}
+
+/// One refresh: fetch, check the signing chain's revocation, verify and
+/// hold, and cache what was accepted. Every failure is recorded in the
+/// store's status and returned. CRLs are fetched afresh; the refresh task
+/// uses [`refresh_once_with`] to keep them until their `nextUpdate`.
 pub async fn refresh_once(
     store: &Arc<AttestationTrustStore>,
     cfg: &MdsConfig,
     cache: Option<&KeyspaceHandle>,
 ) -> Result<u64, String> {
+    refresh_once_with(store, cfg, cache, &CrlCache::new()).await
+}
+
+/// [`refresh_once`], with the CRLs held in `crls`.
+pub async fn refresh_once_with(
+    store: &Arc<AttestationTrustStore>,
+    cfg: &MdsConfig,
+    cache: Option<&KeyspaceHandle>,
+    crls: &CrlCache,
+) -> Result<u64, String> {
     let before = store.serial();
     let result = match fetch_blob(cfg).await {
-        Ok(blob) => match load_blob_blocking(store, blob).await {
-            (blob, Ok(serial)) => {
+        Ok(blob) => match take_blob(store, blob, revocation::Crls::Fetch(cfg, crls)).await {
+            Ok((blob, serial)) => {
                 if before != Some(serial)
                     && let Some(ks) = cache
                 {
@@ -370,21 +691,53 @@ pub async fn refresh_once(
                 }
                 Ok(serial)
             }
-            (_, Err(e)) => Err(e),
+            Err(e) => Err(e),
         },
-        Err(e) => Err(e),
+        Err(e) => Err(Refusal::Other(e)),
     };
-    match &result {
-        Ok(serial) if before != Some(*serial) => {
-            tracing::info!(serial, "FIDO metadata refreshed");
+    finish_refresh(store, before, &cfg.url, result)
+}
+
+/// One refresh from [`MdsConfig::blob_file`]: read it (at most `max_bytes`)
+/// and its [`MdsConfig::crl_files`], check, verify and hold. Every failure
+/// is recorded in the store's status and returned; nothing is fetched.
+/// `warned` keeps the warning that revocation is unchecked (no
+/// `crl_files`) to once.
+pub async fn refresh_from_file(
+    store: &Arc<AttestationTrustStore>,
+    cfg: &MdsConfig,
+    warned: &mut bool,
+) -> Result<u64, String> {
+    let Some(path) = &cfg.blob_file else {
+        return Err("mds.blob_file is not set".into());
+    };
+    let before = store.serial();
+    let result = match read_file_capped(path, cfg.max_bytes.min(MAX_BLOB_LEN)).await {
+        Ok(blob) => {
+            let crls = if cfg.crl_files.is_empty() {
+                if !*warned {
+                    let urls: Vec<String> = store
+                        .mds_signing_chain(&blob, now())
+                        .map(|c| (0..c.len()).flat_map(|i| c.crl_urls(i)).collect())
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        blob_file = %path.display(),
+                        crl_urls = ?urls,
+                        "mds.crl_files is not set: the revocation of the FIDO metadata BLOB's \
+                         signing chain is not checked in file mode. Supply the chain's CRLs \
+                         (from crl_urls) as mds.crl_files to check it"
+                    );
+                    *warned = true;
+                }
+                revocation::Crls::Unchecked
+            } else {
+                revocation::Crls::Files(&cfg.crl_files)
+            };
+            take_blob(store, blob, crls).await.map(|(_, s)| s)
         }
-        Ok(_) => tracing::debug!("FIDO metadata unchanged"),
-        Err(e) => {
-            store.record_failure(e.clone(), now());
-            tracing::warn!(error = %e, "FIDO metadata refresh failed; attestation trust continues on what is held");
-        }
-    }
-    result
+        Err(e) => Err(Refusal::Other(e)),
+    };
+    finish_refresh(store, before, &cfg.source(), result)
 }
 
 /// The wait before retry `failures` (1-based): [`RETRY_MIN`] doubling, capped
@@ -401,32 +754,63 @@ pub fn backoff(failures: u32, interval: Duration) -> Duration {
     base + Duration::from_millis(j)
 }
 
+/// Log, once at startup, whether metadata is used and where it comes from.
+fn log_startup(enabled: bool, cfg: &MdsConfig) {
+    if enabled {
+        tracing::info!(
+            source = %cfg.source(),
+            refresh_hours = cfg.refresh_hours,
+            "FIDO metadata (MDS) on: BLOB from {}; its serial and nextUpdate are logged once loaded",
+            cfg.source()
+        );
+    } else {
+        tracing::info!(
+            "FIDO metadata (MDS) off: attestation chains are checked against configured \
+             trust_roots only (set [webauthn.attestation.mds] enabled = true to use it)"
+        );
+    }
+}
+
 /// Load the cached BLOB, then refresh on `cfg`'s interval until `shutdown`
-/// turns true. Returns `None` (spawning nothing) when metadata is disabled.
+/// turns true. With [`MdsConfig::blob_file`] the file is read instead, on
+/// the same interval, and `cache` is not used. Logs one line saying whether
+/// metadata is on and its source, and returns `None` (spawning nothing) when
+/// it is off — as the store says: build it with
+/// [`AttestationTrustConfig::build_store`].
 pub fn spawn_mds_refresh(
     store: Arc<AttestationTrustStore>,
     cfg: MdsConfig,
     cache: Option<KeyspaceHandle>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    if !cfg.enabled || !store.mds_enabled() {
+    let enabled = store.mds_enabled() && cfg.enabled != Some(false);
+    log_startup(enabled, &cfg);
+    if !enabled {
         return None;
     }
     Some(tokio::spawn(async move {
-        if let Some(ks) = &cache {
+        let crls = CrlCache::new();
+        let from_file = cfg.blob_file.is_some();
+        if let Some(ks) = cache.as_ref().filter(|_| !from_file) {
             if cfg.discard_cache {
                 tracing::info!(
                     "mds.discard_cache is set: the cached FIDO metadata is ignored; \
                      the next successful fetch replaces it"
                 );
             } else {
-                load_cached_blob(&store, ks).await;
+                load_cached_blob(&store, &cfg, ks, &crls).await;
             }
         }
         let interval = Duration::from_secs(cfg.refresh_hours.saturating_mul(3600));
         let mut failures = 0u32;
+        let mut warned = false;
         loop {
-            let wait = match refresh_once(&store, &cfg, cache.as_ref()).await {
+            let r = if from_file {
+                refresh_from_file(&store, &cfg, &mut warned).await
+            } else {
+                refresh_once_with(&store, &cfg, cache.as_ref(), &crls).await
+            };
+            let wait = match r {
                 Ok(_) => {
                     failures = 0;
                     interval
@@ -449,31 +833,36 @@ pub fn spawn_mds_refresh(
 }
 
 #[cfg(test)]
+mod source_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn defaults() {
         let c = AttestationTrustConfig::default();
-        assert!(c.mds.enabled);
+        assert_eq!(c.mds.enabled, None);
         assert_eq!(c.mds.url, "https://mds3.fidoalliance.org/");
         assert!(c.trust_roots.is_empty());
         let s = c.build_store().unwrap();
-        assert!(s.mds_enabled());
+        assert!(!s.mds_enabled(), "off by default: nothing is fetched");
     }
 
     #[test]
     fn refuses_bad_settings() {
         let mut c = AttestationTrustConfig::default();
+        c.mds.enabled = Some(true);
         c.mds.url = "http://mds.example.com/".into();
         assert!(c.build_store().is_err());
         c.mds.url = "https://127.0.0.1/".into();
         assert!(c.build_store().is_err());
         // Disabled, the URL is not used and not checked.
-        c.mds.enabled = false;
+        c.mds.enabled = Some(false);
         assert!(c.build_store().is_ok());
 
         let mut c = AttestationTrustConfig::default();
+        c.mds.enabled = Some(true);
         c.mds.max_bytes = MAX_BLOB_LEN + 1;
         assert!(c.build_store().is_err());
 
@@ -493,13 +882,37 @@ mod tests {
     }
 
     #[test]
+    fn a_requirement_nothing_can_meet_is_named() {
+        use vti_webauthn::rp::AttestationRequirement as R;
+        let off = AttestationTrustConfig::default();
+        for r in [R::Attested, R::Configured, R::Certified] {
+            assert!(requirement_unmeetable("x", r, &off).is_some(), "{r}");
+        }
+        assert!(requirement_unmeetable("x", R::Any, &off).is_none());
+
+        let mut file = AttestationTrustConfig::default();
+        file.mds.blob_file = Some("/b.jwt".into());
+        assert!(requirement_unmeetable("x", R::Certified, &file).is_none());
+        assert!(requirement_unmeetable("x", R::Attested, &file).is_none());
+        assert!(requirement_unmeetable("x", R::Configured, &file).is_some());
+
+        let roots = AttestationTrustConfig {
+            trust_roots: vec![TrustRootConfig::default()],
+            ..Default::default()
+        };
+        assert!(requirement_unmeetable("x", R::Attested, &roots).is_none());
+        assert!(requirement_unmeetable("x", R::Configured, &roots).is_none());
+        assert!(requirement_unmeetable("x", R::Certified, &roots).is_some());
+    }
+
+    #[test]
     fn toml_shape() {
         let c: AttestationTrustConfig = serde_json::from_value(serde_json::json!({
             "mds": { "enabled": false },
             "trust_roots": [{ "pem_file": "/etc/roots.pem", "aaguids": ["x"] }],
         }))
         .unwrap();
-        assert!(!c.mds.enabled);
+        assert_eq!(c.mds.enabled, Some(false));
         assert_eq!(c.mds.refresh_hours, 24);
         assert!(
             serde_json::from_value::<AttestationTrustConfig>(serde_json::json!({"mdss": {}}))

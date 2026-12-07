@@ -826,9 +826,10 @@ where
 pub struct WebauthnConfig {
     /// `[webauthn.attestation]`: the conveyance a passkey verification
     /// method's enrolment asks for (`passkey_vm`, default `"direct"`),
-    /// `[webauthn.attestation.mds]` (the FIDO Metadata Service; set
-    /// `enabled = false` where the VTA has no egress, as in an enclave) and
-    /// `[[webauthn.attestation.trust_roots]]`. See
+    /// `[webauthn.attestation.mds]` (the FIDO Metadata Service: on by
+    /// default, off by default in an enclave build, which has no general
+    /// egress — there set `blob_file`, a BLOB the operator supplies, which
+    /// turns it on) and `[[webauthn.attestation.trust_roots]]`. See
     /// [`WebauthnAttestationConfig`].
     ///
     /// Attestation is recorded, never required: a passkey verification

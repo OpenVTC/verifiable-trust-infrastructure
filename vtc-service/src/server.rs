@@ -1265,6 +1265,26 @@ pub async fn run(
     // records (FIDO metadata is not loaded
     // yet, and an outage must not decide a lockout).
     crate::webauthn::report_admin_passkey_coverage(&state).await;
+    // FIDO metadata is off unless turned on: name, at error level, a
+    // requirement no passkey registered from now on could meet (never a
+    // refusal to start: passkeys already held may still qualify).
+    {
+        let att = &boot_cfg.webauthn.attestation;
+        let trust = att.trust();
+        for (role, name) in [
+            (crate::config::PasskeyRole::Admin, "admin"),
+            (crate::config::PasskeyRole::StepUp, "step_up"),
+            (crate::config::PasskeyRole::Member, "member"),
+        ] {
+            if let Some(why) = vti_passkey::attestation::requirement_unmeetable(
+                &format!("[webauthn.attestation.require] {name}"),
+                att.requirement(role),
+                &trust,
+            ) {
+                tracing::error!("{why}");
+            }
+        }
+    }
     // FIDO metadata for passkey attestation: load the cached BLOB, then
     // refresh on `[webauthn.attestation.mds]`'s interval. Fails open — see
     // `vti_passkey::attestation`.

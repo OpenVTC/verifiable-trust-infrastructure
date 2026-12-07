@@ -244,9 +244,9 @@ pub struct WebauthnAttestationConfig {
     /// establish. All `"any"` by default (nothing required).
     #[serde(skip_serializing_if = "AttestationRequirements::is_default")]
     pub require: AttestationRequirements,
-    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service (on by
-    /// default; set `enabled = false` where the host has no egress, as in an
-    /// enclave, or to trust only `trust_roots`).
+    /// `[webauthn.attestation.mds]`: the FIDO Metadata Service. Off by
+    /// default: nothing is fetched unless `enabled = true` is set; set
+    /// `blob_file` to read a BLOB the operator supplies, with no network.
     pub mds: vti_passkey::attestation::MdsConfig,
     /// `[[webauthn.attestation.trust_roots]]`: further roots, for private or
     /// enterprise authenticators.

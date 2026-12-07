@@ -634,6 +634,29 @@ pub async fn build_app_state(
             .build_store()
             .map_err(|e| AppError::Config(e.to_string()))?,
     );
+    // FIDO metadata is off unless turned on: name a `[webauthn.require]`
+    // level no passkey enrolled from now on could meet (never a refusal —
+    // methods already enrolled may still qualify, and every subject keeps
+    // its DID key).
+    {
+        let trust = config.webauthn.attestation.trust();
+        let require = &config.webauthn.require;
+        for (role, level) in [
+            ("admin", require.admin),
+            ("initiator", require.initiator),
+            ("application", require.application),
+            ("reader", require.reader),
+            ("monitor", require.monitor),
+        ] {
+            if let Some(why) = vti_passkey::attestation::requirement_unmeetable(
+                &format!("[webauthn.require] {role}"),
+                level,
+                &trust,
+            ) {
+                tracing::warn!("{why}");
+            }
+        }
+    }
 
     let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
     let sessions_ks = store.keyspace(crate::keyspaces::SESSIONS)?;
@@ -5112,5 +5135,29 @@ mod unenforced_policy_tests {
         assert!(msg.contains("`enforcement = true`"), "{msg}");
         assert!(msg.contains("[policy]"), "{msg}");
         assert!(msg.contains("restart"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod mds_default_tests {
+    fn attestation(toml_text: &str) -> vta_config::WebauthnAttestationConfig {
+        let cfg: vta_config::WebauthnConfig = toml::from_str(toml_text).unwrap();
+        cfg.attestation
+    }
+
+    /// No VTA build, enclave or not, fetches FIDO metadata unless the
+    /// operator turns it on (`enabled = true`) or supplies it (`blob_file`).
+    #[test]
+    fn metadata_is_off_unless_the_operator_turns_it_on() {
+        let store = |t: &str| attestation(t).build_store().unwrap().mds_enabled();
+        assert!(!store(""));
+        assert!(!store("[attestation.mds]\nrefresh_hours = 12\n"));
+        assert!(store("[attestation.mds]\nenabled = true\n"));
+        assert!(store(
+            "[attestation.mds]\nblob_file = \"/var/lib/vta/mds.jwt\"\n"
+        ));
+        assert!(!store(
+            "[attestation.mds]\nenabled = false\nblob_file = \"/var/lib/vta/mds.jwt\"\n"
+        ));
     }
 }

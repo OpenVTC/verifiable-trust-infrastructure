@@ -128,6 +128,7 @@ pub mod ceremony;
 mod client_data;
 mod cose;
 mod credential;
+pub mod crl;
 mod error;
 pub mod mds;
 mod origin;
@@ -163,6 +164,7 @@ pub use origin::RpOrigin;
 pub use state::{PasskeyAuthentication, PasskeyRegistration, UserVerificationPolicy};
 pub use trust::{
     AttestationTrustStore, ConfiguredRoot, MdsStatus, MetadataRecheck, TrustRootError,
+    VerifiedMdsBlob,
 };
 pub use wire::{
     AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,
