@@ -74,16 +74,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     // ── Boot, setup, status, offline CLIs: no network caller ─────────────
     (
-        "vta-service/src/server.rs",
-        2,
-        "boot: re-derives the VTA's own identity secrets from its own key record",
-    ),
-    (
-        "vta-service/src/status.rs",
-        2,
-        "offline `vta status`: re-derives the VTA's own #key-0 to check it matches the DID document",
-    ),
-    (
         "vta-service/src/setup/from_toml.rs",
         2,
         "first-boot setup (no daemon running): mints the VTA's own keys",
