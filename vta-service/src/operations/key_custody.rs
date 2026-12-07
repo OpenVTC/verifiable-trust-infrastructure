@@ -187,6 +187,25 @@ pub async fn derive_record_key_in(
     derive_with_base(keys_ks, engine, audit_sink, actor, record, base, channel).await
 }
 
+/// [`derive_record_key`] for an offline command: the daemon stopped and the
+/// operator on the host, so there is no network caller to audit against. The
+/// same door (rules 1 and 6, the record's own seed generation), refusing what
+/// the service would refuse.
+pub async fn derive_record_key_offline(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    record: &KeyRecord,
+) -> Result<RecordKey, AppError> {
+    let base = match record.context_id.as_deref() {
+        Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
+        None => None,
+    };
+    custody::authorize_record_derivation(record, base.as_deref())?
+        .load(keys_ks, engine)
+        .await
+}
+
 /// Rule 6 against a base path key custody itself read.
 async fn derive_with_base(
     keys_ks: &KeyspaceHandle,

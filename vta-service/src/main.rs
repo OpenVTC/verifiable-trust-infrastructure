@@ -60,11 +60,9 @@ use clap::{ArgGroup, Parser, Subcommand};
 use config::AppConfig;
 use ed25519_dalek::SigningKey;
 use keys::seed_store::create_seed_store;
-use keys::seeds::load_seed_bytes;
 use multibase::Base;
 use std::path::PathBuf;
 use std::sync::Arc;
-use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 // There must be a valid mix of transports for the VTA Service
 // The following checks if a valid set of features is enabled at compile time and produces a
@@ -3099,14 +3097,13 @@ async fn auth_sign_challenge(
     let key_id = format!("{did}#{multibase}");
 
     let store = store::Store::open(&config.store)?.with_layouts(crate::keyspaces::layouts::LAYOUTS);
-    let keys_ks = match cli_store::load_storage_key_for_cli(config).await {
-        Ok(Some(key)) => {
-            vta_support::store_format::seal(&store, key).await?;
-            store.keyspace(crate::keyspaces::KEYS)?
-        }
-        Ok(None) => store.keyspace(crate::keyspaces::KEYS)?,
+    match cli_store::load_storage_key_for_cli(config).await {
+        Ok(Some(key)) => vta_support::store_format::seal(&store, key).await?,
+        Ok(None) => {}
         Err(e) => return Err(format!("hardened: {e}").into()),
-    };
+    }
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+    let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS)?;
     let record: KeyRecord = keys_ks
         .get(keys::store_key(&key_id))
         .await?
@@ -3126,20 +3123,17 @@ async fn auth_sign_challenge(
         .into());
     }
 
-    let seed_store = create_seed_store(config).map_err(|e| e.to_string())?;
-    let seed = load_seed_bytes(&keys_ks, &*seed_store, record.seed_id).await?;
-
-    let bip32 = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| format!("BIP-32 root key derivation failed: {e}"))?;
-    let derivation_path: DerivationPath = record
-        .derivation_path
-        .parse()
-        .map_err(|e| format!("invalid stored derivation path: {e}"))?;
-    let derived = bip32
-        .derive(&derivation_path)
-        .map_err(|e| format!("key derivation failed: {e}"))?;
-
-    let signing_key = SigningKey::from_bytes(derived.signing_key.as_bytes());
+    let engine = keys::engine::KeyEngine::new(Arc::from(
+        create_seed_store(config).map_err(|e| e.to_string())?,
+    ));
+    let key = crate::operations::key_custody::derive_record_key_offline(
+        &contexts_ks,
+        &keys_ks,
+        &engine,
+        &record,
+    )
+    .await?;
+    let signing_key = SigningKey::from_bytes(&*key.ed25519_signing_key_bytes()?);
     let signature = signing_key.sign(&challenge_bytes);
 
     eprintln!();
@@ -3157,7 +3151,8 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
     let cs = cli_store::CliStore::open(&config).await?;
     let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
-    let seed_store = create_seed_store(&config)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let engine = keys::engine::KeyEngine::new(Arc::from(create_seed_store(&config)?));
 
     let vta_did = config.vta_did.as_deref().unwrap_or("(not set)");
 
@@ -3187,7 +3182,8 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
 
         // For did:key admins, reconstruct the credential
         if admin.did.starts_with("did:key:") {
-            match reconstruct_credential(&*seed_store, &admin.did, vta_did, &keys_ks).await {
+            match reconstruct_credential(&engine, &admin.did, vta_did, &keys_ks, &contexts_ks).await
+            {
                 Ok(credential) => {
                     eprintln!();
                     eprintln!("  Credential:");
@@ -3206,10 +3202,11 @@ async fn export_admin(config_path: Option<PathBuf>) -> Result<(), Box<dyn std::e
 
 /// Re-derive the admin private key from BIP-32 seed and build the credential bundle.
 async fn reconstruct_credential(
-    seed_store: &dyn keys::seed_store::SeedStore,
+    engine: &keys::engine::KeyEngine,
     admin_did: &str,
     vta_did: &str,
     keys_ks: &store::KeyspaceHandle,
+    contexts_ks: &store::KeyspaceHandle,
 ) -> Result<String, Box<dyn std::error::Error>> {
     // The did:key fragment is {did}#{multibase_pubkey}
     let multibase_pubkey = admin_did.strip_prefix("did:key:").unwrap();
@@ -3221,21 +3218,16 @@ async fn reconstruct_credential(
         .await?
         .ok_or("admin key record not found in store")?;
 
-    // Load seed for this key's generation
-    let seed = load_seed_bytes(keys_ks, seed_store, record.seed_id).await?;
-
-    // Re-derive the private key
-    let root = ExtendedSigningKey::from_seed(&seed)
-        .map_err(|e| format!("failed to create BIP-32 root key: {e}"))?;
-    let derivation_path: DerivationPath = record
-        .derivation_path
-        .parse()
-        .map_err(|e| format!("invalid derivation path: {e}"))?;
-    let derived = root
-        .derive(&derivation_path)
-        .map_err(|e| format!("key derivation failed: {e}"))?;
-
-    let signing_key = SigningKey::from_bytes(derived.signing_key.as_bytes());
+    // Re-derive the private key, through key custody's record door under the
+    // record's own seed generation.
+    let key = crate::operations::key_custody::derive_record_key_offline(
+        contexts_ks,
+        keys_ks,
+        engine,
+        &record,
+    )
+    .await?;
+    let signing_key = SigningKey::from_bytes(&*key.ed25519_signing_key_bytes()?);
     let private_key_multibase = multibase::encode(Base::Base58Btc, signing_key.as_bytes());
 
     let bundle = serde_json::json!({

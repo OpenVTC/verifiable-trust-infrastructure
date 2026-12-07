@@ -12,7 +12,6 @@ use crate::config::AppConfig;
 use crate::contexts::{self, get_context};
 use crate::keys;
 use crate::keys::seed_store::create_seed_store;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
 use crate::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
 
 pub struct CreateDidKeyArgs {
@@ -36,10 +35,9 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
 
-    // Load seed from configured backend using the active generation
-    let seed_store = create_seed_store(&config)?;
-    let active_seed_id = get_active_seed_id(&keys_ks).await?;
-    let seed = load_seed_bytes(&keys_ks, &*seed_store, Some(active_seed_id)).await?;
+    // The configured seed backend, held by the key engine: this command never
+    // sees the seed, only the key it mints or the secret it wraps.
+    let engine = keys::engine::KeyEngine::new(std::sync::Arc::from(create_seed_store(&config)?));
 
     // Resolve context
     let ctx = match get_context(&contexts_ks, &args.context).await? {
@@ -60,17 +58,12 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
 
     // Derive (or import) and store the did:key.
     let (did, private_key_multibase) = match args.private_key_file.as_deref() {
-        Some(path) => import_ed25519_did_key(&cs, &keys_ks, &seed, &ctx.id, label, path).await?,
+        Some(path) => import_ed25519_did_key(&cs, &keys_ks, &engine, &ctx.id, label, path).await?,
         None => {
-            keys::derive_and_store_did_key(
-                &seed,
-                &ctx.base_path,
-                &ctx.id,
-                label,
-                &keys_ks,
-                Some(active_seed_id),
-            )
-            .await?
+            let active_seed_id = engine.active_seed_id(&keys_ks).await?;
+            engine
+                .did_key(&keys_ks, active_seed_id, &ctx.base_path, &ctx.id, label)
+                .await?
         }
     };
 
@@ -181,7 +174,7 @@ fn read_private_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, Box<dyn std
 async fn import_ed25519_did_key(
     cs: &CliStore,
     keys_ks: &crate::store::KeyspaceHandle,
-    seed: &[u8],
+    engine: &keys::engine::KeyEngine,
     context_id: &str,
     label: &str,
     path: &Path,
@@ -206,11 +199,13 @@ async fn import_ed25519_did_key(
         created_at: now,
         updated_at: now,
     };
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
-
+    // The secret before the record that names it: a run that dies between
+    // the two leaves an unreferenced secret, never a record with none.
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
-    keys::imported::store_secret(&imported_ks, keys_ks, seed, &key_id, "ed25519", &*key_bytes)
+    engine
+        .store_imported_secret(&imported_ks, keys_ks, &key_id, "ed25519", &*key_bytes)
         .await?;
+    keys_ks.insert(keys::store_key(&key_id), &record).await?;
 
     eprintln!("Imported external Ed25519 signing key as {key_id}");
     Ok((did, private_key_multibase))

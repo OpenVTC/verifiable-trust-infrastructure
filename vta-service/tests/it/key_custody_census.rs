@@ -66,12 +66,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         2,
         "seed rotation: old and new seed to re-encrypt imported keys; gated by require_instance_authority",
     ),
-    // ── Network-reachable, but no caller-chosen path or key id ───────────
-    (
-        "vta-service/src/did_key.rs",
-        1,
-        "did:key mint at a path allocated under the context's base",
-    ),
     // ── Boot, setup, status, offline CLIs: no network caller ─────────────
     (
         "vta-service/src/setup/from_toml.rs",
@@ -80,18 +74,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-service/src/main.rs",
-        5,
-        "offline operator commands, daemon stopped: apply a staged restore at boot, `vta auth sign-challenge`, and admin-credential reconstruction",
-    ),
-    (
-        "vta-service/src/keys_cli.rs",
-        2,
-        "offline `vta keys` CLI, daemon stopped, operator on the host",
-    ),
-    (
-        "vta-service/src/did_webvh.rs",
-        2,
-        "offline `vta did-webvh` CLI, daemon stopped, operator on the host",
+        1,
+        "offline, daemon stopped: applies a staged backup restore at boot, before anything reads the store",
     ),
     (
         "vta-tee/src/did_autogen.rs",
