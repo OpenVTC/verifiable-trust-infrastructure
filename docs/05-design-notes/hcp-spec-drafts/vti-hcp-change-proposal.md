@@ -2,13 +2,13 @@
 
 **Filed** on 2026-12-06 as [trustoverip/dtgwg-vti-spec#183](https://github.com/trustoverip/dtgwg-vti-spec/pull/183), on
 spec `main` at `d45928c`. Task X1(b) of [hcp-tasks.md](../hcp-tasks.md), from
-[hcp.md](../hcp.md) §12. This copy matches the pull request as opened; the pull
+[hcp.md](../hcp.md) §12. This copy matches the pull request as of commit `d81fe35` (2026-12-07); the pull
 request is the text of record, and review changes land there, not here.
 Companions: the [Appendix F entries](appendix-f-divergences.md) (#184) and the
 [Appendix H change](appendix-h-purpose-iris.md) (#185). Linked from the
 [demo contract](../hcp-demo-contract.md).
 
-**Last updated:** 2026-12-06.
+**Last updated:** 2026-12-07.
 
 ## What the pull request changes
 
@@ -17,7 +17,8 @@ Companions: the [Appendix F entries](appendix-f-divergences.md) (#184) and the
 | `spec/10d-vta-hcp.md` (new) | The chapter below |
 | `spec/03a-access-control.md` | VTI-ACL-001 amended (below) |
 | `spec/05-transports.md` | VTI-TRN-029 amended, with a rationale (below) |
-| `spec/95-conformance.md` | The `HCP` row in "Requirement identifier areas". No profile, as for the calendar and hosted-events chapters |
+| `spec/95-conformance.md` | The `HCP` row in "Requirement identifier areas"; an `HCP` profile ("The Human Context Protocol at an agent") and an `HCP` column in the targets table, MAY for every target, with a note: it binds only a VTA that acts as an HCP provider (VTI-HCP-001 – 100), the VTI-ACL-001 and VTI-TRN-029 amendments stay in `Core` and `Delivery`, and implementing it is not a claim of HCP conformance |
+| `spec/intro.md` | The chapter in Part C of "Structure of this document", and a "Reading this document for a purpose" row for an HCP provider (pointing to Appendix F, not F.5h, so #183 does not depend on #184) |
 | `spec/96-references.md` | `[HCP]` (2.0-draft-3 at `b790561`) and `[HCP-TASKS]` |
 | `specs.json`, `STRUCTURE.md` | The chapter in `markdown_paths` and the chapter map (the two places the calendar and hosted-events chapters were added to) |
 
@@ -45,8 +46,9 @@ Companions: the [Appendix F entries](appendix-f-divergences.md) (#184) and the
 - VTI-HCP-100 (was 060) no longer reads as permission to refuse a transport:
   it requires the VTI-HCP-003 binding on every transport, and a refusal on one
   stays a divergence from VTI-TRN-003 (#184).
-- No `HCP` profile and no `spec/intro.md` change, following the calendar and
-  hosted-events chapters.
+- An `HCP` conformance profile (MAY for every target) and the chapter in
+  `spec/intro.md`, added 2026-12-07 (`d81fe35`). The 2026-12-06 filing had
+  neither, following the calendar and hosted-events chapters.
 
 ---
 
