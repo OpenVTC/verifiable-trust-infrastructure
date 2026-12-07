@@ -706,9 +706,22 @@ async fn depart(
     // meanwhile, it is read again and checked again before it goes. A
     // departure removes whatever the subject holds, so it keeps trying past a
     // stream of other writes ([`AclWriteRetry::privilege_reducing`]).
-    if acl.is_some() {
+    // Nothing stored when checked: read again, so an entry written since is
+    // removed only after the same attrition check, never past it.
+    let mut current = acl;
+    if current.is_none() {
+        current = get_acl_entry(&state.acl_ks, subject_did).await?;
+        if let Some(acl) = current.as_ref()
+            && crate::acl::admin_consent::is_live_role_assigner(
+                acl,
+                crate::auth::session::now_epoch(),
+            )
+        {
+            crate::acl::admin_consent::check_attrition(state, subject_did).await?;
+        }
+    }
+    if current.is_some() {
         let mut retry = crate::acl::AclWriteRetry::privilege_reducing();
-        let mut current = acl;
         while let Some(read) = current.as_ref() {
             if let Some(bytes) = crate::acl::bytes_if_still(&state.acl_ks, read).await?
                 && crate::acl::delete_acl_entry_if_unchanged(
@@ -735,9 +748,7 @@ async fn depart(
             }
         }
     } else {
-        // Nothing was stored when checked: clears any stale index row (and
-        // removes an entry written since, as a departure removes whatever the
-        // subject holds).
+        // Still nothing stored: clears any stale index row.
         delete_acl_entry(&state.acl_ks, subject_did).await?;
     }
     // They leave the rooms the community owns too (`vtc/rooms/community/members/add` item
