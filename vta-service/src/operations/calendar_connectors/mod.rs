@@ -713,35 +713,29 @@ pub fn visible(auth: &AuthClaims, c: &Connector) -> bool {
 
 // ─── credentials, sealed at rest ─────────────────────────────────────────
 
-async fn seed(
-    state: &AppState,
-    seed_id: Option<u32>,
-) -> Result<(u32, Zeroizing<Vec<u8>>), AppError> {
-    let id = match seed_id {
-        Some(i) => i,
-        None => vta_keys::seeds::get_active_seed_id(&state.keys_ks)
-            .await
-            .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?,
-    };
-    let bytes = vta_keys::seeds::load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    Ok((id, bytes))
+/// The seed generation `seed_id`, or the active one for `None`.
+async fn generation(state: &AppState, seed_id: Option<u32>) -> Result<u32, AppError> {
+    match seed_id {
+        Some(i) => Ok(i),
+        None => state.key_engine.active_seed_id(&state.keys_ks).await,
+    }
 }
 
 /// Wrap and keep `secret` under `key_id` in the `external_secrets` keyspace, under the active
 /// seed generation, which is returned.
 async fn wrap(state: &AppState, key_id: &str, ty: &str, secret: &[u8]) -> Result<u32, AppError> {
-    let (id, seed) = seed(state, None).await?;
-    vta_keys::imported::store_secret(
-        &state.external_secrets_ks,
-        &state.keys_ks,
-        &seed,
-        key_id,
-        ty,
-        secret,
-    )
-    .await?;
+    let id = generation(state, None).await?;
+    state
+        .key_engine
+        .store_imported_secret_under(
+            &state.external_secrets_ks,
+            &state.keys_ks,
+            id,
+            key_id,
+            ty,
+            secret,
+        )
+        .await?;
     Ok(id)
 }
 
@@ -761,17 +755,13 @@ async fn unwrap(
     {
         return Ok(None);
     }
-    let (_, seed) = seed(state, seed_id).await?;
-    Ok(Some(Zeroizing::new(
-        vta_keys::imported::load_secret(
-            &state.external_secrets_ks,
-            &state.keys_ks,
-            &seed,
-            key_id,
-            ty,
-        )
-        .await?,
-    )))
+    let id = generation(state, seed_id).await?;
+    Ok(Some(
+        state
+            .key_engine
+            .imported_secret_under(&state.external_secrets_ks, &state.keys_ks, id, key_id, ty)
+            .await?,
+    ))
 }
 
 async fn erase(state: &AppState, key_id: &str) -> Result<(), AppError> {

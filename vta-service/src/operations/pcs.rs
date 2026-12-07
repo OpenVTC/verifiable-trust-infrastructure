@@ -389,13 +389,10 @@ pub(super) async fn load_secret_json<T: serde::de::DeserializeOwned>(
     key_type: &str,
     seed_id: u32,
 ) -> Result<T> {
-    let seed = vta_keys::seeds::load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    let bytes = Zeroizing::new(
-        vta_keys::imported::load_secret(&state.pcs_engine_ks, &state.keys_ks, &seed, key, key_type)
-            .await?,
-    );
+    let bytes = state
+        .key_engine
+        .imported_secret_under(&state.pcs_engine_ks, &state.keys_ks, seed_id, key, key_type)
+        .await?;
     serde_json::from_slice(&bytes).map_err(|e| {
         AppError::Internal(format!("stored PCS engine state is unreadable: {e}")).into()
     })
@@ -408,22 +405,21 @@ pub(super) async fn store_secret_json<T: Serialize>(
     seed_id: u32,
     value: &T,
 ) -> Result<()> {
-    let seed = vta_keys::seeds::load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
     let bytes = Zeroizing::new(
         serde_json::to_vec(value)
             .map_err(|e| AppError::Internal(format!("serialise PCS engine state: {e}")))?,
     );
-    vta_keys::imported::store_secret(
-        &state.pcs_engine_ks,
-        &state.keys_ks,
-        &seed,
-        key,
-        key_type,
-        &bytes,
-    )
-    .await?;
+    state
+        .key_engine
+        .store_imported_secret_under(
+            &state.pcs_engine_ks,
+            &state.keys_ks,
+            seed_id,
+            key,
+            key_type,
+            &bytes,
+        )
+        .await?;
     Ok(())
 }
 

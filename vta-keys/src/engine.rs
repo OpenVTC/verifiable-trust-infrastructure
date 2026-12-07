@@ -129,6 +129,40 @@ impl KeyEngine {
         crate::imported::store_secret(imported_ks, keys_ks, &seed, key_id, key_type, secret).await
     }
 
+    /// An imported or sealed secret, decrypted under seed generation
+    /// `seed_id`'s KEK: the generation that sealed it, which a record keeps so
+    /// the secret still opens after a seed rotation.
+    ///
+    /// Returns that one secret, never the seed. Whether the caller may have it
+    /// is the operation's question, asked before this.
+    pub async fn imported_secret_under(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        key_id: &str,
+        key_type: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::imported::load_secret(imported_ks, keys_ks, &seed, key_id, key_type)
+            .await
+            .map(Zeroizing::new)
+    }
+
+    /// Wrap a secret under seed generation `seed_id`'s KEK and store it.
+    pub async fn store_imported_secret_under(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        key_id: &str,
+        key_type: &str,
+        secret: &[u8],
+    ) -> Result<(), AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::imported::store_secret(imported_ks, keys_ks, &seed, key_id, key_type, secret).await
+    }
+
     /// The public key (multibase) of a `key_type` key at `path`, from seed
     /// generation `seed_id`. The path is the caller's to have authorized; only
     /// the public key leaves the engine.

@@ -113,21 +113,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         "enclave boot, non-KMS fallback: applies a staged backup restore before anything reads the store",
     ),
-    (
-        "vta-external/src/store.rs",
-        2,
-        "external-account secrets: the seed feeds only the imported-secret KEK (HKDF, no BIP-32 path), wrapping on set and unwrapping for one presign or probe; gated by external-accounts-manage / a binding",
-    ),
-    (
-        "vta-service/src/operations/calendar_connectors/mod.rs",
-        1,
-        "calendar connectors: the seed feeds only the imported-secret KEK (HKDF, no BIP-32 path) that wraps and unwraps a connector's OAuth refresh token, pending PKCE grant or CalDAV password in external_secrets (excluded from backups, VTI-CAL-106); no caller names a path or key id; gated by standing in the connector's context",
-    ),
-    (
-        "vta-service/src/operations/pcs.rs",
-        2,
-        "PCS engine state: the seed feeds only the imported-secret KEK (HKDF, no BIP-32 path) that wraps and unwraps an engine's credentials, tokens and attestations; member keys come through key_custody::derive_pcs_member_seed; gated by pcs-vetter / pcs-applicant in the engine's context",
-    ),
 ];
 
 /// The raw primitives. `seed_store.get()` is matched by receiver name, which is
