@@ -3189,6 +3189,8 @@ mod tests {
             approve_scope: Default::default(),
             allowed_keys: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
             handoff: None,
             purposes: Default::default(),
         };

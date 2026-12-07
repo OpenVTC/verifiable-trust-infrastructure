@@ -73,10 +73,18 @@ pub fn handoff_into_ext(ext: Option<Value>, handoff: bool) -> Option<Value> {
 }
 
 /// Where an entry's room scope travels: the `ext` member `org.openvtc.rooms`,
-/// the room ids its subject may present or act in as the person.
+/// the rooms its subject may present or act in as the person.
 ///
-/// Absent is "every room"; an empty array is "no room", never a wildcard.
+/// Absent is "every room"; an empty array is "no room", never a wildcard. Each
+/// item is a room id, or an object `{ "roomId": "…", "until": "<RFC 3339>" }`
+/// naming when the entry's reach into that room ends. A VTA that renders an
+/// entry writes a room as a plain string unless it carries an end time, so an
+/// entry without end times reads exactly as it did before they existed.
 pub const ROOMS_EXT_MEMBER: &str = "org.openvtc.rooms";
+
+/// The rooms an entry names, each with the instant its reach into that room
+/// ends (`None`: no end of its own).
+pub type RoomScope = std::collections::BTreeMap<String, Option<DateTime<Utc>>>;
 
 /// What an `ext` object says about the entry's room scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,39 +93,89 @@ pub enum RoomsInExt {
     Absent,
     /// The member is `null`: clear the scope, so every room is allowed again.
     Clear,
-    /// The rooms named; an empty set allows no room.
-    Only(std::collections::BTreeSet<String>),
+    /// The rooms named, each with its end time if it has one; an empty map
+    /// allows no room.
+    Only(RoomScope),
 }
 
-/// Read a room scope out of an `ext` object. Anything but `null` or an array
-/// of strings is an error, never a guess: this member narrows what the subject
-/// may do, and a value read the wrong way would widen it.
-pub fn rooms_from_ext(ext: Option<&Value>) -> Result<RoomsInExt, String> {
-    match ext.and_then(|e| e.get(ROOMS_EXT_MEMBER)) {
-        None => Ok(RoomsInExt::Absent),
-        Some(Value::Null) => Ok(RoomsInExt::Clear),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("`{ROOMS_EXT_MEMBER}` must contain room ids, found {v}"))
-            })
-            .collect::<Result<_, _>>()
-            .map(RoomsInExt::Only),
-        Some(v) => Err(format!(
-            "`{ROOMS_EXT_MEMBER}` must be an array of room ids or null, found {v}"
-        )),
+impl RoomsInExt {
+    /// The room ids [`RoomsInExt::Only`] names, without their end times.
+    pub fn room_ids(&self) -> Option<std::collections::BTreeSet<String>> {
+        match self {
+            Self::Only(rooms) => Some(rooms.keys().cloned().collect()),
+            Self::Absent | Self::Clear => None,
+        }
     }
 }
 
+/// One item of the room list in its object form.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RoomItem {
+    room_id: String,
+    #[serde(default)]
+    until: Option<DateTime<Utc>>,
+}
+
+/// Read a room scope out of an `ext` object. Each item is a room id or an
+/// object `{ "roomId", "until"? }`; anything else, an object with a member this
+/// build does not know, or one room named twice with different end times is an
+/// error, never a guess: this member narrows what the subject may do, and a
+/// value read the wrong way would widen it.
+pub fn rooms_from_ext(ext: Option<&Value>) -> Result<RoomsInExt, String> {
+    let items = match ext.and_then(|e| e.get(ROOMS_EXT_MEMBER)) {
+        None => return Ok(RoomsInExt::Absent),
+        Some(Value::Null) => return Ok(RoomsInExt::Clear),
+        Some(Value::Array(items)) => items,
+        Some(v) => {
+            return Err(format!(
+                "`{ROOMS_EXT_MEMBER}` must be an array of room ids or null, found {v}"
+            ));
+        }
+    };
+    let mut rooms = RoomScope::new();
+    for v in items {
+        let (room_id, until) = match v {
+            Value::String(s) => (s.clone(), None),
+            Value::Object(_) => {
+                let item: RoomItem = serde_json::from_value(v.clone()).map_err(|e| {
+                    format!(
+                        "`{ROOMS_EXT_MEMBER}` items are a room id or \
+                         {{\"roomId\", \"until\"}}, found {v}: {e}"
+                    )
+                })?;
+                (item.room_id, item.until)
+            }
+            _ => {
+                return Err(format!(
+                    "`{ROOMS_EXT_MEMBER}` must contain room ids, found {v}"
+                ));
+            }
+        };
+        if room_id.is_empty() {
+            return Err(format!(
+                "`{ROOMS_EXT_MEMBER}` must contain room ids, found {v}"
+            ));
+        }
+        match rooms.get(&room_id) {
+            Some(held) if *held != until => {
+                return Err(format!(
+                    "`{ROOMS_EXT_MEMBER}` names `{room_id}` twice with different end times"
+                ));
+            }
+            _ => {
+                rooms.insert(room_id, until);
+            }
+        }
+    }
+    Ok(RoomsInExt::Only(rooms))
+}
+
 /// Put a room scope into an `ext` object, preserving anything else already
-/// there. `None` (every room) says nothing.
-pub fn rooms_into_ext(
-    ext: Option<Value>,
-    rooms: Option<&std::collections::BTreeSet<String>>,
-) -> Option<Value> {
+/// there. `None` (every room) says nothing. A room without an end time is
+/// written as its id, one with an end time as `{ "roomId", "until" }`, so an
+/// entry with no end times renders exactly as before they existed.
+pub fn rooms_into_ext(ext: Option<Value>, rooms: Option<&RoomScope>) -> Option<Value> {
     let Some(rooms) = rooms else {
         return ext;
     };
@@ -127,7 +185,64 @@ pub fn rooms_into_ext(
     };
     base.insert(
         ROOMS_EXT_MEMBER.to_string(),
-        Value::Array(rooms.iter().map(|r| Value::String(r.clone())).collect()),
+        Value::Array(
+            rooms
+                .iter()
+                .map(|(room, until)| match until {
+                    None => Value::String(room.clone()),
+                    Some(t) => serde_json::json!({
+                        "roomId": room,
+                        "until": t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    }),
+                })
+                .collect(),
+        ),
+    );
+    Some(Value::Object(base))
+}
+
+/// Where an entry's cap on the lifetime of the room presentations minted for
+/// it travels: the `ext` member `org.openvtc.presentation-lifetime-secs`, a whole
+/// number of seconds. It can only shorten the VTA's own lifetime for a
+/// presentation leaf (four hours), never lengthen it.
+///
+/// It sits beside [`ROOMS_EXT_MEMBER`] rather than inside it because it
+/// bounds every leaf the entry is minted, whether or not the entry names
+/// rooms, and because the room list stays a list an older reader can parse
+/// whenever no room carries an end time.
+pub const PRESENTATION_LIFETIME_EXT_MEMBER: &str = "org.openvtc.presentation-lifetime-secs";
+
+/// Read a presentation lifetime cap out of an `ext` object: `None` when the
+/// member is absent (leave what is stored alone), `Some(None)` when it is
+/// `null` (clear the cap), `Some(Some(secs))` to set it. Anything but `null` or
+/// a positive whole number is an error.
+pub fn presentation_lifetime_from_ext(ext: Option<&Value>) -> Result<Option<Option<u64>>, String> {
+    match ext.and_then(|e| e.get(PRESENTATION_LIFETIME_EXT_MEMBER)) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_u64() {
+            Some(secs) if secs > 0 => Ok(Some(Some(secs))),
+            _ => Err(format!(
+                "`{PRESENTATION_LIFETIME_EXT_MEMBER}` must be a positive whole number of \
+                 seconds or null, found {v}"
+            )),
+        },
+    }
+}
+
+/// Put a presentation lifetime cap into an `ext` object, preserving anything
+/// else already there. `None` (no cap) says nothing.
+pub fn presentation_lifetime_into_ext(ext: Option<Value>, secs: Option<u64>) -> Option<Value> {
+    let Some(secs) = secs else {
+        return ext;
+    };
+    let mut base = match ext {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    base.insert(
+        PRESENTATION_LIFETIME_EXT_MEMBER.to_string(),
+        Value::from(secs),
     );
     Some(Value::Object(base))
 }
@@ -553,5 +668,121 @@ mod tests {
         assert!(v.get("stepUp").is_some(), "{v}");
         assert!(v.get("allowed_contexts").is_none(), "{v}");
         assert!(v.get("did").is_none(), "subject, not did: {v}");
+    }
+
+    fn rooms(v: Value) -> Result<RoomsInExt, String> {
+        rooms_from_ext(Some(&serde_json::json!({ ROOMS_EXT_MEMBER: v })))
+    }
+
+    #[test]
+    fn rooms_from_ext_reads_strings_objects_and_both() {
+        let t: DateTime<Utc> = "2026-12-14T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            rooms(serde_json::json!(["did:key:zA"])).unwrap(),
+            RoomsInExt::Only([("did:key:zA".to_string(), None)].into())
+        );
+        assert_eq!(
+            rooms(serde_json::json!([{ "roomId": "did:key:zB", "until": "2026-12-14T00:00:00Z" }]))
+                .unwrap(),
+            RoomsInExt::Only([("did:key:zB".to_string(), Some(t))].into())
+        );
+        let both = rooms(serde_json::json!([
+            "did:key:zA",
+            { "roomId": "did:key:zB", "until": "2026-12-14T00:00:00Z" },
+            { "roomId": "did:key:zC" },
+        ]))
+        .unwrap();
+        assert_eq!(
+            both,
+            RoomsInExt::Only(
+                [
+                    ("did:key:zA".to_string(), None),
+                    ("did:key:zB".to_string(), Some(t)),
+                    ("did:key:zC".to_string(), None),
+                ]
+                .into()
+            )
+        );
+        assert_eq!(
+            rooms(serde_json::json!([])).unwrap(),
+            RoomsInExt::Only(RoomScope::new())
+        );
+        assert_eq!(rooms(Value::Null).unwrap(), RoomsInExt::Clear);
+        assert_eq!(rooms_from_ext(None).unwrap(), RoomsInExt::Absent);
+    }
+
+    #[test]
+    fn rooms_from_ext_refuses_what_it_cannot_read_safely() {
+        for bad in [
+            serde_json::json!("did:key:zA"),
+            serde_json::json!([1]),
+            serde_json::json!([""]),
+            serde_json::json!([{ "roomId": "" }]),
+            serde_json::json!([{ "until": "2026-12-14T00:00:00Z" }]),
+            serde_json::json!([{ "roomId": "did:key:zA", "until": "tomorrow" }]),
+            // A member this build does not know (a later floor, say) is refused,
+            // not dropped: it would narrow, and dropping it would widen.
+            serde_json::json!([{ "roomId": "did:key:zA", "floor": "2026-12-01T00:00:00Z" }]),
+            serde_json::json!([
+                "did:key:zA",
+                { "roomId": "did:key:zA", "until": "2026-12-14T00:00:00Z" }
+            ]),
+        ] {
+            assert!(rooms(bad.clone()).is_err(), "{bad} must be refused");
+        }
+        // The same room twice, the same way, is one room.
+        assert_eq!(
+            rooms(serde_json::json!(["did:key:zA", { "roomId": "did:key:zA" }])).unwrap(),
+            RoomsInExt::Only([("did:key:zA".to_string(), None)].into())
+        );
+    }
+
+    #[test]
+    fn rooms_into_ext_writes_strings_unless_a_room_has_an_end_time() {
+        let plain: RoomScope = [("did:key:zA".to_string(), None)].into();
+        assert_eq!(
+            rooms_into_ext(None, Some(&plain)).unwrap(),
+            serde_json::json!({ ROOMS_EXT_MEMBER: ["did:key:zA"] })
+        );
+        let t: DateTime<Utc> = "2026-12-14T00:00:00Z".parse().unwrap();
+        let mixed: RoomScope = [
+            ("did:key:zA".to_string(), None),
+            ("did:key:zB".to_string(), Some(t)),
+        ]
+        .into();
+        let ext = rooms_into_ext(None, Some(&mixed)).unwrap();
+        assert_eq!(
+            ext,
+            serde_json::json!({ ROOMS_EXT_MEMBER: [
+                "did:key:zA",
+                { "roomId": "did:key:zB", "until": "2026-12-14T00:00:00Z" },
+            ] })
+        );
+        assert_eq!(rooms_from_ext(Some(&ext)).unwrap(), RoomsInExt::Only(mixed));
+        assert_eq!(rooms_into_ext(None, None), None);
+    }
+
+    #[test]
+    fn presentation_lifetime_reads_absent_null_and_seconds() {
+        let of = |v: Value| {
+            presentation_lifetime_from_ext(Some(
+                &serde_json::json!({ PRESENTATION_LIFETIME_EXT_MEMBER: v }),
+            ))
+        };
+        assert_eq!(presentation_lifetime_from_ext(None).unwrap(), None);
+        assert_eq!(of(Value::Null).unwrap(), Some(None));
+        assert_eq!(of(serde_json::json!(3600)).unwrap(), Some(Some(3600)));
+        for bad in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("3600"),
+        ] {
+            assert!(of(bad.clone()).is_err(), "{bad} must be refused");
+        }
+        assert_eq!(
+            presentation_lifetime_into_ext(None, Some(3600)).unwrap(),
+            serde_json::json!({ PRESENTATION_LIFETIME_EXT_MEMBER: 3600 })
+        );
     }
 }

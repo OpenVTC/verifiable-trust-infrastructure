@@ -993,8 +993,9 @@ have become the credential hand-off it exists to replace:
 - **A presentation made out to somebody else** — the leaf grants to the DID the
   *transport* authenticated, never one named in the payload. Minted for A, it is
   worthless to B.
-- **A long-lived leaf** — the lifetime is a constant (4 hours), not a request
-  parameter.
+- **A long-lived leaf** — the lifetime is at most a constant (4 hours), not a
+  request parameter; the agent's ACL entry can only shorten it (a lifetime cap,
+  a room's end time: *Rooms* below).
 - **Somebody else's standing** — the credentials narrowed are those the room
   issued to a persona the caller may act as (§5), and the leaf is signed as that
   persona. A caller acting in one context never presents a credential whose
@@ -1035,6 +1036,62 @@ the list with `permissionDenied`, and `rooms/keys/list` leaves such rooms out. A
 granter whose own entry is limited can only grant a subset of its rooms
 (VTI-ACL-053). The member is still a persona: limit an agent to one persona by
 its contexts, and to some of that persona's rooms with this list.
+
+**An end time for a room.** An item of the list may be an object instead of a
+room id, naming when the entry's reach into that room ends:
+
+```jsonc
+// acl/grant/0.3, acl/update/0.3: ext["org.openvtc.rooms"]
+[
+  "did:webvh:…:room-a",                                          // no end
+  { "roomId": "did:webvh:…:room-b", "until": "2026-12-14T00:00:00Z" }
+]
+```
+
+`pnm acl rooms <agent-did> --rooms <ids> --until 2026-12-14T00:00:00Z` (or a
+duration from now, `--until 7d`) writes it for every room named.
+
+- From `until` on, the room is out of scope, exactly as if it were not listed:
+  every task the list gates refuses it with `permissionDenied`, mentions
+  included. An end time is the end of the offer of that room to the agent, not
+  of a narrower grant inside it.
+- Before it, a leaf `rooms/keys/present` mints for that room expires no later
+  than `until`. A host refuses an expired chain, so the end binds the read itself,
+  not only the next mint, and holds while the owner's devices are offline.
+- The subset rule covers it: a granter whose own entry ends room A at T cannot
+  write a later end, or none, for A on another entry (VTI-ACL-053).
+- An object with a member other than `roomId` and `until`, an `until` that is not
+  an RFC 3339 time, or a room named twice with different end times is refused
+  with `malformedRequest`; nothing is stored.
+- Replacing the list replaces the end times: a room the new list names as a
+  plain id has no end time afterwards.
+
+**A cap on each leaf's lifetime.** `ext["org.openvtc.presentation-lifetime-secs"]`
+on the entry caps every leaf minted for it, in seconds, from 60 up to the VTA's
+own four hours; `null` on an update clears it. `pnm acl rooms <agent-did>
+--leaf-lifetime 1h` sets it (`--leaf-lifetime-none` clears it). A leaf's
+`validUntil` is the earliest of four hours, the cap and the room's end time.
+Withdrawing access (narrowing the list, removing the entry) stops new leaves at
+once, but a leaf already issued lives until its `validUntil`: an hour's cap for
+an agent makes a withdrawal bind within the hour with no host change. It sits
+beside the room list rather than inside it because it bounds every leaf,
+whether or not the entry names rooms. The subset rule covers it too: a granter
+whose own leaves are capped cannot write a longer cap, or none.
+
+Each `rooms.keys.present` audit row's detail records the leaf's `validUntil`, and
+the room's end time (`roomUntil`) and the cap (`lifetimeCapSecs`) where the entry
+has them.
+
+**Reading entries back, and older versions.** `acl/show` and `acl/list` render
+a room as its plain id unless it has an end time, and the cap only when one is
+set, so an entry without them reads exactly as before. Writing either fails
+safe on an older VTA only for the end time: an object in the list is refused
+there with `malformedRequest` and nothing is stored, so a client that sees the
+refusal writes the plain list. An older VTA ignores the cap member, so read the
+entry back (`pnm acl get`) to confirm it holds. Reading does not fail safe: an
+SDK (`rooms_from_ext`) or `pnm` from before end times errors on an entry whose
+list holds an object, so update clients that read entries before writing end
+times.
 
 ### Purposes: what an agent may use what it opens for
 

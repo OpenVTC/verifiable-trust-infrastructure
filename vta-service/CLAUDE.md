@@ -1165,8 +1165,19 @@ When adding a flow, add it here and a line to the root index.
   `permissionDenied`. Bounded by the granter's own list (VTI-ACL-053,
   `validate_within_caller`). A new path that resolves a persona for a room must
   go through one of these.
+- **End times and the leaf cap**: a list item may be `{ "roomId", "until" }`
+  (`AclEntry::presentation_room_until`, epoch seconds, keys always listed rooms);
+  from `until` on the room is out of scope (`may_present_in_at`). The entry's
+  `presentation_lifetime_secs` (`ext["org.openvtc.presentation-lifetime-secs"]`,
+  60 ..= `PRESENTATION_LIFETIME`) caps every leaf. `room_oracle::present_as`
+  sets the leaf's `validUntil` to the earliest of the three (`leaf_expiry`, read
+  from the stored entry) and refuses a passed end; the `rooms.keys.present` audit
+  detail records them. Both are bounded by the granter's own (VTI-ACL-053).
+  Render a room as a plain string unless it has an end time, so entries without
+  one read as before.
 - **Code**: `vti-common/src/acl/mod.rs`, `vta-service/src/operations/{acl,acl_v0_3,room_member,room_oracle}.rs`,
-  `vta_sdk::protocols::acl_management::entry::{rooms_from_ext, rooms_into_ext}`,
+  `vta_sdk::protocols::acl_management::entry::{rooms_from_ext, rooms_into_ext,
+  presentation_lifetime_from_ext}`,
   `vta-cli-common/src/commands/acl.rs` (`cmd_acl_rooms`).
 - **Docs**: `docs/02-vta/data-rooms.md` (§7, *Rooms*).
 

@@ -85,7 +85,10 @@ pub(super) async fn handle_present(
     // Audited because it is consequential: a presentation was minted on the principal's
     // behalf, and "which agent obtained what standing in which room, and when" is the
     // sentence an incident review needs. The room is the resource; the agent is the actor.
-    if let Err(e) = audit::record(
+    // The detail records the leaf's `validUntil` and the entry's limits that applied to it
+    // (its end time for this room, its lifetime cap), so a review can tell a leaf the entry
+    // shortened from one it did not.
+    if let Err(e) = audit::record_with_detail(
         &state.audit_sink,
         "rooms.keys.present",
         &auth.did,
@@ -93,6 +96,7 @@ pub(super) async fn handle_present(
         "success",
         Some(TRANSPORT_TRUST_TASK),
         None,
+        Some(&minted.audit_detail()),
     )
     .await
     {

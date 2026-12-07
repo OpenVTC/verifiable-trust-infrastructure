@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -1045,6 +1045,23 @@ pub struct AclEntry {
     /// on the wire as `ext["org.openvtc.rooms"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_rooms: Option<BTreeSet<String>>,
+    /// When this entry's reach into a room in [`Self::presentation_rooms`] ends,
+    /// as Unix-epoch seconds, for the rooms that have an end. At and after it
+    /// the room is out of scope, as if it were not listed; before it, a
+    /// presentation leaf minted for the room expires no later than it. Keys are
+    /// always rooms in [`Self::presentation_rooms`]; a room with no key has no
+    /// end. Carried on the wire as `{ "roomId", "until" }` items of
+    /// `ext["org.openvtc.rooms"]`. Rows written before this field existed read
+    /// as "no end time".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presentation_room_until: BTreeMap<String, u64>,
+    /// A cap, in seconds, on the lifetime of each room presentation leaf
+    /// minted for this entry. It only ever shortens the VTA's own leaf
+    /// lifetime, so a withdrawal (a narrowed room list, a removed entry) binds
+    /// an already issued leaf sooner. `None` = no cap of its own. Carried on
+    /// the wire as `ext["org.openvtc.presentation-lifetime-secs"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_lifetime_secs: Option<u64>,
 }
 
 /// A granter's one-time hand-off decision, recorded on the entry it marks
@@ -1110,17 +1127,37 @@ impl AclEntry {
             handoff: None,
             purposes: PurposeScope::Any,
             presentation_rooms: None,
+            presentation_room_until: BTreeMap::new(),
+            presentation_lifetime_secs: None,
         }
     }
 
-    /// Whether this entry may present or act in `room_id` as the person.
+    /// Whether this entry may present or act in `room_id` as the person, now.
     /// `None` = every room; `Some(set)` = only the rooms named, so an empty set
-    /// is no room at all.
+    /// is no room at all; a named room whose end time has passed is out of
+    /// scope, like one not named.
     pub fn may_present_in(&self, room_id: &str) -> bool {
+        self.may_present_in_at(room_id, crate::auth::session::now_epoch())
+    }
+
+    /// [`Self::may_present_in`] at `now` (Unix-epoch seconds). The end time is
+    /// exclusive: at `until` the room is already out of scope.
+    pub fn may_present_in_at(&self, room_id: &str, now: u64) -> bool {
         match &self.presentation_rooms {
             None => true,
-            Some(rooms) => rooms.contains(room_id),
+            Some(rooms) => {
+                rooms.contains(room_id)
+                    && self
+                        .presentation_room_until
+                        .get(room_id)
+                        .is_none_or(|until| now < *until)
+            }
         }
+    }
+
+    /// When this entry's reach into `room_id` ends, if it has an end time.
+    pub fn presentation_room_until(&self, room_id: &str) -> Option<u64> {
+        self.presentation_room_until.get(room_id).copied()
     }
 
     /// Set the purposes (VTI-ACL-100). Defaults to `any`.
@@ -2200,6 +2237,44 @@ mod tests {
         ours.sort();
         sdk.sort();
         assert_eq!(ours, sdk, "the additive set drifted from vta_sdk's copy");
+    }
+
+    #[test]
+    fn may_present_in_ends_a_room_at_its_end_time() {
+        let mut e = AclEntry::new("did:key:zAgent", Role::Application, "did:key:zAdmin");
+        e.presentation_rooms =
+            Some(["did:key:zRoomA".to_string(), "did:key:zRoomB".to_string()].into());
+        e.presentation_room_until = [("did:key:zRoomA".to_string(), 1_000)].into();
+        assert!(e.may_present_in_at("did:key:zRoomA", 999), "before the end");
+        assert!(
+            !e.may_present_in_at("did:key:zRoomA", 1_000),
+            "at the end: out of scope"
+        );
+        assert!(
+            !e.may_present_in_at("did:key:zRoomA", 5_000),
+            "after the end"
+        );
+        assert!(
+            e.may_present_in_at("did:key:zRoomB", 5_000),
+            "no end time: no end"
+        );
+        assert!(!e.may_present_in_at("did:key:zRoomC", 0), "not listed");
+        assert_eq!(e.presentation_room_until("did:key:zRoomA"), Some(1_000));
+        assert_eq!(e.presentation_room_until("did:key:zRoomB"), None);
+        // The wall-clock form agrees: an end in 1970 has long passed.
+        assert!(!e.may_present_in("did:key:zRoomA"));
+        assert!(e.may_present_in("did:key:zRoomB"));
+    }
+
+    #[test]
+    fn stored_rows_without_end_times_or_a_cap_read_unchanged() {
+        let e = AclEntry::new("did:key:zAgent", Role::Application, "did:key:zAdmin");
+        let v = serde_json::to_value(&e).unwrap();
+        assert!(v.get("presentation_room_until").is_none(), "{v}");
+        assert!(v.get("presentation_lifetime_secs").is_none(), "{v}");
+        let back: AclEntry = serde_json::from_value(v).unwrap();
+        assert!(back.presentation_room_until.is_empty());
+        assert_eq!(back.presentation_lifetime_secs, None);
     }
 
     use super::*;

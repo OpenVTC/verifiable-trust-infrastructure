@@ -81,6 +81,16 @@ pub struct UpdateAclParams {
     /// room**. It is read from the stored entry on every room task, so a
     /// narrowing binds the next request.
     pub presentation_rooms: Option<Option<std::collections::BTreeSet<String>>>,
+    /// The end times of the rooms in a [`Self::presentation_rooms`] replacement
+    /// (`{ "roomId", "until" }` items, Unix-epoch seconds). Read only when that
+    /// replacement is `Some(Some(_))`, and replaced with it: a room the
+    /// replacement names without an end has none afterwards.
+    pub presentation_room_until: std::collections::BTreeMap<String, u64>,
+    /// Replace the entry's presentation lifetime cap
+    /// (`ext["org.openvtc.presentation-lifetime-secs"]`). `None` leaves it;
+    /// `Some(None)` clears it; `Some(Some(secs))` sets it, within
+    /// [`validate_presentation_lifetime`]'s bounds.
+    pub presentation_lifetime_secs: Option<Option<u64>>,
     /// Replace the entry's purposes wholesale (`acl/update/0.3` `purposes`).
     /// `None` leaves them unchanged. A replacement is bounded by the caller's
     /// own purposes (VTI-ACL-107); one that narrows is a privilege reduction,
@@ -105,8 +115,56 @@ impl UpdateAclParams {
             capabilities: None,
             allowed_keys: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
             purposes: None,
         }
+    }
+}
+
+/// Refuse end times for rooms the room list does not name: an end time is a
+/// property of a listed room, and one stored for an unlisted room (or for an
+/// entry with no list, which reaches every room) would read as a limit that
+/// limits nothing.
+fn validate_room_until(
+    rooms: Option<&std::collections::BTreeSet<String>>,
+    until: &std::collections::BTreeMap<String, u64>,
+) -> Result<(), AppError> {
+    let stray: Vec<&String> = until
+        .keys()
+        .filter(|r| !rooms.is_some_and(|rooms| rooms.contains(*r)))
+        .collect();
+    if stray.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Validation(format!(
+            "end times for rooms {stray:?} that the entry's room list does not name"
+        )))
+    }
+}
+
+/// The shortest presentation lifetime cap an entry may carry, in seconds. A
+/// leaf has to live long enough to be used; anything shorter is far more
+/// likely a unit mistake (milliseconds, minutes) than a real choice.
+pub const MIN_PRESENTATION_LIFETIME_SECS: u64 = 60;
+
+/// Refuse a presentation lifetime cap outside
+/// [`MIN_PRESENTATION_LIFETIME_SECS`] ..= the VTA's own leaf lifetime
+/// ([`PRESENTATION_LIFETIME`](crate::operations::room_oracle::PRESENTATION_LIFETIME)).
+/// The cap only shortens: a value above the VTA's lifetime is refused rather
+/// than clamped, so nobody reads a cap back that was never applied.
+pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError> {
+    let Some(secs) = secs else {
+        return Ok(());
+    };
+    let max = crate::operations::room_oracle::PRESENTATION_LIFETIME.num_seconds() as u64;
+    if (MIN_PRESENTATION_LIFETIME_SECS..=max).contains(&secs) {
+        Ok(())
+    } else {
+        Err(AppError::Validation(format!(
+            "a presentation lifetime cap is {MIN_PRESENTATION_LIFETIME_SECS} to {max} seconds; \
+             it can only shorten the VTA's own leaf lifetime, found {secs}"
+        )))
     }
 }
 
@@ -468,7 +526,51 @@ fn validate_within_caller(
                         "rooms {outside:?} are outside your own room scope (VTI-ACL-053)"
                     )));
                 }
+                // A room's end time narrows like the entry's expiry: where the
+                // caller's reach into a room ends, the entry it writes ends
+                // there too, or sooner (VTI-ACL-053).
+                for room in theirs {
+                    let Some(mine) = caller.presentation_room_until(room) else {
+                        continue;
+                    };
+                    match target.presentation_room_until(room) {
+                        None => {
+                            return Err(AppError::Forbidden(format!(
+                                "your entry's reach into room `{room}` ends at {mine}, so you \
+                                 cannot write one with no end there — give it an end time no \
+                                 later than yours (VTI-ACL-053)"
+                            )));
+                        }
+                        Some(theirs) if theirs > mine => {
+                            return Err(AppError::Forbidden(format!(
+                                "this entry's reach into room `{room}` would end at {theirs}, \
+                                 after your own ({mine}) (VTI-ACL-053)"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
+        }
+    }
+
+    // The leaf lifetime cap narrows the same way: a caller whose leaves live
+    // at most C cannot write an entry whose leaves outlive C.
+    if let Some(mine) = caller.presentation_lifetime_secs {
+        match target.presentation_lifetime_secs {
+            None => {
+                return Err(AppError::Forbidden(format!(
+                    "your entry caps its presentations at {mine}s, so you cannot write one with \
+                     no cap — give it a cap no longer than yours (VTI-ACL-053)"
+                )));
+            }
+            Some(theirs) if theirs > mine => {
+                return Err(AppError::Forbidden(format!(
+                    "this entry's presentation cap ({theirs}s) would be longer than your own \
+                     ({mine}s) (VTI-ACL-053)"
+                )));
+            }
+            Some(_) => {}
         }
     }
 
@@ -922,6 +1024,13 @@ pub struct CreateAclParams {
     /// The rooms the entry may present in as the person
     /// ([`AclEntry::presentation_rooms`]). `None` = every room; `Some(∅)` = none.
     pub presentation_rooms: Option<std::collections::BTreeSet<String>>,
+    /// End times (Unix-epoch seconds) of rooms in [`Self::presentation_rooms`]
+    /// ([`AclEntry::presentation_room_until`]). A key naming a room outside the
+    /// list is refused.
+    pub presentation_room_until: std::collections::BTreeMap<String, u64>,
+    /// Cap on each presentation leaf's lifetime, in seconds
+    /// ([`AclEntry::presentation_lifetime_secs`]).
+    pub presentation_lifetime_secs: Option<u64>,
     /// Capability narrowing, applied at creation so the entry is never briefly
     /// wider than intended. Empty = whatever the role implies; a name the role
     /// does not carry is refused, never dropped ([`capabilities_beyond_role`]).
@@ -954,6 +1063,8 @@ pub async fn create_acl(
         approve_scope,
         allowed_keys,
         presentation_rooms,
+        presentation_room_until,
+        presentation_lifetime_secs,
         capabilities,
         handoff,
         purposes,
@@ -967,6 +1078,8 @@ pub async fn create_acl(
     // `sign_payload` gate 4), so granting it needs no privilege check beyond
     // the ones above — only a shape check.
     validate_allowed_keys(allowed_keys.as_ref())?;
+    validate_room_until(presentation_rooms.as_ref(), &presentation_room_until)?;
+    validate_presentation_lifetime(presentation_lifetime_secs)?;
     // Same rule the update path applies, for the same reason: a narrowing that
     // named something the role never had would be silently dropped, and the
     // operator would believe the entry held less than it does.
@@ -1007,6 +1120,8 @@ pub async fn create_acl(
         .with_purposes(purposes);
     let entry = AclEntry {
         presentation_rooms,
+        presentation_room_until,
+        presentation_lifetime_secs,
         ..entry
     };
 
@@ -1294,7 +1409,14 @@ async fn update_acl(
     if let Some(replacement) = params.presentation_rooms {
         // Replacement, as for the key filter. `Some(None)` clears it (every room
         // again); `Some(∅)` is no room at all, never a wildcard.
+        validate_room_until(replacement.as_ref(), &params.presentation_room_until)?;
         entry.presentation_rooms = replacement;
+        entry.presentation_room_until = params.presentation_room_until;
+    }
+
+    if let Some(cap) = params.presentation_lifetime_secs {
+        validate_presentation_lifetime(cap)?;
+        entry.presentation_lifetime_secs = cap;
     }
 
     if let Some(scope) = params.approve_scope {
@@ -1817,6 +1939,89 @@ pub async fn update_from_params(
 mod tests {
     use super::*;
     use crate::acl::ContextDirection;
+
+    /// VTI-ACL-053 over a room's end time and the leaf lifetime cap: where the
+    /// caller's reach into a room ends at T, an entry it writes ends there at T
+    /// or sooner, never later and never without an end; where the caller's
+    /// leaves are capped, the entry's are capped no longer.
+    #[test]
+    fn vti_acl_053_bounds_room_end_times_and_the_lifetime_cap_by_the_callers() {
+        let auth = crate::test_support::super_admin_claims();
+        let entry = |rooms: &[(&str, Option<u64>)], cap: Option<u64>| {
+            let mut e = AclEntry::new("did:key:zSubject", Role::Application, "did:key:zCaller");
+            e.presentation_rooms = Some(rooms.iter().map(|(r, _)| r.to_string()).collect());
+            e.presentation_room_until = rooms
+                .iter()
+                .filter_map(|(r, t)| t.map(|t| (r.to_string(), t)))
+                .collect();
+            e.presentation_lifetime_secs = cap;
+            e
+        };
+        let caller = AclEntry {
+            role: Role::Admin,
+            ..entry(&[("did:key:zA", Some(1_000)), ("did:key:zB", None)], None)
+        };
+        let ok = |target: &AclEntry| validate_within_caller(&auth, &caller, target).is_ok();
+
+        assert!(
+            ok(&entry(&[("did:key:zA", Some(1_000))], None)),
+            "the same end"
+        );
+        assert!(
+            ok(&entry(&[("did:key:zA", Some(999))], None)),
+            "an earlier end"
+        );
+        assert!(
+            !ok(&entry(&[("did:key:zA", Some(1_001))], None)),
+            "a later end"
+        );
+        assert!(!ok(&entry(&[("did:key:zA", None)], None)), "no end at all");
+        assert!(
+            ok(&entry(&[("did:key:zB", None)], None)),
+            "a room the caller holds without end"
+        );
+        assert!(
+            ok(&entry(&[("did:key:zB", Some(5))], None)),
+            "an end where the caller has none"
+        );
+
+        let capped = AclEntry {
+            presentation_lifetime_secs: Some(3_600),
+            ..caller.clone()
+        };
+        let ok = |target: &AclEntry| validate_within_caller(&auth, &capped, target).is_ok();
+        assert!(
+            ok(&entry(&[("did:key:zB", None)], Some(3_600))),
+            "the same cap"
+        );
+        assert!(
+            ok(&entry(&[("did:key:zB", None)], Some(600))),
+            "a shorter cap"
+        );
+        assert!(
+            !ok(&entry(&[("did:key:zB", None)], Some(7_200))),
+            "a longer cap"
+        );
+        assert!(!ok(&entry(&[("did:key:zB", None)], None)), "no cap at all");
+    }
+
+    #[test]
+    fn a_presentation_lifetime_cap_only_shortens() {
+        assert!(validate_presentation_lifetime(None).is_ok());
+        assert!(validate_presentation_lifetime(Some(60)).is_ok());
+        assert!(validate_presentation_lifetime(Some(3_600)).is_ok());
+        assert!(validate_presentation_lifetime(Some(14_400)).is_ok());
+        assert!(validate_presentation_lifetime(Some(14_401)).is_err());
+        assert!(validate_presentation_lifetime(Some(59)).is_err());
+        assert!(validate_room_until(None, &[("did:key:zA".to_string(), 1)].into()).is_err());
+        assert!(
+            validate_room_until(
+                Some(&["did:key:zB".to_string()].into()),
+                &[("did:key:zA".to_string(), 1)].into()
+            )
+            .is_err()
+        );
+    }
     use crate::acl::{AclEntry, entry_has_capability, store_acl_entry};
     use crate::store::Store;
     use vti_common::config::StoreConfig;
@@ -2472,6 +2677,8 @@ mod tests {
             capabilities: caps,
             purposes: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
         };
 
         let narrowed = update_acl(
@@ -2560,6 +2767,8 @@ mod tests {
                 capabilities: Some(vec![Capability::RoomPresent]),
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -2600,6 +2809,8 @@ mod tests {
             capabilities: None,
             purposes: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
         };
 
         // Narrow: All -> a single context, without touching the entry.
@@ -2694,6 +2905,8 @@ mod tests {
             capabilities: None,
             purposes: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
         };
         let stored_filter = |acl_ks: &KeyspaceHandle| {
             let acl_ks = acl_ks.clone();
@@ -2818,6 +3031,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -2845,6 +3060,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -2891,6 +3108,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -2921,6 +3140,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -2961,6 +3182,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -3005,6 +3228,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -3046,6 +3271,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -3200,6 +3427,8 @@ mod tests {
                 reason: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -3442,6 +3671,8 @@ mod tests {
                 capabilities: None,
                 purposes: None,
                 presentation_rooms: None,
+                presentation_room_until: Default::default(),
+                presentation_lifetime_secs: None,
             },
             "test",
         )
@@ -3488,6 +3719,8 @@ mod tests {
             allowed_keys: None,
             purposes: None,
             presentation_rooms: None,
+            presentation_room_until: Default::default(),
+            presentation_lifetime_secs: None,
         }
     }
 
