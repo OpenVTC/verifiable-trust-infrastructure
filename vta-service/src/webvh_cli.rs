@@ -407,6 +407,17 @@ fn render_did_deletion_plan(
             println!("      {id}");
         }
     }
+    if !plan.unreadable_credential_rows.is_empty() {
+        // VTI-B077: rows the deletion cannot read cannot be revoked by it.
+        println!(
+            "  - SKIP {} issued-credential row(s) it cannot read; any issued to this DID will \
+             NOT be revoked. Inspect them first:",
+            plan.unreadable_credential_rows.len()
+        );
+        for row in &plan.unreadable_credential_rows {
+            println!("      {row}");
+        }
+    }
     if local_only {
         println!("  - delete its keys and its local record");
         println!("  - LEAVE its published log on the hosting server, where it may still resolve");

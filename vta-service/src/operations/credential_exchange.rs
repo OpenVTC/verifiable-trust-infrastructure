@@ -691,6 +691,72 @@ async fn present_single(
 /// `jwk_thumbprint`, `response_uri`) exist only in an OID4VP exchange. A transcript built from
 /// invented values would produce a signature no verifier can reconstruct — and,
 /// worse, one that *looks* like holder binding.
+/// The OID4VP 1.0 client-identifier prefix naming a verifier by its DID.
+const DID_CLIENT_ID_PREFIX: &str = "decentralized_identifier:";
+
+/// Longest `client_id` accepted into a session transcript.
+const MAX_CLIENT_ID_LEN: usize = 2048;
+
+/// Check the OID4VP session a query carries before anything is signed over it
+/// (VTI-B070, VTI-B071).
+///
+/// Every member is signed into the mdoc `DeviceAuth` transcript, and all of
+/// them come from the requesting party. So:
+///
+/// - `response_uri` must be an absolute `https` URL. OpenID4VP sends the
+///   response there, and nothing else is a place a verifier receives one.
+/// - `jwk_thumbprint`, when present, must be base64url of a 32-byte SHA-256
+///   thumbprint (RFC 7638). A malformed one used to fail only when the mdoc was
+///   presented, after any other credential in the same `vp_token` had already
+///   been consented to.
+/// - A `client_id` naming a verifier by DID (`decentralized_identifier:`) must
+///   name the verifier asking. Otherwise a verifier could have the holder's
+///   device key sign a transcript bound to another verifier's session and
+///   relay it there. Other prefixes (`x509_hash:`, `x509_san_dns:`) name a
+///   certificate this agent cannot check, so only their shape is checked.
+fn validate_oid4vp_session(session: &Oid4vpSession, verifier_did: &str) -> Result<(), AppError> {
+    let client_id = session.client_id.as_str();
+    if client_id.is_empty()
+        || client_id.len() > MAX_CLIENT_ID_LEN
+        || client_id.chars().any(char::is_control)
+    {
+        return Err(AppError::Validation(
+            "oid4vp_session.client_id is empty, too long or has control characters".into(),
+        ));
+    }
+    if let Some(did) = client_id.strip_prefix(DID_CLIENT_ID_PREFIX)
+        && did != verifier_did
+    {
+        return Err(AppError::Validation(
+            "oid4vp_session.client_id names a DID other than the verifier's".into(),
+        ));
+    }
+
+    let https = url::Url::parse(&session.response_uri)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host().is_some());
+    if !https {
+        return Err(AppError::Validation(
+            "oid4vp_session.response_uri must be an absolute https URL".into(),
+        ));
+    }
+
+    if let Some(t) = &session.jwk_thumbprint
+        && !URL_SAFE_NO_PAD.decode(t).is_ok_and(|b| b.len() == 32)
+    {
+        return Err(AppError::Validation(
+            "oid4vp_session.jwk_thumbprint is not a base64url SHA-256 thumbprint".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether an mdoc match names at least one `[namespace, element]` path, the
+/// only shape an mdoc disclosure can take.
+fn mdoc_paths_presentable(paths: &[Vec<String>]) -> bool {
+    paths.iter().any(|p| p.len() == 2)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn present_mdoc(
     stored: &StoredCredential,
@@ -787,6 +853,29 @@ async fn present_matched_set(
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
     now: DateTime<Utc>,
 ) -> Result<PresentBody, AppError> {
+    // Everything the requesting party supplied that the mdoc path signs over
+    // is checked here, before the loop mints any consent or signs anything:
+    // a request that cannot be answered whole is refused whole, up front,
+    // rather than partway through (VTI-B070, VTI-B071).
+    if let Some(session) = &query.oid4vp_session {
+        validate_oid4vp_session(session, verifier_did)?;
+    }
+    for m in matches {
+        let stored = vault::storage::get(vault, &m.credential_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::Internal(format!("matched credential `{}` is gone", m.credential_id))
+            })?;
+        if stored.format == CredentialFormat::MsoMdoc && !mdoc_paths_presentable(&m.disclosed_paths)
+        {
+            return Err(AppError::Validation(format!(
+                "credential query `{}` matched an mdoc but names no [namespace, element] claim \
+                 path to disclose",
+                m.credential_query_id
+            )));
+        }
+    }
+
     // Accumulate per credential-query id; collapse to a value (1) or array (>1).
     let mut grouped: std::collections::BTreeMap<String, Vec<Value>> =
         std::collections::BTreeMap::new();
@@ -1032,6 +1121,12 @@ pub async fn present_query(
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
     now: DateTime<Utc>,
 ) -> Result<PresentOutcome, AppError> {
+    // A malformed session is refused before anything is matched or deferred,
+    // so a pending record never carries one (VTI-B071).
+    if let Some(session) = &query.oid4vp_session {
+        validate_oid4vp_session(session, verifier_did)?;
+    }
+
     // No early return on an empty match: the same work runs, and the same
     // decision below is reached, whether or not anything is held.
     let mut matched = match_vault(vault, &query.dcql_query, query.oid4vp_session.as_ref()).await?;
@@ -3572,6 +3667,68 @@ mod tests {
         assert!(verifies(transcript("nonce-1", Some(thumbprint.to_vec()))));
         assert!(!verifies(transcript("nonce-1", None)));
         assert!(!verifies(transcript("nonce-2", Some(thumbprint.to_vec()))));
+    }
+
+    fn session(client_id: &str, response_uri: &str, thumbprint: Option<String>) -> Oid4vpSession {
+        Oid4vpSession {
+            client_id: client_id.into(),
+            response_uri: response_uri.into(),
+            jwk_thumbprint: thumbprint,
+        }
+    }
+
+    /// VTI-B071: what is signed into the mdoc transcript is checked first.
+    #[test]
+    fn an_oid4vp_session_is_validated_before_it_is_signed_over() {
+        let v = "did:example:verifier";
+        let ok = |s: &Oid4vpSession| validate_oid4vp_session(s, v).is_ok();
+        let thumb = Some(URL_SAFE_NO_PAD.encode([9u8; 32]));
+
+        assert!(ok(&session(
+            "x509_hash:abc",
+            "https://v.example/r",
+            thumb.clone()
+        )));
+        assert!(ok(&session("x509_hash:abc", "https://v.example/r", None)));
+        assert!(ok(&session(
+            "decentralized_identifier:did:example:verifier",
+            "https://v.example/r",
+            None
+        )));
+
+        // Another verifier's DID: the relay this check exists for.
+        assert!(!ok(&session(
+            "decentralized_identifier:did:example:someone-else",
+            "https://v.example/r",
+            None
+        )));
+        assert!(!ok(&session("", "https://v.example/r", None)));
+        assert!(!ok(&session("x509_hash:a\nb", "https://v.example/r", None)));
+        assert!(!ok(&session("x509_hash:abc", "http://v.example/r", None)));
+        assert!(!ok(&session("x509_hash:abc", "not a url", None)));
+        // VTI-B070: a bad thumbprint is refused up front, not mid-token.
+        assert!(!ok(&session(
+            "x509_hash:abc",
+            "https://v.example/r",
+            Some("not base64!".into())
+        )));
+        assert!(!ok(&session(
+            "x509_hash:abc",
+            "https://v.example/r",
+            Some(URL_SAFE_NO_PAD.encode([9u8; 16]))
+        )));
+    }
+
+    /// VTI-B070: an mdoc match with no `[namespace, element]` path is
+    /// recognised before anything is presented.
+    #[test]
+    fn an_mdoc_match_needs_a_namespace_element_path() {
+        assert!(mdoc_paths_presentable(&[vec![
+            "ns".to_string(),
+            "family_name".to_string()
+        ]]));
+        assert!(!mdoc_paths_presentable(&[]));
+        assert!(!mdoc_paths_presentable(&[vec!["family_name".to_string()]]));
     }
 
     /// DCQL addresses an mdoc claim as [namespace, elementIdentifier], not as a

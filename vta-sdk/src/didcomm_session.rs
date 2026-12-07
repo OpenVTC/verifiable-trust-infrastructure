@@ -1117,7 +1117,7 @@ impl DIDCommSession {
     /// session in this SDK registered one, so `shutdown()` stopped the deletion
     /// handler and left a reconnecting socket behind for the life of the
     /// process.
-    /// Provision this session's own allow-all mediator ACL over its **live**
+    /// Provision this session's own mediator ACL over its **live**
     /// socket, awaiting the result.
     ///
     /// The connect-time hook ([`crate::acl_setup::set_client_acl_on_connection`])

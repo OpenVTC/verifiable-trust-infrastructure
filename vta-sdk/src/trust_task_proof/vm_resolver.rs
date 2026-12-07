@@ -262,6 +262,15 @@ impl TrustTaskVmResolver {
 ///
 /// The document is derived from the identifier and its keys expanded, then the method is
 /// checked exactly as the network path checks one.
+/// The longest `did:peer` this verifier will parse (VTI-B065).
+///
+/// A `did:peer` is parsed inline, on routes reachable before the caller is
+/// anybody, by an upstream resolver whose cost in the identifier's length is
+/// not this crate's to promise. Bounded before parsing so that cost is bounded
+/// too. A `did:peer:2` carrying a few keys and a mediator service is well under
+/// 2 KiB; 8 KiB leaves room for any real one.
+const MAX_DID_PEER_LEN: usize = 8 * 1024;
+
 fn resolve_did_peer(
     vm: &str,
     base_did: &str,
@@ -269,6 +278,14 @@ fn resolve_did_peer(
 ) -> Result<ResolvedKey, DataIntegrityError> {
     use affinidi_did_common::DID;
     use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+
+    if base_did.len() > MAX_DID_PEER_LEN {
+        return Err(DataIntegrityError::Resolver(format!(
+            "the verificationMethod's did:peer is {} bytes, over the {MAX_DID_PEER_LEN}-byte \
+             limit",
+            base_did.len()
+        )));
+    }
 
     let did = DID::try_from(base_did).map_err(|e| {
         DataIntegrityError::Resolver(format!(
@@ -748,6 +765,17 @@ mod tests {
             expected.get_public_bytes(),
             "the resolved key must be the one the DID names"
         );
+    }
+
+    /// VTI-B065: an oversized `did:peer` is refused before it is parsed.
+    #[tokio::test]
+    async fn an_oversized_did_peer_is_refused_before_parsing() {
+        let did = format!("did:peer:2.Vz{}", "6".repeat(super::MAX_DID_PEER_LEN));
+        let err = TrustTaskVmResolver::did_key_only()
+            .resolve_vm_for_purpose(&format!("{did}#key-1"), ProofPurpose::AssertionMethod)
+            .await
+            .expect_err("an oversized did:peer must be refused");
+        assert!(err.to_string().contains("limit"), "{err}");
     }
 
     /// The refusal has to say *why* it refused, because "did not resolve" and

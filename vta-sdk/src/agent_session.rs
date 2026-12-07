@@ -403,12 +403,32 @@ impl AgentSession {
 /// TODO: drop the `already_registered` arm once every VTA this SDK talks to is
 /// on a build that emits the re-cased code — i.e. one release after the
 /// service-side change ships.
+///
+/// Matched on the **code**, never on the message text (VTI-B052): a refusal
+/// whose message merely quotes the code (a different reject echoing it, or a
+/// peer-supplied string) is a refusal, and treating it as enrolled let the
+/// agent carry on as though the registration it was refused had happened.
 fn is_already_registered(e: &VtaError) -> bool {
-    if matches!(e, VtaError::Conflict(_)) {
-        return true;
+    match e {
+        VtaError::Conflict(_) => true,
+        VtaError::Rejected { code, .. } | VtaError::DidcommRemote { code, .. } => {
+            is_already_registered_code(code)
+        }
+        // The untyped DIDComm reject (`trust task rejected: {reason}`), whose
+        // reason leads with the code. Only that leading token is read.
+        VtaError::Protocol(msg) => msg
+            .strip_prefix("trust task rejected: ")
+            .and_then(|reason| reason.split_whitespace().next())
+            .is_some_and(is_already_registered_code),
+        _ => false,
     }
-    let msg = e.to_string();
-    msg.contains("alreadyRegistered") || msg.contains("already_registered")
+}
+
+fn is_already_registered_code(code: &str) -> bool {
+    matches!(
+        code,
+        "device/register:alreadyRegistered" | "device/register:already_registered"
+    )
 }
 
 /// `device/register/0.2` spells `serviceKind` values in camelCase
@@ -564,6 +584,31 @@ mod tests {
         assert!(!is_already_registered(&VtaError::Protocol(
             "something else".into()
         )));
+        assert!(is_already_registered(&VtaError::Rejected {
+            code: "device/register:alreadyRegistered".into(),
+            message: "a DeviceBinding already exists".into(),
+            details: None,
+        }));
+    }
+
+    /// VTI-B052: a refusal that only *mentions* the code is still a refusal.
+    #[test]
+    fn a_refusal_quoting_the_code_is_not_enrolment() {
+        assert!(!is_already_registered(&VtaError::Rejected {
+            code: "device/register:forbidden".into(),
+            message: "not alreadyRegistered: this caller may not register".into(),
+            details: None,
+        }));
+        assert!(!is_already_registered(&VtaError::Protocol(
+            "trust task rejected: taskFailed — peer said device/register:alreadyRegistered".into()
+        )));
+        assert!(!is_already_registered(&VtaError::Forbidden(
+            "already_registered elsewhere".into()
+        )));
+        assert!(!is_already_registered(&VtaError::DidcommRemote {
+            code: "e.p.msg.unauthorized".into(),
+            comment: "alreadyRegistered".into(),
+        }));
     }
 
     /// The property that makes the deploy order safe, pinned as a test rather

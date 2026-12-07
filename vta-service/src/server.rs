@@ -2333,6 +2333,15 @@ fn run_storage_thread(
     rt.block_on(async {
         info!("storage thread started");
 
+        // Repair any persona projection a crash left behind its pool write
+        // (VTI-B050). Once, before the sweep loop; a consistent store
+        // rewrites nothing.
+        match persona.reconcile_projections().await {
+            Ok(n) if n > 0 => warn!(repaired = n, "persona projections were stale; repaired"),
+            Ok(_) => {}
+            Err(e) => warn!("persona projection reconcile error: {e}"),
+        }
+
         if has_auth {
             let interval = Duration::from_secs(auth_config.session_cleanup_interval);
             let mut timer = tokio::time::interval(interval);
@@ -4101,7 +4110,7 @@ impl MessagingConnect {
             })
             .await;
 
-        // Set the VTA's own allow-all ACL on the mediator (keyed on the VTA DID,
+        // Set the VTA's own account ACL on the mediator (keyed on the VTA DID,
         // so it authorises both DIDComm and TSP on the shared socket). Only when
         // `setup_acl` is set (mediators in ExplicitAllow mode).
         if messaging_config.setup_acl {

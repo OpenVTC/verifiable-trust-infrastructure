@@ -1638,7 +1638,11 @@ async fn rotate_key_over_client(
 
             match opened {
                 Ok(()) => debug!(%new_did, "opened the rotated DID's mediator account"),
-                Err(e) => tracing::debug!(
+                // Warn, not debug (VTI-B063): until the account opens, the
+                // new DID's forwarded replies are dropped, and against a
+                // mediator whose default forbids self-management it never
+                // opens. The operator has to be able to see that.
+                Err(e) => tracing::warn!(
                     %new_did, error = %e,
                     "could not open the rotated DID's mediator account (non-fatal — it opens \
                      on the next DIDComm connect)"
@@ -1663,7 +1667,7 @@ async fn rotate_key_over_client(
                     %new_did,
                     "sent the rotated DID's account/update over TSP (delivery not confirmed)"
                 ),
-                Err(e) => tracing::debug!(
+                Err(e) => tracing::warn!(
                     %new_did, error = %e,
                     "could not send the rotated DID's account/update over TSP (non-fatal)"
                 ),

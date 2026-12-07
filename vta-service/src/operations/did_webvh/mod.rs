@@ -2472,6 +2472,13 @@ pub struct DidDeletionPlan {
     /// proceed is deciding about *these*, and a number cannot be checked
     /// against what they expected.
     pub credentials_to_revoke: Vec<String>,
+    /// Storage keys of issued-credential rows this build cannot decode.
+    ///
+    /// Any of them may have been issued to this DID, and the deletion cannot
+    /// revoke what it cannot read. Named so the operator can inspect them
+    /// before proceeding, rather than finding out from a log line afterwards
+    /// (VTI-B077).
+    pub unreadable_credential_rows: Vec<String>,
     /// How many live sessions would be ended.
     pub sessions_to_revoke: usize,
     /// Whether an ACL entry names this DID, and would go with it.
@@ -2484,7 +2491,10 @@ impl DidDeletionPlan {
     /// nothing else touches does not need a ceremony.
     #[must_use]
     pub fn touches_anything_else(&self) -> bool {
-        !self.credentials_to_revoke.is_empty() || self.sessions_to_revoke > 0 || self.has_acl_entry
+        !self.credentials_to_revoke.is_empty()
+            || !self.unreadable_credential_rows.is_empty()
+            || self.sessions_to_revoke > 0
+            || self.has_acl_entry
     }
 }
 
@@ -2529,12 +2539,31 @@ pub async fn plan_did_deletion_with(
             .await?
             .is_some();
     }
+    let unreadable_credential_rows =
+        unreadable_credential_rows(cascade.issued_credentials_ks).await?;
     Ok(DidDeletionPlan {
         blockers,
         credentials_to_revoke,
+        unreadable_credential_rows,
         sessions_to_revoke,
         has_acl_entry,
     })
+}
+
+/// Storage keys of the issued-credential rows that do not decode. Whose they
+/// are cannot be read, so the plan names them all (VTI-B077).
+async fn unreadable_credential_rows(
+    issued_credentials_ks: &KeyspaceHandle,
+) -> Result<Vec<String>, AppError> {
+    use crate::operations::credentials::IssuedCredentialRecord;
+
+    Ok(issued_credentials_ks
+        .prefix_iter_raw(b"cred:".to_vec())
+        .await?
+        .into_iter()
+        .filter(|(_, raw)| serde_json::from_slice::<IssuedCredentialRecord>(raw).is_err())
+        .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
+        .collect())
 }
 
 /// Every name a log is known by here: its did:webvh DID, and the did:scid DID
@@ -2713,6 +2742,7 @@ async fn revoke_credentials_for_did(
         // it for the operator to look at.
         let Ok(mut record) = serde_json::from_slice::<IssuedCredentialRecord>(&raw) else {
             tracing::warn!(
+                row = %String::from_utf8_lossy(&key),
                 "unparseable issued-credential record skipped during DID deletion; \
                  it may name the deleted DID and will not have been revoked"
             );
@@ -3164,6 +3194,33 @@ mod delete_cascade_tests {
             .await
             .unwrap();
         assert_eq!(revoked, planned.len());
+    }
+
+    /// VTI-B077: a row that cannot be decoded is named by the plan, not
+    /// silently left out of it, and its presence makes the plan prompt.
+    #[tokio::test]
+    async fn the_plan_names_issued_credential_rows_it_cannot_read() {
+        let (ks, _dir) = credential_ks();
+        seed(&ks, "a", "did:key:zGone", None).await;
+        ks.insert_raw(b"cred:corrupt".to_vec(), b"not json".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            unreadable_credential_rows(&ks).await.unwrap(),
+            vec!["cred:corrupt".to_string()]
+        );
+        assert_eq!(
+            credentials_issued_to(&ks, "did:key:zGone").await.unwrap(),
+            vec!["a".to_string()]
+        );
+        assert!(
+            DidDeletionPlan {
+                unreadable_credential_rows: vec!["cred:corrupt".into()],
+                ..Default::default()
+            }
+            .touches_anything_else()
+        );
     }
 
     /// A DID nothing else touches needs no ceremony — the prompt is for

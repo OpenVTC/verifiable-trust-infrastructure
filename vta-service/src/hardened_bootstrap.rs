@@ -461,6 +461,69 @@ pub async fn load_boot_secrets(
     Ok(HardenedBootSecrets { storage_key })
 }
 
+/// Delete every stored JWT signing-key row, current and legacy, and record
+/// the rotation in the audit log; returns the rows removed (none when there
+/// was nothing to rotate, and then nothing is audited).
+///
+/// Behind `vta hardened rotate-jwt`. Removing the key invalidates every
+/// session at the next boot, so it is a write of authority and gets a
+/// break-glass audit row like the other offline CLI writes (VTI-B068).
+/// Before this it reported only to stderr, and nothing showed when the key
+/// was rotated. If the row cannot be written, the removed rows are put back
+/// and the command fails, so the rotation never lands without its record.
+///
+/// The caller persists the store.
+pub async fn clear_jwt_signing_key(
+    cs: &crate::cli_store::CliStore,
+) -> Result<Vec<&'static str>, Box<dyn std::error::Error>> {
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    // Legacy rows, if this VTA has not yet booted since the key moved.
+    let bootstrap_ks = cs.keyspace(crate::keyspaces::BOOTSTRAP)?;
+
+    let rows: [(&vti_common::store::KeyspaceHandle, &str, &'static str); 3] = [
+        (&keys_ks, HARDENED_JWT_KEY, "keys/hardened:jwt_key"),
+        // Cleared too, so rotating never leaves a stale row that the next
+        // boot would "carry over" as if it were the current key.
+        (
+            &bootstrap_ks,
+            LEGACY_JWT_CT_KEY,
+            "bootstrap/hardened:jwt_ciphertext (legacy)",
+        ),
+        (
+            &bootstrap_ks,
+            LEGACY_JWT_FINGERPRINT_KEY,
+            "bootstrap/hardened:jwt_fingerprint (legacy)",
+        ),
+    ];
+
+    let mut taken: Vec<(vti_common::store::KeyspaceHandle, &'static str, Vec<u8>)> = Vec::new();
+    let mut removed = Vec::new();
+    for (ks, key, label) in rows {
+        if let Some(value) = ks.get_raw(key).await? {
+            ks.remove(key).await?;
+            taken.push((ks.clone(), key, value));
+            removed.push(label);
+        }
+    }
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+
+    cs.audit_or_undo(
+        "hardened.jwt.rotate",
+        &removed.join(", "),
+        None,
+        || async move {
+            for (ks, key, value) in taken {
+                ks.insert_raw(key, value).await?;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod seed_backend_tests {
     use super::*;
@@ -511,6 +574,55 @@ mod seed_backend_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VTI-B068: rotating the JWT key removes every key row and leaves a
+    /// break-glass row in the audit chain; with nothing stored it does nothing.
+    #[tokio::test]
+    async fn rotating_the_jwt_key_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let cs = crate::cli_store::CliStore::from_store(store, None).unwrap();
+
+        assert!(clear_jwt_signing_key(&cs).await.unwrap().is_empty());
+        let audit_ks = cs.keyspace(crate::keyspaces::AUDIT).unwrap();
+        assert!(audit_ks.prefix_iter_raw("log:").await.unwrap().is_empty());
+
+        let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+        let bootstrap_ks = cs.keyspace(crate::keyspaces::BOOTSTRAP).unwrap();
+        keys_ks
+            .insert_raw(HARDENED_JWT_KEY, vec![1u8; 32])
+            .await
+            .unwrap();
+        bootstrap_ks
+            .insert_raw(LEGACY_JWT_FINGERPRINT_KEY, vec![2u8; 32])
+            .await
+            .unwrap();
+
+        let removed = clear_jwt_signing_key(&cs).await.unwrap();
+        assert_eq!(removed.len(), 2, "{removed:?}");
+        assert!(keys_ks.get_raw(HARDENED_JWT_KEY).await.unwrap().is_none());
+        assert!(
+            bootstrap_ks
+                .get_raw(LEGACY_JWT_FINGERPRINT_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let text: String = audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect();
+        assert!(text.contains("hardened.jwt.rotate"), "{text}");
+        assert!(text.contains(crate::cli_store::BREAK_GLASS_ACTOR), "{text}");
+    }
 
     /// Derivation is deterministic: same inputs → same output.
     #[test]
