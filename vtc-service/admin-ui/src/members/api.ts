@@ -6,6 +6,7 @@
 // share an origin, and keeping their clients apart is what keeps one from
 // ever sending the other's credentials (`crate::member_portal`).
 
+import type { Schemas } from "@/lib/wire-types";
 import { guardPreviewRequest, isThemePreview } from "@/lib/theme-preview";
 import { previewMemberResponse } from "./preview";
 
@@ -131,11 +132,10 @@ export interface MemberMe {
   };
 }
 
-export interface MemberPasskey {
-  credentialId: string;
-  label?: string | null;
-  registeredAt: string;
-}
+/** One of `GET /v1/member/passkeys`: the generated `MemberPortalPasskey`
+ *  (`attestation` absent for a passkey registered before it was recorded,
+ *  `meetsRequirement` absent when the community requires nothing). */
+export type MemberPasskey = Schemas["MemberPortalPasskey"];
 
 /** This VTC's own DID, which the wallet's SIOP `id_token` is addressed to. */
 export async function vtcDid(): Promise<string> {

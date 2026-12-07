@@ -92,7 +92,7 @@ pub struct ListResponse {
     /// meets it now). See [`crate::webauthn::attestation_ext_with`]. Absent
     /// when there is neither.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<crate::passkey_attestation::PasskeyListingExt>)]
     pub ext: Option<Value>,
 }
 

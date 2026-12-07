@@ -542,6 +542,21 @@ use crate::server::AppState;
         auth::SessionView,
         crate::auth::admin_passkeys::ListResponse,
         crate::auth::admin_passkeys::RegisteredCredential,
+        // A passkey's attestation record, as the listings carry it (the
+        // console's admin-list and member-portal views read it too).
+        crate::passkey_attestation::PasskeyListingExt,
+        crate::passkey_attestation::PasskeyListingWebauthnExt,
+        crate::passkey_attestation::PasskeyRequirementStatus,
+        crate::passkey_attestation::PasskeyRequirementRole,
+        crate::passkey_attestation::PasskeyRequirementLevel,
+        // The member portal's passkey listing (`GET /v1/member/passkeys`).
+        crate::routes::member_portal::MemberPasskey,
+        crate::routes::member_portal::ListedMemberPasskey,
+        crate::passkey_attestation::PasskeyAttestation,
+        crate::passkey_attestation::PasskeyAttestationTrust,
+        crate::passkey_attestation::PasskeyAttestationReason,
+        crate::passkey_attestation::PasskeyAttestationType,
+        crate::passkey_attestation::PasskeyAttestationTrustSource,
         crate::auth::admin_passkeys::RegisterStartResponse,
         crate::auth::admin_passkeys::RegisterFinishResponse,
         crate::auth::admin_passkeys::RevokeStartResponse,

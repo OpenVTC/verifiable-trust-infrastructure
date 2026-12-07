@@ -43,8 +43,27 @@ const SAMPLE_ME: Omit<MemberMe, "community"> = {
 };
 
 const SAMPLE_PASSKEYS: MemberPasskey[] = [
-  { credentialId: "preview-laptop", label: "Laptop", registeredAt: "2026-02-03T10:00:00Z" },
-  { credentialId: "preview-phone", label: "Phone", registeredAt: "2026-05-21T18:45:00Z" },
+  {
+    credentialId: "preview-laptop",
+    label: "Laptop",
+    registeredAt: "2026-02-03T10:00:00Z",
+    attestation: {
+      trust: "verified",
+      format: "packed",
+      type: "basicOrAttCa",
+      aaguid: "cb69481e-8ff7-4039-93ec-0a2729a154a8",
+      description: "YubiKey 5 Series",
+      certificationStatus: "FIDO_CERTIFIED_L1",
+      trustSource: "fidoMds",
+      evaluatedAt: 1_780_000_000,
+    },
+  },
+  {
+    credentialId: "preview-phone",
+    label: "Phone",
+    registeredAt: "2026-05-21T18:45:00Z",
+    attestation: { trust: "none", format: "none", type: "none", evaluatedAt: 1_780_000_000 },
+  },
 ];
 
 function json(body: unknown, status = 200): Response {

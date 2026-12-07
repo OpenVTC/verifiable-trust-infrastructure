@@ -410,8 +410,11 @@ struct PasskeyMeta {
     passkeys: Vec<MemberPasskey>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A member's portal passkey: the stored row, as `GET /v1/member/passkeys`
+/// lists it (with [`ListedMemberPasskey`]).
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = MemberPortalPasskeyRow)]
 pub struct MemberPasskey {
     pub credential_id: String,
     pub label: Option<String>,
@@ -501,12 +504,17 @@ pub async fn list_passkeys(
 /// A member's passkey as `GET /v1/member/passkeys` lists it: the stored
 /// [`MemberPasskey`] and, when its registration recorded one, what was
 /// established about its attestation.
-#[derive(Debug, Serialize)]
+///
+/// A component of the OpenAPI document although the route is outside it, so
+/// the member portal reads its passkeys with a generated type.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[schema(as = MemberPortalPasskey)]
 pub struct ListedMemberPasskey {
     #[serde(flatten)]
     pub passkey: MemberPasskey,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<crate::passkey_attestation::PasskeyAttestation>)]
     pub attestation: Option<vti_passkey::AttestationInfo>,
     /// Whether it meets `[webauthn.attestation.require] member` now; absent
     /// when nothing is required. A passkey that does not cannot sign in.
