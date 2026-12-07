@@ -40,7 +40,7 @@ use vtc_service::install::{
 };
 use vtc_service::test_support::TestVtc;
 
-use crate::common::webauthn_harness::SoftEd25519Authenticator;
+use crate::common::webauthn_harness::{AttestationCa, SoftEd25519Authenticator};
 
 const RP_ORIGIN: &str = "https://vtc.example.com";
 const START_TASK: &str = "https://trusttasks.org/spec/vtc/install/claim/passkey/start/0.1";
@@ -63,6 +63,15 @@ struct Fixture {
 }
 
 async fn build_fixture(public_url: Option<&str>, with_install_signer: bool) -> Fixture {
+    build_fixture_with(public_url, with_install_signer, None).await
+}
+
+/// [`build_fixture`]; with `ca`, the relying party trusts `ca`'s root.
+async fn build_fixture_with(
+    public_url: Option<&str>,
+    with_install_signer: bool,
+    ca: Option<&AttestationCa>,
+) -> Fixture {
     // 64 bytes of test entropy mirror what production loads from the secret
     // store (32 Ed25519 + 32 X25519); HKDF only cares about length. The
     // same signer is injected into the AppState so tokens minted here verify.
@@ -86,6 +95,9 @@ async fn build_fixture(public_url: Option<&str>, with_install_signer: bool) -> F
     }
     if let Some(sig) = &install_signer {
         builder = builder.with_install_signer(sig.clone());
+    }
+    if let Some(ca) = ca {
+        builder = builder.with_attestation_trust(ca.trust_store());
     }
     let vtc = builder.build().await;
 
@@ -1056,4 +1068,88 @@ async fn an_install_passkey_under_a_taken_credential_id_is_refused() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Set `[webauthn.attestation.require] admin` on the running service.
+async fn require_admin(fix: &Fixture, level: vti_passkey::AttestationRequirement) {
+    fix._vtc
+        .state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = level;
+}
+
+/// The install claim under `[webauthn.attestation.require] admin`: it asks
+/// for direct attestation, refuses a passkey that does not meet the
+/// requirement (`bindingInvalid`, the token left for a qualifying key), and
+/// installs with one that does.
+#[tokio::test]
+async fn the_install_claim_enforces_the_admin_attestation_requirement() {
+    let ca = AttestationCa::new("Corporate");
+    let fix = build_fixture_with(Some(RP_ORIGIN), true, Some(&ca)).await;
+    require_admin(&fix, vti_passkey::AttestationRequirement::Configured).await;
+    let (token, jti) = mint_token_and_record(&fix, 600).await;
+
+    // An unattested passkey: refused.
+    let (status, payload) = post_json(&fix, START_TASK, json!({ "installToken": token })).await;
+    assert_eq!(status, StatusCode::OK, "start: {payload}");
+    assert_eq!(payload["options"]["publicKey"]["attestation"], "direct");
+    let ccr = parse_ccr(&payload);
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let (register_cred, _) = authenticator.register(&ccr, RP_ORIGIN);
+    let assertion = authenticator.install_assertion(&payload, &register_cred, RP_ORIGIN);
+    let (status, reply) = post_json(
+        &fix,
+        FINISH_TASK,
+        json!({
+            "installToken": token,
+            "registrationId": payload["registrationId"],
+            "webauthnResponse": register_cred,
+            "webauthnAssertion": assertion,
+        }),
+    )
+    .await;
+    assert_eq!(status, REJECTED, "{reply}");
+    assert_eq!(
+        tt_error_code(&reply),
+        Some(FINISH_ERR_BINDING_INVALID),
+        "{reply}"
+    );
+    assert!(
+        reply.to_string().contains(
+            "does not meet the attestation requirement for administrator passkeys (configured)"
+        ),
+        "{reply}"
+    );
+    assert!(
+        !matches!(
+            fix.install_store.get_token(&jti).await.unwrap(),
+            Some(InstallTokenState::Consumed { .. })
+        ),
+        "the token is not consumed"
+    );
+
+    // A passkey attested under the configured root: installs.
+    let (status, payload) = post_json(&fix, START_TASK, json!({ "installToken": token })).await;
+    assert_eq!(status, StatusCode::OK, "restart: {payload}");
+    let ccr = parse_ccr(&payload);
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let (register_cred, _) = authenticator.register_packed(&ccr, RP_ORIGIN, &ca);
+    let assertion = authenticator.install_assertion(&payload, &register_cred, RP_ORIGIN);
+    let (status, doc) = post_doc(
+        &fix,
+        FINISH_TASK,
+        json!({
+            "installToken": token,
+            "registrationId": payload["registrationId"],
+            "webauthnResponse": register_cred,
+            "webauthnAssertion": assertion,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "finish: {doc}");
 }

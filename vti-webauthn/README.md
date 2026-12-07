@@ -95,8 +95,9 @@ still authenticates.
 Attestation: a registration asks for the conveyance its host chooses
 (`start_registration_with_attestation`, `AttestationConveyance`; `none` by
 default), and whatever statement arrives is checked per WebAuthn L3 §8 and
-recorded on the credential (`Passkey::attestation_info`). It is **recorded,
-never required**:
+recorded on the credential (`Passkey::attestation_info`). The relying party
+**records it and never refuses a registration for its provenance** (a host
+may: see *Requirements* below):
 
 - **Cryptographically invalid statements are refused** — a bad signature, a
   certificate key that is not the credential's, a certificate AAGUID that is
@@ -142,6 +143,17 @@ and RSA-PSS certificate signatures are not accepted; chains are at most five
 certificates, each at most 8 KiB, checked for validity at the time of
 registration, basic constraints, path length, key usage and unknown critical
 extensions. Revocation (CRLs) is not checked.
+
+Requirements: `check_requirement` tests a stored record against an
+`AttestationRequirement` — `any`, `attested` (verified to a metadata or
+configured root), `configured` (a configured root only) or `certified`
+(verified through metadata, FIDO-certified at a `CertificationFloor` or
+above) — and re-checks its AAGUID against the metadata the store holds now
+(`AttestationTrustStore::recheck`): a compromise reported since fails every
+level, and for `certified` the current certification status replaces the
+recorded one. With no current metadata (disabled, not loaded, stale, no
+entry, no AAGUID) the stored record decides. No record meets anything above
+`any`. The hosts enforce it (`vti-passkey`, the VTA, the VTC).
 
 Records keep the legacy `attestation` member exactly as before and add a
 `fido_attestation` member, so they still load in an earlier release (which

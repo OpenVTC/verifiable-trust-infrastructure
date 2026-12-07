@@ -846,6 +846,31 @@ pub async fn passkey_login_finish(
     }
     store_passkey_user(&state.passkey_ks, &user).await?;
 
+    // `[webauthn.attestation.require] admin`: the console passkey that
+    // answered must meet it now — for a login and a console step-up alike —
+    // re-checked against the FIDO metadata held, so a model revoked since it
+    // registered stops signing in. Checked after the counter is persisted
+    // (the assertion did verify) and before anything is minted or elevated.
+    let used = user
+        .credentials
+        .iter()
+        .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id_hex)
+        .ok_or_else(failed)?;
+    let door = if step_up.is_some() {
+        "stepUp"
+    } else {
+        "signIn"
+    };
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Admin,
+        used,
+        &user.did,
+        door,
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
+
     // Step-up: elevate the session the ceremony was started for. No new
     // session, no new tokens — the caller's existing ones stay valid and gain
     // the freshness the elevation window records (spec 0.2: `tokens` is absent

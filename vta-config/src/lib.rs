@@ -19,6 +19,7 @@ pub mod builtin_oauth_clients;
 pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
 pub mod webauthn_attestation;
+pub mod webauthn_require;
 pub use tenant_overlay::{
     TenantCollectionOverlay, TenantConfigOverlay, TenantKmsOverlay, TenantMessagingOverlay,
     TenantOverlayError,
@@ -827,6 +828,10 @@ pub struct WebauthnConfig {
     /// trusted root, still enrols, whatever was asked for. A statement that
     /// is cryptographically invalid is refused whatever is configured here.
     pub attestation: WebauthnAttestationConfig,
+    /// `[webauthn.require]`: the attestation a passkey verification method
+    /// must establish to sign in (passkey login, the step-up `webauthn`
+    /// gate), by the signer's ACL role. See [`webauthn_require`].
+    pub require: webauthn_require::PasskeyRequirements,
 }
 
 impl WebauthnConfig {

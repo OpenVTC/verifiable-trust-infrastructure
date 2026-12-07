@@ -238,14 +238,16 @@ in every room it owns, sets them for its administrators.
 - **At creation**: `vtc/rooms/community/create/0.6` takes `recordMembers`, written into the
   profile with the label and description (step 5), echoed in the answer, and audited with
   the create. Absent is none, as before: a profile never lists them by default. The
-  console's **Replies and reactions** box starts ticked for a new room, and sends
-  `kind`, `inReplyTo` and `writtenAt` — the administrator's explicit choice.
+  console's **Replies and reactions** and **Members' names** boxes both start ticked for
+  a new room, and send `kind`, `inReplyTo`, `writtenAt` and `memberProfile` — the
+  administrator's explicit choice. Either box alone still sends `kind`, which both need.
 - **Changing them**: `vtc/rooms/community/update/0.5` takes `recordMembers` (the whole set)
   or `removeRecordMembers: true`, never both. Either is a change that re-writes the
   profile; the set compares as a set, so the same members in another order change
   nothing. Neither given, whatever the profile lists — a curator's set included — is
-  carried over by every write. The console sends them only when the box changed, keeping
-  any other member a curator listed (`editedAt`, …).
+  carried over by every write. The console sends them only when a box changed, keeping
+  any other member a curator listed (`editedAt`, …), and keeping `kind` while the other
+  box still needs it.
 - **Reading them**: `vtc/rooms/community/get/0.6` carries `recordMembers` as the profile
   listed them at the community's **last write** (`written_record_members` on
   `room-profile:<room>`). A set an update asked for that no write has carried yet is
@@ -258,6 +260,13 @@ in every room it owns, sets them for its administrators.
   profile — its name and description — once it lists them. The console says so beside
   the box, and turning it off stops new replies and reactions by the room's next epoch;
   those already written stay.
+
+**Members' names.** A member's name in a room is a record of kind `memberProfile`
+written by that member ([data rooms](../02-vta/data-rooms.md), *Names*), so the room's
+profile must list both `kind` and `memberProfile`. Without them a client that follows the
+profile writes no name, and every member shows by the end of their DID ("Member …").
+The console's **Members' names** box (help text: *Let members' display names show in this
+room*) adds or removes `memberProfile`; a name is the member's own claim, never checked.
 
 `create/0.5`, `update/0.4` and `get/0.5` are still served and leave the record members as
 they are.
@@ -276,15 +285,16 @@ no REST route.
   it (`?tag=`), and so does clicking a room's tag. When `[rooms.community]` is absent the
   tab says so and shows the section to add, from the list's
   `ext["org.openvtc"].communityRooms`.
-- **New community room**: label, an optional description and tags, *Watch signals* (after a short random wait, the default, or at once — saying what that gives up), *Replies and reactions* (ticked by default), tier (`attributed` by default; `open`; `private` is
+- **New community room**: label, an optional description and tags, *Watch signals* (after a short random wait, the default, or at once — saying what that gives up), *Replies and reactions* and *Members' names* (both ticked by default), tier (`attributed` by default; `open`; `private` is
   shown but not offered — it is not served for community rooms yet and the shipped
   `rooms` policy refuses it), history (`chained` / `fromJoin`), retention days,
   storage location (listed only to a holder of `vtc.rooms.admin`; otherwise the
   default), and a reason.
 - **A room's page** (`/admin/rooms/community/<room DID>`): titled with its label, its
   description as the page's lead; its facts — description, tags, and who last changed
-  the details and when, its watch signals and whether members may reply and react — and
-  **Edit details** (label, description, tags, watch signals, replies and reactions and a reason;
+  the details and when, its watch signals, whether members may reply and react and
+  whether their names show — and **Edit details** (label, description, tags, watch
+  signals, replies and reactions, members' names and a reason;
   only what differs is sent, an emptied description is removed, emptied tags cleared, and
   no passkey is asked for); and its members
   filtered by offered / admitted / removed. **Add a member** takes the member's DID,

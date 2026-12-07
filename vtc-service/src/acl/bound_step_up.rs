@@ -1167,6 +1167,32 @@ pub async fn approve(
         );
         return Err(ApproveError::AssertionInvalid("credentialNotAccepted"));
     }
+    // `[webauthn.attestation.require]`: a step-up passkey must meet
+    // `step_up`, a console passkey `admin` — re-checked now, so a model
+    // revoked since it registered stops approving. Decided before the counter
+    // is written back, which moves `user`.
+    let role = if step_up {
+        crate::config::PasskeyRole::StepUp
+    } else {
+        crate::config::PasskeyRole::Admin
+    };
+    let meets = match user
+        .credentials
+        .iter()
+        .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id_hex)
+    {
+        Some(used) => {
+            crate::webauthn::passkey_meets_requirement(
+                state,
+                role,
+                used,
+                &pending.admin_did,
+                "boundStepUp",
+            )
+            .await
+        }
+        None => Err(String::new()),
+    };
     // WebAuthn's replay defence is the signature counter, so persist it.
     if step_up {
         crate::step_up_passkey::record_use(&state.step_up_passkeys_ks, user, &result).await?;
@@ -1175,6 +1201,9 @@ pub async fn approve(
             cred.update_credential(&result);
         }
         store_passkey_user(&state.passkey_ks, &user).await?;
+    }
+    if meets.is_err() {
+        return Err(ApproveError::AssertionInvalid("credentialNotAccepted"));
     }
 
     let expires_at = now_epoch().saturating_add(MARK_TTL_SECS);
@@ -1438,25 +1467,42 @@ pub(crate) async fn verify_assertion_over_challenge(
     let cred_id_hex = hex::encode(<_ as AsRef<[u8]>>::as_ref(result.cred_id()));
     // The signature counter is WebAuthn's replay defence: persist it, on
     // whichever store the credential lives in.
-    if let Ok(Some(mut user)) = get_passkey_user_by_cred(&state.passkey_ks, &cred_id_hex).await
+    let used = |user: &vti_passkey::store::PasskeyUser| {
+        user.credentials
+            .iter()
+            .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id_hex)
+            .cloned()
+    };
+    // `[webauthn.attestation.require]`: `admin` for a console passkey,
+    // `step_up` for a step-up passkey, re-checked now.
+    let (role, passkey) = if let Ok(Some(mut user)) =
+        get_passkey_user_by_cred(&state.passkey_ks, &cred_id_hex).await
         && user.did == did
     {
+        let passkey = used(&user);
         for cred in &mut user.credentials {
             cred.update_credential(&result);
         }
         store_passkey_user(&state.passkey_ks, &user)
             .await
             .map_err(|_| "internal")?;
+        (crate::config::PasskeyRole::Admin, passkey)
     } else if let Ok(Some(user)) =
         get_passkey_user_by_cred(&state.step_up_passkeys_ks, &cred_id_hex).await
         && user.did == did
     {
+        let passkey = used(&user);
         crate::step_up_passkey::record_use(&state.step_up_passkeys_ks, user, &result)
             .await
             .map_err(|_| "internal")?;
+        (crate::config::PasskeyRole::StepUp, passkey)
     } else {
         return Err("credentialUnregistered");
-    }
+    };
+    let passkey = passkey.ok_or("credentialUnregistered")?;
+    crate::webauthn::passkey_meets_requirement(state, role, &passkey, did, "decisionEvidence")
+        .await
+        .map_err(|_| "credentialNotAccepted")?;
     Ok(cred_id_hex)
 }
 
