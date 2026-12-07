@@ -84,6 +84,7 @@ pub async fn start() -> TeeMakeWriter {
     use tokio_vsock::{VsockAddr, VsockStream};
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let (panic_tx, panic_rx) = mpsc::channel::<PanicLine>(PANIC_CAPACITY);
     let shared = Arc::new(Shared::default());
 
     // Try to establish the initial connection synchronously (with timeout)
@@ -115,6 +116,7 @@ pub async fn start() -> TeeMakeWriter {
 
     tokio::spawn(drain_task(
         rx,
+        panic_rx,
         initial_stream,
         shared.clone(),
         move || VsockStream::connect(addr),
@@ -122,16 +124,17 @@ pub async fn start() -> TeeMakeWriter {
         WRITE_TIMEOUT,
     ));
 
-    // Install panic hook that flushes remaining logs before aborting.
-    let panic_tx = tx.clone();
+    // The panic hook. The parent gets where it happened, on a channel of its
+    // own that a log flood cannot fill (VTI-B038), and the hook waits until
+    // the drain task has written it rather than sleeping a fixed time. What
+    // the panic said goes only to the enclave console (the default hook), not
+    // to the parent: a formatted message can carry runtime values, and the
+    // parent is outside the enclave (VTI-B037).
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Format the panic message and send it through the vsock channel
-        let msg = format!("[PANIC] {info}\n");
-        let _ = panic_tx.try_send(msg.into_bytes());
-        // Give the background task a moment to flush
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        // Call the default hook (prints to stderr)
+        let line = panic_line(info.location(), info.payload());
+        forward_panic(&panic_tx, line.into_bytes(), PANIC_FLUSH_TIMEOUT);
+        // The default hook prints the full message to stderr.
         default_hook(info);
     }));
 
@@ -144,6 +147,59 @@ pub async fn start() -> TeeMakeWriter {
 
 fn stderr_console() -> Box<dyn Write + Send> {
     Box::new(std::io::stderr())
+}
+
+/// Panic lines that can wait for the drain task at once. More than one only
+/// when threads panic together; the first is the one that matters.
+const PANIC_CAPACITY: usize = 4;
+
+/// Longest the panic hook waits for its line to reach the parent. One bounded
+/// write, plus a little for the drain task to be scheduled.
+const PANIC_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+/// A panic line for the parent, and who to tell once it is written.
+struct PanicLine {
+    line: Vec<u8>,
+    written: std::sync::mpsc::SyncSender<()>,
+}
+
+/// The panic line the parent gets: the thread and the location, and the
+/// message only when it is a string literal from the source (`panic!("…")`,
+/// `unwrap()` on `None`). A formatted message — `Result::unwrap`, `expect`,
+/// `panic!("{x}")` — can carry runtime values, so it is withheld from the
+/// parent and left to the enclave console (VTI-B037).
+fn panic_line(
+    location: Option<&std::panic::Location<'_>>,
+    payload: &(dyn std::any::Any + Send),
+) -> String {
+    let at = location.map_or_else(
+        || "<unknown location>".to_string(),
+        |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+    );
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("<unnamed>");
+    match payload.downcast_ref::<&'static str>() {
+        Some(msg) => format!("[PANIC] thread '{thread}' panicked at {at}: {msg}\n"),
+        None => format!(
+            "[PANIC] thread '{thread}' panicked at {at}: <formatted message withheld from the \
+             parent; it is on the enclave console>\n"
+        ),
+    }
+}
+
+/// Hand `line` to the drain task and wait, up to `timeout`, until it has been
+/// written. `true` when it was. Blocking is deliberate: the process is about
+/// to unwind or abort, and the line is the one thing worth waiting for.
+fn forward_panic(
+    tx: &mpsc::Sender<PanicLine>,
+    line: Vec<u8>,
+    timeout: std::time::Duration,
+) -> bool {
+    let (written, done) = std::sync::mpsc::sync_channel(1);
+    if tx.try_send(PanicLine { line, written }).is_err() {
+        return false;
+    }
+    done.recv_timeout(timeout).is_ok()
 }
 
 /// Heartbeat interval — sent over the vsock log channel when idle.
@@ -191,8 +247,10 @@ async fn write_bounded<S: AsyncWrite + Unpin>(
 /// delivering; the writer sends lines to stderr only while it is false.
 /// Every write is bounded by `write_timeout`, so a receiver that stops
 /// reading turns `connected` false like one that closes.
+#[allow(clippy::too_many_arguments)]
 async fn drain_task<S, C, F>(
     mut rx: mpsc::Receiver<Vec<u8>>,
+    mut panics: mpsc::Receiver<PanicLine>,
     initial_stream: Option<S>,
     shared: Arc<Shared>,
     mut connect: C,
@@ -211,6 +269,18 @@ async fn drain_task<S, C, F>(
 
     loop {
         tokio::select! {
+            // A panic line jumps the queue: behind 2048 queued lines it would
+            // not be written before the process is gone.
+            biased;
+            Some(p) = panics.recv() => {
+                if write_bounded(&mut stream, &p.line, write_timeout).await {
+                    let _ = p.written.try_send(());
+                } else {
+                    shared.connected.store(false, Ordering::SeqCst);
+                    stream = connect_with_backoff(&mut connect).await;
+                    shared.connected.store(true, Ordering::SeqCst);
+                }
+            }
             msg = rx.recv() => {
                 let Some(buf) = msg else { return }; // Channel closed — shutting down
                 if !write_bounded(&mut stream, &buf, write_timeout).await {
@@ -673,8 +743,10 @@ mod tests {
             }
         };
 
+        let (_panic_tx, panic_rx) = mpsc::channel::<PanicLine>(1);
         let task = tokio::spawn(drain_task(
             rx,
+            panic_rx,
             Some(first),
             shared.clone(),
             connect,
@@ -748,8 +820,10 @@ mod tests {
             async move { next }
         };
 
+        let (_panic_tx, panic_rx) = mpsc::channel::<PanicLine>(1);
         let task = tokio::spawn(drain_task(
             rx,
+            panic_rx,
             Some(stalled),
             shared.clone(),
             connect,
@@ -783,5 +857,93 @@ mod tests {
         drop(make);
         drop(tx);
         task.await.unwrap();
+    }
+
+    /// VTI-B037: the parent gets a literal message, never a formatted one —
+    /// that can carry runtime values — and always the location.
+    #[test]
+    fn test_panic_line_withholds_formatted_messages() {
+        let here = std::panic::Location::caller();
+        let literal: &'static str = "called `Option::unwrap()` on a `None` value";
+        let line = panic_line(Some(here), &literal);
+        assert!(line.contains(literal), "{line}");
+        assert!(line.contains(here.file()), "{line}");
+
+        let formatted = String::from("called `Result::unwrap()` on an `Err` value: key=z6MkSECRET");
+        let line = panic_line(Some(here), &formatted);
+        assert!(!line.contains("SECRET"), "{line}");
+        assert!(line.contains("withheld"), "{line}");
+        assert!(line.contains(&format!(":{}:", here.line())), "{line}");
+    }
+
+    /// VTI-B038: a panic line is written ahead of a full log queue, and the
+    /// hook learns it was written instead of sleeping and hoping.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_panic_line_jumps_a_full_queue_and_is_acknowledged() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(4);
+        for i in 0..4 {
+            tx.try_send(format!("queued-{i}\n").into_bytes()).unwrap();
+        }
+        assert!(
+            tx.try_send(b"no-room\n".to_vec()).is_err(),
+            "the queue is full"
+        );
+        let (panic_tx, panic_rx) = mpsc::channel::<PanicLine>(PANIC_CAPACITY);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let stream = FakeStream {
+            out: out.clone(),
+            broken: Arc::new(AtomicBool::new(false)),
+            hang: false,
+        };
+        // The panic line is handed over before the drain task starts, so
+        // the queue and the panic channel are both ready on its first poll.
+        let waiter = std::thread::spawn(move || {
+            forward_panic(
+                &panic_tx,
+                b"[PANIC] here\n".to_vec(),
+                Duration::from_secs(5),
+            )
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let shared = Arc::new(Shared::default());
+        let task = tokio::spawn(drain_task(
+            rx,
+            panic_rx,
+            Some(stream),
+            shared,
+            || async { Err::<FakeStream, _>(std::io::ErrorKind::ConnectionRefused.into()) },
+            Duration::from_secs(3600),
+            Duration::from_secs(2),
+        ));
+        assert!(
+            tokio::task::spawn_blocking(move || waiter.join().unwrap())
+                .await
+                .unwrap(),
+            "the hook was told the line was written"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8(out.lock().unwrap().clone())
+            .unwrap()
+            .contains("queued-3")
+        {
+            assert!(tokio::time::Instant::now() < deadline, "queue not drained");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(written.starts_with("[PANIC] here\n"), "{written}");
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// With nobody draining, the hook gives up after its timeout rather than
+    /// hanging the panicking thread.
+    #[test]
+    fn test_forward_panic_times_out_without_a_drain() {
+        let (panic_tx, _panic_rx) = mpsc::channel::<PanicLine>(1);
+        assert!(!forward_panic(
+            &panic_tx,
+            b"x\n".to_vec(),
+            Duration::from_millis(20)
+        ));
     }
 }

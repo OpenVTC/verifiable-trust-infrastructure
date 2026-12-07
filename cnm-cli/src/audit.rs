@@ -17,8 +17,9 @@ use crate::vtc::{self, VtcTarget};
 
 /// `cnm audit verify` — walk the community's audit chain and report.
 ///
-/// Exits non-zero when the chain does not verify, so this is usable as
-/// a scheduled check (`cnm audit verify || alert`).
+/// Exits non-zero when the chain does not verify, when the checkpoint block is
+/// not sound, or when the VTC skipped rows it could not chain-check, so this
+/// is usable as a scheduled check (`cnm audit verify || alert`).
 pub async fn cmd_verify(
     keyring_key: &str,
     target: &VtcTarget,
@@ -46,7 +47,7 @@ pub async fn cmd_verify(
         if !matches!(cp_status.as_str(), "consistent" | "noCheckpoints") {
             return Err(format!("audit checkpoints {cp_status}").into());
         }
-        return Ok(());
+        return skipped_rows_verdict(&body).map_err(Into::into);
     }
     let verified = body["verified"].as_bool().unwrap_or(false);
     let examined = body["entriesExamined"].as_u64().unwrap_or(0);
@@ -177,6 +178,21 @@ pub async fn cmd_verify(
         }
         return Err("audit checkpoint verification failed".into());
     }
+    skipped_rows_verdict(&body).map_err(Into::into)
+}
+
+/// Rows the VTC skipped are rows nothing checked, so a verified chain with
+/// skips is still a finding. The sibling `vta audit verify` exits non-zero in
+/// the same case; a findings-and-exit-zero report is one nobody wires an
+/// alert to (VTI-B010).
+fn skipped_rows_verdict(body: &Value) -> Result<(), String> {
+    let legacy = body["legacySkipped"].as_u64().unwrap_or(0);
+    let unparseable = body["unparseableSkipped"].as_u64().unwrap_or(0);
+    if legacy > 0 || unparseable > 0 {
+        return Err(format!(
+            "audit chain verified but {legacy} legacy and {unparseable} unparseable rows were skipped unchecked"
+        ));
+    }
     Ok(())
 }
 
@@ -198,8 +214,23 @@ fn checkpoint_block(body: &Value) -> &Value {
 
 #[cfg(test)]
 mod tests {
-    use super::checkpoint_block;
+    use super::{checkpoint_block, skipped_rows_verdict};
     use serde_json::json;
+
+    #[test]
+    fn skipped_rows_fail_the_verdict() {
+        assert!(skipped_rows_verdict(&json!({ "verified": true })).is_ok());
+        assert!(
+            skipped_rows_verdict(
+                &json!({ "verified": true, "legacySkipped": 0, "unparseableSkipped": 0 })
+            )
+            .is_ok()
+        );
+        assert!(skipped_rows_verdict(&json!({ "verified": true, "legacySkipped": 1 })).is_err());
+        assert!(
+            skipped_rows_verdict(&json!({ "verified": true, "unparseableSkipped": 3 })).is_err()
+        );
+    }
 
     #[test]
     fn checkpoints_are_read_from_ext_and_from_the_old_top_level_place() {

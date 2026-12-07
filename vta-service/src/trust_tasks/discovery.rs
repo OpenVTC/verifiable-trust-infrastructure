@@ -165,6 +165,41 @@ mod tests {
         assert!(doc(edge).validate_freshness(now, &policy).is_err());
     }
 
+    /// VTI-B041: the published discovery schema bounds `patterns` at 16, and
+    /// this VTA validates every payload against its schema before a handler
+    /// runs, so an oversized pattern list is refused before any matching. The
+    /// bridge forwards what it is given; this is the bound that holds.
+    #[tokio::test]
+    async fn an_oversized_pattern_list_is_refused_before_matching() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        for uri in [
+            vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_4,
+            vta_sdk::trust_tasks::TASK_TRUST_TASK_DISCOVERY_0_3,
+        ] {
+            let doc = |n: usize| -> trust_tasks_rs::TrustTask<serde_json::Value> {
+                let patterns: Vec<String> = (0..n).map(|i| format!("p{i}/*")).collect();
+                serde_json::from_value(serde_json::json!({
+                    "id": "urn:uuid:00000000-0000-0000-0000-000000000041",
+                    "type": uri,
+                    "payload": { "patterns": patterns },
+                }))
+                .expect("valid trust task")
+            };
+            assert!(
+                super::super::validate_payload(&state, uri, &doc(16))
+                    .await
+                    .is_none(),
+                "{uri}: sixteen patterns are within the bound"
+            );
+            assert!(
+                super::super::validate_payload(&state, uri, &doc(17))
+                    .await
+                    .is_some(),
+                "{uri}: a seventeenth pattern is refused"
+            );
+        }
+    }
+
     /// Discovery answers from the dispatch table, and that table is non-trivial.
     ///
     /// The property under test is that the two are connected at all: if

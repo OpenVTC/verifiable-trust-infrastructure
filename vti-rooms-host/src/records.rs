@@ -1110,11 +1110,16 @@ pub(crate) async fn handle_curate_record(
                 tracing::error!(error = %e, room = %req.room_id, record = %curated.key,
                     "record retracted but its blobs were not released");
             }
-            ctx.audit(
+            host.audit(
                 &room,
                 &authorized,
-                RoomOperation::CurateRecord,
-                Some(&curated.key),
+                RoomAudit::Curation {
+                    record_key: &curated.key,
+                    status: curated.status,
+                    pinned: curated.pinned,
+                    version: curated.version,
+                    reason: req.reason.as_deref(),
+                },
             )
             .await;
             success_response(
