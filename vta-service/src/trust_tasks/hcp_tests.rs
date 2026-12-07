@@ -421,7 +421,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
 // ---- admission -----------------------------------------------------------------
 
 /// hcp.md §4.3: exactly the agent-sent tasks are admitted with no ACL entry —
-/// `grants/request`, the token-carrying context tasks (`entries/query`, H1's
+/// `grants/request`, the token-carrying context tasks (`entries/query`,
+/// `entries/create` under a write grant, H1's
 /// six, and `entries/{get,revise,withdraw}/0.2`, which carry a token when the
 /// agent sends them), `grants/list` (its own token lists its own grant,
 /// question 19), the notice's acknowledgement and a pushed grant's
@@ -443,6 +444,8 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
             format!("{}#response", uris::TASK_HCP_GRANTS_ISSUED_0_1),
             uris::TASK_HCP_ENTRIES_QUERY_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_CREATE_0_1.to_string(),
+            uris::TASK_HCP_ENTRIES_CREATE_0_2.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_1.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_2.to_string(),
             uris::TASK_HCP_ENTRIES_GET_0_3.to_string(),
@@ -6234,6 +6237,268 @@ async fn hcp_one_store_create_with_no_source_is_permission_denied() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---- who withdraws through vta/memory (hcp-memory-one-store.md §10 item 22) ----
+
+/// `vta/memory` put 0.1 of `value` at `key` in `general`, as `seed`.
+async fn memory_put_as(vta: &Vta, seed: u8, key: &str, value: &str) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_VTA_MEMORY_PUT_0_1,
+        json!({ "contextId": "general", "key": key, "value": value }),
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+/// `vta/memory` delete 0.1 of `key` in `general`, as `seed`.
+async fn memory_delete_as(vta: &Vta, seed: u8, key: &str) -> Value {
+    let doc = document(
+        vta,
+        seed,
+        uris::TASK_VTA_MEMORY_DELETE_0_1,
+        json!({ "contextId": "general", "key": key }),
+        None,
+    );
+    didcomm(vta, seed, &doc).await
+}
+
+/// The entry, in the Management Client's view, whose content is `value`.
+async fn entry_holding(vta: &Vta, value: &str) -> vta_hcp::model::EntryRecord {
+    vta.state
+        .hcp
+        .stores
+        .entries_managed()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| serde_json::to_value(&e.write).unwrap()["content"]["value"] == value)
+        .unwrap_or_else(|| panic!("an entry holding {value}"))
+}
+
+/// Whether `key` in `general` is a live memory item.
+async fn item_live(vta: &Vta, key: &str) -> bool {
+    let (found, _, _) = crate::operations::memory::get_many(
+        &vta.state.memory_ks,
+        "general",
+        &[key.to_owned()],
+        true,
+    )
+    .await
+    .unwrap();
+    found.first().is_some_and(|r| !r.deleted)
+}
+
+/// Design §10 item 22: a `vta/memory/delete` that would withdraw an HCP entry
+/// is served only for the person's Management Client (any key of the list in
+/// effect) or the entry's writer. Another admin is refused `permissionDenied`
+/// with the one fixed message, the item and the entry untouched. A delete of
+/// an item that is not an entry is unchanged.
+#[tokio::test]
+async fn hcp_one_store_a_memory_delete_withdraws_only_for_the_management_client_or_the_writer() {
+    let vta = vta().await;
+    const OTHER_ADMIN: u8 = 0xC3;
+    const THIRD_ADMIN: u8 = 0xC5;
+    seed_admin(&vta, OTHER_ADMIN, Vec::new()).await;
+    seed_admin(&vta, THIRD_ADMIN, Vec::new()).await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+
+    for (seed, key, value) in [
+        (ADMIN, "user/a", "the person's"),
+        (OTHER_ADMIN, "user/c", "the other admin's"),
+        (OTHER_ADMIN, "user/d", "the other admin's, for the person"),
+        // `credential/` is never an entry (a provider exclusion).
+        (ADMIN, "credential/x", "a plain item"),
+    ] {
+        let reply = memory_put_as(&vta, seed, key, value).await;
+        assert!(code(&reply).is_none(), "put {key}: {reply}");
+    }
+    let plain_is_entry = vta
+        .state
+        .hcp
+        .stores
+        .entries_managed()
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| serde_json::to_value(&e.write).unwrap()["content"]["value"] == "a plain item");
+    assert!(!plain_is_entry, "the plain item is not an entry");
+
+    // Neither the Management Client nor the writer: refused, nothing changed.
+    for seed in [THIRD_ADMIN, OTHER_ADMIN] {
+        let reply = memory_delete_as(&vta, seed, "user/a").await;
+        assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+        assert_eq!(
+            reply["payload"]["message"],
+            crate::operations::hcp_one_store::WITHDRAW_REFUSED
+        );
+        assert!(item_live(&vta, "user/a").await, "the item is still there");
+        assert!(entry_holding(&vta, "the person's").await.is_active());
+    }
+    let reply = memory_delete_as(&vta, THIRD_ADMIN, "user/c").await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert!(entry_holding(&vta, "the other admin's").await.is_active());
+
+    // A plain item: anyone with memory write deletes it, as before.
+    let reply = memory_delete_as(&vta, THIRD_ADMIN, "credential/x").await;
+    assert!(code(&reply).is_none(), "plain delete: {reply}");
+    assert!(!item_live(&vta, "credential/x").await);
+
+    // The writer withdraws its own entry.
+    let reply = memory_delete_as(&vta, OTHER_ADMIN, "user/c").await;
+    assert!(code(&reply).is_none(), "the writer: {reply}");
+    assert!(!item_live(&vta, "user/c").await);
+    assert!(!entry_holding(&vta, "the other admin's").await.is_active());
+
+    // The Management Client withdraws its own entry and another's.
+    for key in ["user/a", "user/d"] {
+        let reply = memory_delete_as(&vta, ADMIN, key).await;
+        assert!(
+            code(&reply).is_none(),
+            "the Management Client, {key}: {reply}"
+        );
+        assert!(!item_live(&vta, key).await);
+    }
+    assert!(!entry_holding(&vta, "the person's").await.is_active());
+    assert!(
+        !entry_holding(&vta, "the other admin's, for the person")
+            .await
+            .is_active()
+    );
+}
+
+// ---- the agent's create under a write grant (hcp.md §4.3) -----------------------
+
+/// A grant for the agent on `thread` with `actions` on `preferences`: its
+/// token and the person's pairwise `subject.id` under it.
+async fn grant_with_actions(vta: &Vta, thread: &str, actions: &[&str]) -> (String, String) {
+    let mut payload = grant_request();
+    payload["access"][0]["actions"] = json!(actions);
+    let held = request_grant_at(
+        vta,
+        uris::TASK_HCP_GRANTS_REQUEST_0_1,
+        thread,
+        payload.clone(),
+    )
+    .await;
+    assert!(is_next_step(&held), "held: {held}");
+    let mut asked = consent_requests(vta, thread);
+    assert_eq!(asked.len(), 1, "the person is asked once");
+    let (_, request) = asked.remove(0);
+    let decided = decide(vta, &request, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    let reply = request_grant_at(vta, uris::TASK_HCP_GRANTS_REQUEST_0_1, thread, payload).await;
+    let token = reply["payload"]["accessToken"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a token: {reply}"))
+        .to_owned();
+    let subject = reply
+        .pointer("/payload/grant/subject/id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a subject: {reply}"))
+        .to_owned();
+    (token, subject)
+}
+
+/// The suite's `hcp/entries/create`, "Authorization": the agent, holding no
+/// ACL entry, creates an entry under a grant that lets it write the
+/// category; the entry is the client's. The provenance rule still holds: its
+/// `model-inferred` create is refused (HCP 15.1).
+#[tokio::test]
+async fn hcp_5_2_3_the_agent_creates_under_a_write_grant_with_no_acl_entry() {
+    let vta = vta().await;
+    assert!(
+        crate::acl::get_acl_entry(&vta.state.acl_ks, &did(AGENT))
+            .await
+            .unwrap()
+            .is_none(),
+        "the agent holds no ACL entry"
+    );
+    let (token, subject) =
+        grant_with_actions(&vta, "urn:uuid:thread-agent-write", &["read", "write"]).await;
+
+    let mut inferred = entry(Some(&token));
+    inferred["subject"]["id"] = json!(subject);
+    inferred["assertion"] = json!({ "declarationType": "model-inferred", "confidence": "low" });
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        inferred,
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("malformedRequest"), "{reply}");
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+
+    let mut body = entry(Some(&token));
+    body["subject"]["id"] = json!(subject);
+    let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert!(code(&reply).is_none(), "create: {reply}");
+    assert!(reply["payload"]["entry"]["ref"].is_string(), "{reply}");
+    let stored = vta.state.hcp.stores.entries().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(
+        matches!(
+            stored[0].author,
+            vta_hcp::model::EntryAuthorRecord::Client { .. }
+        ),
+        "the client's entry: {:?}",
+        stored[0].author
+    );
+
+    // 0.2, under the grant's purpose, too.
+    let mut body = entry(Some(&token));
+    body["subject"]["id"] = json!(subject);
+    body["content"]["value"] = json!("Pescatarian");
+    body["purpose"] = json!(PURPOSE);
+    let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_2, body, None);
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert!(code(&reply).is_none(), "create 0.2: {reply}");
+    assert_eq!(vta.state.hcp.stores.entries().await.unwrap().len(), 2);
+}
+
+/// The agent's create with no grant (no `accessToken`: the Management
+/// Client's form, which a zero-authority sender is not), or under a grant
+/// that only reads, is `permissionDenied`, with a row and nothing stored.
+#[tokio::test]
+async fn hcp_5_2_3_the_agent_create_without_a_write_grant_is_permission_denied() {
+    let vta = vta().await;
+    let doc = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_CREATE_0_1,
+        entry(None),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "no grant: {reply}");
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("NotPermitted(NotManagementClient)")
+    );
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
+
+    let (token, subject) = grant_with_actions(&vta, "urn:uuid:thread-agent-read", &["read"]).await;
+    let mut body = entry(Some(&token));
+    body["subject"]["id"] = json!(subject);
+    let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    let reply = tsp(&vta, AGENT, &doc).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "read-only: {reply}");
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert!(
+        row.event
+            .refusal
+            .as_deref()
+            .is_some_and(|r| r.starts_with("OutsideGrant")),
+        "{:?}",
+        row.event.refusal
+    );
+    assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
 }
 
 // ---- VC Evidence through the one store (hcp-memory-one-store.md §10 item 12)

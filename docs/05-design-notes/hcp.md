@@ -15,7 +15,7 @@ suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
 [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) (the demo week).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-12-06
+**Last updated:** 2026-12-06 (§4.3: the agent's `hcp/entries/create` under a write grant)
 
 **Normative sources:**
 - **HCP 2.0-draft-3**, the Human Context Protocol
@@ -380,6 +380,17 @@ only one fits:
 
 The same hook admits the client's acknowledgement of a revocation notice
 (§8), which `tsp_inbound.rs` would otherwise refuse as unsolicited.
+
+It also admits `hcp/entries/create` (0.1 and 0.2), so the agent writes under
+a grant with no ACL entry: the suite's `hcp/entries/create` ("Authorization")
+makes the grant the authority, each category written needing the grant's
+`write` (HCP 5.2.3). Admission confers nothing. With no `accessToken` a
+create is the Management Client's (§4.4), and a zero-authority sender is
+refused `permissionDenied`; with one, the per-request check demands `write`
+on every category, so a read-only grant is refused the same way. The write
+rules are unchanged: a `model-inferred` create is refused (§6), so an agent's
+own inferences still reach the person's context only through its folder and
+`vta/memory` (hcp-memory-one-store.md §5), never over HCP.
 
 This is still a party acting on the VTA with no ACL entry, which VTI-ACL-001
 does not contemplate. It is recorded as a divergence (§12).

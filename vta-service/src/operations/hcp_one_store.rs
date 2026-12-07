@@ -106,6 +106,11 @@ pub const TOO_LARGE: &str =
 /// credential (design §10 item 12): only its issuer replaces it, over HCP,
 /// with a credential verified then; the item is withdrawn with a delete.
 pub const CREDENTIAL_ITEM: &str = "this item holds an issuer-attested HCP entry's content credential: only its issuer revises it, over HCP; withdraw it with vta/memory/delete";
+/// The refusal of a `vta/memory` delete that would withdraw an HCP entry,
+/// from anyone but the person's Management Client (a key of the list in
+/// effect) or the entry's writer (design §10 item 22). One fixed message,
+/// whoever is refused.
+pub const WITHDRAW_REFUSED: &str = "this item is an HCP entry: only the person's Management Client or the entry's writer withdraws it";
 
 // A credential that verifies always fits its item: the credential bound
 // (`vc_evidence::MAX_CREDENTIAL_BYTES`, its compact serialisation) is within
@@ -911,13 +916,10 @@ impl OneStore {
         }
     }
 
-    /// `vta/memory/delete` in `context_id`, through the one write path: where
-    /// the item is an entry holding its content, a **withdrawal** (design
-    /// §3.4): the item becomes a tombstone and the entry's content (its text,
-    /// or its credential, as verified) moves into its sidecar, status
-    /// `deleted`, every version kept until a hard delete (HCP 5.2.5). A
-    /// withdrawal discloses nothing and writes no content, so it is allowed on
-    /// an issuer-attested entry too, as the person withdraws one over HCP.
+    /// `vta/memory/delete` in `context_id` by `writer`, where `writer` is not
+    /// taken for the person's Management Client: as
+    /// [`memory_delete_with`](Self::memory_delete_with), so an item that is
+    /// an HCP entry is withdrawn only by the entry's writer.
     pub async fn memory_delete(
         &self,
         context_id: &str,
@@ -925,6 +927,40 @@ impl OneStore {
         expected_version: Option<u64>,
         writer: &str,
     ) -> Result<DeleteOutcome, AppStateError> {
+        self.memory_delete_with(context_id, key, expected_version, writer, || async {
+            Ok(false)
+        })
+        .await
+    }
+
+    /// `vta/memory/delete` in `context_id`, through the one write path: where
+    /// the item is an entry holding its content, a **withdrawal** (design
+    /// §3.4): the item becomes a tombstone and the entry's content (its text,
+    /// or its credential, as verified) moves into its sidecar, status
+    /// `deleted`, every version kept until a hard delete (HCP 5.2.5). A
+    /// withdrawal discloses nothing and writes no content, so it is allowed on
+    /// an issuer-attested entry too, as the person withdraws one over HCP.
+    ///
+    /// Only the entry's writer (the writer of its current version, from its
+    /// author record) or the person's Management Client withdraws it (design
+    /// §10 item 22): `is_management` says whether `writer` is a key of the
+    /// list in effect, asked only when the item is an entry and `writer` did
+    /// not write it. Anyone else is refused `PermissionDenied`
+    /// ([`WITHDRAW_REFUSED`]) under the namespace lock, before anything is
+    /// staged; an error answering it fails the delete. A delete of an item
+    /// that is not an entry is unchanged.
+    pub async fn memory_delete_with<M, F>(
+        &self,
+        context_id: &str,
+        key: &str,
+        expected_version: Option<u64>,
+        writer: &str,
+        is_management: M,
+    ) -> Result<DeleteOutcome, AppStateError>
+    where
+        M: FnOnce() -> F,
+        F: std::future::Future<Output = Result<bool, HcpError>>,
+    {
         let to_app = |e: HcpError| AppStateError::Internal(format!("hcp one store: {e}"));
         let _guard = self.locks.acquire(context_id, NAMESPACE).await;
         let active = match self.item_entry(context_id, key).await.map_err(to_app)? {
@@ -935,6 +971,12 @@ impl OneStore {
                 .filter(|(_, h)| holds_item(h)),
             None => None,
         };
+        if let Some((_, head)) = &active {
+            let by_writer = writer_of(&head.entry.author).is_some_and(|w| w == writer);
+            if !by_writer && !is_management().await.map_err(to_app)? {
+                return Err(AppStateError::PermissionDenied(WITHDRAW_REFUSED.into()));
+            }
+        }
         let current = match &active {
             Some((_, head)) => self.render(head).await.map_err(to_app)?,
             None => None,
@@ -1883,6 +1925,84 @@ mod tests {
         )
     }
 
+    /// Design §10 item 22: a delete that would withdraw an entry is served
+    /// only for its writer or the Management Client; anyone else is refused
+    /// before anything is staged, as is everyone when the Management Client
+    /// check fails (closed). A delete of an item that is not an entry never
+    /// asks.
+    #[tokio::test]
+    async fn a_withdrawal_through_memory_is_the_writers_or_the_management_clients() {
+        let (_d, stores, one) = fixture();
+        set(&stores, &[("user/", "preferences")], &["notes/"]).await;
+        for key in ["user/a", "user/b"] {
+            one.memory_put("general", key, key, None, &writer(PERSON, true))
+                .await
+                .unwrap();
+        }
+        one.memory_put("general", "user/c", "c", None, &writer(AGENT, false))
+            .await
+            .unwrap();
+        one.memory_put("general", "notes/x", "x", None, &writer(PERSON, true))
+            .await
+            .unwrap();
+        let active = || async {
+            stores
+                .entries_managed()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(EntryRecord::is_active)
+                .count()
+        };
+        assert_eq!(active().await, 3);
+
+        const OTHER: &str = "did:key:z6MkOther";
+        let refused = one
+            .memory_delete_with("general", "user/a", None, OTHER, || async { Ok(false) })
+            .await;
+        assert!(
+            matches!(refused, Err(AppStateError::PermissionDenied(ref m)) if m == WITHDRAW_REFUSED),
+            "{refused:?}"
+        );
+        let failed = one
+            .memory_delete_with("general", "user/a", None, OTHER, || async {
+                Err(HcpError::Internal("acl unreadable".into()))
+            })
+            .await;
+        assert!(
+            matches!(failed, Err(AppStateError::Internal(_))),
+            "{failed:?}"
+        );
+        // The ungated form never takes the caller for the Management Client.
+        let refused = one.memory_delete("general", "user/a", None, AGENT).await;
+        assert!(matches!(refused, Err(AppStateError::PermissionDenied(_))));
+        assert_eq!(active().await, 3, "nothing withdrawn");
+
+        // Not an entry: deleted, the check never asked.
+        let out = one
+            .memory_delete_with("general", "notes/x", None, OTHER, || async {
+                panic!("asked for an item that is not an entry")
+            })
+            .await
+            .unwrap();
+        assert!(out.existed);
+
+        // The writer, never asked whether it is the Management Client.
+        one.memory_delete_with("general", "user/c", None, AGENT, || async {
+            panic!("asked for the writer")
+        })
+        .await
+        .unwrap();
+        one.memory_delete("general", "user/a", None, PERSON)
+            .await
+            .unwrap();
+        // The Management Client, on an entry another key wrote.
+        one.memory_delete_with("general", "user/b", None, OTHER, || async { Ok(true) })
+            .await
+            .unwrap();
+        assert_eq!(active().await, 0);
+    }
+
     /// "Classifying items" rule 3: the category is frozen when the item
     /// becomes an entry; a later map change does not reclassify it, but an
     /// exclusion takes it out of HCP without deleting anything, and lifting
@@ -2785,9 +2905,15 @@ mod tests {
             Err(AppStateError::PermissionDenied(_))
         ));
 
-        // A delete withdraws: the item a tombstone, the credential in the
-        // sidecar, as verified.
-        one.memory_delete("general", &key, None, PERSON)
+        // Its writer is the issuer: anyone else but the Management Client is
+        // refused the withdrawal (design §10 item 22).
+        assert!(matches!(
+            one.memory_delete("general", &key, None, PERSON).await,
+            Err(AppStateError::PermissionDenied(ref m)) if m == WITHDRAW_REFUSED
+        ));
+        // The person's delete withdraws: the item a tombstone, the credential
+        // in the sidecar, as verified.
+        one.memory_delete_with("general", &key, None, PERSON, || async { Ok(true) })
             .await
             .unwrap();
         let w = stores.entry_managed(&rec.id).await.unwrap().unwrap();
