@@ -13,7 +13,7 @@ questions in §10 are still open, except those marked decided.
 §11 decisions), [hcp-plan.md](hcp-plan.md), and
 [appstate-store.md](appstate-store.md) (the versioned store `vta/memory`
 is built on).
-**Last updated:** 2026-12-06 (decision 12 amended: VC Evidence content)
+**Last updated:** 2026-12-06 (decision 12 amended: VC Evidence content; decision 22: who withdraws through `vta/memory`)
 
 ---
 
@@ -141,7 +141,7 @@ What each surface's write means to the other:
 |---|---|---|
 | `vta/memory/put`, new key | item created | entry created, version 1, `entryId` assigned |
 | `vta/memory/put`, existing key | item overwritten | new HCP version; the old content kept in `hcpver:`; confirmations reset (HCP 3.8) |
-| `vta/memory/delete` | tombstone | **withdraw**: status `deleted`, versions kept until a hard delete |
+| `vta/memory/delete` | tombstone | **withdraw**: status `deleted`, versions kept until a hard delete; only by the Management Client or the entry's creator (§10 item 22) |
 | `hcp/entries/create` | item created, under the key §4.2 gives it | as today |
 | `hcp/entries/revise` | item overwritten | as today |
 | `hcp/entries/withdraw` | tombstone | as today |
@@ -459,7 +459,9 @@ Each surface keeps its own gate, and neither widens the other.
       the entry, status `deleted`, versions kept until a hard delete. A
       withdrawal writes no content, and the person withdraws an
       issuer-attested entry over HCP in the same way. Writer attribution
-      (§5, item 16) and the narrowing (§6, item 21) are unchanged.
+      (§5, item 16) and the narrowing (§6, item 21) are unchanged. Only the
+      Management Client or the entry's writer (here its issuer, which holds
+      no `vta/memory` access) withdraws it so (item 22).
     - An entry its credential's issuer revoked or suspended keeps its
       credential in the item (it is revised, HCP 4.2.4), so the memory
       surface treats it as above; only `deleted` moves the content into the
@@ -562,3 +564,33 @@ Each surface keeps its own gate, and neither widens the other.
     (`taskExecution` → `…/purpose/task-execution/1`); unstated or unmapped is
     withheld. `list/0.1`, whose item requires a value, leaves such an item
     out. It applies whatever the setting now says.
+22. **Who withdraws through `vta/memory`** (decided 2026-12-06). A
+    `vta/memory/delete` that would withdraw an HCP entry (an item whose
+    sidecar holds it, item 20's drifted item included) is served only for
+    the person's Management Client, any key of the list in effect
+    (`vta-hcp`'s `management_client`, from config, the stored list or the
+    sole admin), or for the entry's writer: its **creator**, the DID the
+    author record of version 1 names, read from the kept version where the
+    entry has been revised since, where that author is a Context Client or
+    a `vta/memory` writer. A Management Client author (the person's key,
+    or the admin that imported it) holds no creator's right: it withdraws
+    only while its key is on the list in effect, so a key removed from the
+    list or marked compromised, even one that keeps its admin ACL, cannot
+    withdraw what it wrote while listed. There is no creator either for a
+    version written before writers were recorded, or where version 1 is
+    not kept: then only the Management Client withdraws. Anyone else, another admin or an agent with `MemoryWrite` on
+    the context included, is refused `permissionDenied` with one fixed
+    message (`hcp_one_store::WITHDRAW_REFUSED`), the code a put over a
+    credential item gets (item 12), decided under the namespace lock
+    before anything is staged, so the item and the entry stay as they
+    were. A failure reading the Management Client list or the kept
+    version fails the delete (closed). A delete of an item that is not an
+    entry is unchanged. The `vta/memory` put path is not narrowed by this:
+    an overwrite keeps every prior version (§3.4). The writer is the
+    creator, not the writer of the current version: otherwise anyone with
+    `MemoryWrite` could overwrite an entry and then withdraw it as the
+    writer of the new version. After such an overwrite the overwriter's
+    delete is refused and the entry stays. `OneStore::memory_delete_with`
+    takes the Management Client check; `OneStore::memory_delete` never
+    takes the caller for the Management Client, so only a Context Client
+    or `vta/memory` creator withdraws through it.

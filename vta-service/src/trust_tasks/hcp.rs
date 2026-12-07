@@ -34,7 +34,7 @@
 //! | `hcp/entries/query` | the agent client, no ACL entry | the per-request check ([`vta_hcp::check::verify_grant`]) on its token |
 //! | the `hcp/grants/revoked` acknowledgement | the agent client, no ACL entry | none ([`is_context_client_task`]) |
 //! | `hcp/entries/create` with no `accessToken` | Keyring, the admin DID | the admin role through `act_scope()`, then [`ManagementAuthority::from_listed_key`] against the resolved Management Client list ([`enrolled`], hcp.md §4.4) |
-//! | `hcp/entries/create` with an `accessToken` | a client under a grant, or Keyring with a Management Client token | the per-request check, or [`management_by_token`] |
+//! | `hcp/entries/create` with an `accessToken` | the agent client under a write grant (no ACL entry needed, [`is_context_client_task`]), or Keyring with a Management Client token | the per-request check (`write` on every category), or [`management_by_token`] |
 //! | `hcp/entries/{get,revise,withdraw}` | the agent client under a grant, or Keyring with a Management Client token (by `entryId`) | the per-request check, or [`management_by_token`] |
 //! | `hcp/grants/revoke`, `hcp/audit/read`, `hcp/disclosures/summary`, `hcp/directives/{set,list,remove}`, `hcp/export` | Keyring, the admin DID | the admin role and [`ManagementAuthority`] against the resolved Management Client — the DID a held request is put to, and no other admin — proven by the request alone, or by a Management Client token in `accessToken` ([`management_by_token`]); a Context Client's token is refused |
 //! | `hcp/grants/list` | Keyring, or the agent client under its own token | as the row above for Keyring; a Context Client's own token is checked as for `hcp/grants/read-own` and lists its own grant alone (the suite's question 19), so the agent is admitted beside its other tasks ([`is_context_client_task`]) |
@@ -193,8 +193,16 @@ fn bare(type_uri: &str) -> &str {
 /// and `hcp/shares/report` (H1), `hcp/grants/list` (a Context Client's own
 /// token lists its own grant, the suite's question 19), and the acknowledgement of a
 /// `hcp/grants/revoked` notice (§8). Never `PUBLIC_URIS`: these mutate and
-/// require a proof. `hcp/entries/create` is not here: in V0 a create comes from
-/// Keyring, which holds an ACL entry.
+/// require a proof.
+///
+/// `hcp/entries/create` (0.1 and 0.2) too: the agent writes under a grant
+/// that lets it write every category it names (the suite's
+/// `hcp/entries/create`, "Authorization"; HCP 5.2.3). Admission confers
+/// nothing: with no `accessToken` the create is the Management Client's and a
+/// zero-authority sender is refused `permissionDenied`; with one, the
+/// per-request check demands `write` on each category ([`create_author`]), so
+/// a read-only grant is refused too. The write rules are unchanged: a
+/// `model-inferred` create is refused (HCP 15.1, `entries::MODEL_INFERRED_REFUSED`).
 pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
     let uri = bare(type_uri);
     [
@@ -203,6 +211,8 @@ pub(crate) fn is_context_client_task(type_uri: &str) -> bool {
         TASK_HCP_GRANTS_REQUEST_0_3,
         TASK_HCP_GRANTS_RENEW_0_1,
         TASK_HCP_ENTRIES_QUERY_0_1,
+        TASK_HCP_ENTRIES_CREATE_0_1,
+        TASK_HCP_ENTRIES_CREATE_0_2,
         TASK_HCP_ENTRIES_GET_0_1,
         TASK_HCP_ENTRIES_GET_0_2,
         TASK_HCP_ENTRIES_GET_0_3,
@@ -855,6 +865,17 @@ pub(crate) async fn memory_writer(
         person,
         subject_id,
     }
+}
+
+/// Whether `did` is a key of the person's Management Client list in effect
+/// now: who, beside an entry's writer, may withdraw it through
+/// `vta/memory/delete` (`docs/05-design-notes/hcp-memory-one-store.md` §10
+/// item 22). An error resolving the list is returned, so the delete fails
+/// closed; with no list in effect, no key is listed.
+pub(crate) async fn is_management_key(state: &AppState, did: &str) -> Result<bool, HcpError> {
+    Ok(resolve_management_client(state)
+        .await?
+        .lists(&Vid::new(did)))
 }
 
 /// The `subject.id` of an entry written while no person is enrolled.

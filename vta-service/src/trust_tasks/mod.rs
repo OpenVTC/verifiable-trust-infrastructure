@@ -4183,8 +4183,9 @@ dispatch_table! {
         [ Destructive None false ],
     // ─── The Human Context Protocol (`hcp/*`, feature `hcp`) ─────
     // docs/05-design-notes/hcp.md; the spine's half is `hcp`. The agent sends
-    // `grants/request` and `entries/query` with no ACL entry
-    // (`hcp::is_context_client_task`); Keyring sends the rest as the admin DID.
+    // `grants/request`, `entries/query` and, under a write grant,
+    // `entries/create` with no ACL entry (`hcp::is_context_client_task`);
+    // Keyring sends the rest as the admin DID.
     // `grants/revoked` is sent, never served. `grants/request` mints an access
     // token, a bearer secret, so its response is never recorded.
     #[cfg(feature = "hcp")]

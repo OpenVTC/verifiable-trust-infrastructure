@@ -334,7 +334,9 @@ async fn put_item(
 
 /// Delete an item for the authenticated `writer`; with feature `hcp` through
 /// the one store, so an item that is an HCP entry is withdrawn
-/// (`OneStore::memory_delete`), decided under the namespace lock.
+/// (`OneStore::memory_delete_with`), decided under the namespace lock, and
+/// only by the person's Management Client or the entry's writer
+/// (hcp-memory-one-store.md §10 item 22); anyone else is `permissionDenied`.
 async fn delete_item(
     state: &AppState,
     context_id: &str,
@@ -345,7 +347,9 @@ async fn delete_item(
     #[cfg(feature = "hcp")]
     {
         crate::operations::hcp::one_store(state)
-            .memory_delete(context_id, key, expected_version, writer)
+            .memory_delete_with(context_id, key, expected_version, writer, || {
+                super::hcp::is_management_key(state, writer)
+            })
             .await
     }
     #[cfg(not(feature = "hcp"))]
