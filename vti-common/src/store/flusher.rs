@@ -322,6 +322,23 @@ impl Flusher {
     /// flusher: a store that never flushes grows until it is OOM-killed, so a
     /// refusal at startup is the safer and more visible failure.
     pub fn spawn(db: Database, policy: FlushPolicy) -> std::io::Result<Self> {
+        Self::spawn_with(db, policy, || {})
+    }
+
+    /// [`Flusher::spawn`], running `on_start` first on the new thread. Lets
+    /// a test hold the thread back, as a busy host's scheduler can.
+    fn spawn_with(
+        db: Database,
+        policy: FlushPolicy,
+        on_start: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        // What the journal replay put back in memory, read here, before the
+        // caller has the store and can write to it. Read on the thread
+        // instead, it also counted whatever the caller wrote before the
+        // thread got to run, and sealed that too: the flush advanced the
+        // database's sequence number under the caller's feet, which made
+        // the "one write is one journal record" tests flaky on CI.
+        let replayed = db.write_buffer_size();
         let (stop, stop_rx) = mpsc::channel::<()>();
         let (exited, stopped) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -329,7 +346,8 @@ impl Flusher {
             .spawn(move || {
                 // Dropped when the thread returns, however it returns.
                 let _exited = exited;
-                run(&db, policy, &stop_rx);
+                on_start();
+                run(&db, policy, replayed, &stop_rx);
             })?;
         Ok(Self {
             stop: Some(stop),
@@ -369,13 +387,15 @@ impl Drop for Flusher {
     }
 }
 
-fn run(db: &Database, policy: FlushPolicy, stopped: &mpsc::Receiver<()>) {
+/// `replayed` is the unflushed bytes the database held when it was handed
+/// to the flusher, i.e. what its journal replay restored.
+fn run(db: &Database, policy: FlushPolicy, replayed: u64, stopped: &mpsc::Receiver<()>) {
     log_sizes(db);
     let mut last_report = Instant::now();
     let mut stall = StallWatch::default();
 
     // Startup: whatever the journal replay put back in memory goes to disk.
-    let replayed = db.write_buffer_size();
+    // Writes made since are left to the loop below, like any other.
     let mut failing_passes: u64 = 0;
     if replayed > 0 {
         let pass = flush_all(db);
@@ -586,6 +606,39 @@ mod tests {
         )
         .unwrap();
         assert!(wait_until(|| db.write_buffer_size() == 0));
+    }
+
+    /// The startup pass flushes only what the journal replay restored. A
+    /// thread that starts late (a loaded CI host) must not take writes made
+    /// after open for replayed ones: sealing them advances the database's
+    /// sequence number between a caller's reads of it.
+    #[test]
+    fn a_late_start_leaves_writes_made_after_open_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::builder(dir.path()).open().unwrap();
+        let ks = db.keyspace("ks", KeyspaceCreateOptions::default).unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        let _flusher = Flusher::spawn_with(
+            db.clone(),
+            // Short interval, so the loop runs; long idle time, so it has
+            // no reason to flush a small backlog.
+            FlushPolicy::default()
+                .with_interval(Duration::from_millis(20))
+                .with_max_idle(Duration::from_secs(3600)),
+            move || {
+                let _ = wait.recv();
+            },
+        )
+        .unwrap();
+
+        ks.insert("k", "v").unwrap();
+        let seqno = db.seqno();
+        go.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(ks.table_count(), 0, "the write was flushed as replayed");
+        assert!(db.write_buffer_size() > 0);
+        assert_eq!(db.seqno(), seqno);
     }
 
     #[test]
