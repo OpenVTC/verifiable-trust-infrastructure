@@ -216,6 +216,72 @@ pub async fn record_with_detail_best_effort(
     }
 }
 
+/// [`record_with_detail`] for a row that is a **precondition** of the result:
+/// on a failed write, report it as [`record_with_detail_best_effort`] does and
+/// return an error, so the caller withholds what the row records.
+///
+/// # When to use it
+///
+/// Where the operation's effect *is* the value returned and nothing is
+/// committed before it: a signature (VTI-VTA-006: "A VTA MUST record what it
+/// signed, for which caller, under which authority"), or released key material
+/// (VTI-VTA-003). The caller writes the row after producing the value and
+/// before handing it over; if the row cannot be written, the value is
+/// dropped and the caller is told the operation did not happen. An unrecorded
+/// signature is the one thing an incident review cannot recover from: a
+/// signature cannot be recalled, and its absence from the trail reads as
+/// "this key never signed".
+///
+/// Not for an operation that has already committed (a revocation, a
+/// deletion): failing it after the commit tells the caller it did not happen
+/// when it did. Those stay [`record_with_detail_best_effort`], or record
+/// before the commit, as a rollover does (VTI-ACL-057).
+///
+/// The error is [`AppError::ServiceError`] at `503` ([`audit_unavailable`]): the VTA cannot complete
+/// the operation right now, the caller did nothing wrong, and a retry once
+/// the audit sink recovers will succeed. Its text names neither the sink nor
+/// its error; the operator's log does.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_with_detail_or_withhold(
+    sink: &SharedAuditSink,
+    action: &str,
+    actor: &str,
+    resource: Option<&str>,
+    outcome: &str,
+    channel: Option<&str>,
+    context_id: Option<&str>,
+    detail: Option<&str>,
+) -> Result<(), AppError> {
+    let Err(e) = record_with_detail(
+        sink, action, actor, resource, outcome, channel, context_id, detail,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    tracing::error!(
+        target: AUDIT_WRITE_FAILURE_TARGET,
+        action,
+        actor,
+        resource = ?resource,
+        outcome,
+        channel = ?channel,
+        context_id = ?context_id,
+        error = %e,
+        "audit sink rejected an entry; the operation it records was withheld"
+    );
+    metrics::counter!(AUDIT_WRITE_FAILURES, "action" => action.to_string()).increment(1);
+    Err(audit_unavailable(action))
+}
+
+/// The error [`record_with_detail_or_withhold`] returns.
+pub fn audit_unavailable(action: &str) -> AppError {
+    vti_common::error::service_unavailable_error(format!(
+        "`{action}` was not completed: it could not be recorded in the audit trail, and \
+         this agent does not perform it unrecorded; retry later"
+    ))
+}
+
 /// How much operator-supplied `detail` an audit row keeps.
 ///
 /// Framework 0.5.0 requires every free-text member to carry a bound, on the
@@ -721,6 +787,69 @@ mod best_effort {
             .await;
         });
         assert!(!events.is_empty(), "the failure should have been reported");
+    }
+
+    /// The fail-closed form: a refused write is reported as the best-effort
+    /// form reports it, and the caller gets a 503 to withhold its result on.
+    #[test]
+    fn a_refused_write_withholds_and_is_reported() {
+        let result: Arc<Mutex<Option<Result<(), AppError>>>> = Arc::default();
+        let slot = Arc::clone(&result);
+        let events = captured(async move {
+            let r = record_with_detail_or_withhold(
+                &(Arc::new(Failing) as SharedAuditSink),
+                "keys.sign",
+                "did:key:zActor",
+                Some("key-1"),
+                "success",
+                Some("didcomm"),
+                Some("acme/eng"),
+                None,
+            )
+            .await;
+            *slot.lock().unwrap() = Some(r);
+        });
+
+        let err = result
+            .lock()
+            .unwrap()
+            .take()
+            .expect("ran")
+            .expect_err("a refused row must fail the caller");
+        assert!(
+            matches!(&err, AppError::ServiceError { status, .. } if status.as_u16() == 503),
+            "{err:?}"
+        );
+        assert!(
+            !err.to_string().contains("sink is down"),
+            "the caller is not told the sink's error: {err}"
+        );
+        let (_, level, fields) = events
+            .iter()
+            .find(|(target, ..)| target == AUDIT_WRITE_FAILURE_TARGET)
+            .expect("a withheld operation is reported");
+        assert_eq!(*level, tracing::Level::ERROR);
+        assert!(fields.contains("withheld"), "{fields:?}");
+        assert!(fields.contains("sink is down"), "{fields:?}");
+    }
+
+    #[test]
+    fn a_healthy_write_does_not_withhold() {
+        let events = captured(async {
+            record_with_detail_or_withhold(
+                &(Arc::new(Healthy) as SharedAuditSink),
+                "keys.sign",
+                "did:key:zActor",
+                None,
+                "success",
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("a recorded row does not withhold");
+        });
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]

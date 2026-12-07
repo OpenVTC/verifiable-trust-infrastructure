@@ -268,6 +268,16 @@ in its place. Each proof is audited as `keys.sign-document` (signer, method,
 purpose, the document's `id` and `type`, and the SHA-256 of the hash data —
 never the document).
 
+**No row, no signature.** Every signing door (`keys/sign`, `sign-sshsig`,
+`sign-jws`, `sign-csr`, `sign-document`, `derive-and-sign*`) writes its audit
+row before it returns the signature, and returns no signature if it cannot
+write the row (VTI-VTA-006: a VTA records what it signed, for which caller,
+under which authority). The caller gets a `503` over REST, or `internalError`
+as a Trust Task, and may retry once the VTA's audit log accepts writes again.
+The VTA logs each one on the `audit.write_failure` target and counts it in
+`audit_sink_write_failures_total`. Alert on that counter: while it rises, the
+VTA is not signing.
+
 ```rust
 let signed = client.sign_document(&key.key_id, credential, None).await?;
 // signed.document carries the proof; signed.signer_did is the DID it names.

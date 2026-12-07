@@ -104,6 +104,8 @@ pub(crate) mod credential_exchange;
 mod credentials;
 mod device;
 mod did_resolve;
+#[cfg(test)]
+mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
@@ -2828,6 +2830,10 @@ impl DispatchAudit {
         // happened, and answers the question an incident review asks in one
         // query: what was turned away, and by whom.
         let (action, resource) = match (&self.vault_action, outcome.status.is_success()) {
+            // Its handler wrote the success row before releasing the
+            // signature, failing closed (VTI-VTA-006); a second here would
+            // double it.
+            (Some(action), true) if action == vault::SIGN_TRUST_TASK_ACTION => return,
             (Some(action), _) => (action.as_str(), self.resource.as_deref()),
             (None, false) if self.consequential => ("task.refused", Some(self.type_uri.as_str())),
             // A non-vault success: its handler owns the row. Recording here

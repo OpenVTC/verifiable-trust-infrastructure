@@ -321,7 +321,16 @@ pub(super) async fn sign_payload_bytes(
     // what transport", not "what did it say". The action name matches
     // `keys.derive-and-sign`, the sibling oracle, rather than this module's
     // older `key.*` rows.
-    audit::record_with_detail_best_effort(
+    //
+    // And the row is a precondition of the signature leaving (VTI-VTA-006: "A
+    // VTA MUST record what it signed, for which caller, under which
+    // authority"). Written best effort, a store that refused writes (a
+    // poisoned fjall journal, a full disk) let signatures out with no row,
+    // and a signature cannot be recalled: the trail then said the key had not
+    // signed when it had. Nothing is committed before this point, so failing
+    // here leaves nothing half done; the signature is dropped and the caller
+    // gets a 503 to retry.
+    audit::record_with_detail_or_withhold(
         audit,
         row.action,
         &auth.did,
@@ -331,7 +340,7 @@ pub(super) async fn sign_payload_bytes(
         record.context_id.as_deref(),
         row.detail,
     )
-    .await;
+    .await?;
 
     Ok(signature_bytes)
 }
@@ -1058,7 +1067,7 @@ pub async fn derive_and_sign(
         payload,
         channel,
     )
-    .await;
+    .await?;
 
     Ok(DeriveAndSignResultBody {
         public_key,
@@ -1182,7 +1191,7 @@ pub async fn derive_and_sign_document(
         &signed_bytes,
         channel,
     )
-    .await;
+    .await?;
     Ok(DeriveAndSignDocumentResultBody {
         signer_did,
         document,
@@ -1193,6 +1202,9 @@ pub async fn derive_and_sign_document(
 /// what was signed (VTI-VTA-006: record what was signed, for which caller). A
 /// digest, not the payload, because the payload may carry personal data an
 /// audit row must not embed (VTI-AUD-005).
+///
+/// An error means the row was not written, and the caller must drop the
+/// signature rather than return it: see [`sign_payload_recorded`].
 pub(super) async fn record_delegated_signature(
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -1201,10 +1213,10 @@ pub(super) async fn record_delegated_signature(
     detail: &str,
     signed: &[u8],
     channel: &str,
-) {
+) -> Result<(), AppError> {
     use sha2::Digest;
     let digest = hex::encode(sha2::Sha256::digest(signed));
-    audit::record_with_detail_best_effort(
+    audit::record_with_detail_or_withhold(
         audit,
         action,
         &auth.did,
@@ -1214,7 +1226,7 @@ pub(super) async fn record_delegated_signature(
         None,
         Some(&format!("{detail} sha256:{digest}")),
     )
-    .await;
+    .await
 }
 
 #[cfg(test)]
@@ -2367,6 +2379,131 @@ mod tests {
         .await
         .expect("an internal key must be usable for signing");
         assert!(!sig.signature.is_empty());
+    }
+
+    /// VTI-VTA-006: a signature leaves only once its row is written. A sink
+    /// that refuses the row (a poisoned store, a full disk) means no
+    /// signature, and an error the caller can retry, not a signature the
+    /// trail does not know about.
+    #[tokio::test]
+    async fn vti_vta_006_a_signature_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        mint_derived(&h, "k-unrecorded").await;
+        let sink = recording_sink(true);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+
+        let err = sign_payload(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.internal_ks,
+            &h.contexts_ks,
+            &h.acl_ks,
+            &h.engine,
+            &audit,
+            &h.super_admin_auth(),
+            "k-unrecorded",
+            b"payload",
+            &SignAlgorithm::EdDSA,
+            SigningDomain::Opaque,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded signature must not leave");
+        assert_audit_unavailable(&err);
+        assert!(
+            sink.rows.lock().await.is_empty(),
+            "the refusing sink kept nothing"
+        );
+
+        // The same call signs once the sink records.
+        sign_payload(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.internal_ks,
+            &h.contexts_ks,
+            &h.acl_ks,
+            &h.engine,
+            &h.audit,
+            &h.super_admin_auth(),
+            "k-unrecorded",
+            b"payload",
+            &SignAlgorithm::EdDSA,
+            SigningDomain::Opaque,
+            "test",
+        )
+        .await
+        .expect("signs when the row is written");
+    }
+
+    /// The narrower doors share the chokepoint, so they withhold too.
+    #[tokio::test]
+    async fn vti_vta_006_an_sshsig_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        mint_derived(&h, "git-key").await;
+        let auth = git_signer(&h).await;
+        let audit: vta_audit::SharedAuditSink = recording_sink(true);
+
+        let out = sshsig(&h, &audit, &auth, "git-key", &[7u8; 64]).await;
+        match out {
+            Err(SshsigRefusal::App(e)) => assert_audit_unavailable(&e),
+            other => panic!("expected the signature withheld, got {other:?}"),
+        }
+    }
+
+    /// Delegated identities record a digest of what they signed; that row is a
+    /// precondition too, for both the bytes oracle and the document oracle.
+    #[tokio::test]
+    async fn vti_vta_006_a_delegated_signature_that_cannot_be_recorded_is_withheld() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        let audit: vta_audit::SharedAuditSink = recording_sink(true);
+
+        let err = derive_and_sign(
+            &h.keys_ks,
+            &h.acl_ks,
+            &h.engine,
+            &auth,
+            &audit,
+            &KeyType::Ed25519,
+            "m/26'/9'/0'",
+            b"x",
+            &SignAlgorithm::EdDSA,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded delegated signature must not leave");
+        assert_audit_unavailable(&err);
+
+        let err = derive_and_sign_document(
+            &h.keys_ks,
+            &h.acl_ks,
+            &h.engine,
+            &auth,
+            &audit,
+            &KeyType::Ed25519,
+            "m/26'/9'/0'",
+            serde_json::json!({
+                "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+                "payload": { "challenge": "abc", "sessionId": "s1" },
+            }),
+            None,
+            "test",
+        )
+        .await
+        .expect_err("an unrecorded delegated document signature must not leave");
+        assert_audit_unavailable(&err);
+    }
+
+    fn assert_audit_unavailable(err: &AppError) {
+        assert!(
+            matches!(
+                err,
+                AppError::ServiceError { status, message }
+                    if status.as_u16() == 503
+                        && message.contains("audit trail")
+            ),
+            "expected 503 audit unavailable, got {err:?}"
+        );
     }
 
     /// An internal key has no derivation path, so it cannot be named after one.

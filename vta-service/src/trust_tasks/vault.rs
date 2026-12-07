@@ -1983,6 +1983,11 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
     }
 }
 
+/// The audit action of a `vault/sign-trust-task` signature: what the dispatch
+/// spine's generic vault row names it, so the trail reads as it did when the
+/// spine wrote it.
+pub(super) const SIGN_TRUST_TASK_ACTION: &str = "vault.sign-trust-task";
+
 /// Handler for `spec/vault/sign-trust-task/0.2`. Attaches an
 /// `eddsa-jcs-2022` Data Integrity proof to a Trust Task envelope,
 /// signing as the principal DID of a `did-self-issued` or
@@ -2271,6 +2276,35 @@ pub(super) async fn handle_sign_trust_task(
         proof_purpose = %signed.proof_purpose,
         "vault/sign-trust-task: signed"
     );
+
+    // The durable row, before the signature leaves (VTI-VTA-006: what was
+    // signed, for which caller, under which authority). The dispatch spine
+    // writes every other vault row after the handler returns, best effort; by
+    // then this response is already in the duplicate-execution record and a
+    // resend would replay it, so the spine cannot withhold it. Written here,
+    // and the spine skips its success row for this task (`DispatchAudit`).
+    // The payload is omitted, as above.
+    if let Err(e) = crate::audit::record_with_detail_or_withhold(
+        &state.audit_sink,
+        SIGN_TRUST_TASK_ACTION,
+        &auth.did,
+        Some(&req.entry_id),
+        "success",
+        Some(super::helpers::TRANSPORT_TRUST_TASK),
+        Some(&stored.entry.context_id),
+        Some(&format!(
+            "envelope id={} type={} recipient={} principal={} purpose={}",
+            str_field("id"),
+            str_field("type"),
+            str_field("recipient"),
+            signed.principal_did,
+            signed.proof_purpose.as_str(),
+        )),
+    )
+    .await
+    {
+        return app_error_to_reject(&doc, e);
+    }
 
     success_response(
         &doc,
