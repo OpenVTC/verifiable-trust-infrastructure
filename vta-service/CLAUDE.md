@@ -896,6 +896,9 @@ When adding a flow, add it here and a line to the root index.
   target re-creates its own. Internal keys are never carried (their records
   are, and the restore reports them lost). `every_backed_up_keyspace_
   survives_a_round_trip` holds all of it across the eight env pairings.
+  External-account secrets are not carried either: the boot forgets each
+  restored account's `secret` and sets `providerSetupRequired`
+  (`vta_external::store::forget_secrets_after_restore`).
 - **Import never writes the live store.** It *stages* the payload in
   `bootstrap` sealed under a key derived from the **restored** seed, commits
   that seed the target's way (`RestoreCommitter`: secret store, or one

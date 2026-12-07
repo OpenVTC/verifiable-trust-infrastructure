@@ -157,6 +157,40 @@ pub async fn purge_context(
     Ok(removed)
 }
 
+/// After a restore, which carries account records but not their secrets: an
+/// account whose record names a secret that is no longer stored forgets it and
+/// waits for setup again, so no read shows a fingerprint of a secret the VTA
+/// does not hold. Returns how many accounts changed. Idempotent; takes
+/// [`write_lock`] itself.
+///
+/// A record that cannot be read is skipped, not refused: a restore applies at
+/// boot, and one bad row must not stop every boot after it.
+pub async fn forget_secrets_after_restore(
+    accounts: &KeyspaceHandle,
+    secrets: &KeyspaceHandle,
+) -> Result<usize, AppError> {
+    let _guard = write_lock().await;
+    let mut changed = 0;
+    for (_, v) in accounts.prefix_iter_raw("acct:").await? {
+        let Ok(mut rec) = serde_json::from_slice::<AccountRecord>(&v) else {
+            continue;
+        };
+        if rec.secret.is_none() {
+            continue;
+        }
+        let row = format!("secret:{}", secret_key_id(&rec.context, &rec.id));
+        if secrets.get_raw(row).await?.is_some() {
+            continue;
+        }
+        rec.secret = None;
+        rec.provider_setup_required = true;
+        rec.updated_at = chrono::Utc::now();
+        put(accounts, &rec).await?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 /// Wrap and store an account's secret under the active seed generation.
 /// Returns the generation, which the record keeps so the secret opens under the
 /// generation that sealed it after a seed rotation.
