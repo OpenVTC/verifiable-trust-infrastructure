@@ -1633,6 +1633,35 @@ fn presentable_now(stored: &StoredCredential, now: DateTime<Utc>) -> bool {
 /// bound to `nonce`, disclosing only `claims`, signed as the credential's
 /// subject.
 ///
+/// What presenting a vault credential may reach (§5.8.3 of the post-quantum design): the
+/// vault, the holder's key records, the persona logs a `did:webvh` / `did:webs` holder's key
+/// is found in, the contexts custody checks, the key engine, the audit sink and the status
+/// list resolver. Nothing else of the service's state.
+pub struct PresentDeps<'a> {
+    vault_ks: &'a vti_common::store::KeyspaceHandle,
+    keys_ks: &'a vti_common::store::KeyspaceHandle,
+    contexts_ks: &'a vti_common::store::KeyspaceHandle,
+    persona: crate::operations::persona::PersonaStores<'a>,
+    key_engine: &'a crate::keys::engine::KeyEngine,
+    audit_sink: &'a vta_audit::SharedAuditSink,
+    status_list_resolver: Option<&'a dyn crate::vault::status::StatusListResolver>,
+}
+
+impl<'a> PresentDeps<'a> {
+    /// The presentation path's share of the service's state.
+    pub fn of(state: &'a crate::server::AppState) -> Self {
+        Self {
+            vault_ks: &state.vault_ks,
+            keys_ks: &state.keys_ks,
+            contexts_ks: &state.contexts_ks,
+            persona: crate::operations::persona::PersonaStores::from_state(state),
+            key_engine: &state.key_engine,
+            audit_sink: &state.audit_sink,
+            status_list_resolver: state.status_list_resolver.as_deref(),
+        }
+    }
+}
+
 /// The conformance items in order: custody (1), presentability (2), claims held
 /// (3), no over-disclosure (4), then the disclosure is recorded — a consent
 /// record signed by the subject, naming the credential, the audience and the
@@ -1640,7 +1669,7 @@ fn presentable_now(stored: &StoredCredential, now: DateTime<Utc>) -> bool {
 /// `nonce` (5).
 #[allow(clippy::too_many_arguments)]
 pub async fn present_to_audience(
-    state: &crate::server::AppState,
+    state: &PresentDeps<'_>,
     auth: &AuthClaims,
     credential_id: &str,
     audience: &str,
@@ -1667,7 +1696,7 @@ pub async fn present_to_audience(
 /// its subject but who they are — `claims` is `["id"]`, recorded as the one thing disclosed.
 #[allow(clippy::too_many_arguments)]
 async fn present_named(
-    state: &crate::server::AppState,
+    state: &PresentDeps<'_>,
     auth: &AuthClaims,
     credential_id: &str,
     audience: &str,
@@ -1677,7 +1706,7 @@ async fn present_named(
     now: DateTime<Utc>,
     subject_only: bool,
 ) -> Result<PresentedTo, PresentToError> {
-    let stored = vault::storage::get(&state.vault_ks, credential_id)
+    let stored = vault::storage::get(state.vault_ks, credential_id)
         .await?
         .filter(|c| {
             c.is_active()
@@ -1725,20 +1754,20 @@ async fn present_named(
     // is the same `notFound` as an unknown credential.
     let keys = if subject.starts_with("did:key:") {
         resolve_holder_keys(
-            &state.keys_ks,
-            &state.contexts_ks,
-            &state.key_engine,
-            &state.audit_sink,
+            state.keys_ks,
+            state.contexts_ks,
+            state.key_engine,
+            state.audit_sink,
             auth,
             &subject,
         )
         .await
     } else {
         crate::operations::holder_keys::resolve_persona_holder_keys(
-            crate::operations::persona::PersonaStores::from_state(state),
-            &state.contexts_ks,
-            &state.key_engine,
-            &state.audit_sink,
+            state.persona.reborrow(),
+            state.contexts_ks,
+            state.key_engine,
+            state.audit_sink,
             auth,
             &subject,
         )
@@ -1753,7 +1782,7 @@ async fn present_named(
 
     // Item 6: the record of the disclosure, before the presentation exists.
     let consent = consent::create(
-        &state.vault_ks,
+        state.vault_ks,
         &ConsentGrant {
             holder: vta_vault::consent::HolderIdentity::Subject(&subject),
             credential_id,
@@ -1767,7 +1796,7 @@ async fn present_named(
     .await?;
 
     let presentation = present_single(
-        &state.vault_ks,
+        state.vault_ks,
         &stored,
         &consent.identifier,
         &keys.signer,
@@ -1775,7 +1804,7 @@ async fn present_named(
         nonce,
         audience,
         now.timestamp() as u64,
-        state.status_list_resolver.as_deref(),
+        state.status_list_resolver,
         now,
     )
     .await
@@ -1808,13 +1837,13 @@ async fn present_named(
 /// [`PresentToError::NotFound`] for any of these failing, indistinguishably; a store failure as
 /// [`PresentToError::App`].
 pub async fn presentable_as(
-    state: &crate::server::AppState,
+    state: &PresentDeps<'_>,
     auth: &AuthClaims,
     credential_id: &str,
     subject: &str,
     now: DateTime<Utc>,
 ) -> Result<StoredCredential, PresentToError> {
-    let stored = vault::storage::get(&state.vault_ks, credential_id)
+    let stored = vault::storage::get(state.vault_ks, credential_id)
         .await?
         .filter(|c| {
             c.is_active()
@@ -1843,7 +1872,7 @@ pub async fn presentable_as(
 /// # Errors
 /// As [`present_to_audience`].
 pub async fn present_least(
-    state: &crate::server::AppState,
+    state: &PresentDeps<'_>,
     auth: &AuthClaims,
     credential_id: &str,
     audience: &str,
@@ -1851,7 +1880,7 @@ pub async fn present_least(
     purpose: &str,
     now: DateTime<Utc>,
 ) -> Result<PresentedTo, PresentToError> {
-    let stored = vault::storage::get(&state.vault_ks, credential_id)
+    let stored = vault::storage::get(state.vault_ks, credential_id)
         .await?
         .ok_or(PresentToError::NotFound)?;
     let claims: Vec<String> = subject_claims(&stored)

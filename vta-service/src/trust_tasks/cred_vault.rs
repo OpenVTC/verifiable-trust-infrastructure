@@ -523,7 +523,7 @@ pub(super) async fn handle_present(
         )
     };
     match present_to_audience(
-        state,
+        &crate::operations::credential_exchange::PresentDeps::of(state),
         auth,
         &req.id,
         &req.audience,

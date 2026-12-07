@@ -387,7 +387,7 @@ impl<'a> MembershipPresenter<'a> {
         mismatch: PcsError,
     ) -> Result<Self> {
         let stored = crate::operations::credential_exchange::presentable_as(
-            state,
+            &crate::operations::credential_exchange::PresentDeps::of(state),
             auth,
             credential_id,
             member,
@@ -414,7 +414,7 @@ impl<'a> MembershipPresenter<'a> {
     /// `id` and `domain` (or `aud`) the community, disclosing the least the credential can.
     async fn present(&self, nonce: &str, community: &str, purpose: &str) -> Result<Value> {
         crate::operations::credential_exchange::present_least(
-            self.state,
+            &crate::operations::credential_exchange::PresentDeps::of(self.state),
             self.auth,
             &self.credential_id,
             community,
