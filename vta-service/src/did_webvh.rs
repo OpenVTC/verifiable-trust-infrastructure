@@ -90,17 +90,10 @@ pub async fn run_create_did_webvh(
     let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
         Arc::from(create_seed_store(&config)?);
     let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
-    let seed = crate::keys::seeds::load_seed_bytes(
-        &keys_ks,
-        &*seed_store,
-        Some(
-            crate::keys::seeds::get_active_seed_id(&keys_ks)
-                .await
-                .map_err(|e| format!("{e}"))?,
-        ),
-    )
-    .await
-    .map_err(|e| format!("{e}"))?;
+    let active_seed_id = key_engine
+        .active_seed_id(&keys_ks)
+        .await
+        .map_err(|e| format!("{e}"))?;
 
     // In non-interactive mode, the operation derives keys and builds the
     // document itself. In interactive mode we must render a document *first*,
@@ -110,8 +103,15 @@ pub async fn run_create_did_webvh(
     // sides is what made the DID advertise keys the store could not sign
     // with; `derive_entity_keys` allocates a fresh path index per call.
     let (did_document, pre_derived) = if interactive {
-        let (doc, derived) =
-            build_interactive_did_document(&seed, &ctx.base_path, label, &config, &keys_ks).await?;
+        let (doc, derived) = build_interactive_did_document(
+            &key_engine,
+            active_seed_id,
+            &ctx.base_path,
+            label,
+            &config,
+            &keys_ks,
+        )
+        .await?;
         (Some(doc), Some(derived))
     } else {
         (None, None)
@@ -354,20 +354,22 @@ pub async fn run_create_did_webvh(
 /// letting it derive its own pair would store keys this document does not
 /// name, which is precisely the mismatch the non-interactive path had.
 async fn build_interactive_did_document(
-    seed: &[u8],
+    engine: &crate::keys::engine::KeyEngine,
+    seed_id: u32,
     base_path: &str,
     label: &str,
     config: &AppConfig,
     keys_ks: &vti_common::store::KeyspaceHandle,
 ) -> Result<(serde_json::Value, crate::keys::DerivedEntityKeys), Box<dyn std::error::Error>> {
-    let derived = crate::keys::derive_entity_keys(
-        seed,
-        base_path,
-        &format!("{label} signing key"),
-        &format!("{label} key-agreement key"),
-        keys_ks,
-    )
-    .await?;
+    let derived = engine
+        .entity_keys(
+            keys_ks,
+            seed_id,
+            base_path,
+            &format!("{label} signing key"),
+            &format!("{label} key-agreement key"),
+        )
+        .await?;
     let mut doc = operations::did_webvh::build_did_document(&derived, config, false, &None);
 
     if let Some(ref msg) = config.messaging {
@@ -908,21 +910,18 @@ mod tests {
             .await
             .unwrap()
             .expect("context");
-        let seed = crate::keys::seeds::load_seed_bytes(&keys_ks, &*seed_store, Some(0))
-            .await
-            .expect("load seed");
-
         // Derive once, exactly as the interactive preview does, and build the
         // document from that pair.
-        let derived = crate::keys::derive_entity_keys(
-            &seed,
-            &ctx.base_path,
-            "test signing key",
-            "test key-agreement key",
-            &keys_ks,
-        )
-        .await
-        .expect("derive");
+        let derived = key_engine
+            .entity_keys(
+                &keys_ks,
+                0,
+                &ctx.base_path,
+                "test signing key",
+                "test key-agreement key",
+            )
+            .await
+            .expect("derive");
         let preview_signing_pub = derived.signing_pub.clone();
         let did_document =
             operations::did_webvh::build_did_document(&derived, &config, false, &None);

@@ -352,14 +352,13 @@ async fn own_record_key(
     engine: &crate::keys::engine::KeyEngine,
     record: &KeyRecord,
 ) -> Result<crate::keys::custody::RecordKey, Box<dyn std::error::Error>> {
-    let base = match record.context_id.as_deref() {
-        Some(ctx) => contexts::get_context(contexts_ks, ctx)
-            .await?
-            .map(|c| c.base_path),
-        None => None,
-    };
-    let authorized = crate::keys::custody::authorize_record_derivation(record, base.as_deref())?;
-    Ok(authorized.load(keys_ks, engine).await?)
+    Ok(crate::operations::key_custody::derive_record_key_offline(
+        contexts_ks,
+        keys_ks,
+        engine,
+        record,
+    )
+    .await?)
 }
 
 /// Send a DIDComm trust-ping to the mediator and return latency in milliseconds.

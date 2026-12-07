@@ -1,13 +1,9 @@
 use std::path::PathBuf;
 
-use p256::elliptic_curve::sec1::ToSec1Point;
-
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
-use crate::keys::derivation::Bip32Extension;
 use crate::keys::seed_store::create_seed_store;
-use crate::keys::seeds::load_seed_bytes;
-use crate::keys::{self, KeyRecord, KeyStatus, KeyType};
+use crate::keys::{self, KeyRecord, KeyStatus};
 
 /// Format a UTC `DateTime` as a readable local-timezone string with ISO offset.
 ///
@@ -74,7 +70,8 @@ pub async fn run_keys_secrets(
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
-    let seed_store = create_seed_store(&config)?;
+    let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
+    let engine = keys::engine::KeyEngine::new(std::sync::Arc::from(create_seed_store(&config)?));
 
     // Resolve key IDs: explicit args or all active keys in a context
     let resolved_ids: Vec<String> = if key_ids.is_empty() {
@@ -108,83 +105,23 @@ pub async fn run_keys_secrets(
             .await?
             .ok_or_else(|| format!("key not found: {key_id}"))?;
 
-        let seed = load_seed_bytes(&keys_ks, &*seed_store, record.seed_id).await?;
-        let bip32 = vti_common::slip10::ExtendedSigningKey::from_seed(&seed)
-            .map_err(|e| format!("failed to create BIP-32 root key: {e}"))?;
-
-        let (public, private) = match record.key_type {
-            KeyType::Ed25519 => {
-                let secret = bip32
-                    .derive_ed25519(&record.derivation_path)
-                    .map_err(|e| format!("failed to derive key {key_id}: {e}"))?;
-                (
-                    secret
-                        .get_public_keymultibase()
-                        .map_err(|e| format!("{e}"))?,
-                    secret
-                        .get_private_keymultibase()
-                        .map_err(|e| format!("{e}"))?,
-                )
-            }
-            KeyType::X25519 => {
-                let secret = bip32
-                    .derive_x25519(&record.derivation_path)
-                    .map_err(|e| format!("failed to derive key {key_id}: {e}"))?;
-                (
-                    secret
-                        .get_public_keymultibase()
-                        .map_err(|e| format!("{e}"))?,
-                    secret
-                        .get_private_keymultibase()
-                        .map_err(|e| format!("{e}"))?,
-                )
-            }
-            KeyType::P256 => {
-                let p256_secret = bip32
-                    .derive_p256(&record.derivation_path)
-                    .map_err(|e| format!("failed to derive key {key_id}: {e}"))?;
-                let verifying_key = p256_secret.secret_key.public_key();
-                let encoded = verifying_key.to_sec1_point(true);
-                (
-                    crate::keys::encode_public_multibase(&KeyType::P256, encoded.as_bytes()),
-                    crate::keys::encode_private_multibase(
-                        &KeyType::P256,
-                        &p256_secret.secret_key.to_bytes(),
-                    ),
-                )
-            }
-            KeyType::MlDsa44 => {
-                let secret = bip32
-                    .derive_ml_dsa_44(&record.derivation_path)
-                    .map_err(|e| format!("failed to derive key {key_id}: {e}"))?;
-                (
-                    secret.get_public_keymultibase()?,
-                    secret.get_private_keymultibase()?,
-                )
-            }
-            KeyType::MlDsa65 => {
-                let secret = bip32
-                    .derive_ml_dsa_65(&record.derivation_path)
-                    .map_err(|e| format!("failed to derive key {key_id}: {e}"))?;
-                (
-                    secret.get_public_keymultibase()?,
-                    secret.get_private_keymultibase()?,
-                )
-            }
-            // `KeyType` is `#[non_exhaustive]`, so this arm is required. Same
-            // reasoning as the online path in `operations::keys`: each branch
-            // derives through a scheme-specific SLIP-0010 path, so a wildcard
-            // could only export a key of some other algorithm under this
-            // record's label.
-            other => {
-                return Err(format!("key derivation does not support {other} yet").into());
-            }
-        };
+        // Through key custody's record door, as the service exports: a key
+        // outside its context's base, or one not derived from the seed, is
+        // refused rather than printed.
+        let key = crate::operations::key_custody::derive_record_key_offline(
+            &contexts_ks,
+            &keys_ks,
+            &engine,
+            &record,
+        )
+        .await
+        .map_err(|e| format!("key {key_id}: {e}"))?;
+        let (public, private) = key.multibase_pair()?;
 
         eprintln!("Key ID:               {}", record.key_id);
         eprintln!("Key Type:             {}", record.key_type);
         eprintln!("Public Key Multibase: {public}");
-        eprintln!("Secret Key Multibase: {private}");
+        eprintln!("Secret Key Multibase: {}", private.as_str());
     }
 
     Ok(())
