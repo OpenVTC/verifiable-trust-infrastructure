@@ -1698,7 +1698,8 @@ When adding a flow, add it here and a line to the root index.
   `drop_stale_with_events`) is told to the person's keys and the target by
   `operations::hcp::notify_removal_events` (`hcp/management-client/removal-notice`,
   pushed until answered, best effort: logged and audited
-  `management_client.notice`, never undoing the change); the acknowledgement
+  `management_client.notice`, never undoing the change; the push sweep
+  re-queues one no push carries, `requeue_removal_notices`); the acknowledgement
   and refusal route through `hcp::is_notice_answer` / `notice_error`, and
   `notice_still_owed` stops a delivery its `mcnotice:` row no longer owes. A per-request check's refusal is
   recorded through `hcp::refuse_token` (`vta_hcp::check::denied_event`), so a

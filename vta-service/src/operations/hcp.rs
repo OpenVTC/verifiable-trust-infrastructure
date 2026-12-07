@@ -411,7 +411,7 @@ pub(crate) async fn apply_due_removals(
 /// DIDComm, and the TSP reconnect resend). Best effort: the change is already
 /// recorded, and a failure to sign or queue is logged and audited
 /// ([`vta_hcp::management_client::NOTICE_ACTION`], `notQueued`), never
-/// returned.
+/// returned; the push sweep queues it again ([`requeue_removal_notices`]).
 pub(crate) async fn notify_removal_events(
     state: &crate::server::AppState,
     events: &[vta_hcp::management_client::RemovalEvent],
@@ -472,8 +472,11 @@ pub(crate) async fn notify_removal_events(
     }
 }
 
-/// Sign, record and queue the first attempt at one removal notice to
-/// `recipient`. `Ok` is the push id: queued, not delivered.
+/// Record, sign and queue the first attempt at one removal notice to
+/// `recipient`. The delivery is recorded first, so an attempt that cannot be
+/// signed or queued (no VTA DID yet, a signing failure, no transport) is
+/// queued again by [`requeue_removal_notices`] until its 24 hours end.
+/// `Ok` is the push id: queued, not delivered.
 async fn send_removal_notice(
     state: &crate::server::AppState,
     vta_did: Option<&str>,
@@ -481,50 +484,119 @@ async fn send_removal_notice(
     thread_id: &str,
     payload: &serde_json::Value,
 ) -> Result<String, String> {
-    let Some(vta_did) = vta_did else {
-        return Err("no VTA DID".into());
-    };
     let now = chrono::Utc::now();
-    let mut doc = serde_json::json!({
-        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
-        "issuer": vta_did,
-        "recipient": recipient.as_str(),
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "threadId": thread_id,
-        "payload": payload,
-    });
-    if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {
-        return Err("the notice could not be signed".into());
-    }
-    let deliver_for = vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR;
     let gives_up_at = now
-        + chrono::Duration::from_std(deliver_for).map_err(|e| format!("delivery window: {e}"))?;
+        + chrono::Duration::from_std(vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR)
+            .map_err(|e| format!("delivery window: {e}"))?;
     let notice_id = payload
         .get("noticeId")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned();
+    let delivery = vta_hcp::model::RemovalNoticeDelivery::pending(
+        notice_id,
+        thread_id.to_owned(),
+        recipient.clone(),
+        now,
+        gives_up_at,
+        payload.clone(),
+    );
     state
         .hcp
         .stores
-        .put_removal_notice(&vta_hcp::model::RemovalNoticeDelivery::pending(
-            notice_id,
-            thread_id.to_owned(),
-            recipient.clone(),
-            now,
-            gives_up_at,
-        ))
+        .put_removal_notice(&delivery)
         .await
         .map_err(|e| format!("delivery not recorded: {e}"))?;
+    queue_removal_notice(state, vta_did, &delivery).await
+}
+
+/// Sign an attempt at `delivery` (a fresh document on its `threadId`, its
+/// payload unchanged) and hand it to the push engine for the rest of its 24
+/// hours. `Ok` is the push id.
+async fn queue_removal_notice(
+    state: &crate::server::AppState,
+    vta_did: Option<&str>,
+    delivery: &vta_hcp::model::RemovalNoticeDelivery,
+) -> Result<String, String> {
+    let Some(vta_did) = vta_did else {
+        return Err("no VTA DID".into());
+    };
+    let now = chrono::Utc::now();
+    let deliver_by = (delivery.gives_up_at - now)
+        .to_std()
+        .map_err(|_| "past its 24 hours".to_string())?;
+    let mut doc = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+        "issuer": vta_did,
+        "recipient": delivery.recipient.as_str(),
+        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "threadId": delivery.thread_id,
+        "payload": delivery.payload,
+    });
+    if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {
+        return Err("the notice could not be signed".into());
+    }
     crate::messaging::push::push_trust_task_until_answered(
         state,
-        recipient.as_str(),
+        delivery.recipient.as_str(),
         doc,
-        deliver_for,
+        deliver_by,
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Queue again every removal notice delivery still owed that no push
+/// carries: its first attempt could not be signed or queued. Run on the push
+/// engine's sweep, through the same engine, so the engine stays the one
+/// retry owner, as [`crate::trust_tasks::hcp::requeue_notices`] does for
+/// `hcp/grants/revoked`. One that fails again is tried on the next pass
+/// until its 24 hours end.
+pub(crate) async fn requeue_removal_notices(state: &crate::server::AppState) {
+    let in_flight = match vti_common::trust_task_push::unsettled_threads(
+        &state.trust_task_pushes_ks,
+    )
+    .await
+    {
+        Ok(threads) => threads,
+        Err(e) => {
+            tracing::warn!(error = %e, "push records not read; hcp removal notices not re-queued");
+            return;
+        }
+    };
+    let unsent = match vta_hcp::management_client::unsent_removal_notices(
+        &state.hcp.stores,
+        chrono::Utc::now(),
+        |thread| in_flight.contains(thread),
+    )
+    .await
+    {
+        Ok(unsent) => unsent,
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp removal notices not read; none re-queued");
+            return;
+        }
+    };
+    if unsent.is_empty() {
+        return;
+    }
+    let vta_did = state.config.read().await.vta_did.clone();
+    for delivery in unsent {
+        match queue_removal_notice(state, vta_did.as_deref(), &delivery).await {
+            Ok(push) => tracing::info!(
+                notice = %delivery.notice_id,
+                push = %push,
+                "hcp removal notice re-queued"
+            ),
+            // Logged at debug: it is tried every pass while it is owed.
+            Err(e) => tracing::debug!(
+                notice = %delivery.notice_id,
+                error = %e,
+                "hcp removal notice still not queued"
+            ),
+        }
+    }
 }
 
 /// For the push engine ([`vti_common::trust_task_push::PushReissuer::still_owed`]):

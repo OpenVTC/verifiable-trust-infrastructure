@@ -7176,3 +7176,71 @@ async fn hcp_management_client_removal_notice_is_settled_by_its_recipient() {
     .await;
     assert!(!owed(to_second).await, "refused");
 }
+
+/// A removal notice whose first attempt could not be queued (no messaging
+/// session here) is queued again by the push sweep, once past the requeue
+/// grace, as a fresh signed attempt on the same thread with the same
+/// payload; the recipient's acknowledgement ends it, and nothing is queued
+/// after.
+#[tokio::test]
+async fn hcp_management_client_removal_notice_not_queued_is_queued_again_and_acknowledged() {
+    let vta = vta().await;
+    two_keys(&vta).await;
+    management_client_change(
+        &vta,
+        SECOND_ADMIN,
+        json!({ "action": "remove", "did": did(ADMIN) }),
+    )
+    .await;
+    let first = removal_notices(&vta)
+        .into_iter()
+        .find(|(r, _)| *r == did(ADMIN))
+        .map(|(_, d)| d)
+        .unwrap();
+    let thread = first["threadId"].as_str().unwrap().to_owned();
+    assert!(
+        vti_common::trust_task_push::unsettled_threads(&vta.state.trust_task_pushes_ks)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the first attempt was never queued"
+    );
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    assert!(
+        removal_notices(&vta).is_empty(),
+        "not while the first attempt may still be queueing"
+    );
+
+    // Both deliveries' first attempts were five minutes ago.
+    for mut row in vta.state.hcp.stores.removal_notices().await.unwrap() {
+        row.first_attempt_at -= chrono::Duration::minutes(5);
+        vta.state.hcp.stores.put_removal_notice(&row).await.unwrap();
+    }
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    let again = removal_notices(&vta);
+    assert_eq!(again.len(), 2, "each recipient queued again: {again:?}");
+    let (_, again) = again.into_iter().find(|(r, _)| *r == did(ADMIN)).unwrap();
+    assert_ne!(again["id"], first["id"], "a fresh attempt");
+    assert_eq!(again["threadId"], first["threadId"]);
+    assert_eq!(again["payload"], first["payload"]);
+    assert!(again.get("proof").is_some(), "signed");
+
+    let ack = format!(
+        "{}#response",
+        uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+    );
+    answer_notice(&vta, ADMIN, &again, &ack, json!({})).await;
+    assert!(
+        !hcp::notice_still_owed(&vta.state, &again).await,
+        "acknowledged"
+    );
+    crate::operations::hcp::requeue_removal_notices(&vta.state).await;
+    let after: Vec<String> = removal_notices(&vta)
+        .into_iter()
+        .map(|(_, d)| d["threadId"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !after.contains(&thread),
+        "nothing after the acknowledgement"
+    );
+}

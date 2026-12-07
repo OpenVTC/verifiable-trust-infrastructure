@@ -579,7 +579,10 @@ Management Client's own reads still return it.
   hour after it gives up (`operations::hcp::sweep_holds`). Best effort: the
   change is recorded first, and a notice that cannot be signed or queued is
   logged and audited (`management_client.notice`, `notQueued`), never
-  retried by a loop of its own and never undoing the change.
+  undoing the change; its delivery row is recorded first, so the push
+  engine's sweep queues it again through the same engine
+  (`operations::hcp::requeue_removal_notices`, as `requeue_notices` does for
+  `hcp/grants/revoked`) until its 24 hours end.
 - **No Management Client** refuses a grant request at 0.3 with
   `hcp/grants/request:managementClientNotConfigured`, `details.reason`
   `none` or `ambiguous` and `details.setWith` naming the set task's request

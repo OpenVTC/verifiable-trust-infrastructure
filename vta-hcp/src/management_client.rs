@@ -1558,6 +1558,31 @@ pub async fn removal_notice_owed(
         .is_some_and(|d| d.state == RemovalNoticeState::Pending && now < d.gives_up_at))
 }
 
+/// Every removal notice delivery still owed at `now` that no push carries
+/// (`in_flight` is false for its `threadId`), so the spine queues it again:
+/// pending, before its `gives_up_at`, and first attempted at least
+/// [`crate::policy::NOTICE_REQUEUE_AFTER`] ago, so an attempt still being
+/// queued is never doubled (as `notify::unsent` for `hcp/grants/revoked`).
+pub async fn unsent_removal_notices(
+    stores: &HcpStores,
+    now: DateTime<Utc>,
+    in_flight: impl Fn(&str) -> bool,
+) -> Result<Vec<crate::model::RemovalNoticeDelivery>, HcpError> {
+    let grace = chrono::Duration::from_std(crate::policy::NOTICE_REQUEUE_AFTER)
+        .unwrap_or(chrono::Duration::minutes(1));
+    Ok(stores
+        .removal_notices()
+        .await?
+        .into_iter()
+        .filter(|d| {
+            d.state == RemovalNoticeState::Pending
+                && now < d.gives_up_at
+                && now >= d.first_attempt_at + grace
+                && !in_flight(&d.thread_id)
+        })
+        .collect())
+}
+
 /// Settle the removal notice on `thread_id` from `sender`'s answer: an
 /// acknowledgement, or a non-retryable refusal. Honoured only from the key
 /// it went to; `true` when it answered a notice of this provider (the

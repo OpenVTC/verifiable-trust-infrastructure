@@ -1552,8 +1552,30 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
         Vid::new(OTHER),
         t0,
         gives_up,
+        json!({ "noticeId": "urn:uuid:n" }),
     );
     h.stores.put_removal_notice(&d).await.unwrap();
+    let unsent = |now| management_client::unsent_removal_notices(&h.stores, now, |_| false);
+    assert!(
+        unsent(t0).await.unwrap().is_empty(),
+        "not while still queueing"
+    );
+    let again = unsent(t0 + Duration::minutes(5)).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].payload["noticeId"], "urn:uuid:n");
+    assert!(
+        management_client::unsent_removal_notices(&h.stores, t0 + Duration::minutes(5), |t| {
+            t == "urn:uuid:t"
+        })
+        .await
+        .unwrap()
+        .is_empty(),
+        "not while a push carries it"
+    );
+    assert!(
+        unsent(gives_up).await.unwrap().is_empty(),
+        "not past its window"
+    );
     let owed = |now| management_client::removal_notice_owed(&h.stores, "urn:uuid:t", now);
     assert!(owed(t0).await.unwrap());
     assert!(!owed(gives_up).await.unwrap());
@@ -1592,6 +1614,10 @@ async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
         .unwrap()
         .unwrap();
     assert_eq!(row.state, RemovalNoticeState::Acknowledged);
+    assert!(
+        unsent(t0 + Duration::minutes(5)).await.unwrap().is_empty(),
+        "not once acknowledged"
+    );
 
     let sweep = |now| management_client::sweep_removal_notices(&h.stores, now);
     assert_eq!(sweep(gives_up).await.unwrap(), 0, "kept an hour past");
