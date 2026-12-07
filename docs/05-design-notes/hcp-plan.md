@@ -138,6 +138,10 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   TSP, and no client needs plain HTTP. `hcp/*` over REST stays
   `permissionDenied`. The full HTTP Binding (V2) is reconsidered only if a
   client needs it.
+- **REST `hcp/*` with a required `issuer` proof: moved to V2+** (decided
+  2026-12-07; it was an H0 item). It is kept, not dropped, but no current
+  client needs it: Keyring uses DIDComm, and `vta-hcp-client` uses TSP, then
+  DIDComm. Until then `hcp/*` over REST stays `permissionDenied`.
 - **A7 (done, pulled forward):** `hcp/directives/set`, delivered with query
   results; null and empty told apart.
 - **`hcp/export` (done, pulled forward from V2):** the Management Client's
@@ -173,8 +177,7 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
   remove}`, enforced from the moment each is set on the per-request check,
   query, get, revise, withdraw and issuance; a grant a rule ends entirely is
   revoked with its notice; the export carries them.
-- **H0, harden:** X1 filed; REST `hcp/*` with a required `issuer` proof; the
-  full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
+- **H0, harden:** X1 filed; the full notice schedule and the abandonment alert (HCP 6.2.4); tombstones that
   survive a restore; a redaction census (no token in any retained store);
   the `hcp/*` tasks in `trust-task-discovery` and still no HCP discovery
   document, which needs an HCP binding in `conformsTo` (V2,
@@ -223,12 +226,15 @@ and landed on `main` on 2026-11-30, ahead of the rest of V1, so Keyring's
 - **H1, context plane:** `hcp/entries/{get,revise,withdraw}`,
   `hcp/grants/{read-own,relinquish}`, `hcp/shares/report` (`context.shared`)
   on both carriages; version history; purpose IRIs from the registry once
-  reviewed; persistent grants as a separate act; a notice service on the
-  agent's DID; Go-client interoperability. *The six tasks and version
+  reviewed; persistent grants as a separate act; Go-client
+  interoperability. *The six tasks and version
   history are served over TSP and DIDComm ([hcp-tasks.md](hcp-tasks.md) H1);
   there is no HTTP carriage (A10 dropped). Persistent grants are done (C9,
   #3022). Purpose IRIs from the registry (waiting on the DTG registry's
-  review), the notice service and Go interop are still open.*
+  review) and Go interop are still open. A "notice service on the agent's
+  DID" was dropped from the VTA plan (2026-12-07): the VTA side of notices
+  is built (#3025, #3029, #3032). Offline receipt and identities other than
+  `did:key` are a possible `vta-hcp-client` follow-up on the client side.*
 - **Done on `main` since, beside V1** ([hcp-tasks.md](hcp-tasks.md), "After
   V0"): the Management Client tasks, `hcp/grants/request/0.3` and per-grant
   notice delivery (#3029), with several Management Client keys and delayed
@@ -275,6 +281,11 @@ checkpoints are built (`vta_audit::checkpoint`, HCP 8.7's
   served tasks through `trust-task-discovery` meanwhile, and the declarations
   the document would carry (`audit_integrity`, `minimization_method`,
   `supported_categories`; question 58) have nowhere to go until it exists.
+  Route 1 was chosen on 2026-12-07 ([hcp-mcp-binding.md](hcp-mcp-binding.md)
+  §9, D1): the HCP editors moved the carriage identifier and DID-based
+  discovery to hcp-spec #81 (Draft 5); Draft 4 states that a carriage outside
+  the two bindings claims no identifier and that Core applies in full. VTI
+  will offer the informative Trust Task mapping for hcp-spec #74 by 18 Dec.
 - **The 20.2 test hook is blocked on the suite.** HCP 20.2 leaves the hook to
   the conformance suite's own specification, and 20.1 says the suite is "to be
   published"; question 48 holds our assumption (lab builds only, never where a
@@ -289,7 +300,9 @@ checkpoints are built (`vta_audit::checkpoint`, HCP 8.7's
 Before H4 or H5 starts, read [hcp-mcp-binding.md](hcp-mcp-binding.md): HCP 18.3
 requires Provider Interop (HTTP Binding + OAuth) of any provider accepting clients
 another operator runs, so MCP alone does not give today's VTA an honest claim. It
-sets out the three routes to a discovery document and the decisions they need.
+sets out the three routes to a discovery document. Route 1, a Trust Task
+carriage in HCP itself, was chosen on 2026-12-07 (D1); routes 2 and 3 are
+parked, so the MCP gateway and the OAuth sidecar are not planned.
 
 | Phase | Scope | Runnable demo | Conformance at the end |
 |---|---|---|---|
