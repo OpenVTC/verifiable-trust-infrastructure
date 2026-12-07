@@ -5,7 +5,7 @@ use affinidi_tdk::secrets_resolver::secrets::Secret;
 
 use vta_sdk::did_secrets::DidSecretsBundle;
 
-use crate::acl::{AclEntry, Role, store_acl_entry};
+use crate::acl::{AclEntry, Role};
 use crate::config::AppConfig;
 use crate::operations::did_peer::{
     mediator_did_didcomm_service, mint_did_peer_with_services, peer_secrets_to_entries,
@@ -83,14 +83,25 @@ pub async fn run_create_did_peer(
 
     // Optionally grant the new did:peer admin in the target context. Mirrors
     // `run_create_did_webvh`'s `--admin` arm (`did_webvh.rs:232-242`): same
-    // `AclEntry::new(..).with_label(..).with_contexts(..)` + `store_acl_entry`
-    // call, scoped to the target context.
+    // `AclEntry::new(..).with_label(..).with_contexts(..)` +
+    // `create_acl_entry_if_absent` call, scoped to the target context.
     if args.admin {
         let acl_ks = store.keyspace(crate::keyspaces::ACL)?;
         let entry = AclEntry::new(did.clone(), Role::Admin, "cli:create-did-peer")
             .with_label(args.label.clone())
             .with_contexts(vec![args.context.clone()]);
-        store_acl_entry(&acl_ks, &entry).await?;
+        // Only while the DID has no entry: one written meanwhile is kept, not
+        // replaced by this one.
+        if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {did}; nothing was written — use \
+                 `vta acl update` to change it"
+            )
+            .into());
+        }
         eprintln!(
             "ACL entry created: {did} (admin, context: {})",
             args.context

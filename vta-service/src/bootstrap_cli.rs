@@ -942,7 +942,19 @@ pub async fn run_context_create(
         } else {
             entry
         };
-        crate::acl::store_acl_entry(&acl_ks, &entry).await?;
+        // Only while the DID has no entry: an existing one (with its own roles
+        // and contexts) is never replaced by this context-scoped grant.
+        if crate::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {did}; it was not changed — use \
+                 `vta acl update` to add context '{}' to it",
+                record.id
+            )
+            .into());
+        }
         cs.audit_or_undo("acl.create", &did, Some(&record.id), || {
             crate::acl::delete_acl_entry(&acl_ks, &did)
         })
@@ -1400,13 +1412,22 @@ pub async fn run_context_reprovision(
     // future REST auth succeed.
     let admin_did = bundle.admin_did.clone();
     let existing = crate::acl::get_acl_entry(&state.acl_ks, &admin_did).await?;
-    if existing.is_none() {
-        use crate::acl::AclEntry;
-        use chrono::Utc;
-        let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
-            .with_contexts(vec![id.clone()])
-            .with_created_at(Utc::now().timestamp() as u64);
-        crate::acl::store_acl_entry(&state.acl_ks, &entry).await?;
+    // Conditional: an entry written for this DID after the check above is kept
+    // as it is, the same as one that existed before it.
+    let created = match existing {
+        Some(_) => false,
+        None => {
+            use crate::acl::AclEntry;
+            use chrono::Utc;
+            let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
+                .with_contexts(vec![id.clone()])
+                .with_created_at(Utc::now().timestamp() as u64);
+            crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
+                .await?
+                .is_ok()
+        }
+    };
+    if created {
         // The state's own sink, not the CLI store's: `create_key` above wrote
         // through it, and a second chained sink would start from a stale head.
         if let Err(audit) = vta_audit::record(

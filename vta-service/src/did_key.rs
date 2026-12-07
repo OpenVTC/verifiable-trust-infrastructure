@@ -6,7 +6,7 @@ use chrono::Utc;
 use dialoguer::Input;
 use zeroize::Zeroizing;
 
-use crate::acl::{AclEntry, Role, store_acl_entry};
+use crate::acl::{AclEntry, Role};
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 use crate::contexts::{self, get_context};
@@ -73,7 +73,18 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
         let entry = AclEntry::new(did.clone(), Role::Admin, "cli:create-did-key")
             .with_label(args.label.clone())
             .with_contexts(vec![args.context.clone()]);
-        store_acl_entry(&acl_ks, &entry).await?;
+        // Only while the DID has no entry: one written meanwhile is kept, not
+        // replaced by this one.
+        if vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
+            .await?
+            .is_err()
+        {
+            return Err(format!(
+                "an ACL entry already exists for {did}; nothing was written — use \
+                 `vta acl update` to change it"
+            )
+            .into());
+        }
         eprintln!(
             "ACL entry created: {} (admin, context: {})",
             did, args.context
