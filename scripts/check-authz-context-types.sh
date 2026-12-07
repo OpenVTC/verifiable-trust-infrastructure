@@ -28,8 +28,8 @@
 #
 # Tests are exempt: a fixture asserting the wire value is the point of a
 # fixture, and a test that could not name the URI could not check it. That
-# means `tests/` directories AND the inline `#[cfg(test)] mod tests` at the foot
-# of a `src/` file — two of which already carry the Cierge type as a fixture, so
+# means `tests/` directories AND every inline `#[cfg(test)]` item in a `src/`
+# file, wherever it sits — two of which already carry the Cierge type as a fixture, so
 # without this the guard would fail on day one against code that is correct.
 #
 # Run it: bash scripts/check-authz-context-types.sh
@@ -45,13 +45,46 @@ files=$(find . -path ./target -prune -o -path '*/src/*' -name '*.rs' -print 2>/d
 # Strip comments before looking at anything: a doc comment naming another
 # producer's type as an example is documentation, not a declaration, and this
 # file's own header would otherwise trip its own guard.
-# Cut the file at its first module-level `#[cfg(test)]`, then strip comments.
+# Remove every `#[cfg(test)]` item, then strip comments.
 #
-# Truncation relies on the Rust convention that the test module comes last. A
-# file that put one in the middle would have the rest of it skipped, so the line
-# count that was scanned is printed on success — a file that suddenly scans
-# almost nothing is visible rather than silently unguarded.
-production_part() { sed -e '/^#\[cfg(test)\]/q' "$1" | sed -e 's://[^"]*$::' -e 's:^[[:space:]]*//.*::'; }
+# An item is removed by brace matching, not by cutting the file at the first
+# marker: a cut skipped everything after a `#[cfg(test)]` that was not the last
+# item, so a production constant or literal placed after it went unchecked
+# (VTI-B166). The item runs from the attribute to the line where its braces
+# balance again, or to its terminating `;` if it opens none (`mod tests;`,
+# `use ...;`). String and char literals are blanked first so a `"{"` in a
+# fixture does not unbalance the count; the rest of the line after the closing
+# brace is dropped with the item. An item that never closes swallows the rest
+# of the file, which is the old behaviour and still shows in the line count
+# printed on success.
+production_part() {
+  awk '
+    function blank(s) {
+      gsub(/\\./, "", s)
+      gsub(/"[^"]*"/, "\"\"", s)
+      gsub(/\047[^\047]\047/, "", s)
+      sub(/\/\/.*/, "", s)
+      return s
+    }
+    function consume(s,   n, m) {
+      s = blank(s)
+      n = gsub(/\{/, "{", s)
+      m = gsub(/\}/, "}", s)
+      depth += n - m
+      if (n > 0) opened = 1
+      if ((opened && depth <= 0) || (!opened && s ~ /;[ \t]*$/)) skip = 0
+    }
+    skip == 0 && /^[ \t]*#\[cfg\(test\)\]/ {
+      skip = 1; depth = 0; opened = 0
+      rest = $0
+      sub(/^[ \t]*#\[cfg\(test\)\]/, "", rest)
+      consume(rest)
+      next
+    }
+    skip == 1 { consume($0); next }
+    { print }
+  ' "$1" | sed -e 's://[^"]*$::' -e 's:^[[:space:]]*//.*::'
+}
 
 declare -a decl_names=() decl_uris=() decl_files=()
 while IFS= read -r f; do

@@ -1004,6 +1004,8 @@ jobs:
           persist-credentials: false
       - name: Authorization-context type uniqueness guard
         run: bash scripts/check-authz-context-types.sh
+      - name: Authorization-context guard fixture tests
+        run: bash scripts/check-authz-context-types.test.sh
       # Unrelated to authz, but just as cheap: nothing at the repo root should be
       # a .txt/.bak/.log. `.gitignore` covers these, but it does not stop a
       # `git add -f`. `:(glob)*` does not cross `/`, so only the root is checked.
