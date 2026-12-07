@@ -2994,6 +2994,34 @@ async fn removal_0_2_records_nothing_until_the_withdrawal_is_accepted() {
     assert_eq!(members["payload"]["items"][0]["state"], "admitted");
 }
 
+/// `rooms/owner/revoke:tierUnknown` (declared retryable) means the VTA could not read the
+/// room's tier from its host — this community — and signed nothing. That is the VTA not
+/// reaching us, so it is `keyHolderUnavailable`, never `keyHolderRefused`, whose console
+/// hint points an administrator at the VTC's ACL entry for a transport fault.
+#[tokio::test]
+async fn removal_0_2_a_tier_the_vta_could_not_read_is_unavailable_not_refused() {
+    let mut fix = fixture().await;
+    let (room, alice, _) = admitted_on_open_room(&mut fix).await;
+
+    fix.vta.script(
+        OWNER_REVOKE,
+        Script::Refuse("rooms/owner/revoke:tierUnknown"),
+    );
+    let (_, answer) = admin_call(
+        &mut fix,
+        REMOVE,
+        json!({ "roomId": room, "member": alice.did, "reason": "left the board" }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&answer),
+        Some(REMOVE_KEY_HOLDER_UNAVAILABLE),
+        "{answer}"
+    );
+    let members = call_as(&fix, &fix.admin, MEMBERS, json!({ "roomId": room })).await;
+    assert_eq!(members["payload"]["items"][0]["state"], "admitted");
+}
+
 /// Re-admission after a removal works: the withdrawal is keyed on time, and the fresh
 /// credentials a second offer gives postdate it.
 #[tokio::test]
