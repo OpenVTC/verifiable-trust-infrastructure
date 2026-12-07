@@ -34,11 +34,17 @@
 //!
 //! # Rooms written before these rows existed
 //!
-//! No migration step. **A room is indexed exactly when its head row exists**: every
-//! read and write first calls [`ensure`], which builds the index from the records when
-//! the head row is absent — leaves and version rows first, the head row last, so an
-//! interrupted build is finished by the next caller. The build writes only what the
-//! records say, so two concurrent builds converge on the same rows.
+//! No migration step. **A room is indexed exactly when its head row exists and is not
+//! a build marker**: every read and write first calls [`ensure`], which builds the index
+//! from the records when it is not — leaves and version rows first, the head row last,
+//! so an interrupted build is finished by the next caller.
+//!
+//! A build claims the head row with a `building` marker before it lists the records,
+//! and every row it writes requires that marker to be still in place. A write replaces
+//! the head row, so a build a write has overtaken writes nothing more: its listing no
+//! longer says what the records hold, and the leaf rows it would remove as strays may
+//! be the write's own (VTI-B158). Callers that find a build under way finish it under
+//! the same marker; they list the same records and converge on the same rows.
 //!
 //! The commitment is unchanged: the same leaves, in the same order, through the same
 //! [`crate::merkle::root_of`] and [`crate::merkle::inclusion_proof`]. A test holds it
@@ -100,6 +106,9 @@ enum HeadRow {
         record_count: u64,
         head_version: u64,
     },
+    /// The index is being built ([`build`]) and is not to be read: the room is not
+    /// indexed yet. Never equal to an earlier marker.
+    Building { nonce: String },
 }
 
 impl HeadRow {
@@ -107,6 +116,16 @@ impl HeadRow {
         Self::Stale {
             nonce: uuid::Uuid::new_v4().to_string(),
         }
+    }
+
+    fn building() -> Self {
+        Self::Building {
+            nonce: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn is_building(&self) -> bool {
+        matches!(self, Self::Building { .. })
     }
 
     fn fresh(head: &TreeHead) -> Self {
@@ -186,12 +205,55 @@ pub(super) async fn apply(records: &KeyspaceHandle, batch: Batch) -> Result<(), 
     }
 }
 
+fn decode_head(room_id: &str, raw: &[u8]) -> Result<HeadRow, AppError> {
+    serde_json::from_slice(raw).map_err(|e| internal(room_id, e))
+}
+
 /// Index the room if it is not yet (module docs). Cheap when it is: one row read.
+///
+/// A build that a write, a [`forget`] or a finished build overtakes stops; this then
+/// looks again, a bounded number of times.
 pub(super) async fn ensure(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> {
-    if records.get_raw(head_key(room_id)).await?.is_some() {
-        return Ok(());
+    for _ in 0..CONSISTENT_SCAN_ATTEMPTS {
+        let marker = match records.get_raw(head_key(room_id)).await? {
+            None => match claim(records, room_id).await? {
+                Some(marker) => marker,
+                // Another caller claimed or indexed it first: look again.
+                None => continue,
+            },
+            Some(raw) => {
+                if !decode_head(room_id, &raw)?.is_building() {
+                    return Ok(());
+                }
+                // A build is under way, or was interrupted: finish it under its marker.
+                raw
+            }
+        };
+        build(records, room_id, marker).await?;
     }
-    build(records, room_id).await
+    Err(AppError::Conflict(format!(
+        "record index of `{room_id}`: the room kept changing while it was indexed; retry"
+    )))
+}
+
+/// The room's head row once the room is indexed — never a build marker.
+async fn indexed_head(
+    records: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<(Vec<u8>, HeadRow), AppError> {
+    for _ in 0..CONSISTENT_SCAN_ATTEMPTS {
+        ensure(records, room_id).await?;
+        // Gone or rebuilding again since `ensure` returned: index it again.
+        if let Some(raw) = records.get_raw(head_key(room_id)).await? {
+            let row = decode_head(room_id, &raw)?;
+            if !row.is_building() {
+                return Ok((raw, row));
+            }
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "record index of `{room_id}`: the room kept being reindexed while it was read; retry"
+    )))
 }
 
 /// Drop the room's head row, so the next caller rebuilds the whole index from the
@@ -200,11 +262,41 @@ pub(super) async fn forget(records: &KeyspaceHandle, room_id: &str) -> Result<()
     records.remove(head_key(room_id)).await
 }
 
-/// Build the room's index from its records: upsert every leaf and version row, remove
-/// any the records do not account for, then write the head — last, so its presence
-/// means the rest is in place.
-async fn build(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> {
+/// Claim an unindexed room's head row for a build. The marker as stored, or `None`
+/// if the row is no longer absent.
+pub(super) async fn claim(
+    records: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let marker = serde_json::to_vec(&HeadRow::building()).map_err(|e| internal(room_id, e))?;
+    let mut batch = Batch::new();
+    batch
+        .require_absent(head_key(room_id))
+        .insert_raw(head_key(room_id), marker.clone());
+    Ok(match records.apply_batch(batch).await? {
+        BatchOutcome::Applied => Some(marker),
+        BatchOutcome::Refused { .. } => None,
+    })
+}
+
+/// Build the room's index from its records, under `marker`, the head row as it was
+/// before they are listed (module docs). Returns whether it finished.
+async fn build(records: &KeyspaceHandle, room_id: &str, marker: Vec<u8>) -> Result<bool, AppError> {
     let all = super::list_records(records, room_id, None, None).await?;
+    build_over(records, room_id, marker, all).await
+}
+
+/// Write the index `all` says the room has: upsert every leaf and version row, remove
+/// any `all` does not account for, then write the head — last, so its presence means
+/// the rest is in place. Every batch requires the head row to be still `marker`, so
+/// none lands once a write has made `all` out of date. Returns whether the build
+/// finished.
+pub(super) async fn build_over(
+    records: &KeyspaceHandle,
+    room_id: &str,
+    marker: Vec<u8>,
+    all: Vec<Record>,
+) -> Result<bool, AppError> {
     let room = room_id.to_string();
     // Canonicalising and hashing every record is the one expensive step, done once per
     // room, off the async executor.
@@ -239,21 +331,35 @@ async fn build(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> 
             stray.push(k);
         }
     }
-    for chunk in stray.chunks(BUILD_CHUNK) {
+    // Applied only while the head row is still `marker`, i.e. no write has landed
+    // since `all` was listed. Refused: the room moved on; the caller looks again.
+    let under_marker = |fill: &dyn Fn(&mut Batch)| {
         let mut batch = Batch::new();
-        for k in chunk {
-            batch.remove(k.clone());
+        batch.require_unchanged(head_key(room_id), marker.clone());
+        fill(&mut batch);
+        batch
+    };
+    for chunk in stray.chunks(BUILD_CHUNK) {
+        let batch = under_marker(&|batch| {
+            for k in chunk {
+                batch.remove(k.clone());
+            }
+        });
+        if records.apply_batch(batch).await? != BatchOutcome::Applied {
+            return Ok(false);
         }
-        apply(records, batch).await?;
     }
     for chunk in rows.chunks(BUILD_CHUNK) {
-        let mut batch = Batch::new();
-        for (key, version, hash) in chunk {
-            batch
-                .insert_raw(leaf_key(room_id, key), encode_leaf(*version, hash))
-                .insert_raw(by_version_key(room_id, *version), key.as_bytes().to_vec());
+        let batch = under_marker(&|batch| {
+            for (key, version, hash) in chunk {
+                batch
+                    .insert_raw(leaf_key(room_id, key), encode_leaf(*version, hash))
+                    .insert_raw(by_version_key(room_id, *version), key.as_bytes().to_vec());
+            }
+        });
+        if records.apply_batch(batch).await? != BatchOutcome::Applied {
+            return Ok(false);
         }
-        apply(records, batch).await?;
     }
 
     let leaves = rows
@@ -267,11 +373,11 @@ async fn build(records: &KeyspaceHandle, room_id: &str) -> Result<(), AppError> 
     let (head, _) = compute(leaves, None).await?;
     let mut batch = Batch::new();
     batch
-        .require_absent(head_key(room_id))
+        .require_unchanged(head_key(room_id), marker)
         .insert(head_key(room_id), &HeadRow::fresh(&head))?;
-    // Refused: another caller built it first, from the same records.
-    records.apply_batch(batch).await?;
-    Ok(())
+    // Refused: another caller under the same marker finished first, from the same
+    // records, or the room moved on.
+    Ok(records.apply_batch(batch).await? == BatchOutcome::Applied)
 }
 
 struct Leaf {
@@ -328,24 +434,16 @@ async fn load_leaves_consistent(
     mut raw: Vec<u8>,
     mut row: HeadRow,
 ) -> Result<(Vec<u8>, HeadRow, Vec<Leaf>), AppError> {
+    // `raw` is never a build marker ([`indexed_head`]), so a match below is a room
+    // indexed throughout the scan.
     for _ in 0..CONSISTENT_SCAN_ATTEMPTS {
         let leaves = load_leaves(records, room_id).await?;
-        let after = match records.get_raw(head_key(room_id)).await? {
-            Some(after) => after,
-            // Dropped for a rebuild ([`forget`]) mid-scan: rebuild, then rescan.
-            None => {
-                ensure(records, room_id).await?;
-                records
-                    .get_raw(head_key(room_id))
-                    .await?
-                    .ok_or_else(|| internal(room_id, "the head row went while it was read"))?
-            }
-        };
-        if after == raw {
+        if records.get_raw(head_key(room_id)).await?.as_deref() == Some(raw.as_slice()) {
             return Ok((raw, row, leaves));
         }
-        row = serde_json::from_slice(&after).map_err(|e| internal(room_id, e))?;
-        raw = after;
+        // Written, or dropped for a rebuild ([`forget`]) mid-scan: rescan against the
+        // row of the room as indexed now.
+        (raw, row) = indexed_head(records, room_id).await?;
     }
     Err(AppError::Conflict(format!(
         "record index of `{room_id}`: the room kept changing while its head was computed; retry"
@@ -381,12 +479,7 @@ pub(super) async fn head(
     room_id: &str,
     key: Option<&str>,
 ) -> Result<(TreeHead, Option<InclusionProof>), AppError> {
-    ensure(records, room_id).await?;
-    let raw = records
-        .get_raw(head_key(room_id))
-        .await?
-        .ok_or_else(|| internal(room_id, "the head row went while it was read"))?;
-    let row: HeadRow = serde_json::from_slice(&raw).map_err(|e| internal(room_id, e))?;
+    let (raw, row) = indexed_head(records, room_id).await?;
     if key.is_none()
         && let HeadRow::Fresh {
             root,
