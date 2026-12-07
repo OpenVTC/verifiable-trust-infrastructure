@@ -466,7 +466,9 @@ mod tests {
         .await
         .unwrap();
 
-        let seed_store = MockSeedStore(Mutex::new(None));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(None),
+        )));
         let handle = load_active_update_key(
             &ks,
             &seed_store,
@@ -504,7 +506,9 @@ mod tests {
         };
         ks.insert(format!("key:{key_id}"), &record).await.unwrap();
 
-        let seed_store = MockSeedStore(Mutex::new(None));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(None),
+        )));
         let handle = load_active_update_key(
             &ks,
             &seed_store,
@@ -526,7 +530,9 @@ mod tests {
         // A real seed is present, so the recovery fallback runs and re-derives
         // keys — but none match this foreign pubkey, so it returns None and we
         // fall through to the terminal "no active update key" error.
-        let seed_store = MockSeedStore(Mutex::new(Some(vec![0x42u8; 32])));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(Some(vec![0x42u8; 32])),
+        )));
         let err = load_active_update_key(
             &ks,
             &seed_store,
@@ -544,7 +550,9 @@ mod tests {
     #[tokio::test]
     async fn load_active_update_key_errors_on_empty_update_keys_list() {
         let ks = test_keys_ks().await;
-        let seed_store = MockSeedStore(Mutex::new(None));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(None),
+        )));
         let err = load_active_update_key(&ks, &seed_store, "m/26'/0'/0'", "Q", &[])
             .await
             .unwrap_err();
@@ -554,7 +562,9 @@ mod tests {
     #[tokio::test]
     async fn derive_webvh_keys_returns_empty_for_zero_count() {
         let ks = test_keys_ks().await;
-        let seed_store = MockSeedStore(Mutex::new(Some(vec![0x42u8; 32])));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(Some(vec![0x42u8; 32])),
+        )));
         let result = derive_webvh_keys_block(&ks, &seed_store, "m/26'/0'/0'", 0, None)
             .await
             .expect("zero count is fine");
@@ -564,7 +574,9 @@ mod tests {
     #[tokio::test]
     async fn derive_then_install_round_trips_with_real_version_id() {
         let ks = test_keys_ks().await;
-        let seed_store = MockSeedStore(Mutex::new(Some(vec![0x42u8; 32])));
+        let seed_store = crate::keys::engine::KeyEngine::new(std::sync::Arc::new(MockSeedStore(
+            Mutex::new(Some(vec![0x42u8; 32])),
+        )));
         crate::keys::seeds::save_seed_record(
             &ks,
             &crate::keys::seeds::SeedRecord {
@@ -768,7 +780,7 @@ mod pre_rotation_e2e_tests {
     /// loose test fixtures so the `update_did_webvh` calls below stay compact.
     fn webvh_deps<'a>(
         ts: &'a TestStore,
-        seed_store: &'a dyn crate::keys::seed_store::SeedStore,
+        key_engine: &'a crate::keys::engine::KeyEngine,
         resolver: &'a DIDCacheClient,
         bridge: &'a Arc<DIDCommBridge>,
     ) -> crate::operations::did_webvh::WebvhDeps<'a> {
@@ -781,7 +793,7 @@ mod pre_rotation_e2e_tests {
             webvh_ks: &ts.webvh_ks,
             webs_ks: None,
             audit: &ts.audit,
-            seed_store,
+            key_engine,
             did_resolver: resolver,
             didcomm_bridge: bridge,
             // Test scaffolding: no mediator socket.
@@ -797,7 +809,7 @@ mod pre_rotation_e2e_tests {
     /// Stage a fresh VTA-shaped fixture: a tempdir-backed store, an
     /// active seed, and a context. Returns everything callers need to
     /// drive `create_did_webvh` then `update_did_webvh`.
-    async fn setup(context_id: &str) -> (TestStore, PlaintextSeedStore) {
+    async fn setup(context_id: &str) -> (TestStore, crate::keys::engine::KeyEngine) {
         let ts = open_test_store().await;
         let seed_store = PlaintextSeedStore::new(&ts.data_dir);
         crate::keys::seed_store::SeedStore::set(&seed_store, &[0xAAu8; 64])
@@ -821,7 +833,10 @@ mod pre_rotation_e2e_tests {
         crate::contexts::create_context(&ts.contexts_ks, context_id, "e2e ctx")
             .await
             .expect("create context");
-        (ts, seed_store)
+        (
+            ts,
+            crate::keys::engine::KeyEngine::new(Arc::new(seed_store)),
+        )
     }
 
     /// Helper: drive `create_did_webvh` for a serverless DID with the
@@ -2590,7 +2605,6 @@ mod pre_rotation_e2e_tests {
     ///   validates (VTI-KEY-041) with the SCID unchanged (VTI-KEY-040).
     #[tokio::test]
     async fn vti_key_012_rotation_keeps_algorithms_ids_relationships_and_records() {
-        use crate::keys::derivation::Bip32Extension;
         use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType};
 
         let ctx_id = "ctx-rotate-mixed";
@@ -2613,14 +2627,9 @@ mod pre_rotation_e2e_tests {
         let pq_path = crate::keys::paths::allocate_path(&ts.keys_ks, &base)
             .await
             .unwrap();
-        let seed = crate::keys::seeds::load_seed_bytes(&ts.keys_ks, &seed_store, Some(0))
+        let pq_pub = seed_store
+            .public_key_at(&ts.keys_ks, 0, &pq_path, &KeyType::MlDsa44)
             .await
-            .unwrap();
-        let root = vti_common::slip10::ExtendedSigningKey::from_seed(&seed).unwrap();
-        let pq_pub = root
-            .derive_ml_dsa_44(&pq_path)
-            .unwrap()
-            .get_public_keymultibase()
             .unwrap();
         let pq_id = format!("{did}#key-pq");
         crate::keys::save_key_record(

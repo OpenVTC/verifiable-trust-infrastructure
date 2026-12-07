@@ -299,7 +299,7 @@ impl<'a> ServiceOpDeps<'a> {
             // This bundle serves the protocol ops, none of which delete a DID.
             delete_cascade: None,
             audit: self.audit,
-            seed_store: self.seed_store,
+            key_engine: self.key_engine,
             did_resolver: self.did_resolver,
             didcomm_bridge: self.didcomm_bridge,
             // `ProtocolDeps` is assembled from the same narrow borrows this

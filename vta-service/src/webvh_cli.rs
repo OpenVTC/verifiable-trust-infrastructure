@@ -487,7 +487,7 @@ pub async fn run_delete_did(
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &signing_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose
@@ -728,7 +728,7 @@ pub async fn run_edit_did(
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &didcomm_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose
@@ -898,7 +898,7 @@ pub async fn run_register_did(
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
-        seed_store: &*seed_store,
+        key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
         did_resolver: &did_resolver,
         didcomm_bridge: &didcomm_bridge,
         // Offline: no mediator session to lend, so the seam cannot choose

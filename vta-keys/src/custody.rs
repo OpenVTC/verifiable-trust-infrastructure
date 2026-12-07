@@ -73,6 +73,7 @@
 //! | Derive an instance secret (the HCP `subject.id` and `ref` keys) | [`derive_instance_secret`] → a domain-separated 32-byte key |
 //! | Delegated-identity key at an authorized path | [`derive_delegated_identity_key`] |
 //! | An imported key's secret | [`KeyEngine::imported_secret`] |
+//! | A key the VTA recorded outside the key store, at a path inside its context's base (a did:webvh authorization key, a rotated method) | [`derive_secret_in_base`] |
 //! | Raw seed bytes | [`crate::seeds::load_seed_bytes`]. **Restricted:** see below |
 //!
 //! Every door takes the [`KeyEngine`], not a `SeedStore`: the engine loads the
@@ -154,6 +155,10 @@ pub enum CustodyViolation {
     RecordContextMissing { key_id: String, context_id: String },
     /// A record whose origin is not `Derived` was presented for derivation.
     NotDerived { key_id: String },
+    /// A key recorded outside the key store (a did:webvh authorization key's
+    /// handle, a rotated method's path) lies outside the base of the context
+    /// that holds it.
+    OutsideBase { path: String, base: String },
     /// A key referenced from a context-scoped resource (e.g. a vault entry's
     /// `signingKeyId`) is not in that resource's context or a descendant of it.
     /// Rule 7.
@@ -220,6 +225,11 @@ impl fmt::Display for CustodyViolation {
             Self::NotDerived { key_id } => {
                 write!(f, "key `{key_id}` is not a derived key")
             }
+            Self::OutsideBase { path, base } => write!(
+                f,
+                "derivation path `{path}` is outside the context base `{base}` that holds it; \
+                 refusing to derive it"
+            ),
             Self::KeyOutsideScope {
                 key_id,
                 record_context,
@@ -672,6 +682,55 @@ pub async fn derive_instance_secret(
     hasher.update(which.domain());
     hasher.update(node_bytes.as_slice());
     Ok(Zeroizing::new(hasher.finalize().into()))
+}
+
+/// A key at `path`, which must lie strictly inside `base`: rule 6 for keys
+/// the VTA allocated under a context's base and recorded outside the key store
+/// (a did:webvh authorization key's handle, a rotated verification method's
+/// path), where there is no [`KeyRecord`] for [`authorize_record_derivation`].
+///
+/// `base` is the holding context's base as stored, never a value from a
+/// request; `seed_id` the generation the key was minted from (`None`: the
+/// active one). A path outside `base`, or inside the reserved instance-secret
+/// subtree, is refused before the seed is read.
+pub async fn derive_secret_in_base(
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    seed_id: Option<u32>,
+    base: &str,
+    path: &str,
+    key_type: &KeyType,
+) -> Result<Secret, AppError> {
+    let base_path = parse_path(base).map_err(AppError::from)?;
+    let parsed = parse_path(path).map_err(AppError::from)?;
+    if is_in_instance_secret_root(&parsed) {
+        return Err(CustodyViolation::InsideInstanceSecretRoot {
+            path: path.to_string(),
+        }
+        .into());
+    }
+    if !is_strictly_within(&base_path, &parsed) {
+        return Err(CustodyViolation::OutsideBase {
+            path: path.to_string(),
+            base: base.to_string(),
+        }
+        .into());
+    }
+    let seed = engine
+        .load_seed(keys_ks, seed_id)
+        .await
+        .map_err(|e| AppError::Internal(format!("{e}")))?;
+    let root = ExtendedSigningKey::from_seed(&seed)
+        .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+    match key_type {
+        KeyType::Ed25519 => root.derive_ed25519(path),
+        KeyType::X25519 => root.derive_x25519(path),
+        KeyType::MlDsa44 => root.derive_ml_dsa_44(path),
+        KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
+        other => Err(AppError::Validation(format!(
+            "a {other} key cannot be derived as a resolver secret"
+        ))),
+    }
 }
 
 /// The most PCS member keys one [`AuthorizedPcsSearch`] derives: candidate
@@ -1197,5 +1256,67 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(*a, *other);
+    }
+
+    /// `derive_secret_in_base` derives only inside the stored base, and never
+    /// in the instance-secret subtree; inside, it is the plain derivation.
+    #[tokio::test]
+    async fn a_key_outside_its_context_base_is_refused() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        let base = "m/26'/2'/1'";
+
+        let inside = derive_secret_in_base(
+            &keys,
+            &engine,
+            None,
+            base,
+            "m/26'/2'/1'/4'",
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap();
+        let expected = ExtendedSigningKey::from_seed(&[7u8; 32])
+            .unwrap()
+            .derive_ed25519("m/26'/2'/1'/4'")
+            .unwrap();
+        assert_eq!(inside.get_private_bytes(), expected.get_private_bytes());
+
+        // Another context's key: a string prefix of the base is not inside it.
+        for path in ["m/26'/2'/10'/0'", "m/26'/2'/1'", "m/26'/2'/0'/3'"] {
+            let err = derive_secret_in_base(&keys, &engine, None, base, path, &KeyType::Ed25519)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AppError::Forbidden(_)), "{path}: {err}");
+        }
+        let err = derive_secret_in_base(
+            &keys,
+            &engine,
+            None,
+            "m/26'",
+            &format!("{}/0'", INSTANCE_SECRET_ROOT),
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Forbidden(_)), "{err}");
     }
 }

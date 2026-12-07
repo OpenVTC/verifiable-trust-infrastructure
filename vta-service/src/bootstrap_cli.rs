@@ -1203,7 +1203,7 @@ pub async fn run_context_delete(
             webvh_ks: &webvh_ks,
             webs_ks: Some(&webs_ks),
             audit: &audit_sink,
-            seed_store: &*seed_store,
+            key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),
             did_resolver: &did_resolver,
             didcomm_bridge: &no_bridge,
             // Offline: no mediator session at all, so the seam is left with

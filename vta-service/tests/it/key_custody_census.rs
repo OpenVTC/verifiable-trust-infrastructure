@@ -47,8 +47,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-keys/src/custody.rs",
-        5,
-        "the custody doors, deriving from the seed the key engine loads: the root for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys)",
+        6,
+        "the custody doors, deriving from the seed the key engine loads: the root for an authorized record (holding the root privately), for an authorized PCS member key (returning only its domain-separated seed — the hidden-vetting domain, or the events key's own, VTI-EVT-212), for an authorized, bounded PCS key search inside one context's base (returning only which candidate matched), and for an instance secret at its fixed node in the reserved m/26'/10' subtree (returning only its domain-separated hash; rule 8, the HCP subject.id and ref keys); and a key the VTA recorded outside the key store, re-derived only at a path strictly inside its stored context base (derive_secret_in_base: did:webvh authorization keys and rotated methods)",
     ),
     (
         "vta-keys/src/derivation.rs",
@@ -67,16 +67,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "seed rotation: old and new seed to re-encrypt imported keys; gated by require_instance_authority",
     ),
     // ── Network-reachable, but no caller-chosen path or key id ───────────
-    (
-        "vta-service/src/operations/did_webvh/update/keys.rs",
-        4,
-        "webvh update keys at allocate/peek paths under the DID's base, and re-derivation from a VTA-written WebvhKeyHandle",
-    ),
-    (
-        "vta-service/src/operations/did_webvh/update/rotate.rs",
-        2,
-        "rotate-keys: replacement keys at paths allocated under the DID's own context base; only methods under the DID whose records are in its context are rotated (validate_document_for_update refuses foreign method ids)",
-    ),
     (
         "vta-service/src/did_key.rs",
         1,

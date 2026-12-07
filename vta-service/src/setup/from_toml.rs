@@ -1378,7 +1378,6 @@ pub async fn apply_inputs(
                     &webvh_ks,
                     &service_state_ks,
                     &audit,
-                    &*wizard_seed_store,
                     &wizard_engine,
                     ui,
                 )
@@ -2332,7 +2331,6 @@ async fn register_vta_did_on_host(
     webvh_ks: &KeyspaceHandle,
     service_state_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
-    seed_store: &dyn SeedStore,
     key_engine: &crate::keys::engine::KeyEngine,
     ui: &dyn SetupUi,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2380,7 +2378,7 @@ async fn register_vta_did_on_host(
         webvh_ks,
         webs_ks: None,
         audit,
-        seed_store,
+        key_engine,
         did_resolver: &resolver,
         didcomm_bridge: &bridge,
         #[cfg(feature = "tsp")]

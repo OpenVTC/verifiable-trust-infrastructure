@@ -443,7 +443,7 @@ mod tests {
     fn deps<'a>(
         webvh_ks: &'a KeyspaceHandle,
         audit: &'a vta_audit::SharedAuditSink,
-        seed: &'a dyn crate::keys::seed_store::SeedStore,
+        key_engine: &'a crate::keys::engine::KeyEngine,
         resolver: &'a DIDCacheClient,
         bridge: &'a Arc<DIDCommBridge>,
     ) -> super::super::WebvhDeps<'a> {
@@ -456,7 +456,7 @@ mod tests {
             webvh_ks,
             webs_ks: None,
             audit,
-            seed_store: seed,
+            key_engine,
             did_resolver: resolver,
             didcomm_bridge: bridge,
             // Test scaffolding: no mediator socket.
@@ -469,7 +469,9 @@ mod tests {
     async fn rejects_non_super_admin() {
         let (_dir, webvh_ks, audit) = setup().await;
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -495,7 +497,9 @@ mod tests {
     async fn rejects_when_did_not_found() {
         let (_dir, webvh_ks, audit) = setup().await;
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -526,7 +530,9 @@ mod tests {
         webvh_store::store_did(&webvh_ks, &rec).await.unwrap();
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -563,7 +569,9 @@ mod tests {
             .unwrap();
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
@@ -598,7 +606,9 @@ mod tests {
         // Note: no `store_did_log` call.
 
         let resolver = resolver().await;
-        let seed = crate::keys::seed_store::PlaintextSeedStore::new(_dir.path());
+        let seed = crate::keys::engine::KeyEngine::new(Arc::new(
+            crate::keys::seed_store::PlaintextSeedStore::new(_dir.path()),
+        ));
         let bridge = bridge();
         let deps = deps(&webvh_ks, &audit, &seed, &resolver, &bridge);
         let err = register_did_with_server(
