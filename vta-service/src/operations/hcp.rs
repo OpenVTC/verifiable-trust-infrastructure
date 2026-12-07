@@ -340,6 +340,13 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
     apply_due_removals(state, chrono::Utc::now()).await;
+    match vta_hcp::management_client::sweep_removal_notices(&state.hcp.stores, chrono::Utc::now())
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(deliveries = n, "forgot ended hcp removal notice deliveries"),
+        Err(e) => tracing::warn!(error = %e, "hcp removal notice sweep failed; retrying next pass"),
+    }
     // VC Evidence: keep the status lists fresh and move entries between
     // active, suspended and revoked (HCP 14.7).
     crate::trust_tasks::hcp::refresh_credential_statuses(state).await;
@@ -352,9 +359,9 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
 /// fatal to the sweep, so a failure is logged and the removal stays pending
 /// for the next pass. While `[hcp] management_client` names the Management
 /// Client, none takes effect: each is held, and once the configuration no
-/// longer names one, each held removal waits a fresh removal delay. No notice
-/// channel to admin keys exists yet, so the listed keys and the target learn
-/// of it from `hcp/management-client/get`.
+/// longer names one, each held removal waits a fresh removal delay. Each
+/// removal held, resumed, applied or lapsed is then told to the person's keys
+/// and its target ([`notify_removal_events`]), best effort.
 pub(crate) async fn apply_due_removals(
     state: &crate::server::AppState,
     now: chrono::DateTime<chrono::Utc>,
@@ -367,7 +374,7 @@ pub(crate) async fn apply_due_removals(
             return;
         }
     };
-    match vta_hcp::management_client::apply_due(
+    match vta_hcp::management_client::apply_due_with_events(
         &state.hcp.stores,
         &state.audit_sink,
         configured.as_deref(),
@@ -377,18 +384,235 @@ pub(crate) async fn apply_due_removals(
     )
     .await
     {
-        Ok(o) if o == vta_hcp::management_client::DueOutcome::default() => {}
-        Ok(o) => tracing::info!(
-            applied = o.applied,
-            lapsed = o.lapsed,
-            held = o.held,
-            resumed = o.resumed,
-            "hcp management-client pending removals settled"
-        ),
+        Ok((o, _)) if o == vta_hcp::management_client::DueOutcome::default() => {}
+        Ok((o, events)) => {
+            tracing::info!(
+                applied = o.applied,
+                lapsed = o.lapsed,
+                held = o.held,
+                resumed = o.resumed,
+                "hcp management-client pending removals settled"
+            );
+            notify_removal_events(state, &events).await;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "hcp management-client removals not applied; retrying next pass")
         }
     }
+}
+
+/// Tell each removal event to its recipients
+/// (`hcp/management-client/removal-notice`; the suite's
+/// `hcp/management-client/set`, Removal delay, items 1 to 5): per event one
+/// `noticeId`; per recipient a signed document on its own `threadId`, its
+/// delivery recorded, pushed through the push engine's one retry loop until
+/// that key acknowledges, refuses, or 24 hours pass
+/// ([`crate::messaging::push::push_trust_task_until_answered`]: TSP before
+/// DIDComm, and the TSP reconnect resend). Best effort: the change is already
+/// recorded, and a failure to sign or queue is logged and audited
+/// ([`vta_hcp::management_client::NOTICE_ACTION`], `notQueued`), never
+/// returned.
+pub(crate) async fn notify_removal_events(
+    state: &crate::server::AppState,
+    events: &[vta_hcp::management_client::RemovalEvent],
+) {
+    if events.is_empty() {
+        return;
+    }
+    let vta_did = state.config.read().await.vta_did.clone();
+    for event in events {
+        let notice_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let payload = event.payload(&notice_id);
+        for recipient in &event.recipients {
+            let thread_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+            let outcome =
+                send_removal_notice(state, vta_did.as_deref(), recipient, &thread_id, &payload)
+                    .await;
+            let (result, error) = match &outcome {
+                Ok(push) => {
+                    tracing::info!(
+                        notice = %notice_id,
+                        event = event.kind.as_str(),
+                        push = %push,
+                        "hcp removal notice queued"
+                    );
+                    ("queued", None)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        notice = %notice_id,
+                        event = event.kind.as_str(),
+                        error = %e,
+                        "hcp removal notice not queued; the change stands"
+                    );
+                    ("notQueued", Some(e.as_str()))
+                }
+            };
+            let detail = serde_json::json!({
+                "noticeId": notice_id,
+                "threadId": thread_id,
+                "event": event.kind.as_str(),
+                "target": event.removal.did.as_str(),
+                "requestedBy": event.removal.requested_by.as_str(),
+                "error": error,
+            })
+            .to_string();
+            vta_audit::record_with_detail_best_effort(
+                &state.audit_sink,
+                vta_hcp::management_client::NOTICE_ACTION,
+                vta_did.as_deref().unwrap_or("vta"),
+                Some(recipient.as_str()),
+                result,
+                None,
+                None,
+                Some(&detail),
+            )
+            .await;
+        }
+    }
+}
+
+/// Sign, record and queue the first attempt at one removal notice to
+/// `recipient`. `Ok` is the push id: queued, not delivered.
+async fn send_removal_notice(
+    state: &crate::server::AppState,
+    vta_did: Option<&str>,
+    recipient: &Vid,
+    thread_id: &str,
+    payload: &serde_json::Value,
+) -> Result<String, String> {
+    let Some(vta_did) = vta_did else {
+        return Err("no VTA DID".into());
+    };
+    let now = chrono::Utc::now();
+    let mut doc = serde_json::json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+        "issuer": vta_did,
+        "recipient": recipient.as_str(),
+        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "threadId": thread_id,
+        "payload": payload,
+    });
+    if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {
+        return Err("the notice could not be signed".into());
+    }
+    let deliver_for = vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR;
+    let gives_up_at = now
+        + chrono::Duration::from_std(deliver_for).map_err(|e| format!("delivery window: {e}"))?;
+    let notice_id = payload
+        .get("noticeId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    state
+        .hcp
+        .stores
+        .put_removal_notice(&vta_hcp::model::RemovalNoticeDelivery::pending(
+            notice_id,
+            thread_id.to_owned(),
+            recipient.clone(),
+            now,
+            gives_up_at,
+        ))
+        .await
+        .map_err(|e| format!("delivery not recorded: {e}"))?;
+    crate::messaging::push::push_trust_task_until_answered(
+        state,
+        recipient.as_str(),
+        doc,
+        deliver_for,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// For the push engine ([`vti_common::trust_task_push::PushReissuer::still_owed`]):
+/// `Some` for a removal notice, owed while its delivery is pending and inside
+/// its 24 hours; `None` for any other document. A store fault keeps it going.
+pub(crate) async fn removal_notice_still_owed(
+    state: &crate::server::AppState,
+    document: &serde_json::Value,
+) -> Option<bool> {
+    let ty = document.get("type").and_then(serde_json::Value::as_str)?;
+    if ty.strip_suffix("#request").unwrap_or(ty)
+        != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+    {
+        return None;
+    }
+    let thread = document
+        .get("threadId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Some(
+        match vta_hcp::management_client::removal_notice_owed(
+            &state.hcp.stores,
+            thread,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            Ok(owed) => owed,
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp removal notice state not read");
+                true
+            }
+        },
+    )
+}
+
+/// A key's acknowledgement of the removal notice on `thread`, from the
+/// transport-authenticated `sender`: ends delivery to it.
+pub(crate) async fn removal_notice_acknowledged(
+    state: &crate::server::AppState,
+    sender: &Vid,
+    thread: &str,
+) {
+    if let Err(e) =
+        vta_hcp::management_client::removal_notice_answered(&state.hcp.stores, thread, sender, true)
+            .await
+    {
+        tracing::warn!(error = %e, "hcp removal notice acknowledgement not recorded");
+    }
+}
+
+/// A `trust-task-error` on `thread`: `None` when no removal notice went on
+/// it; else `Some(true)`, consumed. A non-retryable error from the key it
+/// went to ends delivery to that key; a retryable one leaves it to the push
+/// engine.
+pub(crate) async fn removal_notice_error(
+    state: &crate::server::AppState,
+    sender: &str,
+    thread: &str,
+    doc: &serde_json::Value,
+) -> Option<bool> {
+    match state.hcp.stores.removal_notice(thread).await {
+        Ok(Some(_)) => {}
+        _ => return None,
+    }
+    let retryable = doc
+        .pointer("/payload/retryable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let code = doc
+        .pointer("/payload/code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if retryable || code == "unavailable" {
+        tracing::info!(code, "a key asked for the hcp removal notice to be retried");
+        return Some(true);
+    }
+    if let Err(e) = vta_hcp::management_client::removal_notice_answered(
+        &state.hcp.stores,
+        thread,
+        &Vid::new(sender),
+        false,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "hcp removal notice refusal not recorded");
+    }
+    Some(true)
 }
 
 /// Run [`sweep_holds`] every [`HOLD_SWEEP_INTERVAL`] for the life of the

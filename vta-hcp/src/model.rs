@@ -957,6 +957,64 @@ pub struct PendingRemovalRecord {
     pub held_since: Option<DateTime<Utc>>,
 }
 
+/// The delivery of one `hcp/management-client/removal-notice` to one
+/// recipient, in `hcp_holds` under `mcnotice:<threadId>`: what the push
+/// engine asks before each attempt (`still_owed`), and what the recipient's
+/// acknowledgement settles. Never backed up: it lives only as long as the
+/// push it belongs to (24 hours, then swept).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct RemovalNoticeDelivery {
+    /// The notice's `noticeId`, shared by every recipient of one event.
+    pub notice_id: String,
+    /// This recipient's `threadId`, the same on every attempt to it.
+    pub thread_id: String,
+    /// The key told.
+    pub recipient: Vid,
+    /// When the first attempt was signed.
+    pub first_attempt_at: DateTime<Utc>,
+    /// No attempt is made at or after it (24 hours after the first).
+    pub gives_up_at: DateTime<Utc>,
+    /// Where it stands.
+    pub state: RemovalNoticeState,
+}
+
+impl RemovalNoticeDelivery {
+    /// A pending delivery of `notice_id` to `recipient` on `thread_id`,
+    /// first attempted at `at`, given up at `gives_up_at`.
+    #[must_use]
+    pub fn pending(
+        notice_id: String,
+        thread_id: String,
+        recipient: Vid,
+        at: DateTime<Utc>,
+        gives_up_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            notice_id,
+            thread_id,
+            recipient,
+            first_attempt_at: at,
+            gives_up_at,
+            state: RemovalNoticeState::Pending,
+        }
+    }
+}
+
+/// Where one removal notice's delivery to one recipient stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum RemovalNoticeState {
+    /// Not yet acknowledged; attempts continue until `gives_up_at`.
+    Pending,
+    /// The recipient acknowledged it.
+    Acknowledged,
+    /// The recipient refused it with a non-retryable error.
+    Refused,
+}
+
 /// One key on the Management Client list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

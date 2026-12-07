@@ -1692,10 +1692,15 @@ When adding a flow, add it here and a line to the root index.
   same loop forgets the token hashes of ended grants
   (`vta_hcp::check::sweep_ended_tokens`) and applies due Management Client
   removals (`apply_due_removals` → `vta_hcp::management_client::apply_due`,
-  #1506: logged on failure, never ending the sweep; no notice is sent, a
-  gap), holding every pending removal while `[hcp] management_client` names
+  #1506: logged on failure, never ending the sweep), holding every pending removal while `[hcp] management_client` names
   the Management Client and giving each a fresh removal delay once it no
-  longer does (#1511). A per-request check's refusal is
+  longer does (#1511). Each removal event (`set`, the sweep, `enrolled`'s
+  `drop_stale_with_events`) is told to the person's keys and the target by
+  `operations::hcp::notify_removal_events` (`hcp/management-client/removal-notice`,
+  pushed until answered, best effort: logged and audited
+  `management_client.notice`, never undoing the change); the acknowledgement
+  and refusal route through `hcp::is_notice_answer` / `notice_error`, and
+  `notice_still_owed` stops a delivery its `mcnotice:` row no longer owes. A per-request check's refusal is
   recorded through `hcp::refuse_token` (`vta_hcp::check::denied_event`), so a
   wrong-VID row names the leaked token's grant; the answer never does.
   **The approval is spent only by an issued grant**: `consent_status` takes

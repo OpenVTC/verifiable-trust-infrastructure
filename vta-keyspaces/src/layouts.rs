@@ -1790,6 +1790,12 @@ pub const HCP_HOLDS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"fetched:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
+        // `mcnotice:<thread id>`: one removal notice's delivery to one key.
+        Family {
+            name: "mcnotice",
+            head: b"mcnotice:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

@@ -349,6 +349,10 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // the site whose request it fetched, and receives only its
     // acknowledgement (`hcp::handle_notice_answer`).
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ISSUED_0_1,
+    // `hcp/management-client/removal-notice` is sent like the notice: the VTA
+    // tells each Management Client key of a removal, and receives only its
+    // acknowledgement (`hcp::handle_notice_answer`).
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
