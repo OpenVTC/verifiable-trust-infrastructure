@@ -3175,6 +3175,14 @@ pub const TASK_HCP_GRANTS_REVOKE_0_1: &str =
 pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
     <vti_specs::hcp::grants::revoked::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `hcp/management-client/removal-notice/0.1` — the provider tells each of the
+/// person's Management Client keys, and the target, of a removal from the list:
+/// requested, held, resumed, cancelled, applied or lapsed (trust-tasks-tf
+/// #1512). **Sent** by the VTA, never served by it; the key's acknowledgement
+/// (`#response`) is what the VTA receives.
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
+    <vti_specs::hcp::management_client::removal_notice::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
 /// provider to fetch a site's signed `hcp/grants/request` from the site, after
 /// the person scanned the site's code (the suite's question 77). The provider
@@ -3416,6 +3424,7 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -3964,6 +3973,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
@@ -4078,7 +4088,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 51);
+        assert_eq!(HCP_URIS.len(), 52);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

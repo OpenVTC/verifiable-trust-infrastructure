@@ -73,13 +73,18 @@ use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
 use crate::model::{
     Disposition, EntryAuthorRecord, EntryRecord, KeyPeriod, ManagementClientKeyRecord,
-    ManagementClientRecord, PendingRemovalRecord,
+    ManagementClientRecord, PendingRemovalRecord, RemovalNoticeState,
 };
 use crate::store::{HcpStores, Read};
 
 /// The audit action of every change to the list. Not an `hcp.*` action:
 /// HCP 8.1 defines no such event, and the HCP read index projects only those.
 pub const SET_ACTION: &str = "management_client.set";
+
+/// The audit action of each removal notice the provider queued, or could not
+/// (`hcp/management-client/removal-notice`): one row per recipient of an
+/// event, outcome `queued` or `notQueued`. Not an `hcp.*` action.
+pub const NOTICE_ACTION: &str = "management_client.notice";
 
 /// The most keys the provider accepts on the list (`maxKeys`, at most 8).
 pub const MAX_KEYS: usize = 8;
@@ -372,8 +377,19 @@ fn former_keys(record: &ManagementClientRecord) -> Vec<KeyPeriod> {
 /// `removedBy`, and the first remaining key becomes primary where the
 /// primary left. Best effort: a failure leaves them ignored, as before.
 pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
+    drop_stale_with_events(stores, resolution).await;
+}
+
+/// [`drop_stale`], also returning the pending removals it ended
+/// ([`RemovalEvent`], `lapsed` with `targetLeft`): those whose target was
+/// dropped and that carry no compromise mark, each to be told to the
+/// person's keys and its target (`hcp/management-client/removal-notice`).
+pub async fn drop_stale_with_events(
+    stores: &HcpStores,
+    resolution: &Resolution,
+) -> Vec<RemovalEvent> {
     let Some(read) = &resolution.stale else {
-        return;
+        return Vec::new();
     };
     let _write = LIST_WRITE.lock().await;
     let mut next = read.record.clone();
@@ -383,12 +399,31 @@ pub async fn drop_stale(stores: &HcpStores, resolution: &Resolution) {
     }
     settle_departed(&mut next);
     match stores.set_management_client(Some(read), &next).await {
-        Ok(true) => tracing::info!(
-            dropped = resolution.dropped.len(),
-            "stored HCP Management Client keys that are no longer unrestricted admins were dropped"
-        ),
-        Ok(false) => {}
-        Err(e) => tracing::warn!(error = %e, "stale HCP Management Client keys were not dropped"),
+        Ok(true) => {
+            tracing::info!(
+                dropped = resolution.dropped.len(),
+                "stored HCP Management Client keys that are no longer unrestricted admins were dropped"
+            );
+            let in_effect: Vec<Vid> = resolution.keys.iter().map(|k| k.did.clone()).collect();
+            read.record
+                .pending
+                .iter()
+                .filter(|p| !next.pending.iter().any(|q| same_removal(p, q)))
+                .map(|p| RemovalEvent {
+                    kind: RemovalEventKind::Lapsed,
+                    removal: p.clone(),
+                    occurred_at: now,
+                    cancelled_by: None,
+                    lapse_reason: Some(LapseReason::TargetLeft),
+                    recipients: dedup(in_effect.iter().chain(std::iter::once(&p.did)).cloned()),
+                })
+                .collect()
+        }
+        Ok(false) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "stale HCP Management Client keys were not dropped");
+            Vec::new()
+        }
     }
 }
 
@@ -566,6 +601,12 @@ pub struct SetOutcome {
     pub removed: Vec<Vid>,
     /// The removals pending after the request, soonest first.
     pub pending: Vec<PendingRemovalRecord>,
+    /// What the request did to pending removals, each to be told to the
+    /// person's keys and its target (`hcp/management-client/removal-notice`):
+    /// a removal requested, cancelled (by `cancelRemoval` or a replacement),
+    /// or lapsed (its requester removed itself, or its target left). Empty
+    /// where nothing was recorded.
+    pub events: Vec<RemovalEvent>,
 }
 
 impl SetOutcome {
@@ -724,6 +765,7 @@ pub async fn set(
             previous: c.previous.clone(),
             removed: c.removed.clone(),
             pending: c.record.pending.clone(),
+            events: Vec::new(),
         };
         if !change.changed {
             return Ok(outcome(&change));
@@ -733,7 +775,13 @@ pub async fn set(
             .set_management_client(read.as_ref(), &change.record)
             .await?
         {
-            return Ok(outcome(&change));
+            let before = read
+                .as_ref()
+                .map(|r| r.record.pending.as_slice())
+                .unwrap_or_default();
+            let mut done = outcome(&change);
+            done.events = set_events(before, &change.record, req, &issuer, now, candidates);
+            return Ok(done);
         }
     }
     Err(HcpError::Internal(
@@ -1038,7 +1086,7 @@ impl DueOutcome {
 
 /// One pending removal a pass settled, holds or releases, and the audit
 /// row's outcome for it.
-type DueRow = (PendingRemovalRecord, &'static str);
+type DueRow = (PendingRemovalRecord, &'static str, Option<LapseReason>);
 
 /// Settle the pending removals at `now` (trust-tasks-tf #1506, "Removal
 /// delay"), the sweep's one pass over them.
@@ -1082,13 +1130,30 @@ pub async fn apply_due(
     policy: &crate::policy::HcpPolicy,
     now: DateTime<Utc>,
 ) -> Result<DueOutcome, HcpError> {
+    apply_due_with_events(stores, audit, configured, candidates, policy, now)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+/// [`apply_due`], also returning what the pass did to each removal it
+/// settled, held or released ([`RemovalEvent`]: `applied`, `lapsed`, `held`,
+/// `resumed`), each to be told to the person's keys and its target
+/// (`hcp/management-client/removal-notice`). Empty when nothing was recorded.
+pub async fn apply_due_with_events(
+    stores: &HcpStores,
+    audit: &vta_audit::SharedAuditSink,
+    configured: Option<&str>,
+    candidates: &[Vid],
+    policy: &crate::policy::HcpPolicy,
+    now: DateTime<Utc>,
+) -> Result<(DueOutcome, Vec<RemovalEvent>), HcpError> {
     let delay = chrono::Duration::from_std(policy.removal_delay())
         .map_err(|e| HcpError::Internal(format!("removal delay: {e}")))?;
     let _write = LIST_WRITE.lock().await;
     let mut audited: Vec<(Vid, Vid, DateTime<Utc>, &'static str)> = Vec::new();
     for _ in 0..CAS_ATTEMPTS {
         let Some(read) = stores.management_client_for_update().await? else {
-            return Ok(DueOutcome::default());
+            return Ok((DueOutcome::default(), Vec::new()));
         };
         let mut next = read.record.clone();
         let (rows, outcome) = if configured.is_some() {
@@ -1097,10 +1162,10 @@ pub async fn apply_due(
             settle_pending(&mut next, candidates, now, delay)
         };
         if outcome.is_empty() {
-            return Ok(DueOutcome::default());
+            return Ok((DueOutcome::default(), Vec::new()));
         }
         next.changed_at = now;
-        for (p, result) in &rows {
+        for (p, result, _) in &rows {
             let removal = (
                 p.did.clone(),
                 p.requested_by.clone(),
@@ -1139,20 +1204,34 @@ pub async fn apply_due(
             audited.push(removal);
         }
         if stores.set_management_client(Some(&read), &next).await? {
-            for (p, result) in &rows {
-                // No notice channel to admin keys exists yet: the listed keys
-                // and the target learn of it from `hcp/management-client/get`.
+            let mut events = Vec::with_capacity(rows.len());
+            for (p, result, reason) in rows {
                 tracing::info!(
                     target_key = %p.did.as_str(),
                     requested_by = %p.requested_by.as_str(),
                     outcome = result,
                     "HCP Management Client pending removal settled"
                 );
+                let kind = match result {
+                    "removalHeld" => RemovalEventKind::Held,
+                    "removalResumed" => RemovalEventKind::Resumed,
+                    "removalApplied" => RemovalEventKind::Applied,
+                    _ => RemovalEventKind::Lapsed,
+                };
+                let recipients = recipients(&next, configured, candidates, &p.did);
+                events.push(RemovalEvent {
+                    kind,
+                    removal: p,
+                    occurred_at: now,
+                    cancelled_by: None,
+                    lapse_reason: reason,
+                    recipients,
+                });
             }
-            return Ok(outcome);
+            return Ok((outcome, events));
         }
     }
-    Ok(DueOutcome::default())
+    Ok((DueOutcome::default(), Vec::new()))
 }
 
 /// Under `[hcp] management_client`: mark every pending removal not yet held
@@ -1165,7 +1244,7 @@ fn hold_pending(
     let mut outcome = DueOutcome::default();
     for p in record.pending.iter_mut().filter(|p| p.held_since.is_none()) {
         p.held_since = Some(now);
-        rows.push((p.clone(), "removalHeld"));
+        rows.push((p.clone(), "removalHeld", None));
         outcome.held += 1;
     }
     (rows, outcome)
@@ -1184,7 +1263,7 @@ fn settle_pending(
     for p in record.pending.iter_mut().filter(|p| p.held_since.is_some()) {
         p.effective_at = now + delay;
         // The row names when it was held and its new `effectiveAt`.
-        rows.push((p.clone(), "removalResumed"));
+        rows.push((p.clone(), "removalResumed", None));
         p.held_since = None;
         outcome.resumed += 1;
     }
@@ -1218,19 +1297,337 @@ fn settle_pending(
         } else {
             outcome.lapsed += 1;
         }
-        rows.push((
-            p,
-            if applies {
-                "removalApplied"
-            } else {
-                "removalLapsed"
-            },
-        ));
+        let (result, reason) = if applies {
+            ("removalApplied", None)
+        } else if !requester_listed {
+            ("removalLapsed", Some(LapseReason::RequesterNotListed))
+        } else {
+            ("removalLapsed", Some(LapseReason::LastKey))
+        };
+        rows.push((p, result, reason));
     }
     if outcome.applied + outcome.lapsed > 0 {
+        // A removal whose target left with an applied one, and that carries
+        // no mark, ends with it: it lapses too.
+        let before = record.pending.clone();
         settle_departed(record);
+        for p in before
+            .into_iter()
+            .filter(|p| !record.pending.iter().any(|q| same_removal(p, q)))
+        {
+            outcome.lapsed += 1;
+            rows.push((p, "removalLapsed", Some(LapseReason::TargetLeft)));
+        }
     }
     (rows, outcome)
+}
+
+/// What happened to a pending removal: the `event` of
+/// `hcp/management-client/removal-notice` (trust-tasks-tf #1512).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RemovalEventKind {
+    /// A listed key asked to remove another key, or to mark a former one.
+    Requested,
+    /// `[hcp] management_client` names the Management Client; it waits.
+    Held,
+    /// The configuration no longer names one; a fresh delay runs.
+    Resumed,
+    /// A listed key's `cancelRemoval`, or a replacement, ended it.
+    Cancelled,
+    /// It took effect.
+    Applied,
+    /// It ended with nothing changed.
+    Lapsed,
+}
+
+impl RemovalEventKind {
+    /// The wire value of `event`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Held => "held",
+            Self::Resumed => "resumed",
+            Self::Cancelled => "cancelled",
+            Self::Applied => "applied",
+            Self::Lapsed => "lapsed",
+        }
+    }
+}
+
+/// Why a pending removal lapsed: the notice's `lapseReason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LapseReason {
+    /// Its requester was no longer listed at `effectiveAt`, or removed itself.
+    RequesterNotListed,
+    /// Applying it would have left the list empty.
+    LastKey,
+    /// Its target left the list first, and it carried no compromise mark.
+    TargetLeft,
+}
+
+impl LapseReason {
+    /// The wire value of `lapseReason`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RequesterNotListed => "requesterNotListed",
+            Self::LastKey => "lastKey",
+            Self::TargetLeft => "targetLeft",
+        }
+    }
+}
+
+/// One thing that happened to a pending removal, recorded, and owed to the
+/// person's keys and the target as an `hcp/management-client/removal-notice`
+/// (the suite's `hcp/management-client/set`, Removal delay, items 1 to 5).
+/// The notice is best effort: the change it reports is already recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RemovalEvent {
+    /// What happened.
+    pub kind: RemovalEventKind,
+    /// The removal, as recorded when it happened.
+    pub removal: PendingRemovalRecord,
+    /// When the provider recorded it.
+    pub occurred_at: DateTime<Utc>,
+    /// For [`RemovalEventKind::Cancelled`]: the key that ended it.
+    pub cancelled_by: Option<Vid>,
+    /// For [`RemovalEventKind::Lapsed`]: why.
+    pub lapse_reason: Option<LapseReason>,
+    /// Who is told, each once: every key on the list in effect, the stored
+    /// list's keys where the configuration names the Management Client, and
+    /// the target ("Delivery", rule 1).
+    pub recipients: Vec<Vid>,
+}
+
+impl RemovalEvent {
+    /// The notice's payload, under `notice_id` (one per event, the same to
+    /// every recipient and on every attempt).
+    #[must_use]
+    pub fn payload(&self, notice_id: &str) -> Value {
+        let removal = pending_json(std::slice::from_ref(&self.removal))
+            .as_array()
+            .and_then(|a| a.first().cloned())
+            .unwrap_or(Value::Null);
+        let mut v = json!({
+            "noticeId": notice_id,
+            "event": self.kind.as_str(),
+            "occurredAt": at(self.occurred_at),
+            "removal": removal,
+        });
+        if let (RemovalEventKind::Cancelled, Some(by)) = (self.kind, &self.cancelled_by) {
+            v["cancelledBy"] = json!(by.as_str());
+        }
+        if let (RemovalEventKind::Lapsed, Some(reason)) = (self.kind, self.lapse_reason) {
+            v["lapseReason"] = json!(reason.as_str());
+        }
+        v
+    }
+}
+
+/// Whether two records are one removal: the same target, requester and
+/// `requestedAt`.
+fn same_removal(a: &PendingRemovalRecord, b: &PendingRemovalRecord) -> bool {
+    a.did == b.did && a.requested_by == b.requested_by && a.requested_at == b.requested_at
+}
+
+/// `dids` in order, each once.
+fn dedup(dids: impl IntoIterator<Item = Vid>) -> Vec<Vid> {
+    let mut out: Vec<Vid> = Vec::new();
+    for d in dids {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// Who is told of an event about a removal of `target`, with `record` as
+/// written: the keys in effect (the configured one; else the stored keys
+/// still candidates; else the sole candidate), the stored keys still
+/// candidates where the configuration names one, and the target.
+fn recipients(
+    record: &ManagementClientRecord,
+    configured: Option<&str>,
+    candidates: &[Vid],
+    target: &Vid,
+) -> Vec<Vid> {
+    let stored = record
+        .keys
+        .iter()
+        .map(|k| &k.did)
+        .filter(|d| candidates.contains(d))
+        .cloned();
+    let in_effect: Vec<Vid> = match configured {
+        Some(did) => vec![Vid::new(did)],
+        None => {
+            let listed: Vec<Vid> = stored.clone().collect();
+            match (listed.is_empty(), candidates) {
+                (true, [only]) => vec![only.clone()],
+                _ => listed,
+            }
+        }
+    };
+    dedup(
+        in_effect
+            .into_iter()
+            .chain(stored)
+            .chain(std::iter::once(target.clone())),
+    )
+}
+
+/// What a recorded `set` did to the pending removals, from `before` to
+/// `after`: each new one `requested`; each gone `cancelled` by the issuer
+/// (its `cancelRemoval`, or a replacement), else `lapsed`: its requester
+/// left (removed itself), or its target left.
+fn set_events(
+    before: &[PendingRemovalRecord],
+    after: &ManagementClientRecord,
+    req: &SetRequest,
+    issuer: &Vid,
+    now: DateTime<Utc>,
+    candidates: &[Vid],
+) -> Vec<RemovalEvent> {
+    let event = |kind, p: &PendingRemovalRecord, cancelled_by, lapse_reason| RemovalEvent {
+        kind,
+        removal: p.clone(),
+        occurred_at: now,
+        cancelled_by,
+        lapse_reason,
+        recipients: recipients(after, None, candidates, &p.did),
+    };
+    let mut events: Vec<RemovalEvent> = after
+        .pending
+        .iter()
+        .filter(|p| !before.iter().any(|q| same_removal(p, q)))
+        .map(|p| event(RemovalEventKind::Requested, p, None, None))
+        .collect();
+    for p in before
+        .iter()
+        .filter(|p| !after.pending.iter().any(|q| same_removal(p, q)))
+    {
+        let cancelled = match req.action {
+            Action::CancelRemoval => p.did == req.did,
+            Action::Set => true,
+            _ => false,
+        };
+        events.push(if cancelled {
+            event(RemovalEventKind::Cancelled, p, Some(issuer.clone()), None)
+        } else if !after.lists(&p.requested_by) {
+            event(
+                RemovalEventKind::Lapsed,
+                p,
+                None,
+                Some(LapseReason::RequesterNotListed),
+            )
+        } else {
+            event(
+                RemovalEventKind::Lapsed,
+                p,
+                None,
+                Some(LapseReason::TargetLeft),
+            )
+        });
+    }
+    events
+}
+
+/// How long a removal notice is delivered to one recipient: no attempt 24
+/// hours after the first (`hcp/management-client/removal-notice`,
+/// "Delivery", rule 5).
+pub const REMOVAL_NOTICE_DELIVER_FOR: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+/// How long a finished or abandoned delivery row is kept past its
+/// `gives_up_at`, so a late acknowledgement still finds it.
+const REMOVAL_NOTICE_KEPT_AFTER: chrono::Duration = chrono::Duration::hours(1);
+
+/// Whether the removal notice on `thread_id` is still owed: pending, and
+/// before its `gives_up_at`. No row (never recorded, or swept) is not owed.
+pub async fn removal_notice_owed(
+    stores: &HcpStores,
+    thread_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, HcpError> {
+    Ok(stores
+        .removal_notice(thread_id)
+        .await?
+        .is_some_and(|d| d.state == RemovalNoticeState::Pending && now < d.gives_up_at))
+}
+
+/// Every removal notice delivery still owed at `now` that no push carries
+/// (`in_flight` is false for its `threadId`), so the spine queues it again:
+/// pending, before its `gives_up_at`, and first attempted at least
+/// [`crate::policy::NOTICE_REQUEUE_AFTER`] ago, so an attempt still being
+/// queued is never doubled (as `notify::unsent` for `hcp/grants/revoked`).
+pub async fn unsent_removal_notices(
+    stores: &HcpStores,
+    now: DateTime<Utc>,
+    in_flight: impl Fn(&str) -> bool,
+) -> Result<Vec<crate::model::RemovalNoticeDelivery>, HcpError> {
+    let grace = chrono::Duration::from_std(crate::policy::NOTICE_REQUEUE_AFTER)
+        .unwrap_or(chrono::Duration::minutes(1));
+    Ok(stores
+        .removal_notices()
+        .await?
+        .into_iter()
+        .filter(|d| {
+            d.state == RemovalNoticeState::Pending
+                && now < d.gives_up_at
+                && now >= d.first_attempt_at + grace
+                && !in_flight(&d.thread_id)
+        })
+        .collect())
+}
+
+/// Settle the removal notice on `thread_id` from `sender`'s answer: an
+/// acknowledgement, or a non-retryable refusal. Honoured only from the key
+/// it went to; `true` when it answered a notice of this provider (the
+/// caller consumes it), whoever sent it.
+pub async fn removal_notice_answered(
+    stores: &HcpStores,
+    thread_id: &str,
+    sender: &Vid,
+    acknowledged: bool,
+) -> Result<bool, HcpError> {
+    let Some(mut delivery) = stores.removal_notice(thread_id).await? else {
+        return Ok(false);
+    };
+    if &delivery.recipient != sender {
+        tracing::warn!(
+            thread = thread_id,
+            "a removal notice answer from a key it was not sent to; ignored"
+        );
+        return Ok(true);
+    }
+    if delivery.state == RemovalNoticeState::Pending {
+        delivery.state = if acknowledged {
+            RemovalNoticeState::Acknowledged
+        } else {
+            RemovalNoticeState::Refused
+        };
+        stores.put_removal_notice(&delivery).await?;
+    }
+    Ok(true)
+}
+
+/// Forget every removal notice delivery an hour past its `gives_up_at`;
+/// the number forgotten.
+pub async fn sweep_removal_notices(
+    stores: &HcpStores,
+    now: DateTime<Utc>,
+) -> Result<usize, HcpError> {
+    let mut n = 0;
+    for d in stores.removal_notices().await? {
+        if d.gives_up_at + REMOVAL_NOTICE_KEPT_AFTER <= now {
+            stores.remove_removal_notice(&d.thread_id).await?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// The audit row of a change, which must land before the list is recorded

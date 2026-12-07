@@ -10,12 +10,13 @@ use serde_json::json;
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
 use crate::error::HcpError;
 use crate::management_client::{
-    self, Action, DueOutcome, MAX_KEYS, MAX_PENDING_REMOVALS, SetOutcome, SetRequest, Source,
-    Unresolved, compromised_at, withheld_by_compromise,
+    self, Action, DueOutcome, LapseReason, MAX_KEYS, MAX_PENDING_REMOVALS, RemovalEvent,
+    RemovalEventKind, SetOutcome, SetRequest, Source, Unresolved, compromised_at,
+    withheld_by_compromise,
 };
 use crate::model::{
     ConfirmationRecord, Disposition, EntryAuthorRecord, EntryId, EntryRecord,
-    ManagementClientRecord,
+    ManagementClientRecord, RemovalNoticeDelivery, RemovalNoticeState,
 };
 use crate::tests::{ADMIN, DeadSink, Harness, OTHER};
 
@@ -740,6 +741,7 @@ fn the_response_names_previous_and_removed_only_when_set() {
         previous: None,
         removed: Vec::new(),
         pending: Vec::new(),
+        events: Vec::new(),
     };
     let v = serde_json::to_value(o.clone().into_response().unwrap()).unwrap();
     assert!(v.get("previous").is_none() && v.get("removed").is_none());
@@ -1325,4 +1327,306 @@ async fn under_none_remove_primary_and_cancel_removal_are_not_listed() {
         panic!("{other:?}");
     };
     assert_eq!(current.as_str(), ADMIN);
+}
+
+// ---- removal notices (`hcp/management-client/removal-notice`) --------------
+
+/// The sweep's pass at `now`, with the events it recorded.
+async fn due_events(
+    h: &Harness,
+    configured: Option<&str>,
+    candidates: &[&str],
+    now: chrono::DateTime<Utc>,
+) -> Vec<RemovalEvent> {
+    management_client::apply_due_with_events(
+        &h.stores,
+        &h.audit,
+        configured,
+        &vids(candidates),
+        &h.policy,
+        now,
+    )
+    .await
+    .unwrap()
+    .1
+}
+
+fn told(e: &RemovalEvent) -> Vec<&str> {
+    e.recipients.iter().map(Vid::as_str).collect()
+}
+
+/// A request and its cancel are each one event, told to every listed key
+/// and the target; the payload names the removal as `get` reports it.
+#[tokio::test]
+async fn a_requested_and_a_cancelled_removal_are_each_one_event_to_the_keys_and_target() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
+        .await
+        .unwrap();
+    let added = apply_at(&h, OTHER, None, &ALL, req(Action::Add, THIRD), t0)
+        .await
+        .unwrap();
+    assert!(added.events.is_empty(), "an add is no removal event");
+    let asked = apply_at(&h, OTHER, None, &ALL, req(Action::Remove, THIRD), t0)
+        .await
+        .unwrap();
+    let [e] = asked.events.as_slice() else {
+        panic!("{:?}", asked.events);
+    };
+    assert_eq!(e.kind, RemovalEventKind::Requested);
+    assert_eq!(told(e), [OTHER, THIRD]);
+    let v = e.payload("urn:uuid:n1");
+    assert_eq!(v["noticeId"], "urn:uuid:n1");
+    assert_eq!(v["event"], "requested");
+    assert_eq!(v["occurredAt"], json!(at(t0)));
+    assert_eq!(v["removal"]["did"], THIRD);
+    assert_eq!(v["removal"]["requestedBy"], OTHER);
+    assert_eq!(v["removal"]["effectiveAt"], json!(at(t0 + DELAY)));
+    assert!(v.get("cancelledBy").is_none() && v.get("lapseReason").is_none());
+    assert!(
+        v.get("keys").is_none(),
+        "the notice does not carry the list"
+    );
+
+    let t1 = t0 + Duration::hours(1);
+    let cancelled = apply_at(&h, THIRD, None, &ALL, req(Action::CancelRemoval, THIRD), t1)
+        .await
+        .unwrap();
+    let [e] = cancelled.events.as_slice() else {
+        panic!("{:?}", cancelled.events);
+    };
+    assert_eq!(e.kind, RemovalEventKind::Cancelled);
+    assert_eq!(told(e), [OTHER, THIRD]);
+    let v = e.payload("urn:uuid:n2");
+    assert_eq!(v["event"], "cancelled");
+    assert_eq!(v["cancelledBy"], THIRD);
+    assert_eq!(v["occurredAt"], json!(at(t1)));
+
+    // A refused request records nothing and has no event.
+    assert!(
+        apply_at(&h, THIRD, None, &ALL, req(Action::CancelRemoval, THIRD), t1)
+            .await
+            .is_err()
+    );
+}
+
+/// A replacement of the list cancels what was pending; a requester that
+/// removes itself lapses its removals (`requesterNotListed`).
+#[tokio::test]
+async fn a_replacement_cancels_and_a_requester_leaving_lapses() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    apply_at(&h, OTHER, None, &ALL, req(Action::Add, ADMIN), t0)
+        .await
+        .unwrap();
+    let left = apply_at(&h, OTHER, None, &ALL, req(Action::Remove, OTHER), t0)
+        .await
+        .unwrap();
+    let [e] = left.events.as_slice() else {
+        panic!("{:?}", left.events);
+    };
+    assert_eq!(e.kind, RemovalEventKind::Lapsed);
+    assert_eq!(e.lapse_reason, Some(LapseReason::RequesterNotListed));
+    assert_eq!(told(e), [THIRD, ADMIN]);
+    assert_eq!(e.payload("urn:uuid:n")["lapseReason"], "requesterNotListed");
+
+    // THIRD, alone on the list, marks the former key OTHER, then replaces
+    // the list: the mark is cancelled by THIRD.
+    apply_at(&h, THIRD, None, &ALL, req(Action::Remove, ADMIN), t0)
+        .await
+        .unwrap();
+    due(&h, &ALL, t0 + DELAY).await;
+    let t1 = t0 + DELAY + Duration::hours(1);
+    apply_at(
+        &h,
+        THIRD,
+        None,
+        &ALL,
+        req(Action::Remove, OTHER).compromised(None),
+        t1,
+    )
+    .await
+    .unwrap();
+    let replaced = apply_at(
+        &h,
+        THIRD,
+        None,
+        &ALL,
+        req(Action::Set, ADMIN).replacing(true),
+        t1,
+    )
+    .await
+    .unwrap();
+    let [e] = replaced.events.as_slice() else {
+        panic!("{:?}", replaced.events);
+    };
+    assert_eq!(e.kind, RemovalEventKind::Cancelled);
+    assert_eq!(e.cancelled_by.as_ref().map(Vid::as_str), Some(THIRD));
+    assert_eq!(e.removal.did.as_str(), OTHER);
+    assert_eq!(told(e), [ADMIN, OTHER]);
+}
+
+/// Held under config: told to the configured key, the stored keys and the
+/// target. Resumed, then applied: told to the list as written and the
+/// target, though the target has left.
+#[tokio::test]
+async fn held_resumed_and_applied_are_each_one_event() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    let held = due_events(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
+    let [e] = held.as_slice() else {
+        panic!("{held:?}");
+    };
+    assert_eq!(e.kind, RemovalEventKind::Held);
+    assert_eq!(told(e), [ADMIN, OTHER, THIRD]);
+    assert!(
+        due_events(&h, Some(ADMIN), &ALL, t0 + DELAY * 2)
+            .await
+            .is_empty()
+    );
+
+    let t1 = t0 + DELAY * 3;
+    let resumed = due_events(&h, None, &ALL, t1).await;
+    let [e] = resumed.as_slice() else {
+        panic!("{resumed:?}");
+    };
+    assert_eq!(e.kind, RemovalEventKind::Resumed);
+    assert_eq!(told(e), [OTHER, THIRD]);
+    assert_eq!(
+        e.payload("urn:uuid:n")["removal"]["effectiveAt"],
+        json!(at(t1 + DELAY))
+    );
+
+    let applied = due_events(&h, None, &ALL, t1 + DELAY).await;
+    let [e] = applied.as_slice() else {
+        panic!("{applied:?}");
+    };
+    assert_eq!(e.kind, RemovalEventKind::Applied);
+    assert_eq!(told(e), [OTHER, THIRD], "the target is told though it left");
+    assert!(e.lapse_reason.is_none());
+}
+
+/// A due removal whose requester is no longer a candidate lapses
+/// (`requesterNotListed`); one whose target was dropped first lapses
+/// (`targetLeft`), told to the keys in effect and the target.
+#[tokio::test]
+async fn a_lapse_names_its_reason() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    let lapsed = due_events(&h, None, &[ADMIN, THIRD], t0 + DELAY).await;
+    let [e] = lapsed.as_slice() else {
+        panic!("{lapsed:?}");
+    };
+    assert_eq!(e.kind, RemovalEventKind::Lapsed);
+    assert_eq!(e.lapse_reason, Some(LapseReason::RequesterNotListed));
+    assert_eq!(told(e), [THIRD], "OTHER is no longer a candidate");
+
+    let h = Harness::new();
+    removal_pending(&h, t0).await;
+    let r = management_client::resolve(&h.stores, None, &vids(&[OTHER]))
+        .await
+        .unwrap();
+    let dropped = management_client::drop_stale_with_events(&h.stores, &r).await;
+    let [e] = dropped.as_slice() else {
+        panic!("{dropped:?}");
+    };
+    assert_eq!(e.kind, RemovalEventKind::Lapsed);
+    assert_eq!(e.lapse_reason, Some(LapseReason::TargetLeft));
+    assert_eq!(told(e), [OTHER, THIRD]);
+}
+
+/// A delivery is owed while pending and before it gives up; only the key it
+/// went to settles it; a settled or expired row is swept an hour later.
+#[tokio::test]
+async fn a_removal_notice_delivery_is_settled_only_by_its_recipient() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    let gives_up = t0 + Duration::hours(24);
+    let d = RemovalNoticeDelivery::pending(
+        "urn:uuid:n".into(),
+        "urn:uuid:t".into(),
+        Vid::new(OTHER),
+        t0,
+        gives_up,
+        json!({ "noticeId": "urn:uuid:n" }),
+    );
+    h.stores.put_removal_notice(&d).await.unwrap();
+    let unsent = |now| management_client::unsent_removal_notices(&h.stores, now, |_| false);
+    assert!(
+        unsent(t0).await.unwrap().is_empty(),
+        "not while still queueing"
+    );
+    let again = unsent(t0 + Duration::minutes(5)).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].payload["noticeId"], "urn:uuid:n");
+    assert!(
+        management_client::unsent_removal_notices(&h.stores, t0 + Duration::minutes(5), |t| {
+            t == "urn:uuid:t"
+        })
+        .await
+        .unwrap()
+        .is_empty(),
+        "not while a push carries it"
+    );
+    assert!(
+        unsent(gives_up).await.unwrap().is_empty(),
+        "not past its window"
+    );
+    let owed = |now| management_client::removal_notice_owed(&h.stores, "urn:uuid:t", now);
+    assert!(owed(t0).await.unwrap());
+    assert!(!owed(gives_up).await.unwrap());
+    assert!(
+        !management_client::removal_notice_owed(&h.stores, "urn:uuid:none", t0)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !management_client::removal_notice_answered(
+            &h.stores,
+            "urn:uuid:none",
+            &Vid::new(OTHER),
+            true
+        )
+        .await
+        .unwrap()
+    );
+    // Another key's answer is consumed and ignored.
+    assert!(
+        management_client::removal_notice_answered(&h.stores, "urn:uuid:t", &Vid::new(THIRD), true)
+            .await
+            .unwrap()
+    );
+    assert!(owed(t0).await.unwrap());
+    assert!(
+        management_client::removal_notice_answered(&h.stores, "urn:uuid:t", &Vid::new(OTHER), true)
+            .await
+            .unwrap()
+    );
+    assert!(!owed(t0).await.unwrap());
+    let row = h
+        .stores
+        .removal_notice("urn:uuid:t")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, RemovalNoticeState::Acknowledged);
+    assert!(
+        unsent(t0 + Duration::minutes(5)).await.unwrap().is_empty(),
+        "not once acknowledged"
+    );
+
+    let sweep = |now| management_client::sweep_removal_notices(&h.stores, now);
+    assert_eq!(sweep(gives_up).await.unwrap(), 0, "kept an hour past");
+    assert_eq!(sweep(gives_up + Duration::hours(1)).await.unwrap(), 1);
+    assert!(
+        h.stores
+            .removal_notice("urn:uuid:t")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

@@ -261,10 +261,16 @@ type_uri = "https://trusttasks.org/spec/hcp/management-client/get/0.1"
 digest = "sha256:a71c57161e0ef03fed72ece5b8a4aa4552adffa0958ce818efabea9fff1bc19c"
 
 [[task]]
+slug = "hcp/management-client/removal-notice"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.1"
+digest = "sha256:85e13afe5bb3b37b261990045cde4216f86aae0c6d556398db29ec61eb7aeb7b"
+
+[[task]]
 slug = "hcp/management-client/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/hcp/management-client/set/0.1"
-digest = "sha256:00dce68f3c4ff6ff532f0faeb746537d475a8bcb1034c9e6d5f203ed120c8162"
+digest = "sha256:29c447d2569e12f886d41b4d92c81e44fee6a6f25039ed878fe2c8d3c3bc2473"
 
 [[task]]
 slug = "hcp/rules/list"

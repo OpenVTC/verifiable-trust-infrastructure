@@ -251,12 +251,21 @@ pub(crate) fn stranger_may_invoke(type_uri: &str) -> bool {
 }
 
 /// Whether `type_uri` is a client's acknowledgement of a `hcp/grants/revoked`
-/// notice, or of an `hcp/grants/issued` push: its `#response`. The spine dispatches it rather than dropping it as
+/// notice, of an `hcp/grants/issued` push, or of an
+/// `hcp/management-client/removal-notice`: its `#response`. The spine dispatches it rather than dropping it as
 /// a reply nobody waits on (a notice is retried for up to 24 hours, long after
 /// any waiter).
 pub(crate) fn is_notice_answer(type_uri: &str) -> bool {
     type_uri.strip_suffix("#response") == Some(TASK_HCP_GRANTS_REVOKED_0_1)
         || fetch::is_issued_answer(type_uri)
+        || is_removal_notice_answer(type_uri)
+}
+
+/// Whether `type_uri` is a key's acknowledgement of an
+/// `hcp/management-client/removal-notice`: its `#response`.
+fn is_removal_notice_answer(type_uri: &str) -> bool {
+    type_uri.strip_suffix("#response")
+        == Some(vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1)
 }
 
 /// Whether a request or response of `type_uri` carries an access token: every
@@ -982,7 +991,9 @@ pub(crate) async fn enrolled(
     state: &AppState,
 ) -> Result<vta_hcp::management_client::Enrolled, HcpError> {
     let resolution = resolve_management_client(state).await?;
-    vta_hcp::management_client::drop_stale(&state.hcp.stores, &resolution).await;
+    let events =
+        vta_hcp::management_client::drop_stale_with_events(&state.hcp.stores, &resolution).await;
+    crate::operations::hcp::notify_removal_events(state, &events).await;
     match resolution.enrolled() {
         Ok(e) => Ok(e),
         Err(e) => {
@@ -1853,8 +1864,12 @@ fn notice_of(document: &Value) -> Option<NoticeId> {
 /// Whether the push engine should make another attempt at `document` (its
 /// [`PushReissuer::still_owed`](vti_common::trust_task_push::PushReissuer)):
 /// for a revocation notice, only while the provider holds it pending and
-/// inside its 24 hours. Any other document is owed as ever.
+/// inside its 24 hours; for a removal notice, only while its delivery row is
+/// pending and inside its 24 hours. Any other document is owed as ever.
 pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> bool {
+    if let Some(owed) = crate::operations::hcp::removal_notice_still_owed(state, document).await {
+        return owed;
+    }
     let Some(notice) = notice_of(document) else {
         return true;
     };
@@ -2017,6 +2032,13 @@ pub(crate) async fn notice_error(state: &AppState, sender: &str, body: &[u8]) ->
     // A site refusing a pushed grant (`hcp/grants/issued`, "Errors").
     if fetch::error(state, sender, &doc).await {
         return true;
+    }
+    // A key refusing a removal notice (`hcp/management-client/removal-notice`,
+    // "Errors").
+    if let Some(consumed) =
+        crate::operations::hcp::removal_notice_error(state, sender, thread, &doc).await
+    {
+        return consumed;
     }
     let notice = NoticeId::new(thread);
     match state.hcp.stores.notice(&notice).await {
@@ -2285,7 +2307,19 @@ pub(super) async fn handle_management_client_set(
     let outcome =
         vta_hcp::management_client::set(&ctx, configured.as_deref(), &candidates, &req, &request)
             .await
-            .and_then(vta_hcp::management_client::SetOutcome::into_response);
+            .and_then(|mut done| {
+                // The change is recorded; each removal event it made is told
+                // to the person's keys and the target, best effort, after.
+                let events = std::mem::take(&mut done.events);
+                done.into_response().map(|response| (response, events))
+            });
+    let outcome = match outcome {
+        Ok((response, events)) => {
+            crate::operations::hcp::notify_removal_events(state, &events).await;
+            Ok(response)
+        }
+        Err(e) => Err(e),
+    };
     match outcome {
         Ok(response) => success_response(&doc, response),
         Err(e) => refuse(state, &ctx, &doc, e).await,
@@ -3190,6 +3224,10 @@ pub(super) async fn handle_notice_answer(
         tracing::info!(id = %doc.id, "hcp notice acknowledgement with no threadId — dropped");
         return silence();
     };
+    if is_removal_notice_answer(&doc.type_uri.to_string()) {
+        crate::operations::hcp::removal_notice_acknowledged(state, origin.sender(), thread).await;
+        return silence();
+    }
     let policy = live_policy(state).await;
     let ctx = ctx(state, &policy, &origin);
     if let Err(e) = state

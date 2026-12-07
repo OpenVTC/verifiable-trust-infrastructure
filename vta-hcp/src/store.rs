@@ -17,6 +17,7 @@
 //! | `hcp_tombstones` | `tomb:<grantId>` | [`Tombstone`] |
 //! | `hcp_holds` | `hold:<threadId>\0<issuer>` | [`HoldRecord`] |
 //! | `hcp_holds` | `consent:<task-consent digest>` | the [`HoldKey`] that consent decides, and the digest |
+//! | `hcp_holds` | `mcnotice:<threadId>` | [`RemovalNoticeDelivery`] |
 //! | `hcp_entries` | `entry:<entryId>` | [`EntryRecord`], the current version |
 //! | `hcp_entries` | `version:<entryId>\0<version, 20 digits>` | [`EntryRecord`], a version a revision replaced |
 //! | `hcp_entries` | `erased:<entryId>` | the entry id, and when a hard delete erased it (HCP 5.4.2); no content |
@@ -49,7 +50,7 @@ use crate::error::HcpError;
 use crate::model::{
     ClientRegistration, DirectiveId, DirectiveRecord, EntryId, EntryRecord, FetchedRequest,
     GrantId, GrantRecord, HoldKey, HoldRecord, ManagementClientRecord, ManagementTokenRecord,
-    NoticeId, NoticeRecord, RuleId, RuleRecord, TokenRecord, Tombstone,
+    NoticeId, NoticeRecord, RemovalNoticeDelivery, RuleId, RuleRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
 use chrono::{DateTime, Utc};
@@ -155,6 +156,12 @@ fn rule_key(id: &RuleId) -> String {
 /// The one `hcp_settings` row holding the Management Client set through
 /// `hcp/management-client/set`.
 const MANAGEMENT_CLIENT_KEY: &str = "management-client";
+
+/// A removal notice's delivery rows in `hcp_holds`.
+const REMOVAL_NOTICE_PREFIX: &str = "mcnotice:";
+fn removal_notice_key(thread_id: &str) -> String {
+    format!("{REMOVAL_NOTICE_PREFIX}{thread_id}")
+}
 
 fn notice_key(id: &NoticeId) -> String {
     format!("notice:{id}")
@@ -1121,6 +1128,34 @@ impl HcpStores {
         all.retain(|n| &n.grant_id == grant);
         all.sort_by_key(|a| a.first_attempt_at);
         Ok(all)
+    }
+
+    // ---- removal notices (`hcp_holds`, `mcnotice:`) --------------------------
+
+    /// The delivery of a removal notice on `thread_id`.
+    pub async fn removal_notice(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<RemovalNoticeDelivery>, HcpError> {
+        Ok(self.holds.get(removal_notice_key(thread_id)).await?)
+    }
+
+    /// Store or replace the delivery of a removal notice.
+    pub async fn put_removal_notice(&self, rec: &RemovalNoticeDelivery) -> Result<(), HcpError> {
+        Ok(self
+            .holds
+            .insert(removal_notice_key(&rec.thread_id), rec)
+            .await?)
+    }
+
+    /// Every removal notice delivery.
+    pub async fn removal_notices(&self) -> Result<Vec<RemovalNoticeDelivery>, HcpError> {
+        all_under(&self.holds, REMOVAL_NOTICE_PREFIX).await
+    }
+
+    /// Forget the delivery on `thread_id`.
+    pub async fn remove_removal_notice(&self, thread_id: &str) -> Result<(), HcpError> {
+        Ok(self.holds.remove(removal_notice_key(thread_id)).await?)
     }
 
     // ---- settings (`hcp_settings`) -----------------------------------------
