@@ -2,7 +2,9 @@
 
 Status: **proposal for review, not a plan** (2026-12-07, revised the same day
 for the maintainers' comments on its PR; §12 lists what changed). Nothing here
-is built or specified beyond what §1 describes as existing. It is the VTI half
+is built or specified beyond what §1 describes as existing, except layer 2
+(§5.2), which is built on `main` (#3135) and ships in the next VTA release; §5.2
+describes it as built. It is the VTI half
 of a layered design whose client half is a proposal to Keyring's agent-connect
 plan (layered room read access for agents), which holds the client detail:
 Keyring's screens, the plugin's enforcement and the consent model. This note is
@@ -35,12 +37,12 @@ entry. Three layers, each useful alone:
 | Layer | Limit | Enforced by | VTI change |
 |---|---|---|---|
 | 1 | Which rooms are offered | VTA, at `present` | **None**: the ACL entry's room list exists (#2993); Keyring writes it on every offer and withdrawal |
-| 2 | How long a leaf lives; when an offer ends | VTA, at `present`, and the host through the leaf's `validUntil` | **Small**: an optional cap on an entry's leaf lifetime, a per-room end time as an object in the existing room list, and readers that tolerate the object |
+| 2 | How long a leaf lives; when an offer ends | VTA, at `present`, and the host through the leaf's `validUntil` | **Built (#3135)**: an optional cap on an entry's leaf lifetime, a per-room end time as an object in the existing room list, and readers that tolerate the object |
 | 3 | Nothing older than a floor | Host, on `list` and `get` | **Larger, optional, later**: a record floor stated in the credential, like purposes (VTI-ACL-110) |
 
 **Recommendation:** agree layer 1 as the intended use of the room list now;
-build layer 2 (§5.2) as the smallest VTA change, whose leaf-lifetime cap
-shortens how long a withdrawal takes to bite; take layer 3 through the
+use layer 2 (§5.2, built in #3135) from the next VTA release, whose
+leaf-lifetime cap shortens how long a withdrawal takes to bite; take layer 3 through the
 credential specification the same way purposes went. The grant itself stays
 the client's: the VTA does not verify it, and `present/0.3` takes only plain
 narrowing members and an opaque grant id for its audit row (§5.3). Counts and
@@ -158,7 +160,7 @@ labelled as enforced.
    should set it on every offer and withdrawal (§5.1, D1).
 2. Build layer 2 by the lighter path: per-room end times as objects in the
    existing 0.3 room list, readers that tolerate them, and an optional cap on
-   an entry's leaf lifetime (§5.2, D3).
+   an entry's leaf lifetime (§5.2, D3). **Built in #3135.**
 3. `rooms/keys/present/0.3` with plain optional narrowing members and an opaque
    grant id for the audit row; the client's grant itself under a client-owned
    `ext` namespace the VTA ignores (§5.3, D2).
@@ -206,9 +208,17 @@ lifetime for the leaves `present` mints for it (about one hour is the suggested
 value for an agent). The leaf's `validUntil` is then
 `min(now + PRESENTATION_LIFETIME, now + cap)`. `PRESENTATION_LIFETIME` stays the
 ceiling. Today a withdrawal stops new leaves but a leaf already issued lives up
-to four hours; the cap shortens that with no host change. Where the cap lives
-on the entry (a member beside the room list, or an entry field) is the
-maintainers' choice.
+to four hours; the cap shortens that with no host change. As built, the cap
+is `ext["org.openvtc.presentation-lifetime-secs"]` on the entry: whole seconds,
+from 60 up to `PRESENTATION_LIFETIME` (14400), and `null` on `acl/update`
+clears it (the `ext` key pattern refuses camelCase, hence the hyphens). It sits
+beside the room list, not inside it, because it bounds every leaf whether or
+not the entry names rooms. The subset rule covers it: a granter whose own
+leaves are capped cannot write a longer cap, or none. `pnm acl rooms
+<agent-did> --leaf-lifetime 1h` sets it; `--leaf-lifetime-none` clears it.
+**An older VTA ignores the cap rather than refusing it**, so a client reads the
+entry back (`acl/show`) and claims the capped lifetime only if the cap is
+there.
 
 **A per-room end time, by the lighter path.** Each room in the existing 0.3
 list may be an object instead of a string:
@@ -233,8 +243,24 @@ list may be an object instead of a string:
   `present_as` (`operations/room_oracle.rs`) computes the leaf's expiry today.
   Hosts already refuse an expired chain, so the end binds the read itself, not
   just the next mint, and holds while the owner's phone is offline.
-- The audit row records the end time and cap applied (in its detail, which
-  `rooms.keys.present` leaves empty today).
+- The `rooms.keys.present` audit row's detail records the leaf's
+  `validUntil`, and the room's end time (`roomUntil`) and the cap
+  (`lifetimeCapSecs`) where the entry has them.
+- **Replacing the list replaces the end times.** `acl/update` writes the whole
+  list, so a client that writes it on every offer and withdrawal re-sends each
+  room's `{roomId, until}` object; a room it sends as a plain id has no end time
+  afterwards. A room named twice with different end times, an object with a
+  member other than `roomId` and `until`, or an `until` that is not an RFC 3339
+  time is refused with `malformedRequest`, and nothing is stored.
+- **Not sticky against administrators.** End times and the cap bind the agent,
+  not the people who manage its entry: an administrator whose own entry has no
+  end time for the room (or no cap) can lift or extend them with `acl/update`,
+  as the subset rule allows (it bounds a writer by its own entry, never by the
+  entry it writes). A client's labels describe a limit on the agent, not on
+  the owner's other admin clients.
+- A watch (`rooms/keys/watch`) armed while the room was in scope passes no
+  signal on after `until`, so the end covers signals as well as reads.
+- `pnm acl rooms <agent-did> --rooms <ids> --until <time|7d>` writes end times.
 - The subset rule extends to end times: a granter whose own entry ends a room
   at a time cannot write a later or absent end time for that room on another
   entry (VTI-ACL-053, which today bounds the whole entry's `expiresAt`).
@@ -254,10 +280,13 @@ safe: anything that parses it from `acl/show` or `acl/list` with
 and clients that read entries (Keyring among them) do the same before any
 entry carries an object.
 
-Why this is the smallest useful change: one optional entry member, one more
+Documented in `docs/02-vta/data-rooms.md` beside the room list. Why this was
+the smallest useful change: one optional entry member, one more
 shape in the room list, one `min` where the leaf's expiry is computed, and no
 credential or host change. Layer 3 (§5.4), if built, may add an optional floor
-to the same per-room object.
+to the same per-room object; a VTA from #3135 refuses any member other than
+`roomId` and `until` with nothing stored, so a floor sent to it fails safe the
+same way an end time does on an older VTA.
 
 ### 5.3 The client's grant on `present`
 
@@ -372,7 +401,9 @@ the host is out of scope for this note. If Keyring wants VTI to define an
   to the entry the owner set.
 - **Older VTAs:** an object in the room list is refused with nothing stored, so
   a client that sees the refusal writes the plain list and keeps only the room
-  list and the plugin's own enforcement. `present/0.3` is used only where
+  list and the plugin's own enforcement. The cap does not fail safe: an older
+  VTA ignores it and stores the rest, so the client reads the entry back before
+  labelling a withdrawal as binding within the cap. `present/0.3` is used only where
   `trust-task-discovery` lists it.
 - **Older readers:** an SDK or `pnm` before the tolerant reader errors on an
   entry whose list holds an object (§5.2); clients that read entries update
@@ -398,10 +429,13 @@ the host is out of scope for this note. If Keyring wants VTI to define an
 1. First, no VTI release (VTA 0.93.0 or later): Keyring writes the agent's
    room list on offer and withdraw; the plugin keeps enforcing the window and
    end time.
-2. VTA release with §5.2 (cap, per-room objects, tolerant readers) and, if D2
-   is agreed, §5.3's `present/0.3`: Keyring writes the cap, and end times for
-   offers that end.
-3. Specification and credential work for §5.4, then a VTA and host release;
+2. The next VTA release, with §5.2 (built in #3135: cap, per-room objects,
+   tolerant readers): Keyring updates its room-list reader, then writes the
+   cap, and end times for offers that end.
+3. `present/0.3` (§5.3), after its dtgwg-trust-tasks-tf change: not built yet.
+   Until then Keyring uses `present/0.2`, which the entry's cap and end times
+   already bound, with the grant under its own `ext` namespace.
+4. Specification and credential work for §5.4, then a VTA and host release;
    Keyring writes per-room floors, and clients show "held by the host", where a
    host serves it.
 
@@ -448,7 +482,7 @@ credential member (§5.4) goes to dtgwg-cred-spec.
 | Piece | Size |
 |---|---|
 | §5.1 | none (documentation of the intended use) |
-| §5.2 cap, per-room end time, tolerant readers, subset rule, audit, `pnm acl rooms --until` | S, about 2-4 days with tests and docs (#2993, of similar reach, touched 14 files) |
+| §5.2 cap, per-room end time, tolerant readers, subset rule, audit, `pnm acl rooms --until` | built (#3135) |
 | §5.3 `present/0.3` with `validUntil` and `grantId` | S, about 1 day, plus the dtgwg-trust-tasks-tf change and pin |
 | §5.4 floor: credential member, library rule, VTA mint, both hosts | M-L, about 1-2 weeks, gated on the credential specification |
 
@@ -483,7 +517,8 @@ here in place of the note's first recommendation (the grant under
 
 **D3. Build layer 2 (§5.2)?** Recommendation: **yes, by the lighter path, with
 tolerant readers and a leaf-lifetime cap.** **Answer: agreed**, with the two
-additions (readers, cap) asked for by the maintainers.
+additions (readers, cap) asked for by the maintainers, and **built in
+#3135**.
 
 - Pros: small; no task version or trust-tasks-tf change; the cap shortens how
   long a withdrawal takes to bite; an end time holds with the phone offline.
@@ -523,6 +558,10 @@ demo, so it does not depend on that release.
   its own clock, with no grace.
 - *Owner and room list drift:* the client's registry and the entry disagree.
   Both are checked, so a room in one and not the other is not readable.
+- *Administrators lifting a limit:* end times and the cap bind the agent, and
+  any administrator without the same limit on its own entry can lift them
+  (§5.2). Mitigation: labels say what the agent is held to, and the audit log
+  records each `acl/update`.
 - *Over-promising in the product:* text that says "cannot" for a client-policy
   limit, or that labels a window as held by the VTA. Mitigation: §3's wording
   rule; clients show which layers hold where.
@@ -543,7 +582,7 @@ demo, so it does not depend on that release.
   is minted for it. A leaf already issued lives until its end, at most four
   hours, unless the host refuses the agent as a subject.
 - Layer 2: a leaf already issued lives at most the entry's cap (about an hour
-  for an agent); where the offer had an end time, at that time no leaf is
+  for an agent), on a VTA that holds the cap (§5.2, §6); where the offer had an end time, at that time no leaf is
   minted for the room and none outlives it, with the owner's phone offline
   too.
 - Turning off reading of recent posts while the room stays offered is held by
@@ -570,7 +609,6 @@ demo, so it does not depend on that release.
 | Where | Assumption | Fallback |
 |---|---|---|
 | §5.1 | Keyring's session meets `acl/update/0.3`'s rules for the agent entry it created | the owner runs `pnm acl rooms` |
-| §5.2 | Where the leaf-lifetime cap lives on the entry is the maintainers' choice | a member beside the room list under the ACL tasks' `ext` |
 | §5.4 | An older host ignores an unknown credential member | the plugin's own floor; "held by the host" shown only where announced |
 
 Investigated in code, not assumed: the `present/0.2` request and response
@@ -609,6 +647,11 @@ covers.
   the client's grant "enforced". The agent needs a leaf to find its mentions,
   so every layer bounds the room as a whole, and the recent-posts window stays
   client policy; §0, §2, §3 and §9 now say so.
+- **Layer 2 as built.** #3135 built §5.2; §5.2, §6, §7 and §9 now describe
+  it as built: where the cap lives, that an older VTA ignores the cap, that
+  replacing the list replaces end times, that end times and the cap are not
+  sticky against administrators, the watch, and the audit detail.
+  `present/0.3` is not built.
 - **Layer 3's floor (D4)** is agreed for later; its value is the client's
   choice.
 - **§5.5** (a room-level ceiling at the host) is out of scope here.

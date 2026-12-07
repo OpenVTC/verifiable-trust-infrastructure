@@ -439,7 +439,7 @@ Others:
   proposal: hold an agent's reach into a room to what the owner set on its
   entry, at the VTA and, later, the host. Which rooms (the entry's room list,
   already built), how long a leaf lives and until when an offer stands (a
-  leaf-lifetime cap and per-room end times), and nothing older than a floor
+  leaf-lifetime cap and per-room end times, built in #3135), and nothing older than a floor
   (carried in the credential like purposes). The client's grant is not verified
   by the VTA. Decisions for the maintainers in §8.
 - **[VTC MVP spec](05-design-notes/vtc-mvp.md)** — full
