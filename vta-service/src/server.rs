@@ -1676,9 +1676,11 @@ pub async fn run_with(
             let state = app_state.clone();
             let mut stop = shutdown_rx.clone();
             tokio::spawn(async move {
+                let deps = crate::operations::audit_checkpoint::CheckpointDeps::of(&state).await;
+                drop(state);
                 tokio::select! {
                     _ = stop.changed() => {}
-                    _ = crate::operations::audit_checkpoint::checkpoint_loop(state) => {}
+                    _ = crate::operations::audit_checkpoint::checkpoint_loop(deps) => {}
                 }
             });
         }
