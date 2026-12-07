@@ -610,7 +610,7 @@ pub(super) async fn handle_secret_set(
     let seed_id = match store::store_secret(
         &state.external_secrets_ks,
         &state.keys_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &context,
         &id,
         bundle.secret.as_bytes(),
@@ -934,7 +934,7 @@ async fn load_secret(
     store::load_secret(
         &state.external_secrets_ks,
         &state.keys_ks,
-        &*state.seed_store,
+        &state.key_engine,
         &rec.context,
         &rec.id,
         info.seed_id,

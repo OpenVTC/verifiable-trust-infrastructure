@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
-use vta_keys::seed_store::SeedStore;
+use vta_keys::engine::KeyEngine;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -163,26 +163,22 @@ pub async fn purge_context(
 pub async fn store_secret(
     secrets: &KeyspaceHandle,
     keys: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     context: &str,
     id: &str,
     secret: &[u8],
 ) -> Result<u32, AppError> {
-    let seed_id = vta_keys::seeds::get_active_seed_id(keys)
-        .await
-        .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
-    let seed = vta_keys::seeds::load_seed_bytes(keys, seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    vta_keys::imported::store_secret(
-        secrets,
-        keys,
-        &seed,
-        &secret_key_id(context, id),
-        SECRET_KEY_TYPE,
-        secret,
-    )
-    .await?;
+    let seed_id = engine.active_seed_id(keys).await?;
+    engine
+        .store_imported_secret_under(
+            secrets,
+            keys,
+            seed_id,
+            &secret_key_id(context, id),
+            SECRET_KEY_TYPE,
+            secret,
+        )
+        .await?;
     Ok(seed_id)
 }
 
@@ -191,7 +187,7 @@ pub async fn store_secret(
 pub async fn load_secret(
     secrets: &KeyspaceHandle,
     keys: &KeyspaceHandle,
-    seed_store: &dyn SeedStore,
+    engine: &KeyEngine,
     context: &str,
     id: &str,
     seed_id: u32,
@@ -200,12 +196,9 @@ pub async fn load_secret(
     if secrets.get_raw(format!("secret:{key_id}")).await?.is_none() {
         return Ok(None);
     }
-    let seed = vta_keys::seeds::load_seed_bytes(keys, seed_store, Some(seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-    let bytes = Zeroizing::new(
-        vta_keys::imported::load_secret(secrets, keys, &seed, &key_id, SECRET_KEY_TYPE).await?,
-    );
+    let bytes = engine
+        .imported_secret_under(secrets, keys, seed_id, &key_id, SECRET_KEY_TYPE)
+        .await?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| AppError::Internal("stored external secret is not UTF-8".into()))?;
     Ok(Some(Zeroizing::new(text.to_string())))
