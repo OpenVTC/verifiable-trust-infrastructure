@@ -235,7 +235,23 @@ pub async fn revoke_at_host(
         "withdraw": withdraw,
         "reason": reason,
     }))?;
-    let answer = holder.ask(OWNER_REVOKE, req, ADVANCE_TIMEOUT).await?;
+    let answer = match holder.ask(OWNER_REVOKE, req, ADVANCE_TIMEOUT).await {
+        Ok(answer) => answer,
+        // `tierUnknown` is declared retryable: the VTA could not read the room's tier from
+        // its host — this community — and signed nothing. That is the VTA not reaching us,
+        // not the VTA declining our authority, so it is `keyHolderUnavailable` (retry), never
+        // `keyHolderRefused`, whose console hint sends an administrator to the VTC's ACL
+        // entry for a transport fault.
+        Err(HolderError::Refused { code, message })
+            if code == owner_revoke::error_codes::TIER_UNKNOWN.code =>
+        {
+            return Err(HolderError::Unavailable(format!(
+                "the community's VTA could not establish the room's tier from this community \
+                 and signed nothing; send the request again ({code}: {message})"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     shape::<owner_revoke::Response>("rooms/owner/revoke", &answer)?;
     let delivery = answer["deliveries"]
         .as_array()

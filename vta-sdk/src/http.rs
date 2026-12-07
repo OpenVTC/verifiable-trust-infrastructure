@@ -531,6 +531,45 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
+/// Why a request sent with `reqwest` got no response, in words an operator can act on.
+///
+/// `reqwest::Error`'s own `Display` is only "error sending request for url (…)": the
+/// cause — this module's resolver refusing the name, a refused or reset connection, a
+/// timeout — is in its `source()` chain, and a message built from `{e}` drops it. That
+/// left "did not answer" as the whole of what an operator saw when a peer was
+/// unreachable, with nothing to tell a DNS fault from a firewall from a hung peer.
+///
+/// This names the **class** only, from types this crate can inspect, never peer text:
+/// the full chain belongs in the log, beside a correlation id the caller is given.
+#[must_use]
+pub fn describe_send_failure(err: &reqwest::Error) -> &'static str {
+    let mut src: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = src {
+        if e.downcast_ref::<BlockedAddress>().is_some() {
+            return "its name resolves to an address this agent's endpoint policy will not dial";
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "the connection was refused",
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                    return "the connection was reset before an answer arrived";
+                }
+                ErrorKind::TimedOut => return "the connection timed out",
+                _ => {}
+            }
+        }
+        src = e.source();
+    }
+    if err.is_timeout() {
+        "no answer arrived before the timeout"
+    } else if err.is_connect() {
+        "no connection could be made (name resolution, TCP or TLS)"
+    } else {
+        "the request failed before an answer arrived"
+    }
+}
+
 /// Fail closed on the whole name: a name with even one answer `policy` does not
 /// permit, or with no answers at all, is not one we are willing to connect to.
 fn vet_resolved(
@@ -1218,6 +1257,44 @@ mod tests {
         .resolve(name)
         .await;
         assert!(result.is_err(), "localhost resolves to loopback; must fail");
+    }
+
+    /// The resolver's refusal travels inside `reqwest::Error`'s source chain, where its
+    /// `Display` ("error sending request") does not show it: the description must find it.
+    #[tokio::test]
+    async fn a_refused_name_is_described_as_the_policy_refusing_it() {
+        let err = foreign_fetch_client()
+            .get("https://localhost:9/")
+            .send()
+            .await
+            .expect_err("localhost resolves to loopback; the public-only client refuses it");
+        assert_eq!(
+            describe_send_failure(&err),
+            "its name resolves to an address this agent's endpoint policy will not dial",
+            "{err:?}"
+        );
+    }
+
+    /// A closed port is a refused connection, not the generic class.
+    #[tokio::test]
+    async fn a_closed_port_is_described_as_refused() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .expect_err("nothing listens on a port just released");
+        assert_eq!(
+            describe_send_failure(&err),
+            "the connection was refused",
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

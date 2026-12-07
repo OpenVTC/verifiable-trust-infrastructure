@@ -832,7 +832,23 @@ pub(crate) async fn send_rest_to(
         .json(document)
         .send()
         .await
-        .map_err(|e| bad_gateway_error(format!("`{recipient}` at {url} did not answer: {e}")))?;
+        .map_err(|e| {
+            // `{e}` alone is "error sending request for url (…)": the cause is in the
+            // source chain. The class goes to the caller; the chain, which may carry an
+            // address or a peer's TLS text, goes to the log under the id the caller sees.
+            let correlation_id = vti_common::error::new_correlation_id();
+            let class = vta_sdk::http::describe_send_failure(&e);
+            tracing::warn!(
+                %correlation_id,
+                recipient,
+                %url,
+                cause = %vti_common::error::error_chain(&e),
+                "outbound Trust-Task REST send got no answer: {class}"
+            );
+            bad_gateway_error(format!(
+                "`{recipient}` at {url} did not answer: {class} (correlation id {correlation_id})"
+            ))
+        })?;
 
     // The body is read once, and before the status is judged: a refusal
     // arrives as a `trust-task-error` document with a code an operator can
