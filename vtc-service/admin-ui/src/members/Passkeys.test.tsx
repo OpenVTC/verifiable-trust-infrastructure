@@ -63,4 +63,38 @@ describe("the portal's passkeys", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(deletes()).toHaveLength(1));
   });
+
+  it("shows each passkey's device, attestation and requirement", async () => {
+    mockFetch([
+      {
+        path: "/v1/member/passkeys",
+        body: [
+          {
+            ...PASSKEY,
+            attestation: {
+              trust: "untrusted",
+              reason: "statusCompromised",
+              format: "packed",
+              type: "basicOrAttCa",
+              description: "<b>Revoked key</b>",
+              evaluatedAt: 1,
+            },
+            meetsRequirement: false,
+          },
+          { ...PASSKEY, credentialId: "cred_phone", label: "Phone" },
+        ],
+      },
+    ]);
+    const { container } = renderCard();
+    expect(await screen.findByText("<b>Revoked key</b>")).toBeTruthy();
+    expect(container.querySelector(".passkey-list b")).toBeNull();
+    expect(screen.getByText("Untrusted")).toBeTruthy();
+    expect(
+      screen.getByText("Does not meet the member passkey requirement"),
+    ).toBeTruthy();
+    expect(screen.getByText(/no longer accepts this passkey for signing in/)).toBeTruthy();
+    // The second has no record and the daemon said nothing of a requirement.
+    expect(screen.getByText("Not recorded")).toBeTruthy();
+    expect(screen.getAllByText(/passkey requirement/)).toHaveLength(1);
+  });
 });

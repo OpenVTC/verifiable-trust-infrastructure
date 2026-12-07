@@ -340,7 +340,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::management::reload_services::v1_0::error_codes::RELOAD_FAILED,
         s::vta::memory::delete::v0_1::error_codes::NOT_FOUND,
         s::vta::memory::put::v0_1::error_codes::VALUE_TOO_LARGE,
-        s::vta::passkey_vms::enroll_challenge::v0_1::error_codes::DID_NOT_FOUND,
         s::vta::passkey_vms::revoke::v0_1::error_codes::DID_NOT_FOUND,
         s::vta::pcs::applications::create::v0_1::error_codes::PARAMETERS_INVALID,
         s::vta::pcs::applications::create::v0_1::error_codes::UNSUPPORTED_SUITE,

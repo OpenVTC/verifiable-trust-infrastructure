@@ -18,11 +18,13 @@ pub use vti_secrets::{SecretBackend, SecretsConfig};
 pub mod builtin_oauth_clients;
 pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
+pub mod webauthn_attestation;
 pub mod webauthn_require;
 pub use tenant_overlay::{
     TenantCollectionOverlay, TenantConfigOverlay, TenantKmsOverlay, TenantMessagingOverlay,
     TenantOverlayError,
 };
+pub use webauthn_attestation::WebauthnAttestationConfig;
 
 /// The notifications this VTA holds for its principal (`notifications/*`,
 /// VTI-NTF-030 – 033, VTI-NTF-052): the acceptance policy this VTA states, and how
@@ -814,19 +816,19 @@ where
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct WebauthnConfig {
-    /// `[webauthn.attestation]`: `[webauthn.attestation.mds]` (the FIDO
-    /// Metadata Service: on by default, off by default in an enclave build,
-    /// which has no general egress — there set `enabled = true` with
-    /// `blob_file`, a BLOB the operator supplies) and
-    /// `[[webauthn.attestation.trust_roots]]`.
+    /// `[webauthn.attestation]`: the conveyance a passkey verification
+    /// method's enrolment asks for (`passkey_vm`, default `"direct"`),
+    /// `[webauthn.attestation.mds]` (the FIDO Metadata Service: on by
+    /// default, off by default in an enclave build, which has no general
+    /// egress — there set `blob_file`, a BLOB the operator supplies, which
+    /// turns it on) and `[[webauthn.attestation.trust_roots]]`. See
+    /// [`WebauthnAttestationConfig`].
     ///
     /// Attestation is recorded, never required: a passkey verification
     /// method whose authenticator sent none, or whose chain reaches no
-    /// trusted root, still enrols. A statement that is cryptographically
-    /// invalid is refused whatever is configured here. What the VTA asks for
-    /// is the wallet's to send: `vta/passkey-vms/enroll-challenge` carries
-    /// no conveyance, so the wallet's own `attestation` choice applies.
-    pub attestation: vti_passkey::attestation::AttestationTrustConfig,
+    /// trusted root, still enrols, whatever was asked for. A statement that
+    /// is cryptographically invalid is refused whatever is configured here.
+    pub attestation: WebauthnAttestationConfig,
     /// `[webauthn.require]`: the attestation a passkey verification method
     /// must establish to sign in (passkey login, the step-up `webauthn`
     /// gate), by the signer's ACL role. See [`webauthn_require`].

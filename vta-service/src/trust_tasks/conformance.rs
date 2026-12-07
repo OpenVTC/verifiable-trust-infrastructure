@@ -6130,8 +6130,36 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 label: Some("YubiKey".into()),
             }
         }
+        fn challenge(
+            attestation: Option<pk::AttestationConveyancePreference>,
+        ) -> pk::EnrollPasskeyChallengeResponse {
+            pk::EnrollPasskeyChallengeResponse {
+                ceremony_id: "cer-1".into(),
+                challenge: "b64u-challenge".into(),
+                rp_id: "vta.example".into(),
+                rp_name: "VTA".into(),
+                user_handle: "b64u-handle".into(),
+                user_name: "operator".into(),
+                user_display_name: "Operator".into(),
+                timeout_ms: Some(60_000),
+                attestation,
+            }
+        }
         t.extend([
             (
+                uris::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+                checked!(
+                    specs::vta::passkey_vms::enroll_challenge::v0_2::Payload,
+                    specs::vta::passkey_vms::enroll_challenge::v0_2::Response,
+                    to_v(pk::EnrollPasskeyChallengeBody {
+                        did: "did:webvh:scid:vta.example".into(),
+                        label: Some("YubiKey".into()),
+                    }),
+                    to_v(challenge(Some(pk::AttestationConveyancePreference::Direct)))
+                ),
+            ),
+            (
+                // The 0.1 handler clears `attestation`: 0.1 has no member for it.
                 uris::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
                 checked!(
                     specs::vta::passkey_vms::enroll_challenge::v0_1::Payload,
@@ -6140,16 +6168,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         did: "did:webvh:scid:vta.example".into(),
                         label: Some("YubiKey".into()),
                     }),
-                    to_v(pk::EnrollPasskeyChallengeResponse {
-                        ceremony_id: "cer-1".into(),
-                        challenge: "b64u-challenge".into(),
-                        rp_id: "vta.example".into(),
-                        rp_name: "VTA".into(),
-                        user_handle: "b64u-handle".into(),
-                        user_name: "operator".into(),
-                        user_display_name: "Operator".into(),
-                        timeout_ms: Some(60_000),
-                    })
+                    to_v(challenge(None))
                 ),
             ),
             (

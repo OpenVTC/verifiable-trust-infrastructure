@@ -142,7 +142,7 @@ impl World {
             &state.keys_ks,
             &state.internal_ks,
             &state.contexts_ks,
-            &state.seed_store,
+            &state.key_engine,
             &state.audit_sink,
             &state.acl_ks,
             &super_admin_claims(),

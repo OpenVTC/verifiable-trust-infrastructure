@@ -1685,7 +1685,9 @@ When adding a flow, add it here and a line to the root index.
   (`vta_hcp::check::sweep_ended_tokens`) and applies due Management Client
   removals (`apply_due_removals` → `vta_hcp::management_client::apply_due`,
   #1506: logged on failure, never ending the sweep; no notice is sent, a
-  gap). A per-request check's refusal is
+  gap), holding every pending removal while `[hcp] management_client` names
+  the Management Client and giving each a fresh removal delay once it no
+  longer does (#1511). A per-request check's refusal is
   recorded through `hcp::refuse_token` (`vta_hcp::check::denied_event`), so a
   wrong-VID row names the leaked token's grant; the answer never does.
   **The approval is spent only by an issued grant**: `consent_status` takes

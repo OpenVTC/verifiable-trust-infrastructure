@@ -55,9 +55,6 @@ async fn mint_did_key_from_template(
     label: String,
     purpose: &str, // logged — "admin" / "integration"
 ) -> Result<MintedDidKey, AppError> {
-    use crate::keys::derive_and_store_did_key;
-    use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
-
     let ctx = crate::contexts::get_context(&state.contexts_ks, context)
         .await?
         .ok_or_else(|| {
@@ -65,31 +62,23 @@ async fn mint_did_key_from_template(
                 "context '{context}' disappeared between precondition check and did:key mint"
             ))
         })?;
-    let active_seed_id = get_active_seed_id(&state.keys_ks)
-        .await
-        .map_err(|e| AppError::Internal(format!("active seed id: {e}")))?;
-    let seed = load_seed_bytes(&state.keys_ks, &*state.seed_store, Some(active_seed_id))
-        .await
-        .map_err(|e| AppError::Internal(format!("load seed: {e}")))?;
-
-    let (minted_did, signing_priv_mb) = derive_and_store_did_key(
-        &seed,
-        &ctx.base_path,
-        context,
-        &label,
-        &state.keys_ks,
-        Some(active_seed_id),
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("derive did:key: {e}")))?;
+    let active_seed_id = state.key_engine.active_seed_id(&state.keys_ks).await?;
+    let (minted_did, signing_priv_mb) = state
+        .key_engine
+        .did_key(
+            &state.keys_ks,
+            active_seed_id,
+            &ctx.base_path,
+            context,
+            &label,
+        )
+        .await?;
 
     // The did:key multibase IS the signing key's pub multibase by
     // construction — the prefix `did:key:` is purely structural.
     let signing_pub_mb = minted_did
         .strip_prefix("did:key:")
-        .ok_or_else(|| {
-            AppError::Internal("derive_and_store_did_key returned a non-did:key DID".into())
-        })?
+        .ok_or_else(|| AppError::Internal("the engine minted a non-did:key DID".into()))?
         .to_string();
     let signing_key_id = format!("{minted_did}#{signing_pub_mb}");
 

@@ -342,7 +342,10 @@
             userVerification: "preferred",
             residentKey: "preferred",
           },
-          attestation: "none",
+          // The VTA's conveyance preference (`[webauthn.attestation]
+          // passkey_vm`); an older VTA states none, and WebAuthn's default
+          // applies. The VTA verifies whatever comes back.
+          attestation: ceremony.attestation || "none",
         },
       });
       if (!credential) throw new Error("browser returned no credential");

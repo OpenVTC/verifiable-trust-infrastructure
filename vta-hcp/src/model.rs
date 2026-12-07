@@ -947,6 +947,14 @@ pub struct PendingRemovalRecord {
     /// From when, where given; absent, from the period's `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compromised_since: Option<DateTime<Utc>>,
+    /// When the sweep first held it because `[hcp] management_client` named
+    /// the Management Client (no pending removal takes effect then); `None`
+    /// while it runs. Once the configuration no longer names one, the sweep
+    /// resets `effective_at` to that time plus the removal delay and clears
+    /// this. Absent from rows stored before it existed, which read as not
+    /// held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<DateTime<Utc>>,
 }
 
 /// One key on the Management Client list.

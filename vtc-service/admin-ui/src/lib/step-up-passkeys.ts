@@ -23,6 +23,7 @@
 //   signed like every other step.
 
 import { postSignedTrustTask, postUnsignedTrustTask } from "./api";
+import type { PasskeyListingExt } from "./passkey-attestation";
 import {
   base64urlToBuffer,
   decodePublicKeyOptions,
@@ -55,6 +56,10 @@ export interface StepUpPasskeyList {
   subject: string;
   purpose: "stepUp";
   credentials: StepUpPasskeyCredential[];
+  /** `ext["org.openvtc.webauthn"]`: each credential's attestation record and,
+   *  when the role requires one, the requirement (the generated
+   *  `PasskeyListingExt`). */
+  ext?: PasskeyListingExt;
 }
 
 /** `auth/passkey/enroll/invite/0.3#response`. */

@@ -97,7 +97,7 @@ async fn import(
     let created = import_key(
         &state.keys_ks,
         &state.imported_ks,
-        &state.seed_store,
+        &state.key_engine,
         &state.audit_sink,
         auth,
         ImportKeyParams {

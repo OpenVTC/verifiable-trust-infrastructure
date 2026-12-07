@@ -272,7 +272,7 @@ mod tests {
             &ts.keys_ks,
             &ts.internal_ks,
             &ts.contexts_ks,
-            &seed,
+            &crate::keys::engine::KeyEngine::new(seed.clone()),
             &ts.audit,
             &ts.acl_ks,
             &auth,

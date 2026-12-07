@@ -4468,8 +4468,8 @@ mod rest_ingress_tests {
 
 /// Whether FIDO metadata (`[webauthn.attestation.mds]`) is used when
 /// `enabled` is unset: off in an enclave (TEE) build, which has no general
-/// egress — metadata there comes from `mds.blob_file`, set with `enabled =
-/// true` — and on otherwise. The `tee` feature of this crate is what marks an
+/// egress — metadata there comes from `mds.blob_file`, which turns it on —
+/// and on otherwise. The `tee` feature of this crate is what marks an
 /// enclave build (`vta-enclave` turns it on; `vta-config/tee` is always on
 /// and cannot tell).
 pub(crate) const MDS_DEFAULT_ENABLED: bool = !cfg!(feature = "tee");
@@ -4477,9 +4477,10 @@ pub(crate) const MDS_DEFAULT_ENABLED: bool = !cfg!(feature = "tee");
 /// The attestation trust store `[webauthn.attestation]` describes, with
 /// this build's metadata default ([`MDS_DEFAULT_ENABLED`]).
 pub(crate) fn attestation_trust_store(
-    cfg: &vti_passkey::attestation::AttestationTrustConfig,
+    cfg: &vta_config::WebauthnAttestationConfig,
 ) -> Result<vti_passkey::AttestationTrustStore, AppError> {
-    cfg.build_store_with_mds_default(MDS_DEFAULT_ENABLED)
+    cfg.trust()
+        .build_store_with_mds_default(MDS_DEFAULT_ENABLED)
         .map_err(|e| AppError::Config(e.to_string()))
 }
 
@@ -5004,7 +5005,7 @@ mod unenforced_policy_tests {
 mod mds_default_tests {
     use super::{MDS_DEFAULT_ENABLED, attestation_trust_store};
 
-    fn attestation(toml_text: &str) -> vti_passkey::attestation::AttestationTrustConfig {
+    fn attestation(toml_text: &str) -> vta_config::WebauthnAttestationConfig {
         let cfg: vta_config::WebauthnConfig = toml::from_str(toml_text).unwrap();
         cfg.attestation
     }
@@ -5035,5 +5036,12 @@ mod mds_default_tests {
         assert!(attestation_trust_store(&on).unwrap().mds_enabled());
         let off = attestation("[attestation.mds]\nenabled = false\n");
         assert!(!attestation_trust_store(&off).unwrap().mds_enabled());
+        // A BLOB file alone turns it on, in an enclave build too.
+        let file = attestation("[attestation.mds]\nblob_file = \"/var/lib/vta/mds.jwt\"\n");
+        assert!(attestation_trust_store(&file).unwrap().mds_enabled());
+        let file_off = attestation(
+            "[attestation.mds]\nenabled = false\nblob_file = \"/var/lib/vta/mds.jwt\"\n",
+        );
+        assert!(!attestation_trust_store(&file_off).unwrap().mds_enabled());
     }
 }

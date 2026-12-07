@@ -74,7 +74,7 @@ use crate::auth::AuthClaims;
 use crate::config::AppConfig;
 use crate::error::AppError;
 use crate::keys::seed_store::SeedStore;
-use crate::keys::seeds::{get_active_seed_id, load_seed_bytes};
+use crate::keys::seeds::get_active_seed_id;
 use crate::keys::{self, KeyType as SdkKeyType, encode_private_multibase};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
@@ -245,7 +245,6 @@ pub struct CreateDidWebvhDeps<'a> {
     /// (`load_vta_webvh_signing_identity`) when authenticating a
     /// server publish. Only touched on the non-serverless path.
     pub audit: &'a vta_audit::SharedAuditSink,
-    pub seed_store: &'a dyn SeedStore,
     /// Derivation through the custody doors, for a caller-named key.
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
@@ -289,7 +288,6 @@ impl<'a> CreateDidWebvhDeps<'a> {
             webvh_ks: &s.webvh_ks,
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
             key_engine: &s.key_engine,
             config,
             did_resolver,
@@ -318,7 +316,6 @@ impl<'a> CreateDidWebvhDeps<'a> {
             webvh_ks: &s.webvh_ks,
             did_templates_ks: &s.did_templates_ks,
             audit: &s.audit_sink,
-            seed_store: &*s.seed_store,
             key_engine: &s.key_engine,
             config,
             did_resolver,
@@ -987,7 +984,6 @@ pub async fn create_did_webvh(
         webvh_ks,
         did_templates_ks,
         audit,
-        seed_store,
         key_engine,
         config,
         did_resolver,
@@ -1367,38 +1363,32 @@ pub async fn create_did_webvh(
         (derived, signing_record.seed_id)
     } else {
         // ── VTA-derived keys ────────────────────────────────────────
-        let active_seed_id = get_active_seed_id(keys_ks)
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-        let seed = load_seed_bytes(keys_ks, seed_store, Some(active_seed_id))
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
-
-        let mut derived = keys::derive_entity_keys_with_preference(
-            &seed,
-            &ctx.base_path,
-            &format!("{label} signing key"),
-            &format!("{label} key-agreement key"),
-            keys_ks,
-            &log_entry_capable_signing(&slot_plan.signing)?,
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
+        let active_seed_id = key_engine.active_seed_id(keys_ks).await?;
+        let mut derived = key_engine
+            .entity_keys_with_preference(
+                keys_ks,
+                active_seed_id,
+                &ctx.base_path,
+                &format!("{label} signing key"),
+                &format!("{label} key-agreement key"),
+                &log_entry_capable_signing(&slot_plan.signing)?,
+            )
+            .await?;
 
         // Slots beyond the pair — a post-quantum signing key alongside the
         // classical one, which is what lets the holder issue a credential
         // carrying a proof from each.
         for (slot, preference) in &slot_plan.additional_signing {
-            let key = keys::derive_additional_signing_key(
-                &seed,
-                &ctx.base_path,
-                slot,
-                &format!("{label} {slot} key"),
-                keys_ks,
-                preference,
-            )
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?;
+            let key = key_engine
+                .additional_signing_key(
+                    keys_ks,
+                    active_seed_id,
+                    &ctx.base_path,
+                    slot,
+                    &format!("{label} {slot} key"),
+                    preference,
+                )
+                .await?;
             derived.additional_signing.push(key);
         }
 
@@ -1419,25 +1409,21 @@ pub async fn create_did_webvh(
     // rev needed later. Only applies to the VTA's own identity; every
     // other webvh DID (integrations, mediators) doesn't need it.
     let sealed_transfer = if params.is_vta_identity && !user_specified_keys {
-        let seed_for_st = if let Some(sid) = active_seed_id {
-            load_seed_bytes(keys_ks, seed_store, Some(sid))
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?
-        } else {
+        let Some(sid) = active_seed_id else {
             return Err(AppError::Internal(
                 "is_vta_identity set but no active seed — VTA identity requires seed-derived keys"
                     .into(),
             ));
         };
         Some(
-            keys::derive_sealed_transfer_key(
-                &seed_for_st,
-                &ctx.base_path,
-                &format!("{label} sealed-transfer producer-assertion key"),
-                keys_ks,
-            )
-            .await
-            .map_err(|e| AppError::Internal(format!("{e}")))?,
+            key_engine
+                .sealed_transfer_key(
+                    keys_ks,
+                    sid,
+                    &ctx.base_path,
+                    &format!("{label} sealed-transfer producer-assertion key"),
+                )
+                .await?,
         )
     } else {
         None
@@ -1615,30 +1601,20 @@ pub async fn create_did_webvh(
     }
 
     // Derive pre-rotation keys (requires seed)
-    let seed_for_pre_rotation = if params.pre_rotation_count > 0 {
+    let (next_key_hashes, pre_rotation_keys) = if params.pre_rotation_count > 0 {
         let sid = match active_seed_id {
             Some(id) => id,
-            None => get_active_seed_id(keys_ks)
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?,
+            None => key_engine.active_seed_id(keys_ks).await?,
         };
-        Some(
-            load_seed_bytes(keys_ks, seed_store, Some(sid))
-                .await
-                .map_err(|e| AppError::Internal(format!("{e}")))?,
-        )
-    } else {
-        None
-    };
-    let (next_key_hashes, pre_rotation_keys) = if let Some(ref seed) = seed_for_pre_rotation {
-        derive_pre_rotation_keys(
-            seed,
-            &ctx.base_path,
-            label,
-            keys_ks,
-            params.pre_rotation_count,
-        )
-        .await?
+        key_engine
+            .pre_rotation_keys(
+                keys_ks,
+                sid,
+                &ctx.base_path,
+                label,
+                params.pre_rotation_count,
+            )
+            .await?
     } else {
         (vec![], vec![])
     };
@@ -2772,10 +2748,6 @@ async fn revoke_sessions_for_did(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-// `derive_pre_rotation_keys` moved to `vta_keys::derivation` (a pure BIP-32 key
-// operation reused by TEE first-boot DID autogen); imported below.
-pub(crate) use crate::keys::derivation::derive_pre_rotation_keys;
 
 /// The keyspaces `delete_did_webvh_with` reaches, and what it does in each — the cascade's own
 /// statement, beside the code that does it.

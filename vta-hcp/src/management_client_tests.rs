@@ -85,9 +85,26 @@ async fn stored(h: &Harness) -> ManagementClientRecord {
 /// The sweep's pass at `now`, with `candidates` the admins unrestricted in
 /// scope then.
 async fn due(h: &Harness, candidates: &[&str], now: chrono::DateTime<Utc>) -> DueOutcome {
-    management_client::apply_due(&h.stores, &h.audit, &vids(candidates), now)
-        .await
-        .unwrap()
+    due_configured(h, None, candidates, now).await
+}
+
+/// [`due`] with `[hcp] management_client` set to `configured`.
+async fn due_configured(
+    h: &Harness,
+    configured: Option<&str>,
+    candidates: &[&str],
+    now: chrono::DateTime<Utc>,
+) -> DueOutcome {
+    management_client::apply_due(
+        &h.stores,
+        &h.audit,
+        configured,
+        &vids(candidates),
+        &h.policy,
+        now,
+    )
+    .await
+    .unwrap()
 }
 
 fn listed(o: &SetOutcome) -> Vec<&str> {
@@ -831,7 +848,15 @@ async fn a_due_removal_whose_audit_row_fails_is_not_applied() {
         .unwrap();
     h.audit = Arc::new(DeadSink);
     assert!(matches!(
-        management_client::apply_due(&h.stores, &h.audit, &vids(&ALL), t0 + DELAY).await,
+        management_client::apply_due(
+            &h.stores,
+            &h.audit,
+            None,
+            &vids(&ALL),
+            &h.policy,
+            t0 + DELAY
+        )
+        .await,
         Err(HcpError::AuditUnavailable)
     ));
     let record = stored(&h).await;
@@ -872,8 +897,22 @@ async fn racing_sweeps_audit_a_due_removal_once() {
     h.audit = sink.clone();
     let candidates = vids(&ALL);
     let (a, b) = tokio::join!(
-        management_client::apply_due(&h.stores, &h.audit, &candidates, t0 + DELAY),
-        management_client::apply_due(&h.stores, &h.audit, &candidates, t0 + DELAY),
+        management_client::apply_due(
+            &h.stores,
+            &h.audit,
+            None,
+            &candidates,
+            &h.policy,
+            t0 + DELAY
+        ),
+        management_client::apply_due(
+            &h.stores,
+            &h.audit,
+            None,
+            &candidates,
+            &h.policy,
+            t0 + DELAY
+        ),
     );
     assert_eq!(a.unwrap().applied + b.unwrap().applied, 1);
     let rows = sink.0.lock().unwrap().clone();
@@ -1090,4 +1129,200 @@ async fn with_no_stored_list_only_the_sole_admin_acts_on_pending_removals() {
     assert_eq!(marked.pending.len(), 1);
     assert_eq!(due(&h, &[ADMIN], t0 + DELAY).await.applied, 1);
     assert!(stored(&h).await.history[0].compromised_since.is_some());
+}
+
+/// Two keys listed (OTHER primary, THIRD), and OTHER's removal of THIRD
+/// pending from `t0`.
+async fn removal_pending(h: &Harness, t0: chrono::DateTime<Utc>) {
+    apply_at(h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
+        .await
+        .unwrap();
+    apply_at(h, OTHER, None, &ALL, req(Action::Add, THIRD), t0)
+        .await
+        .unwrap();
+    apply_at(h, OTHER, None, &ALL, req(Action::Remove, THIRD), t0)
+        .await
+        .unwrap();
+}
+
+/// While `[hcp] management_client` names the Management Client, the sweep
+/// holds a pending removal, due or not, and applies none; `get` still
+/// reports it, as stored, and the former keys.
+#[tokio::test]
+async fn under_config_a_due_removal_is_held_not_applied_and_still_reported() {
+    let mut h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    // A former key, so `formerKeys` has something to report.
+    apply_at(&h, OTHER, None, &ALL, req(Action::Add, ADMIN), t0)
+        .await
+        .unwrap();
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Remove, ADMIN), t0)
+        .await
+        .unwrap();
+    let sink = Arc::new(Outcomes::default());
+    h.audit = sink.clone();
+
+    let held = due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY * 2).await;
+    assert_eq!(held.held, 1, "{held:?}");
+    assert_eq!((held.applied, held.lapsed), (0, 0));
+    let record = stored(&h).await;
+    assert_eq!(record.keys.len(), 2, "never applied under config");
+    assert_eq!(record.pending.len(), 1);
+    assert_eq!(record.pending[0].held_since, Some(t0 + DELAY * 2));
+    assert_eq!(record.pending[0].effective_at, t0 + DELAY, "kept as stored");
+    // A second pass under config changes nothing and writes no row.
+    assert_eq!(
+        due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY * 3).await,
+        DueOutcome::default()
+    );
+    assert_eq!(stored(&h).await.keys.len(), 2);
+    assert_eq!(*sink.0.lock().unwrap(), ["removalHeld"]);
+
+    let r = management_client::resolve(&h.stores, Some(ADMIN), &vids(&ALL))
+        .await
+        .unwrap();
+    assert_eq!(r.source, Source::Config);
+    assert_eq!(r.pending.len(), 1);
+    let pending = management_client::pending_json(&r.pending);
+    assert_eq!(pending[0]["did"], THIRD);
+    assert_eq!(pending[0]["effectiveAt"], json!(at(t0 + DELAY)));
+    let former = management_client::former_keys_json(&r.former);
+    assert_eq!(former[0]["did"], ADMIN, "{former}");
+}
+
+fn at(t: chrono::DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Once the configuration no longer names one, a held removal waits a fresh
+/// removal delay from the first pass without it, then applies.
+#[tokio::test]
+async fn after_config_a_held_removal_waits_a_fresh_delay_then_applies() {
+    let mut h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
+    let sink = Arc::new(Outcomes::default());
+    h.audit = sink.clone();
+
+    let t1 = t0 + DELAY * 3;
+    let resumed = due(&h, &ALL, t1).await;
+    assert_eq!(resumed.resumed, 1, "{resumed:?}");
+    assert_eq!((resumed.applied, resumed.lapsed), (0, 0));
+    let record = stored(&h).await;
+    assert_eq!(record.keys.len(), 2, "not applied on release");
+    assert_eq!(record.pending[0].effective_at, t1 + DELAY);
+    assert_eq!(record.pending[0].held_since, None);
+
+    assert_eq!(
+        due(&h, &ALL, t1 + DELAY - Duration::seconds(1)).await,
+        DueOutcome::default()
+    );
+    assert_eq!(stored(&h).await.keys.len(), 2, "never applied early");
+    assert_eq!(due(&h, &ALL, t1 + DELAY).await.applied, 1);
+    let record = stored(&h).await;
+    assert_eq!(listed_dids(&record), [OTHER]);
+    assert!(record.pending.is_empty());
+    assert_eq!(
+        *sink.0.lock().unwrap(),
+        ["removalResumed", "removalApplied"]
+    );
+}
+
+fn listed_dids(record: &ManagementClientRecord) -> Vec<&str> {
+    record.keys.iter().map(|k| k.did.as_str()).collect()
+}
+
+/// In the fresh delay after the configuration is gone, a listed key cancels
+/// a held removal, and nothing applies.
+#[tokio::test]
+async fn after_config_a_listed_key_cancels_a_released_removal() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    removal_pending(&h, t0).await;
+    due_configured(&h, Some(ADMIN), &ALL, t0 + DELAY).await;
+    let t1 = t0 + DELAY * 2;
+    assert_eq!(due(&h, &ALL, t1).await.resumed, 1);
+    let cancelled = apply_at(
+        &h,
+        THIRD,
+        None,
+        &ALL,
+        req(Action::CancelRemoval, THIRD),
+        t1 + Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    assert!(cancelled.changed && cancelled.pending.is_empty());
+    assert_eq!(due(&h, &ALL, t1 + DELAY).await, DueOutcome::default());
+    assert_eq!(listed_dids(&stored(&h).await), [OTHER, THIRD]);
+}
+
+/// Under config, the key history still decides provenance: a write by a key
+/// marked compromised from before it stays withheld.
+#[tokio::test]
+async fn under_config_the_key_history_still_decides_provenance() {
+    let h = Harness::new();
+    let t0 = Utc::now() - Duration::days(10);
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Set, OTHER), t0)
+        .await
+        .unwrap();
+    apply_at(&h, OTHER, None, &ALL, req(Action::Add, THIRD), t0)
+        .await
+        .unwrap();
+    apply_at(
+        &h,
+        OTHER,
+        None,
+        &ALL,
+        req(Action::Remove, THIRD).compromised(Some(t0)),
+        t0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(due(&h, &ALL, t0 + DELAY).await.applied, 1);
+    // The configuration now names the Management Client.
+    let r = management_client::resolve(&h.stores, Some(ADMIN), &vids(&ALL))
+        .await
+        .unwrap();
+    assert_eq!(r.source, Source::Config);
+    let history = management_client::key_history(&h.stores).await.unwrap();
+    let entry = person_entry(THIRD, t0 + Duration::hours(1));
+    assert!(withheld_by_compromise(&history, &entry));
+    let sound = person_entry(OTHER, t0 + Duration::hours(1));
+    assert!(!withheld_by_compromise(&history, &sound));
+}
+
+/// With no key in effect (`none`: several candidates, none set), `remove`,
+/// `primary` and `cancelRemoval` are `notListed`: no key is on a list to
+/// act. The sole admin's acts are unchanged.
+#[tokio::test]
+async fn under_none_remove_primary_and_cancel_removal_are_not_listed() {
+    let h = Harness::new();
+    let t0 = Utc::now();
+    for action in [Action::Remove, Action::Primary, Action::CancelRemoval] {
+        let refused = apply_at(&h, ADMIN, None, &ALL, req(action, OTHER), t0).await;
+        assert!(
+            matches!(refused, Err(HcpError::ManagementClientNotListed)),
+            "{action:?}: {refused:?}"
+        );
+    }
+    // A stored list whose keys are all stale is `none` too.
+    apply_at(&h, ADMIN, None, &ALL, req(Action::Set, THIRD), t0)
+        .await
+        .unwrap();
+    for action in [Action::Remove, Action::Primary, Action::CancelRemoval] {
+        let refused = apply_at(&h, ADMIN, None, &[ADMIN, OTHER], req(action, THIRD), t0).await;
+        assert!(
+            matches!(refused, Err(HcpError::ManagementClientNotListed)),
+            "{action:?}: {refused:?}"
+        );
+    }
+    // soleAdmin: another admin is still `alreadySet`, naming the sole one.
+    let other = apply_at(&h, OTHER, None, &[ADMIN], req(Action::Primary, OTHER), t0).await;
+    let Err(HcpError::ManagementClientAlreadySet { current }) = other else {
+        panic!("{other:?}");
+    };
+    assert_eq!(current.as_str(), ADMIN);
 }

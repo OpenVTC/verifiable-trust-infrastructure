@@ -865,12 +865,18 @@ async fn webvh_family_response_shapes_inner() {
     }
     let challenge = client
         .dispatch_trust_task(
-            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
             serde_json::json!({ "did": did, "label": "coverage-key" }),
             30,
         )
         .await
-        .expect("passkey-vms/enroll-challenge");
+        .expect("passkey-vms/enroll-challenge/0.2");
+    // 0.2 states the VTA's conveyance: `[webauthn.attestation] passkey_vm`,
+    // `direct` by default.
+    assert_eq!(
+        challenge["attestation"], "direct",
+        "the 0.2 challenge carries the default conveyance: {challenge}"
+    );
 
     // `enroll-submit` runs full WebAuthn verification, so the attestation has
     // to be real — `SoftAuthenticator` is an authenticator in software rather
@@ -901,6 +907,66 @@ async fn webvh_family_response_shapes_inner() {
         )
         .await
         .expect("passkey-vms/enroll-submit");
+
+    // An older wallet on enroll-challenge 0.1 still enrols: its response has
+    // no member for the conveyance (0.1's schema is closed), so none is sent,
+    // and the attestation it chooses — the soft authenticator's is `none` — is
+    // verified and accepted whatever the VTA would have asked for.
+    let old_challenge = client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1,
+            serde_json::json!({ "did": did, "label": "older-wallet-key" }),
+            30,
+        )
+        .await
+        .expect("passkey-vms/enroll-challenge/0.1");
+    assert!(
+        old_challenge.get("attestation").is_none(),
+        "a 0.1 response carries no conveyance: {old_challenge}"
+    );
+    let old_registration = vta_test_support::SoftAuthenticator::new(0x61).register(
+        "vta.test",
+        "https://vta.test",
+        old_challenge["challenge"].as_str().expect("a challenge"),
+    );
+    client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_SUBMIT_0_2,
+            serde_json::json!({
+                "did": did,
+                "ceremonyId": old_challenge["ceremonyId"].as_str().expect("a ceremony id"),
+                "credentialId": old_registration.credential_id,
+                "publicKeyMultibase": old_registration.public_key_multibase,
+                "coseAlgorithm": old_registration.cose_algorithm,
+                "attestationObject": old_registration.attestation_object,
+                "clientDataJSON": old_registration.client_data_json,
+                "authenticatorData": old_registration.authenticator_data,
+            }),
+            30,
+        )
+        .await
+        .expect("an older wallet's enrolment is accepted");
+
+    // An operator who sets the conveyance to `none` gets `none` stated.
+    {
+        let mut cfg = mock.ctx.config.write().await;
+        // Read as the TOML value an operator writes, not built from a type
+        // this crate does not depend on.
+        cfg.webauthn.attestation.passkey_vm =
+            serde_json::from_value(serde_json::json!("none")).expect("a conveyance");
+    }
+    let quiet = client
+        .dispatch_trust_task(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2,
+            serde_json::json!({ "did": did }),
+            30,
+        )
+        .await
+        .expect("passkey-vms/enroll-challenge/0.2 with conveyance none");
+    assert_eq!(
+        quiet["attestation"], "none",
+        "the configured conveyance is stated: {quiet}"
+    );
 
     // And now `revoke` has something to remove. It refuses a fragment the
     // document does not carry (`fragmentNotFound`), so this is only reachable

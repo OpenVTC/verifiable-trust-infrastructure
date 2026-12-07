@@ -271,8 +271,8 @@ on purpose as the **WebAuthn exception** to "every remote operation is a Trust
 Task": the browser driving the ceremony (the VTA's auth portal, or
 `examples/vta-auth-demo`) holds only the bearer passkey-login issued, with no DID
 key to sign a Trust Task. A client that does hold a DID key uses the
-`vta/passkey-vms/{enroll-challenge,enroll-submit,list,revoke}/0.1` Trust Tasks
-instead, over any transport.
+`vta/passkey-vms/*` Trust Tasks instead (`enroll-challenge/0.2`,
+`enroll-submit/0.2`, `list/0.1`, `revoke/0.1`), over any transport.
 
 ## Step 6 — Agent memory (optional, but the reason most agents want a VTA)
 

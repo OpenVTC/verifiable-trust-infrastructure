@@ -42,8 +42,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-keys/src/engine.rs",
-        1,
-        "the key engine (post-quantum design note §5.8.1): the one load of the seed the custody doors derive through (KeyEngine::load_seed, crate-private), also unwrapping one named imported key under the seed KEK",
+        2,
+        "the key engine (post-quantum design note §5.8.1): the seed load the custody doors derive through (KeyEngine::load_seed, crate-private), and the BIP-32 root behind public_key_at. Minting (entity, pre-rotation, sealed-transfer, did:key and slot keys) happens here, at paths allocated under a base the caller authorized, and returns only the keys minted; imported keys are wrapped and unwrapped here under the seed KEK",
     ),
     (
         "vta-keys/src/custody.rs",
@@ -68,21 +68,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     // ── Network-reachable, but no caller-chosen path or key id ───────────
     (
-        "vta-service/src/operations/keys/records.rs",
-        3,
-        "create_key (path authorized by authorize_explicit_key_path or allocated under the context base) and import_key (the imported-key KEK); derived keys go through derive_record_key",
-    ),
-    (
-        "vta-service/src/operations/did_webvh/mod.rs",
-        3,
-        "fresh DID keys allocated under the target context's base (entity keys, sealed-transfer, pre-rotation)",
-    ),
-    (
-        "vta-service/src/operations/did_webs/mod.rs",
-        1,
-        "did:webs: one `active_seed` door for keys minted fresh at paths allocated under the DID's context base: create's signing, key-agreement and successor keys, a rotation's new successor, an update's new key-agreement key (the caller names the context or DID, never a path or key id); every event signs through derive_record_key",
-    ),
-    (
         "vta-service/src/operations/did_webvh/update/keys.rs",
         4,
         "webvh update keys at allocate/peek paths under the DID's base, and re-derivation from a VTA-written WebvhKeyHandle",
@@ -91,11 +76,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "vta-service/src/operations/did_webvh/update/rotate.rs",
         2,
         "rotate-keys: replacement keys at paths allocated under the DID's own context base; only methods under the DID whose records are in its context are rotated (validate_document_for_update refuses foreign method ids)",
-    ),
-    (
-        "vta-service/src/operations/provision_integration/mint.rs",
-        1,
-        "integration DID keys minted at paths allocated under the target context's base",
     ),
     (
         "vta-service/src/did_key.rs",

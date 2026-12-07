@@ -101,8 +101,15 @@ fn passkey_vm_reject(doc: &TrustTask<Value>, err: PasskeyVmError) -> TrustTaskOu
     error_response(doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload))
 }
 
-/// Handler for `spec/vta/passkey-vms/enroll-challenge/0.1`. Admin only
-/// (enforced by the operation function).
+/// Handler for `spec/vta/passkey-vms/enroll-challenge/0.2` and the 0.1 it
+/// supersedes. Admin only (enforced by the operation function).
+///
+/// The request is the same in both. The 0.2 response carries `attestation`,
+/// the configured conveyance (`[webauthn.attestation] passkey_vm`); a 0.1
+/// response does not, because 0.1's response schema closes with
+/// `additionalProperties: false` and a wallet generated from it would refuse
+/// the member. A 0.1 wallet chooses its own conveyance, as it always has, and
+/// `enroll-submit` verifies whatever it sends either way.
 pub(super) async fn handle_enroll_challenge(
     state: &AppState,
     auth: &AuthClaims,
@@ -123,9 +130,21 @@ pub(super) async fn handle_enroll_challenge(
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
+        Ok(mut body) => {
+            if !states_conveyance(&doc.type_uri.to_string()) {
+                body.attestation = None;
+            }
+            success_response(&doc, body)
+        }
         Err(e) => passkey_vm_reject(&doc, e),
     }
+}
+
+/// Whether the `enroll-challenge` version `type_uri` names has a response
+/// member for the attestation conveyance: 0.2 does, 0.1 does not. Any other
+/// URI (none is dispatched here) gets the narrower, 0.1-shaped response.
+fn states_conveyance(type_uri: &str) -> bool {
+    type_uri == vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2
 }
 
 /// Handler for `spec/vta/passkey-vms/enroll-submit/0.2`. Admin only
@@ -283,7 +302,14 @@ mod tests {
                 .to_string(),
             "vta/passkey-vms/enroll-submit:alreadyEnrolled"
         );
-        // DidNotFound takes the emitting task's slug.
+        // DidNotFound takes the emitting task's slug — enroll-challenge's is
+        // the same at 0.1 and 0.2.
+        let challenge = "vta/passkey-vms/enroll-challenge";
+        let code = passkey_vm_code(challenge, &PasskeyVmError::DidNotFound).0;
+        assert_eq!(
+            code.to_string(),
+            "vta/passkey-vms/enroll-challenge:didNotFound"
+        );
         assert_eq!(
             passkey_vm_code("vta/passkey-vms/list", &PasskeyVmError::DidNotFound)
                 .0
@@ -325,10 +351,53 @@ mod tests {
                 "https://trusttasks.org/spec/vta/passkey-vms/enroll-submit/0.2",
                 "vta/passkey-vms/enroll-submit",
             ),
+            (
+                "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.2",
+                "vta/passkey-vms/enroll-challenge",
+            ),
+            (
+                "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.1",
+                "vta/passkey-vms/enroll-challenge",
+            ),
         ] {
             let type_uri: TypeUri = uri.parse().unwrap();
             let doc = TrustTask::new("urn:uuid:1", type_uri, serde_json::json!({}));
             assert_eq!(slug_from_doc(&doc), want);
         }
+    }
+
+    /// Only 0.2 has a response member for the conveyance; a 0.1 response
+    /// carrying one would be refused by a 0.1 wallet's schema.
+    #[test]
+    fn only_the_0_2_response_states_the_conveyance() {
+        assert!(states_conveyance(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2
+        ));
+        assert!(!states_conveyance(
+            vta_sdk::trust_tasks::TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1
+        ));
+    }
+
+    /// Why 0.1 clears it: 0.1's generated response is `deny_unknown_fields`
+    /// (its schema closes with `additionalProperties: false`), so an old
+    /// wallet would refuse a response naming `attestation`; 0.2's reads it.
+    #[test]
+    #[allow(deprecated)] // 0.1 is superseded, and still served
+    fn a_0_1_wallet_refuses_the_member_and_a_0_2_wallet_reads_it() {
+        use vta_sdk::specs::vta::passkey_vms::enroll_challenge::{v0_1, v0_2};
+        let mut body = serde_json::json!({
+            "ceremonyId": "cer-1",
+            "challenge": "b64u-challenge",
+            "rpId": "vta.example",
+            "rpName": "VTA",
+            "userHandle": "b64u-handle",
+            "userName": "operator",
+            "userDisplayName": "Operator",
+        });
+        assert!(serde_json::from_value::<v0_1::Response>(body.clone()).is_ok());
+        body["attestation"] = serde_json::json!("direct");
+        assert!(serde_json::from_value::<v0_1::Response>(body.clone()).is_err());
+        let read: v0_2::Response = serde_json::from_value(body).unwrap();
+        assert_eq!(read.attestation, Some(v0_2::ResponseAttestation::Direct));
     }
 }

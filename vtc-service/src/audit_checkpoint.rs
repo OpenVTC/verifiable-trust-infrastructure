@@ -15,14 +15,20 @@
 //! `GET /v1/audit/verify` reports that tail as `unattestedEntries` rather than
 //! leaving it implicit.
 //!
+//! A tick reads only what was written since the last checkpoint
+//! ([`measure_since`]): the rows newer than its signed head, newest first,
+//! each checked to chain onto the next. It falls back to walking the whole
+//! log ([`measure_chain`]) when that cannot be shown. The community's log is
+//! never pruned, so without this a tick's cost grew with the community's
+//! whole history; now it follows the write rate. `audit/verify` still walks
+//! the whole log.
+//!
 //! Count-based triggering ("also checkpoint every N entries") was considered
 //! and **deliberately not implemented**. Doing it honestly needs a running
-//! entry counter maintained by `AuditWriter` in `vti-common`; approximating it
-//! by polling more often would mean walking the whole audit keyspace every
-//! poll, which is O(log size) work on a timer. A shorter interval is the
-//! cheaper knob for a busy community, and it bounds the window in *time*
-//! regardless of traffic — which is the property an incident responder
-//! actually reasons about. Revisit if the counter lands.
+//! entry counter maintained by `AuditWriter` in `vti-common`. A shorter
+//! interval is the cheaper knob for a busy community, and it bounds the
+//! window in *time* regardless of traffic — which is the property an
+//! incident responder actually reasons about. Revisit if the counter lands.
 //!
 //! A tick with no new entries emits nothing: a quiet community should not
 //! accumulate identical checkpoints.
@@ -33,12 +39,16 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use vtc_audit::{AuditCheckpoint, AuditEnvelope, CheckpointAudit, CheckpointClaim, GENESIS_HASH};
 use vti_common::error::AppError;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{KeyspaceHandle, ScanOpts};
+
+/// Rows read per page by [`measure_since`]. Bounded so a page stays well
+/// under the vsock frame cap.
+const SCAN_BATCH: usize = 500;
 
 /// Signed-checkpoint settings, mounted at `[audit_checkpoints]`.
 ///
@@ -53,8 +63,9 @@ pub struct AuditCheckpointConfig {
     /// checkpointing entirely (the log keeps its unkeyed hash chain and
     /// nothing more).
     ///
-    /// Clamped to a 60s floor when non-zero: each emission walks the audit
-    /// keyspace, so a very short interval turns tamper-evidence into a
+    /// Clamped to a 60s floor when non-zero: each emission reads at least the
+    /// rows written since the last one (and the whole log when that cannot
+    /// be trusted), so a very short interval turns tamper-evidence into a
     /// self-inflicted load problem.
     #[serde(default = "default_interval_secs")]
     pub interval_secs: u64,
@@ -100,8 +111,9 @@ impl ChainState {
 /// Walk the audit keyspace in ascending (chronological) key order and measure
 /// the chain.
 ///
-/// Linear in the log's size: called once per checkpoint interval and once per
-/// `audit/verify` (which walks the whole log to verify it anyway). A persisted
+/// Linear in the log's size: called once per `audit/verify` (which walks the
+/// whole log to verify it anyway), and by a checkpoint only when
+/// [`measure_since`] cannot answer. A persisted
 /// head/count pointer is deliberately **not** used (#2599): the count is what
 /// a checkpoint attests, and the truncation check compares it with what the
 /// log holds — a pointer kept beside the rows is exactly as rewritable as the
@@ -180,6 +192,103 @@ pub async fn load_checkpoints(
     Ok(out)
 }
 
+/// The newest checkpoint, read alone: checkpoint keys sort by time
+/// ([`AuditCheckpoint::storage_key`]), so it is the last key in the keyspace.
+/// Checkpoints are never pruned, so [`load_checkpoints`] grows without bound;
+/// emitting needs only this one. An unparseable newest checkpoint is an
+/// error, as in [`load_checkpoints`].
+pub async fn latest_checkpoint(
+    checkpoint_ks: &KeyspaceHandle,
+) -> Result<Option<AuditCheckpoint>, AppError> {
+    let rows = checkpoint_ks
+        .scan_raw(ScanOpts::newest_first(Vec::new(), 1))
+        .await?;
+    rows.first()
+        .map(|(key, value)| {
+            serde_json::from_slice::<AuditCheckpoint>(value).map_err(|err| {
+                AppError::Internal(format!(
+                    "unparseable audit checkpoint at {}: {err}",
+                    String::from_utf8_lossy(key)
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Measure the chain from `prev` forward, reading only the rows written since
+/// it, newest first. `None` means "walk the whole log instead"
+/// ([`measure_chain`]), and is the answer whenever the shortcut cannot be
+/// shown to give the same count:
+///
+/// - `prev` anchors to no entry (an empty log at the time);
+/// - its anchor is not found, or found with a different `entry_hash`;
+/// - the rows after it do not chain: each must name the next older one as its
+///   `prev_hash`, and the oldest must name `prev`'s head. A clock that stepped
+///   back puts a row below the head in key order and breaks this, as does a
+///   removed or rewritten row among the new ones.
+///
+/// Rows that are not envelopes (a few sort above every timestamp key) and
+/// envelopes from before the chain are skipped, as [`measure_chain`] skips
+/// them from the count.
+///
+/// When it answers, the count is `prev.entry_count` plus the new rows: what
+/// the full walk would find on an honestly kept log. What it does not
+/// re-check is the log *below* `prev`'s head. A removal there is no longer
+/// refused at emission; it is still found by `audit/verify` (VTI-AUD-004),
+/// as `truncated` against the signed count, which a later checkpoint only
+/// carries forward. Callers pass only a `prev` whose signature they have
+/// checked, so a rewritten checkpoint row cannot steer the count.
+///
+/// Cost: one row per entry written since `prev` (plus the non-envelope rows
+/// above them) instead of every row in a log that is never pruned.
+pub async fn measure_since(
+    audit_ks: &KeyspaceHandle,
+    prev: &AuditCheckpoint,
+) -> Result<Option<ChainState>, AppError> {
+    if prev.head == GENESIS_HASH {
+        return Ok(None);
+    }
+    let mut newest: Option<([u8; 32], Uuid)> = None;
+    // The `prev_hash` the next older chained row must have as its own hash.
+    let mut expected: Option<[u8; 32]> = None;
+    let mut new_rows = 0u64;
+    let mut pages = audit_ks.scan_pager(ScanOpts::newest_first(Vec::new(), SCAN_BATCH));
+    loop {
+        let rows = pages.next_page().await?;
+        if rows.is_empty() {
+            // Walked off the oldest row without meeting the anchor.
+            return Ok(None);
+        }
+        for (_key, value) in &rows {
+            let Ok(env) = serde_json::from_slice::<AuditEnvelope>(value) else {
+                continue;
+            };
+            if env.schema_version < 2 {
+                continue;
+            }
+            if let Some(hash) = expected
+                && hash != env.entry_hash
+            {
+                return Ok(None);
+            }
+            if env.event_id == prev.head_event_id {
+                if env.entry_hash != prev.head {
+                    return Ok(None);
+                }
+                let (head, head_event_id) = newest.unwrap_or((prev.head, prev.head_event_id));
+                return Ok(Some(ChainState {
+                    head,
+                    head_event_id,
+                    entry_count: prev.entry_count + new_rows,
+                }));
+            }
+            newest.get_or_insert((env.entry_hash, env.event_id));
+            expected = Some(env.prev_hash);
+            new_rows += 1;
+        }
+    }
+}
+
 /// Sign and persist a checkpoint for the audit log's current state, unless
 /// nothing has been written since the last one.
 ///
@@ -191,9 +300,27 @@ pub async fn emit_checkpoint(
     verification_method: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<AuditCheckpoint>, AppError> {
-    let (state, _unparseable) = measure_chain(audit_ks).await?;
-    let existing = load_checkpoints(checkpoint_ks).await?;
-    let previous = existing.last();
+    let previous = latest_checkpoint(checkpoint_ks).await?;
+    let previous = previous.as_ref();
+    // Count only what was written since the last checkpoint when that
+    // checkpoint is ours and the new rows chain onto its head; otherwise, and
+    // whenever anything about that does not hold, walk the whole log.
+    let incremental = match previous {
+        Some(prev)
+            if prev.verification_method == verification_method
+                && prev.verify_signature(&signing_key.verifying_key().to_bytes()) =>
+        {
+            measure_since(audit_ks, prev).await?
+        }
+        _ => None,
+    };
+    let state = match incremental {
+        Some(state) => state,
+        None => {
+            debug!("audit checkpoint: measuring the whole log");
+            measure_chain(audit_ks).await?.0
+        }
+    };
 
     // Nothing new: a quiet community should not accumulate a checkpoint per
     // tick, each attesting to exactly the same head.
@@ -623,6 +750,220 @@ mod tests {
         .await
         .expect("insert");
         assert!(load_checkpoints(&cps).await.is_err());
+    }
+
+    /// An audit log written by the real chain writer, beside a checkpoint
+    /// keyspace.
+    struct Chained {
+        audit: KeyspaceHandle,
+        cps: KeyspaceHandle,
+        writer: vtc_audit::AuditWriter,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn chained() -> Chained {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .expect("store");
+        let audit = store.keyspace("audit").expect("audit");
+        let key_store = vtc_audit::AuditKeyStore::new(store.keyspace("audit_key").expect("key"));
+        key_store.ensure_initial(&[0xAB; 32]).await.expect("key");
+        Chained {
+            writer: vtc_audit::AuditWriter::new(audit.clone(), key_store),
+            audit,
+            cps: store.keyspace("audit_checkpoint").expect("checkpoints"),
+            _dir: dir,
+        }
+    }
+
+    async fn write(c: &Chained, n: usize) {
+        for _ in 0..n {
+            c.writer
+                .write(
+                    "did:webvh:vtc.example",
+                    Some("did:webvh:alice.example"),
+                    vtc_audit::AuditEvent::MemberAdded(vtc_audit::MemberAddedData {
+                        role: "member".into(),
+                        via_join_request_id: None,
+                    }),
+                )
+                .await
+                .expect("write");
+        }
+    }
+
+    async fn emit(c: &Chained) -> AuditCheckpoint {
+        emit_checkpoint(&c.audit, &c.cps, &key(), VM, Utc::now())
+            .await
+            .expect("emit")
+            .expect("a checkpoint")
+    }
+
+    async fn whole_log(c: &Chained) -> ChainState {
+        measure_chain(&c.audit).await.expect("measure").0
+    }
+
+    /// The chained rows, oldest first.
+    async fn rows(c: &Chained) -> Vec<(Vec<u8>, AuditEnvelope)> {
+        let mut rows = c.audit.prefix_iter_raw(Vec::new()).await.expect("scan");
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        rows.into_iter()
+            .filter_map(|(k, v)| serde_json::from_slice(&v).ok().map(|e| (k, e)))
+            .collect()
+    }
+
+    async fn verify_status(c: &Chained) -> CheckpointAudit {
+        let loaded = load_checkpoints(&c.cps).await.expect("load");
+        let pk = key().verifying_key().to_bytes().to_vec();
+        let newest = verify_checkpoints(&loaded, |_| Some(pk.clone())).expect("verifies");
+        let (state, _, anchor) = measure_chain_finding(&c.audit, newest.map(|cp| cp.head_event_id))
+            .await
+            .expect("measure");
+        judge_against_checkpoint(newest, &state, anchor)
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_counts_only_what_was_written_since_the_last() {
+        let c = chained().await;
+        write(&c, 3).await;
+        let first = emit(&c).await;
+        write(&c, 4).await;
+
+        let since = measure_since(&c.audit, &first)
+            .await
+            .expect("measure")
+            .expect("the new rows chain onto the signed head");
+        assert_eq!(since, whole_log(&c).await);
+        assert_eq!(since.entry_count, first.entry_count + 4);
+
+        let second = emit(&c).await;
+        assert_eq!(second.entry_count, first.entry_count + 4);
+        assert!(matches!(
+            verify_status(&c).await,
+            CheckpointAudit::Consistent {
+                unattested_entries: 0,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn nothing_new_since_the_last_checkpoint_measures_as_its_head() {
+        let c = chained().await;
+        write(&c, 2).await;
+        let cp = emit(&c).await;
+        let since = measure_since(&c.audit, &cp)
+            .await
+            .expect("measure")
+            .expect("the anchor is the newest row");
+        assert_eq!(since, whole_log(&c).await);
+        assert_eq!((since.head, since.entry_count), (cp.head, cp.entry_count));
+    }
+
+    #[tokio::test]
+    async fn rows_that_are_not_envelopes_above_the_log_are_skipped() {
+        let c = chained().await;
+        write(&c, 2).await;
+        let cp = emit(&c).await;
+        write(&c, 1).await;
+        // Sorts after every RFC 3339 key, as the VTC's non-envelope rows do.
+        c.audit
+            .insert(b"~meta".to_vec(), &"not an envelope")
+            .await
+            .expect("insert");
+
+        let since = measure_since(&c.audit, &cp)
+            .await
+            .expect("measure")
+            .expect("a non-envelope row is no break");
+        assert_eq!(since.entry_count, cp.entry_count + 1);
+        assert_eq!(since, whole_log(&c).await);
+    }
+
+    #[tokio::test]
+    async fn a_new_row_that_does_not_chain_falls_back_to_the_whole_log() {
+        let c = chained().await;
+        write(&c, 2).await;
+        let cp = emit(&c).await;
+        write(&c, 3).await;
+        let all = rows(&c).await;
+        let (middle, _) = &all[all.len() - 2];
+        c.audit.remove(middle.clone()).await.expect("remove");
+
+        assert_eq!(
+            measure_since(&c.audit, &cp).await.expect("measure"),
+            None,
+            "a gap among the new rows is not counted around"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_anchor_falls_back_and_is_refused_as_truncation() {
+        let c = chained().await;
+        write(&c, 3).await;
+        emit(&c).await;
+        let (head, _) = rows(&c).await.pop().expect("a row");
+        c.audit.remove(head).await.expect("remove");
+
+        let err = emit_checkpoint(&c.audit, &c.cps, &key(), VM, Utc::now())
+            .await
+            .expect_err("the full walk finds fewer rows than were signed");
+        assert!(err.to_string().contains("truncation"), "{err}");
+    }
+
+    /// What the shortcut gives up, and where it is caught instead: a row
+    /// removed below the last checkpoint's head is no longer refused at
+    /// emission, but the signed count still exceeds what the log holds, and
+    /// verify says so (VTI-AUD-004).
+    #[tokio::test]
+    async fn a_removal_below_the_last_checkpoint_is_still_found_by_verify() {
+        let c = chained().await;
+        write(&c, 4).await;
+        emit(&c).await;
+        let (oldest, _) = rows(&c)
+            .await
+            .into_iter()
+            .find(|(_, e)| e.schema_version >= 2)
+            .expect("a chained row");
+        c.audit.remove(oldest).await.expect("remove");
+        write(&c, 1).await;
+        emit(&c).await; // the shortcut signs over the new row
+
+        assert!(
+            matches!(verify_status(&c).await, CheckpointAudit::Truncated { .. }),
+            "the removal is reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_last_checkpoint_under_another_key_is_measured_from_the_whole_log() {
+        let c = chained().await;
+        write(&c, 2).await;
+        let other = SigningKey::from_bytes(&[8u8; 32]);
+        emit_checkpoint(&c.audit, &c.cps, &other, VM, Utc::now())
+            .await
+            .expect("emit")
+            .expect("checkpoint");
+        write(&c, 2).await;
+        let next = emit(&c).await;
+        assert_eq!(next.entry_count, whole_log(&c).await.entry_count);
+    }
+
+    #[tokio::test]
+    async fn the_latest_checkpoint_is_the_last_one_loaded() {
+        let c = chained().await;
+        assert_eq!(latest_checkpoint(&c.cps).await.expect("read"), None);
+        for _ in 0..3 {
+            write(&c, 1).await;
+            emit(&c).await;
+        }
+        let all = load_checkpoints(&c.cps).await.expect("load");
+        assert_eq!(
+            latest_checkpoint(&c.cps).await.expect("read"),
+            all.last().cloned()
+        );
     }
 
     #[test]

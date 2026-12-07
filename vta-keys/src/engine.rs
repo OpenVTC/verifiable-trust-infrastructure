@@ -9,20 +9,42 @@
 //! A handler holding an `Arc<KeyEngine>` can ask a door for an authorized
 //! key; it cannot ask the engine for the root secret.
 //!
-//! This is the engine's first slice: the custody doors, and the imported-key
-//! unwrap that signing and export use, go through it, and `AppState` carries
-//! it as `key_engine`. Boot, setup, rotation, backup, DID minting and the
-//! offline CLIs still read the seed through the `SeedStore` directly (each
-//! site pinned by `vta-service`'s `key_custody_census`); moving them behind
-//! engine operations is the rest of §5.8.1.
+//! The custody doors derive through it, and so does minting: a fresh key
+//! allocated under a base the caller already authorized
+//! ([`KeyEngine::entity_keys`], [`KeyEngine::pre_rotation_keys`],
+//! [`KeyEngine::did_key`], …) comes back from the engine, never the seed it
+//! was derived from. So does an imported key, wrapped and unwrapped under the
+//! seed's KEK ([`KeyEngine::store_imported_secret`],
+//! [`KeyEngine::imported_secret`]). `AppState` carries it as `key_engine`.
+//!
+//! What is *not* here: which base or path a caller may mint under. That is
+//! the operation's question (the context ACL, `authorize_explicit_key_path`),
+//! asked before it calls the engine, exactly as before.
+//!
+//! Boot, setup, rotation, backup and the offline CLIs still read the seed
+//! through the `SeedStore` directly, each site pinned by `vta-service`'s
+//! `key_custody_census`; moving them is the rest of §5.8.1.
 
 use std::sync::Arc;
 
+use p256::elliptic_curve::sec1::ToSec1Point;
+use vta_sdk::keys::KeyType;
 use zeroize::Zeroizing;
 
+use crate::derivation::Bip32Extension;
 use crate::seed_store::SeedStore;
-use crate::seeds::load_seed_bytes;
+use crate::seeds::{get_active_seed_id, load_seed_bytes};
+use crate::{
+    DerivedEntityKeys, DerivedSealedTransferKey, DerivedSlotKey, PreRotationKeyData,
+    encode_public_multibase,
+};
+use vti_common::error::{AppError, key_derivation_error};
+use vti_common::slip10::ExtendedSigningKey;
 use vti_common::store::KeyspaceHandle;
+
+fn internal(e: impl std::fmt::Display) -> AppError {
+    AppError::Internal(format!("{e}"))
+}
 
 /// Owns the seed for derivation through the custody doors.
 ///
@@ -75,5 +97,173 @@ impl KeyEngine {
         crate::imported::load_secret(imported_ks, keys_ks, &seed, key_id, key_type)
             .await
             .map(Zeroizing::new)
+    }
+
+    /// The seed generation new keys are minted from.
+    pub async fn active_seed_id(&self, keys_ks: &KeyspaceHandle) -> Result<u32, AppError> {
+        get_active_seed_id(keys_ks).await.map_err(internal)
+    }
+
+    /// The seed generation `seed_id`, for a mint below.
+    async fn seed(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        self.load_seed(keys_ks, Some(seed_id))
+            .await
+            .map_err(internal)
+    }
+
+    /// Wrap an imported key's secret under the active seed's KEK and store it.
+    pub async fn store_imported_secret(
+        &self,
+        imported_ks: &KeyspaceHandle,
+        keys_ks: &KeyspaceHandle,
+        key_id: &str,
+        key_type: &str,
+        secret: &[u8],
+    ) -> Result<(), AppError> {
+        let seed_id = self.active_seed_id(keys_ks).await?;
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::imported::store_secret(imported_ks, keys_ks, &seed, key_id, key_type, secret).await
+    }
+
+    /// The public key (multibase) of a `key_type` key at `path`, from seed
+    /// generation `seed_id`. The path is the caller's to have authorized; only
+    /// the public key leaves the engine.
+    pub async fn public_key_at(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        path: &str,
+        key_type: &KeyType,
+    ) -> Result<String, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        let root = ExtendedSigningKey::from_seed(&seed)
+            .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
+        let mb = |r: Result<String, _>| r.map_err(|e| internal(format!("{e}")));
+        match key_type {
+            KeyType::Ed25519 => mb(root.derive_ed25519(path)?.get_public_keymultibase()),
+            KeyType::X25519 => mb(root.derive_x25519(path)?.get_public_keymultibase()),
+            KeyType::P256 => {
+                // Multicodec-prefixed (`p256-pub`), as key custody encodes the
+                // same key on export, so the record, the export and any DID
+                // document publish one form (VTI-KEY-012).
+                let secret = root.derive_p256(path)?;
+                let point = secret.secret_key.public_key().to_sec1_point(true);
+                Ok(encode_public_multibase(&KeyType::P256, point.as_bytes()))
+            }
+            KeyType::MlDsa44 => mb(root.derive_ml_dsa_44(path)?.get_public_keymultibase()),
+            KeyType::MlDsa65 => mb(root.derive_ml_dsa_65(path)?.get_public_keymultibase()),
+            // `KeyType` is `#[non_exhaustive]`: refuse rather than mint a key
+            // of some other algorithm wearing this label.
+            other => Err(AppError::Validation(format!(
+                "key derivation does not support {other} yet"
+            ))),
+        }
+    }
+
+    /// A signing and a key-agreement key at paths allocated under `base`.
+    pub async fn entity_keys(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        signing_label: &str,
+        ka_label: &str,
+    ) -> Result<DerivedEntityKeys, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_entity_keys(&seed, base, signing_label, ka_label, keys_ks)
+            .await
+            .map_err(internal)
+    }
+
+    /// [`Self::entity_keys`], the signing key of the first algorithm in
+    /// `signing_preference` this build can mint.
+    pub async fn entity_keys_with_preference(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        signing_label: &str,
+        ka_label: &str,
+        signing_preference: &[KeyType],
+    ) -> Result<DerivedEntityKeys, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_entity_keys_with_preference(
+            &seed,
+            base,
+            signing_label,
+            ka_label,
+            keys_ks,
+            signing_preference,
+        )
+        .await
+        .map_err(internal)
+    }
+
+    /// One more signing key for `slot`, at a path allocated under `base`.
+    pub async fn additional_signing_key(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        slot: &str,
+        label: &str,
+        preference: &[KeyType],
+    ) -> Result<DerivedSlotKey, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_additional_signing_key(&seed, base, slot, label, keys_ks, preference)
+            .await
+            .map_err(internal)
+    }
+
+    /// `count` pre-rotation keys at paths allocated under `base`, and their
+    /// hashes.
+    pub async fn pre_rotation_keys(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        label: &str,
+        count: u32,
+    ) -> Result<(Vec<String>, Vec<PreRotationKeyData>), AppError> {
+        if count == 0 {
+            return Ok((vec![], vec![]));
+        }
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derivation::derive_pre_rotation_keys(&seed, base, label, keys_ks, count).await
+    }
+
+    /// A sealed-transfer producer-assertion key at a path allocated under
+    /// `base`.
+    pub async fn sealed_transfer_key(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        label: &str,
+    ) -> Result<DerivedSealedTransferKey, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_sealed_transfer_key(&seed, base, label, keys_ks)
+            .await
+            .map_err(internal)
+    }
+
+    /// A `did:key` at a path allocated under `base`, its record stored:
+    /// the DID and its private key multibase.
+    pub async fn did_key(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        context_id: &str,
+        label: &str,
+    ) -> Result<(String, String), AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_and_store_did_key(&seed, base, context_id, label, keys_ks, Some(seed_id))
+            .await
+            .map_err(internal)
     }
 }

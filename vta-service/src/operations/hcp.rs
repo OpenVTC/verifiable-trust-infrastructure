@@ -336,12 +336,16 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
 /// Apply the Management Client removals due at `now` (trust-tasks-tf #1506,
 /// [`vta_hcp::management_client::apply_due`]): bounded, audited, and never
 /// fatal to the sweep, so a failure is logged and the removal stays pending
-/// for the next pass. No notice channel to admin keys exists yet, so the
-/// listed keys and the target learn of it from `hcp/management-client/get`.
+/// for the next pass. While `[hcp] management_client` names the Management
+/// Client, none takes effect: each is held, and once the configuration no
+/// longer names one, each held removal waits a fresh removal delay. No notice
+/// channel to admin keys exists yet, so the listed keys and the target learn
+/// of it from `hcp/management-client/get`.
 pub(crate) async fn apply_due_removals(
     state: &crate::server::AppState,
     now: chrono::DateTime<chrono::Utc>,
 ) {
+    let configured = state.config.read().await.hcp.management_client.clone();
     let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
         Ok(c) => c,
         Err(e) => {
@@ -352,15 +356,19 @@ pub(crate) async fn apply_due_removals(
     match vta_hcp::management_client::apply_due(
         &state.hcp.stores,
         &state.audit_sink,
+        configured.as_deref(),
         &candidates,
+        &state.hcp.policy,
         now,
     )
     .await
     {
-        Ok(o) if o.applied == 0 && o.lapsed == 0 => {}
+        Ok(o) if o == vta_hcp::management_client::DueOutcome::default() => {}
         Ok(o) => tracing::info!(
             applied = o.applied,
             lapsed = o.lapsed,
+            held = o.held,
+            resumed = o.resumed,
             "hcp management-client pending removals settled"
         ),
         Err(e) => {

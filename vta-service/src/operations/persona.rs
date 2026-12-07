@@ -584,7 +584,7 @@ pub(crate) mod test_fixture {
             keys_ks,
             internal_ks,
             contexts_ks,
-            seed,
+            &crate::keys::engine::KeyEngine::new(seed.clone()),
             audit,
             acl_ks,
             &crate::test_support::super_admin_claims(),
