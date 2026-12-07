@@ -18,7 +18,7 @@
 //! 5. Build + sign a `VtaAuthorizationCredential` (the VC type tag the
 //!    VTA issues; see [`vta_sdk::provision_integration::credential`])
 //!    using the VTA's `{vta_did}#key-0` signing key (see
-//!    `vta_keys::load_vta_vc_issuance_secret`).
+//!    `vta_keys::load_vta_vc_issuance_signer`).
 //! 6. Assemble the [`TemplateBootstrapPayload`](vta_sdk::provision_integration::TemplateBootstrapPayload)
 //!    and seal it to the holder's X25519 (derived from `client_did`)
 //!    via `sealed_transfer::seal_payload`. Producer assertion is
@@ -78,7 +78,7 @@ use crate::server::AppState;
 use crate::store::KeyspaceHandle;
 use vta_sdk::provision_integration::{
     AdminOfClaim, OperatorOfClaim, VerifiedBootstrapRequest, VtaAuthorizationClaim,
-    credential::{VtaAuthorizationParams, issue_vta_authorization_credential},
+    credential::{VtaAuthorizationParams, issue_vta_authorization_credential_with_signer},
     http::AdminScope,
 };
 use vta_sdk::sealed_transfer::{
@@ -928,8 +928,8 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     // `#sealed-transfer-0` signs the sealed-transfer producer assertion
     // below. Keeping them disjoint means a leak of one doesn't void the
     // other and each can rotate independently.
-    let vc_issuer_secret = vta_keys::load_vta_vc_issuance_secret(state, &vta_did).await?;
-    let vc = issue_vta_authorization_credential(&vc_issuer_secret, vc_params)
+    let vc_issuer = vta_keys::load_vta_vc_issuance_signer(state, &vta_did).await?;
+    let vc = issue_vta_authorization_credential_with_signer(&vc_issuer, vc_params)
         .await
         .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
     let vc_value =
@@ -1537,8 +1537,8 @@ async fn provision_admin_rotation(
         vc_params = vc_params.with_validity(validity);
     }
 
-    let vc_issuer_secret = vta_keys::load_vta_vc_issuance_secret(state, &vta_did).await?;
-    let vc = issue_vta_authorization_credential(&vc_issuer_secret, vc_params)
+    let vc_issuer = vta_keys::load_vta_vc_issuance_signer(state, &vta_did).await?;
+    let vc = issue_vta_authorization_credential_with_signer(&vc_issuer, vc_params)
         .await
         .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
     let vc_value =

@@ -117,15 +117,31 @@ pub async fn issue_vta_authorization_credential(
     issuer_secret: &Secret,
     params: VtaAuthorizationParams,
 ) -> Result<VerifiableCredential, ProvisionIntegrationError> {
-    // issuer_secret.id is `did:...#vm-id`; peel the DID off for `issuer`.
-    let issuer_did = issuer_secret
-        .id
+    issue_vta_authorization_credential_with_signer(issuer_secret, params).await
+}
+
+/// [`issue_vta_authorization_credential`] signed by any Data Integrity
+/// [`Signer`](affinidi_data_integrity::signer::Signer), so an issuer whose key
+/// stays in custody (the VTA's own) signs without handing over the secret. The
+/// issuer is the DID of the signer's verification method, which must be a DID
+/// URL with a `#` fragment.
+///
+/// # Errors
+///
+/// As [`issue_vta_authorization_credential`].
+pub async fn issue_vta_authorization_credential_with_signer(
+    signer: &dyn affinidi_data_integrity::signer::Signer,
+    params: VtaAuthorizationParams,
+) -> Result<VerifiableCredential, ProvisionIntegrationError> {
+    // The verification method is `did:...#vm-id`; peel the DID off for `issuer`.
+    let issuer_did = signer
+        .verification_method()
         .split_once('#')
         .map(|(did, _)| did.to_string())
         .ok_or_else(|| {
             ProvisionIntegrationError::Parse(format!(
-                "issuer secret id must be a DID URL with a '#' fragment, got '{}'",
-                issuer_secret.id
+                "issuer verification method must be a DID URL with a '#' fragment, got '{}'",
+                signer.verification_method()
             ))
         })?;
 
@@ -145,7 +161,7 @@ pub async fn issue_vta_authorization_credential(
         .map_err(|e| ProvisionIntegrationError::DataIntegrity(format!("VC build: {e}")))?;
 
     // Sign the VC document (absent the `proof` field).
-    let proof = DataIntegrityProof::sign(&vc, issuer_secret, SignOptions::new())
+    let proof = DataIntegrityProof::sign(&vc, signer, SignOptions::new())
         .await
         .map_err(|e| ProvisionIntegrationError::DataIntegrity(format!("sign VC: {e}")))?;
 

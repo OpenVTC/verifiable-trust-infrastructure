@@ -27,10 +27,9 @@ use vta_sdk::sealed_transfer::{
 use super::ProvisionIntegrationDeps;
 
 /// Load one of the VTA's Ed25519 keys as a `Secret` suitable for
-/// signing. Used to fetch both the VC-issuance key (`#key-0`, see
-/// [`load_vta_vc_issuance_secret`]) and the sealed-transfer
-/// producer-assertion key (`#sealed-transfer-0`, see
-/// [`load_vta_sealed_transfer_secret`]).
+/// signing: the sealed-transfer producer-assertion key
+/// (`#sealed-transfer-0`, see [`load_vta_sealed_transfer_secret`]). The
+/// VC-issuance key signs in custody instead ([`load_vta_vc_issuance_signer`]).
 ///
 /// Constructs an [`InternalAuthority`] tagged `provision-integration`.
 /// Route handlers cannot construct one (its constructor is `pub(super)`
@@ -69,18 +68,28 @@ async fn provision_self_keys(
     crate::self_keys::self_keys(vta_did, Some(&state.webvh_ks), Some(&state.webs_ks)).await
 }
 
-/// Load the VTA's signing key (`{vta_did}#key-0` on a did:webvh) for issuing the VtaAuthorization VC's
-/// Data-Integrity proof.
-pub(super) async fn load_vta_vc_issuance_secret(
-    state: &ProvisionIntegrationDeps,
+/// The VTA's signing key (`{vta_did}#key-0` on a did:webvh), held in custody,
+/// for the VtaAuthorization VC's Data-Integrity proof: it signs and is never
+/// read out.
+pub(super) async fn load_vta_vc_issuance_signer<'a>(
+    state: &'a ProvisionIntegrationDeps,
     vta_did: &str,
-) -> Result<Secret, AppError> {
+) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
     // The key this VTA's own document lists for signing, stored under its
     // record id; the proof names the method the document gives it (VTI-KEY-150).
     let keys = provision_self_keys(state, vta_did).await;
-    let mut secret = load_vta_key_as_secret(state, keys.signing.record_id.clone()).await?;
-    secret.id = keys.signing.vm_id;
-    Ok(secret)
+    let signer = crate::operations::keys::get_key_signer_internal(
+        &state.keys_ks,
+        &state.imported_ks,
+        &state.contexts_ks,
+        &state.key_engine,
+        &state.audit,
+        InternalAuthority::new("provision-integration"),
+        &keys.signing.record_id,
+        "provision-integration-internal",
+    )
+    .await?;
+    Ok(signer.with_verification_method(keys.signing.vm_id))
 }
 
 /// Load `{vta_did}#sealed-transfer-0` for signing the sealed-transfer

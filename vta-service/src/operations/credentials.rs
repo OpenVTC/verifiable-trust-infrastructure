@@ -10,11 +10,12 @@
 //!
 //! The VTA issues as its own DID. The issuer signing key is `{vta_did}#key-0`
 //! — the same VC-issuance key the provision-integration flow uses
-//! (`operations::provision_integration::vta_keys::load_vta_vc_issuance_secret`).
-//! It's loaded via [`crate::operations::keys::get_key_secret_internal`] under an
-//! [`InternalAuthority`] (route handlers can't construct one, so the elevation
-//! is reachable only from the operations layer), then the VC is signed with a
-//! `eddsa-jcs-2022` Data-Integrity proof (`proofPurpose = "assertionMethod"`),
+//! (`operations::provision_integration::vta_keys::load_vta_vc_issuance_signer`).
+//! It's held in custody through [`crate::operations::keys::get_key_signer_internal`]
+//! under an [`InternalAuthority`] (route handlers can't construct one, so the
+//! elevation is reachable only from the operations layer), and the VC is signed
+//! by it — the private key is never read out — with an `eddsa-jcs-2022`
+//! Data-Integrity proof (`proofPurpose = "assertionMethod"`),
 //! mirroring `vault::consent::sign_with` and
 //! `provision_integration::credential::issue_vta_authorization_credential`.
 
@@ -113,7 +114,7 @@ pub async fn issue_credential(
             AppError::Internal("VTA DID not configured; cannot issue".to_string())
         })?;
 
-    let issuer_secret = load_vta_issuer_secret(state, &vta_did, "credentials-issue").await?;
+    let issuer = load_vta_issuer_signer(state, &vta_did, "credentials-issue").await?;
 
     let now = Utc::now();
     let expires = now + Duration::seconds(params.validity_seconds as i64);
@@ -144,7 +145,7 @@ pub async fn issue_credential(
     // suite/purpose as `vault::consent` and the provision-integration issuer.
     let proof = DataIntegrityProof::sign(
         &vc,
-        &issuer_secret,
+        &issuer,
         SignOptions::new()
             .with_proof_purpose("assertionMethod")
             .with_cryptosuite(CryptoSuite::EddsaJcs2022),
@@ -220,29 +221,27 @@ pub(crate) fn vta_signing_vm(vta_did: &str) -> String {
     }
 }
 
-/// Load the VTA's `{vta_did}#key-0` VC-issuance key as a signing `Secret`.
-///
-/// Mirrors `provision_integration::vta_keys::load_vta_vc_issuance_secret`: an
-/// [`InternalAuthority`]-gated `get_key_secret_internal`, then reconstruct the
-/// `Secret` from the multibase private key with `id` =
-/// the signing method this VTA's own document lists ([`crate::self_keys`]), so
-/// the Data-Integrity proof's `verificationMethod` is a method it publishes.
-pub(crate) async fn load_vta_issuer_secret(
-    state: &AppState,
+/// The VTA's VC-issuance key (the signing method its own document lists), held
+/// in custody: a Data Integrity signer naming that method, that signs and is
+/// never read out.
+pub(crate) async fn load_vta_issuer_signer<'a>(
+    state: &'a AppState,
     vta_did: &str,
     purpose: &'static str,
-) -> Result<Secret, AppError> {
+) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
     let self_keys = crate::self_keys::self_keys_from_state(state, vta_did).await;
-    load_vta_issuer_secret_from_store(
+    let signer = crate::operations::keys::get_key_signer_internal(
         &state.keys_ks,
         &state.imported_ks,
         &state.contexts_ks,
         &state.key_engine,
         &state.audit_sink,
-        &self_keys.signing,
+        InternalAuthority::new(purpose),
+        &self_keys.signing.record_id,
         purpose,
     )
-    .await
+    .await?;
+    Ok(signer.with_verification_method(self_keys.signing.vm_id))
 }
 
 /// This VTA's authentication key (the `operational` key of a key-role
@@ -267,8 +266,8 @@ pub(crate) async fn load_vta_operational_secret(
     .await
 }
 
-/// [`load_vta_issuer_secret`] over the keyspaces themselves, for the offline
-/// CLI, which opens the store directly and has no `AppState`.
+/// One of this VTA's own keys as a `Secret`, over the keyspaces themselves, for
+/// the offline CLI, which opens the store directly and has no `AppState`.
 pub async fn load_vta_issuer_secret_from_store(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
