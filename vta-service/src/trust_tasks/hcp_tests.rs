@@ -4466,8 +4466,22 @@ async fn hcp_6_1_5_2_the_agents_0_3_write_is_checked_under_its_purpose() {
     assert_eq!(revised.event.purpose.as_deref(), Some(PURPOSE));
 
     // A re-delivered copy before `useUntil` is the saved answer, not a conflict.
+    // The replay is signed afresh, so its proof's `created` can tick over a
+    // second boundary; everything else is the original.
     let again = tsp(&vta, AGENT, &doc).await;
-    assert_eq!(again, reply, "the duplicate-execution record replays it");
+    let unsigned = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("proof");
+        }
+        v
+    };
+    assert!(again.get("proof").is_some(), "the replay is signed");
+    assert_eq!(
+        unsigned(&again),
+        unsigned(&reply),
+        "the duplicate-execution record replays it"
+    );
 }
 
 /// The suite's question 71, at the spine's duplicate-execution record: a
