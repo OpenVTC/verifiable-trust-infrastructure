@@ -18,6 +18,7 @@ pub use vti_secrets::{SecretBackend, SecretsConfig};
 pub mod builtin_oauth_clients;
 pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
+pub mod webauthn_require;
 pub use tenant_overlay::{
     TenantCollectionOverlay, TenantConfigOverlay, TenantKmsOverlay, TenantMessagingOverlay,
     TenantOverlayError,
@@ -826,6 +827,10 @@ pub struct WebauthnConfig {
     /// is the wallet's to send: `vta/passkey-vms/enroll-challenge` carries
     /// no conveyance, so the wallet's own `attestation` choice applies.
     pub attestation: vti_passkey::attestation::AttestationTrustConfig,
+    /// `[webauthn.require]`: the attestation a passkey verification method
+    /// must establish to sign in (passkey login, the step-up `webauthn`
+    /// gate), by the signer's ACL role. See [`webauthn_require`].
+    pub require: webauthn_require::PasskeyRequirements,
 }
 
 impl WebauthnConfig {

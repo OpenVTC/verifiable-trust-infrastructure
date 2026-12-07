@@ -283,6 +283,71 @@ impl AttestationTrustConfig {
     }
 }
 
+/// The conveyance a registration ceremony asks for, given what the
+/// operator configured for it (`None`: not set), the ceremony's default, and
+/// the attestation requirement of the role it registers for.
+///
+/// A requirement above `any` can only be met by an attestation the
+/// authenticator sends as made, so the ceremony asks for `direct` whatever
+/// the default (and `indirect`, which lets the client substitute an
+/// anonymised statement that would not verify, becomes `direct` too).
+/// An explicit `none` beside a requirement is a configuration that can never
+/// register a qualifying passkey: refused, so it fails at load, not at the
+/// first registration.
+pub fn effective_conveyance(
+    setting: &str,
+    configured: Option<AttestationConveyance>,
+    default: AttestationConveyance,
+    requirement: vti_webauthn::rp::AttestationRequirement,
+) -> Result<AttestationConveyance, AttestationConfigError> {
+    if !requirement.is_required() {
+        return Ok(configured.unwrap_or(default));
+    }
+    match configured {
+        Some(AttestationConveyance::None) => Err(AttestationConfigError(format!(
+            "{setting} = \"none\" cannot be combined with require.{setting} = \"{requirement}\": \
+             no passkey registered without attestation can meet it. Remove the {setting} \
+             setting (a requirement asks for \"direct\") or set require.{setting} = \"any\""
+        ))),
+        _ => Ok(AttestationConveyance::Direct),
+    }
+}
+
+/// Whether `passkey` meets `requirement` now: its stored attestation
+/// record, re-checked against the metadata `trust` holds
+/// ([`vti_webauthn::rp::check_requirement`]). A passkey with no record
+/// (registered before attestation was recorded) meets nothing above `any`.
+pub fn passkey_meets(
+    requirement: vti_webauthn::rp::AttestationRequirement,
+    floor: vti_webauthn::rp::CertificationFloor,
+    passkey: &vti_webauthn::rp::Passkey,
+    trust: Option<&AttestationTrustStore>,
+) -> Result<(), vti_webauthn::rp::Unmet> {
+    if !requirement.is_required() {
+        return Ok(());
+    }
+    vti_webauthn::rp::check_requirement(
+        requirement,
+        floor.level(),
+        passkey.attestation_info().as_ref(),
+        trust,
+        now(),
+    )
+}
+
+/// What a caller is told when a passkey does not meet `requirement` for
+/// `role`: the requirement, never which check failed (that goes to the
+/// host's log).
+pub fn requirement_refusal(
+    role: &str,
+    requirement: vti_webauthn::rp::AttestationRequirement,
+) -> String {
+    format!(
+        "this passkey does not meet the attestation requirement for {role} passkeys \
+         ({requirement})"
+    )
+}
+
 /// Deserialise an [`AttestationConveyance`] setting (`"none"`, `"indirect"`,
 /// `"direct"`); re-exported for hosts' config structs.
 pub type Conveyance = AttestationConveyance;
@@ -757,6 +822,35 @@ mod tests {
         }))
         .unwrap();
         assert!(mirror.build_store().is_ok());
+    }
+
+    #[test]
+    fn a_requirement_asks_for_direct_and_refuses_an_explicit_none() {
+        use AttestationConveyance as C;
+        use vti_webauthn::rp::AttestationRequirement as R;
+        let f = |c, r| effective_conveyance("member", c, C::None, r);
+        assert_eq!(f(None, R::Any).unwrap(), C::None);
+        assert_eq!(f(Some(C::Indirect), R::Any).unwrap(), C::Indirect);
+        for r in [R::Attested, R::Configured, R::Certified] {
+            assert_eq!(f(None, r).unwrap(), C::Direct, "{r}");
+            assert_eq!(f(Some(C::Indirect), r).unwrap(), C::Direct, "{r}");
+            assert_eq!(f(Some(C::Direct), r).unwrap(), C::Direct, "{r}");
+            let e = f(Some(C::None), r).unwrap_err().to_string();
+            assert!(e.contains("member = \"none\""), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_requirement_only() {
+        let m = requirement_refusal(
+            "administrator",
+            vti_webauthn::rp::AttestationRequirement::Certified,
+        );
+        assert_eq!(
+            m,
+            "this passkey does not meet the attestation requirement for administrator \
+             passkeys (certified)"
+        );
     }
 
     #[test]

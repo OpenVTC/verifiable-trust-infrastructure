@@ -537,8 +537,9 @@ fn chain_links(payload: &Value) -> Result<Vec<vti_rooms::wire::EpochLink>, Strin
 /// anything about the room. It is being handed material it will verify by trying to use it.
 /// `RoomOpen` governs *reading a room's records*, and this extends how far back that
 /// reaches; anything wider (`Sign`) would grant more than the task needs. A delegate is
-/// refused as at every other custody task in this family (`room_act::require_not_delegate`):
-/// the specification accepts this "only from the party whose keys it holds".
+/// refused as at every other custody task in this family, unless the member it acts as is
+/// its own DID (`room_act::require_not_delegate_as`): the specification accepts this "only
+/// from the party whose keys it holds", which such a caller is.
 ///
 /// # A relayed floor is bounded by the epoch this key holder is at
 ///
@@ -591,10 +592,6 @@ async fn chain_at(
     {
         return r;
     }
-    if let Err(r) = super::room_act::require_not_delegate(state, auth, &doc).await {
-        return r;
-    }
-
     #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
     let checked = if v0_3 {
         vta_sdk::schema_cache::check_payload::<vti_specs::rooms::keys::chain::v0_3::Payload>(
@@ -629,11 +626,26 @@ async fn chain_at(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    // A delegate naming a member is decided before resolving it (nothing learnt about
+    // which personas this VTA holds); the unnamed case is decided below.
+    if let Some(n) = named.as_deref()
+        && let Err(r) = super::room_act::require_not_delegate_as(state, auth, &doc, n).await
+    {
+        return r;
+    }
     let member = match room_member::require_acting_as(state, auth, &room_id, named.as_deref()).await
     {
         Ok(m) => m,
         Err(e) => return app_error_to_reject(&doc, e),
     };
+    // *Authorization*: "only from the party whose keys it holds". Decided for the member
+    // resolved above, before any rung is stored or floor raised: a delegate passes only when
+    // that member is its own authenticated DID — it is then the party whose keys these are.
+    if let Err(r) =
+        super::room_act::require_not_delegate_as(state, auth, &doc, member.persona()).await
+    {
+        return r;
+    }
     // The floor first (item 2: before answering, and before any rung is stored), and only on
     // the room's authority for it: 0.3's `epochFloorAuthority`, verified. A bare `epochFloor`
     // — every 0.2 request's, and a 0.3 request's without its authority — raises nothing

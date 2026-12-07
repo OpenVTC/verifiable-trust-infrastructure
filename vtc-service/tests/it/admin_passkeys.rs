@@ -15,11 +15,8 @@ use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
 use vti_passkey::RelyingParty;
+use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 use vti_passkey::webauthn::{CreationChallengeResponse, RequestChallengeResponse};
-use vti_passkey::{
-    build_webauthn,
-    store::{PasskeyUser, store_credential_mapping, store_passkey_user},
-};
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
@@ -28,7 +25,7 @@ use vtc_service::test_support::TestVtc;
 use crate::common::signed::{
     bearer_route_served, call, error_code, party_with_role, payload, post, unsigned,
 };
-use crate::common::webauthn_harness::SoftEd25519Authenticator;
+use crate::common::webauthn_harness::{AttestationCa, SoftEd25519Authenticator};
 
 /// Re-wrap the inner WebAuthn options as the relying party's `{publicKey: …}`.
 ///
@@ -80,17 +77,27 @@ struct Fixture {
 ///   entry, credential mapping all match a single soft-authenticator
 ///   credential whose Ed25519 key we know.
 async fn build_fixture(with_audit: bool) -> Fixture {
-    let vtc = TestVtc::builder()
+    build_fixture_with(with_audit, None).await
+}
+
+/// [`build_fixture`]; with `ca`, the relying party trusts `ca`'s root and
+/// the bootstrap passkey carries a packed attestation under it.
+async fn build_fixture_with(with_audit: bool, ca: Option<&AttestationCa>) -> Fixture {
+    let mut builder = TestVtc::builder()
         .with_audit(with_audit)
-        .with_public_url(RP_ORIGIN)
-        .build()
-        .await;
+        .with_public_url(RP_ORIGIN);
+    if let Some(ca) = ca {
+        builder = builder.with_attestation_trust(ca.trust_store());
+    }
+    let vtc = builder.build().await;
 
     // Run a real WebAuthn registration ceremony against the same RP as
     // the AppState's webauthn so the persisted PasskeyUser has a real
     // `Passkey` that subsequent UV-assertion flows can exercise. Mirrors
     // the post-bootstrap state M0.6.2 leaves the system in.
-    let webauthn: RelyingParty = build_webauthn(RP_ORIGIN).expect("webauthn builder");
+    let webauthn: RelyingParty =
+        vti_passkey::build_webauthn_with_trust(RP_ORIGIN, ca.map(AttestationCa::trust_store))
+            .expect("webauthn builder");
     let mut authenticator = SoftEd25519Authenticator::new();
     let user_uuid = Uuid::new_v4();
     let (ccr, reg_state) = vtc_service::webauthn::start_passkey_registration(
@@ -101,7 +108,10 @@ async fn build_fixture(with_audit: bool) -> Fixture {
         vti_passkey::AttestationConveyance::None,
     )
     .unwrap();
-    let (register_cred, _) = authenticator.register(&ccr, RP_ORIGIN);
+    let (register_cred, _) = match ca {
+        Some(ca) => authenticator.register_packed(&ccr, RP_ORIGIN, ca),
+        None => authenticator.register(&ccr, RP_ORIGIN),
+    };
     let bootstrap_passkey = vtc_service::webauthn::finish_passkey_registration(
         &webauthn,
         &register_cred,
@@ -163,13 +173,28 @@ async fn build_fixture(with_audit: bool) -> Fixture {
 /// Run `enroll/{start,finish}` for a second passkey labelled `label`; the
 /// finish reply.
 async fn enrol_second(fix: &mut Fixture, label: &str) -> (StatusCode, Value) {
+    enrol_second_with(fix, label, None).await
+}
+
+/// [`enrol_second`]; with `ca`, the new passkey carries a packed
+/// attestation under `ca`'s root.
+async fn enrol_second_with(
+    fix: &mut Fixture,
+    label: &str,
+    ca: Option<&AttestationCa>,
+) -> (StatusCode, Value) {
     let (status, start) = call(&fix.vtc, &fix.admin, ENROLL_START_TASK, json!({})).await;
     assert_eq!(status, StatusCode::OK, "start: {start}");
     let body = payload(&start).clone();
     let enrollment_id = body["enrollmentId"].as_str().unwrap().to_string();
     let register_options: CreationChallengeResponse = wrap_options(&body["options"]);
     let uv_options: RequestChallengeResponse = wrap_options(&body["uvOptions"]);
-    let (register_response, _) = fix.authenticator.register(&register_options, RP_ORIGIN);
+    let (register_response, _) = match ca {
+        Some(ca) => fix
+            .authenticator
+            .register_packed(&register_options, RP_ORIGIN, ca),
+        None => fix.authenticator.register(&register_options, RP_ORIGIN),
+    };
     let uv_response = fix.authenticator.authenticate(&uv_options, RP_ORIGIN);
     call(
         &fix.vtc,
@@ -996,4 +1021,150 @@ async fn a_passkey_sign_in_finishes_once() {
     );
     let (status, doc, _) = login_leg(&fix, "finish", body).await;
     assert_ne!(status, StatusCode::OK, "replay: {doc}");
+}
+
+// ---------------------------------------------------------------------------
+// `[webauthn.attestation.require] admin`
+// ---------------------------------------------------------------------------
+
+async fn require_admin(fix: &Fixture, level: &str) {
+    fix.vtc
+        .state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .admin = serde_json::from_value(json!(level)).unwrap();
+}
+
+/// A new console passkey that does not meet the admin requirement (the soft
+/// authenticator sends no attestation) is refused with the one generic
+/// refusal, and nothing is bound. The ceremony asked for `direct`
+/// attestation. The step-up gesture from the existing, non-qualifying
+/// passkey is still accepted: it is how an administrator moves to a
+/// qualifying key.
+#[tokio::test]
+async fn register_is_refused_when_the_passkey_does_not_meet_the_attestation_requirement() {
+    let mut fix = build_fixture(true).await;
+    require_admin(&fix, "attested").await;
+    let (status, start) = call(&fix.vtc, &fix.admin, ENROLL_START_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "start: {start}");
+    assert_eq!(payload(&start)["options"]["attestation"], "direct");
+
+    let (status, doc) = enrol_second(&mut fix, "phone").await;
+    assert_ne!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        error_code(&doc),
+        Some("auth/passkey/enroll/finish:attestationInvalid"),
+        "{doc}"
+    );
+    assert!(
+        doc.to_string().contains(
+            "does not meet the attestation requirement for administrator passkeys (attested)"
+        ),
+        "{doc}"
+    );
+    let admin_entry = get_admin_entry(&fix.vtc.state.passkey_ks, &fix.admin.did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(admin_entry.passkeys.len(), 1, "nothing was bound");
+}
+
+/// The listing says, per passkey, whether it meets the requirement now —
+/// and says nothing about it when nothing is required.
+#[tokio::test]
+async fn list_shows_whether_each_passkey_meets_the_requirement() {
+    let fix = build_fixture(true).await;
+    let (_, doc) = call(&fix.vtc, &fix.admin, LIST_TASK, json!({})).await;
+    let ns = &payload(&doc)["ext"]["org.openvtc.webauthn"];
+    assert!(ns.get("requirement").is_none(), "{doc}");
+
+    require_admin(&fix, "certified").await;
+    let (status, doc) = call(&fix.vtc, &fix.admin, LIST_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let body = payload(&doc);
+    let id = body["credentials"][0]["credentialId"].as_str().unwrap();
+    let req = &body["ext"]["org.openvtc.webauthn"]["requirement"];
+    assert_eq!(req["role"], "admin", "{doc}");
+    assert_eq!(req["level"], "certified");
+    assert_eq!(req["met"][id], false);
+}
+
+/// The passing case: a console passkey with a packed attestation chaining to
+/// a configured root meets `configured` (and `attested`), registers, and is
+/// listed as meeting it.
+#[tokio::test]
+async fn register_accepts_a_passkey_attested_under_a_configured_root() {
+    let ca = AttestationCa::new("Corporate");
+    let mut fix = build_fixture_with(true, Some(&ca)).await;
+    require_admin(&fix, "configured").await;
+    let (status, doc) = enrol_second_with(&mut fix, "yk", Some(&ca)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let new_id = payload(&doc)["credentialId"].as_str().unwrap().to_string();
+
+    let (status, doc) = call(&fix.vtc, &fix.admin, LIST_TASK, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ns = &payload(&doc)["ext"]["org.openvtc.webauthn"];
+    assert_eq!(ns["requirement"]["met"][&new_id], true, "{doc}");
+    assert_eq!(ns["attestation"][&new_id]["trust"], "verified", "{doc}");
+    assert_eq!(
+        ns["attestation"][&new_id]["trustSource"], "configured",
+        "{doc}"
+    );
+}
+
+/// The runtime lockout guard: with `admin` above `any`, the last console
+/// passkey that meets it, held by the last administrator holding one, cannot
+/// be revoked — at start or at finish — and the refusal says why. One that
+/// does not qualify can still be revoked.
+#[tokio::test]
+async fn revoking_the_last_qualifying_admin_passkey_is_refused() {
+    let ca = AttestationCa::new("Corporate");
+    let mut fix = build_fixture_with(true, Some(&ca)).await;
+    let bootstrap_id = get_admin_entry(&fix.vtc.state.passkey_ks, &fix.admin.did)
+        .await
+        .unwrap()
+        .unwrap()
+        .passkeys[0]
+        .credential_id
+        .clone();
+    // A second, unattested passkey (registered while nothing was required).
+    let (status, doc) = enrol_second(&mut fix, "phone").await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let phone_id = payload(&doc)["credentialId"].as_str().unwrap().to_string();
+
+    require_admin(&fix, "configured").await;
+    let (status, start) = call(
+        &fix.vtc,
+        &fix.admin,
+        REVOKE_START_TASK,
+        json!({ "credentialId": bootstrap_id }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{start}");
+    assert_eq!(
+        error_code(&start),
+        Some("auth/passkey/revoke/start:lastCredential"),
+        "{start}"
+    );
+    assert!(
+        start
+            .to_string()
+            .contains("meets the administrator attestation requirement"),
+        "the refusal says why: {start}"
+    );
+
+    // The non-qualifying one goes.
+    let (status, doc) = revoke(&mut fix, &phone_id).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+
+    // At `any` there is nothing to protect (the last-passkey guard aside).
+    require_admin(&fix, "any").await;
+    let (status, _) = enrol_second(&mut fix, "phone2").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, doc) = revoke(&mut fix, &bootstrap_id).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
 }

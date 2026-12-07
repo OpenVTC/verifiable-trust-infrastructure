@@ -668,6 +668,9 @@ export interface RoomDetailsForm {
   /** Whether the room's members may reply and react (`REPLIES_AND_REACTIONS` in its
    *  profile's record members). Absent: the form does not change it. */
   repliesAndReactions?: boolean;
+  /** Whether members' names may show in the room (`MEMBER_NAMES` in its profile's
+   *  record members). Absent: the form does not change it. */
+  memberNames?: boolean;
   reason: string;
 }
 
@@ -680,16 +683,43 @@ export function recordMembersOfGet(body: { recordMembers?: readonly string[] }):
   return [...(body.recordMembers ?? [])];
 }
 
+/** The record members a room needs for its members' names: a name record is of kind
+ *  `memberProfile` (`rooms/_shared/0.3` `MemberProfileRecord`), so it needs `kind` too. */
+export const MEMBER_NAMES: readonly string[] = ["kind", "memberProfile"];
+
 /** Whether `members` let a room's members reply and react: all of `REPLIES_AND_REACTIONS`. */
 export function repliesOn(members: readonly string[]): boolean {
   return REPLIES_AND_REACTIONS.every((m) => members.includes(m));
 }
 
+/** Whether `members` let a room's members' names show: all of `MEMBER_NAMES`. */
+export function namesOn(members: readonly string[]): boolean {
+  return MEMBER_NAMES.every((m) => members.includes(m));
+}
+
+/** `members` with `on` added, or with `on` taken away, keeping any of them `keep` still
+ *  needs (`kind`, which both choices use) and every other member a curator listed. */
+function withSet(members: readonly string[], set: readonly string[], on: boolean, keep: readonly string[]): string[] {
+  if (on) return [...members, ...set.filter((m) => !members.includes(m))];
+  return members.filter((m) => !set.includes(m) || keep.includes(m));
+}
+
 /** `members` with replies and reactions turned on or off, keeping every other member a
- *  curator listed (`editedAt`, `width`, …). */
+ *  curator listed (`editedAt`, `width`, …) and `kind` while names are on. */
 export function withReplies(members: readonly string[], on: boolean): string[] {
-  const rest = members.filter((m) => !REPLIES_AND_REACTIONS.includes(m));
-  return on ? [...rest, ...REPLIES_AND_REACTIONS] : rest;
+  return withSet(members, REPLIES_AND_REACTIONS, on, members.includes("memberProfile") ? ["kind"] : []);
+}
+
+/** `members` with members' names turned on or off, keeping every other member a curator
+ *  listed and `kind` while replies and reactions are on. */
+export function withNames(members: readonly string[], on: boolean): string[] {
+  return withSet(members, MEMBER_NAMES, on, repliesOn(members) ? ["kind"] : []);
+}
+
+/** The record members a new room's profile lists for the two choices, or none. */
+export function createRecordMembers(replies: boolean, names: boolean): string[] | undefined {
+  const members = withNames(withReplies([], replies), names);
+  return members.length > 0 ? members : undefined;
 }
 
 /** The signal delay a `get/0.5` answers — `randomised` from an answer without one. */
@@ -720,8 +750,14 @@ export function detailsUpdate(
   if (form.signalDelay && form.signalDelay !== currentDelay) payload.signalDelay = form.signalDelay;
   // Sent only when the choice changed, so an edit made for another reason never
   // overwrites a set a curator wrote in the room (`update/0.5`).
+  let next = [...currentMembers];
   if (form.repliesAndReactions !== undefined && form.repliesAndReactions !== repliesOn(currentMembers)) {
-    const next = withReplies(currentMembers, form.repliesAndReactions);
+    next = withReplies(next, form.repliesAndReactions);
+  }
+  if (form.memberNames !== undefined && form.memberNames !== namesOn(currentMembers)) {
+    next = withNames(next, form.memberNames);
+  }
+  if (!sameSet(next, currentMembers)) {
     if (next.length > 0) payload.recordMembers = next;
     else payload.removeRecordMembers = true;
   }

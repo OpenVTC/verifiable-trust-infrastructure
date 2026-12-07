@@ -232,6 +232,30 @@ impl MdsEntry {
     }
 }
 
+impl MdsEntry {
+    /// The compromise status that applies, now, to an attestation recorded
+    /// earlier, of which only the leaf certificate's SHA-256 (hex) is known:
+    /// [`Self::compromise`], except that an `ATTESTATION_KEY_COMPROMISE`
+    /// naming a certificate applies only when it is that leaf. With no leaf
+    /// known, every compromise report applies (fail closed).
+    ///
+    /// A compromise report naming an **intermediate** of the recorded chain
+    /// is not seen here (the record keeps only the leaf's fingerprint); one
+    /// naming the model (no certificate), or `REVOKED`, always is.
+    pub fn compromise_of_leaf(&self, leaf_sha256: Option<&str>) -> Option<&str> {
+        self.status_reports
+            .iter()
+            .filter(|r| COMPROMISE_STATUSES.contains(&r.status.as_str()))
+            .find(|r| match (&r.status[..], &r.certificate, leaf_sha256) {
+                ("ATTESTATION_KEY_COMPROMISE", Some(c), Some(leaf)) => {
+                    super::attestation::x509::fingerprint(c).eq_ignore_ascii_case(leaf)
+                }
+                _ => true,
+            })
+            .map(|r| r.status.as_str())
+    }
+}
+
 /// A verified MDS3 BLOB.
 #[derive(Debug, Clone)]
 pub struct MdsBlob {

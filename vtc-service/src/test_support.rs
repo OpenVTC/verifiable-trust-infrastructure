@@ -138,6 +138,8 @@ pub struct TestVtcBuilder {
     credential_signer: Option<Arc<LocalSigner>>,
     install_signer: Option<Arc<InstallTokenSigner>>,
     public_url: Option<String>,
+    /// The attestation trust store the relying party verifies against.
+    attestation_trust: Option<Arc<vti_passkey::AttestationTrustStore>>,
     supervisor: Option<SupervisorKind>,
     /// Messaging (ATM) handle wired into `AppState.atm` — lets the DIDComm
     /// credential-delivery push send over a (test) mediator.
@@ -197,6 +199,7 @@ impl Default for TestVtcBuilder {
             credential_signer: None,
             install_signer: None,
             public_url: None,
+            attestation_trust: None,
             supervisor: None,
             atm: None,
             messaging_mediator: None,
@@ -361,6 +364,17 @@ impl TestVtcBuilder {
     /// (passkey/install routes need it).
     pub fn with_public_url(mut self, url: impl Into<String>) -> Self {
         self.public_url = Some(url.into());
+        self
+    }
+
+    /// Verify passkey attestation against `trust` (configured roots or test
+    /// FIDO metadata) — with [`Self::with_public_url`], which builds the
+    /// relying party. Without it, no trust is configured.
+    pub fn with_attestation_trust(
+        mut self,
+        trust: Arc<vti_passkey::AttestationTrustStore>,
+    ) -> Self {
+        self.attestation_trust = Some(trust);
         self
     }
 
@@ -727,10 +741,12 @@ impl TestVtcBuilder {
         }
 
         let webauthn = match &self.public_url {
-            Some(url) => match vti_passkey::build_webauthn(url) {
-                Ok(w) => Some(Arc::new(w)),
-                Err(e) => panic!("build_webauthn({url}): {e}"),
-            },
+            Some(url) => {
+                match vti_passkey::build_webauthn_with_trust(url, self.attestation_trust.clone()) {
+                    Ok(w) => Some(Arc::new(w)),
+                    Err(e) => panic!("build_webauthn({url}): {e}"),
+                }
+            }
             None => None,
         };
 

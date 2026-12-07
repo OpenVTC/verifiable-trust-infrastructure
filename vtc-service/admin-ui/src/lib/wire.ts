@@ -2487,8 +2487,11 @@ export interface components {
             credentials: components["schemas"]["RegisteredCredential"][];
             /**
              * @description `ext["org.openvtc.webauthn"].attestation`: what each credential's
-             *     registration recorded about its attestation, keyed by credential id
-             *     (see [`crate::webauthn::attestation_ext`]). Absent when none did.
+             *     registration recorded about its attestation, keyed by credential id;
+             *     and, when `[webauthn.attestation.require] admin` is set,
+             *     `.requirement` (`role`, `level`, and `met`: whether each credential
+             *     meets it now). See [`crate::webauthn::attestation_ext_with`]. Absent
+             *     when there is neither.
              */
             ext?: Record<string, never> | null;
         };

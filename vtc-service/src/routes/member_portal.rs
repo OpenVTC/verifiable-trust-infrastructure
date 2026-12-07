@@ -472,18 +472,26 @@ pub async fn list_passkeys(
         .await?
         .map(|u| u.credentials)
         .unwrap_or_default();
+    let cfg = state.config.read().await.webauthn.attestation.clone();
+    let requirement = crate::webauthn::RoleRequirement::new(
+        &cfg,
+        crate::config::PasskeyRole::Member,
+        state.webauthn.as_deref(),
+    );
+    let required = requirement.requirement.is_required();
     let listed = load_meta(&state, &auth.did)
         .await?
         .passkeys
         .into_iter()
         .map(|passkey| {
-            let attestation = held
+            let held = held
                 .iter()
-                .find(|p| hex::encode(p.cred_id().as_slice()) == passkey.credential_id)
-                .and_then(|p| p.attestation_info());
+                .find(|p| hex::encode(p.cred_id().as_slice()) == passkey.credential_id);
             ListedMemberPasskey {
+                attestation: held.and_then(|p| p.attestation_info()),
+                meets_requirement: required
+                    .then(|| held.is_some_and(|p| requirement.check(p).is_ok())),
                 passkey,
-                attestation,
             }
         })
         .collect();
@@ -500,6 +508,10 @@ pub struct ListedMemberPasskey {
     pub passkey: MemberPasskey,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attestation: Option<vti_passkey::AttestationInfo>,
+    /// Whether it meets `[webauthn.attestation.require] member` now; absent
+    /// when nothing is required. A passkey that does not cannot sign in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meets_requirement: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -527,7 +539,13 @@ pub async fn register_start(
         None => (Uuid::new_v4(), None),
     };
     let name = vti_passkey::AuthenticatorName::for_did(&auth.did);
-    let conveyance = state.config.read().await.webauthn.attestation.member;
+    let conveyance = state
+        .config
+        .read()
+        .await
+        .webauthn
+        .attestation
+        .conveyance(crate::config::PasskeyRole::Member);
     let (options, reg_state) = crate::webauthn::start_passkey_registration(
         webauthn, user_uuid, &name, exclude, conveyance,
     )?;
@@ -611,6 +629,17 @@ pub async fn register_finish(
             "that credential is already registered with this community".into(),
         ));
     }
+    // `[webauthn.attestation.require] member` (the `MemberAuth` extractor
+    // has already required an active member).
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Member,
+        &passkey,
+        &auth.did,
+        "register",
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
     let credential_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(passkey.cred_id()));
 
     let mut user = get_passkey_user_by_did(&state.member_passkey_ks, &auth.did)
@@ -750,6 +779,23 @@ pub async fn passkey_login_finish(
 
     // The passkey proves who; membership is decided now, not at enrolment.
     require_active_member(&state, &user.did).await?;
+
+    // `[webauthn.attestation.require] member`, re-checked at every sign-in —
+    // after membership, so a non-member never learns the configured level.
+    let used = user
+        .credentials
+        .iter()
+        .find(|c| hex::encode(c.cred_id().as_slice()) == cred_id)
+        .ok_or_else(|| AppError::Authentication("passkey not recognised".into()))?;
+    crate::webauthn::passkey_meets_requirement(
+        &state,
+        crate::config::PasskeyRole::Member,
+        used,
+        &user.did,
+        "signIn",
+    )
+    .await
+    .map_err(AppError::Forbidden)?;
 
     let backend = MemberAuthBackend::from_state(&state).await?;
     let session_id = Uuid::new_v4().to_string();

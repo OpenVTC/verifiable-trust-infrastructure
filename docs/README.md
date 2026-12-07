@@ -80,7 +80,7 @@ VTA via the `vtc-host` DID template.
 | A community's received notifications and relay decisions | [Community notifications](03-vtc/notifications.md) |
 | Look up a BIP-32 path | [BIP-32 paths](04-reference/bip32-paths.md) |
 | Point Kubernetes liveness / readiness probes at a VTA or VTC | [Health probes](04-reference/health-probes.md) |
-| See or configure what a passkey's attestation records (FIDO metadata, trusted roots) | [Passkey attestation](04-reference/passkey-attestation.md) |
+| See or configure what a passkey's attestation records (FIDO metadata, trusted roots), or require attested / certified passkeys per role | [Passkey attestation](04-reference/passkey-attestation.md) |
 | Read the threat model | [Security model](01-concepts/security-model.md) |
 
 ## Table of contents
@@ -292,7 +292,8 @@ How to operate and integrate against a VTC.
   Kubernetes probe settings.
 - **[Passkey attestation](04-reference/passkey-attestation.md)** — what
   the VTA and VTC record about a passkey's attestation, the FIDO Metadata
-  Service fetch, and `[webauthn.attestation]`.
+  Service fetch, `[webauthn.attestation]`, and requiring attested or
+  certified passkeys per role without locking administrators out.
 - **[OpenVTC's OAuth clients](04-reference/openvtc-oauth-clients.md)** —
   the maintainers' checklist for registering, verifying and shipping the
   built-in Google and Microsoft clients calendar connectors use.
