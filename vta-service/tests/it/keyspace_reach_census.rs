@@ -429,6 +429,7 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/messaging/mediator_wake.rs",
             "vta-service/src/messaging/push.rs",
+            "vta-service/src/operations/hcp.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/hcp_fetch.rs",
         ],
