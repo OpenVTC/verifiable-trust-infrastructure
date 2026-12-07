@@ -836,7 +836,7 @@ async fn create_at(
     let record = EntryRecord::new(id.clone(), write, author_rec, ctx.now());
     let mut ev = HcpEvent::new(HcpEventKind::ContextCreated, EventOutcome::Success)
         .with_entry(&id)
-        .with_categories(categories)
+        .with_categories(categories.clone())
         .with_version(record.version.get());
     if let Some(g) = &grant {
         let r#ref = disclosure_ref(ctx, &g.grant_id(), &id).await?;
@@ -859,8 +859,25 @@ async fn create_at(
     if let Some(p) = &purpose {
         ev = ev.with_purpose(p.clone());
     }
-    events::record(ctx, &ev).await?;
-    if !ctx.stores().insert_entry(&record).await? {
+    // A Context Client's create is counted against the per-client cap in the
+    // same lock as the audit row and the store, so concurrent creates cannot
+    // pass it and a refused one leaves no success row; the Management
+    // Client's is not counted.
+    let stored = if grant.is_some() {
+        let max_entries = ctx.policy().max_entries_per_client();
+        match ctx
+            .stores()
+            .insert_client_entry(&record, max_entries, Box::pin(events::record(ctx, &ev)))
+            .await
+        {
+            Err(e @ HcpError::EntryLimitReached { .. }) => return refuse(e).await,
+            other => other?,
+        }
+    } else {
+        events::record(ctx, &ev).await?;
+        ctx.stores().insert_entry(&record).await?
+    };
+    if !stored {
         // A concurrent delivery of the same document stored it first.
         let existing = ctx
             .stores()

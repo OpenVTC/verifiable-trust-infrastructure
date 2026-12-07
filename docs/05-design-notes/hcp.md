@@ -15,7 +15,7 @@ suite was released on 2026-11-27 (see below and [hcp-plan.md](hcp-plan.md) §5).
 packages), [hcp-tasks.md](hcp-tasks.md) (the demo-milestone checklist) and
 [tasks/hcp-demo-plan.md](../../tasks/hcp-demo-plan.md) (the demo week).
 **Owner:** Brendan Miller, Alberto Leon
-**Last updated:** 2026-12-06 (§4.3: the agent's `hcp/entries/create` under a write grant)
+**Last updated:** 2026-12-06 (§4.3: the agent's `hcp/entries/create` under a write grant, and the per-client entry cap)
 
 **Normative sources:**
 - **HCP 2.0-draft-3**, the Human Context Protocol
@@ -392,6 +392,21 @@ rules are unchanged: a `model-inferred` create is refused (§6), so an agent's
 own inferences still reach the person's context only through its folder and
 `vta/memory` (hcp-memory-one-store.md §5), never over HCP.
 
+A grant bounds what a client may write, not how much, and the only other
+limits on a create were the operation budget and the 64 KiB per entry. So
+the provider caps the **live entries one Context Client created in one
+context** (neither withdrawn nor erased): `[hcp] max_entries_per_client`,
+10000 unless configured (§4.5). A create under a grant past it is refused
+`unavailable` with `retryAfter` one hour ahead, HCP 5.5's "rate limited" as
+the `hcp/entries/create` specification's Errors table maps it, with a denied
+`context.created` row and nothing stored. The count is the creator's (the
+author of version 1), so a revision by anyone else does not move it, and a
+withdrawal or a hard delete frees a slot. The Management Client's creates and
+imports are not counted. The count is kept as a row per client and context in
+the one store, changed in the batch of every write that makes such an entry
+live or not, and read, audited and incremented under the namespace lock, so
+concurrent creates cannot pass it (hcp-memory-one-store.md §10 item 23).
+
 This is still a party acting on the VTA with no ACL entry, which VTI-ACL-001
 does not contemplate. It is recorded as a divergence (§12).
 
@@ -720,7 +735,12 @@ management_client = "did:key:z6Mk..."
 # entry resting on it is withheld from Context Clients (HCP 14.7,
 # `credential_status_interval`). 60..86400; default 3600.
 # credential_status_interval_secs = 3600
-# Each of the four is refused at boot outside its range, never clamped.
+# The most live entries (neither withdrawn nor erased) one Context Client may
+# have created in one context through hcp/entries/create (§4.3); past it a
+# create is refused `unavailable` with `retryAfter`. The Management Client's
+# creates and imports are not counted. 1..1000000; default 10000.
+# max_entries_per_client = 10000
+# Each of the five is refused at boot outside its range, never clamped.
 
 # The Client Operator recorded at registration (§5.2). Unset: the client's own
 # VID, named as unconfigured; the consent summary then shows the request's own

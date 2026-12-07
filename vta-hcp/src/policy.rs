@@ -81,6 +81,16 @@ pub struct ConfiguredPurpose {
     pub description: String,
 }
 
+/// The fewest live entries a provider may let one Context Client hold in one
+/// context (one).
+pub const MIN_MAX_ENTRIES_PER_CLIENT: u64 = 1;
+/// The most live entries a provider may let one Context Client hold in one
+/// context (one million).
+pub const MAX_MAX_ENTRIES_PER_CLIENT: u64 = 1_000_000;
+/// The live entries one Context Client may hold in one context unless
+/// configured otherwise (10000).
+pub const DEFAULT_MAX_ENTRIES_PER_CLIENT: u64 = 10_000;
+
 /// The provider policy.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -131,6 +141,16 @@ pub struct HcpPolicy {
     /// within [`MIN_CREDENTIAL_STATUS_INTERVAL`]..=[`MAX_CREDENTIAL_STATUS_INTERVAL`]
     /// (HCP 14.7 caps it at 24 hours).
     pub credential_status_interval: Duration,
+    /// The most live entries (neither withdrawn nor erased) one Context
+    /// Client may have created in one context: a create under a grant past
+    /// it is refused, `unavailable` with `retryAfter` (the create spec's
+    /// "rate limited" row, HCP 5.5). The Management Client's creates and
+    /// imports are not counted. 10000 by default, within
+    /// [`MIN_MAX_ENTRIES_PER_CLIENT`]..=[`MAX_MAX_ENTRIES_PER_CLIENT`];
+    /// `vta-service` fills it from `[hcp] max_entries_per_client`. Enforced by
+    /// an [`EntryBackend`](crate::store::EntryBackend) that holds contexts
+    /// (`vta-service`'s one store).
+    pub max_entries_per_client: u64,
 }
 
 /// The shortest credential-status interval a provider may set (one minute).
@@ -169,6 +189,13 @@ impl HcpPolicy {
         self.removal_delay
             .clamp(MIN_REMOVAL_DELAY, MAX_REMOVAL_DELAY)
     }
+
+    /// The per-client entry cap, held within its bounds.
+    #[must_use]
+    pub fn max_entries_per_client(&self) -> u64 {
+        self.max_entries_per_client
+            .clamp(MIN_MAX_ENTRIES_PER_CLIENT, MAX_MAX_ENTRIES_PER_CLIENT)
+    }
 }
 
 impl Default for HcpPolicy {
@@ -186,6 +213,7 @@ impl Default for HcpPolicy {
             renewal_horizon: DEFAULT_RENEWAL_HORIZON,
             removal_delay: DEFAULT_REMOVAL_DELAY,
             credential_status_interval: DEFAULT_CREDENTIAL_STATUS_INTERVAL,
+            max_entries_per_client: DEFAULT_MAX_ENTRIES_PER_CLIENT,
         }
     }
 }

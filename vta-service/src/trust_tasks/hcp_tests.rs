@@ -6711,6 +6711,116 @@ async fn hcp_5_2_3_the_agent_create_without_a_write_grant_is_permission_denied()
     assert!(vta.state.hcp.stores.entries().await.unwrap().is_empty());
 }
 
+/// `vta`'s provider policy with the per-client entry cap at `max`, as
+/// `[hcp] max_entries_per_client` sets it.
+fn cap_entries(vta: &mut Vta, max: u64) {
+    let mut policy = (*vta.state.hcp.policy).clone();
+    policy.max_entries_per_client = max;
+    vta.state.hcp.policy = Arc::new(policy);
+}
+
+/// The agent's create of `value` under `token`, for `subject`.
+async fn agent_creates(vta: &Vta, token: &str, subject: &str, value: &str) -> Value {
+    let mut body = entry(Some(token));
+    body["subject"]["id"] = json!(subject);
+    body["content"]["value"] = json!(value);
+    let doc = document(vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+    tsp(vta, AGENT, &doc).await
+}
+
+/// The per-client cap (`[hcp] max_entries_per_client`): at the cap the
+/// agent's create is refused `unavailable` with `retryAfter` (the create
+/// spec's "rate limited" row, HCP 5.5), with a denied `context.created` row
+/// and nothing stored; withdrawing one of its entries frees a slot; the
+/// Management Client's creates are not counted and never refused for it.
+#[tokio::test]
+async fn hcp_5_5_the_agent_is_refused_past_its_entry_cap_and_a_withdrawal_frees_a_slot() {
+    let mut vta = vta().await;
+    cap_entries(&mut vta, 2);
+    let (token, subject) =
+        grant_with_actions(&vta, "urn:uuid:thread-agent-cap", &["read", "write"]).await;
+
+    let first = agent_creates(&vta, &token, &subject, "Vegetarian").await;
+    assert!(code(&first).is_none(), "first: {first}");
+    let second = agent_creates(&vta, &token, &subject, "Window seat").await;
+    assert!(code(&second).is_none(), "second: {second}");
+
+    let refused = agent_creates(&vta, &token, &subject, "Aisle seat").await;
+    assert_eq!(code(&refused), Some("unavailable"), "{refused}");
+    assert_eq!(
+        refused.pointer("/payload/message").and_then(Value::as_str),
+        Some(vta_hcp::error::ENTRY_LIMIT_MESSAGE)
+    );
+    assert_eq!(refused.pointer("/payload/retryable"), Some(&json!(true)));
+    let retry_after = refused
+        .pointer("/payload/retryAfter")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("retryAfter: {refused}"));
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(retry_after).unwrap() > chrono::Utc::now(),
+        "{retry_after}"
+    );
+    let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
+    assert_eq!(
+        row.event.refusal.as_deref(),
+        Some("EntryLimitReached { max_entries: 2 }")
+    );
+    let stored = vta.state.hcp.stores.entries().await.unwrap();
+    assert_eq!(stored.len(), 2, "nothing stored past the cap");
+    assert!(
+        stored
+            .iter()
+            .all(|e| serde_json::to_value(&e.write).unwrap()["content"]["value"] != "Aisle seat"),
+        "the refused content is nowhere"
+    );
+    let created = index(&vta)
+        .await
+        .into_iter()
+        .filter(|r| {
+            r.event.kind == HcpEventKind::ContextCreated && r.event.outcome == EventOutcome::Success
+        })
+        .count();
+    assert_eq!(created, 2, "no success row for the refused create");
+
+    // The Management Client is not counted: it creates past the cap.
+    for value in ["Keyring one", "Keyring two", "Keyring three"] {
+        let mut body = entry(None);
+        body["content"]["value"] = json!(value);
+        let doc = document(&vta, ADMIN, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
+        let reply = didcomm(&vta, ADMIN, &doc).await;
+        assert!(code(&reply).is_none(), "the Management Client: {reply}");
+    }
+    let refused = agent_creates(&vta, &token, &subject, "Aisle seat").await;
+    assert_eq!(
+        code(&refused),
+        Some("unavailable"),
+        "still at the cap: {refused}"
+    );
+
+    // Withdrawing one of the agent's entries frees a slot.
+    let r#ref = first
+        .pointer("/payload/entry/ref")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("a ref: {first}"));
+    let withdraw = document(
+        &vta,
+        AGENT,
+        uris::TASK_HCP_ENTRIES_WITHDRAW_0_1,
+        json!({ "ref": r#ref, "reason": "Out of date.", "accessToken": token }),
+        None,
+    );
+    let reply = tsp(&vta, AGENT, &withdraw).await;
+    assert!(code(&reply).is_none(), "withdraw: {reply}");
+    let again = agent_creates(&vta, &token, &subject, "Aisle seat").await;
+    assert!(code(&again).is_none(), "a slot is free: {again}");
+    let refused = agent_creates(&vta, &token, &subject, "Exit row").await;
+    assert_eq!(
+        code(&refused),
+        Some("unavailable"),
+        "at the cap again: {refused}"
+    );
+}
+
 // ---- VC Evidence through the one store (hcp-memory-one-store.md §10 item 12)
 
 /// The agent's grant on `thread`, with the person's pairwise `subject.id`

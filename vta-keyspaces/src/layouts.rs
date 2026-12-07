@@ -825,6 +825,14 @@ pub const MEMORY_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"hcpdone:migration",
             segments: &[],
         },
+        // `hcpcnt:<ctx>\0<client DID>`: a Context Client's live entries in a
+        // context (the per-client cap). Point reads, and scans by
+        // `hcpcnt:<ctx>\0` and whole; the DID is the last segment.
+        Family {
+            name: "hcpcnt",
+            head: b"hcpcnt:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
         // The list-cursor signing key (`vti_common::pagination::CursorKey`).
         Family {
             name: "pag_key",

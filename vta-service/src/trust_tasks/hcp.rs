@@ -514,9 +514,21 @@ fn to_wire(doc: &TrustTask<Value>, err: &HcpError) -> TrustTaskOutcome {
             Some(details) => reject_declared_with_details(doc, code, refusal.message(), details),
             None => reject_declared_as_declared(doc, code, refusal.message()),
         },
-        RefusalCode::Standard(code) => {
-            reject_with_code(doc, TrustTaskCode::Standard(code), refusal.message(), None)
-        }
+        // HCP's "rate limited" (5.5): `unavailable` with `retryAfter`, as the
+        // task's Errors table maps it.
+        RefusalCode::Standard(code) => match refusal.retry_after() {
+            Some(wait) => {
+                let when = Utc::now()
+                    + chrono::Duration::from_std(wait)
+                        .unwrap_or_else(|_| chrono::Duration::hours(1));
+                let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Standard(code))
+                    .with_message(refusal.message())
+                    .with_retry_after(when);
+                let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+                super::helpers::error_response(routed)
+            }
+            None => reject_with_code(doc, TrustTaskCode::Standard(code), refusal.message(), None),
+        },
         // `RefusalCode` is non-exhaustive: a code this build does not know is
         // not sent.
         _ => reject_with_code(
@@ -886,7 +898,9 @@ pub(crate) async fn unstored_and_subject(state: &AppState) -> (Option<String>, S
 /// The one store at boot, awaited before anything is served: every hard
 /// delete a crash left half done is finished (`OneStore::finish_erasures`:
 /// both stores and each marker's address, HCP 5.4.2), then
-/// [`materialize_sources`]. Logged on failure, never fatal.
+/// [`materialize_sources`], then every per-client count rebuilt from the
+/// heads (`OneStore::recount`, the `[hcp] max_entries_per_client` cap).
+/// Logged on failure, never fatal.
 pub(crate) async fn boot_one_store(state: &AppState) {
     match crate::operations::hcp::one_store(state)
         .finish_erasures()
@@ -899,6 +913,13 @@ pub(crate) async fn boot_one_store(state: &AppState) {
         }
     }
     materialize_sources(state).await;
+    match crate::operations::hcp::one_store(state).recount().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(n, "hcp: per-client entry counts corrected"),
+        Err(e) => {
+            tracing::warn!(error = %e, "hcp: per-client entry counts not rebuilt; retrying at the next boot")
+        }
+    }
 }
 
 /// Freeze, as entries, the source items that have no sidecar yet

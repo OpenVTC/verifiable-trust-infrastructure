@@ -13,7 +13,7 @@ questions in §10 are still open, except those marked decided.
 §11 decisions), [hcp-plan.md](hcp-plan.md), and
 [appstate-store.md](appstate-store.md) (the versioned store `vta/memory`
 is built on).
-**Last updated:** 2026-12-06 (decision 12 amended: VC Evidence content; decision 22: who withdraws through `vta/memory`)
+**Last updated:** 2026-12-06 (decision 12 amended: VC Evidence content; decision 22: who withdraws through `vta/memory`; decision 23: the per-client entry cap)
 
 ---
 
@@ -106,8 +106,9 @@ There were two options. **The recommendation is the second.**
 2. **Sidecar rows in the `memory` keyspace itself, under their own prefix**
    (as built: `hcpmeta:<contextId>\0<entryId>` for the head,
    `hcpver:<contextId>\0<entryId>\0<hcpVersion>` for prior versions,
-   `hcpkey:<contextId>\0<key>` naming the entry the item currently is, and
-   `hcpid:<entryId>` naming its context; §10 question 11).
+   `hcpkey:<contextId>\0<key>` naming the entry the item currently is,
+   `hcpid:<entryId>` naming its context, and `hcpcnt:<contextId>\0<clientDid>`
+   counting a Context Client's live entries there; §10 questions 11 and 23).
    - No `vta/memory` task can read or write these rows: memory's
      application-state layout scans only its own namespace prefix.
    - They share the keyspace's encryption at rest, its backup partition
@@ -622,3 +623,44 @@ Each surface keeps its own gate, and neither widens the other.
     takes the Management Client check; `OneStore::memory_delete` never
     takes the caller for the Management Client, so only a Context Client
     or `vta/memory` creator withdraws through it.
+23. **The per-client entry cap** (decided 2026-12-06, security review of
+    #3125). A Context Client under a write grant may create entries, and
+    nothing bounded how many. The provider now caps the **live** entries
+    (neither withdrawn nor erased) that one Context Client **created** in one
+    context: `[hcp] max_entries_per_client` (`HcpPolicy::max_entries_per_client`),
+    1 to 1000000, 10000 unless configured, refused at boot outside that
+    range.
+    - **Who counts.** The entry's creator: the author of version 1, where
+      that is `EntryAuthorRecord::Client`, read from the kept version where
+      the entry has been revised since (as item 22 reads it). A revision by
+      the person or a `vta/memory` writer leaves the entry its creator's.
+      The Management Client's creates (`Person`), imports (`Imported`) and
+      `vta/memory` writes are never counted, and never refused by the cap.
+    - **The refusal.** `unavailable` with `retryAfter` one hour ahead
+      (`HcpError::EntryLimitReached`, `ENTRY_LIMIT_MESSAGE`): HCP 5.5's
+      "rate limited", which `hcp/entries/create` 0.1 and 0.2 map to
+      `unavailable` with `retryAfter` (Errors). Neither the HCP specifications
+      nor the framework's SPEC §8.3 define a quota or resource-exhausted code,
+      so no new code is sent. A denied `context.created` row records it;
+      nothing is stored and no success row is written.
+    - **The count.** One row per (context, client), `hcpcnt:<contextId>\0<clientDid>`
+      in `memory` (`ClientCount`, naming both in the value; no row while
+      zero), so a create reads one row rather than scanning the context. It
+      changes in the same batch as every write that makes a client's entry
+      live or not live: a client's create, a withdrawal over HCP or through
+      `vta/memory` (its creator's), a drifted item's withdrawal (item 20), a
+      governance change of status (`rejected`/`confirmed`), a hard delete and
+      a restore's erasure, and the phase 3 migration. All of those hold the
+      namespace lock already.
+    - **No overshoot.** The create counts, writes the `context.created` audit
+      row and stores the entry and its incremented count under one namespace
+      lock (`EntryBackend::insert_client_entry`, which takes the audit write
+      as a step), so concurrent creates cannot pass the cap and a refused one
+      leaves no success row.
+    - **Drift.** Boot rebuilds every row from the heads after the migration
+      and materialization (`OneStore::recount`), so a count a crash or an
+      older release left wrong is corrected before anything is served. A
+      context purge removes its rows with its other sidecars.
+    - **Without the one store** (`hcp_entries` alone, which holds no
+      contexts; only `vta-hcp`'s own tests run so) nothing is counted. A VTA
+      built with `hcp` always installs the one store.

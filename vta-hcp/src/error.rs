@@ -13,6 +13,7 @@
 //! | [`VersionConflict`](HcpError::VersionConflict) | `hcp:versionConflict`, `retryable: false`, where declared | fixed |
 //! | [`CredentialInvalid`](HcpError::CredentialInvalid) | `hcp:credentialInvalid`, `retryable: false`, where declared | which check failed |
 //! | [`AuditUnavailable`](HcpError::AuditUnavailable), [`SubjectUnavailable`](HcpError::SubjectUnavailable) | `unavailable` | fixed |
+//! | [`EntryLimitReached`](HcpError::EntryLimitReached) | `unavailable` with `retryAfter` (HCP 5.5 "rate limited", as `hcp/entries/create` maps it) | [`ENTRY_LIMIT_MESSAGE`] |
 //! | [`Internal`](HcpError::Internal) | `internalError` | fixed; the cause goes to the log only |
 //!
 //! Every `message` is a `&'static str` chosen here, so no refusal can carry
@@ -34,6 +35,18 @@ use crate::model::GrantId;
 /// suite's `hcp/grants/request` "Errors": "Every `permissionDenied` carries
 /// the same fixed `message`, whatever the reason").
 pub const PERMISSION_DENIED_MESSAGE: &str = "permission denied";
+
+/// The `message` of a create refused because its client holds as many entries
+/// as the provider accepts ([`HcpError::EntryLimitReached`]). It names no
+/// count, so it says nothing the client could not learn by counting its own
+/// writes.
+pub const ENTRY_LIMIT_MESSAGE: &str =
+    "this client holds as many entries as the provider accepts; withdraw one or try again later";
+
+/// The `retryAfter` of [`HcpError::EntryLimitReached`] (one hour): the cap
+/// lifts only when one of the client's entries is withdrawn or erased, so an
+/// early retry would be refused the same way.
+pub const ENTRY_LIMIT_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// The one `message` of every `hcp:invalidToken`: revoked, expired and unknown
 /// read alike.
@@ -391,6 +404,18 @@ pub enum HcpError {
         category: String,
     },
 
+    /// The Context Client already holds as many live entries (neither
+    /// withdrawn nor erased) it created in this context as the provider
+    /// accepts (`HcpPolicy::max_entries_per_client`), so its create is
+    /// refused and nothing is stored → `unavailable` with `retryAfter`: HCP
+    /// 5.5's "rate limited", as `hcp/entries/create` maps it (Errors). A
+    /// withdrawal or erasure of one of its entries frees a slot.
+    #[error("the client holds as many entries as the provider accepts ({max_entries})")]
+    EntryLimitReached {
+        /// The cap in force.
+        max_entries: u64,
+    },
+
     /// The provider could not obtain a site's grant request
     /// (`hcp/grants/fetch-request`, leg B): the site did not answer within the
     /// provider's bound, or refused — no request under `requestId`, expired,
@@ -438,6 +463,7 @@ pub struct HcpRefusal {
     code: RefusalCode,
     message: &'static str,
     security_alert: bool,
+    retry_after: Option<std::time::Duration>,
 }
 
 impl HcpRefusal {
@@ -471,6 +497,15 @@ impl HcpRefusal {
     pub fn security_alert(&self) -> bool {
         self.security_alert
     }
+
+    /// How long from now the client is told to wait before trying again
+    /// (`retryAfter`), where the refusal carries one: HCP's "rate limited"
+    /// (5.5), which the `hcp/*` specifications map to `unavailable` with
+    /// `retryAfter`.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        self.retry_after
+    }
 }
 
 impl HcpError {
@@ -486,6 +521,7 @@ impl HcpError {
             code: RefusalCode::Standard(code),
             message,
             security_alert,
+            retry_after: None,
         };
         let denied = standard(
             StandardCode::PermissionDenied,
@@ -498,6 +534,7 @@ impl HcpError {
                     code: RefusalCode::Declared(code),
                     message: INVALID_TOKEN_MESSAGE,
                     security_alert: false,
+                    retry_after: None,
                 },
                 None => denied,
             },
@@ -524,6 +561,7 @@ impl HcpError {
                         code: RefusalCode::Declared(code),
                         message,
                         security_alert: false,
+                        retry_after: None,
                     },
                     None => standard(StandardCode::TaskFailed, message, false),
                 }
@@ -533,6 +571,7 @@ impl HcpError {
                     code: RefusalCode::Declared(code),
                     message: why,
                     security_alert: false,
+                    retry_after: None,
                 },
                 None => standard(StandardCode::TaskFailed, why, false),
             },
@@ -544,6 +583,7 @@ impl HcpError {
                         code: RefusalCode::Declared(code),
                         message,
                         security_alert: false,
+                        retry_after: None,
                     },
                     None => standard(StandardCode::TaskFailed, message, false),
                 }
@@ -579,6 +619,7 @@ impl HcpError {
                         code: RefusalCode::Declared(code),
                         message,
                         security_alert: false,
+                        retry_after: None,
                     },
                     // 0.1 and 0.2 keep their own answer (HCP 5.5).
                     None => standard(StandardCode::Unavailable, "temporarily unavailable", false),
@@ -667,6 +708,10 @@ impl HcpError {
             Self::AuditUnavailable | Self::SubjectUnavailable => {
                 standard(StandardCode::Unavailable, "temporarily unavailable", false)
             }
+            Self::EntryLimitReached { .. } => HcpRefusal {
+                retry_after: Some(ENTRY_LIMIT_RETRY_AFTER),
+                ..standard(StandardCode::Unavailable, ENTRY_LIMIT_MESSAGE, false)
+            },
             Self::Internal(_) => standard(StandardCode::InternalError, "internal error", false),
         }
     }
@@ -756,11 +801,13 @@ fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
             code: RefusalCode::Declared(code),
             message,
             security_alert: false,
+            retry_after: None,
         },
         None => HcpRefusal {
             code: RefusalCode::Standard(StandardCode::TaskFailed),
             message,
             security_alert: false,
+            retry_after: None,
         },
     }
 }

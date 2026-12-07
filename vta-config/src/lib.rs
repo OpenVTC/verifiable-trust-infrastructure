@@ -124,6 +124,13 @@ pub struct HcpConfig {
     /// unset, 3600. A value outside that range refuses to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_status_interval_secs: Option<u64>,
+    /// The most live entries (neither withdrawn nor erased) one Context
+    /// Client may have created in one context through `hcp/entries/create`;
+    /// a create past it is refused `unavailable` with `retryAfter`. The
+    /// Management Client's creates and imports are not counted. 1 to
+    /// 1000000; unset, 10000. A value outside that range refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries_per_client: Option<u64>,
 }
 
 /// A purpose the VTA describes, by its IRI (`[[hcp.purposes]]`).
@@ -176,6 +183,7 @@ impl Default for HcpConfig {
             election_window_secs: None,
             renewal_horizon_days: None,
             credential_status_interval_secs: None,
+            max_entries_per_client: None,
         }
     }
 }
@@ -3163,11 +3171,12 @@ mod validate_tests {
         assert!(config.hcp.election_window_secs.is_none());
         assert!(config.hcp.renewal_horizon_days.is_none());
         assert!(config.hcp.credential_status_interval_secs.is_none());
+        assert!(config.hcp.max_entries_per_client.is_none());
 
         let (config, _dir) = load(
             "[hcp]\nmanagement_client = \"did:key:z6MkKeyring\"\nmanagement_client_removal_delay_secs = 7200\n\
              election_window_secs = 600\nrenewal_horizon_days = 90\n\
-             credential_status_interval_secs = 900\n\
+             credential_status_interval_secs = 900\nmax_entries_per_client = 250\n\
              purposes = [{ code = \"https://registry.trustoverip.org/dtg/purpose/task-execution/2\", description = \"Do a task\" }]\n\
              [hcp.client_operator]\nid = \"https://operator.example\"\nname = \"Operator\"\n",
         );
@@ -3186,6 +3195,7 @@ mod validate_tests {
         assert_eq!(config.hcp.election_window_secs, Some(600));
         assert_eq!(config.hcp.renewal_horizon_days, Some(90));
         assert_eq!(config.hcp.credential_status_interval_secs, Some(900));
+        assert_eq!(config.hcp.max_entries_per_client, Some(250));
     }
 
     #[test]
