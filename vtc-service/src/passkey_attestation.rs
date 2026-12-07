@@ -30,8 +30,45 @@ pub struct PasskeyListingWebauthnExt {
     /// What each listed credential's registration recorded about its
     /// attestation, keyed by credential id (hex). A credential registered
     /// before attestation was recorded has no entry.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<BTreeMap<String, PasskeyAttestation>>,
+    /// The role's attestation requirement and whether each listed credential
+    /// meets it now ([`crate::webauthn::attestation_ext_with`]). Absent when
+    /// the role requires nothing (`any`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement: Option<PasskeyRequirementStatus>,
+}
+
+/// `ext["org.openvtc.webauthn"].requirement` on a passkey listing.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyRequirementStatus {
+    /// Whose passkeys the requirement is for.
+    pub role: PasskeyRequirementRole,
+    /// What they must establish.
+    pub level: PasskeyRequirementLevel,
+    /// Whether each listed credential meets it now, keyed by credential id
+    /// (hex). Every listed credential appears, one with no record as `false`.
+    pub met: BTreeMap<String, bool>,
+}
+
+/// [`crate::config::PasskeyRole::key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyRequirementRole {
+    Admin,
+    StepUp,
+    Member,
+}
+
+/// [`vti_passkey::AttestationRequirement::as_str`] for a level above `any`
+/// (`any` is never listed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PasskeyRequirementLevel {
+    Attested,
+    Configured,
+    Certified,
 }
 
 /// What a passkey's registration recorded about its attestation
@@ -220,6 +257,51 @@ mod tests {
         let written = through_real(minimal.clone());
         assert_eq!(written, minimal);
         let _: PasskeyAttestation = serde_json::from_value(written).unwrap();
+    }
+
+    #[test]
+    fn every_role_and_level_the_schema_names_is_one_the_daemon_writes() {
+        use crate::config::PasskeyRole;
+        for role in [PasskeyRole::Admin, PasskeyRole::StepUp, PasskeyRole::Member] {
+            let named: PasskeyRequirementRole = serde_json::from_value(json!(role.key()))
+                .unwrap_or_else(|e| panic!("{}: {e}", role.key()));
+            assert_eq!(serde_json::to_value(named).unwrap(), json!(role.key()));
+        }
+        for level in ["attested", "configured", "certified"] {
+            let real: vti_passkey::AttestationRequirement =
+                serde_json::from_value(json!(level)).expect("a configured level");
+            assert!(real.is_required());
+            assert_eq!(real.as_str(), level);
+            let named: PasskeyRequirementLevel = serde_json::from_value(json!(level)).unwrap();
+            assert_eq!(serde_json::to_value(named).unwrap(), json!(level));
+        }
+    }
+
+    #[test]
+    fn the_listing_ext_reads_the_requirement_attestation_ext_with_writes() {
+        use crate::config::{PasskeyRole, WebauthnAttestationConfig};
+        for (role, key) in [
+            (PasskeyRole::Admin, "admin"),
+            (PasskeyRole::StepUp, "step_up"),
+            (PasskeyRole::Member, "member"),
+        ] {
+            let mut cfg = WebauthnAttestationConfig::default();
+            let certified: vti_passkey::AttestationRequirement =
+                serde_json::from_value(json!("certified")).unwrap();
+            cfg.require.admin = certified;
+            cfg.require.step_up = certified;
+            cfg.require.member = certified;
+            let requirement = crate::webauthn::RoleRequirement::new(&cfg, role, None);
+            let ext = crate::webauthn::attestation_ext_with(std::iter::empty(), Some(&requirement))
+                .expect("a requirement is listed");
+            let schema: PasskeyListingExt =
+                serde_json::from_value(ext.clone()).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(serde_json::to_value(schema).unwrap(), ext);
+            assert_eq!(
+                ext[crate::webauthn::ATTESTATION_EXT]["requirement"]["role"],
+                json!(key)
+            );
+        }
     }
 
     #[test]

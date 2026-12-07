@@ -10,6 +10,7 @@ import {
   readAttestation,
   requirementFromExt,
   type PasskeyAttestation,
+  type PasskeyListingExt,
 } from "@/lib/passkey-attestation";
 
 import { PasskeyDevice } from "./PasskeyDevice";
@@ -146,12 +147,13 @@ describe("PasskeyDevice", () => {
 });
 
 describe("reading a listing's ext", () => {
+  // Server JSON: typed by the schema, but `bb` is not what it says.
   const ext = {
     "org.openvtc.webauthn": {
       attestation: { aa: YUBIKEY, bb: { nonsense: true } },
       requirement: { role: "admin", level: "certified", met: { aa: true, bb: "yes" } },
     },
-  };
+  } as unknown as PasskeyListingExt;
 
   it("finds a credential's record and requirement by id", () => {
     expect(attestationFromExt(ext, "aa")?.description).toBe("YubiKey 5 Series");
@@ -164,11 +166,13 @@ describe("reading a listing's ext", () => {
     expect(attestationFromExt(ext, "cc")).toBeUndefined();
     expect(attestationFromExt(ext, "__proto__")).toBeUndefined();
     expect(attestationFromExt(undefined, "aa")).toBeUndefined();
-    expect(attestationFromExt({ "org.openvtc.webauthn": "x" }, "aa")).toBeUndefined();
+    expect(
+      attestationFromExt({ "org.openvtc.webauthn": "x" } as unknown as PasskeyListingExt, "aa"),
+    ).toBeUndefined();
   });
 
   it("is silent about a requirement the daemon does not send", () => {
-    const old = { "org.openvtc.webauthn": { attestation: { aa: YUBIKEY } } };
+    const old: PasskeyListingExt = { "org.openvtc.webauthn": { attestation: { aa: YUBIKEY } } };
     expect(requirementFromExt(old, "aa")).toBeUndefined();
   });
 

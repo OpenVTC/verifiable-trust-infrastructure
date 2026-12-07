@@ -152,7 +152,7 @@ impl CertificationLevel {
 }
 
 /// What a registration recorded about its attestation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct AttestationInfo {
@@ -188,8 +188,46 @@ pub struct AttestationInfo {
     /// SHA-256 of the attestation (leaf) certificate, hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate_sha256: Option<String>,
+    /// SHA-256 of the configured root the chain reached, hex, when
+    /// [`Self::trust_source`] is [`TrustSource::Configured`]. A requirement
+    /// counts the record only while that root is still configured. Absent
+    /// from records made before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_root_sha256: Option<String>,
+    /// The attestation certificate's key identifiers (hex SHA-1 of its
+    /// public key, as FIDO metadata's `attestationCertificateKeyIdentifiers`
+    /// names it), for an authenticator without an AAGUID (`fido-u2f`): how
+    /// the metadata is asked about it again later. Empty otherwise, and in
+    /// records made before it was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_identifiers: Vec<String>,
     /// When this was evaluated, Unix seconds.
     pub evaluated_at: u64,
+}
+
+// Hand-written so `key_identifiers` (hashes of the attestation
+// certificate's public key, matched against FIDO metadata) never reach a
+// log line; the census in `vta-sdk/tests/secret_debug_census.rs` treats
+// key identifiers as key material. Reported as a count, like `MdsEntry`.
+impl std::fmt::Debug for AttestationInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttestationInfo")
+            .field("trust", &self.trust)
+            .field("reason", &self.reason)
+            .field("format", &self.format)
+            .field("attestation_type", &self.attestation_type)
+            .field("aaguid", &self.aaguid)
+            .field("description", &self.description)
+            .field("certification_status", &self.certification_status)
+            .field("latest_status", &self.latest_status)
+            .field("trust_source", &self.trust_source)
+            .field("mds_serial", &self.mds_serial)
+            .field("certificate_sha256", &self.certificate_sha256)
+            .field("configured_root_sha256", &self.configured_root_sha256)
+            .field("key_identifiers", &self.key_identifiers.len())
+            .field("evaluated_at", &self.evaluated_at)
+            .finish()
+    }
 }
 
 impl AttestationInfo {
@@ -211,6 +249,8 @@ impl AttestationInfo {
             trust_source: None,
             mds_serial: None,
             certificate_sha256: None,
+            configured_root_sha256: None,
+            key_identifiers: Vec::new(),
             evaluated_at,
         }
     }

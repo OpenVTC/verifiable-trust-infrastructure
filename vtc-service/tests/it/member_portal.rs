@@ -627,3 +627,89 @@ async fn of_concurrent_portal_sign_in_finishes_exactly_one_succeeds() {
     }
     assert_eq!(ok, 1);
 }
+
+async fn require_member(vtc: &TestVtc, level: vti_passkey::AttestationRequirement) {
+    vtc.state
+        .config
+        .write()
+        .await
+        .webauthn
+        .attestation
+        .require
+        .member = level;
+}
+
+/// `[webauthn.attestation.require] member`: a portal passkey that does not
+/// meet it is refused at registration with the generic refusal, and the
+/// member holds no passkey after.
+#[tokio::test]
+async fn a_portal_registration_below_the_attestation_requirement_is_refused() {
+    let vtc = vtc_with_rp().await;
+    let token = portal_member(&vtc, 81).await;
+    require_member(&vtc, vti_passkey::AttestationRequirement::Attested).await;
+    let mut authenticator = SoftEd25519Authenticator::new();
+    let finish = portal_registration(&vtc, &token, &mut authenticator, &[0x81; 16]).await;
+    let (status, resp) = portal_register_finish(&vtc, &token, &finish).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    assert!(
+        resp.to_string()
+            .contains("does not meet the attestation requirement for member passkeys (attested)"),
+        "{resp}"
+    );
+    let (_, did, _) = holder_identity(81);
+    assert!(
+        vti_passkey::store::get_passkey_user_by_did(&vtc.state.member_passkey_ks, &did)
+            .await
+            .unwrap()
+            .is_none_or(|u| u.credentials.is_empty())
+    );
+}
+
+/// Raised after registration, the requirement refuses the sign-in — but only
+/// once membership is settled: a removed member is told they are not a
+/// member, never what the requirement is.
+#[tokio::test]
+async fn a_portal_sign_in_below_the_attestation_requirement_is_refused_after_membership() {
+    let vtc = vtc_with_rp().await;
+    let mut authenticator = registered_portal_member(&vtc, 82).await;
+    require_member(&vtc, vti_passkey::AttestationRequirement::Attested).await;
+    let finish = portal_login(&vtc, &mut authenticator).await;
+    let (status, resp, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkey-login/finish",
+        &[],
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    assert!(
+        resp.to_string()
+            .contains("does not meet the attestation requirement for member passkeys (attested)"),
+        "{resp}"
+    );
+    assert!(resp.get("tokens").is_none(), "{resp}");
+
+    // Removed: the membership refusal, with nothing about attestation.
+    let (_, did, _) = holder_identity(82);
+    let mut m = get_member(&vtc.state.members_ks, &did)
+        .await
+        .unwrap()
+        .unwrap();
+    m.tombstone();
+    store_member(&vtc.state.members_ks, &m).await.unwrap();
+    let finish = portal_login(&vtc, &mut authenticator).await;
+    let (status, resp, _) = send(
+        &vtc.router,
+        "POST",
+        "/v1/member/passkey-login/finish",
+        &[],
+        Some(finish),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    assert!(
+        !resp.to_string().contains("attestation"),
+        "a non-member does not learn the requirement: {resp}"
+    );
+}

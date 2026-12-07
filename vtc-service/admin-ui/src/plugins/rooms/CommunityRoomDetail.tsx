@@ -51,6 +51,7 @@ import {
   addCommunityRoomMember,
   detailsUpdate,
   recordMembersOfGet,
+  namesOn,
   repliesOn,
   signalDelayOfGet,
   parseTags,
@@ -91,6 +92,7 @@ import {
   LifecyclePill,
   SIGNAL_DELAY_NONE_TRADE_OFF,
   SIGNAL_DELAY_RANDOMISED_MEANS,
+  NamesChoice,
   RepliesChoice,
   SignalDelayChoice,
   TIER_BLURB,
@@ -269,6 +271,16 @@ function RoomFacts({
             Edit details.
           </div>
         </dd>
+        <dt>Members&rsquo; names</dt>
+        <dd>
+          {namesOn(recordMembers) ? "On" : "Off"}
+          <div className="muted rooms-sub">
+            {namesOn(recordMembers)
+              ? "Members' display names show in this room."
+              : "Members show by the end of their DID."}{" "}
+            Change it with Edit details.
+          </div>
+        </dd>
         <dt>Members</dt>
         <dd>
           {room.admitted} admitted, {room.offered} offered
@@ -329,7 +341,7 @@ function RoomFacts({
 }
 
 /** Change the room's label, description, tags, signal delay and whether its members may
- *  reply and react. Only what differs is sent; each replaces what the room has. */
+ *  reply and react and show their names. Only what differs is sent; each replaces what the room has. */
 function EditDetails({
   room,
   signalDelay: currentDelay,
@@ -349,6 +361,7 @@ function EditDetails({
   const [tagText, setTagText] = useState((room.tags ?? []).join(", "));
   const [signalDelay, setSignalDelay] = useState<SignalDelay>(currentDelay);
   const [replies, setReplies] = useState(repliesOn(currentMembers));
+  const [names, setNames] = useState(namesOn(currentMembers));
   const [reason, setReason] = useState("");
 
   const parsed = parseTags(tagText);
@@ -357,7 +370,7 @@ function EditDetails({
     "tags" in parsed && label.trim() !== ""
       ? detailsUpdate(
           room,
-          { label, description, tags: parsed.tags, signalDelay, repliesAndReactions: replies, reason },
+          { label, description, tags: parsed.tags, signalDelay, repliesAndReactions: replies, memberNames: names, reason },
           currentDelay,
           currentMembers,
         )
@@ -416,6 +429,7 @@ function EditDetails({
         </Field>
         <SignalDelayChoice name="edit-community-room-signal-delay" value={signalDelay} onChange={setSignalDelay} />
         <RepliesChoice checked={replies} onChange={setReplies} />
+        <NamesChoice checked={names} onChange={setNames} />
         <Field label="Reason" hint="Recorded in the audit trail.">
           <input required maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>

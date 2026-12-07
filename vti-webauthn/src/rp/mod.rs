@@ -86,9 +86,12 @@
 //! `fido_attestation` member, which such a release ignores on load (and drops
 //! if it writes the record back).
 //!
-//! Nothing here decides who may register. A host that later wants to, reads
-//! the same record: [`AttestationInfo::is_verified`],
-//! [`AttestationInfo::meets_certification`].
+//! Nothing here decides who may register. A host that wants to reads the
+//! same record: [`check_requirement`] tests it against an
+//! [`AttestationRequirement`] (`attested`, `configured`, `certified`),
+//! re-checking the AAGUID against the metadata held now
+//! ([`AttestationTrustStore::recheck`]), so a model revoked since
+//! registration stops qualifying.
 //!
 //! ## Single use, enforced
 //!
@@ -144,6 +147,9 @@ pub use attestation::info::{
     AttestationInfo, AttestationTrust, AttestationType, CertificationLevel, TrustSource,
     UnverifiedReason,
 };
+pub use attestation::requirement::{
+    AttestationRequirement, CertificationFloor, Unmet, check_requirement,
+};
 pub use authenticator_data::{
     FLAG_AT, FLAG_BE, FLAG_BS, FLAG_ED, FLAG_UP, FLAG_UV, MAX_AUTHENTICATOR_DATA_LEN,
     MAX_CREDENTIAL_ID_LEN,
@@ -155,7 +161,9 @@ pub use credential::{AuthenticationResult, CredentialId, Passkey};
 pub use error::WebauthnError;
 pub use origin::RpOrigin;
 pub use state::{PasskeyAuthentication, PasskeyRegistration, UserVerificationPolicy};
-pub use trust::{AttestationTrustStore, ConfiguredRoot, MdsStatus, TrustRootError};
+pub use trust::{
+    AttestationTrustStore, ConfiguredRoot, MdsStatus, MetadataRecheck, TrustRootError,
+};
 pub use wire::{
     AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,
     AuthenticatorSelectionCriteria, CreationChallengeResponse, PUBLIC_KEY, PubKeyCredParams,

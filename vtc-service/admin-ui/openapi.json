@@ -3902,6 +3902,59 @@
           }
         }
       },
+      "MemberPortalPasskey": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MemberPortalPasskeyRow"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "attestation": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PasskeyAttestation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "meetsRequirement": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Whether it meets `[webauthn.attestation.require] member` now; absent\nwhen nothing is required. A passkey that does not cannot sign in."
+              }
+            }
+          }
+        ],
+        "description": "A member's passkey as `GET /v1/member/passkeys` lists it: the stored\n[`MemberPasskey`] and, when its registration recorded one, what was\nestablished about its attestation.\n\nA component of the OpenAPI document although the route is outside it, so\nthe member portal reads its passkeys with a generated type."
+      },
+      "MemberPortalPasskeyRow": {
+        "type": "object",
+        "description": "A member's portal passkey: the stored row, as `GET /v1/member/passkeys`\nlists it (with [`ListedMemberPasskey`]).",
+        "required": [
+          "credentialId",
+          "registeredAt"
+        ],
+        "properties": {
+          "credentialId": {
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "registeredAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
       "MemberResponse": {
         "type": "object",
         "description": "Wire shape returned by both endpoints. Joins `members:<did>`\n+ `acl:<did>` so a caller doesn't need a second request.",
@@ -4550,7 +4603,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PasskeyListingExt",
-                "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id\n(see [`crate::webauthn::attestation_ext`]). Absent when none did."
+                "description": "`ext[\"org.openvtc.webauthn\"].attestation`: what each credential's\nregistration recorded about its attestation, keyed by credential id;\nand, when `[webauthn.attestation.require] admin` is set,\n`.requirement` (`role`, `level`, and `met`: whether each credential\nmeets it now). See [`crate::webauthn::attestation_ext_with`]. Absent\nwhen there is neither."
               },
               {
                 "type": "null"
@@ -4593,8 +4646,67 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "requirement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasskeyRequirementStatus",
+                "description": "The role's attestation requirement and whether each listed credential\nmeets it now ([`crate::webauthn::attestation_ext_with`]). Absent when\nthe role requires nothing (`any`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
+      },
+      "PasskeyRequirementLevel": {
+        "type": "string",
+        "description": "[`vti_passkey::AttestationRequirement::as_str`] for a level above `any`\n(`any` is never listed).",
+        "enum": [
+          "attested",
+          "configured",
+          "certified"
+        ]
+      },
+      "PasskeyRequirementRole": {
+        "type": "string",
+        "description": "[`crate::config::PasskeyRole::key`].",
+        "enum": [
+          "admin",
+          "step_up",
+          "member"
+        ]
+      },
+      "PasskeyRequirementStatus": {
+        "type": "object",
+        "description": "`ext[\"org.openvtc.webauthn\"].requirement` on a passkey listing.",
+        "required": [
+          "role",
+          "level",
+          "met"
+        ],
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/PasskeyRequirementLevel",
+            "description": "What they must establish."
+          },
+          "met": {
+            "type": "object",
+            "description": "Whether each listed credential meets it now, keyed by credential id\n(hex). Every listed credential appears, one with no record as `false`.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "role": {
+            "$ref": "#/components/schemas/PasskeyRequirementRole",
+            "description": "Whose passkeys the requirement is for."
+          }
+        },
+        "additionalProperties": false
       },
       "PatchResponse": {
         "type": "object",

@@ -56,8 +56,9 @@ export interface StepUpPasskeyList {
   subject: string;
   purpose: "stepUp";
   credentials: StepUpPasskeyCredential[];
-  /** `ext["org.openvtc.webauthn"]`: each credential's attestation record,
-   *  keyed by credential id (the generated `PasskeyListingExt`). */
+  /** `ext["org.openvtc.webauthn"]`: each credential's attestation record and,
+   *  when the role requires one, the requirement (the generated
+   *  `PasskeyListingExt`). */
   ext?: PasskeyListingExt;
 }
 

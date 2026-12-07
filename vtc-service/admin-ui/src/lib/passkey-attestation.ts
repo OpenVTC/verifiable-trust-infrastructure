@@ -8,9 +8,10 @@
 // anything else, and every string is rendered as text, never as markup.
 //
 // The per-role requirement (`ext["org.openvtc.webauthn"].requirement` on the
-// console listings, `meetsRequirement` on the member portal's) is newer than
-// the record: a daemon that does not send it leaves it absent, and the views
-// then show nothing about it.
+// console listings, `meetsRequirement` on the member portal's) is the
+// generated `PasskeyRequirementStatus` / `MemberPortalPasskey` too. It is
+// absent when the role requires nothing (and from an older daemon), and the
+// views then show nothing about it.
 
 import type { Schemas } from "./wire-types";
 
@@ -18,14 +19,17 @@ export type PasskeyAttestation = Schemas["PasskeyAttestation"];
 export type PasskeyAttestationTrust = Schemas["PasskeyAttestationTrust"];
 export type PasskeyAttestationReason = Schemas["PasskeyAttestationReason"];
 export type PasskeyListingExt = Schemas["PasskeyListingExt"];
+export type PasskeyRequirementRole = Schemas["PasskeyRequirementRole"];
+export type PasskeyRequirementLevel = Schemas["PasskeyRequirementLevel"];
 
-/** Whether one passkey meets its role's attestation requirement, when one is
- *  configured. `role` and `level` are absent where the listing names neither
- *  (the member portal's). */
+/** One passkey against its role's requirement, as a row shows it: the
+ *  generated `PasskeyRequirementStatus` narrowed to one credential. `role`
+ *  and `level` are absent where the listing names neither (the member
+ *  portal's `meetsRequirement`). */
 export interface PasskeyRequirementStatus {
   met: boolean;
-  role?: string;
-  level?: string;
+  role?: PasskeyRequirementRole;
+  level?: PasskeyRequirementLevel;
 }
 
 /** The `ext` namespace the passkey listings record attestation under. */
@@ -70,36 +74,37 @@ export function readAttestation(v: unknown): PasskeyAttestation | undefined {
   };
 }
 
-function namespaceOf(ext: unknown): Record<string, unknown> | undefined {
-  if (!isObject(ext)) return undefined;
-  const ns = ext[ATTESTATION_EXT];
-  return isObject(ns) ? ns : undefined;
+type WebauthnExt = NonNullable<PasskeyListingExt[typeof ATTESTATION_EXT]>;
+
+function namespaceOf(ext: PasskeyListingExt | null | undefined): WebauthnExt | undefined {
+  const ns: unknown = isObject(ext) ? ext[ATTESTATION_EXT] : undefined;
+  return isObject(ns) ? (ns as WebauthnExt) : undefined;
 }
 
 /** The record a listing's `ext` holds for `credentialId`, if any. */
 export function attestationFromExt(
-  ext: PasskeyListingExt | null | undefined | unknown,
+  ext: PasskeyListingExt | null | undefined,
   credentialId: string,
 ): PasskeyAttestation | undefined {
-  const records = namespaceOf(ext)?.attestation;
+  const records: unknown = namespaceOf(ext)?.attestation;
   if (!isObject(records) || !Object.hasOwn(records, credentialId)) return undefined;
   return readAttestation(records[credentialId]);
 }
 
-/** Whether `credentialId` meets the requirement a listing's `ext` names
- *  (`requirement: {role, level, met: {<id>: bool}}`), or `undefined` when it
- *  names none or says nothing of this credential. */
+/** Whether `credentialId` meets the requirement a listing's `ext` names, or
+ *  `undefined` when it names none or says nothing of this credential. */
 export function requirementFromExt(
-  ext: PasskeyListingExt | null | undefined | unknown,
+  ext: PasskeyListingExt | null | undefined,
   credentialId: string,
 ): PasskeyRequirementStatus | undefined {
   const req = namespaceOf(ext)?.requirement;
+  // Typed by the schema, still checked: it is the server's JSON.
   if (!isObject(req) || !isObject(req.met) || !Object.hasOwn(req.met, credentialId)) {
     return undefined;
   }
-  const met = req.met[credentialId];
+  const met: unknown = req.met[credentialId];
   if (typeof met !== "boolean") return undefined;
-  return { met, role: optString(req.role), level: optString(req.level) };
+  return { met, role: req.role, level: req.level };
 }
 
 // ── Words ──────────────────────────────────────────────────────────────
@@ -144,14 +149,13 @@ export function reasonText(reason: string | null | undefined): string | undefine
   return REASONS[reason] ?? "The reason recorded is not one this console knows.";
 }
 
-const ROLES: Record<string, string> = {
+const ROLES: Record<PasskeyRequirementRole, string> = {
   admin: "administrator",
   step_up: "step-up",
-  stepUp: "step-up",
   member: "member",
 };
 
-const LEVELS: Record<string, string> = {
+const LEVELS: Record<PasskeyRequirementLevel, string> = {
   attested: "attested",
   configured: "a configured root",
   certified: "FIDO certified",

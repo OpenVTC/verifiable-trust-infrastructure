@@ -2135,6 +2135,32 @@ export interface components {
             member: components["schemas"]["MemberResponse"];
         };
         /**
+         * @description A member's passkey as `GET /v1/member/passkeys` lists it: the stored
+         *     [`MemberPasskey`] and, when its registration recorded one, what was
+         *     established about its attestation.
+         *
+         *     A component of the OpenAPI document although the route is outside it, so
+         *     the member portal reads its passkeys with a generated type.
+         */
+        MemberPortalPasskey: components["schemas"]["MemberPortalPasskeyRow"] & {
+            attestation?: components["schemas"]["PasskeyAttestation"] | null;
+            /**
+             * @description Whether it meets `[webauthn.attestation.require] member` now; absent
+             *     when nothing is required. A passkey that does not cannot sign in.
+             */
+            meetsRequirement?: boolean | null;
+        };
+        /**
+         * @description A member's portal passkey: the stored row, as `GET /v1/member/passkeys`
+         *     lists it (with [`ListedMemberPasskey`]).
+         */
+        MemberPortalPasskeyRow: {
+            credentialId: string;
+            label?: string | null;
+            /** Format: date-time */
+            registeredAt: string;
+        };
+        /**
          * @description Wire shape returned by both endpoints. Joins `members:<did>`
          *     + `acl:<did>` so a caller doesn't need a second request.
          */
@@ -2561,6 +2587,32 @@ export interface components {
             attestation?: {
                 [key: string]: components["schemas"]["PasskeyAttestation"];
             } | null;
+            requirement?: components["schemas"]["PasskeyRequirementStatus"] | null;
+        };
+        /**
+         * @description [`vti_passkey::AttestationRequirement::as_str`] for a level above `any`
+         *     (`any` is never listed).
+         * @enum {string}
+         */
+        PasskeyRequirementLevel: "attested" | "configured" | "certified";
+        /**
+         * @description [`crate::config::PasskeyRole::key`].
+         * @enum {string}
+         */
+        PasskeyRequirementRole: "admin" | "step_up" | "member";
+        /** @description `ext["org.openvtc.webauthn"].requirement` on a passkey listing. */
+        PasskeyRequirementStatus: {
+            /** @description What they must establish. */
+            level: components["schemas"]["PasskeyRequirementLevel"];
+            /**
+             * @description Whether each listed credential meets it now, keyed by credential id
+             *     (hex). Every listed credential appears, one with no record as `false`.
+             */
+            met: {
+                [key: string]: boolean;
+            };
+            /** @description Whose passkeys the requirement is for. */
+            role: components["schemas"]["PasskeyRequirementRole"];
         };
         /**
          * @description PATCH response body. Lists which keys took effect immediately,
