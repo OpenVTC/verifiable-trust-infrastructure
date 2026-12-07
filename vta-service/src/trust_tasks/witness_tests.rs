@@ -224,16 +224,7 @@ impl World {
     }
 
     fn signing(&self) -> SigningContext<'_> {
-        SigningContext {
-            keys_ks: &self.state.keys_ks,
-            imported_ks: &self.state.imported_ks,
-            internal_ks: &self.state.internal_ks,
-            contexts_ks: &self.state.contexts_ks,
-            acl_ks: &self.state.acl_ks,
-            engine: &self.state.key_engine,
-            audit: &self.state.audit_sink,
-            auth: &self.auth,
-        }
+        crate::operations::room_issuance::SigningContext::of(&self.state, &self.auth)
     }
 
     /// The relationship DID's relationship credential naming `subject`, signed through the

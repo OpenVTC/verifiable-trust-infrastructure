@@ -248,8 +248,7 @@ pub trait TicketSigner: Send + Sync {
 /// gated oracle as `ProtocolDefined` input the VTA built itself, exactly as the witnessed party
 /// signs (`operations::witness`). It signs one document type with one payload, and nothing else.
 pub struct PersonaTicketSigner<'a> {
-    state: &'a AppState,
-    auth: &'a crate::auth::AuthClaims,
+    ctx: crate::operations::room_issuance::SigningContext<'a>,
     did: String,
     key_id: String,
     verification_method: String,
@@ -267,28 +266,36 @@ impl<'a> PersonaTicketSigner<'a> {
         auth: &'a crate::auth::AuthClaims,
         did: &str,
     ) -> Result<Self> {
-        use crate::operations::persona::{PersonaStores, Relationship, persona_key_for};
-        let not_held = || PcsError::MemberNotHeld(did.to_string());
-        let key = persona_key_for(
-            PersonaStores::from_state(state),
-            auth,
+        Self::for_member_in(
+            crate::operations::persona::PersonaStores::from_state(state),
+            crate::operations::room_issuance::SigningContext::of(state, auth),
             did,
-            Relationship::Authentication,
         )
         .await
-        .map_err(|_| not_held())?
-        .ok_or_else(not_held)?;
-        crate::operations::keys::require_key_nameable(
-            &state.keys_ks,
-            &state.acl_ks,
-            auth,
-            &key.key_id,
-        )
-        .await
-        .map_err(|_| not_held())?;
+    }
+
+    /// [`Self::for_member`] over the persona stores and the oracle's stores alone, for a caller
+    /// that holds those rather than the whole service state.
+    ///
+    /// # Errors
+    /// As [`Self::for_member`].
+    pub async fn for_member_in(
+        persona: crate::operations::persona::PersonaStores<'_>,
+        ctx: crate::operations::room_issuance::SigningContext<'a>,
+        did: &str,
+    ) -> Result<Self> {
+        use crate::operations::persona::{Relationship, persona_key_for};
+        let auth = ctx.auth;
+        let not_held = || PcsError::MemberNotHeld(did.to_string());
+        let key = persona_key_for(persona, auth, did, Relationship::Authentication)
+            .await
+            .map_err(|_| not_held())?
+            .ok_or_else(not_held)?;
+        crate::operations::keys::require_key_nameable(ctx.keys_ks, ctx.acl_ks, auth, &key.key_id)
+            .await
+            .map_err(|_| not_held())?;
         Ok(Self {
-            state,
-            auth,
+            ctx,
             did: did.to_string(),
             key_id: key.key_id,
             verification_method: key.verification_method,
@@ -303,18 +310,9 @@ impl TicketSigner for PersonaTicketSigner<'_> {
     }
 
     async fn sign(&self, doc: &mut Value) -> Result<()> {
-        use crate::operations::room_issuance::{SigningContext, VtaKeySigner};
-        let ctx = SigningContext {
-            keys_ks: &self.state.keys_ks,
-            imported_ks: &self.state.imported_ks,
-            internal_ks: &self.state.internal_ks,
-            contexts_ks: &self.state.contexts_ks,
-            acl_ks: &self.state.acl_ks,
-            engine: &self.state.key_engine,
-            audit: &self.state.audit_sink,
-            auth: self.auth,
-        };
-        let signer = VtaKeySigner::new(ctx, &self.key_id, &self.verification_method);
+        use crate::operations::room_issuance::VtaKeySigner;
+        let signer =
+            VtaKeySigner::new(self.ctx.reborrow(), &self.key_id, &self.verification_method);
         let proof = affinidi_data_integrity::DataIntegrityProof::sign(
             &*doc,
             &signer,

@@ -695,16 +695,7 @@ pub(super) fn signing_context<'a>(
     state: &'a AppState,
     auth: &'a AuthClaims,
 ) -> crate::operations::room_issuance::SigningContext<'a> {
-    crate::operations::room_issuance::SigningContext {
-        keys_ks: &state.keys_ks,
-        imported_ks: &state.imported_ks,
-        internal_ks: &state.internal_ks,
-        contexts_ks: &state.contexts_ks,
-        acl_ks: &state.acl_ks,
-        engine: &state.key_engine,
-        audit: &state.audit_sink,
-        auth,
-    }
+    crate::operations::room_issuance::SigningContext::of(state, auth)
 }
 
 /// `rooms/keys/backfill/0.2` — fetch the chain from the host and keep it.

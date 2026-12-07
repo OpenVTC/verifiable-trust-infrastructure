@@ -55,6 +55,29 @@ use super::pcs_voter::{PersonaTicketSigner, TicketSigner};
 use crate::error::AppError;
 use crate::server::AppState;
 
+/// What the trustee engine may reach (§5.8.3 of the post-quantum design): the PCS engine's
+/// share (its records, member key allocation, custody), the persona logs a trustee's key is
+/// found in, the stores the signing oracle gates on, and the verification-method resolver
+/// for the ballot box's answers. Nothing else of the service's state.
+pub struct TrusteeDeps<'a> {
+    pcs: super::pcs::PcsDeps<'a>,
+    persona: crate::operations::persona::PersonaStores<'a>,
+    signing: crate::operations::room_issuance::SigningStores<'a>,
+    vm_resolver: vti_common::auth::TrustTaskVmResolver,
+}
+
+impl<'a> TrusteeDeps<'a> {
+    /// The trustee engine's share of the service's state.
+    pub fn of(state: &'a AppState) -> Self {
+        Self {
+            pcs: super::pcs::PcsDeps::of(state),
+            persona: crate::operations::persona::PersonaStores::from_state(state),
+            signing: crate::operations::room_issuance::SigningStores::of(state),
+            vm_resolver: state.trust_task_vm_resolver(),
+        }
+    }
+}
+
 const TRUSTEE_STATE_TYPE: &str = "pcs-trustee-state";
 const DOMAIN_TRANSPORT_SECRET: &[u8] = b"vti/vote/trustee/transport-secret/v1";
 const DOMAIN_DEAL: &[u8] = b"vti/vote/trustee/deal/v1";
@@ -146,13 +169,17 @@ fn election_ctx(r: &TrusteeRecord) -> Result<Vec<u8>> {
 /// The signer for `trustee`, when this VTA holds an `authentication` key of it the caller may act
 /// as — the same rule as the voter's member, answered as this role's code.
 async fn signer<'a>(
-    state: &'a AppState,
+    state: &'a TrusteeDeps<'_>,
     auth: &'a crate::auth::AuthClaims,
     trustee: &str,
 ) -> Result<PersonaTicketSigner<'a>> {
-    PersonaTicketSigner::for_member(state, auth, trustee)
-        .await
-        .map_err(|_| PcsError::TrusteeNotHeld(trustee.to_string()))
+    PersonaTicketSigner::for_member_in(
+        state.persona.reborrow(),
+        state.signing.for_caller(auth),
+        trustee,
+    )
+    .await
+    .map_err(|_| PcsError::TrusteeNotHeld(trustee.to_string()))
 }
 
 /// One `voting/trustees/<task>` request to the ballot box, signed as the trustee.
@@ -189,7 +216,7 @@ async fn document(
 /// [`PcsError::TrusteeNotHeld`] for a DID this VTA holds no authentication key of the caller may
 /// act as.
 pub async fn sign_read(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     auth: &crate::auth::AuthClaims,
     trustee: &str,
     community: &str,
@@ -243,8 +270,9 @@ fn deal_rng(seed: &[u8; 32]) -> StdRng {
     StdRng::from_seed(s)
 }
 
-async fn record(state: &AppState, key: &str) -> Result<TrusteeRecord> {
+async fn record(state: &TrusteeDeps<'_>, key: &str) -> Result<TrusteeRecord> {
     state
+        .pcs
         .pcs_engine_ks
         .get::<TrusteeRecord>(key.to_string())
         .await?
@@ -263,7 +291,7 @@ fn same_manifest(r: &TrusteeRecord, manifest_value: &Value) -> Result<()> {
 /// `vta/pcs/trustee/enrol`: this election's transport key, created on first use, and the
 /// enrolment signed as the trustee.
 pub async fn enrol(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     caller: &Caller<'_>,
     auth: &crate::auth::AuthClaims,
     context_id: &str,
@@ -294,6 +322,7 @@ pub async fn enrol(
 
     let _guard = write_lock().await;
     let rec = match state
+        .pcs
         .pcs_engine_ks
         .get::<TrusteeRecord>(key.clone())
         .await?
@@ -305,8 +334,7 @@ pub async fn enrol(
             existing
         }
         None => {
-            let (path, seed_id) =
-                allocate_member_path(&super::pcs::PcsDeps::of(state), context_id).await?;
+            let (path, seed_id) = allocate_member_path(&state.pcs, context_id).await?;
             let mut rec = TrusteeRecord {
                 context_id: context_id.to_string(),
                 community: community.to_string(),
@@ -327,18 +355,11 @@ pub async fn enrol(
                 dealt_to: None,
                 decrypted: None,
             };
-            let seed = member_seed(
-                &super::pcs::PcsDeps::of(state),
-                caller,
-                context_id,
-                &rec.path,
-                seed_id,
-            )
-            .await?;
+            let seed = member_seed(&state.pcs, caller, context_id, &rec.path, seed_id).await?;
             let secret = transport_secret(&seed, index)?;
             let tk = secret.publish(&election_ctx(&rec)?, &mut OsRng);
             rec.transport_key = wire::transport_key_value(&tk);
-            state.pcs_engine_ks.insert(key, &rec).await?;
+            state.pcs.pcs_engine_ks.insert(key, &rec).await?;
             rec
         }
     };
@@ -356,7 +377,7 @@ pub async fn enrol(
 /// here — its proof resolved and checked by this VTA, never taken as passed along — then replayed,
 /// with the deadline once `votingOpensAt` has come.
 async fn ceremony_from(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     rec: &TrusteeRecord,
     manifest: &register::Manifest,
     requests: &Value,
@@ -365,7 +386,7 @@ async fn ceremony_from(
     let requests = requests
         .as_array()
         .ok_or_else(|| PcsError::CeremonyInvalid("not a list of steps".into()))?;
-    let resolver = state.trust_task_vm_resolver();
+    let resolver = state.vm_resolver.clone();
     let resolver = &resolver;
     let proven = steps::ProvenRequests::prove_requests(requests, |r| async move {
         vti_common::auth::verify_trust_task_proof_value(&r, resolver)
@@ -435,7 +456,7 @@ fn dealing_for(
 /// enrolments establish — and only ever to those first dealt to.
 #[allow(clippy::too_many_arguments)]
 pub async fn deal_task(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     caller: &Caller<'_>,
     auth: &crate::auth::AuthClaims,
     context_id: &str,
@@ -479,17 +500,10 @@ pub async fn deal_task(
         None => {
             rec.dealt_to = Some(set_digest);
             rec.dealt = true;
-            state.pcs_engine_ks.insert(key, &rec).await?;
+            state.pcs.pcs_engine_ks.insert(key, &rec).await?;
         }
     }
-    let seed = member_seed(
-        &super::pcs::PcsDeps::of(state),
-        caller,
-        context_id,
-        &rec.path,
-        rec.seed_id,
-    )
-    .await?;
+    let seed = member_seed(&state.pcs, caller, context_id, &rec.path, rec.seed_id).await?;
     let (sd, _) = dealing_for(&rec, &seed, &tks)?;
     let doc = document(
         &signer,
@@ -505,7 +519,7 @@ pub async fn deal_task(
 /// the ceremony forms the key — compute and keep this trustee's key share, never replacing one held.
 #[allow(clippy::too_many_arguments)]
 pub async fn keys(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     caller: &Caller<'_>,
     auth: &crate::auth::AuthClaims,
     context_id: &str,
@@ -530,14 +544,7 @@ pub async fn keys(
             "not every trustee has dealt".into(),
         ));
     }
-    let seed = member_seed(
-        &super::pcs::PcsDeps::of(state),
-        caller,
-        context_id,
-        &rec.path,
-        rec.seed_id,
-    )
-    .await?;
+    let seed = member_seed(&state.pcs, caller, context_id, &rec.path, rec.seed_id).await?;
     let secret = transport_secret(&seed, rec.index)?;
     let mut complaints = BTreeSet::new();
     let mut opened: Vec<Share> = Vec::new();
@@ -599,20 +606,15 @@ pub async fn keys(
     let text = multibase::encode(multibase::Base::Base58Btc, share.to_bytes());
     if rec.key_held {
         // Never replaced: a ceremony that forms another share for this trustee is refused.
-        let st: TrusteeState = load_secret_json(
-            &super::pcs::PcsDeps::of(state),
-            &key,
-            TRUSTEE_STATE_TYPE,
-            rec.seed_id,
-        )
-        .await?;
+        let st: TrusteeState =
+            load_secret_json(&state.pcs, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
         if st.key_share.as_deref() != Some(text.as_str()) {
             return Err(PcsError::KeyMismatch);
         }
         return Ok(json!({ "complaints": complaints, "keyHeld": true }));
     }
     store_secret_json(
-        &super::pcs::PcsDeps::of(state),
+        &state.pcs,
         &key,
         TRUSTEE_STATE_TYPE,
         rec.seed_id,
@@ -622,7 +624,7 @@ pub async fn keys(
     )
     .await?;
     rec.key_held = true;
-    state.pcs_engine_ks.insert(key, &rec).await?;
+    state.pcs.pcs_engine_ks.insert(key, &rec).await?;
     Ok(json!({ "complaints": complaints, "keyHeld": true }))
 }
 
@@ -630,7 +632,7 @@ pub async fn keys(
 /// for a complaint that `recipient` itself signed (CONVENTIONS §9.6).
 #[allow(clippy::too_many_arguments)]
 pub async fn justify(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     caller: &Caller<'_>,
     auth: &crate::auth::AuthClaims,
     context_id: &str,
@@ -658,14 +660,7 @@ pub async fn justify(
         return Err(PcsError::NoComplaint);
     }
     let th = threshold(&rec)?;
-    let seed = member_seed(
-        &super::pcs::PcsDeps::of(state),
-        caller,
-        context_id,
-        &rec.path,
-        rec.seed_id,
-    )
-    .await?;
+    let seed = member_seed(&state.pcs, caller, context_id, &rec.path, rec.seed_id).await?;
     // The polynomial alone, from the same randomness the dealing drew it with.
     let (_, shares) =
         deal(rec.index, th, &election_ctx(&rec)?, &mut deal_rng(&seed)).map_err(internal)?;
@@ -687,7 +682,7 @@ pub async fn justify(
 /// proof the community's, for this election and manifest, closed no later than now, pinning
 /// exactly `targets`. Returns the `targetsDigest` it pins.
 async fn authorized(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     rec: &TrusteeRecord,
     authorization: &Value,
     targets: &Value,
@@ -699,12 +694,9 @@ async fn authorized(
     {
         return Err(bad("not the community's voting/trustees/authorize"));
     }
-    let signer = vti_common::auth::verify_trust_task_proof_value(
-        authorization,
-        &state.trust_task_vm_resolver(),
-    )
-    .await
-    .map_err(|e| bad(&format!("its proof does not verify: {e}")))?;
+    let signer = vti_common::auth::verify_trust_task_proof_value(authorization, &state.vm_resolver)
+        .await
+        .map_err(|e| bad(&format!("its proof does not verify: {e}")))?;
     if signer != rec.community {
         return Err(bad("its proof is not the community's"));
     }
@@ -736,7 +728,7 @@ async fn authorized(
 /// community authorized, once per election (VTI-VOT-063; CONVENTIONS §9.7).
 #[allow(clippy::too_many_arguments)]
 pub async fn decrypt(
-    state: &AppState,
+    state: &TrusteeDeps<'_>,
     auth: &crate::auth::AuthClaims,
     context_id: &str,
     community: &str,
@@ -761,16 +753,11 @@ pub async fn decrypt(
         Some(_) => {}
         None => {
             rec.decrypted = Some(digest);
-            state.pcs_engine_ks.insert(key.clone(), &rec).await?;
+            state.pcs.pcs_engine_ks.insert(key.clone(), &rec).await?;
         }
     }
-    let st: TrusteeState = load_secret_json(
-        &super::pcs::PcsDeps::of(state),
-        &key,
-        TRUSTEE_STATE_TYPE,
-        rec.seed_id,
-    )
-    .await?;
+    let st: TrusteeState =
+        load_secret_json(&state.pcs, &key, TRUSTEE_STATE_TYPE, rec.seed_id).await?;
     let text = Zeroizing::new(st.key_share.ok_or(PcsError::KeyNotHeld)?);
     let (_, bytes) = multibase::decode(text.as_str()).map_err(internal)?;
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| internal("key share"))?;
