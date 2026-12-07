@@ -101,6 +101,13 @@ pub async fn apply_pending_restore(
     )
     .rebuild_blinded_indexes()
     .await?;
+    // External-account secrets are not in a backup: a restored account must
+    // not still show the fingerprint of one, and waits for setup again.
+    vta_external::store::forget_secrets_after_restore(
+        &target.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)?,
+        &target.keyspace(crate::keyspaces::EXTERNAL_SECRETS)?,
+    )
+    .await?;
     // The HCP read index is never backed up: rebuild it from the restored
     // audit chain (docs/05-design-notes/hcp.md §7, §10).
     #[cfg(feature = "hcp")]
@@ -771,6 +778,160 @@ mod tests {
         };
         assert_eq!(writer("kept").await, Some(Some("did:key:zAgent".into())));
         assert_eq!(writer("gone").await, Some(Some("did:key:zPerson".into())));
+    }
+
+    fn external_account(id: &str, secret: bool) -> vta_external::model::AccountRecord {
+        let now = chrono::Utc::now();
+        vta_external::model::AccountRecord {
+            id: id.into(),
+            label: id.into(),
+            context: "ctx".into(),
+            settings: serde_json::json!({ "model": "s3-static-presign" }),
+            state: vta_external::model::AccountState::Active,
+            public_material: None,
+            secret: secret.then(|| vta_external::model::SecretInfo {
+                fingerprint: "zQmBeforeTheBackup".into(),
+                set_at: now,
+                seed_id: 0,
+            }),
+            bindings: Vec::new(),
+            // As after a probe that cleared it: the restore must set it again.
+            provider_setup_required: false,
+            last_probe: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// External-account secrets are not in a backup, so a restored account
+    /// reports its secret unset — no fingerprint — and waits for setup again.
+    #[tokio::test]
+    async fn a_restored_external_account_shows_no_secret_it_does_not_hold() {
+        use vta_external::store;
+
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(&vti_common::config::StoreConfig {
+                data_dir: dir.path().into(),
+            })
+            .unwrap()
+            .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+            (dir, store)
+        };
+        let seed = [0x55u8; 32];
+        let (_sd, source) = open();
+        let accounts = source
+            .keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)
+            .unwrap();
+        assert!(
+            store::insert_new(&accounts, &external_account("with-secret", true))
+                .await
+                .unwrap()
+        );
+        assert!(
+            store::insert_new(&accounts, &external_account("no-secret", false))
+                .await
+                .unwrap()
+        );
+
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        config.vta_did = Some("did:example:same".into());
+        let seed_store = vta_backup_test_seed(&seed);
+        let envelope = vta_backup::ops::export_backup(
+            &BackupTarget {
+                store: &source,
+                environment: BackupEnvironment::Plain,
+            },
+            &seed_store,
+            &config,
+            &crate::test_support::super_admin_claims(),
+            "restore-glue-password",
+            false,
+        )
+        .await
+        .unwrap();
+        let payload = vta_backup::ops::decrypt_backup(&envelope, "restore-glue-password").unwrap();
+
+        let (td, target) = open();
+        config.config_path = td.path().join("config.toml");
+        let config_lock = tokio::sync::RwLock::new(config);
+        vta_backup::ops::stage_import(
+            payload,
+            vta_backup::ops::StageRequest {
+                target: &BackupTarget {
+                    store: &target,
+                    environment: BackupEnvironment::Plain,
+                },
+                config: &config_lock,
+                committer: &SeedStoreCommitter {
+                    seed_store: &seed_store,
+                },
+                auth: &crate::test_support::super_admin_claims(),
+                replace_identity: false,
+                move_identity: false,
+            },
+        )
+        .await
+        .unwrap();
+        let mut config = config_lock.into_inner();
+        apply_pending_restore(&target, None, BackupEnvironment::Plain, &seed, &mut config)
+            .await
+            .unwrap()
+            .expect("a committed restore is applied");
+
+        let restored = target
+            .keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS)
+            .unwrap();
+        let rec = store::get(&restored, "ctx", "with-secret")
+            .await
+            .unwrap()
+            .expect("the account itself is restored");
+        assert!(rec.secret.is_none());
+        assert!(rec.provider_setup_required);
+        assert!(
+            rec.to_wire(&[]).get("secret").is_none(),
+            "a read shows no fingerprint"
+        );
+        let untouched = store::get(&restored, "ctx", "no-secret")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !untouched.provider_setup_required,
+            "an account with no secret recorded is left as it was"
+        );
+    }
+
+    /// Only a secret that is no longer stored is forgotten.
+    #[tokio::test]
+    async fn an_external_secret_still_stored_is_kept() {
+        use vta_external::store;
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().into(),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let accounts = st.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap();
+        let secrets = st.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap();
+        let rec = external_account("held", true);
+        store::insert_new(&accounts, &rec).await.unwrap();
+        secrets
+            .insert_raw("secret:external:ctx:held", b"wrapped".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store::forget_secrets_after_restore(&accounts, &secrets)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store::get(&accounts, "ctx", "held").await.unwrap(),
+            Some(rec)
+        );
     }
 
     #[test]
