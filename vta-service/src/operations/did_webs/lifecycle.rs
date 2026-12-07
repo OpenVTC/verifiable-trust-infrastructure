@@ -24,14 +24,13 @@ use affinidi_did_webs::{
 };
 use affinidi_keri::controller::{ControllerState, KeySigner, NextKey, Rotation};
 use affinidi_keri_core::threshold::Threshold;
-use affinidi_keri_crypto::Signer;
 use chrono::Utc;
 use serde_json::{Value, json};
 use vta_sdk::keys::{KeyRecord, KeyStatus};
 
 use super::{
-    DIDCOMM_FRAGMENT, WebsDeps, WebsError, WebsHost, WebsRefusal, ed25519_qb64, ed25519_raw,
-    ed25519_signer, fresh_key,
+    CustodyKeySigner, DIDCOMM_FRAGMENT, WebsDeps, WebsError, WebsHost, WebsRefusal, ed25519_qb64,
+    ed25519_raw, fresh_key,
 };
 use crate::auth::AuthClaims;
 use crate::error::AppError;
@@ -178,7 +177,7 @@ async fn signer_for(
     record: &WebsDidRecord,
     key_id: &str,
     channel: &str,
-) -> Result<Signer, AppError> {
+) -> Result<CustodyKeySigner, AppError> {
     let key: KeyRecord = deps.keys_ks.get(store_key(key_id)).await?.ok_or_else(|| {
         AppError::Internal(format!(
             "the key record {key_id} of {} is missing; the identifier cannot sign",
@@ -204,8 +203,7 @@ async fn signer_for(
         channel,
     )
     .await?;
-    let bytes = derived.ed25519_signing_key_bytes()?;
-    ed25519_signer(bytes.as_slice())
+    CustodyKeySigner::ed25519(derived)
 }
 
 fn artifacts(keri_cesr: &[u8]) -> Artifacts {

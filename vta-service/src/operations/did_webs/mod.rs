@@ -24,7 +24,8 @@
 //! `did:webvh` creation derives its keys. The signing key's private half is
 //! held only for the inception and the designations signed with it, inside a
 //! `affinidi_keri_crypto::Signer` that zeroizes it on drop. Later events sign
-//! through `key_custody::derive_record_key`, from the key record.
+//! through `key_custody::derive_record_key`, from the key record, with a
+//! [`CustodyKeySigner`] that never hands the private half out.
 //!
 //! # Publication
 //!
@@ -376,6 +377,49 @@ async fn fresh_key(
         .pop()
         .ok_or_else(|| AppError::Internal("no key was derived".into()))?;
     Ok((key, seed_id))
+}
+
+/// A KERI signer over a key held by key custody: the record's [`RecordKey`],
+/// never its private bytes. Each signature is made by
+/// [`RecordKey::sign_message`] and only the signature leaves. The public key it
+/// declares is the derived key's own, not the stored record's, so a record whose
+/// `public_key` disagrees with its path cannot sign under the key it names.
+///
+/// [`RecordKey`]: vta_keys::custody::RecordKey
+/// [`RecordKey::sign_message`]: vta_keys::custody::RecordKey::sign_message
+pub(crate) struct CustodyKeySigner {
+    key: vta_keys::custody::RecordKey,
+    qb64: String,
+}
+
+impl CustodyKeySigner {
+    /// An Ed25519 record key as a KERI signer. Any other key type is refused:
+    /// the key event log's keys are Ed25519 (`D` in CESR).
+    pub(crate) fn ed25519(key: vta_keys::custody::RecordKey) -> Result<Self, AppError> {
+        if *key.key_type() != KeyType::Ed25519 {
+            return Err(AppError::Internal(format!(
+                "a did:webs key event log key is Ed25519, not {:?}",
+                key.key_type()
+            )));
+        }
+        let (public, _private) = key.multibase_pair()?;
+        let qb64 = ed25519_qb64(&public)?;
+        Ok(Self { key, qb64 })
+    }
+}
+
+impl affinidi_keri::controller::KeySigner for CustodyKeySigner {
+    fn public_key(&self) -> Result<String, affinidi_keri::error::KeriError> {
+        Ok(self.qb64.clone())
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, affinidi_keri::error::KeriError> {
+        self.key.sign_message(message).map_err(|e| {
+            affinidi_keri::error::KeriError::Crypto(affinidi_keri_crypto::CryptoError::InvalidKey(
+                e.to_string(),
+            ))
+        })
+    }
 }
 
 /// A KERI signer over an Ed25519 private key the VTA derived. The bytes are
