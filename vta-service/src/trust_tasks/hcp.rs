@@ -796,22 +796,7 @@ async fn consent_status(
 /// context list) and unexpired: the candidates for the person's Management
 /// Client (the suite's `hcp/management-client/set`, Definitions).
 pub(crate) async fn management_candidates(state: &AppState) -> Result<Vec<Vid>, HcpError> {
-    let now = now_secs();
-    let entries = crate::acl::list_acl_entries(&state.acl_ks)
-        .await
-        .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
-    let mut candidates: Vec<Vid> = entries
-        .into_iter()
-        .filter(|e| {
-            e.role == crate::acl::Role::Admin
-                && e.act_scope().is_unrestricted()
-                && !e.is_expired(now)
-        })
-        .map(|e| Vid::new(e.did))
-        .collect();
-    candidates.sort();
-    candidates.dedup();
-    Ok(candidates)
+    crate::operations::hcp::management_candidates_in(&state.acl_ks).await
 }
 
 /// Whether `did` is one of the VTA's admins, in any scope, unexpired: who may

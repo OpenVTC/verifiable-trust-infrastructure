@@ -480,6 +480,8 @@ async fn a_context_recreated_under_a_deleted_ones_id_enrols_a_new_member() {
         "test",
         #[cfg(feature = "webvh")]
         None,
+        #[cfg(feature = "hcp")]
+        &crate::operations::contexts::hcp_guard_for_tests(&state),
     )
     .await
     .expect("delete the vetter's context");

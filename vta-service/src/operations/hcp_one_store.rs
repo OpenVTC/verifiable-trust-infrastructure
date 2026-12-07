@@ -523,6 +523,21 @@ impl OneStore {
             .is_some_and(|s| s.sources.iter().any(|c| c.context_id == context_id)))
     }
 
+    /// Whether `context_id` holds the person's HCP entries, so deleting it
+    /// would erase them: a source of the setting in effect, or a context with
+    /// any sidecar head (`hcpmeta:`), whatever the setting now says (an entry
+    /// keeps its sidecar when its context leaves the setting, §10 item 20).
+    pub async fn holds_entries(&self, context_id: &str) -> Result<bool, HcpError> {
+        if self.is_source(context_id).await? {
+            return Ok(true);
+        }
+        Ok(!self
+            .memory
+            .scan_raw(vti_common::store::ScanOpts::new(head_prefix(context_id), 1))
+            .await?
+            .is_empty())
+    }
+
     async fn locate(&self, id: &EntryId) -> Result<Option<String>, HcpError> {
         Ok(self
             .memory

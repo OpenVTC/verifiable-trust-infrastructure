@@ -395,6 +395,16 @@ pub(super) async fn handle_delete(
         operations::contexts::HostCopies::RequireRemoved
     };
     let ks = operations::keyspaces_from_app_state(state);
+    // The person's HCP entries go only by the Management Client: the guard
+    // `delete_context` checks over the whole subtree.
+    #[cfg(feature = "hcp")]
+    let configured_mc = state.config.read().await.hcp.management_client.clone();
+    #[cfg(feature = "hcp")]
+    let hcp = operations::contexts::HcpContextGuard::new(
+        operations::hcp::one_store(state),
+        &state.hcp.stores,
+        configured_mc.as_deref(),
+    );
     // A context's DIDs are deleted through the full webvh path, which needs a
     // resolver to reach their hosting servers. Without one the deletion is
     // *refused* for a context that holds DIDs rather than dropping their local
@@ -424,6 +434,8 @@ pub(super) async fn handle_delete(
                     force,
                     TRANSPORT_TRUST_TASK,
                     Some(&cleanup),
+                    #[cfg(feature = "hcp")]
+                    &hcp,
                 )
                 .await
             }
@@ -435,14 +447,24 @@ pub(super) async fn handle_delete(
                     force,
                     TRANSPORT_TRUST_TASK,
                     None,
+                    #[cfg(feature = "hcp")]
+                    &hcp,
                 )
                 .await
             }
         }
     };
     #[cfg(not(feature = "webvh"))]
-    let outcome =
-        operations::contexts::delete_context(&ks, auth, &req_id, force, TRANSPORT_TRUST_TASK).await;
+    let outcome = operations::contexts::delete_context(
+        &ks,
+        auth,
+        &req_id,
+        force,
+        TRANSPORT_TRUST_TASK,
+        #[cfg(feature = "hcp")]
+        &hcp,
+    )
+    .await;
 
     match outcome {
         Ok(body) => success_response(&doc, body),

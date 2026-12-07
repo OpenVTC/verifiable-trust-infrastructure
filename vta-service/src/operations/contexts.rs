@@ -797,6 +797,108 @@ async fn reach_context(
         .ok_or(ContextError::Unreachable)
 }
 
+/// The refusal of a context deletion that would erase the person's HCP
+/// entries, given to every caller who is not the person's Management Client.
+/// One fixed message, whoever is refused.
+#[cfg(feature = "hcp")]
+pub const HCP_DELETE_REFUSED: &str =
+    "this context holds the person's HCP entries: only the person's Management Client deletes it";
+
+/// What a context deletion needs to keep the person's HCP entries for the
+/// person (feature `hcp`; `docs/05-design-notes/hcp-memory-one-store.md` §6):
+/// the one store, which says whether a context holds entries, and how to tell
+/// whether the caller is a key on the Management Client list in effect.
+///
+/// A deletion purges every item, entry, version and sidecar of the contexts it
+/// removes, leaving no erasure marker. So a subtree in which any context holds
+/// entries ([`OneStore::holds_entries`](crate::operations::hcp_one_store::OneStore::holds_entries))
+/// is deleted only for a key on the list in effect (`config`, `store` or
+/// `soleAdmin`), whatever the caller's admin scope; anyone else is refused
+/// `permissionDenied` ([`HCP_DELETE_REFUSED`]) before anything is deleted.
+/// A store error, reading the holdings or the list, fails the deletion.
+#[cfg(feature = "hcp")]
+pub struct HcpContextGuard<'a> {
+    one: crate::operations::hcp_one_store::OneStore,
+    stores: &'a vta_hcp::HcpStores,
+    configured: Option<&'a str>,
+}
+
+#[cfg(feature = "hcp")]
+impl<'a> HcpContextGuard<'a> {
+    /// Over the one store, the HCP stores (the stored Management Client list)
+    /// and `configured`, the `[hcp] management_client` in effect.
+    #[must_use]
+    pub fn new(
+        one: crate::operations::hcp_one_store::OneStore,
+        stores: &'a vta_hcp::HcpStores,
+        configured: Option<&'a str>,
+    ) -> Self {
+        Self {
+            one,
+            stores,
+            configured,
+        }
+    }
+
+    /// Refuse the deletion of `to_delete` by `auth` if any of it holds HCP
+    /// entries and `auth` is not a key on the Management Client list in
+    /// effect. The list is read only when some context holds entries, so a
+    /// deletion that touches none is unchanged.
+    async fn check(
+        &self,
+        acl_ks: &KeyspaceHandle,
+        auth: &AuthClaims,
+        to_delete: &[String],
+    ) -> Result<(), ContextError> {
+        let internal = |e: vta_hcp::HcpError| {
+            ContextError::Other(AppError::Internal(format!(
+                "hcp: context deletion not checked: {e}"
+            )))
+        };
+        let mut holds = false;
+        for ctx in to_delete {
+            if self.one.holds_entries(ctx).await.map_err(internal)? {
+                holds = true;
+                break;
+            }
+        }
+        if !holds {
+            return Ok(());
+        }
+        let listed = crate::operations::hcp::is_management_key_in(
+            self.stores,
+            self.configured,
+            acl_ks,
+            &auth.did,
+        )
+        .await
+        .map_err(internal)?;
+        if listed {
+            Ok(())
+        } else {
+            tracing::warn!(
+                caller = %auth.did,
+                "context deletion refused: the subtree holds the person's HCP entries and the \
+                 caller is not the Management Client"
+            );
+            Err(ContextError::Other(AppError::Forbidden(
+                HCP_DELETE_REFUSED.to_string(),
+            )))
+        }
+    }
+}
+
+/// The guard over `state`, with no `[hcp] management_client`: for tests that
+/// delete a context through the operation rather than the Trust Task.
+#[cfg(all(test, feature = "hcp"))]
+pub(crate) fn hcp_guard_for_tests(state: &crate::server::AppState) -> HcpContextGuard<'_> {
+    HcpContextGuard::new(
+        crate::operations::hcp::one_store(state),
+        &state.hcp.stores,
+        None,
+    )
+}
+
 /// What a context deletion needs in order to take the `did:webvh` DIDs in its
 /// subtree with it **properly** — off the hosting server, not merely out of
 /// the local keyspace.
@@ -961,6 +1063,7 @@ pub async fn delete_context(
     force: bool,
     channel: &str,
     #[cfg(feature = "webvh")] webvh: Option<&ContextDidCleanup<'_>>,
+    #[cfg(feature = "hcp")] hcp: &HcpContextGuard<'_>,
 ) -> Result<DeleteContextResultBody, ContextError> {
     let contexts_ks = ks.contexts;
     let keys_ks = ks.keys;
@@ -980,6 +1083,12 @@ pub async fn delete_context(
     // Delete the subtree: each descendant (deepest first), then `id`.
     let mut to_delete = descendants;
     to_delete.push(id.to_string());
+
+    // The person's HCP entries go only by the person's Management Client
+    // (hcp-memory-one-store.md §6): checked over the whole subtree, before
+    // anything else is decided or destroyed.
+    #[cfg(feature = "hcp")]
+    hcp.check(ks.acl, auth, &to_delete).await?;
 
     // What the deletion would destroy, measured over the whole subtree and
     // measured once — the same scan the force gate and the refusal message
@@ -2010,9 +2119,33 @@ mod tests {
         #[cfg(feature = "webvh")]
         webvh: KeyspaceHandle,
         webs: KeyspaceHandle,
+        #[cfg(feature = "hcp")]
+        hcp_stores: vta_hcp::HcpStores,
     }
 
     impl OwnedKs {
+        /// The HCP guard over this store, with no `[hcp] management_client`.
+        #[cfg(feature = "hcp")]
+        fn hcp(&self) -> HcpContextGuard<'_> {
+            self.hcp_as(None)
+        }
+
+        /// The HCP guard over this store, with `configured` as the `[hcp]
+        /// management_client`.
+        #[cfg(feature = "hcp")]
+        fn hcp_as<'a>(&'a self, configured: Option<&'a str>) -> HcpContextGuard<'a> {
+            HcpContextGuard::new(self.one_store(), &self.hcp_stores, configured)
+        }
+
+        #[cfg(feature = "hcp")]
+        fn one_store(&self) -> crate::operations::hcp_one_store::OneStore {
+            crate::operations::hcp_one_store::OneStore::new(
+                self.memory.clone(),
+                crate::operations::app_state::NamespaceLocks::default(),
+                &self.hcp_stores,
+            )
+        }
+
         fn as_ks(&self) -> super::super::Keyspaces<'_> {
             super::super::Keyspaces {
                 keys: &self.keys,
@@ -2073,6 +2206,8 @@ mod tests {
             #[cfg(feature = "webvh")]
             webvh: k(ks::WEBVH),
             webs: k(ks::WEBS),
+            #[cfg(feature = "hcp")]
+            hcp_stores: vta_hcp::HcpStores::open(&store).unwrap(),
             _dir: dir,
             _store: store,
         }
@@ -2278,6 +2413,8 @@ mod tests {
             "t",
             #[cfg(feature = "webvh")]
             None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
         )
         .await
         .expect("delete");
@@ -2292,9 +2429,18 @@ mod tests {
         seed(&ks.contexts, "acme", None).await;
         seed(&ks.contexts, "acme/eng", Some("acme")).await;
 
-        let err = delete_context(&ks.as_ks(), &super_admin(), "acme", false, "t", None)
-            .await
-            .unwrap_err();
+        let err = delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .unwrap_err();
         // The typed refusal, not a string: this is what the Trust-Task handler
         // reads to emit `vta/contexts/delete:notEmpty`, and asserting on prose
         // is how the old check managed to pass while the wire carried
@@ -2328,9 +2474,18 @@ mod tests {
         // A grant two levels down: the named context holds nothing itself.
         seed_acl(&ks.acl, "did:key:zBuildBot", &["acme/eng/ci"]).await;
 
-        let err = delete_context(&ks.as_ks(), &super_admin(), "acme", false, "t", None)
-            .await
-            .unwrap_err();
+        let err = delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .unwrap_err();
         let ContextError::NotEmpty(holds) = &err else {
             panic!("expected a notEmpty refusal, got {err:?}");
         };
@@ -2346,9 +2501,18 @@ mod tests {
         let ks = fresh_keyspaces();
         seed(&ks.contexts, "acme", None).await;
 
-        delete_context(&ks.as_ks(), &super_admin(), "acme", false, "t", None)
-            .await
-            .expect("an empty leaf deletes without force");
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("an empty leaf deletes without force");
         assert!(get_context(&ks.contexts, "acme").await.unwrap().is_none());
     }
 
@@ -2360,9 +2524,18 @@ mod tests {
         seed(&ks.contexts, "acme/eng/team", Some("acme/eng")).await;
         seed(&ks.contexts, "acme/ops", Some("acme")).await;
 
-        delete_context(&ks.as_ks(), &super_admin(), "acme", true, "t", None)
-            .await
-            .expect("cascade delete");
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("cascade delete");
 
         for id in ["acme", "acme/eng", "acme/eng/team", "acme/ops"] {
             assert!(
@@ -2423,9 +2596,18 @@ mod tests {
             .await
             .unwrap();
 
-        delete_context(&ks.as_ks(), &super_admin(), "acme", true, "t", None)
-            .await
-            .expect("cascade delete");
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("cascade delete");
 
         for ctx in ["acme", "acme/eng"] {
             for family in ["app", "appv", "appc", "appt"] {
@@ -2860,9 +3042,18 @@ mod tests {
         }
         let everything = context_rows(&ks, "acme2").await;
 
-        delete_context(&ks.as_ks(), &super_admin(), "acme", true, "t", None)
-            .await
-            .expect("cascade delete");
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("cascade delete");
 
         // Recreated under the same ids, the contexts inherit nothing.
         seed(&ks.contexts, "acme", None).await;
@@ -2895,9 +3086,18 @@ mod tests {
         seed(&ks.contexts, "acme/eng", Some("acme")).await;
 
         // An admin scoped to `acme` deletes the leaf sub-context.
-        delete_context(&ks.as_ks(), &admin_of("acme"), "acme/eng", false, "t", None)
-            .await
-            .expect("parent-admin deletes sub-context");
+        delete_context(
+            &ks.as_ks(),
+            &admin_of("acme"),
+            "acme/eng",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("parent-admin deletes sub-context");
         assert!(
             get_context(&ks.contexts, "acme/eng")
                 .await
@@ -2913,17 +3113,35 @@ mod tests {
         seed(&ks.contexts, "acme", None).await;
         seed(&ks.contexts, "other", None).await;
 
-        let err = delete_context(&ks.as_ks(), &admin_of("acme"), "other", false, "t", None)
-            .await
-            .unwrap_err();
+        let err = delete_context(
+            &ks.as_ks(),
+            &admin_of("acme"),
+            "other",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .unwrap_err();
         // `notFound`, not `forbidden`: `vta/contexts/delete` requires this
         // answer "for an id the caller cannot reach, whether or not it
         // exists". `other` does exist — and saying so to a caller who may not
         // touch it is the leak the code exists to close.
         assert!(matches!(&err, ContextError::Unreachable), "{err:?}");
-        let absent = delete_context(&ks.as_ks(), &admin_of("acme"), "ghost", false, "t", None)
-            .await
-            .unwrap_err();
+        let absent = delete_context(
+            &ks.as_ks(),
+            &admin_of("acme"),
+            "ghost",
+            false,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(&absent, ContextError::Unreachable), "{absent:?}");
         // Indistinguishable on the way out, not merely the same variant: a
         // message naming one of them would hand back what the variant hides.
@@ -3721,5 +3939,241 @@ mod tests {
             .insert(crate::keys::store_key(key_id), &record)
             .await
             .expect("seed the key record");
+    }
+
+    // ── HCP entries go only by the Management Client (feature `hcp`) ──
+
+    #[cfg(feature = "hcp")]
+    mod hcp_gate {
+        use super::*;
+        use crate::operations::hcp_one_store::MemoryWriter;
+        use vta_hcp::context_sources::{ContextSource, ContextSourcesRecord, PrefixMapping};
+
+        const PERSON: &str = "did:key:z6MkPerson";
+        const OTHER: &str = "did:key:z6MkOtherAdmin";
+
+        fn unrestricted(did: &str) -> AuthClaims {
+            AuthClaims {
+                did: did.into(),
+                ..super_admin()
+            }
+        }
+
+        /// `general` is the person's HCP source and holds one entry the
+        /// person wrote; `plain` is an ordinary context.
+        async fn rig() -> OwnedKs {
+            let ks = fresh_keyspaces();
+            seed(&ks.contexts, "general", None).await;
+            seed(&ks.contexts, "plain", None).await;
+            ks.hcp_stores
+                .put_context_sources(&ContextSourcesRecord {
+                    sources: vec![ContextSource {
+                        context_id: "general".into(),
+                        prefixes: vec![PrefixMapping {
+                            prefix: "user/".into(),
+                            category: "preferences".into(),
+                        }],
+                        excluded_prefixes: None,
+                        default_category: "general_preferences".into(),
+                    }],
+                    set_by: PERSON.into(),
+                    set_at: Utc::now(),
+                    request: None,
+                })
+                .await
+                .unwrap();
+            ks.one_store()
+                .memory_put(
+                    "general",
+                    "user/tz",
+                    "Europe/Berlin",
+                    None,
+                    &MemoryWriter {
+                        did: PERSON.into(),
+                        person: true,
+                        subject_id: "urn:vti:hcp:subject:test".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            for did in [PERSON, OTHER] {
+                crate::acl::store_acl_entry(
+                    &ks.acl,
+                    &crate::acl::AclEntry::new(did, Role::Admin, "test"),
+                )
+                .await
+                .unwrap();
+            }
+            assert!(has_sidecar(&ks, "general").await, "the rig wrote an entry");
+            ks
+        }
+
+        async fn has_sidecar(ks: &OwnedKs, ctx: &str) -> bool {
+            !ks.memory
+                .prefix_keys(format!("hcpmeta:{ctx}\0"))
+                .await
+                .unwrap()
+                .is_empty()
+        }
+
+        async fn delete(
+            ks: &OwnedKs,
+            guard: &HcpContextGuard<'_>,
+            caller: &str,
+            id: &str,
+        ) -> Result<DeleteContextResultBody, ContextError> {
+            delete_context(
+                &ks.as_ks(),
+                &unrestricted(caller),
+                id,
+                true,
+                "t",
+                #[cfg(feature = "webvh")]
+                None,
+                guard,
+            )
+            .await
+        }
+
+        /// A key on the Management Client list in effect (here `config`)
+        /// deletes the source, and its entries go with it.
+        #[tokio::test]
+        async fn the_management_client_deletes_a_context_holding_hcp_entries() {
+            let ks = rig().await;
+            let guard = ks.hcp_as(Some(PERSON));
+            delete(&ks, &guard, PERSON, "general")
+                .await
+                .expect("allowed");
+            assert!(
+                get_context(&ks.contexts, "general")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!has_sidecar(&ks, "general").await);
+        }
+
+        /// `soleAdmin`: with no configured or stored list, the one
+        /// unrestricted admin is the Management Client.
+        #[tokio::test]
+        async fn the_sole_admin_in_effect_deletes_it() {
+            let ks = rig().await;
+            crate::acl::delete_acl_entry(&ks.acl, OTHER).await.unwrap();
+            delete(&ks, &ks.hcp(), PERSON, "general")
+                .await
+                .expect("allowed");
+            assert!(!has_sidecar(&ks, "general").await);
+        }
+
+        /// Another unrestricted admin is refused `permissionDenied` with the
+        /// fixed message, and nothing is deleted.
+        #[tokio::test]
+        async fn another_super_admin_is_refused_and_the_entries_stay() {
+            let ks = rig().await;
+            let guard = ks.hcp_as(Some(PERSON));
+            let err = delete(&ks, &guard, OTHER, "general").await.unwrap_err();
+            assert!(
+                matches!(&err, ContextError::Other(AppError::Forbidden(m)) if m == HCP_DELETE_REFUSED),
+                "{err:?}"
+            );
+            assert!(
+                get_context(&ks.contexts, "general")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                has_sidecar(&ks, "general").await,
+                "the entry is still there"
+            );
+            // With several admins and no list in effect, nobody is the
+            // Management Client: refused too.
+            let err = delete(&ks, &ks.hcp(), PERSON, "general").await.unwrap_err();
+            assert!(
+                matches!(&err, ContextError::Other(AppError::Forbidden(_))),
+                "{err:?}"
+            );
+            assert!(has_sidecar(&ks, "general").await);
+        }
+
+        /// The whole subtree is checked: deleting a parent whose child holds
+        /// entries is refused; so is a source holding none yet; a context
+        /// holding sidecars after it left the setting is still guarded.
+        #[tokio::test]
+        async fn the_subtree_sources_and_former_sources_are_guarded() {
+            let ks = rig().await;
+            let guard = ks.hcp_as(Some(PERSON));
+            seed(&ks.contexts, "general/notes", Some("general")).await;
+            seed(&ks.contexts, "outer", None).await;
+            seed(&ks.contexts, "outer/general", Some("outer")).await;
+            // `outer/general` is a different id: not a source, no entries.
+            delete(&ks, &guard, OTHER, "outer").await.expect("allowed");
+            // A child of the source: the subtree includes the source.
+            let err = delete(&ks, &guard, OTHER, "general").await.unwrap_err();
+            assert!(matches!(err, ContextError::Other(AppError::Forbidden(_))));
+            assert!(
+                get_context(&ks.contexts, "general/notes")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // The setting no longer names it; its sidecars still guard it.
+            ks.hcp_stores
+                .put_context_sources(&ContextSourcesRecord {
+                    sources: vec![],
+                    set_by: PERSON.into(),
+                    set_at: Utc::now(),
+                    request: None,
+                })
+                .await
+                .unwrap();
+            let err = delete(&ks, &guard, OTHER, "general").await.unwrap_err();
+            assert!(matches!(err, ContextError::Other(AppError::Forbidden(_))));
+            assert!(has_sidecar(&ks, "general").await);
+        }
+
+        /// A context that holds no HCP entries is deleted as before, by any
+        /// admin who reaches it — the Management Client list is not read.
+        #[tokio::test]
+        async fn a_context_without_hcp_entries_is_unchanged() {
+            let ks = rig().await;
+            // Even an unreadable list does not matter here.
+            ks._store
+                .keyspace(vta_keyspaces::HCP_SETTINGS)
+                .unwrap()
+                .insert_raw("management-client", b"not json".to_vec())
+                .await
+                .unwrap();
+            delete(&ks, &ks.hcp(), OTHER, "plain")
+                .await
+                .expect("allowed");
+            assert!(get_context(&ks.contexts, "plain").await.unwrap().is_none());
+        }
+
+        /// A Management Client list that cannot be read fails the deletion
+        /// closed, even for the key that would be on it.
+        #[tokio::test]
+        async fn an_unreadable_management_client_list_refuses() {
+            let ks = rig().await;
+            ks._store
+                .keyspace(vta_keyspaces::HCP_SETTINGS)
+                .unwrap()
+                .insert_raw("management-client", b"not json".to_vec())
+                .await
+                .unwrap();
+            let guard = ks.hcp_as(Some(PERSON));
+            let err = delete(&ks, &guard, PERSON, "general").await.unwrap_err();
+            assert!(
+                matches!(&err, ContextError::Other(AppError::Internal(_))),
+                "{err:?}"
+            );
+            assert!(
+                get_context(&ks.contexts, "general")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(has_sidecar(&ks, "general").await);
+        }
     }
 }

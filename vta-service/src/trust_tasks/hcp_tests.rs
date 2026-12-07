@@ -965,6 +965,85 @@ async fn hcp_4_4_with_no_resolvable_management_client_nobody_governs() {
     assert!(code(&didcomm(&vta, ADMIN, &read).await).is_none());
 }
 
+/// hcp-memory-one-store.md §6: `vta/contexts/delete` of the person's HCP
+/// context, which would erase every entry in it, is the Management Client's
+/// alone. Another unrestricted admin is `permissionDenied` with the fixed
+/// message and the entry stays; the Management Client deletes it.
+#[tokio::test]
+async fn hcp_one_store_only_the_management_client_deletes_the_hcp_context() {
+    let vta = vta().await;
+    const OTHER_ADMIN: u8 = 0xC3;
+    seed_acl_entry(
+        &vta.state.acl_ks,
+        &did(OTHER_ADMIN),
+        crate::acl::Role::Admin,
+        Vec::new(),
+    )
+    .await;
+    vta.state.config.write().await.hcp.management_client = Some(did(ADMIN));
+    if crate::contexts::get_context(&vta.state.contexts_ks, "general")
+        .await
+        .unwrap()
+        .is_none()
+    {
+        crate::operations::contexts::create_context(
+            &vta.state.contexts_ks,
+            &vta.state.acl_ks,
+            &crate::auth::AuthClaims {
+                role: crate::acl::Role::Admin,
+                ..Default::default()
+            },
+            "general",
+            "General".into(),
+            None,
+            None,
+            "test",
+        )
+        .await
+        .unwrap();
+    }
+    let entry_id = keyring_creates(&vta).await;
+    let held = || async {
+        vta.state
+            .hcp
+            .stores
+            .entry_managed(&vta_hcp::model::EntryId::new(entry_id.as_str()))
+            .await
+            .unwrap()
+            .is_some()
+    };
+    assert!(held().await);
+
+    let delete = |seed: u8| {
+        document(
+            &vta,
+            seed,
+            uris::TASK_CONTEXTS_DELETE_1_2,
+            json!({ "id": "general", "force": true }),
+            None,
+        )
+    };
+    let reply = didcomm(&vta, OTHER_ADMIN, &delete(OTHER_ADMIN)).await;
+    assert_eq!(code(&reply), Some("permissionDenied"), "{reply}");
+    assert!(
+        reply["payload"]["message"]
+            .as_str()
+            .is_some_and(|m| m.ends_with(crate::operations::contexts::HCP_DELETE_REFUSED)),
+        "{reply}"
+    );
+    assert!(held().await, "the entry is still there");
+    assert!(
+        crate::contexts::get_context(&vta.state.contexts_ks, "general")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let reply = didcomm(&vta, ADMIN, &delete(ADMIN)).await;
+    assert!(code(&reply).is_none(), "{reply}");
+    assert!(!held().await, "the entry went with its context");
+}
+
 /// hcp.md §5.2, §10: the VTA's sweep forgets a hold, and the `consent:` row
 /// naming it, once no resubmission on its thread can be answered — and keeps a
 /// live one.

@@ -1153,6 +1153,22 @@ pub async fn run_context_delete(
         webs: &webs_ks,
     };
 
+    // The person's HCP entries go only by the Management Client, offline as
+    // online: the synthesized `cli:` caller is on no Management Client list,
+    // so a subtree holding entries is refused here.
+    #[cfg(feature = "hcp")]
+    let hcp_stores = vta_hcp::HcpStores::open(&cs).map_err(|e| format!("hcp: {e}"))?;
+    #[cfg(feature = "hcp")]
+    let hcp = crate::operations::contexts::HcpContextGuard::new(
+        crate::operations::hcp_one_store::OneStore::new(
+            memory_ks.clone(),
+            crate::operations::app_state::NamespaceLocks::default(),
+            &hcp_stores,
+        ),
+        &hcp_stores,
+        app_config.hcp.management_client.as_deref(),
+    );
+
     // Assigned by whichever arm below compiles, so neither build carries a
     // dead initialiser (CI runs clippy with `-D warnings`).
     let orphans: Vec<String>;
@@ -1213,14 +1229,24 @@ pub async fn run_context_delete(
             true,
             "vta-contexts-delete",
             Some(&cleanup),
+            #[cfg(feature = "hcp")]
+            &hcp,
         )
         .await?;
         orphans = result.daemon_cleanup_errors;
     }
     #[cfg(not(feature = "webvh"))]
     {
-        crate::operations::contexts::delete_context(&ks, &auth, &id, true, "vta-contexts-delete")
-            .await?;
+        crate::operations::contexts::delete_context(
+            &ks,
+            &auth,
+            &id,
+            true,
+            "vta-contexts-delete",
+            #[cfg(feature = "hcp")]
+            &hcp,
+        )
+        .await?;
         // No webvh in this build, so no host copy could have been left behind.
         orphans = Vec::new();
     }
