@@ -3499,6 +3499,18 @@ pub(crate) enum BootstrapCommands {
         /// `--expect-pcr0`, but for the signing cert.
         #[arg(long)]
         expect_pcr8: Option<String>,
+        /// Pin the KMS key the enclave seals its seed under
+        /// (`arn:aws:kms:<region>:<account>:key/<id>`). Before claiming,
+        /// fetch a fresh config attestation and refuse unless the pinned
+        /// image reports booting with this `tee.kms.key_arn`. Required in
+        /// practice for fleet (un-baked, `BAKE_CONFIG=false`) images, where
+        /// the parent host supplies the key and PCR0 does not cover it;
+        /// without it, connect warns. Needs `--expect-pcr0`.
+        // `--expect-pcr0` is required by `validate_connect_anchor`, not by
+        // clap: clap drops a `requires` when the required arg conflicts with
+        // one present (`--no-verify-pcr0`), which is exactly the case to refuse.
+        #[arg(long, value_name = "ARN", env = "PNM_EXPECT_KEY_ARN")]
+        expect_key_arn: Option<String>,
         /// Public claim DID printed by `claim-did create` and supplied at VTA
         /// creation. Selects the claim key in the OS keyring. Never the private key.
         /// Without it, the key stored under the slug by older pnm is used.
@@ -6522,6 +6534,27 @@ mod bootstrap_connect_flag_tests {
                 .is_ok()
             );
         }
+    }
+
+    /// VTI-B034: `--expect-key-arn` parses alongside `--expect-pcr0`. Its
+    /// refusal without one is `validate_connect_anchor`'s
+    /// (`connect_key_arn_is_checked_before_anything_is_sent`).
+    #[test]
+    fn bootstrap_connect_accepts_a_key_arn_pin() {
+        let parsed = Cli::try_parse_from([
+            "pnm",
+            "bootstrap",
+            "connect",
+            "--vta-did",
+            "did:webvh:scid:vta.example.com",
+            "--claim-did",
+            CLAIM_DID,
+            "--expect-pcr0",
+            "abcd",
+            "--expect-key-arn",
+            "arn:aws:kms:us-east-1:111122223333:key/abcd",
+        ]);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
     }
 
     #[test]

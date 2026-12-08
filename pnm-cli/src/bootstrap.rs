@@ -488,10 +488,16 @@ async fn resolve_connect_url_with_policy(
 /// *before* it answers (`routes/bootstrap.rs`). A pin that is only rejected
 /// later, at `VerifiedAttestation::check_pcrs`, is rejected after the VTA's
 /// one-shot first boot has already been spent. Malformed in, nothing sent.
+///
+/// `--expect-key-arn` (VTI-B034) is syntax-checked here for the same reason,
+/// and needs `--expect-pcr0`: the KMS key is read from the configuration the
+/// attested image reports, and an unpinned image could report anything. Without
+/// it, a warning: see [`MISSING_KEY_ARN_WARNING`].
 fn validate_connect_anchor(
     no_verify_pcr0: bool,
     expect_pcr0: Option<&str>,
     expect_pcr8: Option<&str>,
+    expect_key_arn: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(pcr0) = expect_pcr0 {
         vta_sdk::attestation::validate_expected_pcr(0, pcr0)?;
@@ -499,8 +505,24 @@ fn validate_connect_anchor(
     if let Some(pcr8) = expect_pcr8 {
         vta_sdk::attestation::validate_expected_pcr(8, pcr8)?;
     }
+    if let Some(arn) = expect_key_arn {
+        validate_expected_key_arn(arn)?;
+        if expect_pcr0.is_none() {
+            return Err(
+                "--expect-key-arn needs --expect-pcr0: the key is read from the \
+                        configuration the attested image reports, so the image must be pinned \
+                        for the key check to mean anything."
+                    .into(),
+            );
+        }
+    }
     match (expect_pcr0.is_some(), no_verify_pcr0) {
-        (true, false) => Ok(()),
+        (true, false) => {
+            if expect_key_arn.is_none() {
+                eprintln!("{MISSING_KEY_ARN_WARNING}");
+            }
+            Ok(())
+        }
         (true, true) => Err("--expect-pcr0 and --no-verify-pcr0 are mutually exclusive".into()),
         (false, true) => {
             eprintln!(
@@ -517,6 +539,150 @@ fn validate_connect_anchor(
                 .into(),
         ),
     }
+}
+
+/// Printed by `connect` when `--expect-pcr0` is given without `--expect-key-arn`.
+///
+/// A warning, not a refusal. For a baked image (the default build) the KMS key
+/// ARN is part of the configuration PCR0 measures, so the PCR0 pin already
+/// fixes it; refusing would break those operators for no gain. For a fleet
+/// image (`BAKE_CONFIG=false`) PCR0 is shared by every tenant and the parent
+/// supplies `tee.kms.key_arn` at boot, and nothing visible to `connect` before
+/// the check tells the two apart. The cost of skipping the check in fleet mode
+/// is a first-boot seed sealed under a key the parent controls, which cannot be
+/// undone after onboarding, so the warning is loud and names the flag.
+const MISSING_KEY_ARN_WARNING: &str = "WARNING: no --expect-key-arn. The KMS key this VTA \
+     sealed its seed under is not checked. On a fleet (un-baked, BAKE_CONFIG=false) image the \
+     parent host chooses that key at boot, and PCR0 does not cover it: a hostile parent can \
+     seal the seed under a key it controls. Fleet-mode tenants MUST pass --expect-key-arn \
+     <your KMS key ARN>. On a baked image the key is part of the pinned PCR0 and this check \
+     is redundant.";
+
+/// Syntax of an `--expect-key-arn`: the shape the tenant overlay accepts for
+/// `tee.kms.key_arn` (`vta-config`'s `tenant_overlay`),
+/// `arn:aws:kms:<region>:<12-digit account>:key/<id>`. Any other value can
+/// never match an attested key, so it is refused before any network I/O
+/// instead of failing after a round trip.
+fn validate_expected_key_arn(arn: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let parts: Vec<&str> = arn.splitn(6, ':').collect();
+    let ok = matches!(
+        parts.as_slice(),
+        ["arn", "aws", "kms", region, account, resource]
+            if !region.is_empty()
+                && account.len() == 12
+                && account.bytes().all(|b| b.is_ascii_digit())
+                && resource.strip_prefix("key/").is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "--expect-key-arn {arn:?} is not a KMS key ARN \
+             (arn:aws:kms:<region>:<12-digit account>:key/<key id>; aliases are not accepted)"
+        )
+        .into())
+    }
+}
+
+/// Fetch a fresh `vta/attestation/config-report/0.1` from the VTA at
+/// `base_url`, binding `nonce`. A public Trust Task: no session, no proof; the
+/// evidence is what is trusted, not the transport or the response's signature.
+async fn fetch_config_report(
+    client: &reqwest::Client,
+    base_url: &str,
+    vta_did: &str,
+    nonce: &[u8],
+) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    let body = config_report_request(vta_did, nonce)?;
+    let url = format!("{base_url}/trust-tasks");
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            "Trust-Task",
+            vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
+        )
+        .body(body)
+        .send()
+        .await?;
+    let status = resp.status();
+    let bytes = vta_sdk::http::read_body_capped(resp, MAX_BOOTSTRAP_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("config attestation ({status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "the VTA did not return a config attestation ({status}): {}. --expect-key-arn \
+             cannot be checked, so nothing was claimed.",
+            String::from_utf8_lossy(&bytes)
+        )
+        .into());
+    }
+    parse_config_report(&bytes)
+}
+
+/// The anonymous request document: no `issuer` and no proof (the task is
+/// public), `recipient` and `issuedAt` set, as the VTA requires of every
+/// document.
+fn config_report_request(
+    vta_did: &str,
+    nonce: &[u8],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut doc = vta_sdk::trust_task_sign::build_unsigned(
+        vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
+        serde_json::json!({ "nonce": hex::encode(nonce) }),
+        vta_did,
+        vta_did,
+    )?;
+    doc.issuer = None;
+    Ok(serde_json::to_string(&doc)?)
+}
+
+/// The report from the VTA's `#response` document. The wire type denies
+/// unknown fields, so a refusal or any other shape fails here.
+fn parse_config_report(
+    bytes: &[u8],
+) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("config attestation: not a Trust Task document: {e}"))?;
+    let payload = doc
+        .get_mut("payload")
+        .map(serde_json::Value::take)
+        .ok_or("config attestation: the response has no payload")?;
+    serde_json::from_value(payload)
+        .map_err(|e| format!("config attestation: the payload is not a config report: {e}").into())
+}
+
+/// VTI-B034: before anything is claimed, check that the enclave sealed its
+/// first-boot seed under the tenant's own KMS key. Fetch a fresh config
+/// attestation and verify it with [`vta_sdk::attestation::verify_config_attestation`]
+/// (through `ConfigAttestationReport::verify`): the evidence chains to the AWS
+/// Nitro root, binds this nonce, measures the pinned image, and commits to a
+/// configuration whose `tee.kms.key_arn` is `expected_key_arn`. Any failure
+/// refuses the connect, before `/bootstrap/request` spends the one-shot
+/// carve-out or enrols the claim DID.
+async fn verify_attested_key_arn(
+    client: &reqwest::Client,
+    base_url: &str,
+    vta_did: &str,
+    expect_pcr0: &str,
+    expect_pcr8: Option<&str>,
+    expected_key_arn: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let nonce: [u8; 32] = rand::random();
+    let report = fetch_config_report(client, base_url, vta_did, &nonce).await?;
+    let verified = report
+        .verify(&nonce, expect_pcr0, expect_pcr8, expected_key_arn)
+        .map_err(|e| {
+            format!(
+                "{e}. The VTA's configuration attestation does not show the pinned image sealing \
+                 its seed under {expected_key_arn} — refusing to claim it. If the key differs, \
+                 the host that started this enclave chose it: do not use this VTA."
+            )
+        })?;
+    println!("KMS key verified: {} (pinned ✓)", verified.key_arn());
+    Ok(())
 }
 
 /// For a VTA whose enclave predates claim wire version 2 (vta-service 0.63).
@@ -575,12 +741,15 @@ async fn fetch_claim_vta_did(
 }
 
 /// `pnm bootstrap connect (--vta-did <DID> | --vta-url <URL> --slug <SLUG>)
-///   --claim-did <DID> (--expect-pcr0 <HEX> | --no-verify-pcr0) [--expect-pcr8 <HEX>]`
+///   --claim-did <DID> (--expect-pcr0 <HEX> | --no-verify-pcr0) [--expect-pcr8 <HEX>]
+///   [--expect-key-arn <ARN>]`
 ///
 /// Online TEE first-boot bootstrap (#2066):
 ///
 /// 1. Load the key of `--claim-did`, created by `pnm bootstrap claim-did
-///    create`, from the OS keyring.
+///    create`, from the OS keyring. With `--expect-key-arn`, verify a fresh
+///    config attestation pins the tenant's KMS key ([`verify_attested_key_arn`],
+///    VTI-B034) before anything is sent.
 /// 2. Sign a claim on the VTA's DID with it and POST it to
 ///    `/bootstrap/request`. The VTA enrols the claim DID itself as an
 ///    expiring, hand-off-marked bootstrap admin — it mints no key for us
@@ -604,6 +773,7 @@ pub async fn run_connect(
     no_verify_pcr0: bool,
     expect_pcr0: Option<String>,
     expect_pcr8: Option<String>,
+    expect_key_arn: Option<String>,
     claim_did: Option<String>,
     vta_slug: Option<String>,
     pnm_config: &mut crate::config::PnmConfig,
@@ -612,6 +782,7 @@ pub async fn run_connect(
         no_verify_pcr0,
         expect_pcr0.as_deref(),
         expect_pcr8.as_deref(),
+        expect_key_arn.as_deref(),
     )?;
 
     // Resolved before any network I/O: the slug only names the VTA locally.
@@ -639,6 +810,22 @@ pub async fn run_connect(
         }
         _ => return Err("provide exactly one of --vta-did or --vta-url".into()),
     };
+
+    // VTI-B034: the KMS key, checked before the claim is sent, so a VTA whose
+    // seed a hostile parent can unseal is never claimed and its carve-out is
+    // left unspent. `validate_connect_anchor` made `--expect-pcr0` a
+    // precondition.
+    if let (Some(arn), Some(pcr0)) = (expect_key_arn.as_deref(), expect_pcr0.as_deref()) {
+        verify_attested_key_arn(
+            &client,
+            &base_url,
+            &target_vta_did,
+            pcr0,
+            expect_pcr8.as_deref(),
+            arn,
+        )
+        .await?;
+    }
 
     let nonce: [u8; 16] = rand::random();
     // The claim is checked locally too: the typed claim is what the
@@ -1283,7 +1470,7 @@ mod tests {
                 for pcr8 in [None, Some(valid.as_str())] {
                     let expected = pcr0.is_some() != opt_out;
                     assert_eq!(
-                        super::validate_connect_anchor(opt_out, pcr0, pcr8).is_ok(),
+                        super::validate_connect_anchor(opt_out, pcr0, pcr8, None).is_ok(),
                         expected,
                         "opt_out={opt_out}, pcr0={pcr0:?}, pcr8={pcr8:?}",
                     );
@@ -1301,8 +1488,8 @@ mod tests {
             format!("0x{pcr0}"),
             format!(" \t0X{}\n ", "AB12 \t".repeat(24)),
         ] {
-            super::validate_connect_anchor(false, Some(&value), None).unwrap();
-            super::validate_connect_anchor(false, Some(&value), Some(&value)).unwrap();
+            super::validate_connect_anchor(false, Some(&value), None, None).unwrap();
+            super::validate_connect_anchor(false, Some(&value), Some(&value), None).unwrap();
         }
     }
 
@@ -1345,6 +1532,7 @@ mod tests {
                             opt_out,
                             pcr0.clone(),
                             pcr8.clone(),
+                            None,
                             Some(CLAIM_DID.into()),
                             None,
                             &mut config,
@@ -1384,6 +1572,7 @@ mod tests {
                 false,
                 Some(pcr0.clone()),
                 None,
+                None,
                 Some(bad.into()),
                 None,
                 &mut config,
@@ -1402,7 +1591,7 @@ mod tests {
         // PCR8 alone leaves the image unpinned, so it must land on the same
         // error rather than reading as a satisfied anchor.
         for pcr8 in [None, Some("ab12".repeat(24))] {
-            let error = super::validate_connect_anchor(false, None, pcr8.as_deref())
+            let error = super::validate_connect_anchor(false, None, pcr8.as_deref(), None)
                 .unwrap_err()
                 .to_string();
             for route in ["--expect-pcr0", "--no-verify-pcr0"] {
@@ -1410,6 +1599,140 @@ mod tests {
             }
             assert!(error.contains("no key material"), "{error}");
         }
+    }
+
+    const KEY_ARN: &str =
+        "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab";
+
+    /// VTI-B034: `--expect-key-arn` is syntax-checked with the PCR pins, before
+    /// any network I/O, and needs `--expect-pcr0` (an unpinned image could
+    /// report any configuration).
+    #[test]
+    fn connect_key_arn_is_checked_before_anything_is_sent() {
+        let pcr0 = "ab12".repeat(24);
+        super::validate_connect_anchor(false, Some(&pcr0), None, Some(KEY_ARN)).unwrap();
+        for bad in [
+            "",
+            "arn:aws:kms:us-east-1:111122223333:alias/tenant",
+            "arn:aws:kms:us-east-1:1111:key/abcd",
+            "arn:aws:kms::111122223333:key/abcd",
+            "arn:aws:kms:us-east-1:111122223333:key/",
+            "arn:aws:s3:::bucket",
+            " arn:aws:kms:us-east-1:111122223333:key/abcd",
+        ] {
+            let error = super::validate_connect_anchor(false, Some(&pcr0), None, Some(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a KMS key ARN"), "{bad:?}: {error}");
+        }
+        for opt_out in [false, true] {
+            let error = super::validate_connect_anchor(opt_out, None, None, Some(KEY_ARN))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("--expect-pcr0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn config_report_request_is_anonymous_and_addressed() {
+        let nonce = [7u8; 32];
+        let doc: Value =
+            serde_json::from_str(&super::config_report_request(VTA_DID, &nonce).unwrap()).unwrap();
+        assert_eq!(
+            doc["type"],
+            vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1
+        );
+        assert_eq!(doc["recipient"], VTA_DID);
+        assert!(doc.get("issuer").is_none(), "{doc}");
+        assert!(doc.get("proof").is_none(), "{doc}");
+        assert!(doc["issuedAt"].is_string(), "{doc}");
+        assert_eq!(doc["payload"]["nonce"], hex::encode(nonce));
+    }
+
+    #[test]
+    fn config_report_parsing_fails_closed() {
+        let report = serde_json::json!({
+            "configDigestSha384": "AAAA",
+            "configView": "e30=",
+            "nonce": "00",
+            "teeType": "nitro",
+            "evidence": "AAAA",
+            "generatedAt": 0
+        });
+        let ok = serde_json::json!({ "type": "x#response", "payload": report });
+        super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        for bad in [
+            serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
+            serde_json::json!({ "type": "x#response" }),
+            serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
+        ] {
+            assert!(
+                super::parse_config_report(bad.to_string().as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(super::parse_config_report(b"not json").is_err());
+    }
+
+    /// A config attestation that does not verify is a refusal. `run_connect`
+    /// runs this before `/bootstrap/request`, so such a VTA is never claimed.
+    /// (The key comparison itself is `verify_config_attestation`'s, tested in
+    /// vta-sdk against synthetic Nitro quotes.)
+    #[tokio::test]
+    async fn unverifiable_config_attestation_refuses_before_the_claim() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            while let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await
+            {
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = sock.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                paths.push(head.lines().next().unwrap_or_default().to_string());
+                // A well-formed report whose evidence is not a Nitro quote.
+                let body = serde_json::json!({
+                    "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
+                    "payload": {
+                        "configDigestSha384": "AAAA",
+                        "configView": "e30=",
+                        "nonce": "00",
+                        "teeType": "nitro",
+                        "evidence": "AAAA",
+                        "generatedAt": 0
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+
+        let error = super::verify_attested_key_arn(
+            &vta_sdk::http::rest_client(),
+            &base_url,
+            VTA_DID,
+            &"ab12".repeat(24),
+            None,
+            KEY_ARN,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to claim"), "{error}");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("POST /trust-tasks "),
+            "{requests:?}"
+        );
     }
 
     /// A resume is offered only for a VTA this slug registered — which pnm

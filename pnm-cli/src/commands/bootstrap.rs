@@ -56,6 +56,7 @@ pub(crate) async fn run_offline(
             expect_pcr0,
             no_verify_pcr0,
             expect_pcr8,
+            expect_key_arn,
             claim_did,
             slug,
         } => Some(
@@ -65,6 +66,7 @@ pub(crate) async fn run_offline(
                 *no_verify_pcr0,
                 expect_pcr0.clone(),
                 expect_pcr8.clone(),
+                expect_key_arn.clone(),
                 claim_did.clone(),
                 slug.clone(),
                 pnm_config,
