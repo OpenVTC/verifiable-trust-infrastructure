@@ -366,26 +366,25 @@ pub fn presign_split_at(len: usize, details: Option<&serde_json::Value>) -> Opti
 }
 
 /// Seal an external account's secret in the client, to `wrapping_did_key` (the
-/// `wrappingKey` of a fresh `keys/import-wrapping-key/0.1` answer), naming the
+/// `wrappingKey` of a fresh `keys/import-wrapping-key` answer) — or to its
+/// `kemKey` under the post-quantum v2 when the answer (`0.2`) carried one — naming the
 /// account it is for — and, for `s3-static-presign`, the access key id it
 /// belongs to. Returns the armor `secret/set` carries.
 #[cfg(feature = "sealed-transfer")]
 pub async fn seal_external_secret(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     context: &str,
     account: &str,
     secret: &str,
     access_key_id: Option<&str>,
 ) -> Result<String, VtaError> {
     use crate::sealed_transfer::{
-        AssertionProof, ExternalSecretPayload, InMemoryNonceStore, ProducerAssertion,
-        SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload,
+        AssertionProof, ExternalSecretPayload, InMemoryNonceStore, ProducerAssertion, Recipient,
+        SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload_to,
     };
-    let recipient = affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)
-        .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
-        .map_err(|e| {
-            VtaError::Validation(format!("wrapping key is not an Ed25519 did:key: {e}"))
-        })?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key)
+        .map_err(|e| VtaError::Validation(format!("wrapping key is not usable: {e}")))?;
     // The request carrying the bundle is authenticated, and the wrapping key is
     // single-use and seconds old, so `PinnedOnly` is the honest assertion: no
     // producer key is claimed that the VTA could check.
@@ -398,7 +397,7 @@ pub async fn seal_external_secret(
         secret: secret.to_string(),
         access_key_id: access_key_id.map(str::to_string),
     }));
-    let bundle = seal_payload(
+    let bundle = seal_payload_to(
         &recipient,
         bundle_id,
         ProducerAssertion {

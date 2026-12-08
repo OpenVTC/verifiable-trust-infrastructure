@@ -189,9 +189,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_CREATE_0_2, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_1, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_2, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_3, Keyed),
     // A repeat mints a second wrapping key, held only in memory, single-use,
     // gone in 60 seconds: the inert, self-expiring duplicate `RetrySafe` names.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1, RetrySafe),
+    // 0.2 adds an X-Wing key pair beside the wrapping key: as inert, and as
+    // short-lived.
+    (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_RENAME_0_1, RetrySafe),
@@ -369,6 +373,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // HPKE-sealed. Non-convergent in every one of those, and the response is the
     // secret bundle. Remediation-plan F3.
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_3, KeyedSecret),
+    (trust_tasks::TASK_PROVISION_INTEGRATION_0_4, KeyedSecret),
     // ── WebVH servers ───────────────────────────────────────────────────
     (trust_tasks::TASK_WEBVH_SERVERS_LIST_1_0, ReadOnly),
     (trust_tasks::TASK_WEBVH_SERVERS_REGISTER_1_0, Keyed),
@@ -477,6 +482,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // the (sealed) root mnemonic, which never sits in the dedup store.
     (
         trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
+        KeyedSecret,
+    ),
+    (
+        trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
         KeyedSecret,
     ),
     // A status read over the export window: no durable effect, no secret in

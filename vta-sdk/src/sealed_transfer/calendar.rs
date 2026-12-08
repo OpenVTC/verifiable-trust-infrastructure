@@ -45,20 +45,23 @@ impl std::fmt::Debug for CalendarCredentialPayload {
 }
 
 /// Seal a CalDAV password in the client to `wrapping_did_key` (the `wrappingKey`
-/// of a fresh `keys/import-wrapping-key/0.1` answer), naming the server and the
-/// account it is for. Returns the armor `caldav.sealedPassword` /
+/// of a fresh `keys/import-wrapping-key` answer) — or, when that answer carried
+/// one, to its `kemKey` under the post-quantum v2 (`0.2`) — naming the server
+/// and the account it is for. Returns the armor `caldav.sealedPassword` /
 /// `caldavPassword` carries (VTI-CAL-106).
 ///
 /// # Errors
 /// The wrapping key is not an Ed25519 `did:key`, or sealing fails.
 pub async fn seal_calendar_credential(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     endpoint: &str,
     username: &str,
     password: &str,
 ) -> Result<String, super::SealedTransferError> {
     seal(
         wrapping_did_key,
+        kem_key,
         super::SealedPayloadV1::CalendarCredential(Box::new(CalendarCredentialPayload {
             endpoint: endpoint.to_string(),
             username: username.to_string(),
@@ -93,17 +96,20 @@ impl std::fmt::Debug for CalendarIcsAddressPayload {
 }
 
 /// Seal a private iCalendar address in the client to `wrapping_did_key` (the
-/// `wrappingKey` of a fresh `keys/import-wrapping-key/0.1` answer). Returns the
+/// `wrappingKey` of a fresh `keys/import-wrapping-key` answer), or to its
+/// `kemKey` under v2 when it carried one. Returns the
 /// armor `ics.sealedAddress` / `icsAddress` carries (VTI-CAL-124).
 ///
 /// # Errors
 /// The wrapping key is not an Ed25519 `did:key`, or sealing fails.
 pub async fn seal_calendar_ics_address(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     address: &str,
 ) -> Result<String, super::SealedTransferError> {
     seal(
         wrapping_did_key,
+        kem_key,
         super::SealedPayloadV1::CalendarIcsAddress(Box::new(CalendarIcsAddressPayload {
             address: address.to_string(),
         })),
@@ -113,24 +119,23 @@ pub async fn seal_calendar_ics_address(
 
 async fn seal(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     payload: super::SealedPayloadV1,
 ) -> Result<String, super::SealedTransferError> {
     use super::{
-        AssertionProof, InMemoryNonceStore, ProducerAssertion, armor, generate_ed25519_keypair,
-        seal_payload,
+        AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, armor,
+        generate_ed25519_keypair, seal_payload_to,
     };
-    let recipient = affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)
-        .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
-        .map_err(|e| {
-            super::SealedTransferError::Hpke(format!("wrapping key is not an Ed25519 did:key: {e}"))
-        })?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key).map_err(|e| {
+        super::SealedTransferError::Hpke(format!("wrapping key is not usable: {e}"))
+    })?;
     // The request carrying the bundle is authenticated and the wrapping key is
     // single-use and seconds old, so `PinnedOnly` is the honest assertion.
     let (_seed, producer) = generate_ed25519_keypair();
     let mut bundle_id = [0u8; 16];
     getrandom::fill(&mut bundle_id)
         .map_err(|e| super::SealedTransferError::Hpke(format!("no randomness: {e}")))?;
-    let bundle = seal_payload(
+    let bundle = seal_payload_to(
         &recipient,
         bundle_id,
         ProducerAssertion {

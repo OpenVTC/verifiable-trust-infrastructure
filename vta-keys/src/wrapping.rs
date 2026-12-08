@@ -1,4 +1,5 @@
-//! Ephemeral wrapping keys for key import — `keys/import-wrapping-key/0.1`.
+//! Ephemeral wrapping keys for key import — `keys/import-wrapping-key/0.1`
+//! and `0.2`.
 //!
 //! Each wrapping key is single-use with a 60-second TTL, held only in memory.
 //! The VTA generates an ephemeral **Ed25519** keypair and returns the public
@@ -14,6 +15,12 @@
 //!   to the wrapping key's X25519 counterpart using HPKE via
 //!   `vta_sdk::sealed_transfer`, sends the armored bundle. Server opens it with
 //!   [`WrappingKeyCache::unwrap_sealed`].
+//! - **Sealed transfer v2 (post-quantum)** — with each wrapping key the cache
+//!   generates an X-Wing (ML-KEM-768 + X25519) key pair, returned as `kemKey`
+//!   (`keys/import-wrapping-key/0.2`) and held exactly like the wrapping key's
+//!   private half: in memory, single-use, gone with it. A producer that seals
+//!   v2 seals to it; the openers open v1 or v2 by the bundle's armor version,
+//!   with the one entry's two secrets.
 //! - **Legacy JWE** — historical compact ECDH-ES + AES-GCM format, keyed by the
 //!   wrapping key's `keyId`. Retained only so in-flight clients keep working;
 //!   new code should use the sealed-transfer path.
@@ -33,6 +40,7 @@ use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
+use vta_sdk::sealed_transfer::{XWingPublicKey, XWingSecret};
 use vti_common::error::AppError;
 
 const TTL: Duration = Duration::from_secs(60);
@@ -41,6 +49,10 @@ const NONCE_LEN: usize = 12;
 struct WrappingEntry {
     private_key: StaticSecret,
     public_key: PublicKey,
+    /// The X-Wing decapsulation key generated with this wrapping key, opening
+    /// the v2 bundles sealed to [`GeneratedWrappingKey::kem_key`].
+    kem_secret: XWingSecret,
+    kem_public: XWingPublicKey,
     created_at: Instant,
     used: bool,
 }
@@ -55,6 +67,30 @@ pub struct GeneratedWrappingKey {
     pub public_did: String,
     /// The instant after which the cache no longer opens anything sealed to it.
     pub expires_at: chrono::DateTime<chrono::Utc>,
+    /// The X-Wing encapsulation key generated with this wrapping key, as
+    /// `keys/import-wrapping-key/0.2` carries it (base64url without padding).
+    /// A producer sealing under the post-quantum sealed transfer v2 seals to
+    /// it.
+    pub kem_key: String,
+}
+
+/// The public halves of the wrapping key a bundle opened under: what a
+/// `DidSigned` producer assertion commits to.
+#[derive(Debug, Clone)]
+pub struct WrappingRecipient {
+    /// The X25519 public half (the `did:key`'s counterpart).
+    pub x25519: [u8; 32],
+    /// The X-Wing encapsulation key; a v2 assertion binds it too.
+    pub kem_key: XWingPublicKey,
+}
+
+impl WrappingEntry {
+    fn recipient(&self) -> WrappingRecipient {
+        WrappingRecipient {
+            x25519: self.public_key.to_bytes(),
+            kem_key: self.kem_public.clone(),
+        }
+    }
 }
 
 /// In-memory cache of ephemeral wrapping keys.
@@ -98,10 +134,14 @@ impl WrappingKeyCache {
         let secret = StaticSecret::from(x_secret);
         x_secret.zeroize();
         let public = PublicKey::from(&secret);
+        let (kem_secret, kem_public) = vta_sdk::sealed_transfer::generate_xwing_keypair();
+        let kem_key = kem_public.to_wire();
 
         let entry = WrappingEntry {
             private_key: secret,
             public_key: public,
+            kem_secret,
+            kem_public,
             created_at: Instant::now(),
             used: false,
         };
@@ -113,6 +153,7 @@ impl WrappingKeyCache {
             public_did: did_key,
             expires_at: chrono::Utc::now()
                 + chrono::TimeDelta::from_std(TTL).unwrap_or(chrono::TimeDelta::seconds(60)),
+            kem_key,
         }
     }
 
@@ -224,9 +265,9 @@ impl WrappingKeyCache {
     }
 
     /// Consume a wrapping key and open a sealed-transfer armored bundle sealed
-    /// to it, whatever its payload. Returns the opened bundle and the wrapping
-    /// key's X25519 public half, which a `DidSigned` producer assertion commits
-    /// to. The caller matches the variant it expects and checks the producer
+    /// to it, whatever its payload, under either version: v1 to its X25519
+    /// half, v2 to its X-Wing key. Returns the opened bundle and the wrapping
+    /// key's public halves, which a `DidSigned` producer assertion commits to. The caller matches the variant it expects and checks the producer
     /// assertion against its own trust policy.
     ///
     /// The trust anchor for a `PinnedOnly` producer is the authenticated
@@ -236,8 +277,8 @@ impl WrappingKeyCache {
     pub async fn open_sealed(
         &self,
         armored: &str,
-    ) -> Result<(vta_sdk::sealed_transfer::OpenedBundle, [u8; 32]), AppError> {
-        use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, armor, open_bundle_with_policy};
+    ) -> Result<(vta_sdk::sealed_transfer::OpenedBundle, WrappingRecipient), AppError> {
+        use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, armor, open_bundle_by_version};
 
         let bundles = armor::decode(armored)
             .map_err(|e| AppError::Validation(format!("sealed bundle armor: {e}")))?;
@@ -258,16 +299,17 @@ impl WrappingKeyCache {
 
         let mut last_err: Option<AppError> = None;
         for (kid, entry) in entries.iter() {
-            let secret_bytes = entry.private_key.to_bytes();
-            match open_bundle_with_policy(
+            let secret_bytes = zeroize::Zeroizing::new(entry.private_key.to_bytes());
+            match open_bundle_by_version(
                 &secret_bytes,
+                Some(&entry.kem_secret),
                 bundle,
                 None,
                 PinnedOnlyPolicy::CallerHasIndependentTrustAnchor,
             ) {
                 Ok(opened) => {
                     let kid = kid.clone();
-                    let recipient = entry.public_key.to_bytes();
+                    let recipient = entry.recipient();
                     entries.remove(&kid);
                     return Ok((opened, recipient));
                 }
@@ -289,15 +331,15 @@ impl WrappingKeyCache {
     /// Consume the wrapping key `kid` and open a sealed-transfer armored
     /// bundle with it, and only it. The key is discarded whether or not the
     /// bundle opens, so a failed attempt cannot be retried against it; an
-    /// unknown, used or expired `kid` opens nothing. Returns the opened bundle
-    /// and the key's X25519 public half, which a `DidSigned` producer
-    /// assertion commits to.
+    /// unknown, used or expired `kid` opens nothing. Opens v1 or v2 by the
+    /// bundle's version. Returns the opened bundle and the key's public
+    /// halves, which a `DidSigned` producer assertion commits to.
     pub async fn open_sealed_with(
         &self,
         kid: &str,
         armored: &str,
-    ) -> Result<(vta_sdk::sealed_transfer::OpenedBundle, [u8; 32]), AppError> {
-        use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, armor, open_bundle_with_policy};
+    ) -> Result<(vta_sdk::sealed_transfer::OpenedBundle, WrappingRecipient), AppError> {
+        use vta_sdk::sealed_transfer::{PinnedOnlyPolicy, armor, open_bundle_by_version};
 
         // Taken out before anything is checked: consumed on every path.
         let entry = self
@@ -317,14 +359,15 @@ impl WrappingKeyCache {
                 bundles.len()
             )));
         };
-        let opened = open_bundle_with_policy(
-            &entry.private_key.to_bytes(),
+        let opened = open_bundle_by_version(
+            &zeroize::Zeroizing::new(entry.private_key.to_bytes()),
+            Some(&entry.kem_secret),
             bundle,
             None,
             PinnedOnlyPolicy::CallerHasIndependentTrustAnchor,
         )
         .map_err(|e| AppError::Authentication(format!("sealed bundle open failed: {e}")))?;
-        Ok((opened, entry.public_key.to_bytes()))
+        Ok((opened, entry.recipient()))
     }
 
     /// Remove expired entries. Call periodically.
@@ -465,5 +508,73 @@ mod tests {
 
         // Second attempt must fail — the wrapping key is consumed.
         assert!(cache.unwrap_sealed(&armored).await.is_err());
+    }
+
+    /// `keys/import-wrapping-key/0.2`: every wrapping key comes with its own
+    /// X-Wing key, a bundle sealed v2 to it opens — once — and a bundle sealed
+    /// v1 to the same wrapping key still opens. The armor's version chooses.
+    #[tokio::test]
+    async fn a_wrapping_key_opens_bundles_of_both_versions() {
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
+            SealedPayloadV1, VERSION, VERSION_V2, armor, seal_payload_to,
+        };
+
+        let payload = SealedPayloadV1::RawPrivateKey(RawPrivateKey {
+            key_type: "ed25519".into(),
+            key_bytes_b64: BASE64.encode([5u8; 32]),
+        });
+        let producer = ProducerAssertion {
+            producer_did: "did:key:z6MkProducer".into(),
+            proof: AssertionProof::PinnedOnly,
+        };
+        let cache = WrappingKeyCache::new();
+        for version in [VERSION_V2, VERSION] {
+            let key = cache.generate().await;
+            let kem = XWingPublicKey::from_wire(&key.kem_key).expect("a valid kemKey");
+            assert_eq!(key.kem_key.len(), 1622);
+            let recipient = if version == VERSION_V2 {
+                Recipient::XWing(kem.clone())
+            } else {
+                Recipient::X25519(x25519_of(&key.public_did))
+            };
+            let bundle = seal_payload_to(
+                &recipient,
+                [version; 16],
+                producer.clone(),
+                &payload,
+                &InMemoryNonceStore::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bundle.version, version);
+            let armored = armor::encode(&bundle);
+            let (opened, by) = cache.open_sealed_with(&key.kid, &armored).await.unwrap();
+            assert_eq!(opened.version, version);
+            assert_eq!(by.kem_key, kem);
+            assert_eq!(by.x25519, x25519_of(&key.public_did));
+            assert!(
+                cache.open_sealed_with(&key.kid, &armored).await.is_err(),
+                "single-use"
+            );
+        }
+
+        // Without the kid too: v2 opens against whichever entry holds the key.
+        let key = cache.generate().await;
+        let kem = XWingPublicKey::from_wire(&key.kem_key).unwrap();
+        let bundle = seal_payload_to(
+            &Recipient::XWing(kem),
+            [9u8; 16],
+            producer,
+            &payload,
+            &InMemoryNonceStore::new(),
+        )
+        .await
+        .unwrap();
+        let (kind, bytes) = cache.unwrap_sealed(&armor::encode(&bundle)).await.unwrap();
+        assert_eq!(
+            (kind.as_str(), bytes.as_slice()),
+            ("ed25519", [5u8; 32].as_slice())
+        );
     }
 }

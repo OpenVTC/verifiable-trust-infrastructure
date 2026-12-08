@@ -307,6 +307,13 @@ const SUBJECT: &str = "did:key:z6MkSubject";
 const DIGEST_MULTIBASE: &str = "zQmSK9pGKFnmc77pqyNAPJyPKt8rMqctngfg3vwuMArwGYZ";
 const TS: &str = "2026-07-29T00:00:00Z";
 
+/// A `kemKey` of the shape the schemas pin: 1216 bytes, base64url without
+/// padding (1622 characters). Shape only — no witness opens anything.
+#[allow(dead_code)] // feature-gated witnesses read it
+fn kem_key() -> String {
+    "A".repeat(1622)
+}
+
 fn dt() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::parse_from_rfc3339(TS)
         .expect("valid ts")
@@ -1335,6 +1342,21 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // 0.2: plus the X-Wing key generated with the wrapping key.
+        (
+            uris::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            checked!(
+                specs::keys::import_wrapping_key::v0_2::Payload,
+                specs::keys::import_wrapping_key::v0_2::Response,
+                json!({}),
+                json!({
+                    "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+                    "kemKey": kem_key(),
+                    "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
+                    "expiresAt": "2026-09-27T09:11:00Z"
+                })
+            ),
+        ),
         // ─── health + restore ────────────────────────────────────
         (
             uris::TASK_VTA_HEALTH_DETAILS_0_1,
@@ -1667,6 +1689,26 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 serde_json::json!({
                     "keyType": "ed25519",
                     "privateKeySealed": "eyJhbGciOiJFQ0RILUVTIn0..x.y.z",
+                    "label": "imported-signing-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        // 0.3: 0.2 without `privateKeyJwe`.
+        (
+            uris::TASK_KEYS_IMPORT_0_3,
+            checked!(
+                specs::keys::import::v0_3::Payload,
+                specs::keys::import::v0_3::Response,
+                serde_json::json!({
+                    "keyType": "ed25519",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
                     "label": "imported-signing-key",
                     "contextId": "app"
                 }),
@@ -6600,6 +6642,21 @@ fn table() -> Vec<(&'static str, Conformance)> {
         // dual-accept means the fixture must satisfy both sides.
         serde_json::from_value::<prov::ProvisionIntegrationRequest>(request.clone())
             .expect("canonical provision request parses into ProvisionIntegrationRequest");
+        // 0.4 is 0.3 with the holder's `kemKey` in the VP; the response is
+        // the same.
+        let mut request_0_4 = request.clone();
+        request_0_4["request"]["kemKey"] = json!(kem_key());
+        serde_json::from_value::<prov::ProvisionIntegrationRequest>(request_0_4.clone())
+            .expect("a 0.4 request parses into ProvisionIntegrationRequest");
+        t.push((
+            uris::TASK_PROVISION_INTEGRATION_0_4,
+            checked!(
+                specs::provision::integration::v0_4::Payload,
+                specs::provision::integration::v0_4::Response,
+                request_0_4,
+                response.clone()
+            ),
+        ));
         t.push((
             uris::TASK_PROVISION_INTEGRATION_0_3,
             checked!(
@@ -6625,6 +6682,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::attestation::mnemonic_export::v1_1::Response,
                 json!({
                     "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "label": "first boot",
+                }),
+                to_v(MnemonicExportResultBody {
+                    bundle: "-----BEGIN VTA SEALED BUNDLE-----".into(),
+                    digest: "0".repeat(64),
+                    window_remaining_seconds: 42,
+                })
+            ),
+        ));
+        // 1.2: 1.1 plus the requester's `kemKey`, sealed v2 to.
+        t.push((
+            uris::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+            checked!(
+                specs::vta::attestation::mnemonic_export::v1_2::Payload,
+                specs::vta::attestation::mnemonic_export::v1_2::Response,
+                json!({
+                    "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "kemKey": kem_key(),
                     "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
                     "label": "first boot",
                 }),

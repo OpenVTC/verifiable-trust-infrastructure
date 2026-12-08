@@ -191,6 +191,23 @@ impl XWingPublicKey {
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.0.as_slice()).into()
     }
+
+    /// Parse the key as a Trust Task carries it (`kemKey`): base64url without
+    /// padding, 1622 characters.
+    pub fn from_wire(text: &str) -> Result<Self, SealedTransferError> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(|e| SealedTransferError::Base64(format!("kemKey: {e}")))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// The key as a Trust Task carries it (`kemKey`): base64url without
+    /// padding.
+    pub fn to_wire(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
 }
 
 impl std::fmt::Debug for XWingPublicKey {

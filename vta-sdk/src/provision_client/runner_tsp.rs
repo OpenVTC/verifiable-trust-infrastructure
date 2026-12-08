@@ -457,15 +457,14 @@ async fn provision_over(
     ask: &ProvisionAsk,
 ) -> Result<super::result::ProvisionResultV2, super::error::ProvisionError> {
     use super::error::ProvisionError;
-    use super::result::{decode_nonce_b64url, response_to_result_v2};
+    use super::result::response_to_result_v2;
 
     let seed = crate::did_key::decode_private_key_multibase(setup_privkey_mb)
         .map_err(|e| ProvisionError::SetupKeyMalformed(e.to_string()))?;
     let vp = ask.to_builder().sign_with(&seed, setup_did).await?;
-    let nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
     let request = vp.to_signed_wire_value()?;
     let response = dispatch_provision_integration(client, request, ask).await?;
-    response_to_result_v2(&seed, nonce, response)
+    response_to_result_v2(&seed, &vp, response)
 }
 
 /// [`provision_over`] for the `AdminRotation` ask — same round-trip,
@@ -478,15 +477,14 @@ async fn provision_admin_rotation_over(
     ask: &ProvisionAsk,
 ) -> Result<super::intent::AdminCredentialReply, super::error::ProvisionError> {
     use super::error::ProvisionError;
-    use super::result::{admin_rotation_response_to_reply, decode_nonce_b64url};
+    use super::result::admin_rotation_response_to_reply;
 
     let seed = crate::did_key::decode_private_key_multibase(setup_privkey_mb)
         .map_err(|e| ProvisionError::SetupKeyMalformed(e.to_string()))?;
     let vp = ask.to_builder().sign_with(&seed, setup_did).await?;
-    let nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
     let request = vp.to_signed_wire_value()?;
     let response = dispatch_provision_integration(client, request, ask).await?;
-    admin_rotation_response_to_reply(&seed, nonce, response)
+    admin_rotation_response_to_reply(&seed, &vp, response)
 }
 
 /// The one place the `provision/integration` trust task is built and
@@ -516,7 +514,7 @@ async fn dispatch_provision_integration(
         create_context: false,
         admin_scope: crate::provision_integration::http::AdminScope::default(),
     };
-    let request_uri = ProvisionSpecVersion::CURRENT.request_uri();
+    let request_uri = ProvisionSpecVersion::for_request(&body_struct).request_uri();
     let payload = request_body_for_version(&body_struct, request_uri)
         .map_err(ProvisionError::Serialization)?;
 

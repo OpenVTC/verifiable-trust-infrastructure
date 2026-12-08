@@ -435,7 +435,14 @@ pub async fn create_provision_request(
 ) -> Result<CreatedProvisionRequest, Box<dyn std::error::Error>> {
     let signed = builder.sign_ephemeral().await?;
     let bundle_id_hex = hex_lower(&signed.bundle_id);
-    let sp = secret_path(config_dir, &bundle_id_hex)?;
+    // A request carrying `kemKey` (`provision/integration/0.4`) asked for v2:
+    // the seed goes where `open_armored_bundle` reads "this host asked for v2",
+    // so a v1 bundle for it is refused as the downgrade it would be.
+    let sp = if signed.request.kem_key.is_some() {
+        secret_path_v2(config_dir, &bundle_id_hex)?
+    } else {
+        secret_path(config_dir, &bundle_id_hex)?
+    };
     write_secret(&sp, &signed.seed)?;
     Ok(CreatedProvisionRequest {
         request: signed.request,
@@ -843,10 +850,13 @@ mod tests {
 
         let created = create_provision_request(&tmp, builder).await.unwrap();
 
-        // Seed persisted under bootstrap-secrets/<bundle_id>.key, 32 bytes.
+        // Seed persisted under bootstrap-secrets/<bundle_id>.v2.key, 32
+        // bytes: the request carries `kemKey` (provision/integration/0.4),
+        // so the opener must insist on a v2 bundle.
+        assert!(created.request.kem_key.is_some(), "v2 by default");
         assert!(created.secret_path.exists(), "secret must be persisted");
-        let stem = created.secret_path.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(stem, created.bundle_id_hex);
+        let name = created.secret_path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{}.v2.key", created.bundle_id_hex));
         let bytes = fs::read(&created.secret_path).unwrap();
         assert_eq!(bytes.len(), 32);
 

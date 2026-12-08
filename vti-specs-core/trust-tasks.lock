@@ -1092,19 +1092,31 @@ digest = "sha256:aaf3c484577b7cf91009e7404f099e1b83685bd041499670ef0862f3069b99c
 slug = "keys/import"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/keys/import/0.1"
-digest = "sha256:f3f5c41320dedd725fc09803e66346acf8bf5d9f48c5f62ed52a0bf2852c6efe"
+digest = "sha256:46c08c3f2745319a61afd533e3b2f1f69bec61436c3a529880f5e14cd84ed018"
 
 [[task]]
 slug = "keys/import"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/import/0.2"
-digest = "sha256:3c9f3e369e819d8ccf23a254b7259c7a78e799979fbc60d09ce1a35849f24ebd"
+digest = "sha256:9a9bf1ce2c8f0ec53a38e39a646e71ff02535aa4e0a1d8b288fc57eb3d2ed57f"
+
+[[task]]
+slug = "keys/import"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/keys/import/0.3"
+digest = "sha256:0c518a3c21172d9eb1f5e5f0e9a936e47729494869d2f11c1e7a38862dcdc187"
 
 [[task]]
 slug = "keys/import-wrapping-key"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/keys/import-wrapping-key/0.1"
-digest = "sha256:97c51fc2dafb0cb4573cb09deed498c9f57faa9a9e277785e61261ff76c3d299"
+digest = "sha256:79365498c6a97bf847615e8b7cf894bd59d5f35665a74aa6c9fb20de4cbd786e"
+
+[[task]]
+slug = "keys/import-wrapping-key"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/keys/import-wrapping-key/0.2"
+digest = "sha256:a6e2ff87c2cb73195c22ab5bb476e257773ac16274802541a7bfbc26dacf7745"
 
 [[task]]
 slug = "keys/list"
@@ -1554,7 +1566,13 @@ digest = "sha256:9b720af394f8bc15ad5fadc24f7a776e2e54d48606a028cccce24114e245019
 slug = "provision/integration"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/provision/integration/0.3"
-digest = "sha256:b0897e73f05a1d6931705eada9305d8b4b0d6c7165381a78c630829c3b81038e"
+digest = "sha256:cbe757cd31f4a368c0b4a8d702a8379eebbd7238116cd84906ecfd5654bb43ba"
+
+[[task]]
+slug = "provision/integration"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/provision/integration/0.4"
+digest = "sha256:0b0e8603fd726a92106932a53854d1d4878f7c58b92359aa1aed0a164aeee78d"
 
 [[task]]
 slug = "push/provision"
@@ -1782,7 +1800,7 @@ digest = "sha256:77afb187a510fe2bf02d46dbea7e119af3bcf43fc820537a3d28b24e6ce14a3
 slug = "vault/upsert"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vault/upsert/0.4"
-digest = "sha256:4872517b11430059f3ba3c277fbe2bac8ddbd3308ce9c7a08fa18a633cad696f"
+digest = "sha256:1f9969a1d833f579ff506ae73f206b1011c2d59f8c945f57a388f7f204beceee"
 
 [[task]]
 slug = "vetting/decline"

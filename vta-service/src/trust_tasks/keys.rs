@@ -1012,13 +1012,15 @@ pub(super) async fn handle_derive_and_sign_document(
     }
 }
 
-/// Handler for `keys/import-wrapping-key/0.1`. Admin only — the authority
+/// Handler for `keys/import-wrapping-key/0.1` and `0.2`. Admin only — the authority
 /// `keys/import` needs, since a wrapping key is useful for nothing else and
 /// each one costs this agent memory until it expires.
 ///
 /// Mints a fresh Ed25519 key pair per request and keeps only its X25519
 /// counterpart, in memory, single-use, for 60 seconds
-/// ([`vta_keys::wrapping::WrappingKeyCache`]). The public half goes back as a
+/// ([`vta_keys::wrapping::WrappingKeyCache`]), with an X-Wing key pair held
+/// the same way; 0.2 returns its public half as `kemKey`, for the post-quantum
+/// sealed transfer v2. The public half goes back as a
 /// `did:key` in this agent's signed response, which a producer must verify
 /// before sealing to it: the transports that need a wrapping key are the ones
 /// with an intermediary that could substitute its own. Replaces
@@ -1030,23 +1032,39 @@ pub(super) async fn handle_import_wrapping_key(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use vti_specs::keys::import_wrapping_key::v0_1 as spec;
+    use vti_specs::keys::import_wrapping_key::v0_2 as spec;
     if let Err(e) = auth.require_admin() {
         return app_error_to_reject(&doc, e);
     }
+    // 0.2 is 0.1 plus `kemKey` in the response; the request is the same empty
+    // object, so one payload type reads both.
     if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
         return resp;
     }
+    let v0_2 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2;
     let key = state.wrapping_cache.generate().await;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "wrappingKey": key.public_did,
         "keyId": key.kid,
         "expiresAt": key.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
-    // Through the generated type, so the `did:key:z6Mk…` pattern is checked on
-    // the way out.
-    match serde_json::from_value::<spec::Response>(body) {
-        Ok(r) => success_response(&doc, r),
+    // The X-Wing key generated with the wrapping key: a 0.2 producer seals the
+    // post-quantum v2 to it. 0.1's response is closed, so it is left out there
+    // — the cache opens a v1 bundle to the same entry either way.
+    if v0_2 {
+        body["kemKey"] = serde_json::json!(key.kem_key);
+    }
+    // Through the generated type, so the `did:key:z6Mk…` and `kemKey`
+    // patterns are checked on the way out.
+    let checked = if v0_2 {
+        serde_json::from_value::<spec::Response>(body).map(|r| success_response(&doc, r))
+    } else {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        serde_json::from_value::<vti_specs::keys::import_wrapping_key::v0_1::Response>(body)
+            .map(|r| success_response(&doc, r))
+    };
+    match checked {
+        Ok(outcome) => outcome,
         Err(e) => reject_with(
             &doc,
             RejectReason::InternalError {
@@ -1086,6 +1104,24 @@ pub(super) async fn handle_import(
         Ok(h) => h,
         Err(resp) => return resp,
     };
+
+    // `keys/import/0.3` dropped the legacy JWE carrier: a key arrives sealed
+    // (sealed transfer v1, or v2 to the wrapping key's `kemKey`) or in the
+    // clear over an end-to-end channel. The 0.3 schema refuses the member
+    // already; refused here too, so a 0.3 request can never reach the JWE
+    // opener, which stays only while 0.1 and 0.2 are served.
+    if req.private_key_jwe.is_some()
+        && doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "keys/import/0.3 has no `privateKeyJwe` carrier — seal the key to a \
+                         wrapping key (`keys/import-wrapping-key`) and send `privateKeySealed`"
+                    .to_string(),
+            },
+        );
+    }
 
     if req.private_key_multibase.is_some()
         && crate::trust_tasks::transport::current()

@@ -28,7 +28,7 @@ impl VtaClient {
         // Generous: the VTA mints keys, renders the template, builds the webvh
         // log and seals the bundle before it answers.
         const TIMEOUT_SECS: u64 = 60;
-        let uri = ProvisionSpecVersion::CURRENT.request_uri();
+        let uri = ProvisionSpecVersion::for_request(&req).request_uri();
         let body = request_body_for_version(&req, uri).map_err(VtaError::from)?;
         let payload = self.dispatch_trust_task(uri, body, TIMEOUT_SECS).await?;
         serde_json::from_value(payload)

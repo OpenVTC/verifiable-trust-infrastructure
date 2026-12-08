@@ -214,6 +214,7 @@ pub async fn cmd_key_import(
             })?;
             let sealed = seal_private_key(
                 &wrapping_key.wrapping_key,
+                wrapping_key.kem_key.as_deref().map(String::as_str),
                 &key_type,
                 &private_key_multibase,
             )
@@ -273,25 +274,26 @@ fn import_carrier(surface: vta_sdk::client::SurfaceTransport) -> ImportCarrier {
     }
 }
 
-/// Seal a multibase-encoded private key to the VTA's wrapping key — an
-/// Ed25519 `did:key`, sealed to its X25519 counterpart — using HPKE via
-/// `vta_sdk::sealed_transfer`. Returns an armored bundle suitable for the
-/// `private_key_sealed` field of `ImportKeyRequest`.
+/// Seal a multibase-encoded private key to the VTA's wrapping key — under the
+/// post-quantum sealed transfer v2 to its `kemKey` when the VTA gave one
+/// (`keys/import-wrapping-key/0.2`), otherwise to the X25519 counterpart of
+/// its Ed25519 `did:key` — using HPKE via `vta_sdk::sealed_transfer`. Returns
+/// an armored bundle suitable for the `private_key_sealed` field of
+/// `ImportKeyRequest`.
 async fn seal_private_key(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     key_type: &KeyType,
     private_key_multibase: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
     use vta_sdk::sealed_transfer::{
-        AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, SealedPayloadV1,
-        armor, generate_ed25519_keypair, seal_payload,
+        AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
+        SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload_to,
     };
 
-    let vta_pub_bytes = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(
-        &affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)?,
-    )?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key)?;
 
     let (_, key_bytes) = multibase::decode(private_key_multibase)?;
 
@@ -313,7 +315,7 @@ async fn seal_private_key(
     let bundle_id: [u8; 16] = rand::random();
 
     let nonce_store = InMemoryNonceStore::new();
-    let bundle = seal_payload(&vta_pub_bytes, bundle_id, producer, &payload, &nonce_store).await?;
+    let bundle = seal_payload_to(&recipient, bundle_id, producer, &payload, &nonce_store).await?;
     Ok(armor::encode(&bundle))
 }
 

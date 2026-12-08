@@ -710,6 +710,7 @@ async fn sealed_password(
     let key = state.wrapping_cache.generate().await;
     vta_sdk::sealed_transfer::seal_calendar_credential(
         &key.public_did,
+        Some(&key.kem_key),
         endpoint,
         username,
         password,
@@ -2229,7 +2230,7 @@ fn published_calendar() -> String {
 
 async fn sealed_address(state: &AppState, address: &str) -> String {
     let key = state.wrapping_cache.generate().await;
-    vta_sdk::sealed_transfer::seal_calendar_ics_address(&key.public_did, address)
+    vta_sdk::sealed_transfer::seal_calendar_ics_address(&key.public_did, None, address)
         .await
         .unwrap()
 }

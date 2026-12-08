@@ -15,7 +15,7 @@ use super::ask::ProvisionAsk;
 use super::diagnostics::{DiagCheck, DiagStatus};
 use super::event::{AttemptOutcome, VtaEvent};
 use super::intent::{AdminCredentialReply, VtaReply};
-use super::result::{admin_rotation_response_to_reply, decode_nonce_b64url, response_to_result_v2};
+use super::result::{admin_rotation_response_to_reply, response_to_result_v2};
 
 /// Run the REST leg of the AdminOnly auth check.
 ///
@@ -237,16 +237,6 @@ pub(crate) async fn run_rest_attempt_full_setup(
             return AttemptOutcome::PostAuthFailure(format!("VP signing failed: {msg}"));
         }
     };
-    let nonce = match decode_nonce_b64url(&vp.nonce) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = tx.send(VtaEvent::CheckDone(
-                DiagCheck::ProvisionIntegration,
-                DiagStatus::Failed(e.clone()),
-            ));
-            return AttemptOutcome::PostAuthFailure(format!("nonce decode failed: {e}"));
-        }
-    };
 
     // This process signed `vp` moments ago, so its serde rendering *is*
     // the signed bytes. A VP from anywhere else must travel as the raw
@@ -284,7 +274,7 @@ pub(crate) async fn run_rest_attempt_full_setup(
         }
     };
 
-    let result = match response_to_result_v2(&seed, nonce, response) {
+    let result = match response_to_result_v2(&seed, &vp, response) {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();
@@ -448,16 +438,6 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
             return AttemptOutcome::PostAuthFailure(format!("VP signing failed: {msg}"));
         }
     };
-    let nonce = match decode_nonce_b64url(&vp.nonce) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = tx.send(VtaEvent::CheckDone(
-                DiagCheck::ProvisionIntegration,
-                DiagStatus::Failed(e.clone()),
-            ));
-            return AttemptOutcome::PostAuthFailure(format!("nonce decode failed: {e}"));
-        }
-    };
 
     // This process signed `vp` moments ago, so its serde rendering *is*
     // the signed bytes. A VP from anywhere else must travel as the raw
@@ -495,7 +475,7 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
         }
     };
 
-    let reply = match admin_rotation_response_to_reply(&seed, nonce, response) {
+    let reply = match admin_rotation_response_to_reply(&seed, &vp, response) {
         Ok(r) => r,
         Err(e) => {
             let msg = e.to_string();

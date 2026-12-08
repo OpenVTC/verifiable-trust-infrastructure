@@ -11,12 +11,16 @@
 
 use serde_json::Value;
 
+use crate::provision_integration::BootstrapRequest;
 use crate::provision_integration::http::{ProvisionIntegrationResponse, ProvisionSummary};
 use crate::provision_integration::payload::{
     DidKeyMaterial, TemplateBootstrapPayload, TemplateOutput,
 };
 use crate::sealed_transfer::template_bootstrap::{DidKeyMaterialV2, TemplateBootstrapPayloadV2};
-use crate::sealed_transfer::{SealedPayloadV1, armor, open_bundle};
+use crate::sealed_transfer::{
+    OpenedBundle, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError, armor, open_bundle,
+    open_bundle_v2,
+};
 
 use super::error::ProvisionError;
 
@@ -219,10 +223,10 @@ fn webs_keri_cesr<'a>(outputs: &'a [TemplateOutput], did: &str) -> Option<&'a st
 /// for a consumer that simply wants one code path across both.
 pub fn response_to_result_v2(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<ProvisionResultV2, ProvisionError> {
-    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp_nonce, &response)?;
+    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp, &response)?;
 
     let payload = match opened_payload {
         SealedPayloadV1::TemplateBootstrapV2(boxed) => *boxed,
@@ -255,14 +259,36 @@ pub fn response_to_result_v2(
 
 /// Decode the armor, check the bundle id against the VP nonce, and open.
 ///
-/// Shared by both `response_to_result` entry points so the checks that make the
-/// bundle trustworthy — the nonce binding and the digest pin — cannot come to
-/// differ between them.
+/// Shared by every `response_to_result` entry point so the checks that make the
+/// bundle trustworthy — the nonce binding, the digest pin and the suite — cannot
+/// come to differ between them.
 fn open_provision_bundle(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: &ProvisionIntegrationResponse,
 ) -> Result<(String, String, SealedPayloadV1), ProvisionError> {
+    let (expected, opened) = open_provision_armor(seed, vp, response)?;
+    Ok((
+        hex_lower(&opened.bundle_id),
+        expected.unwrap_or_default(),
+        opened.payload,
+    ))
+}
+
+/// Open the bundle in `response` with `seed`, the key `vp` was signed with,
+/// under the suite `vp` asked for.
+///
+/// A VP that carried `kemKey` (`provision/integration/0.4`) asked for the
+/// post-quantum sealed transfer v2, and a v1 bundle is then refused as
+/// [`SealedTransferError::Downgrade`]: whoever relayed the request could have
+/// stripped the key, so only the VP's own proof — which covers `kemKey` — says
+/// what the holder asked for. A VP without one opens v1.
+fn open_provision_armor(
+    seed: &[u8; 32],
+    vp: &BootstrapRequest,
+    response: &ProvisionIntegrationResponse,
+) -> Result<(Option<String>, OpenedBundle), ProvisionError> {
+    let vp_nonce = decode_nonce_b64url(&vp.nonce).map_err(ProvisionError::Armor)?;
     let bundles =
         armor::decode(&response.bundle).map_err(|e| ProvisionError::Armor(e.to_string()))?;
     if bundles.len() != 1 {
@@ -278,20 +304,48 @@ fn open_provision_bundle(
         ));
     }
 
-    let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
+    // Decoded back to hex for the comparison: the pin travels as a multibase
+    // multihash from 0.3 on, but the opener compares the hex it computes.
+    // `None` is a real answer — the member is OPTIONAL, and a holder that does
+    // not pin the bundle out of band sends no digest to check against.
     let expected = response
         .digest_multibase
         .as_deref()
         .map(crate::sealed_transfer::multibase_digest_to_hex)
         .transpose()
         .map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    let opened = open_bundle(&x_secret, bundle, expected.as_deref())?;
 
-    Ok((
-        hex_lower(&opened.bundle_id),
-        expected.unwrap_or_default(),
-        opened.payload,
-    ))
+    let opened = match &vp.kem_key {
+        Some(sent) => {
+            let (sk, pk) = crate::sealed_transfer::derive_xwing_keypair(seed);
+            if pk.to_wire() != *sent {
+                return Err(ProvisionError::Armor(
+                    "the VP's kemKey is not the one this seed derives — the bundle cannot be \
+                     opened with this key"
+                        .into(),
+                ));
+            }
+            open_bundle_v2(
+                &sk,
+                bundle,
+                expected.as_deref(),
+                PinnedOnlyPolicy::RequireOobDigest,
+            )
+            .map_err(|e| match e {
+                SealedTransferError::Downgrade { got, .. } => ProvisionError::Armor(format!(
+                    "the request asked for a post-quantum (version 2) bundle and the VTA's \
+                     reply holds a version {got} one; refused, since a relay could have \
+                     stripped the request's kemKey"
+                )),
+                other => ProvisionError::Open(other),
+            })?
+        }
+        None => {
+            let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
+            open_bundle(&x_secret, bundle, expected.as_deref())?
+        }
+    };
+    Ok((expected, opened))
 }
 
 /// Translate a [`ProvisionIntegrationResponse`] (from either DIDComm or
@@ -304,10 +358,10 @@ fn open_provision_bundle(
 /// across them.
 pub fn response_to_result(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<ProvisionResult, ProvisionError> {
-    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp_nonce, &response)?;
+    let (bundle_id_hex, digest, opened_payload) = open_provision_bundle(seed, vp, &response)?;
 
     let payload = match opened_payload {
         SealedPayloadV1::TemplateBootstrap(boxed) => *boxed,
@@ -338,36 +392,10 @@ pub fn response_to_result(
 /// admin DID + its private key for the long-term credential.
 pub fn admin_rotation_response_to_reply(
     seed: &[u8; 32],
-    vp_nonce: [u8; 16],
+    vp: &BootstrapRequest,
     response: ProvisionIntegrationResponse,
 ) -> Result<super::intent::AdminCredentialReply, ProvisionError> {
-    let bundles =
-        armor::decode(&response.bundle).map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    if bundles.len() != 1 {
-        return Err(ProvisionError::Armor(format!(
-            "expected exactly one armored bundle, found {}",
-            bundles.len()
-        )));
-    }
-    let bundle = &bundles[0];
-    if bundle.bundle_id != vp_nonce {
-        return Err(ProvisionError::Armor(
-            "returned bundle_id does not match the VP nonce".into(),
-        ));
-    }
-
-    let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
-    // Decoded back to hex for the comparison: the pin travels as a multibase
-    // multihash from 0.3 on, but `open_bundle` compares the hex it computes.
-    // `None` is a real answer — the member is OPTIONAL, and a holder that does
-    // not pin the bundle out of band sends no digest to check against.
-    let expected = response
-        .digest_multibase
-        .as_deref()
-        .map(crate::sealed_transfer::multibase_digest_to_hex)
-        .transpose()
-        .map_err(|e| ProvisionError::Armor(e.to_string()))?;
-    let opened = open_bundle(&x_secret, bundle, expected.as_deref())?;
+    let (_, opened) = open_provision_armor(seed, vp, &response)?;
 
     let payload = match opened.payload {
         SealedPayloadV1::AdminRotation(boxed) => *boxed,
