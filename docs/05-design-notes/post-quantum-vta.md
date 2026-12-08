@@ -883,7 +883,13 @@ interleaved because D4 pulls them forward.
      refusal over an initialized VTA (#3078), always encrypted (#3084), the
      automatic seed move (D7, #3085).
 3. Outbound TLS profiles (§5.5). (The TEE items of §5.6 are deferred, D10.)
+   *Built:* `X25519MLKEM768` first in the process-default provider and
+   rustls's `prefer-post-quantum` for the AWS SDK (#3057, #3061); the inbound
+   proxy guidance (`docs/04-reference/inbound-tls.md`). The strict profile
+   waits on the AWS SDK's custom-provider hook (§5.5).
    - 3a. Process memory hardening (§5.8.6) — small, independent, first.
+     *Built:* no core dumps, no same-user debugger attach
+     (`vti_common::process_hardening`, #3037).
    - 3b. Secret types by construction and the extended census (§5.8.5).
      *Built:* the census covers `Clone` and `Serialize` (#3147), as
      shrink-only baselines (96 and 90 fields) since most of today's cases are
@@ -907,12 +913,10 @@ interleaved because D4 pulls them forward.
    *Built:* the SDK suite, request key binding and downgrade refusal (#3090);
    `pnm`/`cnm`/`vta bootstrap request` ask for v2, producers seal what the
    request names, `--classical` for the TEE mnemonic export (#3092).
-   *Waiting on the specification* (dtgwg-trust-tasks-tf): the Trust Tasks that
-   name a sealed-transfer recipient as a `did:key` (`provision/integration`,
-   `keys/import-wrapping-key`, `external/*`, `vault/*`, calendar connectors,
-   `vtc/storage/credentials/set`, `vta/attestation/mnemonic-export`) need a
-   field for the v2 key; and `keys/import/0.1` still defines `privateKeyJwe`,
-   so the legacy JWE opener (§5.4) goes only with a version that drops it.
+   The specification work this step waited on has landed (tf#1518, tf#1519).
+   `vault/*` rides DIDComm authcrypt and seals nothing to a wrapping key;
+   calendar connectors and external secrets seal to the import wrapping key and
+   so take v2 from `keys/import-wrapping-key/0.2`.
 5. HS384 session tokens (§5.2) with the single session-key object (§5.8.4).
    *Built:* HS384 with the EdDSA upgrade window (#3041); the specification
    (`06-sessions-auth.md`) names no token algorithm, so nothing to change

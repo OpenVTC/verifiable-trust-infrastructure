@@ -80,6 +80,7 @@ VTA via the `vtc-host` DID template.
 | A community's received notifications and relay decisions | [Community notifications](03-vtc/notifications.md) |
 | Look up a BIP-32 path | [BIP-32 paths](04-reference/bip32-paths.md) |
 | Point Kubernetes liveness / readiness probes at a VTA or VTC | [Health probes](04-reference/health-probes.md) |
+| Configure the TLS terminator in front of a VTA or VTC for post-quantum key exchange (TLS 1.3, `X25519MLKEM768` first) | [Inbound TLS](04-reference/inbound-tls.md) |
 | See or configure what a passkey's attestation records (FIDO metadata, trusted roots), or require attested / certified passkeys per role | [Passkey attestation](04-reference/passkey-attestation.md) |
 | Read the threat model | [Security model](01-concepts/security-model.md) |
 
@@ -290,6 +291,7 @@ How to operate and integrate against a VTC.
 
 - **[BIP-32 paths](04-reference/bip32-paths.md)** — the VTA's
   hierarchical-key derivation specification.
+- **[Inbound TLS](04-reference/inbound-tls.md)** — the services do not terminate TLS; configure the proxy or load balancer in front of them for TLS 1.3 with `X25519MLKEM768` first, on every hop you control, and check it with `openssl s_client`.
 - **[Health probes](04-reference/health-probes.md)** — `/livez`,
   `/readyz` and `/health` on the VTA and VTC: what each checks and the
   Kubernetes probe settings.
