@@ -489,7 +489,9 @@ fn log_entry_capable_signing(preference: &[KeyType]) -> Result<Vec<KeyType>, App
 /// The `publicKeyMultibase` of the X-Wing key-agreement key a DID publishes
 /// beside its X25519 one (`keys/_shared/0.2` CONVENTIONS §7.1), derived from
 /// that key's secret as its holder derives the X-Wing secret to open with.
-fn xwing_key_agreement_multibase(ka_secret: &Secret) -> Result<String, AppError> {
+pub(in crate::operations::did_webvh) fn xwing_key_agreement_multibase(
+    ka_secret: &Secret,
+) -> Result<String, AppError> {
     let bytes: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
         ka_secret
             .get_private_bytes()

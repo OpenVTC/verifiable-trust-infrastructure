@@ -41,6 +41,7 @@ mod rotate;
 mod scid_alias;
 mod state;
 mod validate;
+mod xwing;
 
 pub use errors::{DID_NOT_REACHABLE, UpdateDidWebvhError};
 pub use options::{RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult};
@@ -2605,6 +2606,164 @@ mod pre_rotation_e2e_tests {
     /// - a non-exportable key's replacement is non-exportable;
     /// - pre-rotation is honoured and advanced (VTI-KEY-043), and the chain
     ///   validates (VTI-KEY-041) with the SCID unchanged (VTI-KEY-040).
+    /// keys/_shared/0.2 CONVENTIONS §7, on a real DID: an update may publish an
+    /// X-Wing key-agreement method only as the key its X25519 key-agreement
+    /// secret derives, and a rotation republishes it from the new secret, so a
+    /// bundle sealed v2 to the published key opens with the rotated key.
+    #[tokio::test]
+    async fn xwing_method_tracks_the_x25519_key_agreement_key_through_rotation() {
+        use vta_sdk::keys::{KeyRecord, KeyType};
+        use vta_sdk::sealed_transfer::xwing_vm::{
+            XWING_KEY_AGREEMENT_TYPE, encode_public_key_multibase,
+        };
+
+        let ctx_id = "ctx-rotate-xwing";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
+        let base = crate::contexts::get_context(&ts.contexts_ks, ctx_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .base_path;
+
+        async fn head(ts: &TestStore, did: &str) -> serde_json::Value {
+            let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+                .await
+                .unwrap()
+                .unwrap();
+            let state = state_from_jsonl(&log).unwrap();
+            didwebvh_rs::log_entry::LogEntryMethods::get_did_document(
+                &state.log_entries().last().unwrap().log_entry,
+            )
+            .unwrap()
+        }
+        // The X25519 key-agreement key's secret, as the VTA holds it now.
+        let ka_id = format!("{did}#key-1");
+        async fn ka_bytes(
+            ts: &TestStore,
+            engine: &crate::keys::engine::KeyEngine,
+            base: &str,
+            id: &str,
+        ) -> [u8; 32] {
+            let record: KeyRecord = ts
+                .keys_ks
+                .get(crate::keys::store_key(id))
+                .await
+                .unwrap()
+                .expect("the key-agreement record");
+            assert_eq!(record.key_type, KeyType::X25519);
+            let secret = crate::keys::custody::derive_secret_in_base(
+                &ts.keys_ks,
+                engine,
+                record.seed_id,
+                base,
+                &record.derivation_path,
+                &KeyType::X25519,
+            )
+            .await
+            .unwrap();
+            secret.get_private_bytes().try_into().unwrap()
+        }
+        let with_xwing = |mut doc: serde_json::Value, mb: &str| {
+            doc["verificationMethod"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": format!("{did}#key-xwing"),
+                    "type": XWING_KEY_AGREEMENT_TYPE,
+                    "controller": did,
+                    "publicKeyMultibase": mb,
+                }));
+            doc["keyAgreement"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(format!("{did}#key-xwing")));
+            doc
+        };
+
+        // An X-Wing key the secret does not derive is refused.
+        let (_, foreign) =
+            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[0x42; 32]);
+        sleep(VERSION_TIME_GAP).await;
+        let err = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_xwing(
+                    head(&ts, &did).await,
+                    &encode_public_key_multibase(&foreign),
+                )),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect_err("an X-Wing key the X25519 secret does not derive");
+        assert!(
+            matches!(err, UpdateDidWebvhError::InvalidDocument(_)),
+            "{err:?}"
+        );
+
+        // The derived one is published.
+        let before = ka_bytes(&ts, &seed_store, &base, &ka_id).await;
+        let (_, derived) =
+            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&before);
+        update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_xwing(
+                    head(&ts, &did).await,
+                    &encode_public_key_multibase(&derived),
+                )),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("the derived X-Wing key is published");
+
+        // Rotate: the X25519 key changes, and the X-Wing key follows it.
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            None,
+            None,
+            "test",
+        )
+        .await
+        .expect("rotate");
+        let after = ka_bytes(&ts, &seed_store, &base, &ka_id).await;
+        assert_ne!(before, after, "the rotation replaced the X25519 key");
+        let doc = head(&ts, &did).await;
+        let (_, published) = vta_sdk::sealed_transfer::xwing_vm::find_xwing_key_agreement(&doc)
+            .unwrap()
+            .expect("still published");
+        let (sk, expected) =
+            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&after);
+        assert_eq!(published, expected, "derived from the new X25519 secret");
+        assert_ne!(published, derived, "not the stale key");
+        let sealed =
+            vta_sdk::sealed_transfer::hpke::seal_v2(&published, b"credential", b"aad").unwrap();
+        assert_eq!(
+            vta_sdk::sealed_transfer::hpke::open_v2(&sk, &sealed, b"aad").unwrap(),
+            b"credential"
+        );
+        assert_chain_validates(&ts, &did).await;
+    }
+
     #[tokio::test]
     async fn vti_key_012_rotation_keeps_algorithms_ids_relationships_and_records() {
         use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType};

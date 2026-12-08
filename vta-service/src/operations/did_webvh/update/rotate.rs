@@ -84,7 +84,7 @@ use crate::webvh_store;
 /// The relationships a verification method can be referenced from, or
 /// embedded in. All five of DID Core's — a rotation that skips one leaves it
 /// naming a key the document no longer publishes.
-const RELATIONSHIPS: [&str; 5] = [
+pub(super) const RELATIONSHIPS: [&str; 5] = [
     "authentication",
     "assertionMethod",
     "keyAgreement",
@@ -222,6 +222,34 @@ pub async fn rotate_did_webvh_keys(
              it can rotate",
             record.did
         )));
+    }
+
+    // 3a. An X-Wing key-agreement method has no key of its own: it is derived
+    //     from the X25519 key-agreement secret just replaced, so it is
+    //     re-derived from the new one here, or the document would go on
+    //     publishing a key nobody can open (keys/_shared/0.2 CONVENTIONS §7).
+    if super::xwing::publishes_xwing(&new_doc) {
+        let mut rotated_ka = Vec::new();
+        for r in rotated.iter().filter(|r| r.key_type == KeyType::X25519) {
+            let secret = crate::keys::custody::derive_secret_in_base(
+                deps.keys_ks,
+                engine,
+                Some(seed_id),
+                &context.base_path,
+                &r.path,
+                &r.key_type,
+            )
+            .await
+            .map_err(|e| match e {
+                AppError::Forbidden(m) => UpdateDidWebvhError::Forbidden(m),
+                e => UpdateDidWebvhError::Persistence(format!(
+                    "derive the rotated key-agreement key `{}`: {e}",
+                    r.vm_id
+                )),
+            })?;
+            rotated_ka.push((r.vm_id.clone(), secret));
+        }
+        super::xwing::rederive_after_rotation(&mut new_doc, &record.did, &rotated_ka)?;
     }
 
     // 4. Stage the new keys' paths durably, inert, before anything is published.
