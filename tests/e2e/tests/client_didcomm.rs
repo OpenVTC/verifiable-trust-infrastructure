@@ -398,12 +398,12 @@ async fn rename_key_via_didcomm() {
 
 /// `import_key` is twinless — #861 left it on the legacy `rpc` path, so the
 /// mock still matches the `key-management/1.0` message type.
-/// A sealed carrier rides canonical `keys/import/0.1`, so it reaches TSP as
+/// A sealed carrier rides canonical `keys/import/0.3`, so it reaches TSP as
 /// well as DIDComm. The multibase test below pins the other half of the fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_3) {
             let p = &body["payload"];
             assert_eq!(p["keyType"], "ed25519", "{body}");
             assert!(p["privateKeySealed"].is_string(), "{body}");
@@ -411,7 +411,7 @@ async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
                 p.get("privateKeyMultibase").is_none_or(Value::is_null),
                 "the cleartext carrier must never ride the canonical task: {body}"
             );
-            tt_ok(trust_tasks::TASK_KEYS_IMPORT_0_2, key_envelope("imported"))
+            tt_ok(trust_tasks::TASK_KEYS_IMPORT_0_3, key_envelope("imported"))
         } else {
             no_handler()
         }
@@ -441,13 +441,13 @@ async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multibase_import_key_via_didcomm_uses_the_canonical_task() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_3) {
             assert_eq!(
                 body["payload"]["privateKeyMultibase"], "zSeed",
                 "the cleartext carrier must reach the canonical task: {body}"
             );
             tt_ok(
-                trust_tasks::TASK_KEYS_IMPORT_0_2,
+                trust_tasks::TASK_KEYS_IMPORT_0_3,
                 imported_key_envelope("imported"),
             )
         } else {

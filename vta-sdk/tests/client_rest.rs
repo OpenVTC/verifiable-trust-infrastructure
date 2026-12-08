@@ -675,6 +675,71 @@ async fn import_key_posts() {
     assert_eq!(resp.origin, KeyOrigin::Imported);
 }
 
+/// A request without a JWE asks `keys/import/0.3`; a VTA that does not serve
+/// 0.3 refuses it before doing anything, and the same request is asked at 0.2.
+#[tokio::test]
+async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.3", 1).await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: Some("armored".into()),
+        private_key_jwe: None,
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["privateKeySealed"], "armored");
+}
+
+/// `keys/import/0.3` has no JWE carrier, so a JWE request goes at 0.2 only.
+#[tokio::test]
+async fn a_jwe_import_goes_at_0_2_only() {
+    let server = MockServer::start().await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: None,
+        private_key_jwe: Some("a.b.c.d.e".into()),
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
+}
+
 // ── Seeds ───────────────────────────────────────────────────────────
 
 #[tokio::test]
