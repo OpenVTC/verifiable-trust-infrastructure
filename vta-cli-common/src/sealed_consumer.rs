@@ -176,8 +176,8 @@ pub fn create_bootstrap_request(
 
 /// [`create_bootstrap_request`] as a version 1 (X25519-only) request, for a
 /// producer that takes only a `did:key` and a nonce and so cannot seal v2 —
-/// today the TEE mnemonic export (`vta/attestation/mnemonic-export/1.1`),
-/// until its task carries the v2 key.
+/// such as a VTA that serves only `vta/attestation/mnemonic-export/1.1`
+/// (1.2 carries the v2 key).
 pub fn create_bootstrap_request_classical(
     config_dir: &Path,
     label: Option<String>,

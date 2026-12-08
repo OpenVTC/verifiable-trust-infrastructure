@@ -46,7 +46,9 @@ use vti_specs::vtc::storage::configs::{
     create::v0_3 as create, get::v0_2 as get, list::v0_2 as list, probe::v0_1 as probe,
     retire::v0_3 as retire, update::v0_3 as update,
 };
-use vti_specs::vtc::storage::credentials::recipient::v0_1 as recipient;
+// 0.2 is 0.1 plus `kemKey` in the answer; both are served (`recipient_v0_1`).
+use vti_specs::vtc::storage::credentials::recipient::v0_1 as recipient_v0_1;
+use vti_specs::vtc::storage::credentials::recipient::v0_2 as recipient;
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
 use super::helpers::{
@@ -77,7 +79,10 @@ pub(crate) const ASSIGN_TYPE: &str = <assign::Payload as Payload>::TYPE_URI;
 pub(crate) const MIGRATE_TYPE: &str = <migrate::Payload as Payload>::TYPE_URI;
 pub(crate) const CREDENTIALS_SET_TYPE: &str = <set::Payload as Payload>::TYPE_URI;
 #[cfg(test)]
-pub(crate) const CREDENTIALS_RECIPIENT_TYPE: &str = <recipient::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // 0.1, superseded by 0.2, still served
+pub(crate) const CREDENTIALS_RECIPIENT_TYPE: &str = <recipient_v0_1::Payload as Payload>::TYPE_URI;
+#[cfg(test)]
+pub(crate) const CREDENTIALS_RECIPIENT_0_2_TYPE: &str = <recipient::Payload as Payload>::TYPE_URI;
 /// How long `credentials/recipient` waits on its own DID's resolution before
 /// answering from its own record (item 3).
 const OWN_DID_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -99,6 +104,10 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, update::Payload => |state, ctx, doc| handle_update(state, ctx, doc));
     let routes =
         on!(routes, set::Payload => |state, ctx, doc| handle_credentials_set(state, ctx, doc));
+    #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+    let routes = on!(routes, recipient_v0_1::Payload => |state, ctx, doc| {
+        handle_credentials_recipient(state, ctx, doc)
+    });
     let routes = on!(routes, recipient::Payload => |state, ctx, doc| {
         handle_credentials_recipient(state, ctx, doc)
     });
@@ -755,7 +764,7 @@ fn open_sealed(
         })
 }
 
-/// `vtc/storage/credentials/recipient/0.1`: the key a `credentials/set` block is sealed
+/// `vtc/storage/credentials/recipient/0.1` and `0.2`: the key a `credentials/set` block is sealed
 /// to — the Ed25519 key whose X25519 derivation [`crate::rooms::storage_credentials`]
 /// opens with, as its `did:key`, and the verification method publishing it (item 2).
 /// A client that cannot resolve and verify this community's DID — the console in a
@@ -829,12 +838,20 @@ async fn handle_credentials_recipient(
         }
     }
 
-    let body = json!({
+    let mut body = json!({
         "communityDid": did,
         "verificationMethod": method,
         "recipientKey": format!("did:key:{}", vta_sdk::did_key::ed25519_multibase_pubkey(&key)),
     });
-    respond::<recipient::Response>(&doc, body)
+    // 0.2: the X-Wing key a producer seals the post-quantum v2 to, derived from
+    // the same signing key, so it is published under the same check (item 3).
+    // 0.1's answer is closed, so it is left out there.
+    if doc.type_uri.to_string() == <recipient::Payload as Payload>::TYPE_URI {
+        body["kemKey"] = json!(sealed.kem_key().to_wire());
+        return respond::<recipient::Response>(&doc, body);
+    }
+    #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+    respond::<recipient_v0_1::Response>(&doc, body)
 }
 
 /// A verification-method id made absolute under `did`.
