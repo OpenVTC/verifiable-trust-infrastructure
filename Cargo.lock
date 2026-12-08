@@ -9009,6 +9009,7 @@ dependencies = [
  "affinidi-messaging-core",
  "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
+ "affinidi-rate-limit",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
  "anyhow",
@@ -12948,6 +12949,7 @@ name = "vti-voting-service"
 version = "0.1.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-rate-limit",
  "anyhow",
  "async-trait",
  "axum",

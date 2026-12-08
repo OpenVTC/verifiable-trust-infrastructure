@@ -44,6 +44,7 @@
 //! two cannot disagree about what is safe to serve.
 
 pub mod creation;
+pub mod limits;
 pub mod mirror;
 
 /// Room files: `rooms/blobs/*`, `rooms/records/put` 0.2 and `rooms/info`.
@@ -904,16 +905,30 @@ fn refusal_reason(refusal: RegistrationRefused) -> vti_rooms_host::RegisterRefus
     }
 }
 
-/// Build the router. Separated from `main` so tests can drive it without a socket.
+/// Build the router, with no rate limit: for tests and in-process drivers that have no
+/// socket. A served host uses [`serving_router`], which holds the door to its
+/// [`limits::HttpLimits`].
 pub fn router(state: Arc<HostState>) -> Router {
+    routes(state, None)
+}
+
+/// `POST /trust-tasks` behind `limits` when given, and `/health`, which is never limited.
+fn routes(state: Arc<HostState>, limits: Option<&limits::HttpLimits>) -> Router {
+    let door = match limits {
+        Some(limits) => post(trust_task).layer(axum::middleware::from_fn_with_state(
+            limits::DoorLimiters::new(limits),
+            limits::limit,
+        )),
+        None => post(trust_task),
+    };
     Router::new()
-        .route("/trust-tasks", post(trust_task))
+        .route("/trust-tasks", door)
         .route("/health", axum::routing::get(|| async { "ok" }))
         .with_state(state)
 }
 
-/// The HTTP surface a host actually serves: [`router_with_origins`], built only once this
-/// host's DID — when it has one — is bound ([`HostState::set_host_did`]).
+/// The HTTP surface a host actually serves: [`router`] with its CORS origins and its rate
+/// limits, built only once this host's DID — when it has one — is bound ([`HostState::set_host_did`]).
 ///
 /// Binding here rather than leaving it to whichever carrier happens to start first is what
 /// closes the window in which a listener answered before the host knew who it was. A host
@@ -926,15 +941,19 @@ pub fn router(state: Arc<HostState>) -> Router {
 /// `host_did` is `None` only for a host with no identity from any source — the plain HTTP
 /// mode, where there is no DID to compare against (see [`HostState::host_did`]). A DID that
 /// conflicts with one already bound is refused rather than served under.
+///
+/// `POST /trust-tasks` is held to `limits` ([`limits`]), charged per client address, so the
+/// router must be served with `into_make_service_with_connect_info`.
 pub fn serving_router(
     state: Arc<HostState>,
     allowed_origins: &[String],
     host_did: Option<&str>,
+    limits: &limits::HttpLimits,
 ) -> Result<Router, AppError> {
     if let Some(did) = host_did {
         state.set_host_did(did)?;
     }
-    Ok(router_with_origins(state, allowed_origins))
+    Ok(with_cors(routes(state, Some(limits)), allowed_origins))
 }
 
 /// [`router`], reachable from a browser at the named origins.
@@ -954,8 +973,13 @@ pub fn serving_router(
 /// Note this changes nothing about **authorization**. A browser reaching this host is still
 /// a request carrying a proof and a chain, refused exactly as any other would be. CORS
 /// decides who may ask, never what the answer is.
+///
+/// Unlimited, as [`router`] is: a served host uses [`serving_router`].
 pub fn router_with_origins(state: Arc<HostState>, allowed_origins: &[String]) -> Router {
-    let router = router(state);
+    with_cors(router(state), allowed_origins)
+}
+
+fn with_cors(router: Router, allowed_origins: &[String]) -> Router {
     match cors_layer(allowed_origins) {
         Some(layer) => router.layer(layer),
         None => router,
@@ -2252,6 +2276,140 @@ mod tests {
         }
     }
 
+    /// [`serving_router`] with the default limits, as a socket serves it: every request
+    /// carries a peer address.
+    fn served(st: Arc<HostState>, host_did: Option<&str>) -> Result<Router, AppError> {
+        serving_router(st, &[], host_did, &limits::HttpLimits::default()).map(|router| {
+            router.layer(axum::middleware::from_fn(
+                vti_common::rate_limit::insert_default_connect_info_if_missing,
+            ))
+        })
+    }
+
+    /// Limits small enough to reach in a test: three requests per address, then one a
+    /// minute, under a door-wide burst of `total_burst`.
+    fn tight(total_burst: u32) -> limits::HttpLimits {
+        use std::num::{NonZeroU32, NonZeroU64};
+        limits::HttpLimits {
+            address_burst: NonZeroU32::new(3).unwrap(),
+            address_interval_ms: NonZeroU64::new(60_000).unwrap(),
+            total: vti_trust_task_server::http::RequestLimit {
+                per_sec: NonZeroU32::new(1).unwrap(),
+                burst: NonZeroU32::new(total_burst).unwrap(),
+            },
+        }
+    }
+
+    /// `POST /trust-tasks` from `peer`, with a body the host refuses cheaply.
+    async fn knock(app: &Router, peer: Option<&str>) -> axum::response::Response {
+        let mut request = Request::post("/trust-tasks")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        }
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    /// An address within its burst reaches the host; past it, `429` with `Retry-After` in
+    /// the workspace's rate-limit shape, before anything is dispatched. Another address
+    /// keeps its own budget, and an IPv6 client is charged as its `/64`.
+    #[tokio::test]
+    async fn the_served_door_limits_each_address_on_its_own() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &tight(1_000)).expect("serve");
+        let passed = |status: StatusCode| {
+            status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE
+        };
+
+        for _ in 0..3 {
+            let status = knock(&app, Some("192.0.2.1:4000")).await.status();
+            assert!(passed(status), "within the burst: {status}");
+        }
+        let refused = knock(&app, Some("192.0.2.1:4001")).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["x-rate-limit-source"], "room-host");
+        let retry_after: u64 = refused.headers()[axum::http::header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after), "{retry_after}");
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "rate_limited", "{body}");
+        assert_eq!(body["limiter"], "address", "{body}");
+
+        // Another client is untouched by the first one's flood.
+        for _ in 0..3 {
+            let status = knock(&app, Some("198.51.100.7:4000")).await.status();
+            assert!(passed(status), "another address: {status}");
+        }
+        assert_eq!(
+            knock(&app, Some("198.51.100.7:4000")).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Rotating through one IPv6 /64 buys no fresh budget.
+        for host in 1..=3 {
+            let peer = format!("[2001:db8:1:2::{host}]:4000");
+            assert!(passed(knock(&app, Some(&peer)).await.status()));
+        }
+        assert_eq!(
+            knock(&app, Some("[2001:db8:1:2::ffff]:4000"))
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // `/health` is never limited.
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    /// Across every client the door holds the backstop's burst, refused as the framework's
+    /// retryable `unavailable`.
+    #[tokio::test]
+    async fn the_served_door_holds_every_client_together_to_the_backstop() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &tight(2)).expect("serve");
+        for peer in ["192.0.2.1:1", "192.0.2.2:1"] {
+            let status = knock(&app, Some(peer)).await.status();
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{peer}");
+            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS, "{peer}");
+        }
+        let refused = knock(&app, Some("192.0.2.3:1")).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            refused
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER)
+        );
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+    }
+
+    /// A request with no peer address cannot be charged to anyone, so the served door
+    /// refuses it.
+    #[tokio::test]
+    async fn the_served_door_refuses_a_request_with_no_peer_address() {
+        let (_d, st) = state();
+        let app = serving_router(st, &[], None, &limits::HttpLimits::default()).expect("serve");
+        assert_eq!(knock(&app, None).await.status(), StatusCode::FORBIDDEN);
+    }
+
     /// An HTTP-only host that has an identity — from `--vta-did`, say, with no mediator —
     /// holds a document to it (framework SPEC §7.2 item 5): one addressed to another DID is
     /// refused `wrongRecipient`, which is the replay a hostile host forwarding a signed
@@ -2259,7 +2417,7 @@ mod tests {
     #[tokio::test]
     async fn an_http_only_host_with_an_identity_refuses_a_document_for_another_did() {
         let (_d, st) = state();
-        let app = serving_router(st, &[], Some("did:key:zHost")).expect("serve as zHost");
+        let app = served(st, Some("did:key:zHost")).expect("serve as zHost");
         let f = RoomFixture::new(Visibility::Open).await;
         register(&app, &f).await;
 
@@ -2283,7 +2441,7 @@ mod tests {
     async fn the_host_did_is_bound_before_the_http_surface_serves() {
         let (_d, st) = state();
         assert_eq!(st.host_did(), None);
-        let app = serving_router(st.clone(), &[], Some("did:key:zHost")).expect("serve");
+        let app = served(st.clone(), Some("did:key:zHost")).expect("serve");
         assert_eq!(
             st.host_did(),
             Some("did:key:zHost"),
@@ -2301,7 +2459,7 @@ mod tests {
 
         // And a carrier that later binds a different identity is refused, not swapped in.
         assert!(st.set_host_did("did:key:zImpostor").is_err());
-        assert!(serving_router(st.clone(), &[], Some("did:key:zImpostor")).is_err());
+        assert!(served(st.clone(), Some("did:key:zImpostor")).is_err());
         assert_eq!(st.host_did(), Some("did:key:zHost"));
     }
 

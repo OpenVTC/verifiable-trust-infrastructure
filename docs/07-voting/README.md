@@ -106,6 +106,12 @@ mediator_did = "did:webvh:Qm…:mediator.example"
 allowed        = ["did:webvh:Qm…:vtc.example.org"]
 # allow_any    = true             # an open box: any community's elections (never with allowed)
 # max_unfinished = 20             # default
+
+# [rate_limits]                   # POST /trust-tasks; these are the defaults
+# address_burst = 120             # per client address: back to back,
+# address_interval_ms = 250       #   then one per interval
+# total_per_sec = 200             # every client together: the flood backstop
+# total_burst = 400
 ```
 
 | Key | Meaning |
@@ -116,6 +122,7 @@ allowed        = ["did:webvh:Qm…:vtc.example.org"]
 | `resolver_url` | Optional DID resolver sidecar. |
 | `[secrets]` | The identity's keys, with the same backends as the VTA and VTC. |
 | `[identity]` | The provisioned DID and its mediator. Without it the service runs as a test `did:key` over HTTPS only, which no community can reach. |
+| `[rate_limits]` | How many requests the HTTPS door takes, refused before the body is read. Per client address a burst of `address_burst`, then one every `address_interval_ms` (the VTC's per-address ceiling on its own door), refused `429` with `Retry-After`; then across every client `total_per_sec`, bursts of `total_burst`, refused as the retryable `unavailable`. Each is at least 1. The client is the TCP peer (an IPv6 client's `/64`): the service reads no `X-Forwarded-For`, so behind the TLS proxy every voter shares the proxy's budget. Raise `address_burst` and lower `address_interval_ms` for a large election behind one proxy, or limit per client at the proxy. The health reads are not limited. |
 | `[communities]` | Whose elections it registers: the community DIDs in `allowed`, or any with `allow_any = true`. **Without it, none**: a box anyone can register with is a store anyone can fill. `max_unfinished` bounds each community's elections not yet tallied or cancelled; a registration past it is answered `unavailable`, and the VTC delivers it again until one finishes. |
 
 Every key is checked: an unknown one is a load error, never a silently ignored setting.

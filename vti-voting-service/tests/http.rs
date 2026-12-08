@@ -20,9 +20,22 @@ use vti_voting::{
     voter::Voter,
 };
 use vti_voting_service::{
-    AppState, boxes::Boxes, config::CommunitiesConfig, identity::Identity, journal::FileJournal,
+    AppState,
+    boxes::Boxes,
+    config::{CommunitiesConfig, RateLimitsConfig},
+    identity::Identity,
+    journal::FileJournal,
     router,
 };
+
+/// A request as the server sees it: from `peer`, as `into_make_service_with_connect_info`
+/// records it.
+fn from_peer<B>(mut request: Request<B>, peer: &str) -> Request<B> {
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        peer.parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    request
+}
 
 fn state(dir: &std::path::Path) -> Arc<AppState> {
     state_serving(dir, CommunitiesConfig::any())
@@ -418,13 +431,14 @@ async fn vti_vot_025_a_credential_roll_is_registered_and_shown_at_0_4_only() {
 }
 
 async fn send(state: &Arc<AppState>, doc: Value) -> (StatusCode, Value) {
-    let res = router(state.clone())
-        .oneshot(
+    let res = router(state.clone(), &RateLimitsConfig::default())
+        .oneshot(from_peer(
             Request::post("/trust-tasks")
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&doc).unwrap()))
                 .unwrap(),
-        )
+            "192.0.2.1:4000",
+        ))
         .await
         .unwrap();
     let status = res.status();
@@ -883,7 +897,7 @@ async fn a_request_names_its_recipient_and_a_cast_its_did_key() {
 }
 
 async fn get(state: &Arc<AppState>, path: &str) -> (StatusCode, Value) {
-    let res = router(state.clone())
+    let res = router(state.clone(), &RateLimitsConfig::default())
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -1255,4 +1269,141 @@ fn election_of(community: &str, manifest: &serde_json::Value, digest: &[u8; 32])
         *digest,
     )
     .unwrap()
+}
+
+/// Limits small enough to reach in a test: three requests per address, then one a minute.
+fn tight(total_burst: u32) -> RateLimitsConfig {
+    use std::num::{NonZeroU32, NonZeroU64};
+    RateLimitsConfig {
+        address_burst: NonZeroU32::new(3).unwrap(),
+        address_interval_ms: NonZeroU64::new(60_000).unwrap(),
+        total_per_sec: NonZeroU32::new(1).unwrap(),
+        total_burst: NonZeroU32::new(total_burst).unwrap(),
+    }
+}
+
+/// `POST /trust-tasks` from `peer` on `app`, with a body the spine refuses cheaply.
+async fn knock(app: &axum::Router, peer: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(from_peer(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+            peer,
+        ))
+        .await
+        .unwrap()
+}
+
+/// An address within its burst reaches the spine; past it, `429` with `Retry-After` in the
+/// workspace's rate-limit shape, before the spine runs. Another address keeps its own budget,
+/// and an IPv6 client is charged as its `/64`.
+#[tokio::test]
+async fn the_cast_door_limits_each_address_on_its_own() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let app = router(state(&dir), &tight(1_000));
+
+    for _ in 0..3 {
+        // The spine's own refusal of `{}`: the request got through.
+        assert_eq!(
+            knock(&app, "192.0.2.1:4000").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let refused = knock(&app, "192.0.2.1:4001").await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        refused.headers()["x-rate-limit-source"],
+        "vti-voting-service"
+    );
+    let retry_after: u64 = refused.headers()[axum::http::header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let body: Value =
+        serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["error"], "rate_limited", "{body}");
+    assert_eq!(body["limiter"], "address", "{body}");
+
+    // Another client is untouched by the first one's flood.
+    for _ in 0..3 {
+        assert_eq!(
+            knock(&app, "198.51.100.7:4000").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, "198.51.100.7:4000").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Rotating through one IPv6 /64 buys no fresh budget.
+    for host in 1..=3 {
+        assert_eq!(
+            knock(&app, &format!("[2001:db8:1:2::{host}]:4000"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock(&app, "[2001:db8:1:2::ffff]:4000").await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // The health reads are never limited.
+    let health = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Across every client the door holds the backstop's burst, refused as the framework's
+/// retryable `unavailable`.
+#[tokio::test]
+async fn the_cast_door_holds_every_client_together_to_the_backstop() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let app = router(state(&dir), &tight(2));
+    assert_eq!(
+        knock(&app, "192.0.2.1:1").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        knock(&app, "192.0.2.2:1").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let refused = knock(&app, "192.0.2.3:1").await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        refused
+            .headers()
+            .contains_key(axum::http::header::RETRY_AFTER)
+    );
+    let body: Value =
+        serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A request with no peer address cannot be charged to anyone, so it is refused.
+#[tokio::test]
+async fn the_cast_door_refuses_a_request_with_no_peer_address() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let res = router(state(&dir), &RateLimitsConfig::default())
+        .oneshot(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(&dir);
 }
