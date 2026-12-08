@@ -1259,7 +1259,7 @@ impl DIDCommSession {
         tsp.form_relationship(&self.tsp.profile, recipient_did)
             .await
             .map(|_| ())
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))
+            .map_err(|e| crate::error::tsp_relate_error(recipient_did, &e))
     }
 
     /// Force-re-form the TSP relationship after a reply-timeout that may be a

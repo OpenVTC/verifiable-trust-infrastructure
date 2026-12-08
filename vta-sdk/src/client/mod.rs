@@ -1036,7 +1036,7 @@ impl VtaClient {
         session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
 
         Ok(Self::tsp_transport(
             session,
@@ -1093,7 +1093,7 @@ impl VtaClient {
         session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
 
         Ok(Self::tsp_transport(
             session,
@@ -1332,7 +1332,7 @@ impl VtaClient {
             Transport::Tsp { session, .. } => session
                 .relate(vta_did)
                 .await
-                .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
             Transport::DIDComm { session, tsp, .. } => match tsp {
                 // TSP rides the DIDComm session's own socket, so the
                 // relationship is formed on that session.
@@ -1341,7 +1341,7 @@ impl VtaClient {
                 Some(TspLeg::Separate { session, .. }) => session
                     .relate(vta_did)
                     .await
-                    .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                    .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
                 // The Trust-Task surface is on DIDComm. Authcrypt carries its
                 // own sender authentication and has no relationship concept,
                 // so there is nothing to form.
