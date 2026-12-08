@@ -25,7 +25,7 @@ use vti_voting_service::{
     config::{CommunitiesConfig, RateLimitsConfig},
     identity::Identity,
     journal::FileJournal,
-    router,
+    router, serving_router,
 };
 
 /// A request as the server sees it: from `peer`, as `into_make_service_with_connect_info`
@@ -431,7 +431,7 @@ async fn vti_vot_025_a_credential_roll_is_registered_and_shown_at_0_4_only() {
 }
 
 async fn send(state: &Arc<AppState>, doc: Value) -> (StatusCode, Value) {
-    let res = router(state.clone(), &RateLimitsConfig::default())
+    let res = router(state.clone())
         .oneshot(from_peer(
             Request::post("/trust-tasks")
                 .header("content-type", "application/json")
@@ -897,7 +897,7 @@ async fn a_request_names_its_recipient_and_a_cast_its_did_key() {
 }
 
 async fn get(state: &Arc<AppState>, path: &str) -> (StatusCode, Value) {
-    let res = router(state.clone(), &RateLimitsConfig::default())
+    let res = router(state.clone())
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
@@ -1271,6 +1271,11 @@ fn election_of(community: &str, manifest: &serde_json::Value, digest: &[u8; 32])
     .unwrap()
 }
 
+/// The client-address rule with no trusted proxy: every request is charged to its peer.
+fn direct() -> vti_common::rate_limit::TrustedProxyKeyExtractor {
+    vti_common::rate_limit::TrustedProxyKeyExtractor::new(Vec::new()).unwrap()
+}
+
 /// Limits small enough to reach in a test: three requests per address, then one a minute.
 fn tight(total_burst: u32) -> RateLimitsConfig {
     use std::num::{NonZeroU32, NonZeroU64};
@@ -1302,7 +1307,7 @@ async fn knock(app: &axum::Router, peer: &str) -> axum::response::Response {
 #[tokio::test]
 async fn the_cast_door_limits_each_address_on_its_own() {
     let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
-    let app = router(state(&dir), &tight(1_000));
+    let app = serving_router(state(&dir), &tight(1_000), direct());
 
     for _ in 0..3 {
         // The spine's own refusal of `{}`: the request got through.
@@ -1369,7 +1374,7 @@ async fn the_cast_door_limits_each_address_on_its_own() {
 #[tokio::test]
 async fn the_cast_door_holds_every_client_together_to_the_backstop() {
     let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
-    let app = router(state(&dir), &tight(2));
+    let app = serving_router(state(&dir), &tight(2), direct());
     assert_eq!(
         knock(&app, "192.0.2.1:1").await.status(),
         StatusCode::BAD_REQUEST
@@ -1395,7 +1400,7 @@ async fn the_cast_door_holds_every_client_together_to_the_backstop() {
 #[tokio::test]
 async fn the_cast_door_refuses_a_request_with_no_peer_address() {
     let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
-    let res = router(state(&dir), &RateLimitsConfig::default())
+    let res = serving_router(state(&dir), &RateLimitsConfig::default(), direct())
         .oneshot(
             Request::post("/trust-tasks")
                 .header("content-type", "application/json")
@@ -1405,5 +1410,71 @@ async fn the_cast_door_refuses_a_request_with_no_peer_address() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `POST /trust-tasks` from `peer`, naming `forwarded` in `X-Forwarded-For`.
+async fn knock_via(app: &axum::Router, peer: &str, forwarded: &str) -> axum::response::Response {
+    app.clone()
+        .oneshot(from_peer(
+            Request::post("/trust-tasks")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from("{}"))
+                .unwrap(),
+            peer,
+        ))
+        .await
+        .unwrap()
+}
+
+/// `X-Forwarded-For` is read only from a peer inside `trust_xff_cidrs`: from a named proxy each
+/// client it forwards has its own budget; from any other peer the header is ignored and the
+/// peer is charged, whatever client it names.
+#[tokio::test]
+async fn the_cast_door_reads_x_forwarded_for_only_from_a_trusted_proxy() {
+    let dir = std::env::temp_dir().join(format!("vti-voting-service-{}", Uuid::new_v4()));
+    let clients =
+        vti_common::rate_limit::TrustedProxyKeyExtractor::new(vec!["10.0.0.0/8".parse().unwrap()])
+            .unwrap();
+    let app = serving_router(state(&dir), &tight(1_000), clients);
+
+    // A trusted proxy: one client spends its own budget, and the next is untouched by it.
+    for _ in 0..3 {
+        assert_eq!(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.1")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.1")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        knock_via(&app, "10.0.0.5:4000", "198.51.100.2")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // An untrusted peer naming a fresh client each time is still one client: itself.
+    for n in 1..=3 {
+        assert_eq!(
+            knock_via(&app, "192.0.2.9:4000", &format!("203.0.113.{n}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        knock_via(&app, "192.0.2.9:4000", "203.0.113.200")
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

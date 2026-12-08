@@ -13,11 +13,13 @@
 //!    every service that mounts it. Refused as the framework's retryable `unavailable`, with
 //!    `Retry-After`.
 //!
-//! The client address is the TCP peer's, an IPv6 client charged as its `/64`. No
-//! `X-Forwarded-For` is read, because this host has no trusted-proxy setting: behind a reverse
-//! proxy every client is charged to the proxy's address, and the per-address limit becomes one
-//! more limit on the whole door. Raise `--address-rate-burst` and lower
-//! `--address-rate-interval-ms` to suit, or limit per client at the proxy.
+//! The client address is the TCP peer's, an IPv6 client charged as its `/64` — unless the peer
+//! is a reverse proxy named with `--trust-xff-cidrs` ([`HttpLimits::trust_xff_cidrs`]), when
+//! it is the client that proxy's `X-Forwarded-For` names
+//! (`vti_common::rate_limit::TrustedProxyKeyExtractor`, the rule the VTA and VTC key by).
+//! `X-Forwarded-For` from any other peer is ignored, and an unreadable chain from a named proxy
+//! is refused `400`. Behind a reverse proxy that is not named, every client is charged to the
+//! proxy's address.
 //!
 //! A request with no peer address cannot be charged to anyone and is refused `403`, so the
 //! limited router ([`crate::serving_router`]) must be served with
@@ -50,7 +52,7 @@ pub const DEFAULT_ADDRESS_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(10).expect("
 
 /// How many requests the HTTP door takes. Every value is at least 1, so neither limit can be
 /// turned off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpLimits {
     /// Requests one address may send back to back.
     pub address_burst: NonZeroU32,
@@ -58,6 +60,11 @@ pub struct HttpLimits {
     pub address_interval_ms: NonZeroU64,
     /// Every client together: the flood backstop.
     pub total: RequestLimit,
+    /// The reverse proxies whose `X-Forwarded-For` the per-address limit reads, as the VTA's
+    /// and VTC's `trust_xff_cidrs`. Empty by default: every request is charged to its TCP peer.
+    /// A range covering every address is refused ([`DoorLimiters::new`]). Name only proxies
+    /// that overwrite or append to the header, never a layer-4 forwarder.
+    pub trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
 }
 
 impl Default for HttpLimits {
@@ -66,6 +73,7 @@ impl Default for HttpLimits {
             address_burst: DEFAULT_ADDRESS_BURST,
             address_interval_ms: DEFAULT_ADDRESS_INTERVAL_MS,
             total: RequestLimit::DEFAULT,
+            trust_xff_cidrs: Vec::new(),
         }
     }
 }
@@ -81,7 +89,13 @@ pub(crate) struct DoorLimiters {
 }
 
 impl DoorLimiters {
-    pub(crate) fn new(limits: &HttpLimits) -> Self {
+    /// # Errors
+    ///
+    /// For a `trust_xff_cidrs` range covering every address (`0.0.0.0/0`, `::/0`).
+    pub(crate) fn new(
+        limits: &HttpLimits,
+    ) -> Result<Self, affinidi_rate_limit::InvalidTrustedProxy> {
+        let clients = TrustedProxyKeyExtractor::new(limits.trust_xff_cidrs.clone())?;
         let sweep = LimiterSweep::new();
         let address = KeyedRateLimiterState::per_period(
             Duration::from_millis(limits.address_interval_ms.get()),
@@ -89,14 +103,12 @@ impl DoorLimiters {
         )
         .with_source(RATE_LIMIT_SOURCE)
         .with_limiter_name(ADDRESS_LIMITER);
-        Self {
+        Ok(Self {
             address: sweep.swept(address),
             total: Arc::new(RequestLimiter::new(limits.total)),
-            // No trusted proxy: the key is always the TCP peer.
-            clients: TrustedProxyKeyExtractor::new(Vec::new())
-                .expect("an empty trusted-proxy list is valid"),
+            clients,
             _sweep: sweep,
-        }
+        })
     }
 }
 

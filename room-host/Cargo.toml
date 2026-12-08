@@ -24,6 +24,8 @@ vti-rooms = { path = "../vti-rooms", version = "0.54" }
 vti-common = { path = "../vti-common", version = "0.83", features = ["rate-limit"] }
 # The door's per-address limiter (`limits`).
 affinidi-rate-limit = { workspace = true }
+# `--trust-xff-cidrs`: the reverse proxies whose `X-Forwarded-For` that limit reads.
+ipnetwork = { workspace = true }
 # The store-backed accepted-document-id record the VTA and the VTC keep (VTI-OPS-029).
 vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.29" }
 # The `rooms/*` handlers, shared with the VTC behind one `RoomHost` trait (#2575).

@@ -1253,10 +1253,15 @@ room-host \
   on room documents, refused `429` with `Retry-After`; and across every client
   `--total-rate-per-sec` (default 200) with bursts of `--total-rate-burst`
   (default 400), refused as the retryable `unavailable`. `/health` is not
-  limited. The client address is the TCP peer's (an IPv6 client's `/64`): the
-  host reads no `X-Forwarded-For`, so behind a reverse proxy every client shares
-  the proxy's budget. Raise the per-address limit to suit, or limit per client
-  at the proxy.
+  limited. The client address is the TCP peer's (an IPv6 client's `/64`), so
+  behind a reverse proxy every client shares the proxy's budget unless the
+  proxy is named with `--trust-xff-cidrs <CIDR>` (repeatable or
+  comma-separated; none by default), as the VTA's and VTC's `trust_xff_cidrs`:
+  `X-Forwarded-For` is then read only when the TCP peer is inside a named
+  range, walked from the right past each named proxy, and an unreadable chain
+  from one is refused `400`. A range covering every address (`0.0.0.0/0`,
+  `::/0`) is refused. Name only proxies that overwrite or append to the header,
+  never a layer-4 (TCP) forwarder.
 - **It is not part of the VTA, on purpose.** The process guarding a master seed
   should not also terminate presentations from arbitrary DIDs. The host's own
   identity comes from its VTA context (above), never from the VTA's own DID.

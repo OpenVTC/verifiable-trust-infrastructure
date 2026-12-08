@@ -32,11 +32,14 @@
 //!    every service that mounts it. Refused as the framework's retryable `unavailable`, with
 //!    `Retry-After`.
 //!
-//! The client address is the TCP peer's, an IPv6 client charged as its `/64`; no
-//! `X-Forwarded-For` is read, because this service has no trusted-proxy setting. So
-//! [`router`] must be served with `into_make_service_with_connect_info`, and refuses `403` a
-//! request without a peer address. The health reads are not limited: a load balancer's
-//! probe must not be refused because a client is flooding the door.
+//! The client address is the TCP peer's, an IPv6 client charged as its `/64` — unless the peer
+//! is a reverse proxy named in `trust_xff_cidrs`, when it is the client that proxy's
+//! `X-Forwarded-For` names (`vti_common::rate_limit::TrustedProxyKeyExtractor`, the rule the
+//! VTA and VTC key by). `X-Forwarded-For` from any other peer is ignored, and an unreadable
+//! chain from a named proxy is refused `400`. [`serving_router`] must be served with
+//! `into_make_service_with_connect_info`, and refuses `403` a request without a peer address.
+//! The health reads are not limited: a load balancer's probe must not be refused because a
+//! client is flooding the door.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -65,15 +68,33 @@ pub const RATE_LIMIT_SOURCE: &str = "vti-voting-service";
 /// The name of the per-address limiter, in a `429`'s body.
 pub const ADDRESS_LIMITER: &str = "address";
 
-/// The router, its cast door held to `limits`. Serve it with
+/// The router with no rate limit: for tests and in-process drivers that have no socket. The
+/// served binary uses [`serving_router`], which holds the cast door to its limits.
+pub fn router(state: Arc<AppState>) -> Router {
+    routes(state, None)
+}
+
+/// The router the service serves: its cast door held to `limits`, per client address as
+/// `clients` resolves it (built from `trust_xff_cidrs`). Serve it with
 /// `into_make_service_with_connect_info::<SocketAddr>()`.
-pub fn router(state: Arc<AppState>, limits: &RateLimitsConfig) -> Router {
-    let limiters = DoorLimiters::new(limits);
+pub fn serving_router(
+    state: Arc<AppState>,
+    limits: &RateLimitsConfig,
+    clients: TrustedProxyKeyExtractor,
+) -> Router {
+    routes(state, Some(DoorLimiters::new(limits, clients)))
+}
+
+/// `POST /trust-tasks` behind `limiters` when given, and the health reads, never limited.
+fn routes(state: Arc<AppState>, limiters: Option<DoorLimiters>) -> Router {
+    let door = match limiters {
+        Some(limiters) => {
+            post(trust_task).layer(axum::middleware::from_fn_with_state(limiters, limit))
+        }
+        None => post(trust_task),
+    };
     Router::new()
-        .route(
-            "/trust-tasks",
-            post(trust_task).layer(axum::middleware::from_fn_with_state(limiters, limit)),
-        )
+        .route("/trust-tasks", door)
         .route("/health", get(health))
         .route("/health/ready", get(ready))
         .with_state(state)
@@ -90,7 +111,7 @@ struct DoorLimiters {
 }
 
 impl DoorLimiters {
-    fn new(limits: &RateLimitsConfig) -> Self {
+    fn new(limits: &RateLimitsConfig, clients: TrustedProxyKeyExtractor) -> Self {
         let sweep = LimiterSweep::new();
         let address = KeyedRateLimiterState::per_period(
             Duration::from_millis(limits.address_interval_ms.get()),
@@ -104,9 +125,7 @@ impl DoorLimiters {
                 per_sec: limits.total_per_sec,
                 burst: limits.total_burst,
             })),
-            // No trusted proxy: the key is always the TCP peer.
-            clients: TrustedProxyKeyExtractor::new(Vec::new())
-                .expect("an empty trusted-proxy list is valid"),
+            clients,
             _sweep: sweep,
         }
     }

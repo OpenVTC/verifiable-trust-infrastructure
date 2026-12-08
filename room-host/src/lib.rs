@@ -913,10 +913,10 @@ pub fn router(state: Arc<HostState>) -> Router {
 }
 
 /// `POST /trust-tasks` behind `limits` when given, and `/health`, which is never limited.
-fn routes(state: Arc<HostState>, limits: Option<&limits::HttpLimits>) -> Router {
+fn routes(state: Arc<HostState>, limits: Option<limits::DoorLimiters>) -> Router {
     let door = match limits {
-        Some(limits) => post(trust_task).layer(axum::middleware::from_fn_with_state(
-            limits::DoorLimiters::new(limits),
+        Some(limiters) => post(trust_task).layer(axum::middleware::from_fn_with_state(
+            limiters,
             limits::limit,
         )),
         None => post(trust_task),
@@ -950,10 +950,12 @@ pub fn serving_router(
     host_did: Option<&str>,
     limits: &limits::HttpLimits,
 ) -> Result<Router, AppError> {
+    let limiters = limits::DoorLimiters::new(limits)
+        .map_err(|e| AppError::Validation(format!("trust_xff_cidrs: {e}")))?;
     if let Some(did) = host_did {
         state.set_host_did(did)?;
     }
-    Ok(with_cors(routes(state, Some(limits)), allowed_origins))
+    Ok(with_cors(routes(state, Some(limiters)), allowed_origins))
 }
 
 /// [`router`], reachable from a browser at the named origins.
@@ -2297,6 +2299,7 @@ mod tests {
                 per_sec: NonZeroU32::new(1).unwrap(),
                 burst: NonZeroU32::new(total_burst).unwrap(),
             },
+            trust_xff_cidrs: Vec::new(),
         }
     }
 
@@ -2399,6 +2402,75 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["payload"]["code"], "unavailable", "{body}");
+    }
+
+    /// `POST /trust-tasks` from `peer`, naming `forwarded` in `X-Forwarded-For`.
+    async fn knock_via(app: &Router, peer: &str, forwarded: &str) -> StatusCode {
+        let mut request = Request::post("/trust-tasks")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", forwarded)
+            .body(Body::from("{}"))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// `X-Forwarded-For` is read only from a peer inside `trust_xff_cidrs`: from a named
+    /// proxy each client it forwards has its own budget; from any other peer the header is
+    /// ignored and the peer is charged, whatever client it names.
+    #[tokio::test]
+    async fn the_served_door_reads_x_forwarded_for_only_from_a_trusted_proxy() {
+        let (_d, st) = state();
+        let limits = limits::HttpLimits {
+            trust_xff_cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            ..tight(1_000)
+        };
+        let app = serving_router(st, &[], None, &limits).expect("serve");
+        let passed = |status: StatusCode| {
+            status != StatusCode::TOO_MANY_REQUESTS && status != StatusCode::SERVICE_UNAVAILABLE
+        };
+
+        for _ in 0..3 {
+            assert!(passed(
+                knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await
+            ));
+        }
+        assert_eq!(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(passed(
+            knock_via(&app, "10.0.0.5:4000", "198.51.100.2").await
+        ));
+
+        for n in 1..=3 {
+            let forwarded = format!("203.0.113.{n}");
+            assert!(passed(knock_via(&app, "192.0.2.9:4000", &forwarded).await));
+        }
+        assert_eq!(
+            knock_via(&app, "192.0.2.9:4000", "203.0.113.200").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    /// A trusted-proxy range covering every address would let any client pick its bucket:
+    /// no router is built over one, and the host's DID is not bound by the attempt.
+    #[tokio::test]
+    async fn the_served_door_refuses_a_catch_all_trusted_proxy() {
+        for catch_all in ["0.0.0.0/0", "::/0"] {
+            let (_d, st) = state();
+            let limits = limits::HttpLimits {
+                trust_xff_cidrs: vec![catch_all.parse().unwrap()],
+                ..limits::HttpLimits::default()
+            };
+            assert!(
+                serving_router(st.clone(), &[], Some("did:key:zHost"), &limits).is_err(),
+                "{catch_all}"
+            );
+            assert_eq!(st.host_did(), None);
+        }
     }
 
     /// A request with no peer address cannot be charged to anyone, so the served door

@@ -334,6 +334,7 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
         }),
         communities: Default::default(),
         rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     config.validate()?;
     if let Some(parent) = inputs

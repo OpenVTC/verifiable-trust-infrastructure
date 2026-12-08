@@ -16,6 +16,9 @@
 //! allowed = ["did:webvh:…"]           # or `allow_any = true` for an open ballot box
 //! max_unfinished = 20                 # per community: elections not yet tallied or cancelled
 //!
+//! trust_xff_cidrs = ["10.0.0.0/8"]     # optional: the reverse proxies whose X-Forwarded-For the
+//!                                     # rate limits read; none by default
+//!
 //! [rate_limits]                       # optional: `POST /trust-tasks`, these are the defaults
 //! address_burst = 120                 # per client address: back-to-back requests,
 //! address_interval_ms = 250           #   then one per interval
@@ -44,6 +47,19 @@ pub struct VotingConfig {
     /// The address the HTTPS binding is served on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// The reverse proxies in front of `listen` whose `X-Forwarded-For` the cast door's
+    /// per-address limit reads ([`crate::http`]), as the VTA's and VTC's `trust_xff_cidrs`.
+    /// Empty by default: every request is charged to its TCP peer. A request is charged to
+    /// the address its chain names only when its TCP peer is inside one of these ranges, and
+    /// the chain is walked from the right past every listed proxy. A range covering every
+    /// address (`0.0.0.0/0`, `::/0`) is refused at load. Name only proxies that overwrite or
+    /// append to the header, never a layer-4 forwarder.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "vti_common::rate_limit::deserialize_trusted_proxy_cidrs"
+    )]
+    pub trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
     /// The VTA that minted `[identity]`. The service answers as an identity of its own, never as
     /// this one (VTI-KEY-007).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,10 +84,10 @@ pub struct VotingConfig {
 /// The HTTPS door's rate limits (`POST /trust-tasks`): one per client address, then one across
 /// every client. Each value is at least 1, so neither limit can be turned off by configuration.
 ///
-/// The client is the TCP peer: this service reads no `X-Forwarded-For`. Behind a reverse proxy
-/// (which terminates TLS in front of `listen`) every client is charged to the proxy's address,
-/// so the per-address limit becomes one more limit on the whole door. Raise `address_burst`
-/// and lower `address_interval_ms` to suit, or limit per client at the proxy.
+/// The client is the TCP peer, unless that peer is a proxy named in
+/// [`VotingConfig::trust_xff_cidrs`], when it is the client the proxy's `X-Forwarded-For` names.
+/// Behind a reverse proxy (which terminates TLS in front of `listen`) that is not named there,
+/// every client is charged to the proxy's address.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitsConfig {
@@ -321,6 +337,30 @@ mod tests {
             again.identity.unwrap().did,
             "did:webvh:QmBBX:votes.example.net:b1"
         );
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none_and_refuse_a_catch_all() {
+        let config = VotingConfig::from_toml_str("data_dir = \"d\"\n").unwrap();
+        assert!(config.trust_xff_cidrs.is_empty());
+        assert!(
+            !config.to_toml_string().unwrap().contains("trust_xff_cidrs"),
+            "none is not written out"
+        );
+        let config = VotingConfig::from_toml_str(
+            "data_dir = \"d\"\ntrust_xff_cidrs = [\"10.0.0.0/8\", \"::1/128\"]\n",
+        )
+        .unwrap();
+        assert_eq!(config.trust_xff_cidrs.len(), 2);
+        let again = VotingConfig::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again.trust_xff_cidrs, config.trust_xff_cidrs);
+        for catch_all in ["0.0.0.0/0", "::/0"] {
+            let err = VotingConfig::from_toml_str(&format!(
+                "data_dir = \"d\"\ntrust_xff_cidrs = [\"10.0.0.0/8\", \"{catch_all}\"]\n"
+            ))
+            .unwrap_err();
+            assert!(format!("{err}").contains("trust_xff_cidrs"), "{err}");
+        }
     }
 
     #[test]
