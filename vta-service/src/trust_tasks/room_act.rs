@@ -3201,7 +3201,7 @@ mod tests {
 
         // Refused: an action the principal does not hold, either way.
         let (a, b) = with_and_without(json!({ "roomId": f.room.did, "action": "admin" })).await;
-        assert!(!code(&a).is_empty(), "admin is not held: {a}");
+        assert_eq!(code(&a), "rooms/keys/present:actionNotHeld", "{a}");
         assert_eq!(code(&a), code(&b), "{a}\n{b}");
 
         // Refused: a room the caller's entry does not name, either way.
@@ -3284,6 +3284,33 @@ mod tests {
             "malformedRequest",
             "0.2 has no validUntil: {out}"
         );
+    }
+
+    /// An action the principal's credentials do not confer is the task's declared
+    /// `actionNotHeld` on 0.2 and 0.3, as on `rooms/keys/act`, with nothing minted or
+    /// recorded. A room outside the caller's scope is still `permissionDenied` first
+    /// (`present_0_3_grant_id_never_changes_the_decision`), so the refusal says nothing about
+    /// what the principal holds there.
+    #[tokio::test]
+    async fn present_refuses_an_action_not_held_in_the_tasks_own_words() {
+        let f = fixture(&["read"]).await;
+        let auth = alice_client();
+        for (ty, prefix) in [
+            (PRESENT_0_2, "rooms/keys/present"),
+            (PRESENT_0_3, "rooms/keys/present"),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                ty,
+                json!({ "roomId": f.room.did, "action": "write" }),
+            )
+            .await;
+            assert_eq!(code(&out), format!("{prefix}:actionNotHeld"), "{ty}: {out}");
+            assert_eq!(out["payload"]["details"]["action"], "write", "{ty}: {out}");
+            assert!(out["payload"].get("presentation").is_none(), "{ty}: {out}");
+        }
+        assert!(present_rows(&f.state).await.is_empty());
     }
 
     /// The stored role wins over the token's: an entry narrowed from `admin` to

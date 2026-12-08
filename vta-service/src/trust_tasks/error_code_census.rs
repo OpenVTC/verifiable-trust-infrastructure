@@ -215,7 +215,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::rooms::keys::commit::v0_1::error_codes::NOT_A_MEMBER,
         s::rooms::keys::key_package::v0_2::error_codes::NOT_INVITED,
         s::rooms::keys::open::v0_2::error_codes::DID_NOT_OPEN,
-        s::rooms::keys::present::v0_2::error_codes::ACTION_NOT_HELD,
         s::rooms::keys::welcome::v0_1::error_codes::NOT_INVITED,
         s::rooms::owner::anchor::v0_1::error_codes::HOST_REFUSED,
         s::rooms::owner::anchor::v0_1::error_codes::HOST_UNREACHABLE,
