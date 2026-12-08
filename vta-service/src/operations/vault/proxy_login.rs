@@ -98,7 +98,7 @@ pub(crate) async fn proxy_login(
             let ttl_secs = ttl_hint
                 .map(|t| (t as u64).min(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS))
                 .unwrap_or(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS);
-            let signing_key = super::load_signing_key_by_id(
+            let signer = super::load_entry_signer(
                 keys_ks,
                 imported_ks,
                 contexts_ks,
@@ -106,6 +106,7 @@ pub(crate) async fn proxy_login(
                 audit,
                 signing_key_id,
                 &stored.entry.context_id,
+                super::EntrySigningPurpose::ProxyLogin,
             )
             .await?;
             let iat = chrono::Utc::now().timestamp().max(0) as u64;
@@ -116,8 +117,9 @@ pub(crate) async fn proxy_login(
                 nonce.as_deref(),
                 iat,
                 ttl_secs,
-                &signing_key,
-            )?;
+                &signer,
+            )
+            .await?;
             build_session_blob_with_bearer(id_token, bind_origin, ttl_secs)
         }
         // ─── password (HTTP-POST driver) ───
