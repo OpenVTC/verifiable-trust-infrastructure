@@ -12,52 +12,16 @@
 //! sealed-authority pattern in
 //! [`crate::operations::internal_authority::InternalAuthority`] makes
 //! the elevation explicit at the call site and unforgeable from outside
-//! the operations layer.
-
-use affinidi_secrets_resolver::secrets::Secret;
-use ed25519_dalek::{Signer as Ed25519Signer, SigningKey};
+//! the operations layer. Both keys stay in custody: each signs through an
+//! [`crate::operations::keys::InternalKeySigner`] and is never read out.
 
 use crate::error::AppError;
 use crate::operations::internal_authority::InternalAuthority;
-use vta_sdk::did_key::decode_private_key_multibase;
 use vta_sdk::sealed_transfer::{
     AssertionProof, DidSignedAssertion, ProducerAssertion, template_bootstrap::VtaTrustBundle,
 };
 
 use super::ProvisionIntegrationDeps;
-
-/// Load one of the VTA's Ed25519 keys as a `Secret` suitable for
-/// signing: the sealed-transfer producer-assertion key
-/// (`#sealed-transfer-0`, see [`load_vta_sealed_transfer_secret`]). The
-/// VC-issuance key signs in custody instead ([`load_vta_vc_issuance_signer`]).
-///
-/// Constructs an [`InternalAuthority`] tagged `provision-integration`.
-/// Route handlers cannot construct one (its constructor is `pub(super)`
-/// to `operations`), so this elevation is reachable only from the
-/// operations layer.
-async fn load_vta_key_as_secret(
-    state: &ProvisionIntegrationDeps,
-    key_id: String,
-) -> Result<Secret, AppError> {
-    let authority = InternalAuthority::new("provision-integration");
-    let resp = crate::operations::keys::get_key_secret_internal(
-        &state.keys_ks,
-        &state.imported_ks,
-        &state.contexts_ks,
-        &state.key_engine,
-        &state.audit,
-        authority,
-        &key_id,
-        "provision-integration-internal",
-    )
-    .await?;
-    let _seed: [u8; 32] = decode_private_key_multibase(&resp.private_key_multibase)
-        .map_err(|e| AppError::Internal(format!("decode VTA key secret for {key_id}: {e}")))?;
-    let mut secret = Secret::from_multibase(&resp.private_key_multibase, None)
-        .map_err(|e| AppError::Internal(format!("construct Secret for {key_id}: {e}")))?;
-    secret.id = key_id;
-    Ok(secret)
-}
 
 /// This VTA's keys by role, from its own `did:webvh` log or `did:webs` key
 /// event log.
@@ -98,25 +62,38 @@ pub(super) async fn load_vta_vc_issuance_signer<'a>(
 /// A VTA missing this key is mis-provisioned — surface the error rather
 /// than silently falling back to `#key-0`, which would hide the defect
 /// and re-introduce the key-reuse we split out.
-pub(super) async fn load_vta_sealed_transfer_secret(
-    state: &ProvisionIntegrationDeps,
+/// Held in custody: it signs the assertion and is never read out.
+pub(super) async fn load_vta_sealed_transfer_signer<'a>(
+    state: &'a ProvisionIntegrationDeps,
     vta_did: &str,
-) -> Result<Secret, AppError> {
+) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
     let keys = provision_self_keys(state, vta_did).await;
     let record_id = keys.sealed_transfer.map(|k| k.record_id).ok_or_else(|| {
         AppError::Internal(format!(
             "VTA '{vta_did}' lists no sealed-transfer key — re-bootstrap required"
         ))
     })?;
-    load_vta_key_as_secret(state, record_id)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => AppError::Internal(format!(
-                "VTA missing '{vta_did}#sealed-transfer-0' — re-bootstrap required (this VTA was \
-                 provisioned before key-use split, see review item 12)"
-            )),
-            other => other,
-        })
+    let signer = crate::operations::keys::get_key_signer_internal(
+        &state.keys_ks,
+        &state.imported_ks,
+        &state.contexts_ks,
+        &state.key_engine,
+        &state.audit,
+        InternalAuthority::new("provision-integration"),
+        &record_id,
+        "provision-integration-internal",
+    )
+    .await
+    .map_err(|e| match e {
+        AppError::NotFound(_) => AppError::Internal(format!(
+            "VTA missing '{vta_did}#sealed-transfer-0' — re-bootstrap required (this VTA was \
+             provisioned before key-use split, see review item 12)"
+        )),
+        other => other,
+    })?;
+    // The assertion names the key's record id as its verification method,
+    // as it always has.
+    Ok(signer.with_verification_method(record_id))
 }
 
 /// Assemble the trust bundle shipped alongside every provisioning
@@ -205,44 +182,38 @@ pub(super) async fn load_vta_trust_bundle(
 ///   - each can rotate independently (e.g. VC issuance eventually
 ///     moves to an HSM while sealed-transfer stays local for
 ///     throughput).
-pub(super) fn build_did_signed_assertion(
-    vta_signing_secret: &Secret,
+pub(super) async fn build_did_signed_assertion(
+    signer: &crate::operations::keys::InternalKeySigner<'_>,
     client_x25519_pub: &[u8; 32],
     bundle_id: [u8; 16],
 ) -> Result<ProducerAssertion, AppError> {
+    use affinidi_data_integrity::signer::Signer as _;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 
-    let (vta_did_frag, _) = vta_signing_secret
-        .id
+    let verification_method = signer.verification_method().to_string();
+    let (vta_did, _) = verification_method
         .split_once('#')
-        .ok_or_else(|| AppError::Internal("VTA signing secret id missing fragment".into()))?;
-    let vta_did = vta_did_frag.to_string();
+        .ok_or_else(|| AppError::Internal("VTA signing key id missing fragment".into()))?;
+    let vta_did = vta_did.to_string();
 
-    // Decode the multibase-encoded private seed so we can use
-    // ed25519-dalek directly. The `Secret` API is optimised for
-    // Data-Integrity flows; for a raw sign-these-bytes we drop down.
-    let priv_mb = vta_signing_secret
-        .get_private_keymultibase()
-        .map_err(|e| AppError::Internal(format!("get VTA private key multibase: {e}")))?;
-    let seed: [u8; 32] = decode_private_key_multibase(&priv_mb)
-        .map_err(|e| AppError::Internal(format!("decode VTA signing seed: {e}")))?;
-    let signing_key = SigningKey::from_bytes(&seed);
-
-    let mut to_sign = Vec::with_capacity(64);
-    to_sign.extend_from_slice(b"vta-sealed-transfer/v1\0");
+    let mut to_sign =
+        Vec::with_capacity(vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG.len() + 48);
+    to_sign.extend_from_slice(vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG);
     to_sign.extend_from_slice(client_x25519_pub);
     to_sign.extend_from_slice(&bundle_id);
 
-    let signature = signing_key.sign(&to_sign);
-    let signature_b64 = B64URL.encode(signature.to_bytes());
+    let signature = signer
+        .sign(&to_sign)
+        .await
+        .map_err(|e| AppError::Internal(format!("sign the producer assertion: {e}")))?;
 
     Ok(ProducerAssertion {
         producer_did: vta_did.clone(),
         proof: AssertionProof::DidSigned(DidSignedAssertion {
             did: vta_did,
-            signature_b64,
-            verification_method: vta_signing_secret.id.clone(),
+            signature_b64: B64URL.encode(signature),
+            verification_method,
         }),
     })
 }
@@ -282,6 +253,56 @@ mod tests {
             keys.sealed_transfer.map(|k| k.record_id),
             Some(ids.signing),
             "a key-role identity's sealed transfer is its attestation key"
+        );
+    }
+}
+
+#[cfg(test)]
+mod assertion_tests {
+    use super::*;
+    use vta_sdk::sealed_transfer::verify::{
+        VerifiedAssertion, verify_producer_assertion_with_pubkey,
+    };
+
+    /// The producer assertion signed in custody verifies under the key's
+    /// published public half, and binds the bundle it was made for.
+    #[tokio::test]
+    async fn a_custody_signed_producer_assertion_verifies_and_binds_its_bundle() {
+        let ts = crate::test_support::open_test_store().await;
+        let (vta_did, deps) = crate::test_support::bootstrap_test_vta(&ts).await;
+        let signer = load_vta_sealed_transfer_signer(&deps, &vta_did)
+            .await
+            .expect("the sealed-transfer key, in custody");
+        let client = [7u8; 32];
+        let bundle_id = [3u8; 16];
+        let assertion = build_did_signed_assertion(&signer, &client, bundle_id)
+            .await
+            .expect("assertion");
+        assert_eq!(assertion.producer_did, vta_did);
+
+        let AssertionProof::DidSigned(proof) = &assertion.proof else {
+            panic!("a DidSigned assertion: {assertion:?}");
+        };
+        let record: vta_sdk::keys::KeyRecord = deps
+            .keys_ks
+            .get(crate::keys::store_key(&proof.verification_method))
+            .await
+            .unwrap()
+            .expect("the key the assertion names");
+        let public = vta_sdk::did_key::decode_ed25519_public_key_multibase(&record.public_key)
+            .expect("an Ed25519 public key");
+
+        let verified =
+            verify_producer_assertion_with_pubkey(&assertion, &client, &bundle_id, Some(&public))
+                .expect("verifies");
+        assert!(
+            matches!(verified, VerifiedAssertion::DidSignedVerified { .. }),
+            "{verified:?}"
+        );
+        assert!(
+            verify_producer_assertion_with_pubkey(&assertion, &client, &[4u8; 16], Some(&public))
+                .is_err(),
+            "the signature binds the bundle id"
         );
     }
 }

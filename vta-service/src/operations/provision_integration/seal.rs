@@ -60,13 +60,8 @@ pub(super) async fn seal_provision_payload(
 ) -> Result<SealedProvisionBundle, AppError> {
     let producer_assertion = match assertion_mode {
         AssertionMode::DidSigned => {
-            let sealed_transfer_secret =
-                vta_keys::load_vta_sealed_transfer_secret(state, vta_did).await?;
-            vta_keys::build_did_signed_assertion(
-                &sealed_transfer_secret,
-                client_x25519_pub,
-                bundle_id,
-            )?
+            let signer = vta_keys::load_vta_sealed_transfer_signer(state, vta_did).await?;
+            vta_keys::build_did_signed_assertion(&signer, client_x25519_pub, bundle_id).await?
         }
         AssertionMode::PinnedOnly => ProducerAssertion {
             producer_did: vta_did.to_string(),
