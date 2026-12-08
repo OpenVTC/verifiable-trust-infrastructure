@@ -410,8 +410,29 @@ enum GrantCheck {
     Granted { rotated: String },
     /// The VTA answered, and refused it: the grant is not in place yet.
     NotGranted,
-    /// The VTA could not be asked.
+    /// The VTA's mediator is up but would not take a message for the VTA
+    /// (`e.p.delivery.refused`). The VTA is not reachable through it yet —
+    /// normally because the VTA has not started, or has not yet connected to
+    /// the mediator its DID document names, which is where a new stack is when
+    /// PNM is set up against it. The mediator refuses the same way whoever the
+    /// sender is, so this says nothing about the grant.
+    VtaNotReachable,
+    /// The VTA could not be asked, for any other reason.
     Unchecked(String),
+}
+
+/// The first [`VtaError`] in `e`'s source chain. The SDK wraps some of its
+/// typed errors (a refused `acl/swap-key` during the rotation) to add context,
+/// and the type is what decides the outcome here, not the text.
+fn vta_error_in<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a VtaError> {
+    let mut current = Some(e);
+    while let Some(err) = current {
+        if let Some(vta) = err.downcast_ref::<VtaError>() {
+            return Some(vta);
+        }
+        current = err.source();
+    }
+    None
 }
 
 impl GrantCheck {
@@ -427,10 +448,20 @@ impl GrantCheck {
                     Some(client),
                 ),
             },
-            Err(e) if e.downcast_ref::<VtaError>().is_some_and(VtaError::is_auth) => {
-                (Self::NotGranted, None)
+            Err(e) => {
+                // The whole error, including a mediator's response body, stays
+                // available under `--verbose`; what is printed is the outcome.
+                tracing::debug!(error = %e, "grant check: connecting as the phase-1 identity failed");
+                let check = match vta_error_in(e.as_ref()) {
+                    Some(v) if v.is_auth() => Self::NotGranted,
+                    Some(VtaError::DeliveryRefused { detail, .. }) => {
+                        tracing::debug!(%detail, "grant check: the mediator refused delivery");
+                        Self::VtaNotReachable
+                    }
+                    _ => Self::Unchecked(e.to_string()),
+                };
+                (check, None)
             }
-            Err(e) => (Self::Unchecked(e.to_string()), None),
         }
     }
 }
@@ -451,6 +482,11 @@ async fn confirm_grant(
     non_interactive: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let keyring_key = vta_keyring_key(slug);
+    // What was stored comes first, so the check's result follows the line
+    // announcing the check.
+    for line in session_summary(slug, vta_did, did, non_interactive) {
+        eprintln!("{line}");
+    }
     eprintln!("Checking whether {vta_did} accepts {did}...");
     let connected = auth::connect(
         vta_url,
@@ -465,7 +501,7 @@ async fn confirm_grant(
     if let Some(client) = client {
         client.shutdown().await;
     }
-    for line in grant_report(&check, slug, vta_did, did, non_interactive) {
+    for line in grant_report(&check, vta_did, did, non_interactive) {
         eprintln!("{line}");
     }
     if non_interactive {
@@ -478,11 +514,26 @@ async fn confirm_grant(
     Ok(())
 }
 
+/// What [`confirm_grant`] prints before the check: the session it stored.
+fn session_summary(slug: &str, vta_did: &str, did: &str, non_interactive: bool) -> Vec<String> {
+    if non_interactive {
+        return vec![format!("Bound VTA DID for '{slug}': {vta_did}")];
+    }
+    vec![
+        String::new(),
+        format!("\x1b[1;32mSession stored for '{slug}'.\x1b[0m"),
+        String::new(),
+        format!("  VTA slug: {slug}"),
+        format!("  VTA DID:  {vta_did}"),
+        format!("  Temp DID: {did}"),
+        String::new(),
+    ]
+}
+
 /// What [`confirm_grant`] prints for `check`. The `vta import-did` command appears only when
 /// the grant is missing, or could not be checked.
 fn grant_report(
     check: &GrantCheck,
-    slug: &str,
     vta_did: &str,
     did: &str,
     non_interactive: bool,
@@ -493,18 +544,9 @@ fn grant_report(
         ("\x1b[1m", "\x1b[0m")
     };
     let grant = format!("  {bold}vta import-did --did {did} --role admin{reset}");
+    let then = "Then run any PNM command (e.g. `pnm health`): PNM rotates to a fresh long-lived \
+                did:key on first connect and drops the temp DID from the ACL.";
     let mut out = Vec::new();
-    if !non_interactive {
-        out.push(String::new());
-        out.push(format!("\x1b[1;32mSession stored for '{slug}'.\x1b[0m"));
-        out.push(String::new());
-        out.push(format!("  VTA slug: {slug}"));
-        out.push(format!("  VTA DID:  {vta_did}"));
-        out.push(format!("  Temp DID: {did}"));
-        out.push(String::new());
-    } else {
-        out.push(format!("Bound VTA DID for '{slug}': {vta_did}"));
-    }
     match check {
         GrantCheck::Granted { rotated } => {
             out.push(format!(
@@ -528,6 +570,27 @@ fn grant_report(
                     .into(),
             );
         }
+        GrantCheck::VtaNotReachable => {
+            out.push(format!(
+                "{vta_did} is not reachable through its mediator yet, so whether it accepts \
+                 {did} could not be checked. This is expected while the stack is still being \
+                 set up: the VTA has not started, or has not yet connected to its mediator."
+            ));
+            out.push(
+                "Nothing more is needed from this setup. To grant this identity admin access, \
+                 ask your VTA admin to run:"
+                    .into(),
+            );
+            out.push(String::new());
+            out.push(grant);
+            out.push(String::new());
+            out.push(format!(
+                "Once the VTA is running and connected to its mediator, run any PNM command \
+                 (e.g. `pnm health`): PNM rotates to a fresh long-lived did:key on first \
+                 connect and drops the temp DID from the ACL. If `pnm health` still cannot \
+                 reach {vta_did}, check the VTA's and the mediator's logs."
+            ));
+        }
         GrantCheck::Unchecked(why) => {
             out.push(format!(
                 "Could not reach {vta_did} to check whether it accepts {did}: {why}"
@@ -540,11 +603,7 @@ fn grant_report(
             out.push(String::new());
             out.push(grant);
             out.push(String::new());
-            out.push(
-                "Then run any PNM command (e.g. `pnm health`): PNM rotates to a fresh \
-                 long-lived did:key on first connect and drops the temp DID from the ACL."
-                    .into(),
-            );
+            out.push(then.into());
         }
     }
     if !non_interactive {
@@ -744,14 +803,7 @@ mod tests {
     const TEMP: &str = "did:key:z6MkTemp";
 
     fn report(check: &GrantCheck, non_interactive: bool) -> String {
-        grant_report(
-            check,
-            "my-vta",
-            "did:webvh:vta.example",
-            TEMP,
-            non_interactive,
-        )
-        .join("\n")
+        grant_report(check, "did:webvh:vta.example", TEMP, non_interactive).join("\n")
     }
 
     /// Once the VTA accepts the phase-1 identity (a deferred setup baked it into
@@ -803,6 +855,74 @@ mod tests {
             GrantCheck::from_connect(down, || None).0,
             GrantCheck::Unchecked(_)
         ));
+    }
+
+    /// An error wrapping a refusal (the rotation's `acl/swap-key` adds the grant
+    /// hint around the VTA's `Forbidden`) is still "not granted": the type is
+    /// found through the source chain, not read off the text.
+    #[test]
+    fn a_wrapped_auth_refusal_is_not_granted() {
+        #[derive(Debug)]
+        struct Wrapped(VtaError);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "rotate: acl/swap-key failed: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let refused: Result<VtaClient, Box<dyn std::error::Error>> = Err(Box::new(Wrapped(
+            VtaError::Forbidden("DID not in ACL".into()),
+        )));
+        assert!(matches!(
+            GrantCheck::from_connect(refused, || None).0,
+            GrantCheck::NotGranted
+        ));
+    }
+
+    /// A mediator refusing delivery to the VTA is the expected state of a stack
+    /// whose VTA is not yet on its mediator: reported calmly, with no raw
+    /// mediator response, and with the grant still named.
+    #[test]
+    fn a_refused_delivery_reads_as_not_reachable_yet() {
+        let body = r#"{"sessionId":"s","httpCode":403,"errorCode":73,"message":"{\"code\":\"e.p.delivery.refused\"}"}"#;
+        let refused: Result<VtaClient, Box<dyn std::error::Error>> =
+            Err(Box::new(VtaError::DeliveryRefused {
+                recipient: "did:webvh:vta.example".into(),
+                detail: body.into(),
+            }));
+        let check = GrantCheck::from_connect(refused, || None).0;
+        assert!(matches!(check, GrantCheck::VtaNotReachable), "{check:?}");
+        for non_interactive in [false, true] {
+            let text = report(&check, non_interactive);
+            assert!(
+                text.contains(&format!("vta import-did --did {TEMP} --role admin")),
+                "{text}"
+            );
+            assert!(!text.contains("Could not reach"), "{text}");
+            assert!(!text.contains("sessionId"), "{text}");
+            assert!(!text.contains("delivery.refused"), "{text}");
+        }
+    }
+
+    /// The stored session is printed before the check, so the result follows
+    /// the "Checking…" line rather than the summary splitting them.
+    #[test]
+    fn the_session_summary_is_not_part_of_the_check_result() {
+        let summary = session_summary("my-vta", "did:webvh:vta.example", TEMP, false).join("\n");
+        assert!(summary.contains("Session stored for 'my-vta'"), "{summary}");
+        for check in [
+            GrantCheck::NotGranted,
+            GrantCheck::VtaNotReachable,
+            GrantCheck::Unchecked("x".into()),
+        ] {
+            let text = report(&check, false);
+            assert!(!text.contains("Session stored"), "{check:?}: {text}");
+            assert!(!text.starts_with('\n'), "{check:?}: {text:?}");
+        }
     }
 
     #[test]

@@ -1690,12 +1690,9 @@ async fn rotate_key_over_client(
             crate::client::SwapAclRequest::new(presentation),
         )
         .await
-        .map_err(|e| {
-            format!(
-                "rotate: acl/swap-key failed: {e} — has your admin run \
-                 `vta import-did --did {} --role admin` yet?",
-                session.client_did
-            )
+        .map_err(|source| SwapKeyFailed {
+            temp_did: session.client_did.clone(),
+            source,
         })?;
 
     Ok(Session {
@@ -1711,6 +1708,37 @@ async fn rotate_key_over_client(
         // the admin or initiator role, and `whoami` does not carry it).
         granted_by: (!swapped.created_by.is_empty()).then_some(swapped.created_by),
     })
+}
+
+/// `acl/swap-key` refused or failed during a pending rotation.
+///
+/// Keeps the [`VtaError`](crate::error::VtaError) as its
+/// [`source`](std::error::Error::source) rather than flattening it into the
+/// message, so a caller can still tell a VTA that has not granted the temp DID
+/// (`is_auth`) from one it could not reach — `pnm setup` reports the two
+/// differently. `Display` is unchanged: the failure, and the grant that is
+/// usually missing.
+#[derive(Debug)]
+struct SwapKeyFailed {
+    temp_did: String,
+    source: crate::error::VtaError,
+}
+
+impl std::fmt::Display for SwapKeyFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rotate: acl/swap-key failed: {} — has your admin run \
+             `vta import-did --did {} --role admin` yet?",
+            self.source, self.temp_did
+        )
+    }
+}
+
+impl std::error::Error for SwapKeyFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// The origin (`scheme://host[:port]`) of `base_url`, used to bind a cached

@@ -62,6 +62,30 @@ pub enum VtaError {
     #[error("tsp transport error: {0}")]
     TspTransport(String),
 
+    /// The mediator answered, and would not take a message for `recipient`
+    /// (`e.p.delivery.refused`).
+    ///
+    /// The mediator gives one uniform refusal for every recipient-side reason
+    /// — the recipient holds no account there, may not receive, or its access
+    /// list blocks the sender — so a sender cannot probe which DIDs it serves.
+    /// The reason is in the mediator's log, not here. In practice it means the
+    /// recipient is not (yet) reachable through that mediator: most often a
+    /// VTA that has not started, or has not yet connected to the mediator its
+    /// DID document names.
+    ///
+    /// Kept apart from [`Self::TspTransport`] because it is not a transport
+    /// failure (the mediator was reached and answered) and the remedy is on
+    /// the recipient's side, not a retry or another `--transport`. `detail` is
+    /// the mediator's response as received, for debug logging; `Display`
+    /// leaves it out.
+    #[error("the mediator would not accept messages for {recipient}")]
+    DeliveryRefused {
+        /// The DID the message was addressed to.
+        recipient: String,
+        /// The mediator's response, as received.
+        detail: String,
+    },
+
     /// Requests are being sent, but their replies are not reaching this client.
     ///
     /// Raised once [`crate::client::REPLY_TIMEOUT_BREAKER`] reply timeouts have
@@ -829,6 +853,11 @@ impl VtaError {
                  reach the VTA over another transport: `--transport didcomm` / \
                  `--transport rest`.",
             ),
+            Self::DeliveryRefused { .. } => Some(
+                "The mediator is up but does not accept messages for this recipient. If it \
+                 is a VTA, check that it is running and connected to the mediator its DID \
+                 document names; the mediator's log records the specific reason.",
+            ),
             Self::RepliesNotArriving { .. } => Some(
                 "Requests reach the VTA but its replies do not reach this client: the \
                  client's mediator inbox is not being collected. Reconnect the session \
@@ -929,6 +958,59 @@ fn limiter_from_body(limited_by: RateLimitSource, body: &str) -> Option<String> 
     let text = body.trim();
     (limited_by != RateLimitSource::Upstream && !text.is_empty())
         .then(|| text.chars().take(MAX_LIMITER_LEN).collect())
+}
+
+/// The mediator's problem code for a refused delivery.
+#[cfg(feature = "tsp")]
+const DELIVERY_REFUSED_CODE: &str = "e.p.delivery.refused";
+
+/// Whether an HTTP error body is a mediator's `e.p.delivery.refused`.
+///
+/// The mediator answers a refused inbound message with a JSON envelope whose
+/// `message` is itself the problem report's JSON (`{"code": "…", "comment":
+/// "…"}`). Read structurally: a body that only mentions the code somewhere
+/// else is not one.
+#[cfg(feature = "tsp")]
+fn is_delivery_refused_body(body: &str) -> bool {
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let code_of = |v: &serde_json::Value| {
+        v.get("code")
+            .and_then(|c| c.as_str())
+            .map(|c| c == DELIVERY_REFUSED_CODE)
+    };
+    if code_of(&envelope) == Some(true) {
+        return true;
+    }
+    envelope
+        .get("message")
+        .and_then(|m| m.as_str())
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|inner| code_of(&inner))
+        .unwrap_or(false)
+}
+
+/// The [`VtaError`] for a failure to form a TSP relationship with `peer`.
+///
+/// A mediator that refused the invite for its recipient
+/// (`e.p.delivery.refused`) becomes [`VtaError::DeliveryRefused`], so a caller
+/// can tell "the peer is not reachable through its mediator" from a transport
+/// failure; anything else stays [`VtaError::TspTransport`].
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_relate_error(peer: &str, e: &(dyn std::error::Error + 'static)) -> VtaError {
+    use affinidi_tdk::messaging::errors::ATMError;
+    let refused = e
+        .downcast_ref::<ATMError>()
+        .and_then(ATMError::http_status)
+        .filter(|s| s.status == 403 && is_delivery_refused_body(&s.body));
+    match refused {
+        Some(status) => VtaError::DeliveryRefused {
+            recipient: peer.to_string(),
+            detail: status.to_string(),
+        },
+        None => VtaError::TspTransport(format!("TSP relationship failed: {e}")),
+    }
 }
 
 impl From<crate::did_key::DidKeyError> for VtaError {
@@ -1376,5 +1458,53 @@ mod version_age_hint_tests {
         );
         assert_eq!(between, "");
         assert_eq!(version_age_hint("not-a-uri", &served(&["0.2"])), "");
+    }
+}
+
+#[cfg(all(test, feature = "tsp"))]
+mod tsp_relate_error_tests {
+    use super::{VtaError, tsp_relate_error};
+    use affinidi_tdk::messaging::errors::{ATMError, HttpStatusError};
+
+    /// What the mediator sends when it refuses a message for its recipient.
+    const REFUSED: &str = r#"{"sessionId":"s-1","httpCode":403,"errorCode":73,"errorCodeStr":"DIDCommProblemReport","message":"{\"code\":\"e.p.delivery.refused\",\"comment\":\"Message not accepted for delivery\"}"}"#;
+
+    fn status(code: u16, body: &str) -> ATMError {
+        HttpStatusError::from_parts("send TSP message", code, None, None, body.to_string()).into()
+    }
+
+    #[test]
+    fn a_refused_delivery_is_typed() {
+        match tsp_relate_error("did:example:vta", &status(403, REFUSED)) {
+            VtaError::DeliveryRefused { recipient, detail } => {
+                assert_eq!(recipient, "did:example:vta");
+                assert!(detail.contains("e.p.delivery.refused"), "{detail}");
+            }
+            other => panic!("expected DeliveryRefused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn its_display_leaves_out_the_mediator_response() {
+        let shown = tsp_relate_error("did:example:vta", &status(403, REFUSED)).to_string();
+        assert!(!shown.contains("sessionId"), "{shown}");
+        assert!(shown.contains("did:example:vta"), "{shown}");
+    }
+
+    #[test]
+    fn other_refusals_stay_transport_errors() {
+        let denied = r#"{"httpCode":403,"message":"{\"code\":\"e.p.direct_delivery.denied\"}"}"#;
+        for e in [
+            status(403, denied),
+            status(500, REFUSED),
+            status(403, "e.p.delivery.refused"),
+            ATMError::TransportError("connection reset".into()),
+        ] {
+            let mapped = tsp_relate_error("did:example:vta", &e);
+            assert!(
+                matches!(mapped, VtaError::TspTransport(ref m) if m.starts_with("TSP relationship failed")),
+                "{e}: {mapped:?}"
+            );
+        }
     }
 }
