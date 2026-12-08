@@ -134,10 +134,12 @@ pub struct Preview {
     /// claims, so putting it there would put it on the wire, and this is an
     /// at-rest decision rather than something a verifier is owed.
     ///
-    /// Freezing it for the preview's lifetime is also the honest reading: a
-    /// preview is a snapshot of what the holder was shown, it is single-use,
-    /// and it expires in minutes. A holder who changes the override afterwards
-    /// previews again.
+    /// It is a floor, not the whole answer: presenting re-reads the current
+    /// release of the claims the preview would disclose and asks for an
+    /// approval when either says so
+    /// ([`PersonaStore::requires_step_up_now`], VTI-B049). A release tightened
+    /// to `stepUp` after the preview is enforced on it; one lowered after the
+    /// preview never relaxes it.
     ///
     /// `false` on a preview written before this field existed — which is what
     /// those previews enforced.
@@ -296,14 +298,12 @@ impl PersonaStore {
         Ok(true)
     }
 
-    /// Whether this preview would disclose anything the holder has to approve
-    /// afresh — any claim whose type resolves to [`ReleaseRequirement::StepUp`].
+    /// Whether this preview needed a fresh approval when it was built — any
+    /// claim whose type resolved to [`ReleaseRequirement::StepUp`].
     ///
-    /// Whether this preview needs a fresh approval before it may be presented.
-    ///
-    /// Reads the decision [`create_preview`](Self::create_preview) recorded.
-    /// See [`Preview::step_up_required`] for why it is stored rather than
-    /// re-derived here.
+    /// Reads the decision [`create_preview`](Self::create_preview) recorded,
+    /// and only that. Presenting asks [`Self::requires_step_up_now`], which
+    /// also reads the claims' current release.
     #[must_use]
     pub fn requires_step_up(preview: &Preview) -> bool {
         preview.step_up_required

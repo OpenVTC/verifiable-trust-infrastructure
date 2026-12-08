@@ -189,9 +189,28 @@ async fn a_purge_says_it_was_a_purge() {
 
     seed_member(&mock, &member_did, VtcRole::Member).await;
 
-    purge_member(&mock.vtc.state, super_admin, &member_did)
-        .await
-        .expect("purge succeeds");
+    // Every purge takes the actor's gesture, bound to the document (VTI-B126).
+    const PURGE: &str = "https://trusttasks.org/spec/vtc/members/purge/0.1";
+    let payload = serde_json::json!({ "did": member_did });
+    vtc_service::acl::bound_step_up::record_mark_for_test(
+        &mock.vtc.state,
+        super_admin,
+        PURGE,
+        &payload,
+    )
+    .await
+    .unwrap();
+    purge_member(
+        &mock.vtc.state,
+        super_admin,
+        &member_did,
+        vtc_service::acl::admin_consent::Operation {
+            type_uri: PURGE,
+            payload: &payload,
+        },
+    )
+    .await
+    .expect("purge succeeds");
 
     let doc = member
         .next_trust_task(Duration::from_secs(30))

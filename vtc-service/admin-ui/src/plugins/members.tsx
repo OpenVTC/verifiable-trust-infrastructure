@@ -66,7 +66,7 @@ import { useConfirm } from "@/components/ConfirmDialog";
 import { formatIso as formatDate, shortenDid } from "@/lib/format";
 import { setCommunityRole } from "@/lib/acl";
 import { adminRemoveMember } from "@/lib/member-removal";
-import { gestureFromConfirm, type ConfirmGesture } from "@/lib/signed-act";
+import { gestureFromConfirm, postSignedWithStepUp, type ConfirmGesture } from "@/lib/signed-act";
 
 const TRUST_TASK_LIST =
   "https://trusttasks.org/spec/vtc/members/list/0.2";
@@ -247,10 +247,14 @@ async function fetchRemovedMembers(): Promise<RemovedMemberRow[]> {
   return body.removed;
 }
 
-async function purgeMember(did: string): Promise<void> {
-  // Super-admin only, checked against the signer's ACL row resolved *now*
-  // — so an operator demoted since sign-in is refused.
-  await postSignedTrustTask<unknown>(TRUST_TASK_PURGE, { did });
+async function purgeMember(args: { did: string; confirmGesture: ConfirmGesture }): Promise<void> {
+  // `vtc.members.manage`, checked against the signer's ACL row resolved
+  // *now* — so an operator demoted since sign-in is refused. A purge cannot
+  // be undone, so the VTC asks for the administrator's passkey gesture bound
+  // to it (`details.stepUpRequest`): the console key signs the document but
+  // cannot make the gesture, so `postSignedWithStepUp` has the administrator
+  // answer it and sends the identical document again (VTI-B126).
+  await postSignedWithStepUp<unknown>(TRUST_TASK_PURGE, { did: args.did }, args.confirmGesture);
 }
 
 type RemovedSortKey = "did" | "removed" | "slot";
@@ -276,17 +280,18 @@ function removedValue(m: RemovedMemberRow, key: RemovedSortKey): SortValue {
 /// Departed members whose Member row was kept as a tombstone (Tombstone /
 /// Historical disposition). They have no ACL, so they don't show in the active
 /// list — surfaced here so operators can see who left and permanently purge the
-/// lingering rows. Purge is super-admin only (the button 403s otherwise).
+/// lingering rows. Purge takes `vtc.members.manage` and a passkey gesture.
 function RemovedMembers() {
   const queryClient = useQueryClient();
   const confirm = useConfirm();
+  const confirmGesture = gestureFromConfirm(confirm);
   const query = useQuery({
     queryKey: ["members-removed"],
     queryFn: fetchRemovedMembers,
   });
 
   const purgeMutation = useMutation({
-    mutationFn: purgeMember,
+    mutationFn: (did: string) => purgeMember({ did, confirmGesture }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["members-removed"] });
       void queryClient.invalidateQueries({ queryKey: ["members"] });

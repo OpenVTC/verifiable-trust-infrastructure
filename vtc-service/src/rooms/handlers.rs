@@ -151,8 +151,13 @@ impl RoomHost for VtcRoomHost {
     /// every actor *is* the membership this service was built never to learn.
     ///
     /// A failed write is logged and swallowed. The alternative is refusing an operation that
-    /// already succeeded, which turns an audit outage into a room outage. The audit chain's
-    /// own integrity is protected by its hash chain, which makes a gap visible to a verifier.
+    /// already succeeded, which turns an audit outage into a room outage. The cost is that
+    /// the operation goes unrecorded **without trace in the chain**: a row that was never
+    /// written was never linked, so the next row chains to the last one written and a
+    /// verifier sees an intact chain, not a gap (VTI-B136). The hash chain proves that rows
+    /// written were not altered or removed afterwards; it says nothing about rows that were
+    /// never written. The `error`-level log line below is the only record of the miss, so an
+    /// operator who needs a complete trail alerts on it.
     async fn audit(&self, room: &Room, authorized: &AuthorizedAction, event: RoomAudit<'_>) {
         let Some(writer) = self.0.audit_writer.as_ref() else {
             return;
