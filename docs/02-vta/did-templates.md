@@ -145,6 +145,38 @@ non-portable. Mint it serverless at the identifier-registry slot URL swiyu's
 API assigned, then upload the log to that slot; swiyu wallets do not accept a
 self-hosted log. See `docs/05-design-notes/oid4vp-wallet-verifier.md`.
 
+### An X-Wing key-agreement key
+
+A template may publish a post-quantum key-agreement key beside its X25519 one:
+a `keyAgreement` slot whose `algorithms` is exactly `["xwing"]`, rendered into
+an `XWingKeyAgreementKey2026` method under `keyAgreement` (`keys/_shared/0.2`
+CONVENTIONS §7: `publicKeyMultibase` is `z` + base58btc of the raw 1216-byte
+key, no multicodec prefix, no JWK form). Senders that understand it — today
+`external/credentials/issue/0.4` — seal sealed-transfer v2 to it; it is never a
+DIDComm or TSP key.
+
+```json
+"keys": {
+  "signing": { "purpose": "signing",      "algorithms": ["ed25519"] },
+  "ka":      { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+  "pq-ka":   { "purpose": "keyAgreement", "algorithms": ["xwing"] }
+},
+"document": { "verificationMethod": [ …,
+  { "id": "{DID}#key-2", "type": "XWingKeyAgreementKey2026",
+    "controller": "{DID}", "publicKeyMultibase": "{PQ_KA_KEY_MB}" } ],
+  "keyAgreement": ["{DID}#key-1", "{DID}#key-2"] }
+```
+
+Nothing is minted for the slot: its key is derived from the `ka` slot's X25519
+secret (`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`), so
+whoever holds that secret holds the X-Wing one too and no new secret is stored
+or delivered. Validation therefore requires an `x25519` slot named `ka`, refuses
+`xwing` beside another algorithm, on the `ka` slot itself or under any purpose
+but `keyAgreement`, and allows one such slot. **It is opt-in: no built-in
+template declares one**, because a second `keyAgreement` method of a type a
+DIDComm or TSP stack does not know has not been shown harmless to every peer
+that resolves the document.
+
 ### Caller-supplied
 
 Anything else. Declare them in `requiredVars` (must be provided) or

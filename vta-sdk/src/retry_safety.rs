@@ -855,6 +855,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // item 5) — not by sending this one again — and spent none of the
     // binding's rate.
     (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3, RetrySafe),
+    // 0.4: 0.3's request and response, sealed v2 to a published X-Wing key.
+    (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4, RetrySafe),
     // The room oracle mints a presentation and **stores nothing** — the spec's
     // own `sideEffects: none`. A second execution leaves this VTA's state
     // byte-identical, which is what `RetrySafe` means; it does not mean the

@@ -852,7 +852,13 @@ digest = "sha256:6e9cebdcaee38b4977f5e1af1eadfd377fc60562f750d4c53cc1f5b11bfe579
 slug = "external/credentials/issue"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/external/credentials/issue/0.3"
-digest = "sha256:e6b75d2930ac5ec9d8dd6e30922430120453d30d63b1f33980c5704dae65bda5"
+digest = "sha256:9d71429bb08ee8fca3e1d6706136e85c54993971bbbedef77e95925029635fd5"
+
+[[task]]
+slug = "external/credentials/issue"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/external/credentials/issue/0.4"
+digest = "sha256:bde0b29db0c82729d6f92bfa7ac0c30bed8cc73b84d3a1629cf820665854b29e"
 
 [[task]]
 slug = "git-ns/account/link"

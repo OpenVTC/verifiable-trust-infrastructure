@@ -33,7 +33,7 @@ use vta_sdk::sealed_transfer::ExternalCredentialPayload;
 use vti_common::blob_store::StorageOp;
 use vti_common::blob_store::presigned::{PresignAction, PresignedRequest, Presigner, checksum_b64};
 use vti_common::error::AppError;
-use vti_specs::external::credentials::issue::v0_3 as issue;
+use vti_specs::external::credentials::issue::v0_4 as issue;
 use zeroize::Zeroizing;
 
 pub use crate::outbound::PeerError;
@@ -48,6 +48,12 @@ pub const TTL_SECONDS: i64 = 300;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ISSUE: &str = <issue::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `external/credentials/issue/0.3`, for a VTA that does not serve 0.4: the
+/// same request and response, always sealed v1.
+#[allow(deprecated)] // 0.3, still served by older VTAs.
+const ISSUE_0_3: &str =
+    <vti_specs::external::credentials::issue::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// The VTA's refusal of an issuance: its code, message and `details`.
 struct Refusal {
@@ -88,6 +94,10 @@ pub struct VtaStorage {
     /// The id this community's key agreement secret is held under: what its
     /// own DID document lists (VTI-KEY-150). `#key-1` unless set.
     key_agreement_id: Option<String>,
+    /// Resolves this community's own DID document, to learn whether it
+    /// publishes an X-Wing key-agreement method (`issue/0.4` consumer item 6).
+    /// Without one, a credential opens under whichever version it was sealed.
+    did_resolver: Option<affinidi_did_resolver_cache_sdk::DIDCacheClient>,
 }
 
 impl VtaStorage {
@@ -101,7 +111,20 @@ impl VtaStorage {
             community_did,
             secrets,
             key_agreement_id: None,
+            did_resolver: None,
         }
+    }
+
+    /// Resolve this community's own DID document before opening a credential,
+    /// so that a community publishing an X-Wing key-agreement method refuses a
+    /// classical (v1) seal (`external/credentials/issue/0.4` consumer item 6).
+    #[must_use]
+    pub fn with_did_resolver(
+        mut self,
+        resolver: affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    ) -> Self {
+        self.did_resolver = Some(resolver);
+        self
     }
 
     /// The id the community's key agreement secret is held under, as its own
@@ -134,18 +157,19 @@ impl VtaStorage {
 
     /// Ask for the batch `asked`; the sealed answer, or the VTA's refusal.
     async fn issue(&self, asked: &Value) -> Result<Result<String, Refusal>, AppError> {
-        let reply = self
-            .vta
-            .exchange(ISSUE, asked, REPLY_TIMEOUT)
-            .await
-            .map_err(|e| match e {
-                PeerError::Transient(m) => {
-                    unavailable(format!("the community's VTA could not be reached: {m}"))
-                }
-                PeerError::NoMatchingProtocol(m) => unavailable(format!(
-                    "the community's VTA shares no transport with this community: {m}"
-                )),
-            })?;
+        let mut reply = self.exchange(ISSUE, asked).await?;
+        // A VTA that does not serve 0.4 refuses before doing anything; the same
+        // request is asked at 0.3, whose answer is always sealed v1.
+        let mut uri = ISSUE;
+        if reply.type_uri.slug() == "trust-task-error"
+            && matches!(
+                reply.payload["code"].as_str(),
+                Some("unsupportedType" | "unsupportedVersion")
+            )
+        {
+            uri = ISSUE_0_3;
+            reply = self.exchange(ISSUE_0_3, asked).await?;
+        }
         if reply.type_uri.slug() == "trust-task-error" {
             return Ok(Err(Refusal {
                 code: reply.payload["code"]
@@ -156,7 +180,26 @@ impl VtaStorage {
                 details: reply.payload.get("details").cloned(),
             }));
         }
-        read_batch_answer(&reply, asked).map(Ok)
+        read_batch_answer(&reply, uri, asked).map(Ok)
+    }
+
+    /// One Trust Task to the VTA and its signed reply.
+    async fn exchange(
+        &self,
+        uri: &str,
+        asked: &Value,
+    ) -> Result<trust_tasks_rs::TrustTask<Value>, AppError> {
+        self.vta
+            .exchange(uri, asked, REPLY_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                PeerError::Transient(m) => {
+                    unavailable(format!("the community's VTA could not be reached: {m}"))
+                }
+                PeerError::NoMatchingProtocol(m) => unavailable(format!(
+                    "the community's VTA shares no transport with this community: {m}"
+                )),
+            })
     }
 
     /// What the VTA says of `account` in `context` for objects under `prefix`
@@ -176,6 +219,38 @@ impl VtaStorage {
         }
     }
 
+    /// Open a sealed credential the VTA issued to this community.
+    ///
+    /// When this community's own DID document publishes an X-Wing
+    /// key-agreement method, only a v2 bundle sealed to it opens (`issue/0.4`
+    /// consumer item 6); otherwise either version does. The X-Wing secret is
+    /// derived from the X25519 key-agreement secret, as the DID template that
+    /// published the method derived its public key.
+    async fn open_credential(&self, armored: &str) -> Result<ExternalCredentialPayload, AppError> {
+        let x25519 = self.key_agreement_secret().await?;
+        let published = self.published_xwing_key().await?;
+        open_sealed(armored, &x25519, published.as_ref())
+    }
+
+    /// The X-Wing key-agreement key this community's own DID document
+    /// publishes, if it does and a resolver is configured.
+    async fn published_xwing_key(
+        &self,
+    ) -> Result<Option<vta_sdk::sealed_transfer::XWingPublicKey>, AppError> {
+        let Some(resolver) = &self.did_resolver else {
+            return Ok(None);
+        };
+        let resolved = resolver
+            .resolve(&self.community_did)
+            .await
+            .map_err(|e| unavailable(format!("could not resolve this community's DID: {e}")))?;
+        let doc = serde_json::to_value(&resolved.doc)
+            .map_err(|e| unavailable(format!("this community's DID document: {e}")))?;
+        vta_sdk::sealed_transfer::xwing_vm::find_xwing_key_agreement(&doc)
+            .map(|found| found.map(|(_, key)| key))
+            .map_err(|e| unavailable(format!("this community's DID document: {e}")))
+    }
+
     /// This community's X25519 key-agreement secret: what the VTA sealed to.
     async fn key_agreement_secret(&self) -> Result<Zeroizing<[u8; 32]>, AppError> {
         let id = self
@@ -190,6 +265,34 @@ impl VtaStorage {
         })?;
         Ok(Zeroizing::new(bytes))
     }
+}
+
+/// Open a credential sealed to a community whose X25519 key-agreement secret
+/// is `x25519`, and which publishes the X-Wing key `published`, if any.
+///
+/// Publishing one means asking for the post-quantum seal, so only a v2 bundle
+/// sealed to it opens (`external/credentials/issue/0.4` consumer item 6), and
+/// the published key must be the one the secret derives. Publishing none, the
+/// bundle opens under whichever version it was sealed.
+fn open_sealed(
+    armored: &str,
+    x25519: &[u8; 32],
+    published: Option<&vta_sdk::sealed_transfer::XWingPublicKey>,
+) -> Result<ExternalCredentialPayload, AppError> {
+    let (xwing, xwing_pub) =
+        vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(x25519);
+    let opened = match published {
+        Some(key) if *key != xwing_pub => {
+            return Err(unavailable(
+                "this community's DID publishes an X-Wing key-agreement key that its \
+                 key-agreement secret does not derive; the VTA's answers cannot be opened"
+                    .into(),
+            ));
+        }
+        Some(_) => vta_sdk::client::open_external_credential_pq(armored, &xwing),
+        None => vta_sdk::client::open_external_credential_either(armored, x25519, &xwing),
+    };
+    opened.map_err(|e| unavailable(format!("the storage requests did not open: {e}")))
 }
 
 struct AccountPresigner {
@@ -208,9 +311,7 @@ impl AccountPresigner {
         armored: &str,
         count: usize,
     ) -> Result<Vec<PresignedRequest>, AppError> {
-        let secret = self.link.key_agreement_secret().await?;
-        let credential = vta_sdk::client::open_external_credential(armored, &secret)
-            .map_err(|e| unavailable(format!("the storage requests did not open: {e}")))?;
+        let credential = self.link.open_credential(armored).await?;
         let ExternalCredentialPayload::PresignedRequests { requests, .. } = &credential else {
             return Err(unavailable(format!(
                 "external account `{}` answered a presign batch with something else",
@@ -378,9 +479,10 @@ fn batch_request(
 /// task's answer, for exactly the batch asked.
 fn read_batch_answer(
     reply: &trust_tasks_rs::TrustTask<Value>,
+    uri: &str,
     asked: &Value,
 ) -> Result<String, AppError> {
-    if reply.type_uri.to_string() != format!("{ISSUE}#response") {
+    if reply.type_uri.to_string() != format!("{uri}#response") {
         return Err(unavailable(
             "the community's VTA answered a storage request with something else".into(),
         ));
@@ -602,7 +704,7 @@ mod tests {
             "https://trusttasks.org/spec/external/accounts/get/0.2#response",
             json!({}),
         );
-        assert!(read_batch_answer(&reply, &asked()).is_err());
+        assert!(read_batch_answer(&reply, ISSUE, &asked()).is_err());
     }
 
     /// A direct upload's batch is the specification's payload, each write carrying
@@ -631,7 +733,7 @@ mod tests {
             checksum_b64(&[9; 32])
         );
         assert_eq!(v["ttlSeconds"], TTL_SECONDS);
-        serde_json::from_value::<issue::Payload>(v.clone()).expect("conforms to issue 0.3");
+        serde_json::from_value::<issue::Payload>(v.clone()).expect("conforms to issue 0.4");
 
         let mut other = v["presign"].clone();
         other["objectKey"] = json!("zOther");
@@ -646,7 +748,9 @@ mod tests {
                 "presign": other,
             }),
         );
-        let err = read_batch_answer(&reply, &v).unwrap_err().to_string();
+        let err = read_batch_answer(&reply, ISSUE, &v)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("different batch"), "{err}");
     }
 
@@ -658,6 +762,10 @@ mod tests {
         fits: usize,
         names_max: bool,
         asked: std::sync::Mutex<Vec<(String, usize)>>,
+        /// Seal v2 to this X-Wing key instead of v1 to `community_x25519`.
+        seal_to_xwing: Option<vta_sdk::sealed_transfer::XWingPublicKey>,
+        /// Serve 0.4; a VTA that does not refuses it `unsupportedType`.
+        serves_0_4: bool,
     }
 
     #[async_trait]
@@ -669,8 +777,8 @@ mod tests {
             _: Duration,
         ) -> Result<trust_tasks_rs::TrustTask<Value>, PeerError> {
             use vta_sdk::sealed_transfer::{
-                AssertionProof, InMemoryNonceStore, PresignedEntry, ProducerAssertion,
-                SealedPayloadV1, armor, seal_payload,
+                AssertionProof, InMemoryNonceStore, PresignedEntry, ProducerAssertion, Recipient,
+                SealedPayloadV1, armor, seal_payload_to,
             };
             let ops = payload["presign"]["requests"].as_array().unwrap().clone();
             self.asked
@@ -683,6 +791,9 @@ mod tests {
                     json!({ "code": code, "message": "no", "retryable": false, "details": details }),
                 ))
             };
+            if type_uri == ISSUE && !self.serves_0_4 {
+                return error("unsupportedType", json!({}));
+            }
             // Conformance item 4, as `vta_external::batch::check_batch` holds it.
             let needs = ops.iter().any(|op| {
                 matches!(
@@ -725,8 +836,12 @@ mod tests {
             ));
             let mut id = [0u8; 16];
             rand::fill(&mut id);
-            let bundle = seal_payload(
-                &self.community_x25519,
+            let recipient = match &self.seal_to_xwing {
+                Some(k) => Recipient::XWing(k.clone()),
+                None => Recipient::X25519(self.community_x25519),
+            };
+            let bundle = seal_payload_to(
+                &recipient,
                 id,
                 ProducerAssertion {
                     producer_did: "did:key:zVta".into(),
@@ -777,7 +892,7 @@ mod tests {
             .collect()
     }
 
-    /// `issue/0.3` consumer item 5: a batch refused `responseTooLarge` is asked
+    /// `issue/0.4` consumer item 5: a batch refused `responseTooLarge` is asked
     /// for again in parts — of `maxOperations` when given, else halves — and
     /// every operation is answered, in order.
     #[tokio::test]
@@ -796,6 +911,8 @@ mod tests {
                 fits,
                 names_max,
                 asked: Default::default(),
+                seal_to_xwing: None,
+                serves_0_4: true,
             })
         };
         let urls = |reqs: &[PresignedRequest]| -> Vec<String> {
@@ -864,6 +981,123 @@ mod tests {
             .map(|(_, n)| *n)
             .collect();
         assert_eq!(sizes, [3, 2, 1]);
+    }
+
+    fn community_x25519(bytes: &[u8; 32]) -> [u8; 32] {
+        use affinidi_secrets_resolver::secrets::Secret;
+        let s = Secret::generate_x25519(None, Some(bytes)).unwrap();
+        s.get_public_bytes().try_into().unwrap()
+    }
+
+    /// `external/credentials/issue/0.4`, sent first; a VTA that does not serve
+    /// it refuses `unsupportedType`, and the same batch is asked at 0.3, whose
+    /// v1 answer opens for a community that publishes no X-Wing key.
+    #[tokio::test]
+    async fn a_vta_without_0_4_is_asked_the_same_batch_at_0_3() {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        let vta = Arc::new(BatchVta {
+            community_x25519: community_x25519(&bytes),
+            fits: 64,
+            names_max: false,
+            asked: Default::default(),
+            seal_to_xwing: None,
+            serves_0_4: false,
+        });
+        let p = batch_presigner(vta.clone(), bytes).await;
+        let out = p
+            .presign_ops("rooms/", "o", Some("U"), &parts(2))
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        let asked = vta.asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            vec![(ISSUE.to_string(), 2), (ISSUE_0_3.to_string(), 2)]
+        );
+    }
+
+    /// `issue/0.4` Conformance item 13: a VTA that found the community's
+    /// X-Wing key-agreement method seals v2 to it, and the community opens it
+    /// with the secret its X25519 key-agreement secret derives.
+    #[tokio::test]
+    async fn a_v2_answer_opens_with_the_xwing_key_the_ka_secret_derives() {
+        let mut bytes = [0u8; 32];
+        rand::fill(&mut bytes);
+        let x25519_secret = {
+            use affinidi_secrets_resolver::secrets::Secret;
+            let s = Secret::generate_x25519(None, Some(&bytes)).unwrap();
+            let b: [u8; 32] = s.get_private_bytes().try_into().unwrap();
+            b
+        };
+        let (_, xwing) =
+            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&x25519_secret);
+        let vta = Arc::new(BatchVta {
+            community_x25519: community_x25519(&bytes),
+            fits: 64,
+            names_max: false,
+            asked: Default::default(),
+            seal_to_xwing: Some(xwing),
+            serves_0_4: true,
+        });
+        let p = batch_presigner(vta.clone(), bytes).await;
+        let out = p
+            .presign_ops("rooms/", "o", Some("U"), &parts(3))
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 3);
+    }
+
+    /// `issue/0.4` consumer item 6: a community whose DID publishes an X-Wing
+    /// key-agreement method refuses a v1 answer unopened, and opens a v2 one.
+    #[tokio::test]
+    async fn a_community_publishing_xwing_refuses_a_v1_answer() {
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, SealedPayloadV1,
+            armor, derive_xwing_keypair_for_key_agreement, seal_payload_to,
+        };
+        let x25519 = [5u8; 32];
+        let x25519_pub = {
+            use affinidi_secrets_resolver::secrets::Secret;
+            let s = Secret::generate_x25519(None, Some(&x25519)).unwrap();
+            let b: [u8; 32] = s.get_public_bytes().try_into().unwrap();
+            b
+        };
+        let (_, published) = derive_xwing_keypair_for_key_agreement(&x25519);
+        let set = SealedPayloadV1::ExternalCredential(Box::new(
+            ExternalCredentialPayload::PresignedRequests {
+                requests: vec![],
+                expires_at: "2030-01-01T00:00:00Z".into(),
+            },
+        ));
+        let seal = |to: Recipient| {
+            let set = set.clone();
+            async move {
+                let bundle = seal_payload_to(
+                    &to,
+                    [1u8; 16],
+                    ProducerAssertion {
+                        producer_did: "did:key:zVta".into(),
+                        proof: AssertionProof::PinnedOnly,
+                    },
+                    &set,
+                    &InMemoryNonceStore::new(),
+                )
+                .await
+                .unwrap();
+                armor::encode(&bundle)
+            }
+        };
+        let v1 = seal(Recipient::X25519(x25519_pub)).await;
+        let v2 = seal(Recipient::XWing(published.clone())).await;
+        assert!(open_sealed(&v1, &x25519, Some(&published)).is_err());
+        assert!(open_sealed(&v2, &x25519, Some(&published)).is_ok());
+        // Publishing none, either version opens.
+        assert!(open_sealed(&v1, &x25519, None).is_ok());
+        assert!(open_sealed(&v2, &x25519, None).is_ok());
+        // A published key the secret does not derive is refused outright.
+        let (_, other) = derive_xwing_keypair_for_key_agreement(&[6u8; 32]);
+        assert!(open_sealed(&v2, &x25519, Some(&other)).is_err());
     }
 
     #[test]

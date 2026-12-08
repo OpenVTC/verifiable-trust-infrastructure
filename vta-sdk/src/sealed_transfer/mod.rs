@@ -22,6 +22,7 @@ pub mod request;
 pub mod storage;
 pub mod template_bootstrap;
 pub mod verify;
+pub mod xwing_vm;
 
 pub use bundle::{
     ArmoredChunk, AssertionProof, AttestationQuoteAssertion, DidSignedAssertion,
@@ -36,9 +37,9 @@ pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{
-    HpkeSealed, HpkeSealedV2, XWingPublicKey, XWingSecret, derive_xwing_keypair, generate_keypair,
-    generate_xwing_keypair, open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal,
-    seal_v2 as hpke_seal_v2,
+    HpkeSealed, HpkeSealedV2, XWingPublicKey, XWingSecret, derive_xwing_keypair,
+    derive_xwing_keypair_for_key_agreement, generate_keypair, generate_xwing_keypair,
+    open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal, seal_v2 as hpke_seal_v2,
 };
 pub use nonce::{InMemoryNonceStore, NonceStore};
 pub use request::BootstrapRequest;

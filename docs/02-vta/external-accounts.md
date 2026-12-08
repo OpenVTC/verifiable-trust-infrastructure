@@ -56,12 +56,32 @@ redirect. The endpoint must be `https://` in both modes.
 
 The consumer (here the VTC) holds `external-auth-use` in the context — every
 role that holds `sign` derives it — and calls `external/credentials/issue`
-(0.1, or 0.3 for a batch).
+(0.1, or 0.3 / 0.4 for a batch).
 The credential comes back sealed to its own key-agreement key (the X25519
 derivation of a `did:key`, otherwise the first X25519 `keyAgreement` method of
 its DID document — with neither, the VTA refuses with `noKeyAgreement` before
 signing anything), inside a signed response. The consumer verifies that
 response's proof before opening the bundle: it is what anchors it.
+
+**`0.4` seals post-quantum to a consumer that publishes an X-Wing key.** Its
+wire is `0.3`'s; what changes is the seal. When the consumer's DID document
+lists an `XWingKeyAgreementKey2026` method under `keyAgreement`
+(`keys/_shared/0.2` CONVENTIONS §7 — found by its `type`, never its `#id`), the
+answer is sealed transfer **v2** (X-Wing) to that key; otherwise **v1** to the
+X25519 key as above. A published X-Wing method that fails its checks
+(`controller` not the DID, not `z`-base58btc, not exactly 1216 bytes) is
+refused — never downgraded to the classical key, since a document altered to
+break the method would otherwise downgrade the seal unseen. `responseTooLarge`
+is computed for the version the answer is actually sealed with (a v2 bundle is
+the smaller of the two). The SDK and the VTC send `0.4` and ask `0.3` again of a
+VTA that does not serve it; a consumer that publishes an X-Wing key refuses a
+v1 answer (`VtaClient::open_external_credential_pq`), one that does not opens
+either (`open_external_credential_either`). The X-Wing key is derived from the
+consumer's X25519 key-agreement secret
+(`sealed_transfer::derive_xwing_keypair_for_key_agreement`), so a DID publishes
+one by declaring an `xwing` slot in its template
+([DID templates](did-templates.md#an-x-wing-key-agreement-key)) and its holder
+needs no new secret.
 
 For an `s3-static-presign` account, `external/credentials/issue/0.3` takes a
 **presign batch** instead of a scope: up to 64 operations on one object (and at
