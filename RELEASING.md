@@ -243,10 +243,22 @@ guard had to overrule. Two things keep the guard's own run short:
 When the guard does find an under-bump it prints, per crate,
 `<crate>: proposed 0.16.2 is too small — … needs 0.17.0 or later`, and the
 one-step fix, `python3 scripts/fix-release-bump-sizes.py --raise <crates…>`.
-It also runs that fix itself and pushes it onto the Release PR (with
-`RELEASE_PLZ_TOKEN`); the run on the pushed commit skips the raised crates and
-is the verdict. release-plz drops the raise the next time it rewrites the PR,
-and the guard applies it again.
+The job's summary names the crates and the two ways to apply it:
+
+- **Actions → Release-plz → Run workflow** on `main`, with **raise** set to the
+  crates. The `Release-plz PR` job regenerates the Release PR and pushes the
+  raise onto it with the release identity, so CI runs on the result.
+- Or run the script on the Release PR's branch yourself, `git commit -as` and
+  push.
+
+The run on the pushed commit skips the raised crates and is the verdict.
+release-plz drops the raise the next time it rewrites the PR, so apply it when
+the Release PR is otherwise ready to merge.
+
+The guard used to push the raise itself. That needed the release identity's
+token in a `pull_request` job, where any writer's PR can read it (a
+same-repository PR runs its own copy of `ci.yml`), so it no longer does
+(SEC-4254).
 
 Every crate here is `0.x`, where cargo treats the **minor** field as the
 compatibility boundary: `0.21.4` → `0.21.5` is compatible, `0.21.4` → `0.22.0`
@@ -254,11 +266,20 @@ is not.
 
 ### 2. Merge it
 
-That's the release. Merging triggers the `release` job, which:
+That's the release. Merging runs, in order:
 
-- tags each crate (`<crate>-v<version>`),
-- publishes to crates.io in dependency order,
-- creates a GitHub Release per crate carrying its changelog section.
+- `Release-plz verify` — packages and verify-builds every crate about to
+  publish (`scripts/release-verify.py`), in a job with no `id-token`, no
+  environment and no secret, because every dependency's build script and proc
+  macro runs there;
+- `Release-plz release`, in the `release` environment (a reviewer approves
+  it), which compiles nothing (`publish_no_verify`, `RUSTC=/bin/false`) and:
+  - tags each crate (`<crate>-v<version>`),
+  - publishes to crates.io in dependency order with `cargo publish --no-verify`,
+  - creates a GitHub Release per crate carrying its changelog section.
+
+A crate that does not compile fails `Release-plz verify`, before anything is
+published or anyone is asked to approve.
 
 Nothing else publishes. An ordinary feature merge runs the same job and it does
 nothing, because every version is already on crates.io.
@@ -280,7 +301,7 @@ Two causes have halted a release, both on #1795:
 - **API that landed after the release was cut.** A crate is packaged from
   `main`, so if a later merge made it depend on a sibling change that no
   published version carries (#1803's `AppConfig.fjall`), it fails tarball
-  verification. The next Release PR bumps the changed sibling; merge it and the
+  verification (now in `Release-plz verify`, before anything publishes). The next Release PR bumps the changed sibling; merge it and the
   run resumes.
 
 A half-finished release can also break what is *already* published: crates
@@ -343,21 +364,61 @@ release from the branch's `RELEASE` file. The procedures are in
 
 ## Setup this depends on
 
-Two things must be true, and one of them is not yet:
+- **The release GitHub App** — the identity release-plz, Nightly, Backport and
+  *Prepare a named release* push, tag and open PRs as. GitHub suppresses
+  workflow runs for events authored by the default `GITHUB_TOKEN`, so without
+  it the Release PR opens with no CI on it (close-and-reopen it to trigger CI
+  before merging). The workflows check the token before using it
+  (`.github/actions/release-token`, #2646).
+- **Its credentials are environment secrets, never repository secrets**
+  (SEC-4254). A same-repository pull request runs its own copy of the workflow
+  files, so any writer can read every repository secret by opening one. An
+  environment secret reaches only a job that names the environment and runs on
+  a branch the environment allows:
 
-- **`RELEASE_PLZ_TOKEN`** — a PAT (contents + pull-requests write) or GitHub App
-  token. **Not currently set.** GitHub suppresses workflow runs for events
-  authored by the default `GITHUB_TOKEN`, so without it the Release PR opens
-  with no CI on it. With only DCO required it used to stay mergeable — the
-  one commit that publishes to crates.io would be the one commit CI never
-  built; with the cheap gates required (#2647) it instead waits on checks that
-  never start. Either way, close-and-reopen the Release PR to trigger CI
-  before merging. The workflows check the token before using it, and use a
-  GitHub App token instead when `RELEASE_APP_ID` / `RELEASE_APP_PRIVATE_KEY`
-  are set (`.github/actions/release-token`, #2646).
-- **Trusted Publishing** — already configured. crates.io mints a short-lived
-  token per run from the workflow's OIDC identity; no registry token is stored
-  in this repo. See `docs/05-design-notes/trusted-publishing.md`.
+  | Environment | Branches | Reviewers | Secrets | Jobs |
+  |---|---|---|---|---|
+  | `release` | `main`, `release/*` | the release maintainers | `RELEASE_APP_PRIVATE_KEY`; `RELEASE_PLZ_TOKEN` only if a PAT fallback is kept | `Release-plz release`, *Prepare a named release* |
+  | `release-bot` | `main` only | none | `RELEASE_APP_PRIVATE_KEY` | `Release-plz PR`, Nightly, Backport |
+
+  `RELEASE_APP_ID` stays a repository **variable** (not a secret).
+- **Trusted Publishing** — crates.io mints a short-lived token per run from the
+  workflow's OIDC identity; no registry token is stored in this repo. See
+  `docs/05-design-notes/trusted-publishing.md`.
+
+### Moving the release identity off the personal token (SEC-4254)
+
+Settings, in this order; none of them is in a file:
+
+1. **Create the GitHub App** (org settings → Developer settings → GitHub Apps),
+   no webhook, installed on **this repository only**, with repository
+   permissions **Contents: read and write**, **Pull requests: read and write**,
+   **Actions: read** (Nightly reads CI runs with the App's token) and
+   **Metadata: read** (mandatory). Nothing else: no Workflows, Administration
+   or Environments permission, so the App can neither edit workflow files nor
+   approve a deployment.
+2. Generate a private key. Set the repository **variable** `RELEASE_APP_ID` to
+   the App's ID.
+3. **Create the environment `release-bot`**: deployment branches "Selected
+   branches", `main` only; no required reviewers. Add the secret
+   `RELEASE_APP_PRIVATE_KEY` (the whole PEM).
+4. **In the `release` environment** add the same `RELEASE_APP_PRIVATE_KEY`.
+   Keep `RELEASE_PLZ_TOKEN` there only if you want a PAT fallback, and then as
+   an environment secret of `release`, never of the repository.
+5. Set the repository variable **`RELEASE_BOT_LOGINS`** to the App's bot login
+   (`<app-slug>[bot]`), so CI recognises the Release PR it opens (VTI-B002).
+6. Add the App as a bypass actor on the **`nightly` ruleset** (it restricts
+   updates; today only the admin role, the PAT owner's, passes), since Nightly
+   moves that ref with the App's token.
+7. Merge the change that reads the key from the environments, then check one
+   run each of `Release-plz PR`, Nightly and a Backport.
+8. **Delete the repository secret `RELEASE_PLZ_TOKEN`**, and **revoke the PAT**
+   on its owner's account (rotate it if a `release` fallback is kept). It was
+   readable by any writer's PR while it was a repository secret, so treat it
+   as exposed.
+
+The App's commits pass DCO without a sign-off: dco2 skips commits authored by
+a bot.
 
 ### One-time migration
 

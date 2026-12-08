@@ -10,9 +10,11 @@
 # it, and the workaround would be clicking override on the one PR that
 # publishes to crates.io.
 #
-# The release commit qualifies on both counts: it is authored by the
-# RELEASE_PLZ_TOKEN identity (an org member) and GitHub signs it, because
-# release-plz pushes through the API.
+# The release commit qualified on both counts while release-plz ran on a
+# member's PAT: authored by an org member, and signed by GitHub because
+# release-plz pushes through the API. With the release GitHub App (SEC-4254)
+# the commit is authored by the App's bot account, which dco2 skips as a bot
+# commit, so this setting no longer carries the Release PR.
 #
 # WHAT THIS DOES NOT DO: contributors outside the organisation are unaffected
 # and still need `git commit -s`. The DCO attestation for members is instead

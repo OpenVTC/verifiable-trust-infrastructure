@@ -26,6 +26,15 @@ name: Release-plz
 #
 # Which crates publish is decided in the manifests (`publish = false` on the 9
 # internal ones), not here.
+#
+# Credentials (SEC-4254). No job that can mint a crates.io token compiles
+# anything: `release-plz-verify` packages and verify-builds every crate about to
+# publish with `contents: read` and nothing else, and `release-plz-release`
+# publishes them with `--no-verify` (`publish_no_verify`, release-plz.toml) and
+# RUSTC=/bin/false. The release identity (the GitHub App, or a PAT fallback) is
+# read only from GitHub Environment secrets: `release` for the publishing job,
+# `release-bot` (main only, no reviewer) for the Release PR job. See RELEASING.md,
+# "Setup this depends on".
 
 on:
   push:
@@ -54,6 +63,13 @@ on:
         description: >-
           Publish only this crate (leave empty to publish everything not yet
           on crates.io, as a push to main would).
+        required: false
+        type: string
+      raise:
+        description: >-
+          Raise these crates (space-separated) to their next breaking version
+          on the open Release PR — what CI's `release bump is large enough`
+          asks for when it fails. Leave empty otherwise.
         required: false
         type: string
 
@@ -116,40 +132,30 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  release-plz-release:
-    # Runs after a push to main or a release branch only when a published
-    # crate's version is not yet on crates.io — in practice, immediately after
-    # the Release PR merges — or on a recovery dispatch.
-    name: Release-plz release
+  # The verify build `cargo publish` would otherwise run beside the crates.io
+  # token: every crate about to publish, packaged and compiled against what it
+  # will resolve once published. A job with no environment, no id-token and no
+  # secret, because every dependency's build script and proc macro runs here
+  # (SEC-4254). The publishing job below compiles nothing.
+  release-plz-verify:
+    name: Release-plz verify (no credentials)
     needs: release-plz-prepare
-    # The ref guard again, beside the job that holds the token, so it cannot be
-    # lost by editing the other job. And the `release` environment: a reviewer
-    # approves every run, the environment's branch rule limits it to main and
-    # release/*, and crates.io's Trusted Publisher config names it, so a token
-    # is minted for no other job (docs/05-design-notes/trusted-publishing.md).
+    # The release job's own condition, so the two always run together.
     if: >-
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
       && (inputs.package != '' || needs.release-plz-prepare.outputs.pending != 'false')
-    environment: release
     runs-on: ubuntu-latest
-    # Three publishing passes of up to 30 minutes each (one per token), plus
-    # setup. See "Run release-plz" below.
-    timeout-minutes: 110
+    timeout-minutes: 150
     permissions:
-      contents: write
-      pull-requests: read
-      # OIDC token exchange with crates.io. Trusted Publishing means no
-      # long-lived registry token is stored in this repo; crates.io mints a
-      # short-lived one per run after verifying the workflow's identity.
-      # See docs/05-design-notes/trusted-publishing.md.
-      id-token: write
-    # The verify build `cargo publish` runs for every crate is a dev build of
-    # its whole dependency tree, and nothing it produces is kept: it exists to
-    # prove the packaged crate compiles against what crates.io resolves
-    # (#1795, #1888). Debuginfo and incremental state cannot change that
-    # answer, and debuginfo is a large share of the compile, link time and
-    # memory of a tree this size (trust-tasks-rs peaks above 10 GB). The
-    # verification itself is untouched.
+      contents: read
+    outputs:
+      crates: ${{ steps.verify.outputs.crates }}
+    # The verify build is a dev build of each crate's whole dependency tree,
+    # and nothing it produces is kept: it exists to prove the packaged crate
+    # compiles against what crates.io resolves (#1795, #1888). Debuginfo and
+    # incremental state cannot change that answer, and debuginfo is a large
+    # share of the compile, link time and memory of a tree this size
+    # (trust-tasks-rs peaks above 10 GB).
     #
     # No build cache here, measured on 2026-10-28: the repository's 25 GB cache
     # allowance held 25.7 GB of main's CI caches, so a multi-GB cache of this
@@ -162,26 +168,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full history + tags: release-plz diffs each crate against the
-          # commit its last release was tagged at.
-          fetch-depth: 0
           persist-credentials: false
 
-      # The token release-plz tags and creates GitHub Releases with, checked
-      # before anything else runs (#2646). On 2026-11-10 an invalid
-      # RELEASE_PLZ_TOKEN surfaced only as `gh: Bad credentials (HTTP 401)` in
-      # the third publishing attempt, five runs in a row. A GitHub App token
-      # (vars.RELEASE_APP_ID) lives an hour, so each publishing pass below
-      # mints its own; the GITHUB_TOKEN fallback keeps the old behaviour when
-      # neither is configured.
-      - name: Release token
-        id: token
-        uses: ./.github/actions/release-token
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate the recovery input
+        if: inputs.package != ''
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          [[ "$PACKAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] \
+            || { echo "::error::package must be a crate name"; exit 1; }
 
       - name: Install system dependencies
         run: bash scripts/install-build-deps.sh
@@ -192,17 +187,15 @@ jobs:
       - name: Install the Rust toolchain
         run: bash scripts/install-rust-toolchain.sh
 
-      # `cargo publish` verify-builds each new crate's whole dependency tree
-      # from scratch, and the first publish of `vti-voting` (2026-10-22) killed
-      # the runner three pushes running, ~5 minutes into that build, with "The
-      # runner has received a shutdown signal" — the out-of-memory signature (a
-      # bare exit 143 or a lost runner, no message). The release is half-shipped until it
-      # publishes: `vta-service` and `vtc-service` depend on it. Measured cold
-      # (a RUSTC_WRAPPER recording each rustc's peak RSS): `trust-tasks-rs`
-      # 0.33 peaks at 9.75 GB and 10.39 GB in the two rustc invocations that
-      # build it, everything else under 1.1 GB. Two of those at once do not fit
-      # in the runner's 16 GB + 4 GB swap.
-      - name: Give the publish verify build room to run
+      # The first publish of `vti-voting` (2026-10-22) killed the runner three
+      # pushes running, ~5 minutes into its verify build, with "The runner has
+      # received a shutdown signal" — the out-of-memory signature (a bare exit
+      # 143 or a lost runner, no message). Measured cold (a RUSTC_WRAPPER
+      # recording each rustc's peak RSS): `trust-tasks-rs` 0.33 peaks at
+      # 9.75 GB and 10.39 GB in the two rustc invocations that build it,
+      # everything else under 1.1 GB. Two of those at once do not fit in the
+      # runner's 16 GB + 4 GB swap.
+      - name: Give the verify build room to run
         run: |
           set -euo pipefail
           sudo swapoff /mnt/swapfile || true
@@ -212,6 +205,111 @@ jobs:
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
           free -h
+
+      # Built by `release-plz-prepare`; vtc-service's package carries them.
+      - name: Download the VTC web bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vtc-web-bundles
+          path: vtc-service/admin-ui
+      # The same check as the publishing job's: the bundles are the only
+      # difference from the commit, so `--allow-dirty` admits them and nothing
+      # else.
+      - name: Check the VTC web bundles
+        run: |
+          for bundle in dist dist-members; do
+            [ -f "vtc-service/admin-ui/$bundle/index.html" ] \
+              || { echo "::error::vtc-service/admin-ui/$bundle/index.html is missing"; exit 1; }
+          done
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain
+            echo "::error::the tree differs from the commit beyond the gitignored web bundles"
+            exit 1
+          fi
+
+      # Every crate release-plz will publish (or the one recovery crate), in a
+      # single `cargo package`. The script refuses to run if an OIDC request
+      # variable or a registry token is in its environment.
+      - name: Package and verify-build the crates to publish
+        id: verify
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: python3 scripts/release-verify.py verify ${PACKAGE:+"$PACKAGE"}
+
+  release-plz-release:
+    # Runs after a push to main or a release branch only when a published
+    # crate's version is not yet on crates.io — in practice, immediately after
+    # the Release PR merges — or on a recovery dispatch.
+    name: Release-plz release
+    needs: [release-plz-prepare, release-plz-verify]
+    # The ref guard again, beside the job that holds the token, so it cannot be
+    # lost by editing the other job. And the `release` environment: a reviewer
+    # approves every run, the environment's branch rule limits it to main and
+    # release/*, and crates.io's Trusted Publisher config names it, so a token
+    # is minted for no other job (docs/05-design-notes/trusted-publishing.md).
+    if: >-
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
+      && (inputs.package != '' || needs.release-plz-prepare.outputs.pending != 'false')
+    environment: release
+    runs-on: ubuntu-latest
+    # Three publishing passes of up to 30 minutes each (one per token), plus
+    # setup. See "Run release-plz" below. With the verify build moved out, a
+    # pass is uploads and index waits only.
+    timeout-minutes: 110
+    permissions:
+      contents: write
+      pull-requests: read
+      # OIDC token exchange with crates.io. Trusted Publishing means no
+      # long-lived registry token is stored in this repo; crates.io mints a
+      # short-lived one per run after verifying the workflow's identity.
+      # See docs/05-design-notes/trusted-publishing.md.
+      id-token: write
+    # Nothing in this job compiles (SEC-4254). `id-token: write` puts the OIDC
+    # request credential in every process of the job, not one step, so a
+    # build script or proc macro here could mint its own crates.io token. The
+    # verify build ran in `release-plz-verify`; this job packages and uploads
+    # with `--no-verify`. RUSTC=/bin/false is the backstop: anything that does
+    # reach for the compiler (release-plz without `publish_no_verify`, a
+    # `cargo publish` without `--no-verify`) fails instead of building.
+    # `cargo metadata --no-deps` and `cargo publish --no-verify` do not run
+    # rustc (checked with cargo 1.100.1; release-plz 0.4.3, the action's
+    # default, asks cargo for metadata only with --no-deps). It also stops the
+    # action's cargo-binstall from falling back to compiling release-plz here.
+    env:
+      RUSTC: /bin/false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history + tags: release-plz diffs each crate against the
+          # commit its last release was tagged at.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The token release-plz tags and creates GitHub Releases with, checked
+      # before anything else runs (#2646). On 2026-11-10 an invalid
+      # RELEASE_PLZ_TOKEN surfaced only as `gh: Bad credentials (HTTP 401)` in
+      # the third publishing attempt, five runs in a row. The GitHub App
+      # (vars.RELEASE_APP_ID) is the intended identity; its token lives an
+      # hour, so each publishing pass below mints its own. RELEASE_PLZ_TOKEN
+      # is a fallback that must be a `release` ENVIRONMENT secret: this job is
+      # the only one that reads it, and a repository secret is readable by any
+      # writer's pull request. The GITHUB_TOKEN fallback keeps the old
+      # behaviour when neither is configured.
+      - name: Release token
+        id: token
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # cargo, to package and upload; nothing is compiled (RUSTC above).
+      # rustup from the runner image, not dtolnay/rust-toolchain: that action
+      # offers only branch refs, so there is nothing immutable to pin. See the
+      # longer note in ci.yml.
+      - name: Install the Rust toolchain
+        run: bash scripts/install-rust-toolchain.sh
 
       # Checked before the Trusted Publishing exchange below, so a malformed
       # `package` fails the run before a registry token exists. The value is
@@ -249,6 +347,26 @@ jobs:
             exit 1
           fi
 
+      # Before the token exists: what is about to publish must be what
+      # `release-plz-verify` built, and release-plz must not verify-build
+      # (with RUSTC=/bin/false it would fail anyway, but later and less
+      # clearly). A recovery run publishes only the crate it verified.
+      - name: Every crate about to publish was verified
+        env:
+          VERIFIED: ${{ needs.release-plz-verify.outputs.crates }}
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PACKAGE" ]; then
+            [ "$VERIFIED" = "$PACKAGE" ] \
+              || { echo "::error::release-plz-verify verified '$VERIFIED', not '$PACKAGE'"; exit 1; }
+            exit 0
+          fi
+          grep -Eq '^publish_no_verify = true$' release-plz.toml \
+            || { echo "::error::release-plz.toml must set publish_no_verify = true (SEC-4254)"; exit 1; }
+          # shellcheck disable=SC2086  # a space-separated list of crate names
+          python3 scripts/release-verify.py covered $VERIFIED
+
       - name: Authenticate to crates.io (Trusted Publishing)
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
@@ -264,11 +382,12 @@ jobs:
       - name: Publish one crate
         if: inputs.package != ''
         # vtc-service only: see `publish_allow_dirty` in release-plz.toml.
+        # `--no-verify`: release-plz-verify built it.
         run: |
           if [ "$PACKAGE" = vtc-service ]; then
-            cargo publish -p "$PACKAGE" --allow-dirty
+            cargo publish -p "$PACKAGE" --no-verify --allow-dirty
           else
-            cargo publish -p "$PACKAGE"
+            cargo publish -p "$PACKAGE" --no-verify
           fi
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -276,13 +395,14 @@ jobs:
 
       # A crates.io Trusted Publishing token lives 30 minutes, and release-plz
       # publishes the whole workspace in one pass on one token. A large release
-      # (30+ crates, each packaged and verify-built) outlives it: the #1821
-      # release published 29 crates and then failed on the 30th with
+      # (30+ crates, each packaged and, before SEC-4254, verify-built)
+      # outlived it: the #1821 release published 29 crates and then failed on
+      # the 30th with
       # `403 Forbidden: Invalid authentication token`, exactly 30 minutes after
       # the exchange. So the pass is retried, each time on a freshly minted
       # token. A retry is cheap and safe — release-plz skips every crate whose
       # version is already on crates.io and resumes with the first that is not.
-      # A failure that is not the token (a broken ordering, a build error)
+      # A failure that is not the token (a broken ordering, a rejected upload)
       # fails the same way on each attempt, and the last step reports it.
       - name: Run release-plz
         id: release1
@@ -432,6 +552,13 @@ jobs:
     # simply left describing an older main. Read a Release PR's `updatedAt`
     # against main's HEAD before merging it; do not assume it regenerated.
     timeout-minutes: 30
+    # The release identity's credentials (the GitHub App's key) are secrets of
+    # this environment, not of the repository: a repository secret is
+    # readable by any writer's pull request, which runs that PR's own
+    # workflow files. `release-bot` allows main only and has no reviewer, so
+    # the Release PR still regenerates on every merge without asking anyone.
+    # Nightly and Backport use it too. RELEASING.md, "Setup this depends on".
+    environment: release-bot
     permissions:
       contents: write
       pull-requests: write
@@ -462,15 +589,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Checked first (#2646); see the release job. The GITHUB_TOKEN fallback
-      # is the degraded mode described at "Run release-plz" below.
+      # Checked first (#2646); see the release job. The App only: no PAT
+      # outside the `release` environment. The GITHUB_TOKEN fallback is the
+      # degraded mode described at "Run release-plz" below.
       - name: Release token
         id: token
         uses: ./.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install system dependencies
@@ -496,7 +623,7 @@ jobs:
         with:
           command: release-pr
         env:
-          # A PAT or GitHub App token, falling back to the default token.
+          # The GitHub App token, falling back to the default token.
           #
           # THE FALLBACK SHIPS A RELEASE NOBODY TESTED. GitHub suppresses
           # workflow runs for events authored by GITHUB_TOKEN, so with the
@@ -507,11 +634,10 @@ jobs:
           # waits on checks that never start, which is safer but just as stuck. The repo has hit the same
           # suppression before, on the self-pin refresh PR (#706/#711/#714/#720).
           #
-          # Configure the release GitHub App (vars.RELEASE_APP_ID +
-          # secrets.RELEASE_APP_PRIVATE_KEY) or RELEASE_PLZ_TOKEN, a PAT with
-          # contents + pull-requests write; .github/actions/release-token
-          # picks. Until then, close-and-reopen the Release PR to trigger CI
-          # before merging it.
+          # Configure the release GitHub App (vars.RELEASE_APP_ID, and
+          # RELEASE_APP_PRIVATE_KEY as a `release-bot` environment secret).
+          # Until then, close-and-reopen the Release PR to trigger CI before
+          # merging it.
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
 
       # Raise any crate the Release PR proposes inside a release branch's
@@ -524,6 +650,19 @@ jobs:
       # every rewrite, keeps the Release PR valid without anyone touching it.
       # `fix-release-bump-sizes.py` is a no-op when every guard already passes.
       #
+      # A dispatch with `raise` also raises the crates CI's `release bump is
+      # large enough` job named (`--raise`). That job used to push the raise
+      # itself, which put the release identity's token in a pull_request job
+      # (SEC-4254); it now fails and says to dispatch this. The next rewrite
+      # drops the raise again, so dispatch it once the Release PR is otherwise
+      # final.
+      #
+      # The script runs from the Release PR's branch, with a token in the job,
+      # so it runs only when that branch's scripts, cargo config and toolchain
+      # file are this commit's (release-plz just regenerated the branch from
+      # it); anything else was pushed by someone after release-plz, and is left
+      # for a person. The token is given to git, not to the script.
+      #
       # Pushed with the release token so the push re-runs CI on the PR (a push
       # with GITHUB_TOKEN would not). Branch rules allow version edits on a
       # `release-plz-*` head; the commit is `chore(release)`, which the
@@ -532,8 +671,14 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           REPO: ${{ github.repository }}
+          RAISE: ${{ inputs.raise }}
         run: |
           set -euo pipefail
+          # Split on whitespace without globbing, then hold each to a crate name.
+          read -ra raise <<< "$RAISE"
+          for c in "${raise[@]}"; do
+            [[ "$c" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo "::error::raise: '$c' is not a crate name"; exit 1; }
+          done
           head=$(gh pr list --repo "$REPO" --state open --label release --base main \
             --json headRefName --jq '[.[] | select(.headRefName | startswith("release-plz-"))][0].headRefName // ""')
           if [ -z "$head" ]; then
@@ -542,14 +687,24 @@ jobs:
           # The checkout keeps no credentials; fetch with the token.
           git fetch --quiet "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" \
             "+refs/heads/$head:refs/remotes/origin/$head"
+          if ! git diff --quiet "$GITHUB_SHA" "origin/$head" -- scripts .cargo rust-toolchain.toml rust-toolchain; then
+            echo "::warning::$head changes scripts/, .cargo/ or the toolchain file against $GITHUB_SHA; not running its scripts with the release token. Fix its versions by hand."
+            exit 0
+          fi
           git switch --quiet --force -C "$head" "origin/$head"
-          python3 scripts/fix-release-bump-sizes.py
+          if [ "${#raise[@]}" -gt 0 ]; then
+            env -u GH_TOKEN python3 scripts/fix-release-bump-sizes.py --raise "${raise[@]}"
+          else
+            env -u GH_TOKEN python3 scripts/fix-release-bump-sizes.py
+          fi
           if git diff --quiet; then
             echo "$head: versions already valid"; exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -qas -m "chore(release): raise versions out of release-branch lines" \
-            -m "Applied by publish.yml with scripts/fix-release-bump-sizes.py (RELEASES.md)."
+          msg="chore(release): raise versions out of release-branch lines"
+          [ "${#raise[@]}" -gt 0 ] && msg="chore(release): raise under-bumped crates to breaking versions"
+          git commit -qas -m "$msg" \
+            -m "Applied by publish.yml with scripts/fix-release-bump-sizes.py${raise[*]:+ --raise ${raise[*]}} (RELEASES.md)."
           git push --quiet "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/$head"
           git diff --stat HEAD~1 HEAD
