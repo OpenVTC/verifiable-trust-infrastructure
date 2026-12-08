@@ -1557,8 +1557,8 @@ fn expiry_of<T: Expiring + serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<
 
 /// Record a spent-able gesture for `(admin_did, this operation)` as if the
 /// admin had answered the ceremony — for tests of the acts it gates, which
-/// have no authenticator.
-#[cfg(test)]
+/// have no authenticator. Never compiled into a production build.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn record_mark_for_test(
     state: &AppState,
     admin_did: &str,

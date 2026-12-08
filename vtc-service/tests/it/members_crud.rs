@@ -438,8 +438,16 @@ async fn list_removed_returns_tombstoned_members_and_purge_deletes_them() {
     assert_eq!(removed[0]["did"], "did:key:zGone");
     assert_eq!(removed[0]["status"], "removed");
 
-    // Purge it, signed by a super-admin (Admin role + no contexts).
+    // Purge it, signed by a super-admin (Admin role + no contexts). Every
+    // purge first asks for the signer's passkey gesture, bound to it (VTI-B126).
     let admin = super_admin(&fix).await;
+    let mut gesturer = crate::common::second_party::Gesturer::new();
+    gesturer.enrol(&fix._vtc, &admin.did).await;
+    let (status, body) = purge(&fix, &admin, "did:key:zGone").await;
+    assert!(!status.is_success(), "{body}");
+    gesturer
+        .gesture(&fix._vtc, &admin, &json!({ "payload": body }))
+        .await;
     let (status, body) = purge(&fix, &admin, "did:key:zGone").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
