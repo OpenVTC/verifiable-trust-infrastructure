@@ -10,18 +10,15 @@
 //! file so the auth-elevated paths stay scoped here.
 
 use affinidi_messaging_didcomm::Message;
-use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_tdk::messaging::ATM;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::operations::internal_authority::InternalAuthority;
 use crate::store::KeyspaceHandle;
-use vta_sdk::did_key::decode_private_key_multibase;
 
 /// Default policy for wallet sign-in documents (`auth/oob/identify`,
 /// `auth/oob/grant`) on `vault/sign-trust-task`.
@@ -110,102 +107,64 @@ const SIGN_TRUST_TASK_CHANNEL: &str = "vault-sign-trust-task-internal";
 /// login token.
 pub const PROXY_LOGIN_ID_TOKEN_TTL_SECS: u64 = 300;
 
-/// Load an Ed25519 signing key by its key-record id from the vault's
-/// keystore. Accepts any key id (which is exactly what a
-/// `did-self-issued` vault entry's `signing_key_id` field references).
+/// The key a vault entry names (`signingKeyId`), held in custody, to sign as
+/// the entry's DID: the SIOP id_token of `vault/proxy-login` and the envelope
+/// proof of `vault/sign-trust-task`. The signer signs; the private key is never
+/// read out.
 ///
-/// Auth: gated by `InternalAuthority` per the operations-layer convention.
-/// The caller (vault proxy-login handler) has already validated the
-/// `ProxyLogin` capability + the entry's context scope. The *key* is a
-/// separate question those gates never asked: this helper holds `key_id` to
-/// `entry_context_id`'s subtree (key custody rule 7) before loading it.
-pub async fn load_signing_key_by_id(
-    keys_ks: &KeyspaceHandle,
-    imported_ks: &KeyspaceHandle,
+/// Auth: gated by `InternalAuthority`. The caller has already validated the
+/// capability and the entry's context scope. The key is held to
+/// `entry_context_id`'s subtree here (key custody rule 7): `key_id` is the
+/// entry's `signingKeyId`, which whoever wrote the entry chose, and
+/// `InternalAuthority` skips the ACL, so without this check an entry naming
+/// `{vta_did}#key-0` (or another tenant's key) makes the VTA sign as that key
+/// for the entry's writer. `purpose` names the door in the audit row.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_entry_signer<'a>(
+    keys_ks: &'a KeyspaceHandle,
+    imported_ks: &'a KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
-    engine: &crate::keys::engine::KeyEngine,
+    engine: &'a crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
     key_id: &str,
     entry_context_id: &str,
-) -> Result<SigningKey, AppError> {
-    // Rule 7 of key custody: `key_id` is the vault entry's `signingKeyId`, which
-    // whoever wrote the entry chose. `InternalAuthority` skips the ACL, so
-    // without this check an entry naming `{vta_did}#key-0` (or another
-    // tenant's key) makes the VTA sign as that key for the entry's writer.
+    purpose: EntrySigningPurpose,
+) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
+    let (tag, channel) = match purpose {
+        EntrySigningPurpose::ProxyLogin => ("vault-proxy-login", PROXY_LOGIN_CHANNEL),
+        EntrySigningPurpose::SignTrustTask => ("vault-sign-trust-task", SIGN_TRUST_TASK_CHANNEL),
+    };
     crate::operations::key_custody::require_referenced_key_in_scope(
         keys_ks,
         key_id,
         entry_context_id,
         audit,
-        "internal:vault-proxy-login",
-        "vault-proxy-login",
+        &format!("internal:{tag}"),
+        tag,
     )
     .await?;
-    let authority = InternalAuthority::new("vault-proxy-login");
-    let resp = crate::operations::keys::get_key_secret_internal(
+    let signer = crate::operations::keys::get_key_signer_internal(
         keys_ks,
         imported_ks,
         contexts_ks,
         engine,
         audit,
-        authority,
+        InternalAuthority::new(tag),
         key_id,
-        PROXY_LOGIN_CHANNEL,
+        channel,
     )
     .await?;
-    let seed: [u8; 32] = decode_private_key_multibase(&resp.private_key_multibase)
-        .map_err(|e| AppError::Internal(format!("decode signing-key seed for {key_id}: {e}")))?;
-    Ok(SigningKey::from_bytes(&seed))
+    // The proof's (or the JWS's) key id IS the key record's id.
+    Ok(signer.with_verification_method(key_id))
 }
 
-/// Load an Ed25519 signing key by id as an affinidi
-/// [`Secret`](affinidi_secrets_resolver::secrets::Secret) — the form
-/// `affinidi_data_integrity::DataIntegrityProof::sign` consumes.
-/// Companion to [`load_signing_key_by_id`] which returns the raw
-/// `ed25519_dalek::SigningKey` used by the SIOP id_token JWS path.
-///
-/// Auth: gated by `InternalAuthority`. The caller (sign-trust-task
-/// handler) has already validated the `SignTrustTask` capability and
-/// the entry's context scope. The key is held to `entry_context_id`'s
-/// subtree here (key custody rule 7).
-pub async fn load_signing_secret_by_id(
-    keys_ks: &KeyspaceHandle,
-    imported_ks: &KeyspaceHandle,
-    contexts_ks: &KeyspaceHandle,
-    engine: &crate::keys::engine::KeyEngine,
-    audit: &vta_audit::SharedAuditSink,
-    key_id: &str,
-    entry_context_id: &str,
-) -> Result<Secret, AppError> {
-    // Rule 7 of key custody: `key_id` is the vault entry's `signingKeyId`, which
-    // whoever wrote the entry chose. `InternalAuthority` skips the ACL, so
-    // without this check an entry naming `{vta_did}#key-0` (or another
-    // tenant's key) makes the VTA sign as that key for the entry's writer.
-    crate::operations::key_custody::require_referenced_key_in_scope(
-        keys_ks,
-        key_id,
-        entry_context_id,
-        audit,
-        "internal:vault-sign-trust-task",
-        "vault-sign-trust-task",
-    )
-    .await?;
-    let authority = InternalAuthority::new("vault-sign-trust-task");
-    let resp = crate::operations::keys::get_key_secret_internal(
-        keys_ks,
-        imported_ks,
-        contexts_ks,
-        engine,
-        audit,
-        authority,
-        key_id,
-        SIGN_TRUST_TASK_CHANNEL,
-    )
-    .await?;
-    let mut secret = Secret::from_multibase(&resp.private_key_multibase, None)
-        .map_err(|e| AppError::Internal(format!("construct Secret for {key_id}: {e}")))?;
-    secret.id = key_id.to_string();
-    Ok(secret)
+/// Which vault door is signing as an entry: what the audit row names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntrySigningPurpose {
+    /// `vault/proxy-login`'s SIOP id_token.
+    ProxyLogin,
+    /// `vault/sign-trust-task`'s envelope proof.
+    SignTrustTask,
 }
 
 /// Build a SIOPv2 id_token (compact Ed25519 JWS) on behalf of a
@@ -230,15 +189,21 @@ pub async fn load_signing_secret_by_id(
 /// `None`, the maintainer generates a fresh UUIDv4; that path is
 /// appropriate for push-mode flows where the consumer doesn't
 /// pre-fetch a challenge.
-pub fn build_siop_id_token(
+pub async fn build_siop_id_token(
     siop_did: &str,
     signing_key_id: &str,
     audience: &str,
     nonce: Option<&str>,
     iat: u64,
     ttl_secs: u64,
-    signing_key: &SigningKey,
+    signer: &dyn affinidi_data_integrity::signer::Signer,
 ) -> Result<String, AppError> {
+    // The header says EdDSA, so only an Ed25519 key may sign it.
+    if signer.key_type() != affinidi_secrets_resolver::secrets::KeyType::Ed25519 {
+        return Err(AppError::Validation(format!(
+            "a SIOP id_token is EdDSA; key `{signing_key_id}` is not Ed25519"
+        )));
+    }
     let header = json!({
         "alg": "EdDSA",
         "typ": "JWT",
@@ -266,8 +231,11 @@ pub fn build_siop_id_token(
             .map_err(|e| AppError::Internal(format!("serialize SIOP payload: {e}")))?,
     );
     let signing_input = format!("{header_b64}.{payload_b64}");
-    let signature = signing_key.sign(signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+    let signature = signer
+        .sign(signing_input.as_bytes())
+        .await
+        .map_err(|e| AppError::Internal(format!("sign the SIOP id_token: {e}")))?;
+    let sig_b64 = URL_SAFE_NO_PAD.encode(signature);
 
     Ok(format!("{signing_input}.{sig_b64}"))
 }
@@ -275,11 +243,14 @@ pub fn build_siop_id_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use affinidi_secrets_resolver::secrets::Secret;
+    use ed25519_dalek::SigningKey;
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-    #[test]
-    fn siop_id_token_round_trip_verifies_against_signing_key() {
+    #[tokio::test]
+    async fn siop_id_token_round_trip_verifies_against_signing_key() {
         let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+        let signer = Secret::generate_ed25519(None, Some(&[42u8; 32]));
         let verifying_key: VerifyingKey = (&signing_key).into();
 
         let siop_did = "did:webvh:Q1:proxy.example:persona-work";
@@ -288,7 +259,8 @@ mod tests {
         let iat = 1_700_000_000u64;
         let ttl = 300;
 
-        let jws = build_siop_id_token(siop_did, &kid, audience, None, iat, ttl, &signing_key)
+        let jws = build_siop_id_token(siop_did, &kid, audience, None, iat, ttl, &signer)
+            .await
             .expect("build SIOP id_token");
 
         let parts: Vec<&str> = jws.split('.').collect();
@@ -328,9 +300,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn siop_id_token_different_signing_key_fails_verification() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    #[tokio::test]
+    async fn siop_id_token_different_signing_key_fails_verification() {
+        let signer = Secret::generate_ed25519(None, Some(&[42u8; 32]));
         let wrong_key: VerifyingKey = (&SigningKey::from_bytes(&[99u8; 32])).into();
 
         let jws = build_siop_id_token(
@@ -340,8 +312,9 @@ mod tests {
             None,
             1_700_000_000,
             300,
-            &signing_key,
+            &signer,
         )
+        .await
         .unwrap();
         let parts: Vec<&str> = jws.split('.').collect();
         let signing_input = format!("{}.{}", parts[0], parts[1]);
@@ -352,9 +325,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn siop_id_token_embeds_caller_nonce_verbatim() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    #[tokio::test]
+    async fn siop_id_token_embeds_caller_nonce_verbatim() {
+        let signer = Secret::generate_ed25519(None, Some(&[42u8; 32]));
         // Pick a nonce that's NOT a UUID and contains characters the
         // server might be tempted to canonicalise — verifies we treat
         // it as opaque per the spec.
@@ -366,8 +339,9 @@ mod tests {
             Some(nonce),
             1_700_000_000,
             300,
-            &signing_key,
+            &signer,
         )
+        .await
         .expect("build SIOP id_token with caller nonce");
         let parts: Vec<&str> = jws.split('.').collect();
         let payload_json: serde_json::Value =
@@ -378,9 +352,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn siop_id_token_generates_uuid_nonce_when_none_supplied() {
-        let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    #[tokio::test]
+    async fn siop_id_token_generates_uuid_nonce_when_none_supplied() {
+        let signer = Secret::generate_ed25519(None, Some(&[42u8; 32]));
         let jws = build_siop_id_token(
             "did:webvh:foo",
             "did:webvh:foo#key-0",
@@ -388,8 +362,9 @@ mod tests {
             None,
             1_700_000_000,
             300,
-            &signing_key,
+            &signer,
         )
+        .await
         .unwrap();
         let parts: Vec<&str> = jws.split('.').collect();
         let payload_json: serde_json::Value =
@@ -401,5 +376,24 @@ mod tests {
             uuid::Uuid::parse_str(n).is_ok(),
             "fallback nonce parses as a UUID"
         );
+    }
+
+    /// The header says EdDSA, so a key of any other type is refused before
+    /// anything is signed.
+    #[tokio::test]
+    async fn siop_id_token_refuses_a_key_that_is_not_ed25519() {
+        let p256 = Secret::generate_p256(None, None).expect("a P-256 key");
+        let err = build_siop_id_token(
+            "did:webvh:foo",
+            "did:webvh:foo#key-0",
+            "did:web:rp.example",
+            None,
+            1_700_000_000,
+            300,
+            &p256,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 }

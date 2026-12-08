@@ -853,7 +853,7 @@ mod tests {
     #[tokio::test]
     async fn a_vault_entry_cannot_sign_with_the_vtas_key() {
         let h = harness().await;
-        let Err(err) = crate::operations::vault::load_signing_secret_by_id(
+        let Err(err) = crate::operations::vault::load_entry_signer(
             &h.keys_ks,
             &h.imported_ks,
             &h.contexts_ks,
@@ -861,6 +861,7 @@ mod tests {
             &h.audit,
             VTA_KEY,
             "tenant-a",
+            crate::operations::vault::EntrySigningPurpose::SignTrustTask,
         )
         .await
         else {
