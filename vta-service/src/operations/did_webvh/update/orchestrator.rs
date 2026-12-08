@@ -775,6 +775,25 @@ async fn run_update(
         Some(doc) => Some(validate_document_for_update(doc, &record.did)?),
         None => None,
     };
+    // An X-Wing key-agreement method in the document must be the key this
+    // VTA's X25519 key-agreement secret derives, never one the caller chose
+    // (keys/_shared/0.2 CONVENTIONS §7). A rotation's document passes: its
+    // X25519 key is not the one the record holds yet, and the rotation
+    // derived the X-Wing key from the new one itself.
+    if let Some(doc) = &new_doc {
+        super::xwing::check_caller_document(
+            doc,
+            &record.did,
+            &record.context_id,
+            contexts_ks,
+            keys_ks,
+            key_engine,
+            audit,
+            &auth.did,
+            channel,
+        )
+        .await?;
+    }
     if let Some(ref w) = opts.witnesses {
         validate_witnesses(w, did_resolver).await?;
     }
