@@ -31,8 +31,6 @@ use crate::cli::{GrantRole, MessagingCommands};
 
 /// The `IdentitySource` id for pnm's own session identity.
 const SESSION_CHOICE: &str = "pnm-session";
-/// Page size when walking a context's keys.
-const KEY_PAGE: u64 = 100;
 
 pub(crate) async fn run(
     client: &VtaClient,
@@ -420,31 +418,9 @@ impl VtaIdentitySource<'_> {
         primary: Option<&str>,
     ) -> affinidi_messaging_mediator_admin::Result<Vec<String>> {
         let mut dids = std::collections::BTreeSet::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let page = self
-                .client
-                .list_keys(
-                    cursor.as_deref(),
-                    KEY_PAGE,
-                    Some("active"),
-                    Some(context_id),
-                )
-                .await
-                .map_err(|e| {
-                    ConsoleError::Identity(format!("listing keys of {context_id}: {e}"))
-                })?;
-            if page.keys.is_empty() {
-                break;
-            }
-            for key in &page.keys {
-                if let Some(did) = key_did(&key.key_id, key.label.as_deref()) {
-                    dids.insert(did);
-                }
-            }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
+        for key in self.active_keys(context_id).await? {
+            if let Some(did) = key_did(&key.key_id, key.label.as_deref()) {
+                dids.insert(did);
             }
         }
         Ok(order_dids(dids, primary))
@@ -460,54 +436,33 @@ impl VtaIdentitySource<'_> {
         did: &str,
     ) -> affinidi_messaging_mediator_admin::Result<Vec<Secret>> {
         let mut secrets = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let page = self
+        let keys = self.active_keys(context_id).await?;
+        for key in &keys {
+            // Decided from the key record alone, before anything is exported.
+            let Some(kid) = select_secret_kid(did, &key.key_id, key.label.as_deref()) else {
+                continue;
+            };
+            if key.exportable == Some(false) {
+                return Err(ConsoleError::Identity(format!(
+                    "{kid} is marked non-exportable; the console needs this DID's keys to \
+                     sign and decrypt, and the VTA has no remote key agreement"
+                )));
+            }
+            let exported = self
                 .client
-                .list_keys(
-                    cursor.as_deref(),
-                    KEY_PAGE,
-                    Some("active"),
-                    Some(context_id),
-                )
+                .get_key_secret(vta_sdk::keys::KeyRef::with_owner(
+                    &key.key_id,
+                    key.owner.as_deref(),
+                ))
                 .await
                 .map_err(|e| {
-                    ConsoleError::Identity(format!("listing keys of {context_id}: {e}"))
-                })?;
-            if page.keys.is_empty() {
-                break;
-            }
-            for key in &page.keys {
-                // Decided from the key record alone, before anything is exported.
-                let Some(kid) = select_secret_kid(did, &key.key_id, key.label.as_deref()) else {
-                    continue;
-                };
-                if key.exportable == Some(false) {
-                    return Err(ConsoleError::Identity(format!(
-                        "{kid} is marked non-exportable; the console needs this DID's keys to \
-                         sign and decrypt, and the VTA has no remote key agreement"
-                    )));
-                }
-                let exported = self
-                    .client
-                    .get_key_secret(vta_sdk::keys::KeyRef::with_owner(
-                        &key.key_id,
-                        key.owner.as_deref(),
+                    ConsoleError::Identity(format!(
+                        "exporting {kid} (needs the KeyExport capability): {e}"
                     ))
-                    .await
-                    .map_err(|e| {
-                        ConsoleError::Identity(format!(
-                            "exporting {kid} (needs the KeyExport capability): {e}"
-                        ))
-                    })?;
-                let secret = Secret::from_multibase(&exported.private_key_multibase, Some(&kid))
-                    .map_err(|e| ConsoleError::Identity(format!("{kid}: {e}")))?;
-                secrets.push(secret);
-            }
-            match page.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+                })?;
+            let secret = Secret::from_multibase(&exported.private_key_multibase, Some(&kid))
+                .map_err(|e| ConsoleError::Identity(format!("{kid}: {e}")))?;
+            secrets.push(secret);
         }
         if secrets.is_empty() {
             return Err(ConsoleError::Identity(format!(
@@ -515,6 +470,17 @@ impl VtaIdentitySource<'_> {
             )));
         }
         Ok(secrets)
+    }
+
+    /// Every active key record in `context_id`, paged to the end.
+    async fn active_keys(
+        &self,
+        context_id: &str,
+    ) -> affinidi_messaging_mediator_admin::Result<Vec<vta_sdk::keys::KeyRecord>> {
+        self.client
+            .list_all_keys(Some("active"), Some(context_id))
+            .await
+            .map_err(|e| ConsoleError::Identity(format!("listing keys of {context_id}: {e}")))
     }
 
     /// pnm's own `did:key`, from the keyring — nothing leaves the VTA.

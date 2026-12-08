@@ -859,11 +859,9 @@ pub async fn cmd_key_secrets(
         let ctx = context.as_deref().ok_or(
             "provide key IDs as arguments, or use --context to export all active keys in a context",
         )?;
-        let resp = client
-            .list_keys(None, 10000, Some("active"), Some(ctx))
-            .await?;
+        let keys = client.list_all_keys(Some("active"), Some(ctx)).await?;
         // Each with its owner: a listed key may be another owner's (VTI-B084).
-        resp.keys.into_iter().map(|k| (k.key_id, k.owner)).collect()
+        keys.into_iter().map(|k| (k.key_id, k.owner)).collect()
     } else {
         key_ids.into_iter().map(|k| (k, None)).collect::<Vec<_>>()
     };
