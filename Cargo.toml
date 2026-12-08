@@ -839,7 +839,10 @@ aws-smithy-types = ">=1.6.1, <1.10"
 # `validate::SchemaValidator`, a compiled schema the caller keeps (#2622).
 # 0.44.1: a handler can keep its response out of the replay record
 # (trust-tasks-tf #1423), which `hcp/grants/request` uses.
-trust-tasks-rs = { version = "0.44.3", default-features = false, features = [
+# <0.46: also accepts 0.45, so a consumer that has moved to it (the mediator)
+# resolves one copy. This workspace stays on 0.44 until its own mediator-admin
+# dependency moves; trust-tasks-tsp's range below is the matching pair.
+trust-tasks-rs = { version = ">=0.44.3, <0.46", default-features = false, features = [
   "validate",
 ] }
 trust-tasks-capability-client = "0.44"
@@ -885,7 +888,7 @@ trust-tasks-didcomm = { version = "0.46", default-features = false }
 # keys in that shape; it signs through `operations::keys::sign_payload`, where
 # the context gates live. Using the crate's sealing API needs a signer seam
 # upstream, of the shape `affinidi_data_integrity::Signer` already provides.
-trust-tasks-tsp = { version = "0.45", default-features = false }
+trust-tasks-tsp = { version = ">=0.45, <0.47", default-features = false }
 
 # Axum extras (typed headers for Bearer auth)
 axum-extra = { version = "0.12", features = ["typed-header"] }
