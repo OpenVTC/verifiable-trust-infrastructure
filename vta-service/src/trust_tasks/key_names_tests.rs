@@ -342,3 +342,100 @@ async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta
         .unwrap();
     assert!(again.already_done, "{again:?}");
 }
+
+/// `keys/sign-jws/0.1` from `caller`, naming `name` bare, as the VTC's
+/// OpenID4VP verifier names the key it was attached to.
+async fn sign_jws_0_1(state: &AppState, caller: &AuthClaims, name: &str) -> Value {
+    body(
+        &keys::handle_sign_jws(
+            state,
+            caller,
+            doc(
+                vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+                json!({ "keyId": name, "payload": { "aud": "wallet" } }),
+            ),
+        )
+        .await,
+    )
+}
+
+/// Make `owner`'s namespaced key `name` look as the boot-time migration
+/// leaves a key written before owner namespaces: stored under its bare name,
+/// with its owner's handle.
+async fn as_legacy(state: &AppState, owner: &str, name: &str) {
+    let vta_did = state.config.read().await.vta_did.clone();
+    let handle = vta_keys::owner::handle_of(&state.keys_ks, owner, vta_did.as_deref())
+        .await
+        .unwrap()
+        .expect("the owner has a namespace");
+    let namespaced = vta_keys::owner::storage_id(&handle, name);
+    let mut record: vta_sdk::keys::KeyRecord = state
+        .keys_ks
+        .get(crate::keys::store_key(&namespaced))
+        .await
+        .unwrap()
+        .expect("the key was created");
+    record.key_id = name.into();
+    record.owner_handle = Some(handle);
+    state
+        .keys_ks
+        .remove(crate::keys::store_key(&namespaced))
+        .await
+        .unwrap();
+    state
+        .keys_ks
+        .insert(crate::keys::store_key(name), &record)
+        .await
+        .unwrap();
+}
+
+/// The user's decision for VTI-B084 (option (2)): a `keys/*` 0.1 request still
+/// reaches a key written before owner namespaces by its bare id, whoever owns
+/// it — an administrator's key that the VTC's OpenID4VP verifier signs with
+/// over `keys/sign-jws/0.1` — and the ACL and scope checks still decide. A key
+/// created under owner namespaces is not reached this way: it needs 0.2 and
+/// `keyOwner`.
+#[tokio::test]
+async fn vti_b084_a_0_1_request_reaches_a_pre_migration_key_of_another_owner_under_the_acl() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+
+    // An administrator's key from before owner namespaces.
+    let created = create(&state, &admin, "verifier-key").await;
+    assert!(code(&created).is_none(), "{created}");
+    as_legacy(&state, ALICE, "verifier-key").await;
+
+    // A different caller the ACL lets reach it signs with it over 0.1.
+    let signed = sign_jws_0_1(&state, &super_admin(BOB), "verifier-key").await;
+    assert!(
+        signed["payload"]["jws"]
+            .as_str()
+            .is_some_and(|j| j.split('.').count() == 3),
+        "{signed}"
+    );
+
+    // One the ACL keeps out of the key's scope is still refused.
+    let out_of_scope = sign_jws_0_1(&state, &context_admin(BOB), "verifier-key").await;
+    assert!(out_of_scope["payload"]["jws"].is_null(), "{out_of_scope}");
+    assert!(code(&out_of_scope).is_some(), "{out_of_scope}");
+
+    // A key created under owner namespaces is not reached by a bare 0.1 name
+    // from another caller, however wide its reach.
+    let created = create(&state, &admin, "new-verifier-key").await;
+    assert!(code(&created).is_none(), "{created}");
+    let not_legacy = sign_jws_0_1(&state, &super_admin(BOB), "new-verifier-key").await;
+    assert!(not_legacy["payload"]["jws"].is_null(), "{not_legacy}");
+
+    // The caller's own key of the same name wins over the legacy one.
+    let bobs = create(&state, &super_admin(BOB), "verifier-key").await;
+    assert!(code(&bobs).is_none(), "{bobs}");
+    // Ed25519 is deterministic: the same header and claims give the same JWS
+    // exactly when the key is the same.
+    let own = sign_jws_0_1(&state, &super_admin(BOB), "verifier-key").await;
+    let own = own["payload"]["jws"].as_str().expect("a JWS").to_string();
+    let legacy = signed["payload"]["jws"].as_str().unwrap();
+    assert_ne!(
+        own, legacy,
+        "the caller's own key signed, not the legacy one"
+    );
+}

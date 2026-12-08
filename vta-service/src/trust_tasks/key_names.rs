@@ -16,8 +16,14 @@
 //!   door answers a key the caller may not reach exactly as an absent one
 //!   (§6.4).
 //!
-//! The same resolution applies to 0.1 requests, which cannot name another
-//! owner: a bare name there, too, means the caller's own key.
+//! A 0.1 request cannot name another owner, so a bare name there means the
+//! caller's own key first. Where the caller's namespace holds no such key, a
+//! 0.1 request still reaches a key stored before owner namespaces under that
+//! bare name, whoever owns it ([`legacy_fallback`]): such ids were unique
+//! across the VTA when they were minted, and deployments name them so. The
+//! usual scope and ACL checks still decide whether the caller may act on it;
+//! each use is logged as deprecated, and the fallback goes when 0.1 does.
+//! Keys created under owner namespaces are never reached this way.
 
 use serde_json::Value;
 use trust_tasks_rs::{TrustTask, TrustTaskCode};
@@ -103,7 +109,66 @@ pub(super) async fn resolve(
     }
     .await
     .map_err(|e| app_error_to_reject(doc, e))?;
+    if owner.is_none()
+        && !owner_aware(doc)
+        && let Some(legacy) = legacy_fallback(state, auth, doc, &wire, &storage).await?
+    {
+        return Ok(Named {
+            wire,
+            storage: legacy,
+        });
+    }
     Ok(Named { wire, storage })
+}
+
+/// The 0.1 fallback to a key stored before owner namespaces (VTI-B084,
+/// deprecated with `keys/*` 0.1). When the caller's own namespace holds no
+/// key named `wire`, a free-standing key stored under the bare id `wire` and
+/// given an owner by the boot-time migration (which only a key written before
+/// owner namespaces is) is the key a 0.1 request meant, whoever owns it. It only says where the key is; the
+/// operation's scope and ACL checks decide, as for any key, whether the
+/// caller may act on it.
+async fn legacy_fallback(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    wire: &str,
+    own: &str,
+) -> Result<Option<String>, TrustTaskOutcome> {
+    if own == wire {
+        return Ok(None);
+    }
+    let reject = |e: AppError| app_error_to_reject(doc, e);
+    if state
+        .keys_ks
+        .get_raw(crate::keys::store_key(own))
+        .await
+        .map_err(reject)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    // Only a record the boot-time migration attributed: a bare-id record
+    // with an owner. A key the VTA mints for itself after owner namespaces
+    // may still sit at a bare id, but carries no owner handle, and a 0.1
+    // request does not reach it this way.
+    let legacy = state
+        .keys_ks
+        .get::<KeyRecord>(crate::keys::store_key(wire))
+        .await
+        .map_err(reject)?
+        .is_some_and(|r| r.owner_handle.is_some() && !vta_keys::owner::is_did_url(&r.key_id));
+    if !legacy {
+        return Ok(None);
+    }
+    tracing::warn!(
+        caller = %auth.did,
+        key_id = %wire,
+        task = %doc.type_uri,
+        "deprecated: a keys/* 0.1 request named a key stored before owner namespaces by its bare \
+         id; move the caller to the 0.2 version with keyOwner (VTI-B084)"
+    );
+    Ok(Some(wire.to_string()))
 }
 
 /// The owner handle the authenticated caller creates keys under (§6.2 item
