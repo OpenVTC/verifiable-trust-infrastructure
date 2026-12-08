@@ -44,7 +44,7 @@ use vti_specs::device::register::v0_2 as register_spec;
 // untouched, and no new binding can be claimed this way.
 use vta_sdk::protocols::device_management::EXT_DEVICE_NAME;
 use vta_sdk::protocols::device_management::{
-    EXT_UV_KEY, EXT_UV_KEY_CHANGE, UV_KEY_CHANGE_DOMAIN, UvKeyEnrolment, UvKeyMaterial,
+    EXT_UV_KEY, EXT_UV_KEY_CHANGE, UvKeyEnrolment, UvKeyMaterial,
 };
 use vti_common::acl::UvKey;
 
@@ -619,25 +619,32 @@ pub(crate) fn apply_heartbeat(
 }
 
 /// The digest a change decision approves: SHA-256 over
-/// [`UV_KEY_CHANGE_DOMAIN`] followed by the RFC 8785 (JCS) form of the new
-/// enrolment as sent under `org.openvtc.uv-key`. The domain keeps a decision
-/// made for a key change from ever matching one made for a grant.
-pub fn uv_key_change_digest_bytes(new_enrolment: &Value) -> Result<[u8; 32], AppError> {
+/// [`vta_sdk::protocols::device_management::UV_KEY_CHANGE_DOMAIN`], `device_did`,
+/// `|`, and the RFC 8785 (JCS) form of
+/// the new enrolment as sent under `org.openvtc.uv-key`
+/// ([`vta_sdk::protocols::device_management::uv_key_change_digest_input`]).
+/// The domain keeps a decision made for a key change from ever matching one
+/// made for a grant; the device DID keeps one made for this device from
+/// replacing the key of another that shares the same UV key.
+pub fn uv_key_change_digest_bytes(
+    device_did: &str,
+    new_enrolment: &Value,
+) -> Result<[u8; 32], AppError> {
     use sha2::{Digest, Sha256};
     let canonical = serde_json_canonicalizer::to_string(new_enrolment)
         .map_err(|e| AppError::Internal(format!("uv-key JCS canonicalization failed: {e}")))?;
-    let mut h = Sha256::new();
-    h.update(UV_KEY_CHANGE_DOMAIN.as_bytes());
-    h.update(canonical.as_bytes());
-    Ok(h.finalize().into())
+    Ok(Sha256::digest(
+        vta_sdk::protocols::device_management::uv_key_change_digest_input(device_did, &canonical),
+    )
+    .into())
 }
 
 /// [`uv_key_change_digest_bytes`] as the `DigestMultibase` (`z…`) a decision's
 /// `payloadDigest` and `challenge` carry.
-pub fn uv_key_change_digest(new_enrolment: &Value) -> Result<String, AppError> {
+pub fn uv_key_change_digest(device_did: &str, new_enrolment: &Value) -> Result<String, AppError> {
     Ok(
         vta_sdk::protocols::backup_management::chunked::sha256_digest_multibase(
-            &uv_key_change_digest_bytes(new_enrolment)?,
+            &uv_key_change_digest_bytes(device_did, new_enrolment)?,
         ),
     )
 }
@@ -668,7 +675,7 @@ async fn authorize_uv_key_change(
                 .into(),
         )),
         Some(decision) => {
-            let expected = uv_key_change_digest_bytes(sent)?;
+            let expected = uv_key_change_digest_bytes(did, sent)?;
             let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
             match super::vault::oob_sign_in::verify_uv_key_change_decision(
                 did, current, decision, &expected, vta_did, at,

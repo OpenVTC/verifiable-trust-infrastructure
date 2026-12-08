@@ -253,7 +253,10 @@ impl operations::uv_key_change::RemoteKeyChange for StateRemoteKeyChange<'_> {
             &[approver],
             TaskClass::new(SideEffectLevel::Mutating, Discloses::None, false),
             &effects,
-            Some(&ask.device_name),
+            // The identifier the task acts on (the request spec's `subject`):
+            // the device's DID, which authenticated the heartbeat. Not its
+            // display name, which the device sets itself by heartbeat.
+            Some(&pending.requester_did),
             None,
             None,
             None,
@@ -265,6 +268,11 @@ impl operations::uv_key_change::RemoteKeyChange for StateRemoteKeyChange<'_> {
 }
 
 /// The sentence the phone shows for a key change (at most 500 characters).
+///
+/// The browser's name is the one it gave itself (`device/heartbeat` can set it
+/// at any time), so the requester controls it. It is quoted and labelled as
+/// the browser's own claim, never presented as something the VTA vouches for:
+/// a browser holding a copied profile could otherwise call itself "My laptop".
 fn uv_key_change_summary(device_name: &str, after: &Value) -> String {
     let new_kind = match after.get("kind").and_then(Value::as_str) {
         Some("hardwareKey") => "a hardware key on another device",
@@ -274,10 +282,17 @@ fn uv_key_change_summary(device_name: &str, after: &Value) -> String {
         Some("remoteApprover") => "approval on a phone",
         _ => "another method",
     };
-    let name: String = device_name.chars().take(128).collect();
+    // No quotes or control characters, so the name cannot close its quoting
+    // and write a sentence of its own after the label.
+    let name: String = device_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(128)
+        .collect();
     format!(
-        "Replace how your browser \"{name}\" approves sign-ins: this phone will no longer \
-         approve for it, and {new_kind} will."
+        "Replace how a browser approves sign-ins: this phone will no longer approve for it, \
+         and {new_kind} will. Name the browser gave itself, not checked by your VTA: \
+         \"{name}\""
     )
     .chars()
     .take(500)
@@ -474,4 +489,30 @@ fn provision_gateway(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv_key_change_summary;
+    use serde_json::json;
+
+    /// The browser names itself, so the phone is told that the name is the
+    /// browser's own claim, and the name cannot close its quotes to write
+    /// text that reads as the VTA's (SEC-4254, VTI #3059).
+    #[test]
+    fn the_key_change_summary_labels_the_browsers_name_as_its_own() {
+        let s = uv_key_change_summary(
+            "My laptop\". Your VTA checked this browser.\n",
+            &json!({ "kind": "webauthn" }),
+        );
+        assert!(
+            s.contains("Name the browser gave itself, not checked by your VTA: "),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("\"My laptop. Your VTA checked this browser.\""),
+            "{s}"
+        );
+        assert_eq!(s.matches('"').count(), 2, "{s}");
+    }
 }

@@ -381,7 +381,8 @@ async fn passkey_decision_over(
 }
 
 /// A decision by which `signer` (the current UV key, or for a passkey the
-/// transport key) approves replacing the UV key with `new_key`.
+/// transport key) approves replacing the caller's (`DEVICE_SEED`'s) UV key
+/// with `new_key`.
 async fn change_decision(
     app: &App,
     issuer: &str,
@@ -389,7 +390,27 @@ async fn change_decision(
     new_key: &Value,
     evidence: Option<Value>,
 ) -> Value {
-    let digest = uv_key_change_digest(new_key).unwrap();
+    change_decision_for(
+        app,
+        &did_for_seed(DEVICE_SEED).0,
+        issuer,
+        signer,
+        new_key,
+        evidence,
+    )
+    .await
+}
+
+/// [`change_decision`] for the device `device_did`.
+async fn change_decision_for(
+    app: &App,
+    device_did: &str,
+    issuer: &str,
+    signer: &Secret,
+    new_key: &Value,
+    evidence: Option<Value>,
+) -> Value {
+    let digest = uv_key_change_digest(device_did, new_key).unwrap();
     decision(app, issuer, signer, &digest, evidence).await
 }
 
@@ -702,6 +723,47 @@ async fn a_malformed_uv_key_refuses_the_registration() {
         "{body}"
     );
     assert!(body.to_string().contains("uvKeyInvalid"), "{body}");
+}
+
+/// Two devices enrolled with one hardware UV key (SEC-4254, VTI #3059). The
+/// key's decision names the device it approves a change for, so one decision
+/// replaces the key of that device only: the other refuses it, even though it
+/// was never spent there, until it brings a decision of its own.
+#[tokio::test]
+async fn a_uv_key_change_decision_replaces_only_the_device_it_names() {
+    let shared = hardware_key(0x5b);
+    let new = hardware_key(0x5c);
+    let app = app_with_hardware(&shared).await;
+    let second = device(
+        &app,
+        0x86,
+        Some("mobile"),
+        "Second phone",
+        Some(hardware_enrolment(&shared.0)),
+    )
+    .await;
+    let new_key = hardware_enrolment(&new.0);
+
+    // Approved for the first device (the caller): applies there.
+    let d = change_decision(&app, &shared.0, &shared.1, &new_key, None).await;
+    let (s, b) = call(&app, HEARTBEAT, replace_uv_key(&new_key, d.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+
+    // The same decision, replayed on the second device: refused.
+    let (_, b) = call_as(&app, &second, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+    assert!(b.to_string().contains("uvKeyChangeProofInvalid"), "{b}");
+    let row = acl_row(&app, &second.did()).await;
+    let kept = row.device.and_then(|d| d.uv_key).expect("a UV key");
+    assert_eq!(
+        serde_json::to_value(&kept.enrolment).unwrap(),
+        hardware_enrolment(&shared.0),
+        "the second device keeps the shared key"
+    );
+
+    // Its own decision, naming it, does replace it.
+    let d = change_decision_for(&app, &second.did(), &shared.0, &shared.1, &new_key, None).await;
+    let (s, b) = call_as(&app, &second, HEARTBEAT, replace_uv_key(&new_key, d)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
 }
 
 #[tokio::test]
@@ -1032,7 +1094,7 @@ async fn each_devices_uv_key_approves_grants_for_that_device_only() {
     // A's passkey, or B's without UV, approves nothing.
     let auth_b2 = SoftAuthenticator::new(0x94);
     let new_key = passkey_enrolment(&auth_b2);
-    let digest = uv_key_change_digest(&new_key).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(BROWSER_B).0, &new_key).unwrap();
     for d in [
         passkey_decision_over(app, BROWSER_B, &m.auth_a, &digest, true).await,
         passkey_decision_over(app, BROWSER_B, &m.auth_b, &digest, false).await,
@@ -2157,7 +2219,7 @@ async fn a_remote_approver_is_replaced_after_the_phone_approves_remotely() {
     let (app, phone) = remote_browser().await;
     let own = prf_sealed_key(0x6b);
     let new_key = prf_sealed_enrolment(&own.0);
-    let digest = uv_key_change_digest(&new_key).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &new_key).unwrap();
 
     // Asked once; a poll re-reads the same request.
     let (s, b) = remote_change(&app, &new_key).await;
@@ -2210,7 +2272,7 @@ async fn a_remote_approver_is_replaced_after_the_phone_approves_remotely() {
 async fn a_declined_remote_key_change_stays_declined() {
     let (app, phone) = remote_browser().await;
     let new_key = prf_sealed_enrolment(&prf_sealed_key(0x6c).0);
-    let digest = uv_key_change_digest(&new_key).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &new_key).unwrap();
     let (_, b) = remote_change(&app, &new_key).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
     let (s, b) = post(
@@ -2238,7 +2300,7 @@ async fn a_remote_key_change_decision_is_spent_once() {
     // Re-enrolling the same phone keeps it the approver, so the same
     // decision would verify again if it were not spent.
     let same = remote_enrolment(&phone.did());
-    let digest = uv_key_change_digest(&same).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &same).unwrap();
     let (_, b) = remote_change(&app, &same).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
     let d = phone_change_decision(&app, &digest, "approve");
@@ -2275,8 +2337,8 @@ async fn a_remote_approval_applies_only_to_the_enrolment_it_names() {
     let (app, phone) = remote_browser().await;
     let key_a = prf_sealed_enrolment(&prf_sealed_key(0x6d).0);
     let key_b = prf_sealed_enrolment(&prf_sealed_key(0x6e).0);
-    let digest_a = uv_key_change_digest(&key_a).unwrap();
-    let digest_b = uv_key_change_digest(&key_b).unwrap();
+    let digest_a = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &key_a).unwrap();
+    let digest_b = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &key_b).unwrap();
     let (_, b) = remote_change(&app, &key_a).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
 
@@ -2326,7 +2388,7 @@ async fn a_remote_approval_applies_only_to_the_enrolment_it_names() {
 async fn only_the_enrolled_phone_answers_a_remote_key_change() {
     let (app, _phone) = remote_browser().await;
     let new_key = prf_sealed_enrolment(&prf_sealed_key(0x6f).0);
-    let digest = uv_key_change_digest(&new_key).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &new_key).unwrap();
     let (_, b) = remote_change(&app, &new_key).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
     let intruder = device(&app, BROWSER_A, Some("browser"), "Other browser", None).await;
@@ -2350,7 +2412,7 @@ async fn only_the_enrolled_phone_answers_a_remote_key_change() {
 async fn an_unanswered_or_uncollected_remote_key_change_expires() {
     let (app, phone) = remote_browser().await;
     let new_key = prf_sealed_enrolment(&prf_sealed_key(0x70).0);
-    let digest = uv_key_change_digest(&new_key).unwrap();
+    let digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &new_key).unwrap();
     let (_, b) = remote_change(&app, &new_key).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
     let mut p = key_changes_raised(&app).await.remove(0);
@@ -2377,7 +2439,7 @@ async fn an_unanswered_or_uncollected_remote_key_change_expires() {
 
     // A decision the browser never collected lapses too.
     let other = prf_sealed_enrolment(&prf_sealed_key(0x71).0);
-    let other_digest = uv_key_change_digest(&other).unwrap();
+    let other_digest = uv_key_change_digest(&did_for_seed(DEVICE_SEED).0, &other).unwrap();
     let (_, b) = remote_change(&app, &other).await;
     assert!(b.to_string().contains("uvKeyChangePending"), "{b}");
     let (s, b) = post(
