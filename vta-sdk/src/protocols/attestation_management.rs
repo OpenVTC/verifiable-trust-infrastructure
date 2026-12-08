@@ -7,7 +7,7 @@
 //! DIDComm messages that used to sit here are gone: nothing sent them, and a
 //! bare protocol message is not a carriage the Trust Task bindings allow.
 
-/// Response to `spec/vta/attestation/mnemonic-export/1.1`
+/// Response to `spec/vta/attestation/mnemonic-export/1.1` and `/1.2`
 /// ([`crate::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1`]): a TEE VTA's
 /// BIP-39 seed mnemonic, sealed to the requester.
 ///

@@ -56,6 +56,18 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "a public Ed25519 signature binding `kem_key` to `client_did`; anyone holding the request may verify it",
     ),
     (
+        "vta-sdk/src/provision_integration/request.rs",
+        "BootstrapRequest",
+        "kem_key",
+        "the holder's public X-Wing encapsulation key, carried under the VP proof so the VTA can seal v2 to it; the decapsulation key is derived on the holder and never sent",
+    ),
+    (
+        "vta-keys/src/wrapping.rs",
+        "GeneratedWrappingKey",
+        "kem_key",
+        "the wrapping key's public X-Wing encapsulation key, as keys/import-wrapping-key/0.2 publishes it; the decapsulation key stays in the wrapping-key cache",
+    ),
+    (
         "vti-oob-server/src/record.rs",
         "OobRequest",
         "start_key",
@@ -193,7 +205,7 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 23;
+const NOT_SECRET_COUNT: usize = 25;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.

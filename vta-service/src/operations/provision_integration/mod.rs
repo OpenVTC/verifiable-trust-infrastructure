@@ -287,6 +287,12 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     let client_x25519_pub = request
         .decode_client_x25519_pub()
         .map_err(|e| AppError::Validation(format!("bootstrap request X25519 derivation: {e}")))?;
+    // `provision/integration/0.4`: a VP carrying `kemKey` is sealed v2 to it,
+    // and the holder refuses anything else — so the suite is fixed here, by
+    // what the holder signed, and never by the transport or a setting.
+    let recipient = request
+        .recipient()
+        .map_err(|e| AppError::Validation(format!("bootstrap request kemKey: {e}")))?;
 
     // ── 1. Preconditions ────────────────────────────────────────────
     preconditions::preconditions(state, auth, &context, admin_scope, &request).await?;
@@ -315,6 +321,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             bundle_id,
             &client_did,
             &client_x25519_pub,
+            &recipient,
         )
         .await;
     }
@@ -1033,6 +1040,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
         assertion_mode,
         bundle_id,
         &client_x25519_pub,
+        &recipient,
         payload,
     )
     .await?;
@@ -1478,6 +1486,7 @@ async fn provision_admin_rotation(
     bundle_id: [u8; 16],
     client_did: &str,
     client_x25519_pub: &[u8; 32],
+    recipient: &vta_sdk::sealed_transfer::Recipient,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     // Extract the admin template ref (mandatory in this variant).
     let admin_template_ref =
@@ -1575,6 +1584,7 @@ async fn provision_admin_rotation(
         assertion_mode,
         bundle_id,
         client_x25519_pub,
+        recipient,
         SealedPayloadV1::AdminRotation(Box::new(payload)),
     )
     .await?;

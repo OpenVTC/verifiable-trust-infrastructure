@@ -2654,7 +2654,9 @@ impl VtaClient {
     fn reply_proof_is_load_bearing(doc_type: &str) -> bool {
         doc_type.strip_suffix("#response").is_some_and(|uri| {
             uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2
                 || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
         })
     }
 

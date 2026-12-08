@@ -60,6 +60,14 @@ pub struct BootstrapRequest {
     /// `bundle_id`.
     pub nonce: String,
 
+    /// The holder's X-Wing encapsulation key, base64url without padding
+    /// (`provision/integration/0.4`). Covered by the proof like every other
+    /// member. Present: the VTA seals the bundle to it under the post-quantum
+    /// sealed transfer v2, and the holder refuses a v1 bundle. Absent: v1 to
+    /// `holder`'s X25519 derivation.
+    #[serde(rename = "kemKey", default, skip_serializing_if = "Option::is_none")]
+    pub kem_key: Option<String>,
+
     /// Freshness bound. ISO-8601 RFC 3339, UTC. Verifier allows ±5min
     /// skew.
     #[serde(rename = "validUntil")]
@@ -204,6 +212,10 @@ impl BootstrapRequest {
     /// `ed25519_seed` must be the private seed whose public derivation
     /// encodes to the `client_did` passed in — caller responsibility to
     /// keep them matched.
+    ///
+    /// Signs a v1 request (no `kemKey`): the bundle comes back sealed to the
+    /// holder's X25519 derivation. [`sign_v2`](Self::sign_v2) asks for the
+    /// post-quantum seal.
     pub async fn sign(
         ed25519_seed: &[u8; 32],
         client_did: &str,
@@ -211,6 +223,43 @@ impl BootstrapRequest {
         validity: Duration,
         label: Option<String>,
         ask: BootstrapAsk,
+    ) -> Result<Self, ProvisionIntegrationError> {
+        Self::sign_inner(ed25519_seed, client_did, nonce, validity, label, ask, None).await
+    }
+
+    /// [`sign`](Self::sign) with `kemKey`: the X-Wing key derived from
+    /// `ed25519_seed` ([`crate::sealed_transfer::derive_xwing_keypair`]), so
+    /// the same seed opens the v2 bundle that comes back
+    /// (`provision/integration/0.4`).
+    pub async fn sign_v2(
+        ed25519_seed: &[u8; 32],
+        client_did: &str,
+        nonce: [u8; 16],
+        validity: Duration,
+        label: Option<String>,
+        ask: BootstrapAsk,
+    ) -> Result<Self, ProvisionIntegrationError> {
+        let (_, kem_key) = crate::sealed_transfer::derive_xwing_keypair(ed25519_seed);
+        Self::sign_inner(
+            ed25519_seed,
+            client_did,
+            nonce,
+            validity,
+            label,
+            ask,
+            Some(kem_key.to_wire()),
+        )
+        .await
+    }
+
+    async fn sign_inner(
+        ed25519_seed: &[u8; 32],
+        client_did: &str,
+        nonce: [u8; 16],
+        validity: Duration,
+        label: Option<String>,
+        ask: BootstrapAsk,
+        kem_key: Option<String>,
     ) -> Result<Self, ProvisionIntegrationError> {
         use base64::Engine;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -236,6 +285,7 @@ impl BootstrapRequest {
             id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             holder: client_did.to_string(),
             nonce: B64URL.encode(nonce),
+            kem_key,
             valid_until: rfc3339(valid_until),
             label,
             ask,
@@ -338,6 +388,13 @@ impl BootstrapRequest {
             return Err(ProvisionIntegrationError::InvalidClaim(
                 "type array must include 'BootstrapRequest'".into(),
             ));
+        }
+
+        // A `kemKey` must be a usable X-Wing key: refused here, before any
+        // work, rather than at seal time after the integration was minted.
+        if let Some(kem) = &req.kem_key {
+            crate::sealed_transfer::XWingPublicKey::from_wire(kem)
+                .map_err(|e| ProvisionIntegrationError::InvalidClaim(format!("kemKey: {e}")))?;
         }
 
         // Holder DID must be a decodable did:key (Ed25519).
@@ -448,6 +505,23 @@ impl VerifiedBootstrapRequest {
         })
     }
 
+    /// Whom the bundle is sealed to: the holder's `kemKey` under v2 when the
+    /// request carried one (`provision/integration/0.4`), otherwise the
+    /// holder's X25519 derivation under v1. The VP proof covers `kemKey`, so
+    /// no separate binding is checked.
+    pub fn recipient(
+        &self,
+    ) -> Result<crate::sealed_transfer::Recipient, ProvisionIntegrationError> {
+        match &self.inner.kem_key {
+            Some(kem) => crate::sealed_transfer::XWingPublicKey::from_wire(kem)
+                .map(crate::sealed_transfer::Recipient::XWing)
+                .map_err(|e| ProvisionIntegrationError::InvalidClaim(format!("kemKey: {e}"))),
+            None => self
+                .decode_client_x25519_pub()
+                .map(crate::sealed_transfer::Recipient::X25519),
+        }
+    }
+
     /// The operator's bootstrap intent. Phase 1: always `TemplateBootstrap`.
     pub fn ask(&self) -> &BootstrapAsk {
         &self.inner.ask
@@ -534,6 +608,9 @@ pub struct ProvisionRequestBuilder {
     validity: Duration,
     label: Option<String>,
     note: Option<String>,
+    /// Whether the request carries `kemKey` (the default). See
+    /// [`sealed_transfer_v1`](Self::sealed_transfer_v1).
+    post_quantum: bool,
 }
 
 impl ProvisionRequestBuilder {
@@ -551,6 +628,7 @@ impl ProvisionRequestBuilder {
             validity: Duration::hours(1),
             label: None,
             note: None,
+            post_quantum: true,
         }
     }
 
@@ -576,6 +654,7 @@ impl ProvisionRequestBuilder {
             validity: Duration::hours(1),
             label: None,
             note: None,
+            post_quantum: true,
         }
     }
 
@@ -682,6 +761,18 @@ impl ProvisionRequestBuilder {
         }
     }
 
+    /// Ask for the classical v1 seal: the request carries no `kemKey`.
+    ///
+    /// By default the request carries the X-Wing key derived from the signing
+    /// seed, and the bundle comes back under the post-quantum sealed transfer
+    /// v2 (`provision/integration/0.4`), which the holder then insists on. Only
+    /// for a VTA that serves `provision/integration/0.3` alone; the bundle's
+    /// secrets are then exposed to a later quantum adversary that recorded it.
+    pub fn sealed_transfer_v1(mut self) -> Self {
+        self.post_quantum = false;
+        self
+    }
+
     /// Sign with a caller-supplied Ed25519 seed plus its corresponding
     /// `did:key`. The caller is responsible for keeping the pair matched
     /// — the VP's `holder` is `client_did`, and the Data Integrity proof
@@ -699,15 +790,27 @@ impl ProvisionRequestBuilder {
         getrandom::fill(&mut nonce)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("random nonce: {e}")))?;
         let ask = self.build_ask();
-        BootstrapRequest::sign(
-            ed25519_seed,
-            client_did,
-            nonce,
-            self.validity,
-            self.label,
-            ask,
-        )
-        .await
+        if self.post_quantum {
+            BootstrapRequest::sign_v2(
+                ed25519_seed,
+                client_did,
+                nonce,
+                self.validity,
+                self.label,
+                ask,
+            )
+            .await
+        } else {
+            BootstrapRequest::sign(
+                ed25519_seed,
+                client_did,
+                nonce,
+                self.validity,
+                self.label,
+                ask,
+            )
+            .await
+        }
     }
 
     /// Mint a fresh ephemeral Ed25519 keypair, derive its `did:key`, and
@@ -727,15 +830,27 @@ impl ProvisionRequestBuilder {
         getrandom::fill(&mut bundle_id)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("random nonce: {e}")))?;
         let ask = self.build_ask();
-        let request = BootstrapRequest::sign(
-            &seed,
-            &client_did,
-            bundle_id,
-            self.validity,
-            self.label,
-            ask,
-        )
-        .await?;
+        let request = if self.post_quantum {
+            BootstrapRequest::sign_v2(
+                &seed,
+                &client_did,
+                bundle_id,
+                self.validity,
+                self.label,
+                ask,
+            )
+            .await?
+        } else {
+            BootstrapRequest::sign(
+                &seed,
+                &client_did,
+                bundle_id,
+                self.validity,
+                self.label,
+                ask,
+            )
+            .await?
+        };
         Ok(SignedEphemeralRequest {
             request,
             client_did,
@@ -1128,6 +1243,69 @@ mod tests {
         );
     }
 
+    /// `provision/integration/0.4`: a v2 request carries the X-Wing key
+    /// derived from its seed, the VTA seals to it, and the proof covers it —
+    /// a relay that strips or swaps it breaks the proof.
+    #[tokio::test]
+    async fn a_v2_request_names_its_kem_key_under_the_proof() {
+        let (seed, did) = sample_client_did(8);
+        let vp = BootstrapRequest::sign_v2(
+            &seed,
+            &did,
+            [9u8; 16],
+            Duration::hours(1),
+            None,
+            sample_ask(),
+        )
+        .await
+        .unwrap();
+        let (_, want) = crate::sealed_transfer::derive_xwing_keypair(&seed);
+        assert_eq!(vp.kem_key.as_deref(), Some(want.to_wire().as_str()));
+        let wire = vp.to_signed_wire_value().unwrap();
+        assert_eq!(wire["kemKey"].as_str().unwrap().len(), 1622);
+
+        let verified = vp.clone().verify().unwrap();
+        match verified.recipient().unwrap() {
+            crate::sealed_transfer::Recipient::XWing(k) => assert_eq!(k, want),
+            other => panic!("expected an X-Wing recipient, got {other:?}"),
+        }
+
+        let mut stripped = vp.clone();
+        stripped.kem_key = None;
+        assert!(matches!(
+            stripped.verify().unwrap_err(),
+            ProvisionIntegrationError::BadProof(_)
+        ));
+        let mut swapped = vp;
+        let (_, theirs) = crate::sealed_transfer::generate_xwing_keypair();
+        swapped.kem_key = Some(theirs.to_wire());
+        assert!(matches!(
+            swapped.verify().unwrap_err(),
+            ProvisionIntegrationError::BadProof(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_v1_request_is_sealed_to_the_holders_x25519_key() {
+        let (seed, did) = sample_client_did(10);
+        let vp = BootstrapRequest::sign(
+            &seed,
+            &did,
+            [9u8; 16],
+            Duration::hours(1),
+            None,
+            sample_ask(),
+        )
+        .await
+        .unwrap();
+        assert!(vp.to_signed_wire_value().unwrap().get("kemKey").is_none());
+        let verified = vp.verify().unwrap();
+        assert!(matches!(
+            verified.recipient().unwrap(),
+            crate::sealed_transfer::Recipient::X25519(_)
+        ));
+    }
+
     #[tokio::test]
     async fn holder_swap_rejected() {
         let (seed_a, did_a) = sample_client_did(6);
@@ -1180,6 +1358,7 @@ mod tests {
                 use base64::Engine;
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 16])
             },
+            kem_key: None,
             valid_until: "2099-01-01T00:00:00Z".into(),
             label: None,
             ask: sample_ask(),

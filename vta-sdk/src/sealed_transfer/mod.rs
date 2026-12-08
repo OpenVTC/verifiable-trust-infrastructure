@@ -157,6 +157,24 @@ pub enum Recipient {
 }
 
 impl Recipient {
+    /// Whom to seal to for a published wrapping key: its `kemKey` under v2
+    /// when the publisher gave one (`keys/import-wrapping-key/0.2`,
+    /// `vtc/storage/credentials/recipient/0.2`), otherwise the X25519
+    /// counterpart of its Ed25519 `did:key` under v1. A producer that can seal
+    /// v2 seals to the post-quantum key whenever it is offered.
+    pub fn for_published_key(
+        did_key: &str,
+        kem_key: Option<&str>,
+    ) -> Result<Self, SealedTransferError> {
+        match kem_key {
+            Some(kem) => Ok(Self::XWing(XWingPublicKey::from_wire(kem)?)),
+            None => affinidi_crypto::did_key::did_key_to_ed25519_pub(did_key)
+                .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
+                .map(Self::X25519)
+                .map_err(|e| SealedTransferError::Wire(format!("not an Ed25519 did:key: {e}"))),
+        }
+    }
+
     /// The wire version a bundle sealed to this recipient carries.
     pub fn version(&self) -> u8 {
         match self {
@@ -449,6 +467,32 @@ pub fn open_bundle_v2(
         expect_digest,
         pinned_policy,
     )
+}
+
+/// Open a bundle of either version, by the version its armor names: v1 with
+/// `x25519_secret`, v2 with `xwing_secret`.
+///
+/// For a recipient that **published** both keys and takes either — a VTA's
+/// import wrapping key (`keys/import-wrapping-key/0.2`), a community's storage
+/// key (`vtc/storage/credentials/recipient/0.2`) — where the producer chooses
+/// the suite. A consumer that **asked** for v2 must use [`open_bundle_v2`]
+/// instead, which refuses v1: here a v1 bundle is not a downgrade, because the
+/// recipient never asked for anything. A v2 bundle with no `xwing_secret` is
+/// refused as [`SealedTransferError::UnsupportedVersion`].
+pub fn open_bundle_by_version(
+    x25519_secret: &[u8; 32],
+    xwing_secret: Option<&XWingSecret>,
+    bundle: &SealedBundle,
+    expect_digest: Option<&str>,
+    pinned_policy: PinnedOnlyPolicy,
+) -> Result<OpenedBundle, SealedTransferError> {
+    match (bundle.version, xwing_secret) {
+        (VERSION, _) => {
+            open_bundle_with_policy(x25519_secret, bundle, expect_digest, pinned_policy)
+        }
+        (VERSION_V2, Some(sk)) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
+        (other, _) => Err(SealedTransferError::UnsupportedVersion(other)),
+    }
 }
 
 /// The secret a bundle is opened with; its suite must be the bundle's.

@@ -243,6 +243,7 @@ pub(crate) async fn seal_password(
     let wrapping = client.get_wrapping_key().await?;
     Ok(vta_sdk::sealed_transfer::seal_calendar_credential(
         &wrapping.wrapping_key,
+        wrapping.kem_key.as_deref().map(String::as_str),
         endpoint,
         username,
         password,
@@ -262,10 +263,12 @@ pub(crate) async fn seal_ics_address(
         return Err("a private calendar address starts with https:// or webcal://".into());
     }
     let wrapping = client.get_wrapping_key().await?;
-    Ok(
-        vta_sdk::sealed_transfer::seal_calendar_ics_address(&wrapping.wrapping_key, address)
-            .await?,
+    Ok(vta_sdk::sealed_transfer::seal_calendar_ics_address(
+        &wrapping.wrapping_key,
+        wrapping.kem_key.as_deref().map(String::as_str),
+        address,
     )
+    .await?)
 }
 
 /// A one-shot loopback listener for the provider's redirect (RFC 8252 §7.3).

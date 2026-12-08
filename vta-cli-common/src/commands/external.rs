@@ -131,6 +131,7 @@ pub async fn cmd_secret_set(client: &VtaClient, context: &str, id: &str) -> CliR
     let wrapping = client.get_wrapping_key().await?;
     let armored = vta_sdk::client::seal_external_secret(
         &wrapping.wrapping_key,
+        wrapping.kem_key.as_deref().map(String::as_str),
         context,
         id,
         &secret,

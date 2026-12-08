@@ -499,11 +499,13 @@ impl VtaClient {
     // ── Import key methods ──────────────────────────────────────────
 
     /// A fresh, single-use wrapping key to seal a private key to before
-    /// [`import_key`](Self::import_key) — `keys/import-wrapping-key/0.1`.
+    /// [`import_key`](Self::import_key) — `keys/import-wrapping-key/0.2`.
     ///
-    /// The key is an Ed25519 `did:key`; seal to its X25519 counterpart
-    /// (`affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes`) before
-    /// `expiresAt`, and use it once. Reachable over every transport, though a
+    /// The key is an Ed25519 `did:key` plus, from a VTA that seals v2, an
+    /// X-Wing `kemKey`: seal under the post-quantum v2 to `kemKey` when it is
+    /// present, otherwise to the `did:key`'s X25519 counterpart
+    /// ([`crate::sealed_transfer::Recipient::for_published_key`] chooses),
+    /// before `expiresAt`, and use it once. Reachable over every transport, though a
     /// DIDComm or TSP client does not need it: those carry the cleartext
     /// `privateKeyMultibase` end-to-end encrypted.
     ///
@@ -527,7 +529,7 @@ impl VtaClient {
             ));
         }
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
             serde_json::json!({}),
             30,
         )

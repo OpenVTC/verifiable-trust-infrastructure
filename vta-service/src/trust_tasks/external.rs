@@ -665,24 +665,44 @@ pub(super) async fn handle_secret_set(
 /// thing an administrator's client produces.
 fn verify_producer(
     opened: &vta_sdk::sealed_transfer::OpenedBundle,
-    wrapping_pub: &[u8; 32],
+    wrapping: &vta_keys::wrapping::WrappingRecipient,
 ) -> Result<(), String> {
-    use vta_sdk::sealed_transfer::AssertionProof;
-    use vta_sdk::sealed_transfer::verify::verify_did_signed_assertion_with_pubkey;
-    let producer = &opened.producer.producer_did;
-    match &opened.producer.proof {
-        AssertionProof::PinnedOnly => Ok(()),
-        AssertionProof::DidSigned(a) => {
-            let pubkey = affinidi_crypto::did_key::did_key_to_ed25519_pub(producer)
-                .map_err(|e| format!("a DID-signed producer must be an Ed25519 did:key: {e}"))?;
-            verify_did_signed_assertion_with_pubkey(
-                a,
-                producer,
-                &pubkey,
-                wrapping_pub,
-                &opened.bundle_id,
-            )
-            .map_err(|e| format!("producer assertion did not verify: {e}"))
+    use vta_sdk::sealed_transfer::verify::{
+        VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
+        verify_producer_assertion_with_pubkey,
+    };
+    use vta_sdk::sealed_transfer::{AssertionProof, VERSION_V2};
+    let producer = &opened.producer;
+    let pubkey = match &producer.proof {
+        AssertionProof::PinnedOnly => None,
+        AssertionProof::DidSigned(_) => Some(
+            affinidi_crypto::did_key::did_key_to_ed25519_pub(&producer.producer_did)
+                .map_err(|e| format!("a DID-signed producer must be an Ed25519 did:key: {e}"))?,
+        ),
+        _ => return Err("unexpected producer assertion for an administrator's secret".into()),
+    };
+    // A v2 bundle's assertion binds the wrapping key's X-Wing key too, under
+    // its own domain tag, so it is verified as v2 — never as v1.
+    let verified = if opened.version == VERSION_V2 {
+        verify_producer_assertion_v2_with_pubkey(
+            producer,
+            &wrapping.x25519,
+            &wrapping.kem_key,
+            &opened.bundle_id,
+            pubkey.as_ref(),
+        )
+    } else {
+        verify_producer_assertion_with_pubkey(
+            producer,
+            &wrapping.x25519,
+            &opened.bundle_id,
+            pubkey.as_ref(),
+        )
+    }
+    .map_err(|e| format!("producer assertion did not verify: {e}"))?;
+    match verified {
+        VerifiedAssertion::PinnedOnlyAcknowledged(_) | VerifiedAssertion::DidSignedVerified(_) => {
+            Ok(())
         }
         _ => Err("unexpected producer assertion for an administrator's secret".into()),
     }
@@ -1871,8 +1891,11 @@ mod tests {
         access_key_id: Option<&str>,
     ) -> (String, String) {
         let key = state.wrapping_cache.generate().await;
+        // Sealed v2 to the wrapping key's `kemKey`, as a client given a
+        // `keys/import-wrapping-key/0.2` answer does.
         let armored = vta_sdk::client::seal_external_secret(
             &key.public_did,
+            Some(&key.kem_key),
             context,
             account,
             secret,
@@ -1881,6 +1904,67 @@ mod tests {
         .await
         .unwrap();
         (armored, key.kid)
+    }
+
+    /// A `DidSigned` producer assertion over a v2 bundle binds the wrapping
+    /// key's X-Wing key under the v2 domain tag; the same signature read as v1,
+    /// or over another `kemKey`, does not verify.
+    #[test]
+    fn a_v2_did_signed_assertion_binds_the_wrapping_keys_kem_key() {
+        use ed25519_dalek::Signer as _;
+        use vta_sdk::sealed_transfer::verify::did_signed_message_v2;
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, DidSignedAssertion, OpenedBundle, ProducerAssertion, SealedPayloadV1,
+            VERSION, VERSION_V2, generate_xwing_keypair,
+        };
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let producer =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(signing.verifying_key().as_bytes());
+        let (_, kem_key) = generate_xwing_keypair();
+        let wrapping = vta_keys::wrapping::WrappingRecipient {
+            x25519: [4u8; 32],
+            kem_key: kem_key.clone(),
+        };
+        let bundle_id = [5u8; 16];
+        let sig = signing.sign(&did_signed_message_v2(
+            &wrapping.x25519,
+            &kem_key,
+            &bundle_id,
+        ));
+        let opened = |version| OpenedBundle {
+            version,
+            payload: SealedPayloadV1::RawPrivateKey(vta_sdk::sealed_transfer::RawPrivateKey {
+                key_type: "ed25519".into(),
+                key_bytes_b64: String::new(),
+            }),
+            producer: ProducerAssertion {
+                producer_did: producer.clone(),
+                proof: AssertionProof::DidSigned(DidSignedAssertion {
+                    did: producer.clone(),
+                    signature_b64: base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        sig.to_bytes(),
+                    ),
+                    verification_method: format!("{producer}#key-0"),
+                }),
+            },
+            bundle_id,
+        };
+        verify_producer(&opened(VERSION_V2), &wrapping).expect("the v2 assertion verifies");
+        assert!(
+            verify_producer(&opened(VERSION), &wrapping).is_err(),
+            "not as v1"
+        );
+        let (_, other) = generate_xwing_keypair();
+        let elsewhere = vta_keys::wrapping::WrappingRecipient {
+            kem_key: other,
+            ..wrapping
+        };
+        assert!(
+            verify_producer(&opened(VERSION_V2), &elsewhere).is_err(),
+            "not over another kemKey"
+        );
     }
 
     async fn grant(state: &AppState, id: &str, consumer: &str, rate: u32) {

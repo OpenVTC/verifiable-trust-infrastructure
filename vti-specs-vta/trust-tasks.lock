@@ -66,7 +66,13 @@ digest = "sha256:5bef3aab0940fb5652d3c2cce5bd189149611081c01652934e68a0fd24e0737
 slug = "vta/attestation/mnemonic-export"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.1"
-digest = "sha256:4a6c791f1bdfb6524657c699480c506a931bfb1fe1b1c26c6c90e435455d89f2"
+digest = "sha256:102c4b15e04b6bb1e4d5cb96d6db5a3e5345e1d0247b3c1ed3db69d5faf0bc1e"
+
+[[task]]
+slug = "vta/attestation/mnemonic-export"
+version = "1.2"
+type_uri = "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.2"
+digest = "sha256:06790883cc35aa620f7190993e9b274acba362f93aaf3cddf826919ac10a6c29"
 
 [[task]]
 slug = "vta/attestation/mnemonic-status"

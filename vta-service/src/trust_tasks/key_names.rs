@@ -41,6 +41,7 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2,
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_2,
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2,
     vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_2,
     vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_2,

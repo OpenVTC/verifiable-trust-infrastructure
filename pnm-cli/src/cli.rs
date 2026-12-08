@@ -3406,8 +3406,8 @@ pub(crate) enum BootstrapCommands {
         #[arg(long)]
         label: Option<String>,
         /// Make a version 1 (X25519-only) request, for a producer that takes
-        /// only a did:key and a nonce — today the TEE mnemonic export
-        /// (`vta/attestation/mnemonic-export/1.1`). Not post-quantum.
+        /// only a did:key and a nonce — such as a VTA serving only
+        /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum.
         #[arg(long)]
         classical: bool,
     },
@@ -3848,7 +3848,7 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
-    /// Open a sealed `vta/attestation/mnemonic-export/1.1` backup bundle.
+    /// Open a sealed `vta/attestation/mnemonic-export` (1.1 or 1.2) backup bundle.
     Mnemonic {
         #[command(subcommand)]
         command: MnemonicCommands,

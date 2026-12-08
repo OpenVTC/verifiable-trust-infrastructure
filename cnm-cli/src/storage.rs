@@ -17,13 +17,14 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
 use vta_sdk::sealed_transfer::{
-    AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1,
-    StorageCredentialPayload, armor, bundle_digest_multibase, seal_payload,
+    AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, SealedPayloadV1,
+    StorageCredentialPayload, XWingPublicKey, armor, bundle_digest_multibase, seal_payload_to,
 };
 use vta_sdk::session::TransportChoice;
 use vtc_client::git_ns::task_error;
 use vtc_client::{HolderKey, VtcClient, VtcError};
 use vti_specs::vtc::storage::configs::{get::v0_2 as get, list::v0_2 as list};
+use vti_specs::vtc::storage::credentials::recipient::v0_2 as recipient;
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
 use crate::git::{send_change, signing_key, terminal_safe};
@@ -34,6 +35,7 @@ type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const LIST: &str = <list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const GET: &str = <get::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const SET: &str = <set::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+const RECIPIENT: &str = <recipient::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `cnm storage …`
 #[derive(Subcommand)]
@@ -169,16 +171,68 @@ fn print_config(item: &Value) {
     );
 }
 
-/// The X25519 key the community opens what is sealed to it with: the derivation of
-/// the Ed25519 signing key its own DID document lists — by role (VTI-KEY-150), so
-/// `#key-0` on a did:webvh and the key-state (or attestation) key, published as a
-/// JWK under its own id, on a did:webs.
-async fn community_x25519(did: &str) -> CliResult<[u8; 32]> {
+/// The Ed25519 key `did`'s own document publishes as its signing key — by role
+/// (VTI-KEY-150), so `#key-0` on a did:webvh and the key-state (or attestation)
+/// key, published as a JWK under its own id, on a did:webs. The community opens
+/// what is sealed to it with this key's X25519 derivation.
+async fn community_signing_key(did: &str) -> CliResult<[u8; 32]> {
     let resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
     let resolved = resolver.resolve(did).await?;
     let doc = serde_json::to_value(&resolved.doc)?;
-    let key = community_ed25519(did, &doc)?;
-    vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&key)
+    community_ed25519(did, &doc)
+}
+
+/// Whom to seal a credential to: the community's X-Wing `kemKey` under the
+/// post-quantum sealed transfer v2 when it publishes one
+/// (`vtc/storage/credentials/recipient/0.2`), otherwise its X25519 key under v1.
+///
+/// The `kemKey` is believed exactly as far as the `recipientKey` beside it: the
+/// answer must be the community's own (authenticated transport, or a proof that
+/// verifies as its DID over HTTPS), and its `recipientKey` must be the key the
+/// community's resolved DID document publishes — the one this command sealed to
+/// before. A community that does not serve 0.2 yet gets v1, as before.
+async fn community_recipient(
+    client: &VtcClient,
+    did: &str,
+    key: &HolderKey,
+) -> CliResult<Recipient> {
+    let published = community_signing_key(did).await?;
+    let doc = client.git_ns_sign(RECIPIENT, &json!({}), key).await?;
+    let answer: Value = match client
+        .git_ns_send_signed_authenticated(RECIPIENT, &doc)
+        .await
+    {
+        Ok(v) => v,
+        Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {
+            eprintln!(
+                "{DIM}{did} does not publish a post-quantum key yet \
+                 (vtc/storage/credentials/recipient/0.2): sealing under version 1{RESET}"
+            );
+            return Ok(Recipient::X25519(
+                vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&published)?,
+            ));
+        }
+        Err(e) => return Err(explain(e)),
+    };
+    let named = answer["recipientKey"].as_str().unwrap_or_default();
+    let expected = format!(
+        "did:key:{}",
+        vta_sdk::did_key::ed25519_multibase_pubkey(&published)
+    );
+    if named != expected {
+        return Err(format!(
+            "{did} answers with recipient key {} but its DID document publishes {expected}; \
+             nothing was sealed",
+            terminal_safe(named)
+        )
+        .into());
+    }
+    match answer["kemKey"].as_str() {
+        Some(kem) => Ok(Recipient::XWing(XWingPublicKey::from_wire(kem)?)),
+        None => Ok(Recipient::X25519(
+            vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&published)?,
+        )),
+    }
 }
 
 /// The Ed25519 public key of the signing key `doc`, the community's own
@@ -274,9 +328,9 @@ async fn run_task(
             let parsed: Value =
                 serde_json::from_str(&text).map_err(|_| "the credential file is not JSON")?;
             let cleartext = cleartext(&kind, &config, parsed)?;
-            let recipient = community_x25519(&target.did).await?;
+            let recipient = community_recipient(client, &target.did, &key).await?;
             let bundle_id = uuid::Uuid::new_v4().into_bytes();
-            let bundle = seal_payload(
+            let bundle = seal_payload_to(
                 &recipient,
                 bundle_id,
                 ProducerAssertion {

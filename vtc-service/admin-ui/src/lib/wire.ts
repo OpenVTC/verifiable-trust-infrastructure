@@ -26347,6 +26347,22 @@ export interface components {
             /** @description The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role. */
             verificationMethod: string;
         };
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcStorageCredentialsRecipientV0_2Ext: {
+            [key: string]: unknown;
+        };
+        /** @description The Ed25519 key the community opens a sealed block with, and where its DID document publishes it. */
+        VtcStorageCredentialsRecipientV0_2Response: {
+            /** @description The community's DID: the document's `issuer`, stated in the payload so the answer still names it once separated from its envelope. */
+            communityDid: string;
+            ext?: components["schemas"]["VtcStorageCredentialsRecipientV0_2Ext"];
+            /** @description The community's X-Wing (ML-KEM-768 + X25519) encapsulation key, 1216 bytes base64url without padding, for the post-quantum sealed transfer v2 (`vta-sealed-transfer/v2`). A producer that implements v2 SHOULD seal a credential to it rather than to `recipientKey`: a storage credential is long-lived, which is the case harvest-now-decrypt-later is about. It is authenticated exactly as `recipientKey` is, by the response's proof or an authenticated transport, and a producer MUST NOT accept one it could not accept `recipientKey` from. Absent from a community that opens v1 only. */
+            kemKey?: string;
+            /** @description That Ed25519 public key, as its `did:key`. A sealed block's recipient is this key's X25519 derivation, for a v1 seal. */
+            recipientKey: string;
+            /** @description The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role. */
+            verificationMethod: string;
+        };
         /** @description Whether a config can authenticate now, and how — never the credential. `status`: `vta-account`, `ambient` and `sealed` are usable; `required` means the config cannot store until a credential is provided (a `sealed` config never set, or set before a restore, which carries no credential); `notAllowed` means the config's mode is one the community's host configuration no longer permits, so it cannot store until its `auth` is changed; `none` is a `local` config. */
         VtcStorageCredentialsSetV0_3CredentialState: {
             account?: components["schemas"]["VtcStorageCredentialsSetV0_3ExternalAccountId"];
@@ -26387,7 +26403,7 @@ export interface components {
             ext?: components["schemas"]["VtcStorageCredentialsSetV0_3Ext"];
             /** @description Why the administrator is making this change. Recorded with the change in the audit trail and shown to approvers. Attributed to its author on every surface and untrusted: it MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions. */
             reason: string;
-            /** @description OpenPGP-style ASCII-armored `sealed_transfer` ciphertext of the credential. HPKE base mode, X25519-HKDF-SHA256 KEM, ChaCha20-Poly1305 AEAD, info string `vta-sealed-transfer/v1`; recipient the X25519 derivation of the community DID's Ed25519 key. */
+            /** @description OpenPGP-style ASCII-armored `sealed_transfer` ciphertext of the credential. HPKE base mode, ChaCha20-Poly1305 AEAD. v1: X25519-HKDF-SHA256 KEM, info string `vta-sealed-transfer/v1`, recipient the X25519 derivation of the community DID's Ed25519 key. v2: X-Wing KEM (ML-KEM-768 + X25519), info string `vta-sealed-transfer/v2`, recipient the community's `kemKey` from vtc/storage/credentials/recipient 0.2. The armor header names the version. */
             sealed: string;
         };
         VtcStorageCredentialsSetV0_3Response: {

@@ -1012,13 +1012,15 @@ pub(super) async fn handle_derive_and_sign_document(
     }
 }
 
-/// Handler for `keys/import-wrapping-key/0.1`. Admin only — the authority
+/// Handler for `keys/import-wrapping-key/0.1` and `0.2`. Admin only — the authority
 /// `keys/import` needs, since a wrapping key is useful for nothing else and
 /// each one costs this agent memory until it expires.
 ///
 /// Mints a fresh Ed25519 key pair per request and keeps only its X25519
 /// counterpart, in memory, single-use, for 60 seconds
-/// ([`vta_keys::wrapping::WrappingKeyCache`]). The public half goes back as a
+/// ([`vta_keys::wrapping::WrappingKeyCache`]), with an X-Wing key pair held
+/// the same way; 0.2 returns its public half as `kemKey`, for the post-quantum
+/// sealed transfer v2. The public half goes back as a
 /// `did:key` in this agent's signed response, which a producer must verify
 /// before sealing to it: the transports that need a wrapping key are the ones
 /// with an intermediary that could substitute its own. Replaces
@@ -1030,23 +1032,39 @@ pub(super) async fn handle_import_wrapping_key(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use vti_specs::keys::import_wrapping_key::v0_1 as spec;
+    use vti_specs::keys::import_wrapping_key::v0_2 as spec;
     if let Err(e) = auth.require_admin() {
         return app_error_to_reject(&doc, e);
     }
+    // 0.2 is 0.1 plus `kemKey` in the response; the request is the same empty
+    // object, so one payload type reads both.
     if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
         return resp;
     }
+    let v0_2 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2;
     let key = state.wrapping_cache.generate().await;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "wrappingKey": key.public_did,
         "keyId": key.kid,
         "expiresAt": key.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
-    // Through the generated type, so the `did:key:z6Mk…` pattern is checked on
-    // the way out.
-    match serde_json::from_value::<spec::Response>(body) {
-        Ok(r) => success_response(&doc, r),
+    // The X-Wing key generated with the wrapping key: a 0.2 producer seals the
+    // post-quantum v2 to it. 0.1's response is closed, so it is left out there
+    // — the cache opens a v1 bundle to the same entry either way.
+    if v0_2 {
+        body["kemKey"] = serde_json::json!(key.kem_key);
+    }
+    // Through the generated type, so the `did:key:z6Mk…` and `kemKey`
+    // patterns are checked on the way out.
+    let checked = if v0_2 {
+        serde_json::from_value::<spec::Response>(body).map(|r| success_response(&doc, r))
+    } else {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        serde_json::from_value::<vti_specs::keys::import_wrapping_key::v0_1::Response>(body)
+            .map(|r| success_response(&doc, r))
+    };
+    match checked {
+        Ok(outcome) => outcome,
         Err(e) => reject_with(
             &doc,
             RejectReason::InternalError {
@@ -1086,6 +1104,24 @@ pub(super) async fn handle_import(
         Ok(h) => h,
         Err(resp) => return resp,
     };
+
+    // `keys/import/0.3` dropped the legacy JWE carrier: a key arrives sealed
+    // (sealed transfer v1, or v2 to the wrapping key's `kemKey`) or in the
+    // clear over an end-to-end channel. The 0.3 schema refuses the member
+    // already; refused here too, so a 0.3 request can never reach the JWE
+    // opener, which stays only while 0.1 and 0.2 are served.
+    if req.private_key_jwe.is_some()
+        && doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "keys/import/0.3 has no `privateKeyJwe` carrier — seal the key to a \
+                         wrapping key (`keys/import-wrapping-key`) and send `privateKeySealed`"
+                    .to_string(),
+            },
+        );
+    }
 
     if req.private_key_multibase.is_some()
         && crate::trust_tasks::transport::current()
@@ -1404,15 +1440,32 @@ mod import_wrapping_key_tests {
     use serde_json::{Value, json};
 
     async fn ask(state: &crate::server::AppState, seed: u8, role: Role) -> Value {
+        ask_task(
+            state,
+            seed,
+            role,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            json!({}),
+        )
+        .await
+    }
+
+    async fn ask_task(
+        state: &crate::server::AppState,
+        seed: u8,
+        role: Role,
+        type_uri: &str,
+        payload: Value,
+    ) -> Value {
         let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
         let (did, _) = crate::test_support::did_for_seed(seed);
         let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            "type": vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            "type": type_uri,
             "issuer": did,
             "recipient": vta_did,
             "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {},
+            "payload": payload,
         }))
         .unwrap();
         crate::test_support::sign_as(seed, &mut doc);
@@ -1487,6 +1540,92 @@ mod import_wrapping_key_tests {
             state.wrapping_cache.unwrap_sealed(&armored).await.is_err(),
             "single use"
         );
+    }
+
+    /// keys/import-wrapping-key/0.2 + keys/import/0.3: the answer carries a
+    /// `kemKey` (0.1's does not), and a key sealed under the post-quantum v2 to
+    /// it imports over HTTPS — the whole v2 round trip.
+    #[tokio::test]
+    async fn a_key_sealed_v2_to_the_wrapping_kem_key_imports() {
+        use base64::Engine as _;
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
+            SealedPayloadV1, VERSION_V2, armor, seal_payload_to,
+        };
+        let (state, _dir) = build_signing_test_app_state().await;
+        let v0_1 = ask(&state, 0x68, Role::Admin).await;
+        assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
+
+        let answer = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            json!({}),
+        )
+        .await;
+        assert!(
+            answer["proof"].is_object(),
+            "the answer is signed: {answer}"
+        );
+        let recipient = Recipient::for_published_key(
+            answer["payload"]["wrappingKey"].as_str().expect("{answer}"),
+            answer["payload"]["kemKey"].as_str(),
+        )
+        .unwrap();
+        assert!(matches!(recipient, Recipient::XWing(_)), "{answer}");
+        let bundle = seal_payload_to(
+            &recipient,
+            [8u8; 16],
+            ProducerAssertion {
+                producer_did: "did:key:z6MkProducer".into(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::RawPrivateKey(RawPrivateKey {
+                key_type: "ed25519".into(),
+                key_bytes_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode([0x44u8; 32]),
+            }),
+            &InMemoryNonceStore::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle.version, VERSION_V2);
+        let imported = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+            json!({
+                "keyType": "ed25519",
+                "privateKeySealed": armor::encode(&bundle),
+                "label": "pq-imported",
+            }),
+        )
+        .await;
+        assert_eq!(
+            imported["payload"]["key"]["origin"], "imported",
+            "{imported}"
+        );
+    }
+
+    /// keys/import/0.3 has no `privateKeyJwe` carrier: a request naming one is
+    /// malformed, and never reaches the legacy opener.
+    #[tokio::test]
+    async fn keys_import_0_3_refuses_a_jwe_carrier_as_malformed() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let out = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+            json!({
+                "keyType": "ed25519",
+                "privateKeyJwe": "kid.eph.nonce.ct",
+            }),
+        )
+        .await;
+        assert_eq!(out["payload"]["code"], "malformedRequest", "{out}");
     }
 
     /// The authority `keys/import` needs: anyone else is refused.

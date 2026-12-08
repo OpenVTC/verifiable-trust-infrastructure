@@ -70138,6 +70138,51 @@
         },
         "additionalProperties": false
       },
+      "VtcStorageCredentialsRecipientV0_2Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcStorageCredentialsRecipientV0_2Response": {
+        "type": "object",
+        "description": "The Ed25519 key the community opens a sealed block with, and where its DID document publishes it.",
+        "required": [
+          "communityDid",
+          "verificationMethod",
+          "recipientKey"
+        ],
+        "properties": {
+          "communityDid": {
+            "type": "string",
+            "description": "The community's DID: the document's `issuer`, stated in the payload so the answer still names it once separated from its envelope.",
+            "maxLength": 1000,
+            "minLength": 5,
+            "pattern": "^did:[a-z0-9]+:[^#?/\\s]+$"
+          },
+          "ext": {
+            "$ref": "#/components/schemas/VtcStorageCredentialsRecipientV0_2Ext"
+          },
+          "kemKey": {
+            "type": "string",
+            "description": "The community's X-Wing (ML-KEM-768 + X25519) encapsulation key, 1216 bytes base64url without padding, for the post-quantum sealed transfer v2 (`vta-sealed-transfer/v2`). A producer that implements v2 SHOULD seal a credential to it rather than to `recipientKey`: a storage credential is long-lived, which is the case harvest-now-decrypt-later is about. It is authenticated exactly as `recipientKey` is, by the response's proof or an authenticated transport, and a producer MUST NOT accept one it could not accept `recipientKey` from. Absent from a community that opens v1 only.",
+            "pattern": "^[A-Za-z0-9_-]{1622}$"
+          },
+          "recipientKey": {
+            "type": "string",
+            "description": "That Ed25519 public key, as its `did:key`. A sealed block's recipient is this key's X25519 derivation, for a v1 seal.",
+            "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]+$"
+          },
+          "verificationMethod": {
+            "type": "string",
+            "description": "The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role.",
+            "maxLength": 1200,
+            "minLength": 6,
+            "pattern": "^did:[a-z0-9]+:[^#?/\\s]+#[^\\s]+$"
+          }
+        },
+        "additionalProperties": false
+      },
       "VtcStorageCredentialsSetV0_3CredentialState": {
         "type": "object",
         "description": "Whether a config can authenticate now, and how — never the credential. `status`: `vta-account`, `ambient` and `sealed` are usable; `required` means the config cannot store until a credential is provided (a `sealed` config never set, or set before a restore, which carries no credential); `notAllowed` means the config's mode is one the community's host configuration no longer permits, so it cannot store until its `auth` is changed; `none` is a `local` config.",
@@ -70230,7 +70275,7 @@
           },
           "sealed": {
             "type": "string",
-            "description": "OpenPGP-style ASCII-armored `sealed_transfer` ciphertext of the credential. HPKE base mode, X25519-HKDF-SHA256 KEM, ChaCha20-Poly1305 AEAD, info string `vta-sealed-transfer/v1`; recipient the X25519 derivation of the community DID's Ed25519 key.",
+            "description": "OpenPGP-style ASCII-armored `sealed_transfer` ciphertext of the credential. HPKE base mode, ChaCha20-Poly1305 AEAD. v1: X25519-HKDF-SHA256 KEM, info string `vta-sealed-transfer/v1`, recipient the X25519 derivation of the community DID's Ed25519 key. v2: X-Wing KEM (ML-KEM-768 + X25519), info string `vta-sealed-transfer/v2`, recipient the community's `kemKey` from vtc/storage/credentials/recipient 0.2. The armor header names the version.",
             "maxLength": 16384,
             "minLength": 64,
             "pattern": "^-----BEGIN VTA SEALED BUNDLE-----"

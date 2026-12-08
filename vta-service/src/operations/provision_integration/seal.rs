@@ -20,7 +20,8 @@
 use crate::error::AppError;
 use crate::sealed_nonce_store::PersistentNonceStore;
 use vta_sdk::sealed_transfer::{
-    AssertionProof, ProducerAssertion, SealedPayloadV1, armor, bundle_digest, seal_payload,
+    AssertionProof, ProducerAssertion, Recipient, SealedPayloadV1, armor, bundle_digest,
+    seal_payload_to,
 };
 
 use super::{AssertionMode, ProvisionIntegrationDeps, vta_keys};
@@ -42,7 +43,8 @@ pub(super) struct SealedProvisionBundle {
     pub digest_multibase: String,
 }
 
-/// Seal a `SealedPayloadV1` for the consumer's HPKE pubkey, choosing
+/// Seal a `SealedPayloadV1` to `recipient` — v2 to the holder's `kemKey`
+/// when its VP carried one, v1 to `client_x25519_pub` otherwise — choosing
 /// the producer assertion mode according to `assertion_mode`.
 ///
 /// Centralises the pattern previously duplicated between
@@ -56,12 +58,14 @@ pub(super) async fn seal_provision_payload(
     assertion_mode: AssertionMode,
     bundle_id: [u8; 16],
     client_x25519_pub: &[u8; 32],
+    recipient: &Recipient,
     payload: SealedPayloadV1,
 ) -> Result<SealedProvisionBundle, AppError> {
     let producer_assertion = match assertion_mode {
         AssertionMode::DidSigned => {
             let signer = vta_keys::load_vta_sealed_transfer_signer(state, vta_did).await?;
-            vta_keys::build_did_signed_assertion(&signer, client_x25519_pub, bundle_id).await?
+            vta_keys::build_did_signed_assertion(&signer, client_x25519_pub, recipient, bundle_id)
+                .await?
         }
         AssertionMode::PinnedOnly => ProducerAssertion {
             producer_did: vta_did.to_string(),
@@ -70,8 +74,8 @@ pub(super) async fn seal_provision_payload(
     };
 
     let nonce_store = PersistentNonceStore::new(state.sealed_nonces_ks.clone());
-    let bundle = seal_payload(
-        client_x25519_pub,
+    let bundle = seal_payload_to(
+        recipient,
         bundle_id,
         producer_assertion,
         &payload,

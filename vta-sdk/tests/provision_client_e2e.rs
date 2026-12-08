@@ -37,8 +37,27 @@ use vta_sdk::provision_integration::payload::{
     VtaTrustBundle,
 };
 use vta_sdk::sealed_transfer::{
-    AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, armor, seal_payload,
+    AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, SealedPayloadV1,
+    XWingPublicKey, armor, seal_payload, seal_payload_to,
 };
+
+/// Whom a fake VTA seals to: the VP's `kemKey` under v2 when it carries one
+/// (`provision/integration/0.4`), otherwise the holder's X25519 key under v1 —
+/// the rule a real VTA follows.
+fn recipient_for(request: &serde_json::Value, x_pub: [u8; 32]) -> Recipient {
+    match request.get("kemKey").and_then(|v| v.as_str()) {
+        Some(kem) => Recipient::XWing(XWingPublicKey::from_wire(kem).expect("a valid kemKey")),
+        None => Recipient::X25519(x_pub),
+    }
+}
+
+/// The `#response` type for the request document a fake answers.
+fn response_type(doc: &serde_json::Value) -> String {
+    format!(
+        "{}#response",
+        doc["type"].as_str().expect("a typed document")
+    )
+}
 
 /// Fake VTA bootstrap responder. On every POST, decodes the request VP
 /// nonce, seals a synthetic `TemplateBootstrapPayload` to the test's
@@ -160,15 +179,15 @@ impl Respond for SealResponder {
         // wiremock's Respond is sync and runs from a context where the
         // current runtime's blocking helpers aren't available, so we
         // cross to a fresh thread + runtime.
-        let recipient_x_pub = self.recipient_x_pub;
+        let recipient = recipient_for(&req.request, self.recipient_x_pub);
         let bundle = std::thread::scope(|s| {
             s.spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("build runtime")
-                    .block_on(seal_payload(
-                        &recipient_x_pub,
+                    .block_on(seal_payload_to(
+                        &recipient,
                         nonce,
                         producer,
                         &sealed_payload,
@@ -208,7 +227,7 @@ impl Respond for SealResponder {
         };
 
         ResponseTemplate::new(200).set_body_json(signed_reply(
-            "https://trusttasks.org/spec/provision/integration/0.3#response",
+            &response_type(&doc),
             serde_json::to_value(response).expect("response serialises"),
         ))
     }
@@ -345,7 +364,7 @@ async fn provision_via_rest_didcomm_mediator_round_trip() {
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(body_partial_json(json!({
-            "type": "https://trusttasks.org/spec/provision/integration/0.3"
+            "type": "https://trusttasks.org/spec/provision/integration/0.4"
         })))
         .respond_with(SealResponder {
             recipient_x_pub,
@@ -397,7 +416,7 @@ async fn provision_via_rest_webvh_server_round_trip() {
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(body_partial_json(json!({
-            "type": "https://trusttasks.org/spec/provision/integration/0.3"
+            "type": "https://trusttasks.org/spec/provision/integration/0.4"
         })))
         .respond_with(SealResponder {
             recipient_x_pub,
@@ -500,7 +519,7 @@ impl Respond for AdminRotationResponder {
         // seal_payload is async; wiremock's Respond is sync and runs
         // from a context where the current runtime's blocking helpers
         // aren't available — same pattern as SealResponder.
-        let recipient_x_pub = self.recipient_x_pub;
+        let recipient = recipient_for(&req.request, self.recipient_x_pub);
         let sealed = SealedPayloadV1::AdminRotation(Box::new(payload));
         let bundle = std::thread::scope(|s| {
             s.spawn(move || {
@@ -508,8 +527,8 @@ impl Respond for AdminRotationResponder {
                     .enable_all()
                     .build()
                     .expect("build runtime")
-                    .block_on(seal_payload(
-                        &recipient_x_pub,
+                    .block_on(seal_payload_to(
+                        &recipient,
                         nonce,
                         producer_assertion,
                         &sealed,
@@ -549,7 +568,7 @@ impl Respond for AdminRotationResponder {
         };
 
         ResponseTemplate::new(200).set_body_json(signed_reply(
-            "https://trusttasks.org/spec/provision/integration/0.3#response",
+            &response_type(&doc),
             serde_json::to_value(response).expect("response serialises"),
         ))
     }
@@ -576,7 +595,6 @@ impl Respond for AdminRotationResponder {
 async fn admin_rotated_via_rest_round_trip() {
     use vta_sdk::client::VtaClient;
     use vta_sdk::provision_client::admin_rotation_response_to_reply;
-    use vta_sdk::provision_integration::ProvisionRequestBuilder;
     use vta_sdk::provision_integration::http::ProvisionIntegrationRequest;
 
     let server = MockServer::start().await;
@@ -591,7 +609,7 @@ async fn admin_rotated_via_rest_round_trip() {
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(body_partial_json(json!({
-            "type": "https://trusttasks.org/spec/provision/integration/0.3"
+            "type": "https://trusttasks.org/spec/provision/integration/0.4"
         })))
         .respond_with(AdminRotationResponder {
             recipient_x_pub,
@@ -602,19 +620,12 @@ async fn admin_rotated_via_rest_round_trip() {
         .mount(&server)
         .await;
 
-    let signed = ProvisionRequestBuilder::for_admin_rotation("vta-admin")
-        .context_hint("ctx-1")
-        .sign_with(&seed, &key.did)
-        .await
-        .expect("sign VP for admin rotation");
-
-    let nonce = {
-        use base64::Engine;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
-        let raw = B64URL.decode(&signed.nonce).unwrap();
-        let arr: [u8; 16] = raw.try_into().unwrap();
-        arr
-    };
+    let signed =
+        vta_sdk::provision_integration::ProvisionRequestBuilder::for_admin_rotation("vta-admin")
+            .context_hint("ctx-1")
+            .sign_with(&seed, &key.did)
+            .await
+            .expect("sign VP for admin rotation");
 
     let token = vta_sdk::session::challenge_response(
         &server.uri(),
@@ -661,7 +672,7 @@ async fn admin_rotated_via_rest_round_trip() {
     assert!(response.summary.admin_rolled_over);
 
     // Decode + reply contract: rotated DID + key, not the setup pair.
-    let reply = admin_rotation_response_to_reply(&seed, nonce, response)
+    let reply = admin_rotation_response_to_reply(&seed, &signed, response)
         .expect("decode AdminRotation response");
     assert_eq!(reply.admin_did, rotated_admin_did);
     assert_ne!(reply.admin_did, key.did, "must not be the setup DID");
@@ -695,7 +706,7 @@ async fn provision_admin_rotated_via_rest_public_entry_round_trip() {
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(body_partial_json(json!({
-            "type": "https://trusttasks.org/spec/provision/integration/0.3"
+            "type": "https://trusttasks.org/spec/provision/integration/0.4"
         })))
         .respond_with(AdminRotationResponder {
             recipient_x_pub,
@@ -745,9 +756,15 @@ async fn admin_rotated_didcomm_response_decoder_extracts_rotated_credentials() {
 
     // Build a synthetic AdminRotation bundle exactly like the server
     // would emit. The decoder must surface the rotated DID + key
-    // material verbatim.
-    let mut nonce = [0u8; 16];
-    nonce[0] = 0xAA;
+    // material verbatim. A classical (v1) request: the bundle is sealed to
+    // the holder's X25519 key.
+    let vp =
+        vta_sdk::provision_integration::ProvisionRequestBuilder::for_admin_rotation("vta-admin")
+            .sealed_transfer_v1()
+            .sign_with(&seed, &key.did)
+            .await
+            .unwrap();
+    let nonce = vp_nonce(&vp);
     let payload = vta_sdk::sealed_transfer::AdminRotationPayload {
         authorization: json!({
             "type": ["VerifiableCredential", "VtaAuthorizationCredential"],
@@ -810,8 +827,104 @@ async fn admin_rotated_didcomm_response_decoder_extracts_rotated_credentials() {
         },
     };
 
-    let reply = admin_rotation_response_to_reply(&seed, nonce, response).expect("decode");
+    let reply = admin_rotation_response_to_reply(&seed, &vp, response).expect("decode");
     assert_eq!(reply.admin_did, rotated_admin_did);
     assert_ne!(reply.admin_did, key.did);
     assert_eq!(reply.admin_private_key_mb, rotated_admin_private_key_mb);
+}
+
+fn vp_nonce(vp: &vta_sdk::provision_integration::BootstrapRequest) -> [u8; 16] {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+    B64URL.decode(&vp.nonce).unwrap().try_into().unwrap()
+}
+
+/// An `AdminRotation` bundle for `vp`, sealed to `recipient`, as a VTA answers.
+async fn admin_rotation_reply(
+    vp: &vta_sdk::provision_integration::BootstrapRequest,
+    recipient: &Recipient,
+) -> ProvisionIntegrationResponse {
+    let admin = "did:key:z6MkAdminRotatedPq".to_string();
+    let payload = vta_sdk::sealed_transfer::AdminRotationPayload {
+        authorization: json!({ "credentialSubject": { "id": admin } }),
+        admin: DidKeyMaterial {
+            did: admin.clone(),
+            signing_key: KeyPair {
+                key_id: format!("{admin}#key-0"),
+                public_key_multibase: "z6MkAdminPub".into(),
+                private_key_multibase: "zAdminPriv".into(),
+            },
+            ka_key: KeyPair {
+                key_id: format!("{admin}#key-1"),
+                public_key_multibase: "z6LSAdminKaPub".into(),
+                private_key_multibase: "zAdminKaPriv".into(),
+            },
+        },
+        vta_url: None,
+        vta_trust: VtaTrustBundle {
+            vta_did: "did:webvh:vta.example.com".into(),
+            vta_did_document: json!({ "id": "did:webvh:vta.example.com" }),
+            vta_did_log: None,
+        },
+    };
+    let bundle = seal_payload_to(
+        recipient,
+        vp_nonce(vp),
+        ProducerAssertion {
+            producer_did: "did:webvh:vta.example.com".into(),
+            proof: AssertionProof::PinnedOnly,
+        },
+        &SealedPayloadV1::AdminRotation(Box::new(payload)),
+        &InMemoryNonceStore::default(),
+    )
+    .await
+    .unwrap();
+    ProvisionIntegrationResponse {
+        bundle: armor::encode(&bundle),
+        digest_multibase: Some(vta_sdk::sealed_transfer::bundle_digest_multibase(&bundle)),
+        summary: ProvisionSummary {
+            client_did: vp.holder.clone(),
+            admin_did: admin,
+            admin_rolled_over: true,
+            integration_did: None,
+            template_name: None,
+            template_kind: None,
+            admin_template_name: Some("vta-admin".into()),
+            bundle_id_hex: hex_lower(&vp_nonce(vp)),
+            secret_count: 1,
+            output_count: 0,
+            webvh_server_id: None,
+            context_created: false,
+            context: Some("ctx-1".into()),
+            admin_scope: Some(AdminScope::Context),
+        },
+    }
+}
+
+/// `provision/integration/0.4`: a holder that sent `kemKey` opens the v2 bundle
+/// sealed to it, and refuses a v1 bundle for the same request — the one a relay
+/// that stripped `kemKey` would have the VTA produce.
+#[tokio::test]
+async fn a_holder_that_sent_kem_key_opens_v2_and_refuses_v1() {
+    use vta_sdk::provision_client::{ProvisionError, admin_rotation_response_to_reply};
+
+    let key = EphemeralSetupKey::generate().unwrap();
+    let seed: [u8; 32] = decode_private_key_multibase(key.private_key_multibase()).unwrap();
+    let vp =
+        vta_sdk::provision_integration::ProvisionRequestBuilder::for_admin_rotation("vta-admin")
+            .sign_with(&seed, &key.did)
+            .await
+            .unwrap();
+    let kem = XWingPublicKey::from_wire(vp.kem_key.as_deref().expect("v2 by default")).unwrap();
+
+    let v2 = admin_rotation_reply(&vp, &Recipient::XWing(kem)).await;
+    let reply = admin_rotation_response_to_reply(&seed, &vp, v2).expect("the v2 bundle opens");
+    assert_eq!(reply.admin_did, "did:key:z6MkAdminRotatedPq");
+
+    let v1 = admin_rotation_reply(&vp, &Recipient::X25519(x25519_pub_from_setup_seed(&seed))).await;
+    let err = admin_rotation_response_to_reply(&seed, &vp, v1).unwrap_err();
+    assert!(
+        matches!(&err, ProvisionError::Armor(m) if m.contains("version 1")),
+        "a v1 bundle for a v2 request is a downgrade, got {err:?}"
+    );
 }

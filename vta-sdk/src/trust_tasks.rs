@@ -347,8 +347,16 @@ pub const TASK_KEYS_SHOW_0_2: &str =
     <vti_specs::keys::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/import/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_IMPORT_0_2: &str =
     <vti_specs::keys::import::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/import/0.3` — 0.2 without the `privateKeyJwe` carrier: a key arrives
+/// sealed (`privateKeySealed`, v1 or the post-quantum v2) or not at all. 0.1
+/// and 0.2 are still served, and with them the JWE opener; it goes when they
+/// are unpinned.
+pub const TASK_KEYS_IMPORT_0_3: &str =
+    <vti_specs::keys::import::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/rename/0.2` — owner namespaces (CONVENTIONS §6).
 pub const TASK_KEYS_RENAME_0_2: &str =
@@ -455,8 +463,17 @@ pub const TASK_KEYS_IMPORT_0_1: &str = "https://trusttasks.org/spec/keys/import/
 /// VTA's signed document, and a client **must** verify it before sealing — an
 /// unverified wrapping key is one the transport's intermediary may have chosen.
 /// Replaces `GET /keys/import/wrapping-key`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_1: &str =
     <vti_specs::keys::import_wrapping_key::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/keys/import-wrapping-key/0.2` — [`TASK_KEYS_IMPORT_WRAPPING_KEY_0_1`]
+/// plus `kemKey`, an X-Wing key generated with the wrapping key for this
+/// response alone. A client seals to it under the post-quantum sealed transfer
+/// v2; the VTA opens a bundle of either version with the one key pair's
+/// private halves.
+pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_2: &str =
+    <vti_specs::keys::import_wrapping_key::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/keys/rename/1.0` — rename a key's identifier.
 /// Payload: [`crate::protocols::key_management::rename::RenameKeyBody`].
@@ -1921,6 +1938,14 @@ pub const TASK_PASSKEY_VMS_REVOKE_0_1: &str =
 pub const TASK_PROVISION_INTEGRATION_0_3: &str =
     "https://trusttasks.org/spec/provision/integration/0.3";
 
+/// `provision/integration/0.4` — 0.3 plus the holder's `kemKey` inside the
+/// `BootstrapRequest` VP, covered by its proof. When it is present the VTA
+/// seals the bundle to it under the post-quantum sealed transfer v2 and the
+/// holder refuses a v1 bundle, so a relay cannot downgrade the seal. Served
+/// beside 0.3, whose response is the same shape.
+pub const TASK_PROVISION_INTEGRATION_0_4: &str =
+    <vti_specs::provision::integration::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 // ─── WebVH-DID-lifecycle slice (spec/vta/webvh/*) ────────────────────────
 //
 // Feature-gated: every handler requires `webvh` (the entire op layer
@@ -2376,6 +2401,12 @@ pub const TASK_VTA_RESTORE_STATUS_0_1: &str =
 /// intermediary that terminates TLS. TEE-feature-gated.
 pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_1: &str =
     "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.1";
+
+/// `spec/vta/attestation/mnemonic-export/1.2` — 1.1 plus the requester's
+/// `kemKey`: the mnemonic is sealed to it under the post-quantum sealed
+/// transfer v2, and the requester refuses a v1 answer.
+pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_2: &str =
+    <vti_specs::vta::attestation::mnemonic_export::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Consent slice (spec/consent/*) ──────────────────────────────────────
 //
@@ -3624,6 +3655,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_CREATE_0_1,
     TASK_KEYS_IMPORT_0_1,
     TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+    TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
     TASK_KEYS_SHOW_0_1,
     TASK_KEYS_RENAME_0_1,
     TASK_KEYS_REVOKE_0_1,
@@ -3640,6 +3672,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_CREATE_0_2,
     TASK_KEYS_SHOW_0_2,
     TASK_KEYS_IMPORT_0_2,
+    TASK_KEYS_IMPORT_0_3,
     TASK_KEYS_RENAME_0_2,
     TASK_KEYS_REVOKE_0_2,
     TASK_KEYS_SET_EXPORTABILITY_0_2,
@@ -3721,6 +3754,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PASSKEY_VMS_REVOKE_0_1,
     // Provision-integration (feature-gated: webvh)
     TASK_PROVISION_INTEGRATION_0_3,
+    TASK_PROVISION_INTEGRATION_0_4,
     // WebVH-DID-lifecycle slice (feature-gated: webvh)
     TASK_WEBVH_SERVERS_LIST_1_0,
     TASK_WEBVH_SERVERS_REGISTER_1_0,
@@ -3777,6 +3811,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ATTESTATION_CONFIG_REPORT_0_1,
     // … and the authenticated, end-to-end-only mnemonic export
     TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
+    TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
     // … and its super-admin-only status read
     TASK_ATTESTATION_MNEMONIC_STATUS_0_2,
     // Consent slice

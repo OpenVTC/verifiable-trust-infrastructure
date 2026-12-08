@@ -3,7 +3,10 @@
 //!
 //! An administrator's client seals a `SealedStorageCredential` to this community's
 //! DID with `sealed_transfer` ([`vta_sdk::sealed_transfer::SealedPayloadV1::StorageCredential`]);
-//! the community opens it here with the X25519 derivation of its Ed25519 key, checks
+//! the community opens it here with the X25519 derivation of its Ed25519 key — or,
+//! sealed under the post-quantum v2 to the X-Wing key
+//! `vtc/storage/credentials/recipient/0.2` publishes, with that key, derived from
+//! the same seed and held exactly as the X25519 one is — checks
 //! the cleartext **as received** against the specification's schema, its `kind`
 //! against the config's and its `configId` against the request's (item 2), and keeps
 //! it in the `storage_credentials` keyspace:
@@ -28,7 +31,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
-use vta_sdk::sealed_transfer::{SealedPayloadV1, armor, multibase_digest_to_hex, open_bundle};
+use vta_sdk::sealed_transfer::{
+    PinnedOnlyPolicy, SealedPayloadV1, XWingPublicKey, XWingSecret, armor, multibase_digest_to_hex,
+    open_bundle_by_version,
+};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use zeroize::Zeroizing;
@@ -87,6 +93,13 @@ pub struct SealedCredentials {
     /// The Ed25519 public key `open_key` derives from: what a producer seals to
     /// (`vtc/storage/credentials/recipient/0.1` item 2).
     recipient: [u8; 32],
+    /// The X-Wing decapsulation key a v2 block opens with. Derived from the
+    /// signing seed ([`vta_sdk::sealed_transfer::derive_xwing_keypair`],
+    /// domain-separated), never stored: it is the signing key's, rotates with
+    /// it, and is in memory only while the signing key is.
+    kem_secret: XWingSecret,
+    /// Its public half: `kemKey` (`vtc/storage/credentials/recipient/0.2`).
+    kem_key: XWingPublicKey,
     /// The fingerprint's HMAC key.
     fingerprint_key: Zeroizing<[u8; 32]>,
 }
@@ -106,6 +119,7 @@ impl SealedCredentials {
         let recipient = ed25519_dalek::SigningKey::from_bytes(ed25519_seed)
             .verifying_key()
             .to_bytes();
+        let (kem_secret, kem_key) = vta_sdk::sealed_transfer::derive_xwing_keypair(ed25519_seed);
         let mut fingerprint_key = Zeroizing::new([0u8; 32]);
         Hkdf::<Sha256>::new(None, derivation_root)
             .expand(
@@ -117,6 +131,8 @@ impl SealedCredentials {
             ks: ks.with_encryption(storage_key),
             open_key,
             recipient,
+            kem_secret,
+            kem_key,
             fingerprint_key,
         }
     }
@@ -125,6 +141,12 @@ impl SealedCredentials {
     /// only key `vtc/storage/credentials/recipient/0.1` answers with (item 2).
     pub fn recipient(&self) -> [u8; 32] {
         self.recipient
+    }
+
+    /// The X-Wing key a v2 block is sealed to — what
+    /// `vtc/storage/credentials/recipient/0.2` answers as `kemKey`.
+    pub fn kem_key(&self) -> &XWingPublicKey {
+        &self.kem_key
     }
 
     /// Open `armored` (whose digest is `digest_multibase`) as the credential for
@@ -145,7 +167,16 @@ impl SealedCredentials {
             .map_err(|_| cannot("digestMultibase is not a sha2-256 digest"))?;
         // The request's own proof covers the block and its digest: the digest is the
         // integrity anchor a `PinnedOnly` producer relies on.
-        let opened = open_bundle(&self.open_key, bundle, Some(&digest)).map_err(|e| {
+        // Either version, by the armor's: the community published both keys, and
+        // the producer chose — a v1 block is not a downgrade of anything asked.
+        let opened = open_bundle_by_version(
+            &self.open_key,
+            Some(&self.kem_secret),
+            bundle,
+            Some(&digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .map_err(|e| {
             cannot(match e {
                 vta_sdk::sealed_transfer::SealedTransferError::DigestMismatch { .. } => {
                     "the block's digest is not digestMultibase"
@@ -325,6 +356,50 @@ mod tests {
             "accessKeyId": "EXAMPLEKEYID0001",
             "secretAccessKey": "example-secret-not-a-real-one",
         })
+    }
+
+    /// `vtc/storage/credentials/recipient/0.2`: a block sealed v2 to the published
+    /// `kemKey` opens, and a v1 block to the X25519 key still does — the armor's
+    /// version chooses. The X-Wing key is the signing seed's, so it is the same
+    /// on every start and changes only when the signing key does.
+    #[tokio::test]
+    async fn blocks_sealed_under_either_version_open() {
+        use vta_sdk::sealed_transfer::{Recipient, VERSION_V2, seal_payload_to};
+
+        let dir = tempfile::tempdir().unwrap();
+        let creds = store(dir.path()).await;
+        assert_eq!(
+            creds.kem_key(),
+            &vta_sdk::sealed_transfer::derive_xwing_keypair(&SEED).1,
+            "derived from the signing seed"
+        );
+        let bundle = seal_payload_to(
+            &Recipient::XWing(creds.kem_key().clone()),
+            [1u8; 16],
+            ProducerAssertion {
+                producer_did: "did:key:zAdmin".into(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::StorageCredential(Box::new(StorageCredentialPayload(s3("c1")))),
+            &InMemoryNonceStore::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle.version, VERSION_V2);
+        let opened = creds
+            .open(
+                "c1",
+                "s3",
+                &armor::encode(&bundle),
+                &bundle_digest_multibase(&bundle),
+            )
+            .expect("the v2 block opens");
+        assert_eq!(opened.cleartext, s3("c1"));
+
+        let (v1, digest) = seal(s3("c2")).await;
+        creds
+            .open("c2", "s3", &v1, &digest)
+            .expect("a v1 block still opens");
     }
 
     /// What the console seals in the browser (`admin-ui/src/lib/sealed-transfer.ts`)

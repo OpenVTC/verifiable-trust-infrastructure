@@ -36,7 +36,8 @@ use super::helpers::{
     app_error_to_reject, parse_payload, reject_with, reject_with_code, success_response,
 };
 
-/// Handler for canonical `provision/integration/0.2`. Admin
+/// Handler for canonical `provision/integration/0.3` and `0.4` (0.3 plus the
+/// holder's `kemKey`, sealed v2 to). Admin
 /// role on the target context required; super-admin required if the
 /// request asks to create the context inline, or if it asks for an
 /// `unrestricted` admin scope — an admin may not confer authority it does
@@ -91,6 +92,20 @@ pub(super) async fn handle_request(
             );
         }
     };
+
+    // `kemKey` is a 0.4 member. The 0.3 schema already refuses it; refused
+    // here too, so a 0.3 request can never ask for v2 by a member its own
+    // version does not define.
+    if verified.as_wire().kem_key.is_some()
+        && doc.type_uri.to_string() != vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
+    {
+        return reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::MalformedRequest {
+                reason: "kemKey is a provision/integration/0.4 member".into(),
+            },
+        );
+    }
 
     let assertion_mode = req.assertion.unwrap_or_default();
     let vc_validity = req.vc_validity_seconds.map(chrono::Duration::seconds);

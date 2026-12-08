@@ -206,6 +206,7 @@ pub const RELAYS_ONWARD: &[&str] = &[
     // A template naming a `WEBVH_SERVER` mints through the very same
     // server-managed path as `dids/create`.
     trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
+    trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
 ];
 
 /// Whether the VTA may answer `type_uri` by waiting on a third party.
