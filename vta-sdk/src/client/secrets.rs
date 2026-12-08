@@ -30,7 +30,14 @@ impl VtaClient {
             }
 
             for key in &resp.keys {
-                let secret_resp = self.get_key_secret(&key.key_id).await?;
+                // Named with its owner: a listed key may be another owner's
+                // (VTI-B084), and a bare name means only the caller's own.
+                let secret_resp = self
+                    .get_key_secret(crate::keys::KeyRef::with_owner(
+                        &key.key_id,
+                        key.owner.as_deref(),
+                    ))
+                    .await?;
                 let secret = crate::did_key::secret_from_key_response(&secret_resp)?;
                 secrets.push(secret);
             }

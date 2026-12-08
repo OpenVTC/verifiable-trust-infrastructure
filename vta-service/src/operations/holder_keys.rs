@@ -370,6 +370,8 @@ mod tests {
         let key_id = format!("{subject_did}#{multibase}");
 
         let record = KeyRecord {
+            owner: None,
+            owner_handle: None,
             exportable: None,
             key_id: key_id.clone(),
             derivation_path: path.to_string(),

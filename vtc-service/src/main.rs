@@ -278,6 +278,13 @@ enum Oid4vpCommands {
         /// The key's id at the VTA (`pnm keys list`); a P-256 key.
         #[arg(long)]
         vta_key: String,
+        /// The DID that owns the key at the VTA, when it is not this VTC: the
+        /// `owner` `pnm keys show` prints, for a key an administrator
+        /// created. A key's name is unique only in its owner's namespace
+        /// (VTI-B084), so the VTC names a key someone else created with its
+        /// owner.
+        #[arg(long)]
+        vta_key_owner: Option<String>,
         /// The key's public half, multibase (`zDn…`), as `pnm keys list`
         /// shows it. Every JWS the VTA returns must verify under it.
         #[arg(long)]
@@ -686,12 +693,20 @@ async fn main() {
                 Oid4vpCommands::Attach {
                     identity,
                     vta_key,
+                    vta_key_owner,
                     public_key,
                     did,
                     kid,
                 } => {
-                    oid4vp_cli::run_attach(cli.config, identity, vta_key, public_key, did.zip(kid))
-                        .await
+                    oid4vp_cli::run_attach(
+                        cli.config,
+                        identity,
+                        vta_key,
+                        vta_key_owner,
+                        public_key,
+                        did.zip(kid),
+                    )
+                    .await
                 }
                 Oid4vpCommands::Csr {
                     identity,

@@ -656,6 +656,8 @@ fn new_record(
 ) -> KeyRecord {
     let now = Utc::now();
     KeyRecord {
+        owner: None,
+        owner_handle: None,
         key_id: key_id.to_string(),
         derivation_path: r.path.clone(),
         key_type: r.key_type.clone(),

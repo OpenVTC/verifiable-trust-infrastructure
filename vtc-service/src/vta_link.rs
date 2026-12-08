@@ -122,10 +122,16 @@ fn sign_jws_answer(reply: &TrustTask<Value>, key_id: &str) -> Result<String, App
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let hint = if code == "permissionDenied" {
-            " — grant this VTC's DID `sign-jws` in the key's context at the VTA"
-        } else {
-            ""
+        let hint = match code {
+            "permissionDenied" => {
+                " — grant this VTC's DID `sign-jws` in the key's context at the VTA"
+            }
+            // A key another DID created lives in that DID's namespace: name
+            // its owner (`pnm keys show` prints it) when attaching.
+            "keys:notFound" => {
+                " — if another DID created this key, re-attach the identity with                  `vtc oid4vp attach --vta-key-owner <the owner DID pnm keys show prints>`"
+            }
+            _ => "",
         };
         return Err(AppError::Internal(format!(
             "the VTA refused keys/sign-jws for key {key_id}: {code} {message}{hint}"
@@ -162,6 +168,7 @@ impl crate::oid4vp::VtaJwsSigner for VtaLink {
     async fn sign_jws(
         &self,
         key_id: &str,
+        key_owner: Option<&str>,
         header: Map<String, Value>,
         claims: Map<String, Value>,
     ) -> Result<String, AppError> {
@@ -169,9 +176,17 @@ impl crate::oid4vp::VtaJwsSigner for VtaLink {
         if !header.is_empty() {
             payload["header"] = Value::Object(header);
         }
-        let reply = self
-            .round_trip(vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1, payload)
-            .await?;
+        // A key another DID owns is named with its owner, which only
+        // `keys/sign-jws/0.2` can carry (VTI-B084). A bare name stays on 0.1,
+        // which a VTA from before owner namespaces also serves.
+        let type_uri = match key_owner {
+            Some(owner) => {
+                payload["keyOwner"] = Value::String(owner.to_string());
+                vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2
+            }
+            None => vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+        };
+        let reply = self.round_trip(type_uri, payload).await?;
         sign_jws_answer(&reply, key_id)
     }
 }

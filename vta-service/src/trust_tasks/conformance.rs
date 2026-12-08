@@ -387,6 +387,8 @@ fn policy_module_view() -> PolicyModuleView {
 /// A fully-populated canonical `KeyRecord` (the keys family's shared component).
 fn key_record() -> KeyRecord {
     KeyRecord {
+        owner: None,
+        owner_handle: None,
         exportable: None,
         key_id: "app-signing-key".into(),
         derivation_path: "m/26'/2'/0'/1'".into(),
@@ -402,10 +404,22 @@ fn key_record() -> KeyRecord {
     }
 }
 
+/// The owner a `keys/*` 0.2 witness names (CONVENTIONS §6).
+const OWNER_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+/// [`key_record`] as a 0.2 response carries it: with its owner.
+fn owned_key_record() -> KeyRecord {
+    KeyRecord {
+        owner: Some(OWNER_DID.into()),
+        ..key_record()
+    }
+}
+
 /// The create/import response's record shape — a strict subset of `KeyRecord`.
 fn key_result() -> CreateKeyResultBody {
     CreateKeyResultBody {
         key_id: "app-signing-key".into(),
+        owner: None,
         key_type: KeyType::Ed25519,
         derivation_path: "m/26'/2'/0'/1'".into(),
         public_key: "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH".into(),
@@ -1263,6 +1277,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::list::v0_2::Payload,
                 specs::keys::list::v0_2::Response,
                 to_v(ListKeysBody {
+                    owner: None,
                     cursor: Some("k1.0011223344556677.a2V5LTE".into()),
                     limit: Some(50),
                     status: Some(KeyStatus::Active),
@@ -1366,6 +1381,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::show::v0_1::Response,
                 to_v(GetKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                 }),
                 to_v(GetKeyResponseBody {
                     key: Some(key_record()),
@@ -1379,6 +1395,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::rename::v0_1::Response,
                 to_v(RenameKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     new_key_id: "app-signing-key-2026".into(),
                 }),
                 to_v(RenameKeyResultBody {
@@ -1394,6 +1411,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::revoke::v0_1::Response,
                 to_v(RevokeKeyBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     reason: Some("superseded".into()),
                 }),
                 to_v(RevokeKeyResultBody {
@@ -1410,6 +1428,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::export_secret::v0_1::Response,
                 to_v(GetKeySecretBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                 }),
                 // Serialised from the type the service answers with. The
                 // response is a private key, so what this pins is that the
@@ -1431,6 +1450,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::set_exportability::v0_1::Response,
                 to_v(SetKeyExportabilityBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     exportable: false,
                 }),
                 // Serialised from the type the service actually answers with.
@@ -1441,6 +1461,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 // drifted.
                 to_v(SetKeyExportabilityResultBody {
                     key: vta_sdk::keys::KeyRecord {
+                        owner: None,
+                        owner_handle: None,
                         key_id: "app-signing-key".into(),
                         derivation_path: "m/0".into(),
                         key_type: vta_sdk::keys::KeyType::Ed25519,
@@ -1464,6 +1486,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::keys::sign::v0_1::Response,
                 to_v(SignRequestBody {
                     key_id: "app-signing-key".into(),
+                    key_owner: None,
                     payload: "aGVsbG8".into(),
                     algorithm: SignAlgorithm::EdDSA,
                 }),
@@ -1592,6 +1615,260 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
                 })
             ),
+        ),
+        // ─── keys under owner namespaces (keys/_shared/0.2, VTI-B084) ────
+        // Each names another owner's key with `keyOwner` and answers records
+        // carrying `owner`, the members 0.1 forbids.
+        (
+            uris::TASK_KEYS_LIST_0_3,
+            checked!(
+                specs::keys::list::v0_3::Payload,
+                specs::keys::list::v0_3::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![owned_key_record()],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_CREATE_0_2,
+            checked!(
+                specs::keys::create::v0_2::Payload,
+                specs::keys::create::v0_2::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("app-signing-key".into()),
+                    internal: None,
+                    key_type: KeyType::Ed25519,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("app signing key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_2,
+            checked!(
+                specs::keys::import::v0_2::Payload,
+                specs::keys::import::v0_2::Response,
+                serde_json::json!({
+                    "keyType": "ed25519",
+                    "privateKeySealed": "eyJhbGciOiJFQ0RILUVTIn0..x.y.z",
+                    "label": "imported-signing-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SHOW_0_2,
+            checked!(
+                specs::keys::show::v0_2::Payload,
+                specs::keys::show::v0_2::Response,
+                to_v(GetKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(owned_key_record()),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_RENAME_0_2,
+            checked!(
+                specs::keys::rename::v0_2::Payload,
+                specs::keys::rename::v0_2::Response,
+                to_v(RenameKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    new_key_id: "app-signing-key-2026".into(),
+                }),
+                to_v(RenameKeyResultBody {
+                    key_id: "app-signing-key-2026".into(),
+                    updated_at: dt(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_REVOKE_0_2,
+            checked!(
+                specs::keys::revoke::v0_2::Payload,
+                specs::keys::revoke::v0_2::Response,
+                to_v(RevokeKeyBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    reason: Some("superseded".into()),
+                }),
+                to_v(RevokeKeyResultBody {
+                    key_id: "app-signing-key".into(),
+                    status: KeyStatus::Revoked,
+                    updated_at: dt(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_2,
+            checked!(
+                specs::keys::export_secret::v0_2::Payload,
+                specs::keys::export_secret::v0_2::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "app-signing-key".into(),
+                    key_type: vta_sdk::keys::KeyType::Ed25519,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_2,
+            checked!(
+                specs::keys::set_exportability::v0_2::Payload,
+                specs::keys::set_exportability::v0_2::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_0_2,
+            checked!(
+                specs::keys::sign::v0_2::Payload,
+                specs::keys::sign::v0_2::Response,
+                to_v(SignRequestBody {
+                    key_id: "app-signing-key".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    payload: "aGVsbG8".into(),
+                    algorithm: SignAlgorithm::EdDSA,
+                }),
+                to_v(SignResultBody {
+                    key_id: "app-signing-key".into(),
+                    signature: "3q2-7w".into(),
+                    algorithm: SignAlgorithm::EdDSA,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_SSHSIG_0_2,
+            checked!(
+                specs::keys::sign_sshsig::v0_2::Payload,
+                specs::keys::sign_sshsig::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "git-signing-key",
+                    "keyOwner": OWNER_DID,
+                    "algorithm": "EdDSA",
+                    "namespace": "git",
+                    "hashAlgorithm": "sha512",
+                    "messageHash": "ZNK6UR4HwIpHXYznMreGQrxQYoYkXyEqA9lXghSB8x0qCebX7kzmrrWkvpd-TTFuFZ7HD5DBVT80O19QxSt8FA"
+                }),
+                serde_json::json!({
+                    "keyId": "git-signing-key",
+                    "algorithm": "EdDSA",
+                    "signature": "qQkWdYdoux5DnKSW0G1nIGQMrGC2L1RJkfuq9nrNuuAlU8hFazUPwKWlS3A68WWHs0DQxVbPl2GXjPUJdSIPBQ"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_JWS_0_2,
+            checked!(
+                specs::keys::sign_jws::v0_2::Payload,
+                specs::keys::sign_jws::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "verifier-p256",
+                    "keyOwner": OWNER_DID,
+                    "header": { "typ": "oauth-authz-req+jwt" },
+                    "payload": { "aud": "https://self-issued.me/v2", "nonce": "q8vTt3yN5mQ0aW2f" }
+                }),
+                serde_json::json!({
+                    "keyId": "verifier-p256",
+                    "alg": "ES256",
+                    "jws": "eyJhbGciOiJFUzI1NiJ9.eyJub25jZSI6InE4dlR0M3lONW1RMGFXMmYifQ.9w2it71b0W3qKXW-vPPTvwCxJo7tGZgH5Fqn9oSFJMgaaYKlt3GS1GQAbXKfOYl51eZ3a8FJzoRwXctc4oiUvg"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_CSR_0_2,
+            checked!(
+                specs::keys::sign_csr::v0_2::Payload,
+                specs::keys::sign_csr::v0_2::Response,
+                serde_json::json!({
+                    "keyId": "eudi-access-p256",
+                    "keyOwner": OWNER_DID,
+                    "subject": [{ "type": "CN", "value": "Example Community Verifier" }]
+                }),
+                serde_json::json!({
+                    "keyId": "eudi-access-p256",
+                    "csr": "-----BEGIN CERTIFICATE REQUEST-----\nMIIBAA==\n-----END CERTIFICATE REQUEST-----\n",
+                    "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_2,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let mut proof = crate::operations::sign_formats::document_proof_config(
+                    &document,
+                    "did:example:community#key-1",
+                    "assertionMethod",
+                    "2026-10-18T09:00:01Z",
+                    None,
+                    None,
+                );
+                proof["proofValue"] = "z5e9cErCFXraDE8Cs3a46rSRaReyv68UtZz7JmzDUCcnCbFbEfXaUWW1RkAomKidanRrLDWhQqraAEq5XtuwK9zQo".into();
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_2::Payload,
+                    specs::keys::sign_document::v0_2::Response,
+                    serde_json::json!({
+                        "keyId": "community-ed25519",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "community-ed25519",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
         ),
         (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
@@ -9752,9 +10029,12 @@ mod pqc_key_type_conformance {
     /// this asserts the post-quantum one separately rather than changing what
     /// the rest of the suite is about.
     #[test]
+    #[allow(deprecated)] // keys/show/0.1 is still served beside 0.2
     fn a_post_quantum_key_record_validates_against_the_published_schema() {
         for key_type in [KeyType::MlDsa44, KeyType::MlDsa65] {
             let record = KeyRecord {
+                owner: None,
+                owner_handle: None,
                 key_type: key_type.clone(),
                 ..key_record()
             };

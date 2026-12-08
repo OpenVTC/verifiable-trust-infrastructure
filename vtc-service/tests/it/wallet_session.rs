@@ -457,6 +457,7 @@ impl vtc_service::oid4vp::VtaJwsSigner for FakeVta {
     async fn sign_jws(
         &self,
         key_id: &str,
+        _key_owner: Option<&str>,
         header: serde_json::Map<String, Value>,
         claims: serde_json::Map<String, Value>,
     ) -> Result<String, vti_common::error::AppError> {

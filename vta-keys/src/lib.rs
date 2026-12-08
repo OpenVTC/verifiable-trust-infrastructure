@@ -3,6 +3,7 @@ pub mod derivation;
 pub mod engine;
 pub mod imported;
 pub mod internal;
+pub mod owner;
 pub mod paths;
 pub mod seed_store;
 pub mod seeds;
@@ -58,6 +59,8 @@ pub async fn save_key_record(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let now = Utc::now();
     let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
         key_id: key_id.to_string(),
         derivation_path: derivation_path.to_string(),
         key_type,

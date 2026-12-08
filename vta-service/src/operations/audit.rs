@@ -287,7 +287,7 @@ pub async fn verify_audit_chain(
 /// A reader that knows only one shape does not fail loudly — it skips what it
 /// cannot parse — so a reader that knew only the older shape would report a
 /// log that stops at the moment chaining began.
-fn read_row(value: &[u8]) -> Option<AuditLogEntry> {
+pub(crate) fn read_row(value: &[u8]) -> Option<AuditLogEntry> {
     if let Ok(row) = serde_json::from_slice::<AuditLogEntry>(value) {
         return Some(row);
     }

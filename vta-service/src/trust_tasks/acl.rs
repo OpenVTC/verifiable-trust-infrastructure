@@ -370,6 +370,11 @@ pub(super) async fn handle_create(
     {
         tracing::warn!(error = %e, "could not carry collection claims across a rollover");
     }
+    // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
+    if rollover && result.is_ok() {
+        operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &successor)
+            .await;
+    }
     typed_response::<grant_spec::Response>(&doc, result, grant_codes())
 }
 
@@ -616,6 +621,9 @@ pub(super) async fn handle_swap_key(
             {
                 tracing::warn!(error = %e, "could not carry collection claims across a key swap");
             }
+            // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
+            operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &result.did)
+                .await;
             // Canonical `acl/swap-key/0.1` responds with the realized entry
             // plus the swapped-out `previousSubject` (#857).
             success_response(

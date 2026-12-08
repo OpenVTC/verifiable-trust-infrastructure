@@ -327,6 +327,65 @@ pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
 pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
     <vti_specs::vta::dids::resolve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+// ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
+//
+// The versions that pin `keys/_shared/0.2`: a free-standing key's name is unique
+// per owner, a request may name another owner's namespace with `keyOwner`, and
+// a key the caller may not act on is answered exactly as one that does not
+// exist (CONVENTIONS §6).
+
+/// `keys/list/0.3` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_LIST_0_3: &str =
+    <vti_specs::keys::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/create/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_CREATE_0_2: &str =
+    <vti_specs::keys::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/show/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SHOW_0_2: &str =
+    <vti_specs::keys::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/import/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_IMPORT_0_2: &str =
+    <vti_specs::keys::import::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/rename/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_RENAME_0_2: &str =
+    <vti_specs::keys::rename::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/revoke/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_REVOKE_0_2: &str =
+    <vti_specs::keys::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/set-exportability/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SET_EXPORTABILITY_0_2: &str =
+    <vti_specs::keys::set_exportability::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/export-secret/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_EXPORT_SECRET_0_2: &str =
+    <vti_specs::keys::export_secret::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SIGN_0_2: &str =
+    <vti_specs::keys::sign::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-sshsig/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SIGN_SSHSIG_0_2: &str =
+    <vti_specs::keys::sign_sshsig::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-jws/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SIGN_JWS_0_2: &str =
+    <vti_specs::keys::sign_jws::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-csr/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SIGN_CSR_0_2: &str =
+    <vti_specs::keys::sign_csr::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-document/0.2` — owner namespaces (CONVENTIONS §6).
+pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str =
+    <vti_specs::keys::sign_document::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
 /// `spec/vta/keys/list/1.0` — list key records (paginated, filterable).
@@ -462,32 +521,44 @@ pub const TASK_KEYS_SIGN_0_1: &str = "https://trusttasks.org/spec/keys/sign/0.1"
 /// as an SSHSIG statement in the named namespace and as nothing else.
 /// Payload: [`crate::protocols::key_management::sign_sshsig::SignSshsigPayload`].
 /// Auth: write, plus the `sign-sshsig` (or `sign`) capability.
+// The 0.1 version, superseded by 0.2: named directly, since the SDK's
+// `sign_sshsig` types are 0.2's.
+#[allow(deprecated)]
 pub const TASK_KEYS_SIGN_SSHSIG_0_1: &str =
-    <crate::protocols::key_management::sign_sshsig::SignSshsigPayload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::keys::sign_sshsig::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign-jws/0.1` — a compact JWS from a key the VTA holds. The VTA sets
 /// `alg` from the key and builds the signing input itself, so the result
 /// verifies as a JWS and as nothing else.
 /// Payload: [`crate::protocols::key_management::sign_jws::SignJwsPayload`].
 /// Auth: write, plus the `sign-jws` capability (`sign` is not accepted).
+// The 0.1 version, superseded by 0.2: named directly, since the SDK's
+// `sign_jws` types are 0.2's.
+#[allow(deprecated)]
 pub const TASK_KEYS_SIGN_JWS_0_1: &str =
-    <crate::protocols::key_management::sign_jws::SignJwsPayload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::keys::sign_jws::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign-csr/0.1` — a PKCS#10 certificate signing request for a key the
 /// VTA holds, built by the VTA from a structured subject and the key's own
 /// public key.
 /// Payload: [`crate::protocols::key_management::sign_csr::SignCsrPayload`].
 /// Auth: write, plus the `sign-csr` capability (`sign` is not accepted).
+// The 0.1 version, superseded by 0.2: named directly, since the SDK's
+// `sign_csr` types are 0.2's.
+#[allow(deprecated)]
 pub const TASK_KEYS_SIGN_CSR_0_1: &str =
-    <crate::protocols::key_management::sign_csr::SignCsrPayload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::keys::sign_csr::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign-document/0.1` — an `eddsa-jcs-2022` proof over a JSON document
 /// that names its signer, from a key the VTA holds, made only as the DID the
 /// document names.
 /// Payload: [`crate::protocols::key_management::sign_document::SignDocumentPayload`].
 /// Auth: write, plus the `sign-document` capability (`sign` is not accepted).
+// The 0.1 version, superseded by 0.2: named directly, since the SDK's
+// `sign_document` types are 0.2's.
+#[allow(deprecated)]
 pub const TASK_KEYS_SIGN_DOCUMENT_0_1: &str =
-    <crate::protocols::key_management::sign_document::SignDocumentPayload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs::keys::sign_document::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/keys/derive-and-sign/1.0` — derive a key at a BIP-32 path from the
 /// seed, sign a base64url payload, and return `{ public_key, signature }`
@@ -3555,6 +3626,19 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_DOCUMENT_0_1,
     TASK_KEYS_DERIVE_AND_SIGN_0_1,
     TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
+    TASK_KEYS_LIST_0_3,
+    TASK_KEYS_CREATE_0_2,
+    TASK_KEYS_SHOW_0_2,
+    TASK_KEYS_IMPORT_0_2,
+    TASK_KEYS_RENAME_0_2,
+    TASK_KEYS_REVOKE_0_2,
+    TASK_KEYS_SET_EXPORTABILITY_0_2,
+    TASK_KEYS_EXPORT_SECRET_0_2,
+    TASK_KEYS_SIGN_0_2,
+    TASK_KEYS_SIGN_SSHSIG_0_2,
+    TASK_KEYS_SIGN_JWS_0_2,
+    TASK_KEYS_SIGN_CSR_0_2,
+    TASK_KEYS_SIGN_DOCUMENT_0_2,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,

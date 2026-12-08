@@ -147,6 +147,7 @@ impl World {
             &state.acl_ks,
             &super_admin_claims(),
             vta_service::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_service::keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,

@@ -81,6 +81,11 @@ impl std::fmt::Debug for CreateKeyBody {
 pub struct CreateKeyResultBody {
     #[serde(alias = "key_id")]
     pub key_id: String,
+    /// `keys/create/0.2`, `keys/import/0.2`: the DID whose namespace the key
+    /// was created in — the caller's own (`keys/_shared/0.2` CONVENTIONS §6.2).
+    /// Absent on 0.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     #[serde(alias = "key_type")]
     pub key_type: KeyType,
     #[serde(alias = "derivation_path")]

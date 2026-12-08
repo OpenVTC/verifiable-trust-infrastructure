@@ -143,6 +143,17 @@ async fn seed_signing_entry(
         .expect("seed the signing vault entry");
 }
 
+/// The DID `MockVta::signing_client(seed, ..)` sends as.
+fn signing_client_did(seed: u8) -> String {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let mut mc = vec![0xed, 0x01];
+    mc.extend_from_slice(sk.verifying_key().as_bytes());
+    format!(
+        "did:key:{}",
+        multibase::encode(multibase::Base::Base58Btc, mc)
+    )
+}
+
 #[tokio::test]
 async fn release_paths_seal_an_answer_to_the_caller() {
     // A stand-in for the third party. `proxy-login` really does log in — it is
@@ -184,7 +195,18 @@ async fn release_paths_seal_an_answer_to_the_caller() {
         .await
         .expect("mint a ctx1 signing key");
     let principal = format!("did:key:{}", signer.public_key);
-    seed_signing_entry(&mock, "sign-cov-1", "ctx1", &principal, &signer.key_id).await;
+    // The entry keeps the key as stored, as `vault/upsert` writes it: the
+    // name `keys/create` answered with resolves in the creator's namespace
+    // (VTI-B084).
+    let handle =
+        vta_service::keys::owner::handle_of(&mock.ctx.keys_ks, &signing_client_did(0x50), None)
+            .await
+            .expect("creator's handle");
+    let stored =
+        vta_service::keys::owner::resolve(&mock.ctx.keys_ks, handle.as_deref(), &signer.key_id)
+            .await
+            .expect("creator's key");
+    seed_signing_entry(&mock, "sign-cov-1", "ctx1", &principal, &stored).await;
 
     client
         .dispatch_trust_task(

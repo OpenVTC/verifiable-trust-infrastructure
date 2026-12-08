@@ -491,6 +491,8 @@ mod tests {
         // Legacy KeyRecord exists in `key:*` but nothing in webvh_keys.
         let key_id = format!("did:webvh:{scid}#key-0");
         let record = KeyRecord {
+            owner: None,
+            owner_handle: None,
             exportable: None,
             key_id: key_id.clone(),
             derivation_path: "m/26'/0'/0'/0".into(),

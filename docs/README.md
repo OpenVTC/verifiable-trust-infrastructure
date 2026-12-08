@@ -156,6 +156,9 @@ How to operate, deploy, and integrate against a VTA.
   what is not in it; staged, boot-applied restore.
 - **[Internal keys](02-vta/internal-keys.md)** — non-extractable signing
   keys the VTA never gives out, not even in a backup or the mnemonic.
+- **[Key owner namespaces](02-vta/key-owner-namespaces.md)** — a
+  free-standing key's name is unique per owner; `keyOwner`, the boot-time
+  attribution of older keys, and DID rotation.
 - **[External accounts](02-vta/external-accounts.md)** — identities a VTA
   holds at clouds and third-party services (an S3-compatible bucket), used by
   bound integrations only through short-lived, sealed credentials.

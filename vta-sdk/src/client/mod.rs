@@ -2861,6 +2861,16 @@ impl VtaClient {
             return Some(VtaError::NotFound(message.to_string()));
         }
 
+        // `keys:alreadyExists` (`keys/{create,import,rename}/0.2`): the name is
+        // taken in the caller's own namespace — the same `Conflict` the
+        // `taskFailed` marker carries, so the CLI's guidance still fires.
+        if code
+            .rsplit_once(':')
+            .is_some_and(|(_, local)| local == "alreadyExists")
+        {
+            return Some(VtaError::Conflict(message.to_string()));
+        }
+
         // `permissionDenied` is the caller's authorization, which is a
         // different thing to fix from every other rejection and already has a
         // typed home. Left in `Protocol` it was a sentence a consumer had to

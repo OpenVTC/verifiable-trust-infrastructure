@@ -21,6 +21,13 @@ pub struct CreateKeyParams {
     pub mnemonic: Option<String>,
     pub label: Option<String>,
     pub context_id: Option<String>,
+    /// The owner namespace the key is created in (`keys/_shared/0.2`
+    /// CONVENTIONS §6.2, VTI-B084): the handle of the **authenticated** caller,
+    /// from `vta_keys::owner::ensure_handle`. The key is stored at
+    /// `<handle>/<name>` and `keys:alreadyExists` answers only a name taken in
+    /// that namespace. `None` creates in the VTA's own namespace under the bare
+    /// name, as every path that mints a key on the VTA's own account does.
+    pub owner_handle: Option<String>,
 }
 
 pub struct ListKeysParams {
@@ -29,6 +36,28 @@ pub struct ListKeysParams {
     pub limit: Option<u64>,
     pub status: Option<KeyStatus>,
     pub context_id: Option<String>,
+    /// `keys/list/0.3`: only keys in this owner namespace (a handle).
+    pub owner_handle: Option<String>,
+}
+
+/// Where a key named `name` is stored, and whether that name is already taken
+/// in its namespace. With an owner handle, the namespaced slot — taken if it
+/// or the owner's legacy bare slot holds a key; without one, the bare name.
+async fn claim_slot(
+    keys_ks: &KeyspaceHandle,
+    owner_handle: Option<&str>,
+    name: &str,
+) -> Result<(String, bool), AppError> {
+    match owner_handle {
+        Some(handle) => Ok((
+            vta_keys::owner::storage_id(handle, name),
+            vta_keys::owner::name_taken(keys_ks, handle, name).await?,
+        )),
+        None => Ok((
+            name.to_string(),
+            keys_ks.get_raw(keys::store_key(name)).await?.is_some(),
+        )),
+    }
 }
 
 /// Mint a non-extractable internal key.
@@ -56,14 +85,12 @@ pub(super) async fn create_internal_key(
         )
     })?;
 
+    let name = key_id;
+    let (key_id, taken) = claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await?;
     // A cheap early refusal, so a taken id does not mint a secret first. Not the
     // guard: the conditional writes below are (VTI-B083).
-    if keys_ks
-        .get::<KeyRecord>(keys::store_key(&key_id))
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Conflict(format!("key `{key_id}` already exists")));
+    if taken {
+        return Err(AppError::Conflict(format!("key `{name}` already exists")));
     }
 
     let key_type = params.key_type.clone();
@@ -73,6 +100,8 @@ pub(super) async fn create_internal_key(
 
     let now = Utc::now();
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         // Deliberately not a BIP-32 path. It names the origin instead, so a
         // reader of the record cannot mistake it for something re-derivable.
@@ -101,7 +130,7 @@ pub(super) async fn create_internal_key(
         if let Err(e) = vta_keys::internal::delete(internal_ks, &key_id).await {
             tracing::warn!(key_id = %key_id, error = %e, "could not discard an internal secret whose record lost a create race");
         }
-        return Err(AppError::Conflict(format!("key `{key_id}` already exists")));
+        return Err(AppError::Conflict(format!("key `{name}` already exists")));
     }
 
     audit::record_best_effort(
@@ -117,6 +146,7 @@ pub(super) async fn create_internal_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type,
         derivation_path: "internal".to_string(),
         public_key,
@@ -229,9 +259,21 @@ pub async fn create_key(
         .await?;
 
     let now = Utc::now();
-    let key_id = params.key_id.unwrap_or_else(|| derivation_path.clone());
+    let name = params.key_id.unwrap_or_else(|| derivation_path.clone());
+    let (key_id, taken) = claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await?;
+    let taken_refusal = || {
+        AppError::Conflict(format!(
+            "key {name} already exists — choose a different key_id, \
+             or rename the existing key first"
+        ))
+    };
+    if taken {
+        return Err(taken_refusal());
+    }
 
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         derivation_path: derivation_path.clone(),
         key_type: params.key_type.clone(),
@@ -250,10 +292,7 @@ pub async fn create_key(
         .insert_if_absent(keys::store_key(&key_id), &record)
         .await?
     {
-        return Err(AppError::Conflict(format!(
-            "key {key_id} already exists — choose a different key_id, \
-             or rename the existing key first"
-        )));
+        return Err(taken_refusal());
     }
 
     info!(channel, key_id = %key_id, key_type = ?params.key_type, path = %derivation_path, "key created");
@@ -276,6 +315,7 @@ pub async fn create_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type: params.key_type,
         derivation_path,
         public_key,
@@ -293,6 +333,13 @@ pub struct ImportKeyParams {
     pub private_key_bytes: Vec<u8>,
     pub label: Option<String>,
     pub context_id: Option<String>,
+    /// The owner namespace the key is created in (`keys/_shared/0.2`
+    /// CONVENTIONS §6.2, VTI-B084): the handle of the **authenticated** caller,
+    /// from `vta_keys::owner::ensure_handle`. The key is stored at
+    /// `<handle>/<name>` and `keys:alreadyExists` answers only a name taken in
+    /// that namespace. `None` creates in the VTA's own namespace under the bare
+    /// name, as every path that mints a key on the VTA's own account does.
+    pub owner_handle: Option<String>,
 }
 
 pub async fn import_key(
@@ -373,7 +420,7 @@ pub async fn import_key(
     };
 
     let now = Utc::now();
-    let key_id = params
+    let name = params
         .label
         .clone()
         .unwrap_or_else(|| format!("imported-{}-{}", key_type_str, now.format("%Y%m%d%H%M%S")));
@@ -382,14 +429,33 @@ pub async fn import_key(
     // same identifier validation as create_key's key_id (the generated
     // fallback id is already in the allowed class).
     if params.label.is_some() {
-        vti_common::identifier::validate_identifier("label (used as key_id)", &key_id)
+        vti_common::identifier::validate_identifier("label (used as key_id)", &name)
             .inspect_err(|_| private_bytes.zeroize())?;
+    }
+    let (key_id, taken) = match claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await {
+        Ok(slot) => slot,
+        Err(e) => {
+            private_bytes.zeroize();
+            return Err(e);
+        }
+    };
+    let taken_refusal = || {
+        AppError::Conflict(format!(
+            "key {name} already exists — choose a different label, \
+             or rename the existing key first"
+        ))
+    };
+    if taken {
+        private_bytes.zeroize();
+        return Err(taken_refusal());
     }
 
     // Claim the key record FIRST: insert_if_absent makes the record the
     // lock on the key_id, so a duplicate import fails here — before it
     // could overwrite the winner's secret ciphertext in store_secret.
     let record = KeyRecord {
+        owner: None,
+        owner_handle: params.owner_handle.clone(),
         key_id: key_id.clone(),
         derivation_path: String::new(),
         key_type: params.key_type.clone(),
@@ -408,10 +474,7 @@ pub async fn import_key(
         .await?
     {
         private_bytes.zeroize();
-        return Err(AppError::Conflict(format!(
-            "key {key_id} already exists — choose a different label, \
-             or rename the existing key first"
-        )));
+        return Err(taken_refusal());
     }
 
     // Encrypt and store the secret; if any step fails, compensate by
@@ -452,6 +515,7 @@ pub async fn import_key(
 
     Ok(CreateKeyResultBody {
         key_id,
+        owner: None,
         key_type: params.key_type,
         derivation_path: String::new(),
         public_key,
@@ -477,6 +541,10 @@ pub async fn get_key(
     // "Absent" and "outside your scope" answer identically, so `keys/show` is
     // no existence oracle for key ids in contexts the caller cannot reach.
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
     // The guarantee, enforced before any role check so it cannot be reasoned
     // around: an internal key is never exported, to anybody, at any role.
@@ -577,6 +645,11 @@ pub async fn list_keys(
             {
                 continue;
             }
+            if let Some(ref handle) = params.owner_handle
+                && vta_keys::owner::record_handle(&record) != Some(handle.as_str())
+            {
+                continue;
+            }
             if !auth.is_super_admin() {
                 match record.context_id {
                     Some(ref ctx) if auth.has_context_access(ctx) => {}
@@ -626,7 +699,17 @@ pub(super) fn list_cursor_filters(params: &ListKeysParams) -> String {
         .as_ref()
         .and_then(|s| serde_json::to_value(s).ok())
         .unwrap_or(serde_json::Value::Null);
-    serde_json::json!({ "status": status, "contextId": params.context_id }).to_string()
+    // `owner` only when set, so a cursor minted before `keys/list/0.3` still
+    // opens under the filters it was given.
+    match &params.owner_handle {
+        Some(owner) => serde_json::json!({
+            "status": status,
+            "contextId": params.context_id,
+            "owner": owner,
+        })
+        .to_string(),
+        None => serde_json::json!({ "status": status, "contextId": params.context_id }).to_string(),
+    }
 }
 
 pub(super) fn list_filter_digest(filters: &str) -> String {
@@ -671,33 +754,50 @@ pub async fn rename_key(
     // a back door into VM-shaped or namespace-colliding names.
     vti_common::identifier::validate_identifier("new_key_id", new_key_id)?;
 
-    let old_store_key = keys::store_key(key_id);
-
     // Absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
+    let old_store_key = keys::store_key(key_id);
 
-    let new_store_key = keys::store_key(new_key_id);
-    record.key_id = new_key_id.to_string();
+    // The new name is taken, and kept, in the key's own namespace
+    // (`keys/rename/0.2`): a free-standing key moves to `<handle>/<new>` —
+    // a key written before owner namespaces leaves its legacy bare slot — and
+    // only a name taken in that namespace refuses the rename.
+    let taken_refusal = || AppError::Conflict(format!("key {new_key_id} already exists"));
+    let new_storage_id = match vta_keys::owner::record_handle(&record) {
+        Some(handle) => {
+            let handle = handle.to_string();
+            if vta_keys::owner::name_taken(keys_ks, &handle, new_key_id).await? {
+                return Err(taken_refusal());
+            }
+            record.owner_handle = Some(handle.clone());
+            vta_keys::owner::storage_id(&handle, new_key_id)
+        }
+        None => new_key_id.to_string(),
+    };
+    let new_store_key = keys::store_key(&new_storage_id);
+    record.key_id = new_storage_id.clone();
     record.updated_at = Utc::now();
 
     if !keys_ks.swap(old_store_key, new_store_key, &record).await? {
-        return Err(AppError::Conflict(format!(
-            "key {new_key_id} already exists"
-        )));
+        return Err(taken_refusal());
     }
 
     info!(channel, old_id = %key_id, new_id = %new_key_id, "key renamed");
     audit!(
         "key.rename",
         actor = &auth.did,
-        resource = new_key_id,
+        resource = &new_storage_id,
         outcome = "success"
     );
     audit::record_best_effort(
         audit,
         "key.rename",
         &auth.did,
-        Some(new_key_id),
+        Some(&new_storage_id),
         "success",
         Some(channel),
         record.context_id.as_deref(),
@@ -719,10 +819,13 @@ pub async fn revoke_key(
     reason: Option<&str>,
     channel: &str,
 ) -> Result<RevokeKeyResultBody, AppError> {
-    let store_key = keys::store_key(key_id);
-
     // Absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
+    let store_key = keys::store_key(key_id);
 
     if record.status == KeyStatus::Revoked {
         return Err(AppError::Conflict(format!(
@@ -854,6 +957,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -876,6 +980,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/0'/7'".into()),
@@ -919,6 +1024,7 @@ mod tests {
                 &h.acl_ks,
                 &auth,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -947,6 +1053,7 @@ mod tests {
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x11u8; 32],
                 label: Some("shared-name".into()),
@@ -964,6 +1071,7 @@ mod tests {
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x22u8; 32],
                 label: Some("shared-name".into()),
@@ -1008,6 +1116,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1050,6 +1159,7 @@ mod tests {
             &h.audit,
             &auth,
             ImportKeyParams {
+                owner_handle: None,
                 key_type: KeyType::Ed25519,
                 private_key_bytes: vec![0x11u8; 32],
                 label: Some("evil:label".into()),
@@ -1076,6 +1186,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1112,6 +1223,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::P256,
                 derivation_path: None,
@@ -1153,6 +1265,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1192,6 +1305,7 @@ mod tests {
             &h.keys_ks,
             &monitor,
             ListKeysParams {
+                owner_handle: None,
                 status: None,
                 context_id: None,
                 cursor: None,
@@ -1242,6 +1356,7 @@ mod tests {
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1271,6 +1386,7 @@ mod tests {
                 &h.keys_ks,
                 &admin,
                 ListKeysParams {
+                    owner_handle: None,
                     status: None,
                     context_id: Some("test-ctx".into()),
                     cursor: cursor.take(),

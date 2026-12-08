@@ -942,7 +942,7 @@ pub(super) async fn handle_upsert(
     //   - sealed_secret supplied → unseal it.
     //   - no sealed_secret, existing entry → reuse existing secret.
     //   - no sealed_secret, create → secret_required.
-    let secret: VaultSecret = match (&req.sealed_secret, existing.as_ref()) {
+    let mut secret: VaultSecret = match (&req.sealed_secret, existing.as_ref()) {
         // The `'unseal` label is only `break`-targeted by the cfg-gated TSP arm
         // below; with the `tsp` feature off it is unused (the didcomm path falls
         // through to the block's tail value), so silence the lint there.
@@ -1124,6 +1124,35 @@ pub(super) async fn handle_upsert(
             );
         }
     };
+
+    // A free-standing `signingKeyId` names a key in the writer's own namespace
+    // (`keys/_shared/0.2` CONVENTIONS §6.3, VTI-B084). The entry is signed
+    // later with no caller to resolve it for, so it keeps the key as stored.
+    if let VaultSecret::DidSelfIssued { signing_key_id, .. }
+    | VaultSecret::DidcommPeer { signing_key_id, .. } = &mut secret
+        && !vta_keys::owner::is_did_url(signing_key_id)
+    {
+        let vta_did = super::key_names::vta_did(state).await;
+        let resolved = async {
+            let handle =
+                vta_keys::owner::handle_of(&state.keys_ks, &auth.did, vta_did.as_deref()).await?;
+            vta_keys::owner::resolve(&state.keys_ks, handle.as_deref(), signing_key_id).await
+        }
+        .await;
+        match resolved {
+            Ok(storage) => {
+                if state
+                    .keys_ks
+                    .get_raw(crate::keys::store_key(&storage))
+                    .await
+                    .is_ok_and(|r| r.is_some())
+                {
+                    *signing_key_id = storage;
+                }
+            }
+            Err(e) => return app_error_to_reject(&doc, e),
+        }
+    }
 
     // Key custody rule 7, at write time: a DID-anchored entry's `signingKeyId`
     // must be a key in this entry's context subtree. The signing path checks it

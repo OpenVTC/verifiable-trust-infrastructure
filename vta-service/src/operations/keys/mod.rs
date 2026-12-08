@@ -41,6 +41,7 @@ use vti_common::acl::Capability;
 use zeroize::Zeroize;
 
 mod gates;
+pub mod owners;
 mod records;
 mod secret;
 mod sign;

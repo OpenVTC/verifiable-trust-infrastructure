@@ -87,6 +87,14 @@ pub struct VerifierIdentityRecord {
     /// signs every request object through `keys/sign-jws`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vta_key_id: Option<String>,
+    /// The DID that owns `vta_key_id` at the VTA, when it is not this VTC's
+    /// own: a free-standing key's name is unique only in its owner's
+    /// namespace (`keys/_shared/0.2` CONVENTIONS §6, VTI-B084), so a key an
+    /// administrator created is named with its owner, through
+    /// `keys/sign-jws/0.2`'s `keyOwner`. Absent: the key is named bare, as
+    /// `keys/sign-jws/0.1` named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vta_key_owner: Option<String>,
     /// An EUDI identity's access certificate and the chain above it, leaf
     /// first, each standard base64 DER — the JAR's `x5c`. Absent until
     /// `vtc oid4vp certificate` installs what the registrar issued, and until
@@ -116,6 +124,7 @@ impl std::fmt::Debug for VerifierIdentityRecord {
                 &self.private_key_multibase.as_ref().map(|_| "<redacted>"),
             )
             .field("vta_key_id", &self.vta_key_id)
+            .field("vta_key_owner", &self.vta_key_owner)
             .finish()
     }
 }
@@ -333,7 +342,7 @@ impl VerifierSigner for LocalP256Signer {
     }
 }
 
-/// A VTA that signs JWSs with keys it keeps — `keys/sign-jws/0.1`, over the
+/// A VTA that signs JWSs with keys it keeps — `keys/sign-jws`, over the
 /// community's link to it ([`crate::vta_link::VtaLink`]). A trait so a test
 /// can stand a VTA in.
 #[async_trait::async_trait]
@@ -343,10 +352,12 @@ pub trait VtaJwsSigner: Send + Sync {
     fn reachable(&self) -> bool {
         true
     }
-    /// The compact JWS the VTA returns for key `key_id`.
+    /// The compact JWS the VTA returns for key `key_id`, in the namespace of
+    /// `key_owner` where it is given.
     async fn sign_jws(
         &self,
         key_id: &str,
+        key_owner: Option<&str>,
         header: Map<String, Value>,
         claims: Map<String, Value>,
     ) -> Result<String, AppError>;
@@ -361,6 +372,7 @@ pub struct VtaHeldSigner {
     id: String,
     kid: String,
     key_id: String,
+    key_owner: Option<String>,
     public: vta_sdk::jws::JwsKey,
     link: VtaLinkCell,
 }
@@ -396,6 +408,7 @@ impl VtaHeldSigner {
             id: record.id.clone(),
             kid: record.kid.clone().unwrap_or_else(|| record.id.clone()),
             key_id: key_id.to_string(),
+            key_owner: record.vta_key_owner.clone(),
             public,
             link,
         })
@@ -428,7 +441,9 @@ impl VerifierSigner for VtaHeldSigner {
                 self.id
             ))
         })?;
-        let jws = link.sign_jws(&self.key_id, header, claims).await?;
+        let jws = link
+            .sign_jws(&self.key_id, self.key_owner.as_deref(), header, claims)
+            .await?;
         // The VTA builds what it signs; check it is a JWS by this identity's
         // key before a wallet sees it (keys/sign-jws: a producer SHOULD verify).
         self.public.verify_compact(&jws).map_err(|e| {
@@ -497,6 +512,7 @@ mod tests {
             public_jwk: jwk,
             private_key_multibase: Some(secret.get_private_keymultibase().unwrap()),
             vta_key_id: None,
+            vta_key_owner: None,
             x5c: None,
             verifier_info: None,
             installed_at: 0,
@@ -572,6 +588,7 @@ mod tests {
         async fn sign_jws(
             &self,
             key_id: &str,
+            _key_owner: Option<&str>,
             header: Map<String, Value>,
             claims: Map<String, Value>,
         ) -> Result<String, AppError> {

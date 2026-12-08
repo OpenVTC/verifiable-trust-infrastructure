@@ -137,7 +137,16 @@ async fn app(uv_key: Option<Value>) -> App {
     .await;
     assert_eq!(status, StatusCode::OK, "keys/create: {body}");
     let key = &body["payload"]["key"];
-    let key_id = key["keyId"].as_str().expect("keyId").to_string();
+    // The entry keeps the key as stored, as `vault/upsert` writes it: the
+    // name `keys/create` answered with resolves in the creator's namespace
+    // (VTI-B084).
+    let name = key["keyId"].as_str().expect("keyId").to_string();
+    let handle = vta_keys::owner::handle_of(&app.ctx.keys_ks, &did_for_seed(DEVICE_SEED).0, None)
+        .await
+        .expect("creator's handle");
+    let key_id = vta_keys::owner::resolve(&app.ctx.keys_ks, handle.as_deref(), &name)
+        .await
+        .expect("creator's key");
     let principal = format!("did:key:{}", key["publicKey"].as_str().expect("publicKey"));
 
     let stamp = "2026-01-01T00:00:00Z".to_string();
@@ -177,7 +186,7 @@ async fn app(uv_key: Option<Value>) -> App {
             secure_notes: None,
         },
     };
-    app.key_id = key_id;
+    app.key_id = name;
     put_stored_vault_entry(&app.ctx.vault_ks, &entry)
         .await
         .expect("seed the persona entry");

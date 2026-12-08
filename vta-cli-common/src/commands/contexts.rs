@@ -822,11 +822,11 @@ pub async fn cmd_context_provision(
 /// so the `did:key` encoding and bundle shape can't drift.
 async fn credential_from_key(
     client: &VtaClient,
-    key_id: &str,
+    key: vta_sdk::keys::KeyRef<'_>,
     vta_did: &str,
     vta_url: Option<&str>,
 ) -> Result<(CredentialBundle, String), Box<dyn std::error::Error>> {
-    let secret = client.get_key_secret(key_id).await?;
+    let secret = client.get_key_secret(key).await?;
     CredentialBundle::from_ed25519_seed_multibase(&secret.private_key_multibase, vta_did, vta_url)
         .map_err(|e| format!("Cannot decode key secret: {e}").into())
 }
@@ -850,7 +850,7 @@ pub async fn cmd_context_reprovision(
     let (admin_credential, admin_did) = if let Some(ref kid) = key_id {
         // Direct key ID specified
         eprintln!("Using key '{kid}'...");
-        credential_from_key(client, kid, vta_did, config.public_url()).await?
+        credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?
     } else {
         // Interactive: list existing Ed25519 keys and let user choose
         let keys_resp = client
@@ -906,11 +906,24 @@ pub async fn cmd_context_reprovision(
                     context_id: Some(id.to_string()),
                 })
                 .await?;
-            credential_from_key(client, &key_resp.key_id, vta_did, config.public_url()).await?
+            credential_from_key(
+                client,
+                (&key_resp.key_id).into(),
+                vta_did,
+                config.public_url(),
+            )
+            .await?
         } else if choice >= 1 && choice <= ed25519_keys.len() {
             let selected = &ed25519_keys[choice - 1];
             eprintln!("Using key '{}'...", selected.key_id);
-            credential_from_key(client, &selected.key_id, vta_did, config.public_url()).await?
+            // Named with its owner: a listed key may be another owner's (VTI-B084).
+            credential_from_key(
+                client,
+                vta_sdk::keys::KeyRef::with_owner(&selected.key_id, selected.owner.as_deref()),
+                vta_did,
+                config.public_url(),
+            )
+            .await?
         } else {
             return Err(format!("Invalid choice: {choice}").into());
         }

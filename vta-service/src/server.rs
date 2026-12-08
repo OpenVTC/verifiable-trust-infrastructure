@@ -1549,6 +1549,32 @@ pub async fn run_with(
             }
         }
 
+        // Key records written before owner namespaces get an owner before
+        // anything is served (VTI-B084): the creator the audit log names, the
+        // VTA otherwise. Idempotent and marked done; a failure is logged and
+        // retried next boot, and until then such a record belongs to the VTA.
+        {
+            let vta_did = app_state.config.read().await.vta_did.clone();
+            match crate::operations::keys::owners::migrate_legacy_owners(
+                &app_state.keys_ks,
+                &app_state.audit_ks,
+                vta_did.as_deref(),
+            )
+            .await
+            {
+                Ok(r) if r.already_done || r.examined == 0 => {}
+                Ok(r) => info!(
+                    examined = r.examined,
+                    to_creator = r.to_creator,
+                    to_vta = r.to_vta,
+                    "keys: attributed records written before owner namespaces"
+                ),
+                Err(e) => {
+                    warn!(error = %e, "keys: could not attribute legacy key owners; retried next boot")
+                }
+            }
+        }
+
         // The HCP one store before anything is served (hcp-memory-one-store.md
         // §9): half-done hard deletes finished, then source items written
         // before it become entries, so the first request reads a settled
