@@ -62,12 +62,21 @@ export function suggestedLabel(userAgent: string = navigator.userAgent): string 
 
 function whyLine(status: SigningStatus): string {
   switch (status.state) {
-    case "not-enrolled":
+    // The VTC answers a key it never enrolled and one whose delegation lapsed
+    // alike, so this must not claim either: on a fresh install the key is
+    // usually one left from an earlier install at this address.
+    case "unrecognised":
       return (
-        "This browser's signing key is no longer accepted here — it expired, was " +
-        "revoked, or the community was restored from a backup. Setting up makes a " +
-        "new one."
+        "This browser has no signing key for this community yet. The key it " +
+        "already holds is not one this community recognises — it may be left " +
+        "from an earlier install at this address. Setting up makes a new one."
       );
+    case "lapsed":
+      return status.revokedAt
+        ? `This browser's signing key was revoked on ${formatIso(status.revokedAt)}. ` +
+            "Setting up makes a new one."
+        : `This browser's signing key expired on ${formatIso(status.expiresAt)}. ` +
+            "Setting up makes a new one.";
     case "other-identity":
       return (
         `This browser's signing key belongs to another administrator ` +
@@ -133,6 +142,8 @@ export function SetupSigning({
       enrolThisBrowser(label, gestureFromConfirm(confirm), {
         evidence,
         replaces: opts.replaces,
+        // Only a key the VTC listed as active has a delegation to withdraw.
+        revokePrevious: status.state === "other-identity" ? status.consoleDid : undefined,
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: [SIGNING_STATUS_KEY] });

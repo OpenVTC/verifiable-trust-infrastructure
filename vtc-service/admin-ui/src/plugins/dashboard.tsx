@@ -216,7 +216,7 @@ export function Dashboard() {
   return (
     <section className="page dashboard">
       <PageHeader
-        title={greeting(new Date(), firstName(me ? book.nameOf(me) : undefined))}
+        title={greeting(new Date())}
         crumbs={[{ label: "Overview" }]}
         actions={
           canInvite ? (
@@ -781,19 +781,20 @@ const TRANSPORT_COLUMNS = [
   { key: "endpoint", label: "Advertised endpoint" },
 ] as const;
 
-/** "Good morning", "Good afternoon" or "Good evening", and the name if any. */
+/**
+ * "Good morning", "Good afternoon" or "Good evening", and the name if any.
+ *
+ * The dashboard passes no name. The console has no source of the viewer's
+ * person name: every name in the `NameBook` is a label on an ACL entry — an
+ * annotation written by whoever made the entry, not a name the person gave —
+ * and the install bootstrap's is "first admin (install bootstrap)", whose
+ * first word greeted a fresh install's administrator as "first". Pass a name
+ * only from a source that names a person.
+ */
 export function greeting(now: Date, name?: string | null): string {
   const h = now.getHours();
   const part = h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
   return name ? `${part}, ${name}` : part;
-}
-
-/** The first word of a display name, without an `[unverified]` marker. */
-function firstName(name: string | undefined): string | null {
-  if (!name) return null;
-  const clean = name.replace(/\[unverified\]/i, "").trim();
-  if (!clean || clean.startsWith("did:")) return null;
-  return clean.split(/\s+/)[0] ?? null;
 }
 
 /**
