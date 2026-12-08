@@ -92,3 +92,17 @@ async fn an_unreadable_frame_is_deleted_by_the_sdk_and_counted() {
 
     t.shutdown().await;
 }
+
+/// `[messaging] setup_acl` opens the VTC's own mediator account when it
+/// connects, as the VTA does, so an explicit-allow mediator forwards to it;
+/// unset, the account stays as the mediator left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_acl_opens_the_vtcs_own_mediator_account() {
+    init_tracing();
+    for setup_acl in [true, false] {
+        let t = MockVtcTransport::start_with_closed_account(setup_acl).await;
+        let opened = eventually(Duration::from_secs(5), async || t.vtc_account_open().await).await;
+        assert_eq!(opened, setup_acl, "setup_acl = {setup_acl}");
+        t.shutdown().await;
+    }
+}

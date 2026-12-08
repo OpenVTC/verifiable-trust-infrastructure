@@ -404,8 +404,8 @@ pub async fn run_didcomm_service(
     state: AppState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mediator_did = match &config.messaging {
-        Some(m) => m.mediator_did.clone(),
+    let (mediator_did, setup_acl) = match &config.messaging {
+        Some(m) => (m.mediator_did.clone(), m.setup_acl),
         None => {
             warn!("messaging not configured — inbound message handling disabled");
             let _ = shutdown_rx.changed().await;
@@ -552,6 +552,24 @@ pub async fn run_didcomm_service(
             }
         }
     };
+
+    // Open the VTC's own mediator account, as the VTA does: an explicit-allow
+    // mediator otherwise refuses every message forwarded to it. The mediator keys
+    // the ACL on the DID, not on a transport, so this covers TSP delivery too.
+    if setup_acl {
+        if let Some(auth_atm) = state.atm.as_ref() {
+            vta_sdk::acl_setup::set_client_acl_on_connection(
+                auth_atm,
+                vtc_did,
+                &mediator_did,
+                "vtc-main",
+                "vtc",
+            )
+            .await;
+        } else {
+            warn!("setup_acl = true but no ATM available; skipping mediator ACL provisioning");
+        }
+    }
 
     // Boot-enumerate the durable TSP relationships (D9) and sweep idle ones
     // (D6). Spawned once, here — not in `build_messaging` — so it does not
