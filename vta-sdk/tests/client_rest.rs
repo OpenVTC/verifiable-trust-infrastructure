@@ -32,11 +32,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // the payload is what the VTA actually acts on.
 
 const TASK_ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.4";
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.2";
+const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.3";
 const TASK_AUDIT_LIST: &str = "https://trusttasks.org/spec/audit/list/0.2";
 /// `get_key_secret` dispatches this: the operation moved to the seeds slice
 /// because it acts on the seed behind the key, not the key itself.
-const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.1";
+const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.2";
 const TASK_VTA_DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 
 /// A success response document carrying `payload`.

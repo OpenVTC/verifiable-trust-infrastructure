@@ -211,6 +211,10 @@ pub(super) async fn release_key_secret(
     channel: &str,
 ) -> Result<GetKeySecretResultBody, KeyExportError> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
     // A revoked key is refused like a missing one would be to its owner: its
     // record is kept for history (and a rotation's retired and staging records
@@ -380,6 +384,10 @@ pub async fn set_key_exportability(
     // Standing over the key's scope, exactly as the export path requires it;
     // absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     auth.require_admin()?;
 
     // An internal key has no export surface at all, so `exportable: true` is

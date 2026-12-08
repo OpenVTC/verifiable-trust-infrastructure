@@ -209,6 +209,9 @@ const NOT_SECRET_EXACT: &[&str] = &[
     // A queue action's dedup key: the identifier of the record it is raised
     // for (a join request, a break-glass, a withdrawal and its member).
     "queue_key",
+    // `keyOwner` on a `keys/*/0.2` request: the DID of the owner whose
+    // namespace a key name resolves in (VTI-B084). A DID, not key material.
+    "key_owner",
 ];
 
 /// Words that, anywhere in a name, make it public material.

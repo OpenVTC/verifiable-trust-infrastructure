@@ -275,7 +275,22 @@ pub(crate) async fn load_record_in_caller_scope(
     key_id: &str,
 ) -> Result<KeyRecord, AppError> {
     let out_of_reach = || key_out_of_reach(key_id);
-    let record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    let mut record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    // A free-standing name not stored as given is looked up in the caller's
+    // own namespace, and nowhere else (`keys/_shared/0.2` CONVENTIONS §6.3,
+    // VTI-B084): every door that takes a key id — not only `keys/*` — reaches
+    // a key the caller created by the name it was given. The `keys/*` doors
+    // resolve before they get here, and hand over a storage id.
+    if record.is_none()
+        && !vta_keys::owner::is_did_url(key_id)
+        && let Some(handle) = vta_keys::owner::handle_of(keys_ks, &auth.did, None).await?
+    {
+        record = keys_ks
+            .get(keys::store_key(&vta_keys::owner::storage_id(
+                &handle, key_id,
+            )))
+            .await?;
+    }
     let Some(record) = record else {
         return Err(if auth.is_super_admin() {
             key_absent(key_id)
@@ -316,7 +331,8 @@ pub(crate) async fn require_key_nameable(
     if let Some(ref ctx) = record.context_id {
         auth.require_context(ctx)?;
         let caller = CallerAcl::read(acl_ks, auth).await?;
-        require_key_in_caller_scope(&caller, key_id)?;
+        // The filter names keys as their owners do (VTI-B084).
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
     }
     Ok(record)
 }

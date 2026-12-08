@@ -541,6 +541,10 @@ pub async fn get_key(
     // "Absent" and "outside your scope" answer identically, so `keys/show` is
     // no existence oracle for key ids in contexts the caller cannot reach.
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
     // The guarantee, enforced before any role check so it cannot be reasoned
     // around: an internal key is never exported, to anybody, at any role.
@@ -750,10 +754,13 @@ pub async fn rename_key(
     // a back door into VM-shaped or namespace-colliding names.
     vti_common::identifier::validate_identifier("new_key_id", new_key_id)?;
 
-    let old_store_key = keys::store_key(key_id);
-
     // Absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
+    let old_store_key = keys::store_key(key_id);
 
     // The new name is taken, and kept, in the key's own namespace
     // (`keys/rename/0.2`): a free-standing key moves to `<handle>/<new>` —
@@ -812,10 +819,13 @@ pub async fn revoke_key(
     reason: Option<&str>,
     channel: &str,
 ) -> Result<RevokeKeyResultBody, AppError> {
-    let store_key = keys::store_key(key_id);
-
     // Absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
+    let store_key = keys::store_key(key_id);
 
     if record.status == KeyStatus::Revoked {
         return Err(AppError::Conflict(format!(
