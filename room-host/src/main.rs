@@ -207,6 +207,59 @@ struct Args {
 
     #[command(flatten)]
     files: FileArgs,
+
+    #[command(flatten)]
+    rate_limits: RateLimitArgs,
+}
+
+/// How many requests `POST /trust-tasks` takes (`room_host::limits`). Each value is at least
+/// 1, so neither limit can be turned off.
+///
+/// The client is the TCP peer, unless that peer is a reverse proxy named with
+/// `--trust-xff-cidrs`, when it is the client the proxy's `X-Forwarded-For` names.
+#[derive(clap::Args, Debug)]
+struct RateLimitArgs {
+    /// Requests one client address may send back to back.
+    #[arg(long, default_value_t = room_host::limits::DEFAULT_ADDRESS_BURST)]
+    address_rate_burst: std::num::NonZeroU32,
+    /// Then one request per this many milliseconds, per client address.
+    #[arg(long, default_value_t = room_host::limits::DEFAULT_ADDRESS_INTERVAL_MS)]
+    address_rate_interval_ms: std::num::NonZeroU64,
+    /// Requests a second across every client, sustained: a backstop against a flood.
+    #[arg(long, default_value_t = vti_trust_task_server::http::RequestLimit::DEFAULT.per_sec)]
+    total_rate_per_sec: std::num::NonZeroU32,
+    /// Requests across every client admitted at once after a quiet spell.
+    #[arg(long, default_value_t = vti_trust_task_server::http::RequestLimit::DEFAULT.burst)]
+    total_rate_burst: std::num::NonZeroU32,
+    /// A reverse proxy in front of `--listen`, by CIDR, whose `X-Forwarded-For` the
+    /// per-address limit reads. Repeatable, or comma-separated. None by default: every
+    /// request is charged to its TCP peer. `X-Forwarded-For` is read only when the TCP peer is
+    /// inside one of these ranges, walked from the right past each named proxy. A range
+    /// covering every address (`0.0.0.0/0`, `::/0`) is refused. Name only proxies that
+    /// overwrite or append to the header, never a layer-4 forwarder.
+    #[arg(long = "trust-xff-cidrs", value_name = "CIDR", value_delimiter = ',', value_parser = parse_trusted_proxy)]
+    trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
+}
+
+/// One `--trust-xff-cidrs` range, refused as the VTA and VTC refuse one in `trust_xff_cidrs`.
+fn parse_trusted_proxy(s: &str) -> Result<ipnetwork::IpNetwork, String> {
+    let cidr: ipnetwork::IpNetwork = s.trim().parse().map_err(|e| format!("{s:?}: {e}"))?;
+    vti_common::rate_limit::check_trusted_proxy_cidrs(&[cidr]).map_err(|e| e.to_string())?;
+    Ok(cidr)
+}
+
+impl RateLimitArgs {
+    fn limits(&self) -> room_host::limits::HttpLimits {
+        room_host::limits::HttpLimits {
+            address_burst: self.address_rate_burst,
+            address_interval_ms: self.address_rate_interval_ms,
+            total: vti_trust_task_server::http::RequestLimit {
+                per_sec: self.total_rate_per_sec,
+                burst: self.total_rate_burst,
+            },
+            trust_xff_cidrs: self.trust_xff_cidrs.clone(),
+        }
+    }
 }
 
 impl Args {
@@ -682,7 +735,12 @@ async fn main() -> anyhow::Result<()> {
 
     // The router is built — and with it the DID bound — before the socket is opened, so the
     // first request this listener accepts is already held to the binding.
-    let app = room_host::serving_router(state, &args.allow_origin, host_did.as_deref())?;
+    let app = room_host::serving_router(
+        state,
+        &args.allow_origin,
+        host_did.as_deref(),
+        &args.rate_limits.limits(),
+    )?;
     if host_did.is_none() {
         // The documented plain HTTP mode: no identity from any source, so nothing for a
         // document's `recipient` to be compared against. Said once, so an operator who
@@ -700,7 +758,12 @@ async fn main() -> anyhow::Result<()> {
         network_resolution = args.resolve_dids,
         "room host ready — storing records for rooms it does not govern"
     );
-    axum::serve(listener, app).await?;
+    // With the peer's address: the door's per-address limit is keyed on it.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -731,6 +794,50 @@ mod tests {
     fn args(extra: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("room-host").chain(extra.iter().copied()))
             .expect("flags parse")
+    }
+
+    #[test]
+    fn rate_limits_default_to_the_vtc_room_ceiling_and_refuse_zero() {
+        assert_eq!(
+            args(&[]).rate_limits.limits(),
+            room_host::limits::HttpLimits::default()
+        );
+        let limits = args(&["--address-rate-burst", "50", "--total-rate-per-sec", "1000"])
+            .rate_limits
+            .limits();
+        assert_eq!(limits.address_burst.get(), 50);
+        assert_eq!(limits.address_interval_ms.get(), 10);
+        assert_eq!(limits.total.per_sec.get(), 1000);
+        assert_eq!(limits.total.burst.get(), 400);
+        for flag in [
+            "--address-rate-burst",
+            "--address-rate-interval-ms",
+            "--total-rate-per-sec",
+            "--total-rate-burst",
+        ] {
+            assert!(
+                Args::try_parse_from(["room-host", flag, "0"]).is_err(),
+                "{flag} 0"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none_and_refuse_a_catch_all() {
+        assert!(args(&[]).rate_limits.trust_xff_cidrs.is_empty());
+        let named = args(&[
+            "--trust-xff-cidrs",
+            "10.0.0.0/8,192.168.1.1/32",
+            "--trust-xff-cidrs",
+            "::1/128",
+        ]);
+        assert_eq!(named.rate_limits.limits().trust_xff_cidrs.len(), 3);
+        for bad in ["0.0.0.0/0", "::/0", "not-a-cidr"] {
+            assert!(
+                Args::try_parse_from(["room-host", "--trust-xff-cidrs", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

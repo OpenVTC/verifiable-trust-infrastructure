@@ -1243,11 +1243,25 @@ room-host \
   serves almost nothing — but turning it on means an *unauthenticated* request
   can make this host fetch. `did:key`-only is the conservative construction and
   is what the example and the tests run on.
-- **The binary is deliberately thin.** No TLS, no rate limiter, no admin
-  surface, no roster, and no body cap of its own beyond axum's 2 MB default. Put
-  it behind a reverse proxy that provides the first two. The absence of the
-  roster is the portability guarantee: there is nothing in the binary that could
-  consult one.
+- **The binary is deliberately thin.** No TLS, no admin surface, no roster,
+  and no body cap of its own beyond axum's 2 MB default. Put it behind a reverse
+  proxy that provides TLS. The absence of the roster is the portability
+  guarantee: there is nothing in the binary that could consult one.
+- **`POST /trust-tasks` is rate limited**, before the body is read: per client
+  address a burst of `--address-rate-burst` (default 400), then one every
+  `--address-rate-interval-ms` (default 10), the VTC's own per-address ceiling
+  on room documents, refused `429` with `Retry-After`; and across every client
+  `--total-rate-per-sec` (default 200) with bursts of `--total-rate-burst`
+  (default 400), refused as the retryable `unavailable`. `/health` is not
+  limited. The client address is the TCP peer's (an IPv6 client's `/64`), so
+  behind a reverse proxy every client shares the proxy's budget unless the
+  proxy is named with `--trust-xff-cidrs <CIDR>` (repeatable or
+  comma-separated; none by default), as the VTA's and VTC's `trust_xff_cidrs`:
+  `X-Forwarded-For` is then read only when the TCP peer is inside a named
+  range, walked from the right past each named proxy, and an unreadable chain
+  from one is refused `400`. A range covering every address (`0.0.0.0/0`,
+  `::/0`) is refused. Name only proxies that overwrite or append to the header,
+  never a layer-4 (TCP) forwarder.
 - **It is not part of the VTA, on purpose.** The process guarding a master seed
   should not also terminate presentations from arbitrary DIDs. The host's own
   identity comes from its VTA context (above), never from the VTA's own DID.

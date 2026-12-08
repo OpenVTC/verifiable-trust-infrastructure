@@ -182,7 +182,13 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
         "voting service ready — holding ballots it cannot attribute"
     );
     let mut http_stopped = stopped.clone();
-    axum::serve(listener, crate::http::router(state))
+    // With the peer's address: the cast door's per-address limit is keyed on it.
+    let clients =
+        vti_common::rate_limit::TrustedProxyKeyExtractor::new(config.trust_xff_cidrs.clone())
+            .map_err(|e| anyhow::anyhow!("trust_xff_cidrs: {e}"))?;
+    let app = crate::http::serving_router(state, &config.rate_limits, clients)
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
                 () = shutdown_signal() => {}
