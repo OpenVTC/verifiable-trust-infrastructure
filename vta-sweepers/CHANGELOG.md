@@ -2,6 +2,31 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sweepers-v0.55.0...vta-sweepers-v0.56.0) — 2026-12-08
+
+
+### Fixed
+
+- **acl**: Read-modify-write of an ACL entry is conditional ([#3144](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3144))
+
+* fix(acl): read-modify-write of an ACL entry is conditional
+
+  Every writer that read an ACL entry, changed it and stored it back did so
+  with an unconditional store. A device heartbeat (or register, disable,
+  wipe, set-wake) that read the entry just before an administrator narrowed
+  it - a room end time, a leaf-lifetime cap, a scope change, an expiry -
+  wrote the older entry back, and the narrowing was silently lost after the
+  administrator had been told it succeeded.
+
+  vti-common gains a compare-and-set on the bytes read:
+  replace_acl_entry_if_unchanged, delete_acl_entry_if_unchanged and
+  modify_acl_entry, which re-reads and re-applies the caller's change up to
+  ACL_ENTRY_WRITE_ATTEMPTS times and returns Conflict, with nothing written,
+  when every attempt loses. The existing update_acl_entry_versioned was not
+  enough: it compares the version, and most writers do not move it.
+
+
+
 ## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sweepers-v0.54.0...vta-sweepers-v0.55.0) — 2026-12-06
 
 

@@ -2,6 +2,43 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.78.0...pnm-cli-v0.79.0) — 2026-12-08
+
+
+### Added
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+
+
 ## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.77.0...pnm-cli-v0.78.0) — 2026-12-06
 
 

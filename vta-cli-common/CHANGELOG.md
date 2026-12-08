@@ -2,6 +2,64 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.79.0...vta-cli-common-v0.80.0) — 2026-12-08
+
+
+### Added
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+
+
+### Security
+
+- Close open low findings, slice 4 (SEC-4254) ([#3123](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3123))
+
+Fixed with tests:
+  - VTI-B166: authz-context guard strips cfg(test) items by brace matching
+    instead of truncating at the first marker; fixture tests run in CI.
+  - VTI-B168: a live memory record without key/value/version is a decode
+    error, not silently dropped (wipe could report a context empty).
+  - VTI-B170/B172: pushes to several profiles share one binding scan.
+  - VTI-B180: step-up approve-response authorizes the signer against a
+    peeked pending step-up before consuming it.
+  - VTI-B196: did:peer invitation keys must be assertionMethod Ed25519.
+
+  Rejected with reasons in the PR: B167, B175, B181, B185, B188, B189,
+  B190, B192, B194, B200.
+
+  Also removes a committed .pyc and ignores __pycache__/.
+
+
+
 ## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.78.0...vta-cli-common-v0.79.0) — 2026-12-06
 
 

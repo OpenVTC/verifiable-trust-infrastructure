@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.18.1...vti-specs-vta-v0.19.0) — 2026-12-08
+
+
+### Added
+
+- **vta**: Ask for passkey attestation when enrolling a verification method (enroll-challenge 0.2) ([#3106](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3106))
+
+The VTA verifies and records a passkey verification method's attestation
+  ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075)), but could not ask for one: enroll-challenge 0.1's response has no
+  conveyance member, so the wallet decided alone.
+
+  vta/passkey-vms/enroll-challenge/0.2 (extends 0.1; pinned in vti-specs-vta)
+  adds `attestation`, WebAuthn's AttestationConveyancePreference, to the
+  response. The VTA states `[webauthn.attestation] passkey_vm` there:
+  "direct" by default, "none" or "indirect" by configuration. It is what the
+  relying party's own options request, and a preference only:
+  finish_enrollment still verifies whatever statement comes back and enrols
+  one that is weaker than asked, or none ("allow, record verified").
+
+  0.1 is still served, superseded by 0.2 (a SUPERSEDED_TASKS row counts it
+  and names the successor at document level). Its response never carries
+  `attestation`: 0.1's schema is closed and its generated Response is
+  deny_unknown_fields, so an older wallet would refuse the member. An older
+  wallet keeps choosing its own conveyance and still enrols. The REST
+  challenge route always carries the member, and the auth portal and
+  examples/vta-auth-demo now pass it to navigator.credentials.create instead
+  of a hard-coded "none".
+
+
+
 ## [0.18.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.18.0...vti-specs-vta-v0.18.1) — 2026-12-06
 
 

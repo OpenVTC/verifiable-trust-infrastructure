@@ -2,6 +2,52 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.60.0...vta-persona-v0.61.0) — 2026-12-08
+
+
+### Fixed
+
+- **vta-persona**: Index disclosure reach so correlation reads no log (VTI-B046) ([#3150](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3150))
+
+Every correlation analysis rebuilt its (context, persona, claim type) to
+  verifiers map by reading the whole disclosure log across every context.
+  The log is append-only and context actors drive it through preview and
+  present, so each holder analysis grew slower without bound.
+
+  Disclosure reach is now an index: one `pdx:<context>:<digest>` row per
+  distinct (context, persona, claim type, verifier), written by
+  `record_disclosure` under the same lock as the record. The analysis reads
+  those rows, so its cost follows distinct reaches, not disclosures made.
+  Disclosures from before the index are backfilled once by the first
+  analysis, behind a `pdxv` marker, as the face-value index is. The family
+  is context-scoped, so a context deletion purges its edges with its
+  records, and declared in the persona keyspace layout.
+
+
+
+### Security
+
+- Close open low findings, slice 2 (SEC-4254) ([#3122](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3122))
+- Close open low findings, slice 1 (SEC-4254) ([#3126](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3126))
+- Close open low findings, slice 4 (SEC-4254) ([#3123](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3123))
+
+Fixed with tests:
+  - VTI-B166: authz-context guard strips cfg(test) items by brace matching
+    instead of truncating at the first marker; fixture tests run in CI.
+  - VTI-B168: a live memory record without key/value/version is a decode
+    error, not silently dropped (wipe could report a context empty).
+  - VTI-B170/B172: pushes to several profiles share one binding scan.
+  - VTI-B180: step-up approve-response authorizes the signer against a
+    peeked pending step-up before consuming it.
+  - VTI-B196: did:peer invitation keys must be assertionMethod Ed25519.
+
+  Rejected with reasons in the PR: B167, B175, B181, B185, B188, B189,
+  B190, B192, B194, B200.
+
+  Also removes a committed .pyc and ignores __pycache__/.
+
+
+
 ## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.59.0...vta-persona-v0.60.0) — 2026-12-06
 
 

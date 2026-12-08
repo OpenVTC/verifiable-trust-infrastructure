@@ -2,6 +2,721 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.99.0...vta-service-v0.100.0) — 2026-12-08
+
+
+### Added
+
+- **hcp**: Tell the person's Management Client keys of each removal event ([#3138](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3138))
+
+The VTA tells the person's Management Client keys and the target of each removal event (requested, held, resumed, cancelled, applied, lapsed) with hcp/management-client/removal-notice/0.1 (trustoverip/dtgwg-trust-tasks-tf#1512): best effort, a stable noticeId, TSP then DIDComm with the reconnect resend, re-queued by the sweep for 24 hours, settled only by the recipient's acknowledgement.
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+- **webauthn**: MDS off by default, blob_file mode, signing-chain CRL checks ([#3118](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3118))
+
+* feat(webauthn)!: FIDO MDS blob_file mode, CRL checks of the BLOB signing chain, enclave default off
+
+  FIDO metadata can now be used on hosts without egress, the BLOB's signing
+  chain is checked for revocation as MDS3 requires, and an enclave VTA no
+  longer tries to fetch by default.
+
+  MDS default and offline mode (vti-passkey, vta-service):
+
+  - `[webauthn.attestation.mds] enabled` is now optional. Unset, it is on,
+    except in an enclave VTA build (vta-service's `tee` feature, which
+    vta-enclave turns on), where it is off. An explicit setting always wins.
+    `AttestationTrustConfig::build_store_with_mds_default` takes the host's
+    default; `build_store` keeps it on. Breaking: `MdsConfig::enabled` is an
+    `Option<bool>` (`MdsConfig::enabled_or` reads it).
+  - `mds.blob_file`: read the BLOB from a file instead of fetching it. It is
+    verified exactly as a fetched BLOB (signature, root, signer name,
+    nextUpdate, serial floor), read up to `max_bytes`, and re-read every
+    `refresh_hours`. It is exclusive with fetching: `url` must stay at its
+    default, nothing is fetched (BLOB or CRLs), and the store's BLOB cache is
+    neither read nor written. A file that is missing, unreadable, too large
+    or does not verify is logged and recorded in the metadata status, and
+    attestation is recorded unverified (metadataUnavailable); it never fails
+    startup or a registration.
+  - `mds.crl_files` (with `blob_file` only): the chain's CRLs, DER or PEM,
+    re-read and verified like fetched ones. Without them, revocation is not
+    checked in file mode: a warning naming the chain's CRL URLs is logged once
+    and the BLOB is used.
+  - One INFO line at startup says whether metadata is on and its source (URL
+    or file); each BLOB loaded with a new serial logs its serial and
+    nextUpdate.
+
+  CRL checking of the MDS signing chain (vti-webauthn `rp::crl`, vti-passkey):
+
+  - Each certificate below the root (the signer and every intermediate) must
+    be covered by a CRL from its issuer: issuer name matched, `cRLSign`, the
+    signature verified with aws-lc-rs under the issuer's key (the certificate
+    algorithm allowlist), thisUpdate/nextUpdate current, no critical
+    extension but a covering issuing distribution point (delta, indirect and
+    reason-partitioned CRLs are not used). Parsing is x509-parser, capped at
+    4 MiB.
+  - CRLs are fetched from the certificates' http distribution points through
+    the hardened foreign-fetch client (public hosts only, guarded DNS,
+    redirects re-checked, 30 s timeout, size cap, the refresh backoff) and
+    kept in memory until their nextUpdate. The cached BLOB is checked at
+    startup too.
+  - A revoked certificate refuses the BLOB and drops the BLOB held. A status
+    that cannot be determined refuses the BLOB and keeps the one held until
+    its nextUpdate. Neither blocks startup or registration.
+  - New store hooks: `AttestationTrustStore::mds_signing_chain` and
+    `discard_blob`.
+
+  Root expiry guard: `vti-webauthn/tests/mds_root_expiry.rs` fails once the
+  embedded GlobalSign Root CA - R3 (notAfter 2029-03-18) is within 365 days of
+  expiry, saying what to replace.
+
+  The `fuzz_webauthn_rp` target gains mode 7 (CRL files, CRL verification and
+  the revocation walk) with a GlobalSign R3 CRL seed. No new dependencies; the
+  vti-passkey tests use rcgen, aws-lc-rs and base64, already in the workspace.
+
+- **vta**: Ask for passkey attestation when enrolling a verification method (enroll-challenge 0.2) ([#3106](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3106))
+
+The VTA verifies and records a passkey verification method's attestation
+  ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075)), but could not ask for one: enroll-challenge 0.1's response has no
+  conveyance member, so the wallet decided alone.
+
+  vta/passkey-vms/enroll-challenge/0.2 (extends 0.1; pinned in vti-specs-vta)
+  adds `attestation`, WebAuthn's AttestationConveyancePreference, to the
+  response. The VTA states `[webauthn.attestation] passkey_vm` there:
+  "direct" by default, "none" or "indirect" by configuration. It is what the
+  relying party's own options request, and a preference only:
+  finish_enrollment still verifies whatever statement comes back and enrols
+  one that is weaker than asked, or none ("allow, record verified").
+
+  0.1 is still served, superseded by 0.2 (a SUPERSEDED_TASKS row counts it
+  and names the successor at document level). Its response never carries
+  `attestation`: 0.1's schema is closed and its generated Response is
+  deny_unknown_fields, so an older wallet would refuse the member. An older
+  wallet keeps choosing its own conveyance and still enrols. The REST
+  challenge route always carries the member, and the auth portal and
+  examples/vta-auth-demo now pass it to navigator.credentials.create instead
+  of a hard-coded "none".
+
+- **webauthn**: Require passkey attestation per role ([#3105](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3105))
+
+* feat(webauthn): require passkey attestation per role
+
+  Operators can now require attested authenticators for specific passkey
+  roles. The VTC reads [webauthn.attestation.require] (admin, step_up,
+  member); the VTA reads [webauthn.require] (one key per ACL role). Levels
+  are any (default), attested, configured and certified, with a
+  configurable certification floor (L1 by default). Unknown levels fail
+  config load, and so does conveyance "none" beside a requirement; a role
+  with a requirement asks for direct conveyance automatically.
+
+  Enforcement fails closed: registration, console sign-in, step-up
+  (bound and passkey redeem), the install claim and member portal sign-in
+  refuse a credential that does not meet its role's requirement, with one
+  generic error naming only the requirement. Sign-in re-checks the stored
+  record's AAGUID against the MDS blob held now, so a model revoked or a
+  key compromised since registration stops qualifying. When no current
+  metadata is available, the stored verified record stands, so an MDS
+  outage cannot lock everyone out.
+
+  The VTC refuses to start when an admin requirement would leave no
+  administrator with a qualifying passkey, and otherwise warns with the
+  count and DIDs of administrators who lack one. Passkey listings show
+  whether each passkey meets its role's requirement. The reference doc
+  covers config, levels, lockout and recovery.
+
+- **hcp**: The one store holds VC Evidence (credential-backed) entries ([#3104](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3104))
+
+The one store now holds VC Evidence (credential-backed) HCP entries: a verified credential is stored as the memory item's value exactly as verified (within the 64 KiB memory cap), the sidecar head marks its form, and a read restores it byte-for-byte so the proof still verifies and the status re-check still applies. A vta/memory put over such an item is refused for everyone (only the issuer may revise an issuer-attested entry, HCP 4.2.6); a delete withdraws it. Migration, hard delete and narrowing cover credential entries. Decision 12 of hcp-memory-one-store.md is amended.
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+### Changed
+
+- **vta-service**: One SigningContext constructor; the PCS trustee reaches only its own state ([#3163](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3163))
+
+The gated signing oracle's context (keys, imported, internal, contexts,
+  acl, key engine, audit sink, caller) was built by hand from AppState in
+  six places. SigningStores::of reads those stores once, and
+  SigningContext::of(state, auth) is built from it, so the keyspace-reach
+  census now finds the oracle's stores in room_issuance.rs alone: 23
+  reaches by room, PCS and witness code are gone.
+
+  PersonaTicketSigner keeps a SigningContext instead of the whole
+  AppState, and for_member_in builds one from the persona stores and the
+  oracle's stores. The PCS trustee engine takes TrusteeDeps: the PCS
+  engine's share (PcsDeps), the persona stores, the oracle's stores and
+  the verification-method resolver (post-quantum design note, 5.8.3).
+
+- **vta-service**: The passkey requirement check reaches only its own state; the reach census sees broken lines ([#3162](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3162))
+
+passkey_vm_meets_requirement, approver_passkey_meets_requirement and
+  has_qualifying_passkey_vm took the whole AppState. They now take
+  PasskeyRequirementDeps: the ACL a subject's role is read from, the
+  enrolled passkey methods and their attestation records, the attestation
+  trust store and the [webauthn.require] settings, read once. The check
+  no longer sees the rest of the configuration, which holds the session
+  key (post-quantum design note, 5.8.3).
+
+  The keyspace-reach census searched for state.x_ks on one line, so a
+  field access rustfmt breaks across lines (state, then .x_ks on the next)
+  went uncounted. It now joins those before it searches, and lists the
+  eight reaches it had missed: routes/attestation.rs and
+  trust_tasks/room_list_delivery.rs reading keys_ks (the published DID log
+  and a key record's context; no key material), four calendar-side files
+  reading notifications_ks, passkey_requirement.rs reading passkey_vms_ks
+  and pcs_member.rs reading pcs_engine_ks. A self-test holds the fix.
+
+- **vta-service**: Audit checkpointing reaches only its own state (CheckpointDeps) ([#3161](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3161))
+
+The checkpoint loop held a whole AppState for the life of the service,
+  and the audit/verify report read the configuration. Both now take
+  CheckpointDeps: the audit log, its checkpoints, the resident key's
+  resolver and verification method, and the cadence read once. The loop
+  no longer keeps the configuration (which holds the session key) or any
+  other subsystem's records (post-quantum design note, 5.8.3).
+
+- **vta-service**: Presenting a vault credential reaches only its own state (PresentDeps) ([#3159](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3159))
+
+present_to_audience, presentable_as and present_least took the whole
+  AppState. They now take PresentDeps: the vault, the holder's key
+  records, the persona logs a did:webvh or did:webs holder's key is found
+  in, the contexts custody checks, the key engine, the audit sink and the
+  status list resolver. Nothing else of the service's state (post-quantum
+  design note, 5.8.3: each subsystem gets only its keyspaces).
+
+- **vta-service**: The witness engine reaches only its own state (WitnessDeps) ([#3156](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3156))
+
+The witness engine's operations took the whole AppState. They now take
+  WitnessDeps: the keys and the stores the signing oracle gates on, the
+  persona logs a party's key is found in, the vault, the witnessed-session
+  records, the key engine, the audit sink and the DID resolver. open is
+  handed the witness settings alone, so the engine never sees the
+  configuration, which holds the session key (post-quantum design note,
+  5.8.3: each subsystem gets only its keyspaces).
+
+  PersonaStores gains reborrow, so a deps struct can keep one and hand it
+  on without naming the persona keyspaces itself.
+
+- **vta-service**: The PCS engine reaches only its own state (PcsDeps) ([#3154](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3154))
+
+The PCS engine's operations took the whole AppState. They now take
+  PcsDeps: the PCS engine keyspace, the key records member keys are
+  allocated in, the contexts they derive under, the key engine and the
+  audit sink. Nothing else of the service's state, so a defect in the
+  engine cannot read sessions, the ACL or another subsystem's records
+  (post-quantum design note, 5.8.3: each subsystem gets only its
+  keyspaces).
+
+  Callers build PcsDeps::of(state) at the boundary. The member, voter and
+  trustee engines still hold AppState (they also sign through persona
+  tickets and read the ACL) and are a later slice.
+
+- **did-webs**: Sign key events through a custody-held signer ([#3146](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3146))
+
+An update, rotation or deletion of a did:webs re-derived its key through
+  key custody and then took the private bytes out of the `RecordKey` into
+  an `affinidi_keri_crypto::Signer`, so the derived key lived on in a
+  second holder for the length of the event.
+
+  `CustodyKeySigner` implements KERI's `KeySigner` over the `RecordKey`
+  itself: `RecordKey::sign_message` makes each signature and only the
+  signature leaves. The qb64 public key it declares is computed from the
+  derived key, not read from the record, as `Signer::verfer` did before.
+
+- **vta-vault**: Holder keys sign through custody, not as raw secrets ([#3145](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3145))
+
+Presenting a credential signed with the holder key extracted out of key
+  custody: an ed25519-dalek or p256 SigningKey for the SD-JWT kb-jwt, an
+  affinidi Secret for the Data Integrity consent receipt and presentation
+  proof, and raw SEC1 bytes for an mdoc DeviceAuth. The derived key lived
+  on, three times over, wherever those values went.
+
+  `HolderSigner` now holds the custody door's `RecordKey` and implements
+  the three libraries' signer traits (`JwtSigner`, the Data Integrity
+  `Signer`, mdoc's `CoseSigner`) over `RecordKey::sign_message`, so only a
+  signature leaves. `HolderKeys` and `MdocHolderKeys` carry that one
+  signer in place of `consent_secret` and `device_private`.
+
+  Breaking (vta-vault): `consent::create`, `consent::withdraw`,
+  `consent::holder_suite` and `present::present_di_vc` take
+  `&dyn affinidi_data_integrity::signer::Signer` instead of `&Secret`. A
+  `&Secret` still coerces at the call site.
+
+- **vta-keys**: The signing oracle signs inside key custody ([#3141](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3141))
+
+Slice 8 of the key engine (post-quantum design note, section 5.8.1:
+  signing in the engine). The signing oracle, sign_payload_bytes, used to
+  build signing secrets itself. It took an imported key's bytes from the
+  engine, and a derived key's Ed25519 seed or P-256 scalar from its
+  RecordKey. Both now sign where the key lives:
+
+  - RecordKey::sign_message signs with the record's key, EdDSA or ES256
+    as its key type says, and refuses any other type.
+  - KeyEngine::sign_with_imported unwraps an imported key and signs with
+    it, zeroizing the secret before it returns.
+
+  The oracle keeps every gate, its compatibility check between algorithm
+  and key type, and its audit row. Only the signature comes back to it.
+
+  Still to move: holder_keys (SD-JWT and mdoc), did:webs and did:webvh,
+  and the VTA's own secrets resolver. Each builds a signer object that a
+  foreign library requires, so each needs that library's signer trait
+  backed by the engine.
+
+  New test: a_record_key_signs_with_its_own_key_and_type.
+
+- **vta-service**: AppState holds the key engine, not the seed store ([#3140](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3140))
+
+Slice 7 of the key engine (post-quantum design note, section 5.8.1, census
+  target: AppState holds Arc<KeyEngine>, not seed_store). The seed store is
+  now reachable only through the engine, and the only accessor is
+  KeyEngine::instance_seed_store. It serves seed rotation, a backup's
+  sealed seed and a restore's seed adoption. Each of those is gated on
+  instance authority and listed in the key-custody census, which now
+  matches the accessor by name.
+
+  Breaking changes to vta-service's public structs:
+
+  - AppState and VtaState no longer have seed_store.
+  - ProvisionIntegrationDeps, ServiceOpDeps and did_webs::WebsDeps lose
+    seed_store. They already carried key_engine, and the seed store was
+    only passed along, never used.
+  - The persona test fixtures take &KeyEngine in place of a seed store.
+
+- **vta-external**: Sealed secrets open through the key engine ([#3131](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3131))
+
+Slice 4 of the key engine (post-quantum design note, section 5.8.1). Three
+  subsystems loaded the seed themselves only to wrap and unwrap secrets
+  under the imported-secret KEK. Each now asks the engine, which never hands
+  out the seed. Those subsystems are the PCS engine state, the calendar
+  connectors' OAuth tokens and CalDAV passwords, and external accounts'
+  secrets.
+
+  - KeyEngine gains imported_secret_under and store_imported_secret_under.
+    Both are pinned to a named seed generation, so a secret still opens
+    under the generation that sealed it after a seed rotation.
+  - vta_external::store::{store_secret, load_secret} take &KeyEngine in place
+    of &dyn SeedStore. This is a breaking change to a published crate.
+
+  The key custody census loses its entries for vta-external/src/store.rs,
+  operations/calendar_connectors/mod.rs and operations/pcs.rs.
+
+- **vta-keys**: Did:webvh update and rotation derive through the key engine ([#3129](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3129))
+
+Slice 3 of the key engine (post-quantum design note, section 5.8.1). The
+  did:webvh update path held the seed store and derived keys itself: four raw
+  seed accesses in update/keys.rs and two in update/rotate.rs. They now go
+  through the engine and the custody doors.
+
+  - Public keys for new update keys and rotated methods come from
+    KeyEngine::public_key_at, which returns only the public key.
+  - Secrets for signing an update come from a new custody door,
+    derive_secret_in_base. It derives a key recorded outside the key store
+    only when its path lies strictly within the DID's context base and
+    outside the instance-secret root (m/26'/10'). A refusal is logged with
+    security_alert and returned as Forbidden. Before this, a stored handle
+    naming any path was derived without a check.
+  - WebvhDeps carries key_engine in place of seed_store. This is a breaking
+    change to that struct and to passkey_vm_cleanup's signature.
+
+  The key custody census drops the six update-path entries. custody.rs
+  grows by one for the new door.
+
+- **vta-keys**: Mint fresh keys through the key engine ([#3117](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3117))
+
+The key engine now mints. Fresh keys at paths allocated under a base the
+  caller has already authorized come back from the engine; the seed they
+  were derived from never leaves vta-keys. The engine operations are
+  `entity_keys`, `entity_keys_with_preference`, `additional_signing_key`,
+  `pre_rotation_keys`, `sealed_transfer_key`, `did_key` and `public_key_at`.
+  `store_imported_secret` wraps an imported key under the seed KEK.
+
+  Moved behind the engine:
+  - `keys/create` (`public_key_at`) and `keys/import` (`store_imported_secret`)
+  - provision-integration's did:key mint
+  - did:webs create, update and rotation keys
+  - did:webvh create: entity, slot, sealed-transfer and pre-rotation keys
+
+  `CreateDidWebvhDeps` loses its `seed_store` field, so creation cannot
+  reach the raw seed.
+
+  Which base or path a caller may mint under is still the operation's
+  question, asked before it calls the engine (the context ACL,
+  `authorize_explicit_key_path`).
+
+- **vta-keys**: Custody doors derive through a key engine ([#3109](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3109))
+
+The custody doors in `vta_keys::custody` now take a `KeyEngine` instead of
+  a `&dyn SeedStore`. The engine owns the node's seed store and loads the
+  seed only for a door in vta-keys (`KeyEngine::load_seed` is crate-private),
+  so code handed an engine reaches keys only through the doors. This is the
+  first slice of the key engine.
+
+  - `AppState` (and the DIDComm `VtaState`) carry `key_engine: Arc<KeyEngine>`;
+    every custody call site passes it.
+  - New door `derive_delegated_identity_key`: `operations::key_custody`
+    no longer loads the seed itself.
+  - `KeyEngine::imported_secret` unwraps one named imported key under the
+    seed KEK, so key export, the signing oracle and did:webvh key loading no
+    longer load the raw seed.
+  - The deps bundles that reach a door (`CreateDidWebvhDeps`, `WebsDeps`,
+    `ServiceOpDeps`, `ProvisionIntegrationDeps`, `ExportDeps`,
+    `SigningContext`) carry the engine.
+
+
+
+### Documentation
+
+- **hcp**: Bring the HCP plan, task list and design note up to date ([#3108](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3108))
+
+Brings hcp-plan.md, hcp-tasks.md, hcp.md and feature-flags.md up to date with what is on main (C9, the Management Client and its keys, one-scan, context sources, the one store and its migration, VC Evidence and the status re-check, vta-hcp-client, the TSP and stack fixes), with every undecided item still marked open; and corrects the served count and import's evidence rule.
+
+
+
+### Fixed
+
+- **acl**: Create paths write an ACL entry only while the DID has none ([#3160](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3160))
+
+* fix(acl): create paths write an ACL entry only while the DID has none
+
+  The online `acl/create` and `acl/grant` paths already create through
+  `create_acl_entry_if_absent`, but the offline and setup create paths
+  checked for an existing entry (or did not check) and then wrote with the
+  unconditional `store_acl_entry`. A writer landing between the check and
+  the write had its entry silently replaced, losing its role, contexts and
+  room list.
+
+  Every create path now writes through `create_acl_entry_if_absent`, one
+  conditional store batch, and refuses with nothing written when an entry
+  exists at write time:
+
+  - `vta acl create`, `vta create-did-key/-peer/-webvh --admin`,
+    `vta bootstrap-admin`, `vta context create --admin-did`, setup's
+    initial admin and staff seeds: refused with an "already exists" error.
+  - `vta context reprovision`: an entry that appeared meanwhile is kept, as
+    one that existed before the check is.
+  - `vta import-did`: an operator-confirmed overwrite replaces only the
+    entry that was shown (`replace_acl_entry_if_unchanged`); a create only
+    while still absent.
+  - provision-integration treats a create `Conflict` as a reuse only when
+    the admin row actually exists.
+
+  Adds concurrent create-vs-create and create-vs-update tests for one DID.
+
+- **vta-external**: A restored account reports its secret unset ([#3152](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3152))
+
+* fix(vta-external): a restored account reports its secret unset
+
+  External-account secrets are excluded from backups, but the account
+  record kept the secret's fingerprint and setAt, so `external get`
+  showed a secret the VTA no longer held while `probe` reported it unset.
+
+  The restore boot now forgets the secret on each restored account whose
+  secret is not stored and sets providerSetupRequired, as
+  docs/02-vta/external-accounts.md describes.
+
+- **rooms**: The room list also bounds room-owner issuance ([#3157](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3157))
+
+An ACL entry's room list (ext["org.openvtc.rooms"], with per-room end
+  times) gated present, act, seal with signAsPrincipal, the member tasks,
+  the keys list and watches, but not the rooms/owner/* tasks. A
+  room-scoped entry holding CredentialWrite and a nameable room key could
+  invite to, admit to, grant authority in or register a room outside its
+  list, or past its end time.
+
+  Every rooms/owner/* task now checks the room it names through
+  room_owner::require_owner_room_scope (room_member::require_room_in_scope,
+  read from the stored entry, time-aware) right after parsing and before a
+  key is named or used, a host is contacted or anything is stored:
+  invite, issue-membership, issue-authority 0.2/0.3, register 0.2/0.3,
+  anchor, group/create, group/add, group/remove, group/renew and revoke.
+  The refusal is permissionDenied, as for the other gated tasks; a store
+  error refuses. An entry with no list is unchanged. No owner task mints a
+  room's identity, so register is gated by the room it names.
+
+- **rooms**: Name why a host did not answer; a tier the VTA could not read is unavailable ([#3139](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3139))
+
+A community's VTA that could not reach its own VTC refused every member
+  removal as `vtc/rooms/community/members/remove:keyHolderRefused`, saying
+  only "error sending request for url (...)". Two defects:
+
+  - `vta-service` `outbound::send_rest_to` built its error from
+    `reqwest::Error`'s `Display`, which drops the cause in the source chain
+    (DNS failure, refused or reset connection, timeout, the guarded resolver
+    refusing a non-public address). Nothing logged it, so neither the
+    operator nor the VTA's log could say why. The refusal now names the class
+    (`vta_sdk::http::describe_send_failure`, read from types the SDK can
+    inspect, never peer text) with a correlation id, and the full chain is
+    logged under that id.
+  - `vtc-service` mapped `rooms/owner/revoke:tierUnknown`, which the
+    specification declares retryable and which means the VTA could not read
+    the room's tier from its host (this community), to `keyHolderRefused`, so
+    the console's hint sent an administrator to the VTC's ACL entry for a
+    transport fault. It is now `keyHolderUnavailable`, as `hostUnreachable`
+    already is.
+
+- **did-webvh**: Ask the host its head before excusing a stale caller (VTI-B078) ([#3151](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3151))
+
+An update pinned to an older versionId is excused when the local
+  confirmed-published marker still names that version: the later publish
+  never landed, and refusing would wedge the DID. But the marker is written
+  after the publish, so a publish that landed with its marker write lost
+  looks the same locally, and a caller the host has moved past was let
+  through, losing an update.
+
+  Only the host can tell the two apart. On that excused path, and only
+  there, the update now reads the head the host serves (`did/info/0.1`'s
+  `logSummary.latestVersionId`, from its stored log, no resolver cache):
+
+  - at or before the caller's version, or no log: proceed, as before;
+  - a later version of our chain: the caller is stale; refuse, and heal
+    the marker to the host's head (Execute only);
+  - a version our chain does not hold: refuse as a divergence.
+
+  A host that cannot answer refuses the update (a retryable publish
+  error) rather than excusing it. The stub hosting service answers
+  `did/info` with the version last published to each slot.
+
+- **acl**: Read-modify-write of an ACL entry is conditional ([#3144](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3144))
+
+* fix(acl): read-modify-write of an ACL entry is conditional
+
+  Every writer that read an ACL entry, changed it and stored it back did so
+  with an unconditional store. A device heartbeat (or register, disable,
+  wipe, set-wake) that read the entry just before an administrator narrowed
+  it - a room end time, a leaf-lifetime cap, a scope change, an expiry -
+  wrote the older entry back, and the narrowing was silently lost after the
+  administrator had been told it succeeded.
+
+  vti-common gains a compare-and-set on the bytes read:
+  replace_acl_entry_if_unchanged, delete_acl_entry_if_unchanged and
+  modify_acl_entry, which re-reads and re-applies the caller's change up to
+  ACL_ENTRY_WRITE_ATTEMPTS times and returns Conflict, with nothing written,
+  when every attempt loses. The existing update_acl_entry_versioned was not
+  enough: it compares the version, and most writers do not move it.
+
+- **audit**: No signature leaves without its audit row ([#3120](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3120))
+- **audit**: Log what each retention sweep removes ([#3113](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3113))
+
+The VTA's audit retention sweep ran every session_cleanup_interval and
+  threw away the count it returned: success was silent and a failure was a
+  bare "audit cleanup error". An operator asking whether pruning works had
+  to run pnm audit verify and read the watermark line. On the VTA Farm a
+  storage incident raised exactly that question.
+
+- **hcp**: Only the Management Client deletes a context holding HCP entries ([#3127](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3127))
+
+With the hcp feature, a context holding HCP entries is deleted only by a key on the Management Client list in effect; anyone else is refused permissionDenied before anything is removed.
+
+- **hcp**: Gate vta/memory withdrawals; admit the agent's entries/create under a write grant ([#3125](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3125))
+
+A vta/memory delete withdraws an HCP entry only for a key on the Management Client list in effect or the entry's creator (a Context Client or vta/memory writer); hcp/entries/create is admitted for an agent under a write grant.
+
+- **hcp**: Hold Management Client removals under config; notListed under none ([#3119](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3119))
+
+Hold Management Client removals while [hcp] management_client names it, with a fresh delay once it no longer does; answer notListed for remove, primary and cancelRemoval where no list is in effect (trustoverip/dtgwg-trust-tasks-tf#1511).
+
+- **rooms**: A delegate may write a room's profile as its own member identity ([#3112](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3112))
+
+* fix(rooms): a delegate may write a room's profile as its own member identity
+
+  The delegate gate on the rooms custody tasks is now decided for the member
+  the request acts as, once resolved. A caller whose authenticated DID is that
+  member is nobody's delegate and is admitted whatever its ACL role or declared
+  kind; acting as any other member stays refused. This unblocks a VTC, which
+  writes community room profiles at its VTA as its own DID on an initiator
+  entry and was refused on every attempt.
+
+  Applied to rooms/keys/profile/write, act (a delegate must name itself as
+  issuer), seal signAsPrincipal (author), chain and watch (including the
+  standing re-check for armed watches). Specs: profile/write 0.1 Authorization,
+  act 0.12 item 3, seal 0.3 items 2, watch 0.2 item 1, chain 0.3.
+
+- **health**: Fail /livez once the store is poisoned ([#3101](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3101))
+
+fjall poisons a database when a flush, a journal write or a background
+  worker fails, and from then on refuses every write until the database is
+  reopened. Its own guidance (fjall::Error::Poisoned) is to let the
+  application crash and recover. /livez checked nothing but the HTTP
+  server, on the reasoning that a restart cures no storage trouble, so a
+  poisoned VTA stayed up, unready and refusing every write, until someone
+  restarted it: on the VTA Farm on 6 Dec 2026 that was 100 minutes, with
+  the readiness probe failing every 2 seconds and every sweeper, the audit
+  checkpoint and shutdown's persist failing alongside it. The restart
+  cleared it.
+
+  ReadinessProbe now records when its store check fails with Poisoned, and
+  ReadinessProbe::liveness answers 503 {"status":"storePoisoned"} from then
+  on. It runs the same cached check as readiness, so a deployment probing
+  only liveness still learns of it. Every other failure (a missing data
+  directory, a slow disk, a timed-out check, the mediator) leaves the
+  process live, as before: a restart cures none of them. The VTA and VTC
+  route /livez to it; vti_common::health::livez stays for a service with
+  no store.
+
+  The local store probe now flushes the journal before checking the data
+  directory, so a store that is both poisoned and missing its directory is
+  recognised as poisoned rather than masked by the directory check.
+
+  A test poisons a real fjall database (a flush into a removed tables
+  directory) and checks liveness fails.
+
+
+
+### Security
+
+- **vta-service**: Vault entries sign in custody ([#3169](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3169))
+
+vault/proxy-login's SIOP id_token decoded the entry's key into an
+  ed25519-dalek SigningKey, and vault/sign-trust-task's envelope proof
+  loaded it as a Secret. Both now sign through one loader,
+  load_entry_signer: the key-custody rule-7 scope check first (an entry
+  cannot name another tenant's key or the VTA's own), then
+  get_key_signer_internal, whose signer signs and never reads the key
+  out. The audit rows are unchanged (internal:vault-proxy-login,
+  internal:vault-sign-trust-task and key.internal_use).
+
+  build_siop_id_token takes a Data Integrity Signer and is async; it
+  refuses a key that is not Ed25519, since its header says EdDSA.
+
+- **vta-service**: The sealed-transfer producer assertion is signed in custody ([#3168](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3168))
+
+The DidSigned producer assertion on a provisioning bundle loaded the
+  VTA's sealed-transfer key as a Secret, decoded its seed into an
+  ed25519-dalek SigningKey and signed with a literal domain tag. It now
+  signs through InternalKeySigner (get_key_signer_internal: the same
+  record checks and key.internal_use row, the key never read out) over
+  the SDK's DID_SIGNED_DOMAIN_TAG. The signed bytes and the
+  verificationMethod (the key's record id) are unchanged, so the assertion
+  is identical on the wire.
+
+  A new test verifies the custody-signed assertion end to end against the
+  key's public half and holds that it binds the bundle id; nothing
+  verified the signature before. load_vta_key_as_secret had no callers
+  left and is removed.
+
+- **vta-service**: The VTA issues credentials with its key held in custody ([#3166](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3166))
+
+Credential issuance (credentials/issue) and the VtaAuthorization
+  credential provision-integration issues loaded the VTA's signing key as
+  a Secret through get_key_secret_internal, so the private key sat in a
+  Secret for the length of the signature. They now sign through
+  InternalKeySigner, a Data Integrity Signer from get_key_signer_internal:
+  the same record checks (active, never an internal key), the same custody
+  door for a derived key and the same key.internal_use row, but the
+  private key stays in custody (RecordKey::sign_message, or the key engine
+  for an imported key) and only the signature leaves.
+
+  vta-sdk gains issue_vta_authorization_credential_with_signer, taking any
+  Data Integrity Signer; issue_vta_authorization_credential delegates to
+  it, unchanged for callers.
+
+  The reply and checkpoint signing keys still come from the messaging
+  secrets resolver, and the sealed-transfer producer assertion still loads
+  a Secret; those are separate changes (post-quantum design note, 5.8.1).
+
+- **vta-service**: Offline key commands derive through the key engine and custody ([#3134](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3134))
+
+Slice 6 of the key engine (post-quantum design note, section 5.8.1).
+  Several offline operator commands still loaded the seed and derived keys
+  themselves. They now go through the engine and key custody's record door,
+  the same as the service:
+
+  - `vta create-did-key` and `vta did-webvh create`
+  - `vta keys secrets`
+  - `vta auth sign-challenge` and `vta export-admin`
+
+- **vta-service**: The VTA's own identity keys load through key custody ([#3133](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3133))
+
+Slice 5 of the key engine (post-quantum design note, section 5.8.1). Two
+  places derived the VTA's own signing and key-agreement keys from the raw
+  seed: boot (init_auth) and the offline `vta status` trust-ping. Both now
+  go through key custody's record door: authorize_record_derivation, then
+  load through the engine.
+
+  - Boot uses key_custody::derive_record_key. A record whose path is outside
+    its context's base, is not a derived key, or lies in the instance-secret
+    root is refused. The refusal is audited as key.custody_violation and
+    logged with security_alert, and auth stays down, instead of the VTA
+    serving that key as its own. Before this, boot derived whatever path the
+    record named.
+  - Each key is derived under the seed generation its own record names.
+    Before this, boot derived the key-agreement key under the signing
+    record's generation. `vta status` used the active seed for both, which
+    is wrong after a seed rotation.
+  - The audit sink and the key engine are now built before init_auth.
+    AppState takes the same engine.
+
+  The key custody census loses its entries for server.rs and status.rs.
+  New test: boot_refuses_an_own_identity_key_outside_its_context_base.
+
+- **hcp**: Cap the live entries one Context Client creates per context ([#3132](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3132))
+
+A Context Client may hold at most [hcp] max_entries_per_client live HCP entries it created in one context (default 10000); a create past it is refused unavailable with retryAfter, counted under the one namespace lock.
+
+- Close open low findings, slice 2 (SEC-4254) ([#3122](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3122))
+- Close open low findings, slice 1 (SEC-4254) ([#3126](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3126))
+- Close open low findings, slice 4 (SEC-4254) ([#3123](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3123))
+
+Fixed with tests:
+  - VTI-B166: authz-context guard strips cfg(test) items by brace matching
+    instead of truncating at the first marker; fixture tests run in CI.
+  - VTI-B168: a live memory record without key/value/version is a decode
+    error, not silently dropped (wipe could report a context empty).
+  - VTI-B170/B172: pushes to several profiles share one binding scan.
+  - VTI-B180: step-up approve-response authorizes the signer against a
+    peeked pending step-up before consuming it.
+  - VTI-B196: did:peer invitation keys must be assertionMethod Ed25519.
+
+  Rejected with reasons in the PR: B167, B175, B181, B185, B188, B189,
+  B190, B192, B194, B200.
+
+  Also removes a committed .pyc and ignores __pycache__/.
+
+- Close open low findings, slice 3 (SEC-4254) ([#3121](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3121))
+
+* security: close open low findings, slice 3 (SEC-4254)
+
+  Fix VTI-B093 (caught-host gate is now a read allowlist), B096 (durable
+  audit row for passkey login), B101 (per-approver NoRoute warn throttle),
+  B121 (retry invite revoke, report a live old invite), B122 (npm installs
+  with --ignore-scripts), B135 (amortised limiter sweep), B153 (length bound
+  before multibase decode), B165 (shell-quote pasteable command values).
+
+  B107, B109, B115, B123, B133, B137, B138, B148, B150, B161 and B162 are
+  rejected with reasons in the PR description.
+
+
+
 ## [0.99.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.98.0...vta-service-v0.99.0) — 2026-12-06
 
 

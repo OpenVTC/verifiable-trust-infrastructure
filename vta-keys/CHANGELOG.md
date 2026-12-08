@@ -2,6 +2,134 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.60.0...vta-keys-v0.61.0) — 2026-12-08
+
+
+### Changed
+
+- **vta-keys**: The signing oracle signs inside key custody ([#3141](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3141))
+
+Slice 8 of the key engine (post-quantum design note, section 5.8.1:
+  signing in the engine). The signing oracle, sign_payload_bytes, used to
+  build signing secrets itself. It took an imported key's bytes from the
+  engine, and a derived key's Ed25519 seed or P-256 scalar from its
+  RecordKey. Both now sign where the key lives:
+
+  - RecordKey::sign_message signs with the record's key, EdDSA or ES256
+    as its key type says, and refuses any other type.
+  - KeyEngine::sign_with_imported unwraps an imported key and signs with
+    it, zeroizing the secret before it returns.
+
+  The oracle keeps every gate, its compatibility check between algorithm
+  and key type, and its audit row. Only the signature comes back to it.
+
+  Still to move: holder_keys (SD-JWT and mdoc), did:webs and did:webvh,
+  and the VTA's own secrets resolver. Each builds a signer object that a
+  foreign library requires, so each needs that library's signer trait
+  backed by the engine.
+
+  New test: a_record_key_signs_with_its_own_key_and_type.
+
+- **vta-service**: AppState holds the key engine, not the seed store ([#3140](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3140))
+
+Slice 7 of the key engine (post-quantum design note, section 5.8.1, census
+  target: AppState holds Arc<KeyEngine>, not seed_store). The seed store is
+  now reachable only through the engine, and the only accessor is
+  KeyEngine::instance_seed_store. It serves seed rotation, a backup's
+  sealed seed and a restore's seed adoption. Each of those is gated on
+  instance authority and listed in the key-custody census, which now
+  matches the accessor by name.
+
+  Breaking changes to vta-service's public structs:
+
+  - AppState and VtaState no longer have seed_store.
+  - ProvisionIntegrationDeps, ServiceOpDeps and did_webs::WebsDeps lose
+    seed_store. They already carried key_engine, and the seed store was
+    only passed along, never used.
+  - The persona test fixtures take &KeyEngine in place of a seed store.
+
+- **vta-external**: Sealed secrets open through the key engine ([#3131](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3131))
+
+Slice 4 of the key engine (post-quantum design note, section 5.8.1). Three
+  subsystems loaded the seed themselves only to wrap and unwrap secrets
+  under the imported-secret KEK. Each now asks the engine, which never hands
+  out the seed. Those subsystems are the PCS engine state, the calendar
+  connectors' OAuth tokens and CalDAV passwords, and external accounts'
+  secrets.
+
+  - KeyEngine gains imported_secret_under and store_imported_secret_under.
+    Both are pinned to a named seed generation, so a secret still opens
+    under the generation that sealed it after a seed rotation.
+  - vta_external::store::{store_secret, load_secret} take &KeyEngine in place
+    of &dyn SeedStore. This is a breaking change to a published crate.
+
+  The key custody census loses its entries for vta-external/src/store.rs,
+  operations/calendar_connectors/mod.rs and operations/pcs.rs.
+
+- **vta-keys**: Did:webvh update and rotation derive through the key engine ([#3129](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3129))
+
+Slice 3 of the key engine (post-quantum design note, section 5.8.1). The
+  did:webvh update path held the seed store and derived keys itself: four raw
+  seed accesses in update/keys.rs and two in update/rotate.rs. They now go
+  through the engine and the custody doors.
+
+  - Public keys for new update keys and rotated methods come from
+    KeyEngine::public_key_at, which returns only the public key.
+  - Secrets for signing an update come from a new custody door,
+    derive_secret_in_base. It derives a key recorded outside the key store
+    only when its path lies strictly within the DID's context base and
+    outside the instance-secret root (m/26'/10'). A refusal is logged with
+    security_alert and returned as Forbidden. Before this, a stored handle
+    naming any path was derived without a check.
+  - WebvhDeps carries key_engine in place of seed_store. This is a breaking
+    change to that struct and to passkey_vm_cleanup's signature.
+
+  The key custody census drops the six update-path entries. custody.rs
+  grows by one for the new door.
+
+- **vta-keys**: Mint fresh keys through the key engine ([#3117](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3117))
+
+The key engine now mints. Fresh keys at paths allocated under a base the
+  caller has already authorized come back from the engine; the seed they
+  were derived from never leaves vta-keys. The engine operations are
+  `entity_keys`, `entity_keys_with_preference`, `additional_signing_key`,
+  `pre_rotation_keys`, `sealed_transfer_key`, `did_key` and `public_key_at`.
+  `store_imported_secret` wraps an imported key under the seed KEK.
+
+  Moved behind the engine:
+  - `keys/create` (`public_key_at`) and `keys/import` (`store_imported_secret`)
+  - provision-integration's did:key mint
+  - did:webs create, update and rotation keys
+  - did:webvh create: entity, slot, sealed-transfer and pre-rotation keys
+
+  `CreateDidWebvhDeps` loses its `seed_store` field, so creation cannot
+  reach the raw seed.
+
+  Which base or path a caller may mint under is still the operation's
+  question, asked before it calls the engine (the context ACL,
+  `authorize_explicit_key_path`).
+
+- **vta-keys**: Custody doors derive through a key engine ([#3109](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3109))
+
+The custody doors in `vta_keys::custody` now take a `KeyEngine` instead of
+  a `&dyn SeedStore`. The engine owns the node's seed store and loads the
+  seed only for a door in vta-keys (`KeyEngine::load_seed` is crate-private),
+  so code handed an engine reaches keys only through the doors. This is the
+  first slice of the key engine.
+
+  - `AppState` (and the DIDComm `VtaState`) carry `key_engine: Arc<KeyEngine>`;
+    every custody call site passes it.
+  - New door `derive_delegated_identity_key`: `operations::key_custody`
+    no longer loads the seed itself.
+  - `KeyEngine::imported_secret` unwraps one named imported key under the
+    seed KEK, so key export, the signing oracle and did:webvh key loading no
+    longer load the raw seed.
+  - The deps bundles that reach a door (`CreateDidWebvhDeps`, `WebsDeps`,
+    `ServiceOpDeps`, `ProvisionIntegrationDeps`, `ExportDeps`,
+    `SigningContext`) carry the engine.
+
+
+
 ## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.59.0...vta-keys-v0.60.0) — 2026-12-06
 
 
