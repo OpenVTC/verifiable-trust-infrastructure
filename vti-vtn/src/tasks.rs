@@ -134,6 +134,21 @@ pub async fn read_answer<R: DeserializeOwned>(
         .map_err(|e| ClientError::Unexpected(format!("{expected}: {e}")))
 }
 
+/// Read an answer under [`crate::client::MAX_FETCHED_BODY`], then [`read_answer`].
+async fn read_capped_answer<R: DeserializeOwned>(
+    res: std::result::Result<reqwest::Response, reqwest::Error>,
+    request: &Value,
+    network_did: &str,
+    resolver: &dyn KeyResolver,
+) -> Result<R> {
+    let res = res.map_err(|e| ClientError::Transport(e.to_string()))?;
+    let status = res.status().as_u16();
+    let body = vta_sdk::http::read_body_capped(res, crate::client::MAX_FETCHED_BODY)
+        .await
+        .map_err(|e| ClientError::Transport(e.to_string()))?;
+    read_answer(status, &body, request, network_did, resolver).await
+}
+
 /// `answer` carries `network_did`'s `authentication` proof, and it verifies.
 async fn verify_answer(
     answer: &Value,
@@ -180,11 +195,22 @@ impl VtnClient {
         request: &Value,
         network_did: &str,
     ) -> Result<R> {
-        self.send_request_to(&self.task_url(), request, network_did)
-            .await
+        // This client's own network, named by whoever configured it: its own HTTP client.
+        let resolver = self.answer_resolver()?;
+        let res = self.http().post(self.task_url()).json(request).send().await;
+        read_capped_answer(res, request, network_did, resolver).await
     }
 
-    /// [`Self::send_request`] to another network's Trust Task URL: a relay onward.
+    /// [`Self::send_request`] to another network's Trust Task URL: a relay onward, or a
+    /// broadcast to a registered group's endpoint.
+    ///
+    /// `url` is named by a party, not by whoever configured this client (a group's
+    /// registered endpoint), so it is treated as an attacker's, as [`VtnClient::get_url`]
+    /// treats a status-list URL (VTN-M1): vetted by [`vta_sdk::http::guard_peer_endpoint`]
+    /// (public `https` only, unless [`VtnClient::allow_private_endpoints`]) and sent through
+    /// the hardened foreign-fetch client under the same policy: no redirects, no proxy,
+    /// every resolved address vetted at connect time, bounded timeouts. The answer is read
+    /// under [`crate::client::MAX_FETCHED_BODY`]. Nothing is sent to a refused URL.
     pub async fn send_request_to<R: DeserializeOwned>(
         &self,
         url: &str,
@@ -193,19 +219,15 @@ impl VtnClient {
     ) -> Result<R> {
         // Checked before sending: a task whose answer cannot be verified is not sent at all.
         let resolver = self.answer_resolver()?;
-        let res = self
-            .http()
+        let policy = self.foreign_policy();
+        vta_sdk::http::guard_peer_endpoint(url, policy)
+            .map_err(|e| ClientError::Unexpected(format!("refusing to send to {url}: {e}")))?;
+        let res = vta_sdk::http::foreign_fetch_client_for(policy)
             .post(url)
             .json(request)
             .send()
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
-        let status = res.status().as_u16();
-        let body = res
-            .bytes()
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
-        read_answer(status, &body, request, network_did, resolver).await
+            .await;
+        read_capped_answer(res, request, network_did, resolver).await
     }
 
     /// This network's Trust Task URL.
@@ -410,5 +432,114 @@ mod tests {
         let me = Identity::generate();
         let sent = client.task(&me, "did:example:network", &payload()).await;
         assert!(matches!(sent, Err(ClientError::Unverified(_))), "{sent:?}");
+    }
+
+    /// A loopback HTTP server answering every request with `response`; returns its URL and
+    /// the request lines it saw.
+    async fn listen(response: String) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                log.lock()
+                    .unwrap()
+                    .push(head.lines().next().unwrap_or_default().to_string());
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (url, seen)
+    }
+
+    fn delivering_client(allow_private: bool) -> VtnClient {
+        VtnClient::new("")
+            .allow_private_endpoints(allow_private)
+            .verifying(std::sync::Arc::new(crate::verify::LocalDidKeyResolver))
+    }
+
+    /// VTN-M1: a group's registered endpoint is a party's URL. By default only a public
+    /// `https` host is posted to, never loopback, a private network, a metadata address or
+    /// plain `http`, and nothing is sent to one refused.
+    #[tokio::test]
+    async fn send_request_to_refuses_non_public_endpoints_by_default() {
+        let (served, seen) = listen("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".into()).await;
+        let client = delivering_client(false);
+        for url in [
+            format!("{served}{TRUST_TASKS_PATH}"),
+            "http://example.com/v1/trust-tasks".into(),
+            "https://127.0.0.1/v1/trust-tasks".into(),
+            "https://10.0.0.1/v1/trust-tasks".into(),
+            "https://169.254.169.254/latest/meta-data".into(),
+            "https://user:pw@example.com/v1/trust-tasks".into(),
+        ] {
+            let sent = client
+                .send_request_to::<Value>(&url, &request(), "did:example:network")
+                .await;
+            assert!(
+                matches!(&sent, Err(ClientError::Unexpected(m)) if m.contains("refusing to send")),
+                "{url}: {sent:?}"
+            );
+            let posted = client.post_url(&url, &request()).await;
+            assert!(
+                matches!(&posted, Err(ClientError::Unexpected(m)) if m.contains("refusing to send")),
+                "{url}: {posted:?}"
+            );
+        }
+        // Even with private endpoints allowed, the metadata address is not.
+        let sent = delivering_client(true)
+            .send_request_to::<Value>(
+                "https://169.254.169.254/latest/meta-data",
+                &request(),
+                "did:example:network",
+            )
+            .await;
+        assert!(matches!(&sent, Err(ClientError::Unexpected(m)) if m.contains("refusing")));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "{:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// VTN-M1: a delivery is not redirected. An endpoint answering `307` (which would
+    /// re-POST the body) or `302` to another host gets no second request sent anywhere.
+    #[tokio::test]
+    async fn send_request_to_does_not_follow_redirects() {
+        let (target, target_seen) =
+            listen("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}".into()).await;
+        for code in ["307 Temporary Redirect", "302 Found"] {
+            let (endpoint, endpoint_seen) = listen(format!(
+                "HTTP/1.1 {code}\r\nlocation: {target}/internal\r\ncontent-length: 0\r\n\r\n"
+            ))
+            .await;
+            let client = delivering_client(true);
+            let sent = client
+                .send_request_to::<Value>(
+                    &format!("{endpoint}{TRUST_TASKS_PATH}"),
+                    &request(),
+                    "did:example:network",
+                )
+                .await;
+            assert!(sent.is_err(), "{code}: {sent:?}");
+            let posted = client
+                .post_url(&format!("{endpoint}/relay"), &request())
+                .await;
+            assert!(
+                matches!(&posted, Err(ClientError::Http { status, .. }) if (300..400).contains(status)),
+                "{code}: {posted:?}"
+            );
+            assert_eq!(endpoint_seen.lock().unwrap().len(), 2, "{code}");
+        }
+        assert!(
+            target_seen.lock().unwrap().is_empty(),
+            "redirect followed: {:?}",
+            target_seen.lock().unwrap()
+        );
     }
 }
