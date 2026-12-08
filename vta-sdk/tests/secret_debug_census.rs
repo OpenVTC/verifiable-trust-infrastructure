@@ -212,6 +212,9 @@ const NOT_SECRET_EXACT: &[&str] = &[
     // `keyOwner` on a `keys/*/0.2` request: the DID of the owner whose
     // namespace a key name resolves in (VTI-B084). A DID, not key material.
     "key_owner",
+    // The VTC's record of the DID that owns the VTA key its OpenID4VP
+    // verifier signs with (VTI-B084). A DID, not key material.
+    "vta_key_owner",
 ];
 
 /// Words that, anywhere in a name, make it public material.
