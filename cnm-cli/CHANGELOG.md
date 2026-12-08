@@ -2,6 +2,14 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.73.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.73.0...cnm-cli-v0.73.1) — 2026-12-08
+
+
+### Security
+
+- Close open low findings, slice 1 (SEC-4254) ([#3126](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3126))
+
+
 ## [0.73.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.72.0...cnm-cli-v0.73.0) — 2026-12-06
 
 

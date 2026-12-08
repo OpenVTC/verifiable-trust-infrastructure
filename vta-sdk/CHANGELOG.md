@@ -2,6 +2,121 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.107.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.106.0...vta-sdk-v0.107.0) — 2026-12-08
+
+
+### Added
+
+- **hcp**: Tell the person's Management Client keys of each removal event ([#3138](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3138))
+
+The VTA tells the person's Management Client keys and the target of each removal event (requested, held, resumed, cancelled, applied, lapsed) with hcp/management-client/removal-notice/0.1 (trustoverip/dtgwg-trust-tasks-tf#1512): best effort, a stable noticeId, TSP then DIDComm with the reconnect resend, re-queued by the sweep for 24 hours, settled only by the recipient's acknowledgement.
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+- **vta**: Ask for passkey attestation when enrolling a verification method (enroll-challenge 0.2) ([#3106](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3106))
+
+The VTA verifies and records a passkey verification method's attestation
+  ([#3075](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3075)), but could not ask for one: enroll-challenge 0.1's response has no
+  conveyance member, so the wallet decided alone.
+
+  vta/passkey-vms/enroll-challenge/0.2 (extends 0.1; pinned in vti-specs-vta)
+  adds `attestation`, WebAuthn's AttestationConveyancePreference, to the
+  response. The VTA states `[webauthn.attestation] passkey_vm` there:
+  "direct" by default, "none" or "indirect" by configuration. It is what the
+  relying party's own options request, and a preference only:
+  finish_enrollment still verifies whatever statement comes back and enrols
+  one that is weaker than asked, or none ("allow, record verified").
+
+  0.1 is still served, superseded by 0.2 (a SUPERSEDED_TASKS row counts it
+  and names the successor at document level). Its response never carries
+  `attestation`: 0.1's schema is closed and its generated Response is
+  deny_unknown_fields, so an older wallet would refuse the member. An older
+  wallet keeps choosing its own conveyance and still enrols. The REST
+  challenge route always carries the member, and the auth portal and
+  examples/vta-auth-demo now pass it to navigator.credentials.create instead
+  of a hard-coded "none".
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+### Fixed
+
+- **rooms**: Name why a host did not answer; a tier the VTA could not read is unavailable ([#3139](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3139))
+
+A community's VTA that could not reach its own VTC refused every member
+  removal as `vtc/rooms/community/members/remove:keyHolderRefused`, saying
+  only "error sending request for url (...)". Two defects:
+
+  - `vta-service` `outbound::send_rest_to` built its error from
+    `reqwest::Error`'s `Display`, which drops the cause in the source chain
+    (DNS failure, refused or reset connection, timeout, the guarded resolver
+    refusing a non-public address). Nothing logged it, so neither the
+    operator nor the VTA's log could say why. The refusal now names the class
+    (`vta_sdk::http::describe_send_failure`, read from types the SDK can
+    inspect, never peer text) with a correlation id, and the full chain is
+    logged under that id.
+  - `vtc-service` mapped `rooms/owner/revoke:tierUnknown`, which the
+    specification declares retryable and which means the VTA could not read
+    the room's tier from its host (this community), to `keyHolderRefused`, so
+    the console's hint sent an administrator to the VTC's ACL entry for a
+    transport fault. It is now `keyHolderUnavailable`, as `hostUnreachable`
+    already is.
+
+
+
+### Security
+
+- **vta-service**: The VTA issues credentials with its key held in custody ([#3166](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3166))
+
+Credential issuance (credentials/issue) and the VtaAuthorization
+  credential provision-integration issues loaded the VTA's signing key as
+  a Secret through get_key_secret_internal, so the private key sat in a
+  Secret for the length of the signature. They now sign through
+  InternalKeySigner, a Data Integrity Signer from get_key_signer_internal:
+  the same record checks (active, never an internal key), the same custody
+  door for a derived key and the same key.internal_use row, but the
+  private key stays in custody (RecordKey::sign_message, or the key engine
+  for an imported key) and only the signature leaves.
+
+  vta-sdk gains issue_vta_authorization_credential_with_signer, taking any
+  Data Integrity Signer; issue_vta_authorization_credential delegates to
+  it, unchanged for callers.
+
+  The reply and checkpoint signing keys still come from the messaging
+  secrets resolver, and the sealed-transfer producer assertion still loads
+  a Secret; those are separate changes (post-quantum design note, 5.8.1).
+
+- Close open low findings, slice 2 (SEC-4254) ([#3122](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3122))
+
+
 ## [0.106.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.105.0...vta-sdk-v0.106.0) — 2026-12-06
 
 

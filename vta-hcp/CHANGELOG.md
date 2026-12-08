@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.11.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.10.0...vta-hcp-v0.11.0) — 2026-12-08
+
+
+### Added
+
+- **hcp**: Tell the person's Management Client keys of each removal event ([#3138](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3138))
+
+The VTA tells the person's Management Client keys and the target of each removal event (requested, held, resumed, cancelled, applied, lapsed) with hcp/management-client/removal-notice/0.1 (trustoverip/dtgwg-trust-tasks-tf#1512): best effort, a stable noticeId, TSP then DIDComm with the reconnect resend, re-queued by the sweep for 24 hours, settled only by the recipient's acknowledgement.
+
+
+
+### Documentation
+
+- **hcp**: Bring the HCP plan, task list and design note up to date ([#3108](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3108))
+
+Brings hcp-plan.md, hcp-tasks.md, hcp.md and feature-flags.md up to date with what is on main (C9, the Management Client and its keys, one-scan, context sources, the one store and its migration, VC Evidence and the status re-check, vta-hcp-client, the TSP and stack fixes), with every undecided item still marked open; and corrects the served count and import's evidence rule.
+
+
+
+### Fixed
+
+- **hcp**: Hold Management Client removals under config; notListed under none ([#3119](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3119))
+
+Hold Management Client removals while [hcp] management_client names it, with a fresh delay once it no longer does; answer notListed for remove, primary and cancelRemoval where no list is in effect (trustoverip/dtgwg-trust-tasks-tf#1511).
+
+
+
+### Security
+
+- **hcp**: Cap the live entries one Context Client creates per context ([#3132](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3132))
+
+A Context Client may hold at most [hcp] max_entries_per_client live HCP entries it created in one context (default 10000); a create past it is refused unavailable with retryAfter, counted under the one namespace lock.
+
+
+
 ## [0.10.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-v0.9.0...vta-hcp-v0.10.0) — 2026-12-06
 
 

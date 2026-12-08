@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.58.0...vta-vault-v0.59.0) — 2026-12-08
+
+
+### Changed
+
+- **vta-vault**: Holder keys sign through custody, not as raw secrets ([#3145](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3145))
+
+Presenting a credential signed with the holder key extracted out of key
+  custody: an ed25519-dalek or p256 SigningKey for the SD-JWT kb-jwt, an
+  affinidi Secret for the Data Integrity consent receipt and presentation
+  proof, and raw SEC1 bytes for an mdoc DeviceAuth. The derived key lived
+  on, three times over, wherever those values went.
+
+  `HolderSigner` now holds the custody door's `RecordKey` and implements
+  the three libraries' signer traits (`JwtSigner`, the Data Integrity
+  `Signer`, mdoc's `CoseSigner`) over `RecordKey::sign_message`, so only a
+  signature leaves. `HolderKeys` and `MdocHolderKeys` carry that one
+  signer in place of `consent_secret` and `device_private`.
+
+  Breaking (vta-vault): `consent::create`, `consent::withdraw`,
+  `consent::holder_suite` and `present::present_di_vc` take
+  `&dyn affinidi_data_integrity::signer::Signer` instead of `&Secret`. A
+  `&Secret` still coerces at the call site.
+
+
+
 ## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.57.0...vta-vault-v0.58.0) — 2026-12-06
 
 

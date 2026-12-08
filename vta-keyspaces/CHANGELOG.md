@@ -2,6 +2,51 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.56.0...vta-keyspaces-v0.56.1) — 2026-12-08
+
+
+### Added
+
+- **vta-keyspaces**: An owner per keyspace and a cross-owner census ([#3148](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3148))
+
+The post-quantum-vta design note (§5.8.3) gives every keyspace one owning
+  crate, so that a logic or authorization defect in one subsystem cannot
+  quietly gain another's data.
+
+- **hcp**: Tell the person's Management Client keys of each removal event ([#3138](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3138))
+
+The VTA tells the person's Management Client keys and the target of each removal event (requested, held, resumed, cancelled, applied, lapsed) with hcp/management-client/removal-notice/0.1 (trustoverip/dtgwg-trust-tasks-tf#1512): best effort, a stable noticeId, TSP then DIDComm with the reconnect resend, re-queued by the sweep for 24 hours, settled only by the recipient's acknowledgement.
+
+
+
+### Fixed
+
+- **vta-persona**: Index disclosure reach so correlation reads no log (VTI-B046) ([#3150](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3150))
+
+Every correlation analysis rebuilt its (context, persona, claim type) to
+  verifiers map by reading the whole disclosure log across every context.
+  The log is append-only and context actors drive it through preview and
+  present, so each holder analysis grew slower without bound.
+
+  Disclosure reach is now an index: one `pdx:<context>:<digest>` row per
+  distinct (context, persona, claim type, verifier), written by
+  `record_disclosure` under the same lock as the record. The analysis reads
+  those rows, so its cost follows distinct reaches, not disclosures made.
+  Disclosures from before the index are backfilled once by the first
+  analysis, behind a `pdxv` marker, as the face-value index is. The family
+  is context-scoped, so a context deletion purges its edges with its
+  records, and declared in the persona keyspace layout.
+
+
+
+### Security
+
+- **hcp**: Cap the live entries one Context Client creates per context ([#3132](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3132))
+
+A Context Client may hold at most [hcp] max_entries_per_client live HCP entries it created in one context (default 10000); a create past it is refused unavailable with retryAfter, counted under the one namespace lock.
+
+
+
 ## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.55.0...vta-keyspaces-v0.56.0) — 2026-12-06
 
 

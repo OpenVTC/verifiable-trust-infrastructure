@@ -2,6 +2,60 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.53.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.53.0...vti-rooms-v0.53.1) — 2026-12-08
+
+
+### Fixed
+
+- **rooms**: Validate index builds against writes; fix(store): flush only replayed bytes at start ([#3128](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3128))
+
+Two intermittent CI failures.
+
+  1. Journal-seqno tests saw one record too many (vti-common
+     moves_commit_as_one_journal_record, vtc-service
+     an_entry_and_its_index_commit_as_one_journal_record, vta-service
+     a_write_commits_its_record_and_index_as_one_journal_record).
+
+     The flusher measured "what the journal replay put back" on its own
+     thread, after #3103's first disk-use report. A thread scheduled late
+     counted the caller's own first writes as replayed and sealed them;
+     when fjall's flush worker registers the new table it allocates a
+     sequence number (lsm-tree upgrade_version), so the database seqno moved
+     between a test's two reads of it. The startup figure is now read in
+     Flusher::spawn, before the caller has the store. Every journal_seqno
+     test opens a fresh store, so none sees a flush any more.
+
+  2. vti-rooms vti_b158_an_unlocked_head_during_writes_is_over_one_state
+     (a real bug in the VTI-B158 fix). An unlocked head() reaches ensure(),
+     whose build() listed the records, then read the leaf keys in a later
+     snapshot and removed every leaf the listing did not account for, with
+     no precondition. A record written between the two (the writer having
+     indexed the room itself) lost its leaf and version rows for good, and
+     every later head left it out. A build now claims the head row with a
+     `building` marker before listing, and every batch it writes requires
+     that marker: a write (which always replaces the head row), a forget or
+     a migration stops a stale build. Callers finding a build under way
+     finish it under the same marker; readers treat the marker as unindexed.
+
+
+
+### Security
+
+- Close open low findings, slice 3 (SEC-4254) ([#3121](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3121))
+
+* security: close open low findings, slice 3 (SEC-4254)
+
+  Fix VTI-B093 (caught-host gate is now a read allowlist), B096 (durable
+  audit row for passkey login), B101 (per-approver NoRoute warn throttle),
+  B121 (retry invite revoke, report a live old invite), B122 (npm installs
+  with --ignore-scripts), B135 (amortised limiter sweep), B153 (length bound
+  before multibase decode), B165 (shell-quote pasteable command values).
+
+  B107, B109, B115, B123, B133, B137, B138, B148, B150, B161 and B162 are
+  rejected with reasons in the PR description.
+
+
+
 ## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.52.0...vti-rooms-v0.53.0) — 2026-12-06
 
 

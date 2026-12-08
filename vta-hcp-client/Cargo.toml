@@ -2,7 +2,7 @@
 name = "vta-hcp-client"
 description = "The Human Context Protocol Context Client: asks a person's VTA for a grant, holds its access token out of every log and model context, and reads and writes under it"
 readme = "README.md"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 # Published: the client is shared by `vta-mcp` (in this workspace) and by
 # consumers outside it — the `vta-agent-memory` Claude Code plugin depends on
@@ -27,7 +27,7 @@ test-support = []
 # session's one socket; `acl-setup` sets this identity's mediator ACL on
 # connect, without which the mediator may drop the revocation notices the VTA
 # pushes to it.
-vta-sdk = { path = "../vta-sdk", version = "0.106", features = ["session", "tsp", "acl-setup"] }
+vta-sdk = { path = "../vta-sdk", version = "0.107", features = ["session", "tsp", "acl-setup"] }
 trust-tasks-rs = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 async-trait = { workspace = true }

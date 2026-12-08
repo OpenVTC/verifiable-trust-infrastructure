@@ -2,6 +2,101 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.6.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-webauthn-v0.5.0...vti-webauthn-v0.6.0) — 2026-12-08
+
+
+### Added
+
+- **webauthn**: MDS off by default, blob_file mode, signing-chain CRL checks ([#3118](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3118))
+
+* feat(webauthn)!: FIDO MDS blob_file mode, CRL checks of the BLOB signing chain, enclave default off
+
+  FIDO metadata can now be used on hosts without egress, the BLOB's signing
+  chain is checked for revocation as MDS3 requires, and an enclave VTA no
+  longer tries to fetch by default.
+
+  MDS default and offline mode (vti-passkey, vta-service):
+
+  - `[webauthn.attestation.mds] enabled` is now optional. Unset, it is on,
+    except in an enclave VTA build (vta-service's `tee` feature, which
+    vta-enclave turns on), where it is off. An explicit setting always wins.
+    `AttestationTrustConfig::build_store_with_mds_default` takes the host's
+    default; `build_store` keeps it on. Breaking: `MdsConfig::enabled` is an
+    `Option<bool>` (`MdsConfig::enabled_or` reads it).
+  - `mds.blob_file`: read the BLOB from a file instead of fetching it. It is
+    verified exactly as a fetched BLOB (signature, root, signer name,
+    nextUpdate, serial floor), read up to `max_bytes`, and re-read every
+    `refresh_hours`. It is exclusive with fetching: `url` must stay at its
+    default, nothing is fetched (BLOB or CRLs), and the store's BLOB cache is
+    neither read nor written. A file that is missing, unreadable, too large
+    or does not verify is logged and recorded in the metadata status, and
+    attestation is recorded unverified (metadataUnavailable); it never fails
+    startup or a registration.
+  - `mds.crl_files` (with `blob_file` only): the chain's CRLs, DER or PEM,
+    re-read and verified like fetched ones. Without them, revocation is not
+    checked in file mode: a warning naming the chain's CRL URLs is logged once
+    and the BLOB is used.
+  - One INFO line at startup says whether metadata is on and its source (URL
+    or file); each BLOB loaded with a new serial logs its serial and
+    nextUpdate.
+
+  CRL checking of the MDS signing chain (vti-webauthn `rp::crl`, vti-passkey):
+
+  - Each certificate below the root (the signer and every intermediate) must
+    be covered by a CRL from its issuer: issuer name matched, `cRLSign`, the
+    signature verified with aws-lc-rs under the issuer's key (the certificate
+    algorithm allowlist), thisUpdate/nextUpdate current, no critical
+    extension but a covering issuing distribution point (delta, indirect and
+    reason-partitioned CRLs are not used). Parsing is x509-parser, capped at
+    4 MiB.
+  - CRLs are fetched from the certificates' http distribution points through
+    the hardened foreign-fetch client (public hosts only, guarded DNS,
+    redirects re-checked, 30 s timeout, size cap, the refresh backoff) and
+    kept in memory until their nextUpdate. The cached BLOB is checked at
+    startup too.
+  - A revoked certificate refuses the BLOB and drops the BLOB held. A status
+    that cannot be determined refuses the BLOB and keeps the one held until
+    its nextUpdate. Neither blocks startup or registration.
+  - New store hooks: `AttestationTrustStore::mds_signing_chain` and
+    `discard_blob`.
+
+  Root expiry guard: `vti-webauthn/tests/mds_root_expiry.rs` fails once the
+  embedded GlobalSign Root CA - R3 (notAfter 2029-03-18) is within 365 days of
+  expiry, saying what to replace.
+
+  The `fuzz_webauthn_rp` target gains mode 7 (CRL files, CRL verification and
+  the revocation walk) with a GlobalSign R3 CRL seed. No new dependencies; the
+  vti-passkey tests use rcgen, aws-lc-rs and base64, already in the workspace.
+
+- **webauthn**: Require passkey attestation per role ([#3105](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3105))
+
+* feat(webauthn): require passkey attestation per role
+
+  Operators can now require attested authenticators for specific passkey
+  roles. The VTC reads [webauthn.attestation.require] (admin, step_up,
+  member); the VTA reads [webauthn.require] (one key per ACL role). Levels
+  are any (default), attested, configured and certified, with a
+  configurable certification floor (L1 by default). Unknown levels fail
+  config load, and so does conveyance "none" beside a requirement; a role
+  with a requirement asks for direct conveyance automatically.
+
+  Enforcement fails closed: registration, console sign-in, step-up
+  (bound and passkey redeem), the install claim and member portal sign-in
+  refuse a credential that does not meet its role's requirement, with one
+  generic error naming only the requirement. Sign-in re-checks the stored
+  record's AAGUID against the MDS blob held now, so a model revoked or a
+  key compromised since registration stops qualifying. When no current
+  metadata is available, the stored verified record stands, so an MDS
+  outage cannot lock everyone out.
+
+  The VTC refuses to start when an admin requirement would leave no
+  administrator with a qualifying passkey, and otherwise warns with the
+  count and DIDs of administrators who lack one. Passkey listings show
+  whether each passkey meets its role's requirement. The reference doc
+  covers config, levels, lockout and recovery.
+
+
+
 ## [0.5.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-webauthn-v0.4.0...vti-webauthn-v0.5.0) — 2026-12-06
 
 

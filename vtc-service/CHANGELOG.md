@@ -2,6 +2,278 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.46.0...vtc-service-v0.47.0) — 2026-12-08
+
+
+### Added
+
+- **webauthn**: MDS off by default, blob_file mode, signing-chain CRL checks ([#3118](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3118))
+
+* feat(webauthn)!: FIDO MDS blob_file mode, CRL checks of the BLOB signing chain, enclave default off
+
+  FIDO metadata can now be used on hosts without egress, the BLOB's signing
+  chain is checked for revocation as MDS3 requires, and an enclave VTA no
+  longer tries to fetch by default.
+
+  MDS default and offline mode (vti-passkey, vta-service):
+
+  - `[webauthn.attestation.mds] enabled` is now optional. Unset, it is on,
+    except in an enclave VTA build (vta-service's `tee` feature, which
+    vta-enclave turns on), where it is off. An explicit setting always wins.
+    `AttestationTrustConfig::build_store_with_mds_default` takes the host's
+    default; `build_store` keeps it on. Breaking: `MdsConfig::enabled` is an
+    `Option<bool>` (`MdsConfig::enabled_or` reads it).
+  - `mds.blob_file`: read the BLOB from a file instead of fetching it. It is
+    verified exactly as a fetched BLOB (signature, root, signer name,
+    nextUpdate, serial floor), read up to `max_bytes`, and re-read every
+    `refresh_hours`. It is exclusive with fetching: `url` must stay at its
+    default, nothing is fetched (BLOB or CRLs), and the store's BLOB cache is
+    neither read nor written. A file that is missing, unreadable, too large
+    or does not verify is logged and recorded in the metadata status, and
+    attestation is recorded unverified (metadataUnavailable); it never fails
+    startup or a registration.
+  - `mds.crl_files` (with `blob_file` only): the chain's CRLs, DER or PEM,
+    re-read and verified like fetched ones. Without them, revocation is not
+    checked in file mode: a warning naming the chain's CRL URLs is logged once
+    and the BLOB is used.
+  - One INFO line at startup says whether metadata is on and its source (URL
+    or file); each BLOB loaded with a new serial logs its serial and
+    nextUpdate.
+
+  CRL checking of the MDS signing chain (vti-webauthn `rp::crl`, vti-passkey):
+
+  - Each certificate below the root (the signer and every intermediate) must
+    be covered by a CRL from its issuer: issuer name matched, `cRLSign`, the
+    signature verified with aws-lc-rs under the issuer's key (the certificate
+    algorithm allowlist), thisUpdate/nextUpdate current, no critical
+    extension but a covering issuing distribution point (delta, indirect and
+    reason-partitioned CRLs are not used). Parsing is x509-parser, capped at
+    4 MiB.
+  - CRLs are fetched from the certificates' http distribution points through
+    the hardened foreign-fetch client (public hosts only, guarded DNS,
+    redirects re-checked, 30 s timeout, size cap, the refresh backoff) and
+    kept in memory until their nextUpdate. The cached BLOB is checked at
+    startup too.
+  - A revoked certificate refuses the BLOB and drops the BLOB held. A status
+    that cannot be determined refuses the BLOB and keeps the one held until
+    its nextUpdate. Neither blocks startup or registration.
+  - New store hooks: `AttestationTrustStore::mds_signing_chain` and
+    `discard_blob`.
+
+  Root expiry guard: `vti-webauthn/tests/mds_root_expiry.rs` fails once the
+  embedded GlobalSign Root CA - R3 (notAfter 2029-03-18) is within 365 days of
+  expiry, saying what to replace.
+
+  The `fuzz_webauthn_rp` target gains mode 7 (CRL files, CRL verification and
+  the revocation walk) with a GlobalSign R3 CRL seed. No new dependencies; the
+  vti-passkey tests use rcgen, aws-lc-rs and base64, already in the workspace.
+
+- **vtc-admin-ui**: Show passkey device attestation in the console and portal ([#3114](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3114))
+
+Each passkey row in the console's My passkeys page, a member's Step-up
+  passkeys card and the member portal's Passkeys card now names its device
+  (the FIDO metadata description, or "Unknown device") and shows its
+  attestation as a badge in words as well as colour: Verified with its FIDO
+  certification level, Unverified with a short reason, Untrusted as a
+  prominent warning, No attestation neutrally, and Not recorded for a
+  passkey registered before attestation was recorded. Format, AAGUID,
+  certification and latest status, trust source and evaluation time sit
+  under an "Attestation details" disclosure.
+
+  Where a listing reports whether a passkey meets its role's attestation
+  requirement (ext["org.openvtc.webauthn"].requirement on the console
+  listings, meetsRequirement on the portal's), the row says so; where it
+  does not, nothing is shown.
+
+  The record had no OpenAPI schema (the listings typed ext as a bare
+  object), so vtc-service now publishes PasskeyAttestation and
+  PasskeyListingExt as schema-only types, held to vti_passkey's
+  AttestationInfo by unit tests; openapi.json and wire.ts are regenerated
+  and the console reads the generated types. Every server-provided string
+  is rendered as text, and the readers drop anything outside the
+  documented shape.
+
+- **webauthn**: Require passkey attestation per role ([#3105](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3105))
+
+* feat(webauthn): require passkey attestation per role
+
+  Operators can now require attested authenticators for specific passkey
+  roles. The VTC reads [webauthn.attestation.require] (admin, step_up,
+  member); the VTA reads [webauthn.require] (one key per ACL role). Levels
+  are any (default), attested, configured and certified, with a
+  configurable certification floor (L1 by default). Unknown levels fail
+  config load, and so does conveyance "none" beside a requirement; a role
+  with a requirement asks for direct conveyance automatically.
+
+  Enforcement fails closed: registration, console sign-in, step-up
+  (bound and passkey redeem), the install claim and member portal sign-in
+  refuse a credential that does not meet its role's requirement, with one
+  generic error naming only the requirement. Sign-in re-checks the stored
+  record's AAGUID against the MDS blob held now, so a model revoked or a
+  key compromised since registration stops qualifying. When no current
+  metadata is available, the stored verified record stands, so an MDS
+  outage cannot lock everyone out.
+
+  The VTC refuses to start when an admin requirement would leave no
+  administrator with a qualifying passkey, and otherwise warns with the
+  count and DIDs of administrators who lack one. Passkey listings show
+  whether each passkey meets its role's requirement. The reference doc
+  covers config, levels, lockout and recovery.
+
+- **vtc-console**: A "Members' names" room option, on by default ([#3111](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3111))
+
+The console offered only "Replies and reactions" (kind, inReplyTo,
+  writtenAt) for a community room's record members, never memberProfile,
+  so clients that follow the room profile wrote no name records and every
+  member showed as "Member ..." and the end of their DID.
+
+  Add a "Members' names" box to the create and edit forms, ticked for a
+  new room, that lists kind and memberProfile. kind stays listed while
+  either box needs it. The room page shows whether names are on, and an
+  edit sends the record members only when a box changed, keeping any
+  other member a curator listed.
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+### Fixed
+
+- **vtc-acl**: Make VTC ACL creates and read-modify-writes conditional ([#3164](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3164))
+
+* fix(vtc-acl): make VTC ACL creates and read-modify-writes conditional
+
+  VTC ACL writes that created an entry after an absence check, or read an
+  entry, changed it and stored it back, could overwrite a concurrent
+  creation or undo a concurrent change such as a narrowing. Add
+  create-if-absent, replace/delete-if-unchanged and bounded
+  read-modify-write helpers for VtcAclEntry on store batches, and route
+  every production caller through them.
+
+- **rooms**: Name why a host did not answer; a tier the VTA could not read is unavailable ([#3139](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3139))
+
+A community's VTA that could not reach its own VTC refused every member
+  removal as `vtc/rooms/community/members/remove:keyHolderRefused`, saying
+  only "error sending request for url (...)". Two defects:
+
+  - `vta-service` `outbound::send_rest_to` built its error from
+    `reqwest::Error`'s `Display`, which drops the cause in the source chain
+    (DNS failure, refused or reset connection, timeout, the guarded resolver
+    refusing a non-public address). Nothing logged it, so neither the
+    operator nor the VTA's log could say why. The refusal now names the class
+    (`vta_sdk::http::describe_send_failure`, read from types the SDK can
+    inspect, never peer text) with a correlation id, and the full chain is
+    logged under that id.
+  - `vtc-service` mapped `rooms/owner/revoke:tierUnknown`, which the
+    specification declares retryable and which means the VTA could not read
+    the room's tier from its host (this community), to `keyHolderRefused`, so
+    the console's hint sent an administrator to the VTC's ACL entry for a
+    transport fault. It is now `keyHolderUnavailable`, as `hostUnreachable`
+    already is.
+
+- **health**: Fail /livez once the store is poisoned ([#3101](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3101))
+
+fjall poisons a database when a flush, a journal write or a background
+  worker fails, and from then on refuses every write until the database is
+  reopened. Its own guidance (fjall::Error::Poisoned) is to let the
+  application crash and recover. /livez checked nothing but the HTTP
+  server, on the reasoning that a restart cures no storage trouble, so a
+  poisoned VTA stayed up, unready and refusing every write, until someone
+  restarted it: on the VTA Farm on 6 Dec 2026 that was 100 minutes, with
+  the readiness probe failing every 2 seconds and every sweeper, the audit
+  checkpoint and shutdown's persist failing alongside it. The restart
+  cleared it.
+
+  ReadinessProbe now records when its store check fails with Poisoned, and
+  ReadinessProbe::liveness answers 503 {"status":"storePoisoned"} from then
+  on. It runs the same cached check as readiness, so a deployment probing
+  only liveness still learns of it. Every other failure (a missing data
+  directory, a slow disk, a timed-out check, the mediator) leaves the
+  process live, as before: a restart cures none of them. The VTA and VTC
+  route /livez to it; vti_common::health::livez stays for a service with
+  no store.
+
+  The local store probe now flushes the journal before checking the data
+  directory, so a store that is both poisoned and missing its directory is
+  recognised as poisoned rather than masked by the directory check.
+
+  A test poisons a real fjall database (a flush into a removed tables
+  directory) and checks liveness fails.
+
+
+
+### Performance
+
+- **vtc**: Checkpoint by reading only what was written since the last ([#3116](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3116))
+
+The VTC's audit checkpoint emitter walked the community's whole audit log
+  on every tick (15 minutes by default) to recount it, loading every row at
+  once, and loaded every checkpoint ever made to find the last one. The
+  community's log is never pruned and neither are its checkpoints, so both
+  reads grew with the community's whole history.
+
+  The same change as the VTA's: emit_checkpoint reads the newest checkpoint
+  alone (latest_checkpoint) and, when it verifies under the community key,
+  measures with measure_since, reading the rows newer than its signed head,
+  newest first, in pages, each checked to chain onto the next and the oldest
+  onto the head. The count is the checkpoint's plus the new rows. It walks
+  the whole log as before whenever that cannot be shown: an empty anchor, an
+  anchor not found or altered, a link that does not hold, or a checkpoint
+  under another key. Non-envelope rows that sort above the log are skipped,
+  as the full walk skips them.
+
+  What changes: a row removed below the last checkpoint's head is no longer
+  refused at emission. The signed count still exceeds what the log holds, so
+  audit/verify, which still walks the whole log, reports it as truncated
+  (VTI-AUD-004); a test holds that. Removing the head itself still falls
+  back and is refused as before.
+
+
+
+### Security
+
+- Close open low findings, slice 1 (SEC-4254) ([#3126](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3126))
+- Close open low findings, slice 3 (SEC-4254) ([#3121](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3121))
+
+* security: close open low findings, slice 3 (SEC-4254)
+
+  Fix VTI-B093 (caught-host gate is now a read allowlist), B096 (durable
+  audit row for passkey login), B101 (per-approver NoRoute warn throttle),
+  B121 (retry invite revoke, report a live old invite), B122 (npm installs
+  with --ignore-scripts), B135 (amortised limiter sweep), B153 (length bound
+  before multibase decode), B165 (shell-quote pasteable command values).
+
+  B107, B109, B115, B123, B133, B137, B138, B148, B150, B161 and B162 are
+  rejected with reasons in the PR description.
+
+- **vtc**: Encrypt remaining keyspaces at rest, fail closed on audit key migration (SEC-4254) ([#3100](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3100))
+
+Every VTC keyspace except `config` is now encrypted at rest under the
+  storage key (HKDF of the key bundle in the secret store), not just the
+  outbox, install, passkey, audit_key, OID4VP and push/notification
+  keyspaces. Values are AES-256-GCM bound to their location; keys stay in
+  the clear so prefix scans are unchanged.
+
+  - New `store::at_rest`: policy is "encrypted unless listed in PLAINTEXT
+    with a reason", so a keyspace added later is encrypted by default.
+    `AtRestStore` migrates every encrypted keyspace (paged scan, idempotent,
+    crash-safe, a canary decrypt per keyspace so a wrong key fails at open)
+    and hands out encrypted handles. `OpenKeyspace` lets helpers take either.
+  - `config` stays plaintext: the interrupted-import sentinel is checked
+    before anything rewrites a row, the overlay is folded in before the
+    secret store opens, and discard-interrupted-import runs without the
+    secret store. It holds operator settings only.
+  - `init_auth` opens the store under the key right after deriving it, and
+    `run` moved `init_auth` ahead of every keyspace open and seed, so no seed
+    or default lands in the clear.
+  - An audit_key migration failure now fails the boot instead of leaving
+    the HMAC audit key in plaintext with a warning; so does any keyspace's.
+  - Offline commands (acl, status, admin invite / enrol-approver /
+    emergency-bootstrap, sync-jobs, create-did-key) open the store the same
+    way, so they read and write the same encrypted rows (offline ACL and
+    break-glass writes no longer land in plaintext until the next boot).
+
+
+
 ## [0.46.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.45.0...vtc-service-v0.46.0) — 2026-12-06
 
 

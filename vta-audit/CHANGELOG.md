@@ -2,6 +2,49 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.54.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.54.0...vta-audit-v0.54.1) — 2026-12-08
+
+
+### Fixed
+
+- **audit**: No signature leaves without its audit row ([#3120](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3120))
+- **audit**: Log what each retention sweep removes ([#3113](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3113))
+
+The VTA's audit retention sweep ran every session_cleanup_interval and
+  threw away the count it returned: success was silent and a failure was a
+  bare "audit cleanup error". An operator asking whether pruning works had
+  to run pnm audit verify and read the watermark line. On the VTA Farm a
+  storage incident raised exactly that question.
+
+
+
+### Performance
+
+- **audit**: Checkpoint by reading only what was written since the last ([#3115](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3115))
+
+Every audit checkpoint tick (15 minutes by default) walked the whole
+  retained audit log to recount it, and loaded every checkpoint ever made
+  to find the last one. Both grow with time: on a busy VTA the log holds
+  ~150k rows at the default 28-day retention, and the checkpoints are never
+  pruned. Over vsock each walk is that many rows through the proxy.
+
+  emit_checkpoint now reads the newest checkpoint alone (latest_checkpoint,
+  one row from the end of the keyspace) and, when that checkpoint verifies
+  under this VTA's key, measures with measure_since: the rows newer than
+  its signed head, newest first, each checked to chain onto the next and the
+  oldest onto the head. The count is the checkpoint's plus the new rows.
+  Whenever that cannot be shown (an empty or pruned anchor, an anchor not
+  found or altered, a link that does not hold, a checkpoint under another
+  key) it walks the whole log as before.
+
+  What changes: a row removed below the last checkpoint's head is no longer
+  refused at emission. The signed count still exceeds what the log holds, so
+  audit/verify, which still walks the whole log, reports it as truncated
+  (VTI-AUD-004); a test holds that. Removal of the head itself, the tail
+  truncation case, still falls back and is refused as before.
+
+
+
 ## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-audit-v0.53.0...vta-audit-v0.54.0) — 2026-12-06
 
 
