@@ -144,6 +144,12 @@ storage, and signed enclave images.
 > // `verified.config_view_json()` before trusting them.
 > ```
 >
+> **With `pnm`, this is one flag.** `pnm bootstrap connect --expect-pcr0 <hex>
+> --expect-key-arn <your KMS key ARN>` runs this verification itself, before
+> it sends the claim (VTI-B034). It refuses the VTA on any mismatch, with the
+> one-shot first boot unspent and the claim DID not enrolled. Fleet-mode
+> tenants MUST pass it. Without it, `connect` only warns.
+>
 > **`expected_key_arn` is mandatory**, and mandatory PCR0 does **not** substitute
 > for it. Fleet mode runs one approved image (one PCR0) across tenants and accepts
 > tenant-specific runtime key ARNs, so an approved image can truthfully attest

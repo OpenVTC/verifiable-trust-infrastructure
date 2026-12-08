@@ -104,8 +104,21 @@ is up, claim it with that DID:
 pnm bootstrap connect \
   --vta-did "$VTA_DID" \
   --claim-did "$CLAIM_DID" \
-  --expect-pcr0 "$EXPECTED_PCR0"
+  --expect-pcr0 "$EXPECTED_PCR0" \
+  --expect-key-arn "$TENANT_KMS_KEY_ARN"
 ```
+
+`--expect-key-arn` (or `PNM_EXPECT_KEY_ARN`) is **required for a fleet image**
+(built with `BAKE_CONFIG=false`). There, one PCR0 serves every tenant and the
+parent host supplies `tee.kms.key_arn` at boot. The enclave seals its first-boot
+seed under that key, so a hostile parent can name a key it controls. With the
+flag, `connect` first fetches a fresh `vta/attestation/config-report` and
+verifies it against the AWS Nitro root, your nonce, the pinned PCR0 and the
+key ARN. It refuses on any mismatch, before the claim is sent, so the one-shot
+first boot is not spent and the claim DID is not enrolled. On a baked image the
+key ARN is part of the configuration PCR0 measures, so the flag is redundant
+there but harmless. Without the flag, `connect` prints a warning, because it
+cannot tell a fleet image from a baked one. The flag needs `--expect-pcr0`.
 
 The claim key is removed once a genuine enclave has minted for it. Use
 `claim-did discard --claim-did <did>` if its VTA is never created. The VTA is
@@ -245,7 +258,7 @@ url = "http://localhost:8100"
 | `setup --name <slug> [--overwrite]`                      | Phase 1: mint an ephemeral `did:key`, park it in the keyring as a pending VTA binding under `<slug>`. |
 | `setup continue <slug> --vta-did <did>`                  | Phase 2: bind the VTA's DID to the entry from phase 1 and mark it ready to authenticate.                  |
 | `bootstrap claim-did create`                             | Mint the ephemeral DID (key kept in the OS keyring) that authorizes a TEE VTA's first-boot claim; supply it at VTA creation. `discard --claim-did <did>` removes it. |
-| `bootstrap connect --vta-did <did> --claim-did <did> --expect-pcr0 <hex>` | DID-first TEE-attested first-boot, signed with the claim DID; explicit `--vta-url` fallback. Drives `POST /bootstrap/request`. |
+| `bootstrap connect --vta-did <did> --claim-did <did> --expect-pcr0 <hex> [--expect-key-arn <arn>]` | DID-first TEE-attested first-boot, signed with the claim DID; explicit `--vta-url` fallback. Drives `POST /bootstrap/request`. `--expect-key-arn` (required for fleet images) verifies the attested KMS key first. |
 | `auth login --credential-bundle <file>`                  | Apply a sealed admin credential bundle delivered out-of-band (e.g. a backup-restore handoff or a sealed transfer from another operator). |
 
 ### Authentication

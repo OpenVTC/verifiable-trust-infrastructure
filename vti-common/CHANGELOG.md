@@ -2,6 +2,181 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.82.0...vti-common-v0.83.0) — 2026-12-08
+
+
+### Added
+
+- **acl**: Per-room end times and a leaf lifetime cap on an entry's room scope ([#3135](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3135))
+
+* feat(acl)!: per-room end times and a leaf lifetime cap on an entry's room scope
+
+  Layer 2 of the data-rooms agent read limits design note ([#3130](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3130)).
+
+  An item of an entry's room list (`ext["org.openvtc.rooms"]` on
+  `acl/grant/0.3` and `acl/update/0.3`) may now be an object
+  `{ "roomId", "until" }`. From `until` on the room is out of scope, as if
+  unlisted (`AclEntry::may_present_in`), which ends `rooms/keys/present`,
+  `rooms/keys/act`, `seal` with `signAsPrincipal` and every member task for
+  that room with `permissionDenied`. Before it, the leaf `present` mints
+  expires no later than `until`.
+
+  An entry may also carry `ext["org.openvtc.presentation-lifetime-secs"]`, a
+  cap of 60 s to 4 h on each presentation leaf, so a withdrawal binds an
+  issued leaf sooner. The leaf's `validUntil` is the earliest of
+  `PRESENTATION_LIFETIME`, the cap and the room's end time, read from the
+  stored entry; the `rooms.keys.present` audit detail records them.
+
+  VTI-ACL-053 extends to both: a granter whose own entry ends a room at T
+  cannot write a later or absent end for it, and a capped granter cannot
+  write a longer or absent cap.
+
+  `acl/show` and `acl/list` render a room as a plain string unless it has
+  an end time, and the cap only when set, so entries without them read as
+  before. `rooms_from_ext` reads both forms and refuses unknown object
+  members; `pnm acl rooms` gains `--until`, `--leaf-lifetime` and
+  `--leaf-lifetime-none`, and `pnm acl get` shows rooms and the cap.
+
+- Retire a cryptosuite by configuration (VTI-KEY-013) ([#3099](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3099))
+
+
+### Fixed
+
+- **acl**: Create paths write an ACL entry only while the DID has none ([#3160](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3160))
+
+* fix(acl): create paths write an ACL entry only while the DID has none
+
+  The online `acl/create` and `acl/grant` paths already create through
+  `create_acl_entry_if_absent`, but the offline and setup create paths
+  checked for an existing entry (or did not check) and then wrote with the
+  unconditional `store_acl_entry`. A writer landing between the check and
+  the write had its entry silently replaced, losing its role, contexts and
+  room list.
+
+  Every create path now writes through `create_acl_entry_if_absent`, one
+  conditional store batch, and refuses with nothing written when an entry
+  exists at write time:
+
+  - `vta acl create`, `vta create-did-key/-peer/-webvh --admin`,
+    `vta bootstrap-admin`, `vta context create --admin-did`, setup's
+    initial admin and staff seeds: refused with an "already exists" error.
+  - `vta context reprovision`: an entry that appeared meanwhile is kept, as
+    one that existed before the check is.
+  - `vta import-did`: an operator-confirmed overwrite replaces only the
+    entry that was shown (`replace_acl_entry_if_unchanged`); a create only
+    while still absent.
+  - provision-integration treats a create `Conflict` as a reuse only when
+    the admin row actually exists.
+
+  Adds concurrent create-vs-create and create-vs-update tests for one DID.
+
+- **acl**: Read-modify-write of an ACL entry is conditional ([#3144](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3144))
+
+* fix(acl): read-modify-write of an ACL entry is conditional
+
+  Every writer that read an ACL entry, changed it and stored it back did so
+  with an unconditional store. A device heartbeat (or register, disable,
+  wipe, set-wake) that read the entry just before an administrator narrowed
+  it - a room end time, a leaf-lifetime cap, a scope change, an expiry -
+  wrote the older entry back, and the narrowing was silently lost after the
+  administrator had been told it succeeded.
+
+  vti-common gains a compare-and-set on the bytes read:
+  replace_acl_entry_if_unchanged, delete_acl_entry_if_unchanged and
+  modify_acl_entry, which re-reads and re-applies the caller's change up to
+  ACL_ENTRY_WRITE_ATTEMPTS times and returns Conflict, with nothing written,
+  when every attempt loses. The existing update_acl_entry_versioned was not
+  enough: it compares the version, and most writers do not move it.
+
+- **audit**: No signature leaves without its audit row ([#3120](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3120))
+- **rooms**: Validate index builds against writes; fix(store): flush only replayed bytes at start ([#3128](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3128))
+
+Two intermittent CI failures.
+
+  1. Journal-seqno tests saw one record too many (vti-common
+     moves_commit_as_one_journal_record, vtc-service
+     an_entry_and_its_index_commit_as_one_journal_record, vta-service
+     a_write_commits_its_record_and_index_as_one_journal_record).
+
+     The flusher measured "what the journal replay put back" on its own
+     thread, after #3103's first disk-use report. A thread scheduled late
+     counted the caller's own first writes as replayed and sealed them;
+     when fjall's flush worker registers the new table it allocates a
+     sequence number (lsm-tree upgrade_version), so the database seqno moved
+     between a test's two reads of it. The startup figure is now read in
+     Flusher::spawn, before the caller has the store. Every journal_seqno
+     test opens a fresh store, so none sees a flush any more.
+
+  2. vti-rooms vti_b158_an_unlocked_head_during_writes_is_over_one_state
+     (a real bug in the VTI-B158 fix). An unlocked head() reaches ensure(),
+     whose build() listed the records, then read the leaf keys in a later
+     snapshot and removed every leaf the listing did not account for, with
+     no precondition. A record written between the two (the writer having
+     indexed the room itself) lost its leaf and version rows for good, and
+     every later head left it out. A build now claims the head row with a
+     `building` marker before listing, and every batch it writes requires
+     that marker: a write (which always replaces the head row), a forget or
+     a migration stops a stale build. Callers finding a build under way
+     finish it under the same marker; readers treat the marker as unindexed.
+
+- **store**: Report stalled flushes and each keyspace's disk use ([#3103](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3103))
+
+fjall frees unflushed bytes only when a flush worker finishes. When
+  flushes stop finishing (a stalled disk, or a failed flush that poisoned
+  the database) every later flusher pass seals nothing new, the backlog
+  stays in memory and the journal grows on disk, and the flusher logged
+  only at debug. On the VTA Farm on 6 Dec 2026 a store reached 24.49 MiB
+  unflushed against a 16 MiB limit before it was poisoned; the only sign
+  was the replay at restart. fjall also names keyspaces only by numeric
+  id, so the logs could not say which keyspace held the disk.
+
+  The flusher now:
+
+  - logs at error once unflushed bytes have stayed at or over the limit
+    for FlushPolicy::stall_after (60 s), with the queued flushes and
+    journal files, and at warn when they come back under it. A pure
+    StallWatch decides when, and is tested by itself;
+  - logs one line at start and every FlushPolicy::report_every (1 h)
+    naming each keyspace with fjall's id, disk use and table count,
+    largest first, plus the journal's size and file count. size_report
+    is public for callers that want the numbers.
+
+  FlushPolicy gains stall_after and report_every (it is non_exhaustive).
+
+  Not changed: the enclave proxy's copy of the flusher
+  (deploy/nitro/enclave-proxy/src/flusher.rs), which needs the same.
+
+- **health**: Fail /livez once the store is poisoned ([#3101](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3101))
+
+fjall poisons a database when a flush, a journal write or a background
+  worker fails, and from then on refuses every write until the database is
+  reopened. Its own guidance (fjall::Error::Poisoned) is to let the
+  application crash and recover. /livez checked nothing but the HTTP
+  server, on the reasoning that a restart cures no storage trouble, so a
+  poisoned VTA stayed up, unready and refusing every write, until someone
+  restarted it: on the VTA Farm on 6 Dec 2026 that was 100 minutes, with
+  the readiness probe failing every 2 seconds and every sweeper, the audit
+  checkpoint and shutdown's persist failing alongside it. The restart
+  cleared it.
+
+  ReadinessProbe now records when its store check fails with Poisoned, and
+  ReadinessProbe::liveness answers 503 {"status":"storePoisoned"} from then
+  on. It runs the same cached check as readiness, so a deployment probing
+  only liveness still learns of it. Every other failure (a missing data
+  directory, a slow disk, a timed-out check, the mediator) leaves the
+  process live, as before: a restart cures none of them. The VTA and VTC
+  route /livez to it; vti_common::health::livez stays for a service with
+  no store.
+
+  The local store probe now flushes the journal before checking the data
+  directory, so a store that is both poisoned and missing its directory is
+  recognised as poisoned rather than masked by the directory check.
+
+  A test poisons a real fjall database (a flush into a removed tables
+  directory) and checks liveness fails.
+
+
+
 ## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.81.0...vti-common-v0.82.0) — 2026-12-06
 
 

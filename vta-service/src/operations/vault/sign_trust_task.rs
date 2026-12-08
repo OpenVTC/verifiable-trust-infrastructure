@@ -180,9 +180,9 @@ pub async fn sign_envelope(
             .await?
             .unwrap_or(signing_key_id);
 
-    // Load the signing key as an affinidi Secret and sign. The proof's
-    // verificationMethod kid IS the key record's id.
-    let secret_key = super::load_signing_secret_by_id(
+    // Sign with the key in custody. The proof's verificationMethod kid IS the
+    // key record's id.
+    let signer = super::load_entry_signer(
         keys_ks,
         imported_ks,
         contexts_ks,
@@ -190,11 +190,12 @@ pub async fn sign_envelope(
         audit,
         &signing_key_id,
         entry_context_id,
+        super::EntrySigningPurpose::SignTrustTask,
     )
     .await?;
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
-        &secret_key,
+        &signer,
         affinidi_data_integrity::SignOptions::new().with_proof_purpose(proof_purpose.as_str()),
     )
     .await

@@ -82,11 +82,22 @@ impl VtnClient {
         }
     }
 
-    /// Let [`Self::get_url`] reach private-network and loopback hosts (and
-    /// `http://` on loopback) — for development and tests. Off by default,
-    /// unless the process opted in through
+    /// Let the URLs a party names — [`Self::get_url`] (a status list),
+    /// [`Self::post_url`] and [`Self::send_request_to`](crate::client::VtnClient::send_request_to)
+    /// (a group's endpoint) — reach private-network and loopback hosts (and
+    /// `http://` on loopback): for a closed deployment, development and tests.
+    /// Off by default, unless the process opted in through
     /// [`vta_sdk::http::ALLOW_PRIVATE_ENDPOINTS_ENV`]. Link-local and cloud
     /// metadata addresses stay refused either way.
+    ///
+    /// **What the opt-in admits.** With it, a party that can name a URL — a
+    /// listed member's credential naming its status list, a registered group's
+    /// endpoint — can make this service connect to any host and port on the
+    /// private network it can route to. The answer is never returned to that
+    /// party, but whether and how fast the connection failed can be observed
+    /// (a refusal arrives sooner than a timeout), which is enough to map open
+    /// ports. Turn it on only where every such party is trusted with that
+    /// reach, or put the service in a network segment that holds nothing else.
     pub fn allow_private_endpoints(mut self, allow: bool) -> Self {
         self.foreign_policy = if allow {
             vta_sdk::http::EndpointPolicy::private_allowed()
@@ -146,8 +157,39 @@ impl VtnClient {
     }
 
     /// POST to an absolute URL (a community's relay endpoint).
+    ///
+    /// The URL is a party's, so it is vetted and sent as [`Self::get_url`]
+    /// fetches: [`vta_sdk::http::guard_peer_endpoint`], then the hardened
+    /// foreign-fetch client (no redirects, every resolved address vetted), the
+    /// answer read under [`MAX_FETCHED_BODY`].
     pub async fn post_url(&self, url: &str, body: &Value) -> Result<Value> {
-        self.send(self.http.post(url).json(body)).await
+        use vta_sdk::http::{foreign_fetch_client_for, guard_peer_endpoint, read_body_capped};
+        guard_peer_endpoint(url, self.foreign_policy)
+            .map_err(|e| ClientError::Unexpected(format!("refusing to send to {url}: {e}")))?;
+        let res = foreign_fetch_client_for(self.foreign_policy)
+            .post(url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let status = res.status();
+        let bytes = read_body_capped(res, MAX_FETCHED_BODY)
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(ClientError::Http {
+                status: status.as_u16(),
+                message: body["message"].as_str().unwrap_or("no message").to_string(),
+            });
+        }
+        Ok(body)
+    }
+
+    /// The policy [`Self::get_url`], [`Self::post_url`] and `send_request_to` vet a
+    /// party-named URL under.
+    pub(crate) fn foreign_policy(&self) -> vta_sdk::http::EndpointPolicy {
+        self.foreign_policy
     }
 
     /// GET an absolute URL (a status list).

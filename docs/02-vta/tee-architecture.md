@@ -331,8 +331,21 @@ it *client-side* at first-boot bootstrap:
 pnm bootstrap connect \
     --vta-did "$VTA_DID" \
     --claim-did "$CLAIM_DID" \
-    --expect-pcr0 "$EXPECTED_PCR0"
+    --expect-pcr0 "$EXPECTED_PCR0" \
+    --expect-key-arn "$TENANT_KMS_KEY_ARN"   # required for a fleet image
 ```
+
+**Pin the KMS key on a fleet image (VTI-B034).** In fleet mode
+(`BAKE_CONFIG=false`) one PCR0 serves every tenant, and the parent supplies
+`tee.kms.key_arn`, the key the first-boot seed is sealed under. PCR0 does not
+cover that key, so a hostile parent can supply one it controls.
+`--expect-key-arn` makes `connect` verify a fresh
+`vta/attestation/config-report` before it sends the claim
+(`vta_sdk::attestation::verify_config_attestation`: Nitro root, nonce, PCR0,
+and the attested key ARN). It refuses on any mismatch, with the first boot
+unspent. On a baked image the key ARN is inside the PCR0 measurement, so the
+check is redundant there. `connect` cannot tell the two kinds of image apart,
+so without the flag it warns rather than refuses.
 
 **Only the pre-registered claim DID can claim.** Before the VTA exists, run
 `pnm bootstrap claim-did create` on the machine that will claim it.
