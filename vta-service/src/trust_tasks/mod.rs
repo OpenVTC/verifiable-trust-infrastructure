@@ -3684,6 +3684,10 @@ dispatch_table! {
     // for the principal's key — NOT on `Sign`, which would grant far more.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2 => room_keys::handle_present
         [ None Metadata false ],
+    // 0.2, plus an optional earlier end for the leaf and an opaque grant identifier for the
+    // audit row; neither enters the authorization decision.
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3 => room_keys::handle_present_v0_3
+        [ None Metadata false ],
     // Group custody: how a group reaches this VTA, and what it does with one.
     // Three inbound (a room's owner reaching us) and one outbound-facing; only
     // `open` is capability-gated, because only it is our own principal asking.

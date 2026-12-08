@@ -2934,6 +2934,358 @@ mod tests {
         ));
     }
 
+    // ─── rooms/keys/present/0.3 ─────────────────────────────────────────────
+
+    const PRESENT_0_2: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2;
+    const PRESENT_0_3: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3;
+
+    /// A delegate-free caller (`admin`, alice's context) whose entry presents in `f`'s room,
+    /// with an optional end time for it (epoch seconds) and leaf-lifetime cap.
+    async fn present_caller(f: &Fx, until: Option<u64>, cap: Option<u64>) -> AuthClaims {
+        let client = Party::new();
+        let mut row = json!({
+            "did": client.did, "role": "admin", "label": null,
+            "allowed_contexts": ["alice"], "created_at": 0, "created_by": "test",
+            "presentation_rooms": [f.room.did],
+        });
+        if let Some(until) = until {
+            row["presentation_room_until"] = json!({ f.room.did.clone(): until });
+        }
+        if let Some(cap) = cap {
+            row["presentation_lifetime_secs"] = json!(cap);
+        }
+        let entry: vti_common::acl::AclEntry = serde_json::from_value(row).unwrap();
+        vti_common::acl::store_acl_entry(&f.state.acl_ks, &entry)
+            .await
+            .unwrap();
+        AuthClaims {
+            did: client.did.clone(),
+            role: Role::Admin,
+            allowed_contexts: vec!["alice".into()],
+            ..crate::test_support::super_admin_claims()
+        }
+    }
+
+    /// `rooms/keys/present` at `uri`, through its handler, as the wire answers it.
+    async fn present_doc(f: &Fx, auth: &AuthClaims, uri: &str, payload: Value) -> Value {
+        let doc = request(uri, payload);
+        let out = if uri == PRESENT_0_3 {
+            super::super::room_keys::handle_present_v0_3(&f.state, auth, doc).await
+        } else {
+            super::super::room_keys::handle_present(&f.state, auth, doc).await
+        };
+        body(out)
+    }
+
+    /// The minted leaf's `validUntil`, checked against the `expiresAt` the caller is told.
+    fn leaf_until(out: &Value) -> chrono::DateTime<Utc> {
+        let p = &out["payload"];
+        let leaf: Value =
+            serde_json::from_str(p["presentation"]["authority"][0].as_str().expect("a leaf"))
+                .unwrap();
+        let t: chrono::DateTime<Utc> = leaf["validUntil"].as_str().unwrap().parse().unwrap();
+        let told: chrono::DateTime<Utc> = p["expiresAt"].as_str().unwrap().parse().unwrap();
+        assert_eq!(t, told, "the leaf and expiresAt agree: {out}");
+        t
+    }
+
+    /// Every `rooms.keys.present` audit row's `(outcome, detail)`, oldest first.
+    async fn present_rows(state: &AppState) -> Vec<(String, Value)> {
+        let mut rows: Vec<(String, String, Value)> = state
+            .audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .expect("scan the audit log")
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+            .filter(|r| r["event"]["data"]["action"] == "rooms.keys.present")
+            .map(|r| {
+                (
+                    r["timestamp"].as_str().unwrap_or_default().to_string(),
+                    r["event"]["data"]["outcome"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    r["event"]["data"]["detail"]
+                        .as_str()
+                        .and_then(|d| serde_json::from_str(d).ok())
+                        .unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter().map(|(_, o, d)| (o, d)).collect()
+    }
+
+    fn whole(t: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+        chrono::DateTime::from_timestamp(t.timestamp(), 0).unwrap()
+    }
+
+    fn rfc3339(t: chrono::DateTime<Utc>) -> String {
+        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn near(a: chrono::DateTime<Utc>, b: chrono::DateTime<Utc>) -> bool {
+        (a - b).num_seconds().abs() <= 5
+    }
+
+    /// `rooms/keys/present/0.3` *Leaf lifetime*: an earlier `validUntil` is the leaf's end,
+    /// exactly; a later one changes nothing (the four hours stand); and with the entry's end
+    /// time for the room and its leaf-lifetime cap, the earliest of all of them wins.
+    #[tokio::test]
+    async fn present_0_3_valid_until_only_narrows_the_leaf() {
+        let f = fixture(&["read", "write"]).await;
+        let ask = |auth: AuthClaims, until: chrono::DateTime<Utc>| {
+            let f = &f;
+            async move {
+                present_doc(
+                    f,
+                    &auth,
+                    PRESENT_0_3,
+                    json!({ "roomId": f.room.did, "action": "read", "validUntil": rfc3339(until) }),
+                )
+                .await
+            }
+        };
+
+        // No entry limits: an end 30 minutes away is the leaf's end, exactly.
+        let auth = present_caller(&f, None, None).await;
+        let end = whole(Utc::now() + Span::minutes(30));
+        assert_eq!(leaf_until(&ask(auth.clone(), end).await), end);
+        // Ten hours away is later than the four-hour maximum: nothing changes.
+        let out = ask(auth.clone(), Utc::now() + Span::hours(10)).await;
+        assert!(near(leaf_until(&out), Utc::now() + Span::hours(4)), "{out}");
+
+        // The room's end time (20 minutes) is earlier than the request's 30: it wins.
+        let room_end = Utc::now() + Span::minutes(20);
+        let auth = present_caller(&f, Some(room_end.timestamp() as u64), None).await;
+        assert_eq!(leaf_until(&ask(auth.clone(), end).await), whole(room_end));
+        // A request for 10 minutes is earlier than the room's 20: it wins.
+        let ten = whole(Utc::now() + Span::minutes(10));
+        assert_eq!(leaf_until(&ask(auth, ten).await), ten);
+
+        // A one-hour cap is earlier than a request for two hours: the cap wins.
+        let auth = present_caller(&f, None, Some(3_600)).await;
+        let out = ask(auth.clone(), Utc::now() + Span::hours(2)).await;
+        assert!(near(leaf_until(&out), Utc::now() + Span::hours(1)), "{out}");
+        // A request for 30 minutes is earlier than the cap: it wins.
+        assert_eq!(leaf_until(&ask(auth, end).await), end);
+
+        // All three: the room's 20 minutes is the earliest of request, room end and cap.
+        let auth = present_caller(&f, Some(room_end.timestamp() as u64), Some(3_600)).await;
+        assert_eq!(leaf_until(&ask(auth, end).await), whole(room_end));
+    }
+
+    /// A `validUntil` at or before the oracle's current time is `malformedRequest`, and
+    /// nothing is minted: no presentation, no success audit row.
+    #[tokio::test]
+    async fn present_0_3_refuses_a_past_valid_until_and_mints_nothing() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        for until in [
+            Utc::now() - Span::seconds(1),
+            Utc::now() - Span::days(1),
+            whole(Utc::now()),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                PRESENT_0_3,
+                json!({ "roomId": f.room.did, "action": "read", "validUntil": rfc3339(until) }),
+            )
+            .await;
+            assert_eq!(code(&out), "malformedRequest", "{out}");
+            assert!(out["payload"].get("presentation").is_none(), "{out}");
+        }
+        assert!(
+            present_rows(&f.state).await.is_empty(),
+            "no audit row of a mint that did not happen"
+        );
+    }
+
+    /// `grantId` is recorded in the `rooms.keys.present` audit row as received, beside the
+    /// requested end, and is never placed in the presentation.
+    #[tokio::test]
+    async fn present_0_3_records_the_grant_id_and_keeps_it_out_of_the_presentation() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        let grant = "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44";
+        let end = whole(Utc::now() + Span::minutes(45));
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({
+                "roomId": f.room.did, "action": "read",
+                "validUntil": rfc3339(end), "grantId": grant,
+                // A client's own description of the grant: ignored, never verified.
+                "ext": { "com.example.client": { "readGrant": { "grantId": grant } } },
+            }),
+        )
+        .await;
+        assert_eq!(leaf_until(&out), end);
+        let presentation = out["payload"]["presentation"].to_string();
+        assert!(
+            !presentation.contains(grant),
+            "the grant id is never in the presentation: {presentation}"
+        );
+        assert!(!presentation.contains("com.example.client"));
+
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (outcome, detail) = &rows[0];
+        assert_eq!(outcome, "success");
+        assert_eq!(detail["grantId"], json!(grant), "{detail}");
+        assert_eq!(
+            detail["requestedValidUntil"],
+            json!(rfc3339(end)),
+            "{detail}"
+        );
+        assert_eq!(detail["validUntil"], json!(rfc3339(end)), "{detail}");
+        assert!(detail.get("ext").is_none(), "{detail}");
+
+        // Without either member the row carries neither.
+        present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({ "roomId": f.room.did, "action": "read" }),
+        )
+        .await;
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].1.get("grantId").is_none(), "{:?}", rows[1]);
+        assert!(
+            rows[1].1.get("requestedValidUntil").is_none(),
+            "{:?}",
+            rows[1]
+        );
+    }
+
+    /// Two requests that differ only in `grantId` are decided identically: the same leaf for
+    /// one the principal holds, the same refusal for one it does not and for a room outside
+    /// the caller's entry.
+    #[tokio::test]
+    async fn present_0_3_grant_id_never_changes_the_decision() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, Some(3_600)).await;
+        let with_and_without = |payload: Value| {
+            let f = &f;
+            let auth = auth.clone();
+            async move {
+                let mut granted = payload.clone();
+                granted["grantId"] = json!("grant-0001");
+                (
+                    present_doc(f, &auth, PRESENT_0_3, payload).await,
+                    present_doc(f, &auth, PRESENT_0_3, granted).await,
+                )
+            }
+        };
+
+        // Granted: the same action, the same lifetime.
+        let (a, b) = with_and_without(json!({ "roomId": f.room.did, "action": "read" })).await;
+        assert!(near(leaf_until(&a), leaf_until(&b)), "{a}\n{b}");
+        let actions = |out: &Value| {
+            let leaf: Value = serde_json::from_str(
+                out["payload"]["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            leaf["credentialSubject"].clone()
+        };
+        assert_eq!(
+            actions(&a)["actions"].clone(),
+            actions(&b)["actions"].clone()
+        );
+
+        // Refused: an action the principal does not hold, either way.
+        let (a, b) = with_and_without(json!({ "roomId": f.room.did, "action": "admin" })).await;
+        assert!(!code(&a).is_empty(), "admin is not held: {a}");
+        assert_eq!(code(&a), code(&b), "{a}\n{b}");
+
+        // Refused: a room the caller's entry does not name, either way.
+        let (a, b) =
+            with_and_without(json!({ "roomId": "did:key:zElsewhere", "action": "read" })).await;
+        assert_eq!(code(&a), "permissionDenied", "{a}");
+        assert_eq!(code(&a), code(&b), "{a}\n{b}");
+    }
+
+    /// A `grantId` outside the schema's 1–128 printable ASCII characters, no whitespace, is
+    /// `malformedRequest`, and nothing is minted.
+    #[tokio::test]
+    async fn present_0_3_refuses_a_malformed_grant_id() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        for bad in [
+            "x".repeat(129),
+            "has space".to_string(),
+            "tab\there".to_string(),
+            "line\nbreak".to_string(),
+            String::new(),
+            "caf\u{e9}".to_string(),
+        ] {
+            let out = present_doc(
+                &f,
+                &auth,
+                PRESENT_0_3,
+                json!({ "roomId": f.room.did, "action": "read", "grantId": bad }),
+            )
+            .await;
+            assert_eq!(code(&out), "malformedRequest", "{bad:?}: {out}");
+        }
+        // The longest the schema allows is fine.
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_3,
+            json!({ "roomId": f.room.did, "action": "read", "grantId": "~".repeat(128) }),
+        )
+        .await;
+        assert!(out["payload"]["presentation"].is_object(), "{out}");
+        assert_eq!(present_rows(&f.state).await.len(), 1, "only the good one");
+    }
+
+    /// 0.2 is served unchanged beside 0.3: the four-hour leaf, an audit row with neither of
+    /// 0.3's members, and its closed request still refusing them.
+    #[tokio::test]
+    async fn present_0_2_is_unchanged_beside_0_3() {
+        let f = fixture(&["read"]).await;
+        let auth = present_caller(&f, None, None).await;
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_2,
+            json!({ "roomId": f.room.did, "action": "read" }),
+        )
+        .await;
+        assert!(
+            out["type"].as_str().unwrap().starts_with(PRESENT_0_2),
+            "{out}"
+        );
+        assert!(near(leaf_until(&out), Utc::now() + Span::hours(4)), "{out}");
+        let rows = present_rows(&f.state).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.get("grantId").is_none());
+        assert!(rows[0].1.get("requestedValidUntil").is_none());
+
+        let out = present_doc(
+            &f,
+            &auth,
+            PRESENT_0_2,
+            json!({
+                "roomId": f.room.did, "action": "read",
+                "validUntil": rfc3339(Utc::now() + Span::minutes(5)),
+            }),
+        )
+        .await;
+        assert_eq!(
+            code(&out),
+            "malformedRequest",
+            "0.2 has no validUntil: {out}"
+        );
+    }
+
     /// The stored role wins over the token's: an entry narrowed from `admin` to
     /// `application` after sign-in is a delegate on its next request.
     #[tokio::test]

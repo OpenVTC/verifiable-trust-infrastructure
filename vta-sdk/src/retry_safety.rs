@@ -846,6 +846,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Keying it would buy a dedup record against a duplicate that costs
     // nothing, at the price of failing a retry the caller legitimately needs.
     (trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2, RetrySafe),
+    // 0.3 as 0.2: a retry mints another leaf no longer-lived than the first (the same
+    // `validUntil` narrows it the same way, and one now in the past is refused) and writes a
+    // second audit row of a mint that did happen. `grantId` decides nothing.
+    (trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3, RetrySafe),
     // Signs and records the disclosure, like `rooms/keys/present`: a retry makes a
     // second presentation of the same claims for the same audience and nonce,
     // which the verifier accepts at most once, and a second record of a

@@ -949,6 +949,16 @@ pub const TASK_VTA_MEMORY_GET_0_3: &str =
 /// Auth: `roomPresent` capability, plus context access for the principal's key.
 pub const TASK_ROOMS_KEYS_PRESENT_0_2: &str = "https://trusttasks.org/spec/rooms/keys/present/0.2";
 
+/// `spec/rooms/keys/present/0.3` — [`TASK_ROOMS_KEYS_PRESENT_0_2`], plus two optional
+/// members: `validUntil`, an earlier end for the minted leaf (the VTA takes the earliest of
+/// it, the caller's entry's end time for the room, the entry's leaf-lifetime cap and four
+/// hours; a value at or before now is `malformedRequest`), and `grantId`, an opaque
+/// identifier recorded in the VTA's audit row and nothing else. Neither affects
+/// authorization. Auth: `roomPresent` capability, plus context access for the principal's
+/// key.
+pub const TASK_ROOMS_KEYS_PRESENT_0_3: &str =
+    <vti_specs::rooms::keys::present::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/rooms/keys/open/0.2` — an agent sends a sealed record and gets its
 /// plaintext; the key never crosses. `unknownEpoch` declares its `details`:
 /// `reason` is `notDelivered` (catch up and retry), `beyondChain` (the retained
@@ -3713,6 +3723,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_MEMORY_LIST_0_4,
     TASK_VTA_MEMORY_GET_0_3,
     TASK_ROOMS_KEYS_PRESENT_0_2,
+    TASK_ROOMS_KEYS_PRESENT_0_3,
     TASK_ROOMS_KEYS_OPEN_0_2,
     TASK_ROOMS_KEYS_OPEN_0_3,
     TASK_ROOMS_KEYS_KEY_PACKAGE_0_2,
