@@ -31,10 +31,10 @@ name: Release-plz
 # anything: `release-plz-verify` packages and verify-builds every crate about to
 # publish with `contents: read` and nothing else, and `release-plz-release`
 # publishes them with `--no-verify` (`publish_no_verify`, release-plz.toml) and
-# RUSTC=/bin/false. The release identity (the GitHub App, or a PAT fallback) is
-# read only from GitHub Environment secrets: `release` for the publishing job,
-# `release-bot` (main only, no reviewer) for the Release PR job. See RELEASING.md,
-# "Setup this depends on".
+# RUSTC=/bin/false. The release identity (RELEASE_PLZ_TOKEN, a fine-grained PAT,
+# or the optional GitHub App) is read only from GitHub Environment secrets:
+# `release` for the publishing job, `release-bot` (main only, no reviewer) for
+# the Release PR job. See RELEASING.md, "Setup this depends on".
 
 on:
   push:
@@ -288,13 +288,13 @@ jobs:
       # The token release-plz tags and creates GitHub Releases with, checked
       # before anything else runs (#2646). On 2026-11-10 an invalid
       # RELEASE_PLZ_TOKEN surfaced only as `gh: Bad credentials (HTTP 401)` in
-      # the third publishing attempt, five runs in a row. The GitHub App
-      # (vars.RELEASE_APP_ID) is the intended identity; its token lives an
-      # hour, so each publishing pass below mints its own. RELEASE_PLZ_TOKEN
-      # is a fallback that must be a `release` ENVIRONMENT secret: this job is
-      # the only one that reads it, and a repository secret is readable by any
-      # writer's pull request. The GITHUB_TOKEN fallback keeps the old
-      # behaviour when neither is configured.
+      # the third publishing attempt, five runs in a row. RELEASE_PLZ_TOKEN
+      # is a secret of the `release` ENVIRONMENT, never of the repository: a
+      # repository secret is readable by any writer's pull request. The
+      # optional GitHub App (vars.RELEASE_APP_ID) is used instead when its
+      # key is set; an App token lives an hour, so each publishing pass below
+      # mints its own. The GITHUB_TOKEN fallback keeps the old behaviour when
+      # neither is configured.
       - name: Release token
         id: token
         uses: ./.github/actions/release-token
@@ -552,8 +552,8 @@ jobs:
     # simply left describing an older main. Read a Release PR's `updatedAt`
     # against main's HEAD before merging it; do not assume it regenerated.
     timeout-minutes: 30
-    # The release identity's credentials (the GitHub App's key) are secrets of
-    # this environment, not of the repository: a repository secret is
+    # The release identity's credentials (RELEASE_PLZ_TOKEN, or the optional
+    # GitHub App's key) are secrets of this environment, not of the repository: a repository secret is
     # readable by any writer's pull request, which runs that PR's own
     # workflow files. `release-bot` allows main only and has no reviewer, so
     # the Release PR still regenerates on every merge without asking anyone.
@@ -589,15 +589,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Checked first (#2646); see the release job. The App only: no PAT
-      # outside the `release` environment. The GITHUB_TOKEN fallback is the
-      # degraded mode described at "Run release-plz" below.
+      # Checked first (#2646); see the release job. RELEASE_PLZ_TOKEN (or the
+      # App's key) comes from the `release-bot` environment. The GITHUB_TOKEN
+      # fallback is the degraded mode described at "Run release-plz" below.
       - name: Release token
         id: token
         uses: ./.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install system dependencies
@@ -623,7 +624,7 @@ jobs:
         with:
           command: release-pr
         env:
-          # The GitHub App token, falling back to the default token.
+          # The release token (PAT or App), falling back to the default token.
           #
           # THE FALLBACK SHIPS A RELEASE NOBODY TESTED. GitHub suppresses
           # workflow runs for events authored by GITHUB_TOKEN, so with the
@@ -634,10 +635,9 @@ jobs:
           # waits on checks that never start, which is safer but just as stuck. The repo has hit the same
           # suppression before, on the self-pin refresh PR (#706/#711/#714/#720).
           #
-          # Configure the release GitHub App (vars.RELEASE_APP_ID, and
-          # RELEASE_APP_PRIVATE_KEY as a `release-bot` environment secret).
-          # Until then, close-and-reopen the Release PR to trigger CI before
-          # merging it.
+          # Set RELEASE_PLZ_TOKEN as a `release-bot` environment secret (or
+          # the optional App). Until then, close-and-reopen the Release PR to
+          # trigger CI before merging it.
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
 
       # Raise any crate the Release PR proposes inside a release branch's

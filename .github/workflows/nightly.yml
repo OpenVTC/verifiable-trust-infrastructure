@@ -14,12 +14,12 @@ name: Nightly
 # answers `run=true` for any non-PR event), so a skipped job here is one that
 # is PR-only by design, never a filtered one.
 #
-# The ref is moved with the release GitHub App's token
-# (.github/actions/release-token), not GITHUB_TOKEN: a push made with
-# GITHUB_TOKEN triggers no workflows, and the push to nightly is what runs
-# ci.yml and docker.yml on it. The App's key is a secret of the `release-bot`
+# The ref is moved with the release token (.github/actions/release-token:
+# RELEASE_PLZ_TOKEN, or the optional GitHub App), not GITHUB_TOKEN: a push made
+# with GITHUB_TOKEN triggers no workflows, and the push to nightly is what runs
+# ci.yml and docker.yml on it. The token is a secret of the `release-bot`
 # environment (main only), never a repository secret, which any writer's pull
-# request could read (SEC-4254); there is no PAT fallback here.
+# request could read (SEC-4254).
 on:
   schedule:
     - cron: "0 2 * * *"
@@ -55,6 +55,7 @@ jobs:
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
       - name: Find the newest fully green main commit and fast-forward to it
         env:

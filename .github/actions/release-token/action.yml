@@ -1,9 +1,9 @@
 name: Release token
 description: >
   The token the release workflows push, tag and open pull requests with: a
-  GitHub App installation token (the intended path), otherwise the
-  RELEASE_PLZ_TOKEN PAT where a `release` environment job still passes one.
-  Either way it is checked against the API before any step uses it, and a bad
+  GitHub App installation token when the optional App is configured, otherwise
+  the RELEASE_PLZ_TOKEN fine-grained PAT from the job's environment. Either way
+  it is checked against the API before any step uses it, and a bad or missing
   one fails the job with an error that says so.
 
 # #2646. On 2026-11-10 RELEASE_PLZ_TOKEN stopped authenticating for about
@@ -27,10 +27,9 @@ description: >
 #
 # Where the secrets live (SEC-4254). A same-repository pull request runs its
 # own copy of the workflow files, so it can read any REPOSITORY secret. The
-# App key and the PAT are therefore ENVIRONMENT secrets: the key in `release`
-# and `release-bot`, the PAT (if kept at all) in `release` only, and every
-# caller of this action declares one of those environments. Only the
-# `release` jobs pass `pat`. RELEASING.md, "Setup this depends on".
+# PAT (and the App key, if used) are therefore ENVIRONMENT secrets of
+# `release` and `release-bot`, and every caller of this action declares one of
+# those environments. RELEASING.md, "Setup this depends on".
 # An installation token lives one hour, so a job that runs longer mints one per
 # phase (publish.yml mints one per publishing pass).
 #
@@ -89,7 +88,7 @@ runs:
           token=$FALLBACK; source=github-token; name="GITHUB_TOKEN"
           echo "::warning::neither the release GitHub App nor RELEASE_PLZ_TOKEN is configured; using GITHUB_TOKEN, whose pushes and pull requests trigger no workflows"
         else
-          echo "::error::no release token: set vars.RELEASE_APP_ID and the RELEASE_APP_PRIVATE_KEY secret of this job's environment (RELEASING.md, 'Setup this depends on')"
+          echo "::error::no release token: set RELEASE_PLZ_TOKEN as a secret of this job's environment (release or release-bot), or the optional App (vars.RELEASE_APP_ID + RELEASE_APP_PRIVATE_KEY). See RELEASING.md, 'Setup this depends on'."
           exit 1
         fi
         # Exit status, not output: on a 401 `gh api` prints the error body.

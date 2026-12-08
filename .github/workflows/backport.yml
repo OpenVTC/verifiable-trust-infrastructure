@@ -10,11 +10,12 @@ name: Backport
 # pull_request_target, so it runs with this repository's token even for a PR
 # from a fork. It checks out no PR code to run: the action only cherry-picks
 # the commits a maintainer already merged. The PR is opened with the release
-# GitHub App's token (.github/actions/release-token) because one opened with
-# GITHUB_TOKEN triggers no workflows, and the backport needs CI (required on
-# release/**). The App's key is a secret of the `release-bot` environment,
-# whose branch rule (main) is checked against the base branch here; no PAT
-# fallback (SEC-4254).
+# token (.github/actions/release-token: RELEASE_PLZ_TOKEN, or the optional
+# GitHub App) because one opened with GITHUB_TOKEN triggers no workflows, and
+# the backport needs CI (required on release/**). The token is a secret of the
+# `release-bot` environment, never of the repository (SEC-4254). Under
+# pull_request_target the run's ref is the PR's base branch, main, which is
+# what the environment's branch rule is checked against.
 #
 # A failed run drops nothing for good: re-run it from the Actions tab once the
 # token is fixed, or remove and re-add the label.
@@ -61,6 +62,7 @@ jobs:
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          pat: ${{ secrets.RELEASE_PLZ_TOKEN }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -364,58 +364,96 @@ release from the branch's `RELEASE` file. The procedures are in
 
 ## Setup this depends on
 
-- **The release GitHub App** — the identity release-plz, Nightly, Backport and
-  *Prepare a named release* push, tag and open PRs as. GitHub suppresses
+- **The release token** — the identity release-plz, Nightly, Backport and
+  *Prepare a named release* push, tag and open PRs as: `RELEASE_PLZ_TOKEN`, a
+  fine-grained PAT, or the optional GitHub App below. GitHub suppresses
   workflow runs for events authored by the default `GITHUB_TOKEN`, so without
-  it the Release PR opens with no CI on it (close-and-reopen it to trigger CI
-  before merging). The workflows check the token before using it
+  one the Release PR opens with no CI on it (close-and-reopen it to trigger CI
+  before merging). The workflows check the token before using it, and fail
+  naming it when it is missing, expired or revoked
   (`.github/actions/release-token`, #2646).
-- **Its credentials are environment secrets, never repository secrets**
-  (SEC-4254). A same-repository pull request runs its own copy of the workflow
-  files, so any writer can read every repository secret by opening one. An
-  environment secret reaches only a job that names the environment and runs on
-  a branch the environment allows:
+- **It is an environment secret, never a repository secret** (SEC-4254). A
+  same-repository pull request runs its own copy of the workflow files, so any
+  writer can read every repository secret by opening one. An environment
+  secret reaches only a job that names the environment and runs on a branch
+  the environment allows:
 
-  | Environment | Branches | Reviewers | Secrets | Jobs |
+  | Environment | Branches | Reviewers | Secret | Jobs |
   |---|---|---|---|---|
-  | `release` | `main`, `release/*` | the release maintainers | `RELEASE_APP_PRIVATE_KEY`; `RELEASE_PLZ_TOKEN` only if a PAT fallback is kept | `Release-plz release`, *Prepare a named release* |
-  | `release-bot` | `main` only | none | `RELEASE_APP_PRIVATE_KEY` | `Release-plz PR`, Nightly, Backport |
+  | `release` | `main`, `release/*` | the release maintainers | `RELEASE_PLZ_TOKEN` | `Release-plz release`, *Prepare a named release* |
+  | `release-bot` | `main` only | none | `RELEASE_PLZ_TOKEN` | `Release-plz PR`, Nightly, Backport |
 
-  `RELEASE_APP_ID` stays a repository **variable** (not a secret).
+  No pull-request job reads it, and nothing needs a repository-level secret.
+  While a repository secret of the same name still exists, jobs in these
+  environments read the environment's value (it takes precedence), but PRs can
+  still read the repository one: delete it.
 - **Trusted Publishing** — crates.io mints a short-lived token per run from the
   workflow's OIDC identity; no registry token is stored in this repo. See
   `docs/05-design-notes/trusted-publishing.md`.
 
-### Moving the release identity off the personal token (SEC-4254)
+### Moving the release token into environments (SEC-4254)
 
 Settings, in this order; none of them is in a file:
 
-1. **Create the GitHub App** (org settings → Developer settings → GitHub Apps),
-   no webhook, installed on **this repository only**, with repository
-   permissions **Contents: read and write**, **Pull requests: read and write**,
-   **Actions: read** (Nightly reads CI runs with the App's token) and
-   **Metadata: read** (mandatory). Nothing else: no Workflows, Administration
-   or Environments permission, so the App can neither edit workflow files nor
-   approve a deployment.
-2. Generate a private key. Set the repository **variable** `RELEASE_APP_ID` to
-   the App's ID.
-3. **Create the environment `release-bot`**: deployment branches "Selected
+1. **Create a fine-grained PAT** (the release maintainer's account → Settings →
+   Developer settings → Fine-grained tokens): resource owner **OpenVTC**,
+   repository access **only `verifiable-trust-infrastructure`**, expiry
+   **90 days**, repository permissions:
+   - **Contents: read and write** — tags, Releases, pushes to the Release PR,
+     prep and backport branches;
+   - **Pull requests: read and write** — the Release PR, prep and backport PRs;
+   - **Actions: read** — Nightly reads CI runs;
+   - **Workflows: read and write** — GitHub refuses a push or ref move by a
+     token without it when the change brings in `.github/workflows/` edits.
+     Nightly fast-forwards over such commits whenever main changed a workflow
+     (#3093 did), release-plz resets the Release PR's branch to main, and a
+     backport of a CI fix cherry-picks one. Without it those fail, loudly;
+   - Metadata: read (always on).
+
+   If the organisation requires approval for fine-grained tokens, an org
+   owner must approve it before it works.
+2. **Create the environment `release-bot`**: deployment branches "Selected
    branches", `main` only; no required reviewers. Add the secret
-   `RELEASE_APP_PRIVATE_KEY` (the whole PEM).
-4. **In the `release` environment** add the same `RELEASE_APP_PRIVATE_KEY`.
-   Keep `RELEASE_PLZ_TOKEN` there only if you want a PAT fallback, and then as
-   an environment secret of `release`, never of the repository.
-5. Set the repository variable **`RELEASE_BOT_LOGINS`** to the App's bot login
-   (`<app-slug>[bot]`), so CI recognises the Release PR it opens (VTI-B002).
-6. Add the App as a bypass actor on the **`nightly` ruleset** (it restricts
-   updates; today only the admin role, the PAT owner's, passes), since Nightly
-   moves that ref with the App's token.
-7. Merge the change that reads the key from the environments, then check one
-   run each of `Release-plz PR`, Nightly and a Backport.
-8. **Delete the repository secret `RELEASE_PLZ_TOKEN`**, and **revoke the PAT**
-   on its owner's account (rotate it if a `release` fallback is kept). It was
-   readable by any writer's PR while it was a repository secret, so treat it
-   as exposed.
+   `RELEASE_PLZ_TOKEN` (the new PAT). Add the same secret to the **`release`**
+   environment.
+3. **Merge** the change that reads the token from the environments, then check
+   one run each of `Release-plz PR`, Nightly and a Backport.
+4. **Delete the repository secret `RELEASE_PLZ_TOKEN`**, and **revoke the old
+   PAT**. It was readable by any writer's PR while it was a repository secret,
+   so treat it as exposed.
+
+Then: renew the PAT before it expires (an expired token fails the Release-plz,
+Nightly and Backport runs, naming `RELEASE_PLZ_TOKEN`), and update it in both
+environments.
+
+Leave the repository variable `RELEASE_BOT_LOGINS` **empty** while the token is
+a person's PAT. The Release PR is then opened as that person, and naming them
+there would run the `release bump is large enough` guard on every PR they open
+and skip builds on any `release-plz-*` PR of theirs. Empty, the Release PR is
+built like any other PR, as today.
+
+No ruleset changes: the `nightly` ruleset lets the admin role update the ref,
+and a fine-grained PAT acts as its owner, who holds that role.
+
+The Release PR's commit passes DCO as before: it is authored by the PAT's owner,
+an org member, and signed by GitHub (`.github/dco.yml`).
+
+### Optional: a GitHub App instead of the PAT
+
+An org owner can replace the PAT with an App: per-run tokens that cannot
+expire unnoticed, and a bot identity instead of a person's. The workflows use
+it whenever its ID and key are present, and the PAT otherwise.
+
+1. Create the App (org settings → Developer settings → GitHub Apps), no
+   webhook, installed on this repository only, with the same repository
+   permissions as the PAT above (Contents RW, Pull requests RW, Actions R,
+   Workflows RW, Metadata R).
+2. Set the repository **variable** `RELEASE_APP_ID`, and add the private key as
+   the secret `RELEASE_APP_PRIVATE_KEY` to **both** `release` and
+   `release-bot` (never the repository).
+3. Set `RELEASE_BOT_LOGINS` to `<app-slug>[bot]`, so CI recognises the Release
+   PR (VTI-B002), and add the App as a bypass actor on the `nightly` ruleset.
+4. Then `RELEASE_PLZ_TOKEN` can be removed from both environments and revoked.
 
 The App's commits pass DCO without a sign-off: dco2 skips commits authored by
 a bot.

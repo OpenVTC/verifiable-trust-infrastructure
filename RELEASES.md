@@ -192,11 +192,12 @@ These are settings, not files, so they are not in this PR:
   `branch rules`, block force pushes and deletion.
 - **Ruleset on `main`:** require a PR, and require `branch rules`. Allow the
   release manager, who runs `cut-release.py`, to create the branch.
-- **Ruleset on `nightly`:** block force pushes and deletion; only the release
-  GitHub App may update it.
-- **The release GitHub App** (contents and pull-requests write, actions read,
-  this repository only). Pushes and PRs made with `GITHUB_TOKEN` trigger no workflows, so
-  nightly, backports and prep PRs all use it. Its key is a secret of the
-  `release` and `release-bot` environments, never of the repository
+- **Ruleset on `nightly`:** block force pushes and deletion; only
+  `RELEASE_PLZ_TOKEN`'s identity (the admin role) may update it.
+- **`RELEASE_PLZ_TOKEN`**, a fine-grained PAT (contents, pull-requests and
+  workflows write, actions read, this repository only), or the optional
+  release GitHub App. Pushes and PRs made with `GITHUB_TOKEN` trigger no
+  workflows, so nightly, backports and prep PRs all use it. It is a secret of
+  the `release` and `release-bot` environments, never of the repository
   (RELEASING.md, "Setup this depends on"), so *Prepare a named release* runs
   in `release` and waits for its reviewer.
