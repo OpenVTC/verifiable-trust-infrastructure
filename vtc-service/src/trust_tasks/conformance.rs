@@ -1895,6 +1895,19 @@ fn table() -> Vec<Conformance> {
             })
         ),
         checked!(
+            s::storage::credentials::recipient::v0_2::Payload,
+            s::storage::credentials::recipient::v0_2::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                "verificationMethod": "did:webs:vtc.example.com:EAbcAid#DKey",
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                // The X-Wing encapsulation key the handler derives from the
+                // community's signing seed (1216 bytes, 1622 characters).
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+            })
+        ),
+        checked!(
             s::storage::configs::retire::v0_3::Payload,
             s::storage::configs::retire::v0_3::Response,
             json!({ "configId": "local", "reason": "moving to object storage" }),

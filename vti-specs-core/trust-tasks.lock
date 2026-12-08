@@ -1800,7 +1800,7 @@ digest = "sha256:77afb187a510fe2bf02d46dbea7e119af3bcf43fc820537a3d28b24e6ce14a3
 slug = "vault/upsert"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vault/upsert/0.4"
-digest = "sha256:1f9969a1d833f579ff506ae73f206b1011c2d59f8c945f57a388f7f204beceee"
+digest = "sha256:4872517b11430059f3ba3c277fbe2bac8ddbd3308ce9c7a08fa18a633cad696f"
 
 [[task]]
 slug = "vetting/decline"

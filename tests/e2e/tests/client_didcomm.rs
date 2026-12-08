@@ -1210,14 +1210,18 @@ async fn get_wrapping_key_dispatches_the_trust_task_via_didcomm() {
         if is_tt(
             msg_type,
             body,
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
         ) {
+            // 0.2 also carries the wrapping key's X-Wing encapsulation key,
+            // which a producer sealing v2 seals to.
+            let (_, kem) = vta_sdk::sealed_transfer::derive_xwing_keypair(&[7u8; 32]);
             tt_ok(
-                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
                 json!({
                     "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
                     "keyId": "k1",
                     "expiresAt": "2026-09-27T09:11:00Z",
+                    "kemKey": kem.to_wire(),
                 }),
             )
         } else {

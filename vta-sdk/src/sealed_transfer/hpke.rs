@@ -333,7 +333,11 @@ mod cbor_bytes {
                 Ok(v)
             }
         }
-        d.deserialize_bytes(V)
+        // `deserialize_byte_buf`, not `deserialize_bytes`: ciborium's
+        // `deserialize_bytes` reads only into its 4 KiB scratch buffer and
+        // refuses a longer byte string ("invalid type: bytes, expected
+        // bytes"), so a chunk carrying more than that would not open.
+        d.deserialize_byte_buf(V)
     }
 }
 
@@ -408,6 +412,20 @@ mod tests {
         let sealed = seal_v2(&pk, b"payload", b"aad").expect("seal");
         assert_eq!(sealed.kem_encap.len(), XWING_ENCAP_LEN);
         assert_eq!(open_v2(&sk, &sealed, b"aad").expect("open"), b"payload");
+    }
+
+    /// A chunk's ciphertext can be far larger than ciborium's 4 KiB scratch
+    /// buffer (an admin-rotation bundle is); its CBOR byte string must still
+    /// decode.
+    #[test]
+    fn v2_sealed_bytes_larger_than_the_cbor_scratch_buffer_round_trip() {
+        let (sk, pk) = generate_xwing_keypair();
+        let plaintext = vec![0x5a; 64 * 1024];
+        let sealed = seal_v2(&pk, &plaintext, b"aad").expect("seal");
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&sealed, &mut cbor).expect("encode");
+        let decoded: HpkeSealedV2 = ciborium::de::from_reader(&cbor[..]).expect("decode");
+        assert_eq!(open_v2(&sk, &decoded, b"aad").expect("open"), plaintext);
     }
 
     #[test]
