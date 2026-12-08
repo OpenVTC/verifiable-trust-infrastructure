@@ -1179,7 +1179,7 @@ mod vta_account {
     use vtc_service::rooms::vta_storage::{PeerError, VtaChannel, VtaStorage};
     use vti_common::blob_store::StorageOp;
 
-    const ISSUE: &str = "https://trusttasks.org/spec/external/credentials/issue/0.3";
+    const ISSUE: &str = "https://trusttasks.org/spec/external/credentials/issue/0.4";
     const BUCKET_URL: &str = "https://rooms.invalid/";
 
     /// A VTA holding one account, `known`, this community is bound to: it presigns

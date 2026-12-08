@@ -186,16 +186,89 @@ async fn resolve_webvh_keyagreement(
     // operator opted in to private hosts (local development against
     // `did:webvh:{SCID}:localhost%3A3000`), so a DID naming an internal host
     // still cannot make us dial it.
+    let did_doc = resolve_document_json(vta_did).await?;
+    extract_x25519_keyagreement(&did_doc)
+}
+
+/// A durable identity's verified DID document, as JSON, through the
+/// process-shared resolver (see [`resolve_webvh_keyagreement`] for why).
+async fn resolve_document_json(did: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let resolver = crate::resolver::shared_did_resolver(None)
         .await
         .map_err(|e| format!("DID resolver init failed: {e}"))?;
     let resolved = resolver
-        .resolve(vta_did)
+        .resolve(did)
         .await
-        .map_err(|e| format!("resolve did:webvh {vta_did}: {e}"))?;
-    let did_doc = serde_json::to_value(&resolved.doc)
-        .map_err(|e| format!("render did:webvh document for {vta_did}: {e}"))?;
-    extract_x25519_keyagreement(&did_doc)
+        .map_err(|e| format!("resolve {did}: {e}"))?;
+    Ok(serde_json::to_value(&resolved.doc)
+        .map_err(|e| format!("render the DID document for {did}: {e}"))?)
+}
+
+/// The key a sender seals to for a recipient DID that may publish an X-Wing
+/// key-agreement method (`keys/_shared/0.2` CONVENTIONS §7).
+#[cfg(feature = "sealed-transfer")]
+#[derive(Debug, Clone)]
+pub enum SealingKey {
+    /// The recipient's `XWingKeyAgreementKey2026` method: seal with sealed
+    /// transfer v2.
+    XWing {
+        kid: String,
+        key: crate::sealed_transfer::XWingPublicKey,
+    },
+    /// The recipient's X25519 key-agreement key: seal with sealed transfer v1.
+    X25519 { kid: String, key: [u8; 32] },
+}
+
+#[cfg(feature = "sealed-transfer")]
+impl SealingKey {
+    /// What [`crate::sealed_transfer::seal_payload_to`] seals to.
+    pub fn recipient(&self) -> crate::sealed_transfer::Recipient {
+        match self {
+            Self::XWing { key, .. } => crate::sealed_transfer::Recipient::XWing(key.clone()),
+            Self::X25519 { key, .. } => crate::sealed_transfer::Recipient::X25519(*key),
+        }
+    }
+}
+
+/// The key to seal a secret to for `did`, preferring a post-quantum one.
+///
+/// - A `did:key` publishes no X-Wing key: its X25519 derivation.
+/// - A `did:webvh`, a verified `did:scid` or a `did:webs`: the first
+///   `XWingKeyAgreementKey2026` method under its document's `keyAgreement`,
+///   checked as CONVENTIONS §7.2 requires; with none, its first X25519
+///   key-agreement key.
+///
+/// A published X-Wing method that **fails** its checks is an error, never a
+/// reason to use the X25519 key instead (§7.2): the recipient asked for the
+/// post-quantum seal, and a document altered so the method fails would
+/// otherwise downgrade it unseen.
+#[cfg(feature = "sealed-transfer")]
+pub async fn resolve_sealing_key(did: &str) -> Result<SealingKey, String> {
+    if did.starts_with("did:key:") || !crate::resolved_methods::is_durable_identity(did) {
+        return resolve_vta_keyagreement(did)
+            .await
+            .map(|(kid, key)| SealingKey::X25519 { kid, key })
+            .map_err(|e| e.to_string());
+    }
+    let doc = resolve_document_json(did)
+        .await
+        .map_err(|e| e.to_string())?;
+    sealing_key_from_document(&doc)
+}
+
+/// [`resolve_sealing_key`] over a document already resolved.
+#[cfg(feature = "sealed-transfer")]
+pub fn sealing_key_from_document(doc: &serde_json::Value) -> Result<SealingKey, String> {
+    match crate::sealed_transfer::xwing_vm::find_xwing_key_agreement(doc) {
+        Ok(Some((kid, key))) => Ok(SealingKey::XWing { kid, key }),
+        Err(invalid) => Err(format!(
+            "{invalid}; a published X-Wing key-agreement method that fails its checks is not \
+             replaced by the classical key"
+        )),
+        Ok(None) => extract_x25519_keyagreement(doc)
+            .map(|(kid, key)| SealingKey::X25519 { kid, key })
+            .map_err(|e| e.to_string()),
+    }
 }
 
 /// Walk a serde DID document JSON value and find the first keyAgreement
@@ -310,6 +383,75 @@ mod tests {
         buf.extend_from_slice(&[0xec, 0x01]);
         buf.extend_from_slice(bytes);
         multibase::encode(multibase::Base::Base58Btc, &buf)
+    }
+
+    #[cfg(feature = "sealed-transfer")]
+    fn xwing_doc(mb: &str) -> serde_json::Value {
+        let x = [7u8; 32];
+        serde_json::json!({
+            "id": "did:webvh:scid:example.com",
+            "verificationMethod": [
+                { "id": "did:webvh:scid:example.com#key-1", "type": "Multikey",
+                  "controller": "did:webvh:scid:example.com",
+                  "publicKeyMultibase": x25519_multikey(&x) },
+                { "id": "did:webvh:scid:example.com#key-3",
+                  "type": crate::sealed_transfer::xwing_vm::XWING_KEY_AGREEMENT_TYPE,
+                  "controller": "did:webvh:scid:example.com",
+                  "publicKeyMultibase": mb },
+            ],
+            "keyAgreement": ["#key-1", "#key-3"],
+        })
+    }
+
+    /// `external/credentials/issue/0.4` item 13: a published X-Wing
+    /// key-agreement method is sealed to (v2), ahead of the X25519 key listed
+    /// before it.
+    #[cfg(feature = "sealed-transfer")]
+    #[test]
+    fn issue_0_4_seals_v2_to_a_published_xwing_method() {
+        let (_, k) = crate::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[3u8; 32]);
+        let doc = xwing_doc(&crate::sealed_transfer::xwing_vm::encode_public_key_multibase(&k));
+        match sealing_key_from_document(&doc).unwrap() {
+            SealingKey::XWing { kid, key } => {
+                assert_eq!(kid, "did:webvh:scid:example.com#key-3");
+                assert_eq!(key, k);
+            }
+            other => panic!("expected the X-Wing key, got {other:?}"),
+        }
+        assert_eq!(
+            sealing_key_from_document(&doc)
+                .unwrap()
+                .recipient()
+                .version(),
+            2
+        );
+    }
+
+    /// `issue/0.4` item 13: with no X-Wing method, the X25519 key (v1).
+    #[cfg(feature = "sealed-transfer")]
+    #[test]
+    fn issue_0_4_seals_v1_when_only_x25519_is_published() {
+        let x = [7u8; 32];
+        let doc = serde_json::json!({
+            "id": "did:webvh:scid:example.com",
+            "keyAgreement": [{ "id": "did:webvh:scid:example.com#key-1", "type": "Multikey",
+                               "controller": "did:webvh:scid:example.com",
+                               "publicKeyMultibase": x25519_multikey(&x) }],
+        });
+        match sealing_key_from_document(&doc).unwrap() {
+            SealingKey::X25519 { key, .. } => assert_eq!(key, x),
+            other => panic!("expected the X25519 key, got {other:?}"),
+        }
+    }
+
+    /// `keys/_shared/0.2` CONVENTIONS §7.2: a published X-Wing method that
+    /// fails its checks is refused, never replaced by the X25519 key beside it.
+    #[cfg(feature = "sealed-transfer")]
+    #[test]
+    fn a_malformed_xwing_method_is_refused_not_downgraded() {
+        let short = multibase::encode(multibase::Base::Base58Btc, [9u8; 1215]);
+        let err = sealing_key_from_document(&xwing_doc(&short)).unwrap_err();
+        assert!(err.contains("not replaced by the classical key"), "{err}");
     }
 
     #[test]

@@ -2628,3 +2628,112 @@ fn trust_registry_prunes_every_transport_it_is_not_given() {
         assert_eq!(services[0]["type"], expected_type);
     }
 }
+
+// ── X-Wing key-agreement slots (`keys/_shared/0.2` CONVENTIONS §7) ───────────
+
+fn xwing_template(keys: Value, document: Value) -> Value {
+    json!({
+        "schemaVersion": 2,
+        "name": "pq-ka",
+        "kind": "integration",
+        "keys": keys,
+        "document": document,
+    })
+}
+
+fn xwing_document() -> Value {
+    json!({
+        "id": "{DID}",
+        "verificationMethod": [
+            { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+            { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{KA_KEY_MB}" },
+            { "id": "{DID}#key-2", "type": "XWingKeyAgreementKey2026", "controller": "{DID}",
+              "publicKeyMultibase": "{PQ_KA_KEY_MB}" },
+        ],
+        "keyAgreement": ["{DID}#key-1", "{DID}#key-2"],
+    })
+}
+
+/// An X-Wing key-agreement slot is accepted beside an X25519 `ka` slot, and
+/// renders into an `XWingKeyAgreementKey2026` method under `keyAgreement`.
+#[test]
+fn an_xwing_key_agreement_slot_is_published_beside_the_x25519_one() {
+    let tpl = DidTemplate::from_json(xwing_template(
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+            "pq-ka": { "purpose": "keyAgreement", "algorithms": ["xwing"] },
+        }),
+        xwing_document(),
+    ))
+    .expect("an X-Wing slot beside the X25519 one is valid");
+    let mut vars = TemplateVars::new();
+    vars.insert_string("DID", "did:webvh:QmS:example.com");
+    vars.insert_string("SIGNING_KEY_MB", "z6MkSigning");
+    vars.insert_string("KA_KEY_MB", "z6LSKa");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
+    let doc = tpl.render(&vars).expect("renders");
+    assert_eq!(
+        doc["verificationMethod"][2]["type"],
+        "XWingKeyAgreementKey2026"
+    );
+    assert_eq!(doc["verificationMethod"][2]["publicKeyMultibase"], "zXWing");
+}
+
+/// An X-Wing slot is derived from the X25519 `ka` slot, so a template without
+/// one is refused; and it names `xwing` alone, under `keyAgreement` only.
+#[test]
+fn an_xwing_slot_needs_an_x25519_ka_slot_and_names_xwing_alone() {
+    let err = DidTemplate::from_json(xwing_template(
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "pq-ka": { "purpose": "keyAgreement", "algorithms": ["xwing"] },
+        }),
+        json!({ "id": "{DID}", "verificationMethod": [
+            { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+            { "id": "{DID}#key-2", "type": "XWingKeyAgreementKey2026", "controller": "{DID}",
+              "publicKeyMultibase": "{PQ_KA_KEY_MB}" } ] }),
+    ))
+    .expect_err("no ka slot to derive from");
+    assert!(err.to_string().contains("derived from the X25519"), "{err}");
+
+    let err = DidTemplate::from_json(xwing_template(
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+            "pq-ka": { "purpose": "keyAgreement", "algorithms": ["xwing", "x25519"] },
+        }),
+        xwing_document(),
+    ))
+    .expect_err("no classical fallback");
+    assert!(err.to_string().contains("alone"), "{err}");
+
+    let err = DidTemplate::from_json(xwing_template(
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+            "pq-ka": { "purpose": "signing", "algorithms": ["xwing"] },
+        }),
+        xwing_document(),
+    ))
+    .expect_err("an X-Wing key never signs");
+    assert!(err.to_string().contains("keyAgreement slot"), "{err}");
+}
+
+/// No built-in template publishes an X-Wing key: it is opt-in, per template.
+#[test]
+fn no_builtin_template_declares_an_xwing_slot() {
+    for name in crate::did_templates::BUILTIN_NAMES {
+        let tpl = crate::did_templates::load_embedded(name).unwrap();
+        assert!(
+            !tpl.key_slots().values().any(|s| s
+                .algorithms
+                .iter()
+                .any(|a| a == crate::did_templates::XWING_ALGORITHM)),
+            "built-in `{name}` declares an X-Wing slot"
+        );
+    }
+}

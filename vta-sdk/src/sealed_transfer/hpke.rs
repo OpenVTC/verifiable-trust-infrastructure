@@ -298,6 +298,31 @@ pub fn derive_xwing_keypair(ed25519_seed: &[u8; 32]) -> (XWingSecret, XWingPubli
     xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
 }
 
+/// Domain tag for [`derive_xwing_keypair_for_key_agreement`]: an X-Wing key
+/// derived from an X25519 key-agreement secret, as a DID's published
+/// `XWingKeyAgreementKey2026` method is (keys/_shared/0.2 CONVENTIONS §7).
+const XWING_FROM_X25519_KA_TAG: &[u8] = b"vta-sealed-transfer/v2/kem-from-x25519-ka\0";
+
+/// Derive the X-Wing key pair a DID publishes beside its X25519 key-agreement
+/// key, from that key's 32-byte secret.
+///
+/// Whoever holds the X25519 key-agreement secret holds the X-Wing one too, so
+/// a DID that gains the post-quantum method needs no second secret delivered or
+/// stored. The input is domain-separated (SHA-256 over a tag of its own), so
+/// the X-Wing key — its X25519 half included — is independent of the classical
+/// key it is derived from, and of the X-Wing key
+/// [`derive_xwing_keypair`] makes from an Ed25519 seed.
+pub fn derive_xwing_keypair_for_key_agreement(
+    x25519_secret: &[u8; 32],
+) -> (XWingSecret, XWingPublicKey) {
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    let mut h = Sha256::new();
+    h.update(XWING_FROM_X25519_KA_TAG);
+    h.update(x25519_secret);
+    ikm.copy_from_slice(h.finalize().as_slice());
+    xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
+}
+
 fn xwing_pair(
     (sk, pk): (
         <XWing as KemTrait>::PrivateKey,

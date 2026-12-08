@@ -2585,8 +2585,13 @@ pub const TASK_EXTERNAL_ACCOUNTS_DELETE_0_1: &str =
     <vti_specs::external::accounts::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `external/credentials/issue/0.3` — a session or token under `scope`, or up to 64 presigned requests on one object under `presign` (each write bound to its length and SHA-256, multipart included), sealed to the caller; `responseTooLarge` (counted against no rate) for a batch whose sealed answer would not fit.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3: &str =
     <vti_specs::external::credentials::issue::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `external/credentials/issue/0.4` — 0.3's request and response, sealed with the post-quantum sealed transfer v2 to the caller's `XWingKeyAgreementKey2026` key-agreement method when its DID document publishes one (keys/_shared/0.2 CONVENTIONS §7), else v1 to its X25519 key; a caller that publishes one refuses a v1 answer.
+pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str =
+    <vti_specs::external::credentials::issue::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Hidden-vetting PCS engine (`vta/pcs/*`, trust-tasks-tf #756) ──────────
 // The VTA holds its principal's PCS keys and runs every member-side
@@ -3907,6 +3912,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_EXTERNAL_ACCOUNTS_RESTORE_0_2,
     TASK_EXTERNAL_ACCOUNTS_DELETE_0_1,
     TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
+    TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
     // Hidden-vetting PCS engine (`vta/pcs/*`)
     TASK_VTA_PCS_APPLICATIONS_CREATE_0_1,
     TASK_VTA_PCS_APPLICATIONS_SHOW_0_1,

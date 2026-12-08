@@ -1215,7 +1215,7 @@ fn take_rate(
     }
     Err(reject_declared_with(
         doc,
-        ext::credentials::issue::v0_3::error_codes::RATE_LIMITED,
+        ext::credentials::issue::v0_4::error_codes::RATE_LIMITED,
         format!("the binding's rate of {per_minute} per minute is exhausted"),
         json!({ "retryAfterSeconds": 60 }),
     ))
@@ -1232,11 +1232,12 @@ fn take_rate(
 /// again. The answer is therefore never more than fits, and at most a little
 /// less. Nothing is sealed, signed or recorded to find it.
 fn max_operations_that_fit(
+    version: u8,
     payload: &vta_sdk::sealed_transfer::SealedPayloadV1,
     producer: &vta_sdk::sealed_transfer::ProducerAssertion,
 ) -> Option<usize> {
     use vta_sdk::sealed_transfer::{
-        ExternalCredentialPayload, SealedPayloadV1, sealed_armor_len_bound,
+        ExternalCredentialPayload, SealedPayloadV1, sealed_armor_len_bound_for,
     };
     let SealedPayloadV1::ExternalCredential(c) = payload else {
         return None;
@@ -1255,7 +1256,8 @@ fn max_operations_that_fit(
                 expires_at: expires_at.clone(),
             },
         ));
-        sealed_armor_len_bound(&prefix, producer).is_ok_and(|len| len <= MAX_SEALED_CREDENTIAL)
+        sealed_armor_len_bound_for(version, &prefix, producer)
+            .is_ok_and(|len| len <= MAX_SEALED_CREDENTIAL)
     };
     // The bound grows with every request added, so the largest count that fits
     // is found by bisection: `lo` fits (or is 0), `hi` does not.
@@ -1294,7 +1296,7 @@ async fn refuse_outside(
     .await;
     reject_declared(
         doc,
-        ext::credentials::issue::v0_3::error_codes::SCOPE_OUTSIDE_CEILING,
+        ext::credentials::issue::v0_4::error_codes::SCOPE_OUTSIDE_CEILING,
         refusal,
     )
 }
@@ -1340,7 +1342,11 @@ pub(super) async fn handle_issue(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use ext::credentials::issue::v0_3 as t;
+    use ext::credentials::issue::v0_4 as t;
+    // 0.3 and 0.4 take the same request and give the same response; they
+    // differ only in what an answer is sealed to (0.4 Conformance item 13).
+    let v0_4 =
+        doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4;
     use vta_external::batch::{self, BatchRefusal};
     // The schema bounds a batch at 64; refused as the malformed request it is,
     // before any domain check.
@@ -1589,7 +1595,7 @@ pub(super) async fn handle_issue(
 
     // The key to seal to, before anything is presigned (item 13): a caller with
     // none is refused before the answer is sized (item 7).
-    let recipient = match sealing_key(&auth.did).await {
+    let recipient = match sealing_key(&auth.did, v0_4).await {
         Ok(k) => k,
         Err(why) => return reject_declared(&doc, t::error_codes::NO_KEY_AGREEMENT, why),
     };
@@ -1696,7 +1702,11 @@ pub(super) async fn handle_issue(
         let len = sealed.len();
         drop(sealed);
         // Item 7: refused before the rate (item 8), so it costs nothing.
-        let fits = max_operations_that_fit(&payload, &producer_assertion(state).await);
+        let fits = max_operations_that_fit(
+            recipient.version(),
+            &payload,
+            &producer_assertion(state).await,
+        );
         drop(payload);
         let message = format!(
             "the sealed answer to this batch would be {len} characters, over the \
@@ -1733,16 +1743,36 @@ pub(super) async fn handle_issue(
     )
     .await;
     let answer = json!({ "sealedCredential": sealed, "expiresAt": expires_at, echo_key: echo });
-    respond::<t::Response>(&doc, answer)
+    if v0_4 {
+        respond::<t::Response>(&doc, answer)
+    } else {
+        #[allow(deprecated)] // 0.3, still served.
+        respond::<ext::credentials::issue::v0_3::Response>(&doc, answer)
+    }
 }
 
-/// The consumer's key-agreement key: for a `did:key`, the X25519 derivation of
-/// its Ed25519 key; otherwise the first X25519 `keyAgreement` method of its
-/// resolved DID document.
-async fn sealing_key(consumer: &str) -> Result<[u8; 32], String> {
+/// The consumer's key-agreement key (`issue/0.4` Conformance item 13).
+///
+/// At 0.4, the first `XWingKeyAgreementKey2026` method under its resolved
+/// document's `keyAgreement`, checked as `keys/_shared/0.2` CONVENTIONS §7.2
+/// requires — and a method that fails those checks is refused, never replaced
+/// by the X25519 key, since a caller that published a post-quantum key asked
+/// for the post-quantum seal. With none published, and always at 0.3: for a
+/// `did:key`, the X25519 derivation of its Ed25519 key; otherwise the first
+/// X25519 `keyAgreement` method of its resolved document.
+async fn sealing_key(
+    consumer: &str,
+    v0_4: bool,
+) -> Result<vta_sdk::sealed_transfer::Recipient, String> {
+    if v0_4 {
+        return vta_sdk::didcomm_light::resolve_sealing_key(consumer)
+            .await
+            .map(|k| k.recipient())
+            .map_err(|e| format!("no usable key-agreement key for {consumer}: {e}"));
+    }
     vta_sdk::didcomm_light::resolve_vta_keyagreement(consumer)
         .await
-        .map(|(_, key)| key)
+        .map(|(_, key)| vta_sdk::sealed_transfer::Recipient::X25519(key))
         .map_err(|e| format!("no X25519 key-agreement key for {consumer}: {e}"))
 }
 
@@ -1774,15 +1804,15 @@ async fn producer_assertion(state: &AppState) -> vta_sdk::sealed_transfer::Produ
 /// before it opens the bundle.
 async fn seal_credential(
     state: &AppState,
-    recipient: &[u8; 32],
+    recipient: &vta_sdk::sealed_transfer::Recipient,
     payload: &vta_sdk::sealed_transfer::SealedPayloadV1,
 ) -> Result<String, AppError> {
-    use vta_sdk::sealed_transfer::{armor, seal_payload};
+    use vta_sdk::sealed_transfer::{armor, seal_payload_to};
     let mut bundle_id = [0u8; 16];
     rand::fill(&mut bundle_id);
     let nonce_store =
         crate::sealed_nonce_store::PersistentNonceStore::new(state.sealed_nonces_ks.clone());
-    let bundle = seal_payload(
+    let bundle = seal_payload_to(
         recipient,
         bundle_id,
         producer_assertion(state).await,
@@ -2071,6 +2101,103 @@ mod tests {
         }
     }
 
+    /// `external/credentials/issue/0.4` serves 0.3's request: a `did:key`
+    /// consumer publishes no X-Wing method, so its answer is sealed v1 to the
+    /// X25519 derivation of its key (Conformance item 13), under 0.4's own
+    /// response type.
+    #[tokio::test]
+    async fn issue_0_4_seals_v1_to_a_consumer_publishing_no_xwing_key() {
+        let (state, _dir) = ready("r2-v04", 60).await;
+        let mut d = issue_doc("r2-v04", "rooms/3f9a/", "get", "blob", 300);
+        d.type_uri = uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4.parse().unwrap();
+        let out = handle_issue(&state, &consumer(), d).await;
+        let payload = body(&out);
+        assert_eq!(code(&out), "<success>", "{payload}");
+        let armored = payload["sealedCredential"].as_str().unwrap();
+        let x_secret = ed25519_seed_to_x25519_secret(&[CONSUMER_SEED; 32]);
+        vta_sdk::client::open_external_credential(armored, &x_secret)
+            .expect("v1, to the consumer's X25519 key");
+    }
+
+    /// `issue/0.4` Conformance item 13: a credential sealed to a consumer's
+    /// X-Wing key is a v2 bundle, which its X-Wing secret opens and which a
+    /// consumer insisting on the post-quantum seal accepts; a v1 one it refuses
+    /// (consumer item 6).
+    #[tokio::test]
+    async fn an_answer_to_a_published_xwing_key_is_sealed_v2() {
+        use vta_sdk::sealed_transfer::{Recipient, derive_xwing_keypair_for_key_agreement};
+        let (state, _dir) = state_with_account("r2-pq").await;
+        let (xwing, pk) = derive_xwing_keypair_for_key_agreement(&[0x33; 32]);
+        let payload = vta_sdk::sealed_transfer::SealedPayloadV1::ExternalCredential(Box::new(
+            ExternalCredentialPayload::PresignedRequests {
+                requests: vec![],
+                expires_at: "2030-01-01T00:00:00Z".into(),
+            },
+        ));
+        let v2 = seal_credential(&state, &Recipient::XWing(pk), &payload)
+            .await
+            .unwrap();
+        vta_sdk::client::open_external_credential_pq(&v2, &xwing).expect("v2 opens");
+        let v1 = seal_credential(&state, &Recipient::X25519([0x44; 32]), &payload)
+            .await
+            .unwrap();
+        assert!(vta_sdk::client::open_external_credential_pq(&v1, &xwing).is_err());
+    }
+
+    /// `issue/0.4` item 7: `maxOperations` is computed for the version the
+    /// answer is sealed with — a v2 chunk carries an X-Wing encapsulation but
+    /// encodes its ciphertext as a byte string, so the two counts differ — and
+    /// each version's count fits when sealed with that version.
+    #[tokio::test]
+    async fn response_too_large_is_sized_for_the_version_sealed() {
+        use vta_sdk::sealed_transfer::{
+            InMemoryNonceStore, PresignedEntry, Recipient, SealedPayloadV1, armor,
+            derive_xwing_keypair_for_key_agreement, seal_payload_to,
+        };
+        let entry = |i: u32| PresignedEntry {
+            index: i,
+            operation: "upload-part".into(),
+            method: "PUT".into(),
+            url: format!(
+                "https://s3.example.invalid/{}?partNumber={i}",
+                "k".repeat(2048)
+            ),
+            headers: Default::default(),
+            expires_at: "2030-01-01T00:00:00Z".into(),
+        };
+        let set = |n: u32| {
+            SealedPayloadV1::ExternalCredential(Box::new(
+                ExternalCredentialPayload::PresignedRequests {
+                    requests: (0..n).map(entry).collect(),
+                    expires_at: "2030-01-01T00:00:00Z".into(),
+                },
+            ))
+        };
+        let producer = vta_sdk::sealed_transfer::ProducerAssertion {
+            producer_did: "did:key:zVta".into(),
+            proof: vta_sdk::sealed_transfer::AssertionProof::PinnedOnly,
+        };
+        let (_, xwing) = derive_xwing_keypair_for_key_agreement(&[0x21; 32]);
+        let mut counts = Vec::new();
+        for recipient in [Recipient::X25519([0x22; 32]), Recipient::XWing(xwing)] {
+            let k = max_operations_that_fit(recipient.version(), &set(64), &producer)
+                .expect("some operations fit");
+            assert!(k < 64, "the batch is built not to fit whole");
+            let sealed = seal_payload_to(
+                &recipient,
+                [1u8; 16],
+                producer.clone(),
+                &set(k as u32),
+                &InMemoryNonceStore::new(),
+            )
+            .await
+            .unwrap();
+            assert!(armor::encode(&sealed).len() <= MAX_SEALED_CREDENTIAL);
+            counts.push(k);
+        }
+        assert_ne!(counts[0], counts[1], "the bound depends on the version");
+    }
+
     #[tokio::test]
     async fn issuance_refuses_in_the_specified_order() {
         let (state, _dir) = ready("r2-order", 2).await;
@@ -2322,7 +2449,7 @@ mod tests {
             );
             assert!(!body(out).to_string().contains("X-Amz-Signature"));
             let details = body(out)["details"].clone();
-            ext::credentials::issue::v0_3::error_codes::RESPONSE_TOO_LARGE
+            ext::credentials::issue::v0_4::error_codes::RESPONSE_TOO_LARGE
                 .check_details(&details)
                 .expect("details conform to the declared schema (1..=63)");
             details["maxOperations"].as_u64().expect("maxOperations")

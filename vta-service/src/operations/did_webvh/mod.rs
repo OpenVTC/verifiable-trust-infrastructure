@@ -427,6 +427,10 @@ struct KeySlotPlan {
     signing: Vec<KeyType>,
     /// Extra signing slots, in the template's own (sorted) slot order.
     additional_signing: Vec<(String, Vec<KeyType>)>,
+    /// The X-Wing key-agreement slot, if the template declares one
+    /// (`vta_sdk::did_templates::XWING_ALGORITHM`): published from the `ka`
+    /// slot's X25519 secret, never minted at a path of its own.
+    xwing_slot: Option<String>,
 }
 
 impl Default for KeySlotPlan {
@@ -435,6 +439,7 @@ impl Default for KeySlotPlan {
         Self {
             signing: vec![KeyType::Ed25519],
             additional_signing: Vec::new(),
+            xwing_slot: None,
         }
     }
 }
@@ -481,6 +486,20 @@ fn log_entry_capable_signing(preference: &[KeyType]) -> Result<Vec<KeyType>, App
     Ok(usable)
 }
 
+/// The `publicKeyMultibase` of the X-Wing key-agreement key a DID publishes
+/// beside its X25519 one (`keys/_shared/0.2` CONVENTIONS §7.1), derived from
+/// that key's secret as its holder derives the X-Wing secret to open with.
+fn xwing_key_agreement_multibase(ka_secret: &Secret) -> Result<String, AppError> {
+    let bytes: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+        ka_secret
+            .get_private_bytes()
+            .try_into()
+            .map_err(|_| AppError::Internal("the key-agreement secret is not 32 bytes".into()))?,
+    );
+    let (_, public) = vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&bytes);
+    Ok(vta_sdk::sealed_transfer::xwing_vm::encode_public_key_multibase(&public))
+}
+
 /// Turn the template's declared slots into a [`KeySlotPlan`].
 ///
 /// The key-agreement slot takes no preference: X25519 is the only algorithm
@@ -519,6 +538,7 @@ fn plan_key_slots(
     let mut plan = KeySlotPlan {
         signing: Vec::new(),
         additional_signing: Vec::new(),
+        xwing_slot: None,
     };
 
     for (slot, spec) in slots {
@@ -528,6 +548,15 @@ fn plan_key_slots(
             (_, KeyPurpose::Signing) => {
                 plan.additional_signing
                     .push((slot.clone(), parse(slot, spec)?));
+            }
+            // An X-Wing key-agreement method (`keys/_shared/0.2` CONVENTIONS §7)
+            // is not a second key to mint: it is derived from the `ka` slot's
+            // X25519 secret, so whoever holds that holds it, and an inbound
+            // DIDComm or TSP message still resolves to the one X25519 key.
+            (_, KeyPurpose::KeyAgreement)
+                if spec.algorithms == [vta_sdk::did_templates::XWING_ALGORITHM] =>
+            {
+                plan.xwing_slot = Some(slot.clone());
             }
             (_, KeyPurpose::KeyAgreement) => {
                 return Err(AppError::Validation(format!(
@@ -1544,6 +1573,22 @@ pub async fn create_did_webvh(
         vars.insert_string("NOW", Utc::now().to_rfc3339());
         for (k, v) in &params.template_vars {
             vars.insert(k.clone(), v.clone());
+        }
+        // The X-Wing key-agreement key, derived from the X25519 one — after
+        // the caller's variables, so a caller cannot publish a key of its own
+        // choosing under the slot.
+        if let Some(slot) = &slot_plan.xwing_slot {
+            if !has_ka {
+                return Err(AppError::Validation(format!(
+                    "template '{template_name}' declares the X-Wing key-agreement slot \
+                     '{slot}', which is derived from the DID's X25519 key-agreement key, and \
+                     this DID has none"
+                )));
+            }
+            vars.insert_string(
+                vta_sdk::did_templates::DidTemplate::slot_var(slot),
+                xwing_key_agreement_multibase(&derived.ka_secret)?,
+            );
         }
 
         let mut rendered = record.template.render(&vars).map_err(|e| {
@@ -3426,6 +3471,47 @@ mod key_slot_plan_tests {
             err.to_string().contains("ka-2"),
             "the refusal must name the slot: {err}"
         );
+    }
+
+    /// An X-Wing slot is the one extra key-agreement slot planned: it mints
+    /// nothing, and is published from the `ka` slot's secret.
+    #[test]
+    fn an_xwing_slot_is_planned_beside_the_x25519_one() {
+        let slots = BTreeMap::from([
+            (
+                "signing".to_string(),
+                slot(KeyPurpose::Signing, &["ed25519"]),
+            ),
+            (
+                "ka".to_string(),
+                slot(KeyPurpose::KeyAgreement, &["x25519"]),
+            ),
+            (
+                "pq-ka".to_string(),
+                slot(
+                    KeyPurpose::KeyAgreement,
+                    &[vta_sdk::did_templates::XWING_ALGORITHM],
+                ),
+            ),
+        ]);
+        let plan = plan_key_slots(&slots).expect("valid");
+        assert_eq!(plan.xwing_slot.as_deref(), Some("pq-ka"));
+        assert!(plan.additional_signing.is_empty());
+    }
+
+    /// The published X-Wing key is the one the holder of the X25519 secret
+    /// derives to open with — the bytes the VTA reads from its `Secret` are the
+    /// ones a holder built that `Secret` from (the VTC's
+    /// `Secret::generate_x25519(None, Some(&x25519))`).
+    #[test]
+    fn the_published_xwing_key_is_the_one_the_ka_secret_holder_derives() {
+        let raw = [9u8; 32];
+        let secret = Secret::generate_x25519(None, Some(&raw)).unwrap();
+        let mb = xwing_key_agreement_multibase(&secret).unwrap();
+        let published =
+            vta_sdk::sealed_transfer::xwing_vm::decode_public_key_multibase(&mb).unwrap();
+        let (_, derived) = vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&raw);
+        assert_eq!(published, derived);
     }
 
     /// An algorithm name this build does not know is refused **with the slot

@@ -438,7 +438,10 @@ mod app_state;
 mod external;
 pub use external::presign_split_at;
 #[cfg(feature = "sealed-transfer")]
-pub use external::{open_external_credential, seal_external_secret};
+pub use external::{
+    open_external_credential, open_external_credential_either, open_external_credential_pq,
+    seal_external_secret,
+};
 mod calendar;
 mod collection;
 mod findtime;

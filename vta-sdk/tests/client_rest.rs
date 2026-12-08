@@ -2461,7 +2461,7 @@ async fn mount_presign_vta(
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
-) -> vti_specs::external::credentials::issue::v0_3::Payload {
+) -> vti_specs::external::credentials::issue::v0_4::Payload {
     let mut presign = json!({ "prefix": "rooms/x/", "objectKey": "o", "requests": ops });
     if let Some(id) = upload_id {
         presign["uploadId"] = json!(id);
@@ -2469,7 +2469,7 @@ fn presign_request(
     serde_json::from_value(json!({
         "account": "a", "context": "c", "ttlSeconds": 300, "presign": presign,
     }))
-    .expect("a valid issue/0.3 presign payload")
+    .expect("a valid issue/0.4 presign payload")
 }
 
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
@@ -2544,6 +2544,58 @@ async fn a_single_operation_too_large_is_not_asked_again() {
         "{err:?}"
     );
     assert_eq!(*asked.lock().unwrap(), [(1, false)]);
+}
+
+// ── external/credentials/issue 0.4, falling back to 0.3 ─────────────────
+
+/// `external/credentials/issue/0.4`: a VTA that does not serve 0.4 refuses it
+/// `unsupportedType` before doing anything, and is asked the same request at
+/// 0.3, whose request and response are 0.4's.
+#[tokio::test]
+async fn external_credentials_issue_falls_back_to_0_3_at_a_vta_without_0_4() {
+    let server = MockServer::start().await;
+    let _v4 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/external/credentials/issue/0.4",
+        1,
+    )
+    .await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/external/credentials/issue/0.3",
+        ))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response(json!({
+                    "expiresAt": "2030-01-01T00:00:00Z",
+                    "sealedCredential": format!(
+                        "-----BEGIN VTA SEALED BUNDLE-----\n{}\n-----END VTA SEALED BUNDLE-----\n",
+                        "x".repeat(64)
+                    ),
+                    "presign": { "prefix": "rooms/x/", "objectKey": "o",
+                                 "requests": [{ "operation": "head" }] },
+                }))
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = presign_request(None, vec![json!({ "operation": "head" })]);
+    c.external_credentials_issue(&req).await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["presign"]["objectKey"], "o");
 }
 
 // ── rooms/keys/act 0.2, falling back to 0.1 ─────────────────────────
