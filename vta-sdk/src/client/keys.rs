@@ -93,7 +93,9 @@ impl VtaClient {
 
     /// Import an externally-created private key.
     ///
-    /// Canonical `keys/import/0.1` on **every** transport. The carrier is a
+    /// `keys/import/0.3` on **every** transport, or 0.2 when the request
+    /// carries `private_key_jwe` (0.3 has no JWE carrier) or the VTA does not
+    /// serve 0.3. The carrier is a
     /// confidentiality decision the VTA enforces rather than a formatting one:
     /// `private_key_sealed` and `private_key_jwe` encrypt to the VTA and are
     /// accepted anywhere, while the cleartext `private_key_multibase` is
@@ -114,13 +116,29 @@ impl VtaClient {
             label: req.label.clone(),
             context_id: req.context_id.clone(),
         };
-        let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody = self
-            .rpc_tt(
-                trust_tasks::TASK_KEYS_IMPORT_0_2,
-                serde_json::to_value(&body)?,
-                30,
-            )
-            .await?;
+        let value = serde_json::to_value(&body)?;
+        // `keys/import/0.3` is 0.2 without the JWE carrier (post-quantum plan
+        // step 4: a JWE is sealed by a classical key agreement only). A request
+        // with no JWE asks 0.3; a VTA that does not serve 0.3 yet
+        // (`unsupportedType` / `unsupportedVersion`) refuses before doing
+        // anything, so the same request is asked at 0.2, whose response is
+        // 0.3's. A JWE request can only be 0.2.
+        let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody =
+            if req.private_key_jwe.is_none() {
+                match self
+                    .rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_3, value.clone(), 30)
+                    .await
+                {
+                    Err(VtaError::UnsupportedTaskType { .. }) => {
+                        self.rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_2, value, 30)
+                            .await?
+                    }
+                    other => other?,
+                }
+            } else {
+                self.rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_2, value, 30)
+                    .await?
+            };
         Ok(ImportKeyResponse {
             key_id: wrapped.key.key_id,
             key_type: wrapped.key.key_type,

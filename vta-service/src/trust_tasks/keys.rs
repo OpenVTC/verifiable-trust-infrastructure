@@ -1123,6 +1123,22 @@ pub(super) async fn handle_import(
         );
     }
 
+    // `keys/import` 0.1 and 0.2 are deprecated in favour of 0.3 (post-quantum
+    // plan step 4): served until a later release unpins them and removes the
+    // JWE opener, and every use is logged so operators can see who still sends
+    // them.
+    let uri = doc.type_uri.to_string();
+    if uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3 {
+        tracing::warn!(
+            caller = %auth.did,
+            task = %uri,
+            jwe = req.private_key_jwe.is_some(),
+            "deprecated: keys/import 0.1 and 0.2 will be removed; move the caller to \
+             keys/import/0.3 and seal the key with `privateKeySealed` (the JWE carrier \
+             goes with them)"
+        );
+    }
+
     if req.private_key_multibase.is_some()
         && crate::trust_tasks::transport::current()
             != crate::trust_tasks::transport::TransportConfidentiality::EndToEnd
