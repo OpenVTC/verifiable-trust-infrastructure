@@ -12,6 +12,17 @@ use crate::protocols::key_management::derive_and_sign_document::DeriveAndSignDoc
 use crate::protocols::key_management::sign::SignAlgorithm;
 use crate::trust_tasks;
 
+/// The largest page `keys/list/0.3` allows (its schema's `limit.maximum`).
+/// The client checks every request against the schema before sending, so a
+/// larger `limit` is refused locally; [`VtaClient::list_all_keys`] pages at
+/// this size.
+pub const KEYS_LIST_MAX_LIMIT: u64 = 100;
+
+/// The most pages [`VtaClient::list_all_keys`] reads before deciding the VTA
+/// is misbehaving: a cursor that never ends must not spin a client. At the
+/// maximum page size this is 100,000 keys.
+const KEYS_LIST_MAX_PAGES: usize = 1000;
+
 /// `{ "keyId", "keyOwner"? }` — how every `keys/*` 0.2 request names a key.
 #[cfg(feature = "client")]
 fn key_body(key: KeyRef<'_>) -> serde_json::Value {
@@ -123,7 +134,8 @@ impl VtaClient {
 
     /// `keys/list/0.2` — one page of key records. Pass the previous page's
     /// `next_cursor` as `cursor` (`None` for the first page); a page carrying
-    /// no `next_cursor` is the last.
+    /// no `next_cursor` is the last. `limit` is at most
+    /// [`KEYS_LIST_MAX_LIMIT`]; to read every key, use [`Self::list_all_keys`].
     pub async fn list_keys(
         &self,
         cursor: Option<&str>,
@@ -133,6 +145,36 @@ impl VtaClient {
     ) -> Result<ListKeysResponse, VtaError> {
         self.list_keys_of(cursor, limit, status, context_id, None)
             .await
+    }
+
+    /// `keys/list/0.3`, read to the end: every key record matching `status`
+    /// and `context_id`, paged by the cursor at [`KEYS_LIST_MAX_LIMIT`]. Only
+    /// an absent `nextCursor` ends it; a listing that does not end within
+    /// 1000 pages is refused rather than returned partial.
+    ///
+    /// Use this, not one [`Self::list_keys`] call with a large `limit`, when
+    /// the caller needs every key: the specification caps a page at 100.
+    pub async fn list_all_keys(
+        &self,
+        status: Option<&str>,
+        context_id: Option<&str>,
+    ) -> Result<Vec<KeyRecord>, VtaError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..KEYS_LIST_MAX_PAGES {
+            let page = self
+                .list_keys(cursor.as_deref(), KEYS_LIST_MAX_LIMIT, status, context_id)
+                .await?;
+            all.extend(page.keys);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(all),
+            }
+        }
+        Err(VtaError::Protocol(format!(
+            "keys/list did not end after {KEYS_LIST_MAX_PAGES} pages; refusing to return a \
+             partial list"
+        )))
     }
 
     /// [`Self::list_keys`] narrowed to one owner's namespace — `keys/list/0.3`,
@@ -634,5 +676,23 @@ mod exportability_tests {
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
         assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2);
         assert_eq!(payload["exportable"], true);
+    }
+}
+
+#[cfg(test)]
+mod list_limit_tests {
+    /// [`super::KEYS_LIST_MAX_LIMIT`] is the pinned `keys/list/0.3` schema's
+    /// own maximum: a page size above it is refused before anything is sent
+    /// (`pnm contexts reprovision` asked for 10000 and never reached the VTA).
+    #[test]
+    fn the_page_size_is_the_specification_maximum() {
+        let schema = vti_specs::schema_index::schema_for(crate::trust_tasks::TASK_KEYS_LIST_0_3)
+            .expect("keys/list/0.3 is pinned");
+        let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+        let max = schema
+            .pointer("/properties/limit/maximum")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("no limit maximum in {schema}"));
+        assert_eq!(super::KEYS_LIST_MAX_LIMIT, max);
     }
 }

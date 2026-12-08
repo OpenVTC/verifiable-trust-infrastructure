@@ -491,6 +491,49 @@ async fn list_keys_paginates_query_params() {
     assert_eq!(resp.keys.len(), 1);
 }
 
+/// `list_all_keys` pages by the cursor at the specification's maximum page
+/// size, never past it, and stops only on a page with no `nextCursor`.
+#[tokio::test]
+async fn list_all_keys_follows_the_cursor_at_the_maximum_page_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "limit": KEYS_LIST_MAX_LIMIT, "status": "active", "contextId": "ctx-a" }
+        })))
+        .and(no_payload_key("cursor"))
+        .respond_with(
+            tt_ok(json!({
+                "keys": [key_record_json("k1"), key_record_json("k2")],
+                "nextCursor": "page-2"
+            }))
+            .await,
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "cursor": "page-2", "limit": KEYS_LIST_MAX_LIMIT }
+        })))
+        .respond_with(tt_ok(json!({ "keys": [key_record_json("k3")] })).await)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = client(&server).await;
+    let keys = c
+        .list_all_keys(Some("active"), Some("ctx-a"))
+        .await
+        .unwrap();
+    let ids: Vec<_> = keys.iter().map(|k| k.key_id.as_str()).collect();
+    assert_eq!(ids, ["k1", "k2", "k3"]);
+}
+
 #[tokio::test]
 async fn get_key_path_encodes_did_fragment() {
     let server = MockServer::start().await;

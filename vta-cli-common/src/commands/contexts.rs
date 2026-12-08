@@ -853,11 +853,8 @@ pub async fn cmd_context_reprovision(
         credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?
     } else {
         // Interactive: list existing Ed25519 keys and let user choose
-        let keys_resp = client
-            .list_keys(None, 10000, Some("active"), Some(id))
-            .await?;
-        let ed25519_keys: Vec<_> = keys_resp
-            .keys
+        let keys = client.list_all_keys(Some("active"), Some(id)).await?;
+        let ed25519_keys: Vec<_> = keys
             .iter()
             .filter(|k| k.key_type == KeyType::Ed25519)
             .collect();

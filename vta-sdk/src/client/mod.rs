@@ -428,6 +428,7 @@ mod credentials;
 mod did_templates;
 mod dids;
 mod keys;
+pub use keys::KEYS_LIST_MAX_LIMIT;
 // Consumed from `vta-service`'s dev-dependency, which enables the feature the
 // ordinary way. `cargo -p vta-sdk --features test-loopback` does *not* rebuild
 // this crate — the workspace patches `vta-sdk` onto itself, so the `-p` node
