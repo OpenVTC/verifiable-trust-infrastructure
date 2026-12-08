@@ -5,7 +5,8 @@
 //!
 //! - [`VtaClient::room_present`] asks the VTA to mint a **presentation** for one
 //!   operation — attenuated from the member's own authority, one action, bound
-//!   to the caller, four hours. The presentation goes to the room's host; the
+//!   to the caller, four hours ([`VtaClient::room_present_v0_3`] can ask for an
+//!   earlier end and name the grant it acts under). The presentation goes to the room's host; the
 //!   credentials it was derived from never leave the VTA.
 //! - [`VtaClient::room_open`] hands the VTA a sealed record and gets the
 //!   plaintext back. The group key stays inside.
@@ -64,6 +65,51 @@ impl VtaClient {
         self.dispatch_trust_task(
             trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2,
             payload,
+            ROOM_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `rooms/keys/present/0.3` — [`VtaClient::room_present`], optionally asking for a
+    /// leaf that ends **earlier** and naming the grant the caller acts under.
+    ///
+    /// - `valid_until` (RFC 3339): the VTA ends the leaf at the earliest of it, this
+    ///   caller's entry's end time for the room, the entry's leaf-lifetime cap and four
+    ///   hours. A later value changes nothing; one at or before the VTA's current time is
+    ///   refused with `malformedRequest` and nothing is minted.
+    /// - `grant_id`: 1 to 128 printable ASCII characters, no whitespace. The VTA records it
+    ///   in its audit row of the mint, as an opaque string, and nowhere else: it decides
+    ///   nothing and is never placed in the presentation. Make it random — never personal
+    ///   data.
+    ///
+    /// Never falls back to 0.2: a VTA that only serves 0.2 would ignore the earlier end.
+    /// Even from a 0.3 VTA, a caller that relies on the narrowing checks the returned
+    /// `expiresAt` against what it asked for (*An oracle that does not narrow*).
+    pub async fn room_present_v0_3(
+        &self,
+        room_id: &str,
+        action: &str,
+        valid_until: Option<&str>,
+        grant_id: Option<&str>,
+    ) -> Result<Value, VtaError> {
+        use vti_specs::rooms::keys::present::v0_3::Payload;
+        let mut payload = json!({
+            "roomId": room_id,
+            "action": action,
+        });
+        if let Some(until) = valid_until {
+            payload["validUntil"] = Value::String(until.to_string());
+        }
+        if let Some(grant_id) = grant_id {
+            payload["grantId"] = Value::String(grant_id.to_string());
+        }
+        // Checked against the generated type before it leaves: a malformed end or grant
+        // identifier is the caller's to fix, not a round trip's.
+        let payload: Payload = serde_json::from_value(payload)
+            .map_err(|e| VtaError::Validation(format!("rooms/keys/present request: {e}")))?;
+        self.dispatch_trust_task(
+            trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3,
+            serde_json::to_value(payload)?,
             ROOM_TT_TIMEOUT,
         )
         .await

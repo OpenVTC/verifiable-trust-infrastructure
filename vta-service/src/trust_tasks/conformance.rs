@@ -6086,6 +6086,31 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // 0.3: 0.2's request plus an earlier end and an opaque grant identifier; the
+        // response is 0.2's shape.
+        (
+            uris::TASK_ROOMS_KEYS_PRESENT_0_3,
+            checked!(
+                specs::rooms::keys::present::v0_3::Payload,
+                specs::rooms::keys::present::v0_3::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "action": "read",
+                    "validUntil": TS,
+                    "grantId": "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44"
+                }),
+                json!({
+                    "presentation": {
+                        "membership": "{\"id\":\"urn:uuid:vmc-1\"}",
+                        "authority": [
+                            "{\"id\":\"urn:uuid:vac-agent\"}",
+                            "{\"id\":\"urn:uuid:vac-member\"}"
+                        ]
+                    },
+                    "expiresAt": TS
+                })
+            ),
+        ),
     ];
 
     // ─── vta/did-templates ────────────────────────────────────────
