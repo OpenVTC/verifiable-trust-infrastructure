@@ -67,7 +67,7 @@ clap = { workspace = true, features = ["env"] }
 # side): it builds, signs and sends its own `hcp/*` documents so the access
 # token never leaves this process (HCP 10.5). Shared with hosts outside the
 # workspace, so it lives in its own crate.
-vta-hcp-client = { path = "../vta-hcp-client", version = "0.1" }
+vta-hcp-client = { path = "../vta-hcp-client", version = "0.2" }
 # Feature `hcp-e2e` only: the end-to-end test builds and signs the person's
 # side of the exchange itself.
 trust-tasks-rs = { workspace = true, optional = true }

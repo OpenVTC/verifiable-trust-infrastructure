@@ -20,7 +20,7 @@ vti-common = { path = "../vti-common", version = "0.83" }
 vta-sdk = { path = "../vta-sdk", version = "0.107", features = ["client"] }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.26" }
+vti-specs = { path = "../vti-specs", version = "0.27" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }

@@ -2,7 +2,7 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.1.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.1.0...vta-hcp-client-v0.1.1) — 2026-12-08
+## [0.2.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-hcp-client-v0.1.0...vta-hcp-client-v0.2.0) — 2026-12-08
 
 
 ## [0.1.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/releases/tag/vta-hcp-client-v0.1.0) — 2026-12-06
