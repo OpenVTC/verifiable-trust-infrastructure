@@ -236,6 +236,29 @@ pub(super) fn restated_narrowing(entry: &vti_common::acl::AclEntry) -> Option<St
     Some(names.join(","))
 }
 
+/// The refusal of a key the caller may not reach, as
+/// [`load_record_in_caller_scope`] gives it.
+pub(crate) fn key_out_of_reach(key_id: &str) -> AppError {
+    AppError::Forbidden(format!("key `{key_id}` is not within the caller's scope"))
+}
+
+/// The refusal of a key that does not exist, given only to a caller who can
+/// reach every key.
+pub(crate) fn key_absent(key_id: &str) -> AppError {
+    AppError::NotFound(format!("key {key_id} not found"))
+}
+
+/// Whether `err` is [`load_record_in_caller_scope`]'s answer for `key_id` —
+/// absent or out of reach — so a `keys/*` 0.2 door can answer both with the
+/// one `keys:notFound` its specification requires (CONVENTIONS §6.4).
+pub(crate) fn is_key_unreachable(err: &AppError, key_id: &str) -> bool {
+    match (err, key_out_of_reach(key_id), key_absent(key_id)) {
+        (AppError::Forbidden(m), AppError::Forbidden(reach), _) => *m == reach,
+        (AppError::NotFound(m), _, AppError::NotFound(absent)) => *m == absent,
+        _ => false,
+    }
+}
+
 /// Load the record `key_id` names **for a caller**, answering "absent" and
 /// "not yours" identically.
 ///
@@ -251,12 +274,11 @@ pub(crate) async fn load_record_in_caller_scope(
     auth: &AuthClaims,
     key_id: &str,
 ) -> Result<KeyRecord, AppError> {
-    let out_of_reach =
-        || AppError::Forbidden(format!("key `{key_id}` is not within the caller's scope"));
+    let out_of_reach = || key_out_of_reach(key_id);
     let record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
     let Some(record) = record else {
         return Err(if auth.is_super_admin() {
-            AppError::NotFound(format!("key {key_id} not found"))
+            key_absent(key_id)
         } else {
             out_of_reach()
         });

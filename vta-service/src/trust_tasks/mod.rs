@@ -119,6 +119,7 @@ pub(crate) mod hcp;
 mod health;
 mod helpers;
 mod idempotency;
+mod key_names;
 mod keys;
 mod management;
 mod memory;
@@ -3084,17 +3085,35 @@ dispatch_table! {
     // ─── Keys slice ──────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_2 => keys::handle_list
         [ None Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_3 => keys::handle_list
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_1 => keys::handle_create
         [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2 => keys::handle_create
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_1 => keys::handle_import
+        [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_2 => keys::handle_import
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1 => keys::handle_import_wrapping_key
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1 => keys::handle_get
         [ None Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2 => keys::handle_get
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_1 => keys::handle_rename
         [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_2 => keys::handle_rename
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_1 => keys::handle_revoke
+        [ Destructive None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_2 => keys::handle_revoke
         [ Destructive None false ],
     // `Mutating` and `Metadata`: it changes one member of a key record and
     // discloses only the record. It never reads or releases key material — the
@@ -3102,10 +3121,16 @@ dispatch_table! {
     // one.
     vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1 => keys::handle_set_exportability
         [ Mutating Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2 => keys::handle_set_exportability
+        [ Mutating Metadata false ],
     // `None Secret false`: it reads existing material and changes nothing, and
     // what it discloses is a private key. Same classification as
     // `vta/contexts/secrets`, for the same reason — the act is disclosure.
     vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1 => keys::handle_export_secret
+        [ None Secret false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2 => keys::handle_export_secret
         [ None Secret false ],
     // ─── Health + restore slice ─────────────────────────────────
     // The public flags (any caller, `vta_sdk::trust_tasks::PUBLIC_URIS`) and
@@ -3143,18 +3168,33 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_1 => keys::handle_sign
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_2 => keys::handle_sign
+        [ None None true ],
     // Matches the spec's declarations (none / none / actsAsSubject), as
     // `keys/sign` beside it does.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1 => keys::handle_sign_sshsig
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2 => keys::handle_sign_sshsig
+        [ None None true ],
     // Both declare sideEffects none, discloses none, actsAsSubject.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1 => keys::handle_sign_jws
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2 => keys::handle_sign_jws
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_1 => keys::handle_sign_csr
+        [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_2 => keys::handle_sign_csr
         [ None None true ],
     // sideEffects none, discloses none, actsAsSubject — the proof is the
     // signer DID's own assertion.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1 => keys::handle_sign_document
+        [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2 => keys::handle_sign_document
         [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],

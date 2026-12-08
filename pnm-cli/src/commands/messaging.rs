@@ -488,11 +488,18 @@ impl VtaIdentitySource<'_> {
                          sign and decrypt, and the VTA has no remote key agreement"
                     )));
                 }
-                let exported = self.client.get_key_secret(&key.key_id).await.map_err(|e| {
-                    ConsoleError::Identity(format!(
-                        "exporting {kid} (needs the KeyExport capability): {e}"
+                let exported = self
+                    .client
+                    .get_key_secret(vta_sdk::keys::KeyRef::with_owner(
+                        &key.key_id,
+                        key.owner.as_deref(),
                     ))
-                })?;
+                    .await
+                    .map_err(|e| {
+                        ConsoleError::Identity(format!(
+                            "exporting {kid} (needs the KeyExport capability): {e}"
+                        ))
+                    })?;
                 let secret = Secret::from_multibase(&exported.private_key_multibase, Some(&kid))
                     .map_err(|e| ConsoleError::Identity(format!("{kid}: {e}")))?;
                 secrets.push(secret);

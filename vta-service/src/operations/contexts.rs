@@ -2724,6 +2724,8 @@ mod tests {
         // an imported key's wrapped secret, an internal key's material.
         let key_id = format!("did:key:z{tag}#k");
         let record = crate::keys::KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: key_id.clone(),
             derivation_path: "m/26'/0'".into(),
             key_type: vta_sdk::keys::KeyType::Ed25519,
@@ -3970,6 +3972,8 @@ mod tests {
         status: vta_sdk::keys::KeyStatus,
     ) {
         let record = vta_sdk::keys::KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: key_id.to_string(),
             derivation_path: "m/26'/2'/1'/0".to_string(),
             key_type,

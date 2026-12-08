@@ -1041,6 +1041,11 @@ enum KeyCommands {
     Get {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Reveal private key material (multibase)
         #[arg(long)]
         secret: bool,
@@ -1050,6 +1055,11 @@ enum KeyCommands {
     Revoke {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Optional rationale, recorded in the audit log.
         #[arg(long)]
         reason: Option<String>,
@@ -1061,6 +1071,11 @@ enum KeyCommands {
     Rename {
         /// Current key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// New key ID
         new_key_id: String,
     },
@@ -1078,6 +1093,10 @@ enum KeyCommands {
         /// FILTER: only keys belonging to this context.
         #[arg(long)]
         context: Option<String>,
+        /// FILTER: only free-standing keys this owner (a DID) holds
+        /// (`keys/list/0.3`).
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
     },
     /// Export secret key material for one or more keys
     Secrets {
@@ -2082,23 +2101,32 @@ async fn main() {
                     .await
                 }
             },
-            KeyCommands::Get { key_id, secret } => {
-                keys::cmd_key_get(&client, &key_id, secret).await
-            }
+            KeyCommands::Get {
+                key_id,
+                secret,
+                owner,
+            } => keys::cmd_key_get(&client, &key_id, owner.as_deref(), secret).await,
             KeyCommands::Revoke {
                 key_id,
+                owner,
                 reason,
                 yes,
-            } => keys::cmd_key_revoke(&client, &key_id, reason.as_deref(), yes).await,
-            KeyCommands::Rename { key_id, new_key_id } => {
-                keys::cmd_key_rename(&client, &key_id, &new_key_id).await
+            } => {
+                keys::cmd_key_revoke(&client, &key_id, owner.as_deref(), reason.as_deref(), yes)
+                    .await
             }
+            KeyCommands::Rename {
+                key_id,
+                owner,
+                new_key_id,
+            } => keys::cmd_key_rename(&client, &key_id, owner.as_deref(), &new_key_id).await,
             KeyCommands::List {
                 limit,
                 cursor,
                 status,
                 context,
-            } => keys::cmd_key_list(&client, cursor, limit, status, context).await,
+                owner,
+            } => keys::cmd_key_list(&client, cursor, limit, status, context, owner).await,
             KeyCommands::Secrets { key_ids, context } => {
                 keys::cmd_key_secrets(&client, key_ids, context).await
             }
@@ -2966,6 +2994,7 @@ mod tests {
                 cursor: None,
                 status: None,
                 context: None,
+                owner: None,
             },
         };
         assert!(requires_auth(&cmd));

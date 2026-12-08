@@ -1423,6 +1423,7 @@ mod tests {
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::P256,
                 derivation_path: None,
@@ -1473,6 +1474,7 @@ mod tests {
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,

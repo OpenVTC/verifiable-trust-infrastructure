@@ -1365,6 +1365,7 @@ pub async fn run_context_reprovision(
                 &state.acl_ks,
                 &auth,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,

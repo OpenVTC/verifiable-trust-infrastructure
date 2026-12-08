@@ -1515,6 +1515,8 @@ pub(crate) mod tests {
         use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
         let now = Utc::now();
         KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: key_id.into(),
             derivation_path: derivation_path.into(),
             key_type: KeyType::Ed25519,

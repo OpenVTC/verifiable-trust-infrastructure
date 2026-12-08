@@ -1235,6 +1235,7 @@ mod tests {
             &h.acl_ks,
             &super_admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1257,6 +1258,7 @@ mod tests {
             &h.acl_ks,
             &tenant,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1279,6 +1281,8 @@ mod tests {
         // neither exported nor used to sign, even by its own context's admin.
         let now = chrono::Utc::now();
         let planted = KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: "planted".into(),
             derivation_path: "m/26'/0'/0'/0'".into(),
             key_type: KeyType::Ed25519,
@@ -1384,6 +1388,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1466,6 +1471,7 @@ mod tests {
             &h.keys_ks,
             &auth,
             ListKeysParams {
+                owner_handle: None,
                 cursor: None,
                 limit: None,
                 status: None,
@@ -1634,6 +1640,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1712,6 +1719,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1764,6 +1772,7 @@ mod tests {
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1877,6 +1886,7 @@ mod tests {
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1985,6 +1995,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2051,6 +2062,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/77'/0'".into()),
@@ -2149,6 +2161,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2206,6 +2219,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2258,6 +2272,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/99'/0'".into()),
@@ -2499,6 +2514,7 @@ mod tests {
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: true,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,

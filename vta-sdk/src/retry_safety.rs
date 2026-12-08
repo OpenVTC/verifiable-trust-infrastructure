@@ -182,22 +182,29 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_SERVICES_DRAIN_CANCEL_1_0, Keyed),
     // ── Keys ────────────────────────────────────────────────────────────
     (trust_tasks::TASK_KEYS_LIST_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_LIST_0_3, ReadOnly),
     // The orphan-key case the OpenVTC retry helper already documents: a lost
     // reply mints a second key nobody references.
     (trust_tasks::TASK_KEYS_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_KEYS_CREATE_0_2, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_1, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_2, Keyed),
     // A repeat mints a second wrapping key, held only in memory, single-use,
     // gone in 60 seconds: the inert, self-expiring duplicate `RetrySafe` names.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_RENAME_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_RENAME_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_REVOKE_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_REVOKE_0_2, RetrySafe),
     // `RetrySafe`, not `Keyed`: `exportable` is an absolute state, so a second
     // execution converges on the same record rather than leaving a second
     // artefact. That is the property the spec insists on, and it is exactly
     // what makes a blind retry safe — a producer that retried a lost `false`
     // must land on `false`, never toggle back to `true`.
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, RetrySafe),
     // `ReadOnly`, for the same reason as `vta/contexts/secrets` above: it reads
     // one key and changes nothing, so it needs no dedup record and therefore
     // parks no secret in one. The URI it replaces was classified `KeyedSecret`
@@ -205,22 +212,28 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // guard, and there never had been. The name said mnemonic, the comment said
     // guard, and the code did neither.
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2, ReadOnly),
     // Signing is a pure function of key + payload; the same request signs the
     // same bytes. No durable effect beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_0_2, ReadOnly),
     // The same digest under the same key signs the same bytes (Ed25519 is
     // deterministic; an ES256 retry yields another valid signature). Nothing
     // durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2, ReadOnly),
     // The VTA builds the same signing input from the same request (RFC 8785),
     // and a certificate request from the same subject and key; a retry yields
     // another valid signature over it. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_JWS_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_CSR_0_2, ReadOnly),
     // The same document and proof configuration hash to the same bytes, and
     // Ed25519 signs them the same way; with `created` left to the VTA a retry
     // is another valid proof. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,

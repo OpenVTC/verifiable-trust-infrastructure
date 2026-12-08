@@ -51,24 +51,34 @@ pub(crate) async fn run(
             )
             .await
         }
-        KeyCommands::Get { key_id, secret } => keys::cmd_key_get(client, &key_id, secret).await,
+        KeyCommands::Get {
+            key_id,
+            secret,
+            owner,
+        } => keys::cmd_key_get(client, &key_id, owner.as_deref(), secret).await,
         KeyCommands::Revoke {
             key_id,
+            owner,
             reason,
             yes,
-        } => keys::cmd_key_revoke(client, &key_id, reason.as_deref(), yes).await,
-        KeyCommands::SetExportability { key_id, exportable } => {
-            keys::cmd_key_set_exportability(client, &key_id, exportable).await
-        }
-        KeyCommands::Rename { key_id, new_key_id } => {
-            keys::cmd_key_rename(client, &key_id, &new_key_id).await
-        }
+        } => keys::cmd_key_revoke(client, &key_id, owner.as_deref(), reason.as_deref(), yes).await,
+        KeyCommands::SetExportability {
+            key_id,
+            owner,
+            exportable,
+        } => keys::cmd_key_set_exportability(client, &key_id, owner.as_deref(), exportable).await,
+        KeyCommands::Rename {
+            key_id,
+            owner,
+            new_key_id,
+        } => keys::cmd_key_rename(client, &key_id, owner.as_deref(), &new_key_id).await,
         KeyCommands::List {
             limit,
             cursor,
             status,
             context,
-        } => keys::cmd_key_list(client, cursor, limit, status, context).await,
+            owner,
+        } => keys::cmd_key_list(client, cursor, limit, status, context, owner).await,
         KeyCommands::Secrets { key_ids, context } => {
             keys::cmd_key_secrets(client, key_ids, context).await
         }
@@ -87,6 +97,7 @@ pub(crate) async fn run(
         },
         KeyCommands::BundleKey {
             key_id,
+            owner,
             recipient,
             recipient_did,
             recipient_nonce,
@@ -97,10 +108,12 @@ pub(crate) async fn run(
                 recipient_did.as_deref(),
                 recipient_nonce.as_deref(),
             )?;
-            keys::cmd_key_bundle_one(client, &key_id, recipient, out.as_deref()).await
+            keys::cmd_key_bundle_one(client, &key_id, owner.as_deref(), recipient, out.as_deref())
+                .await
         }
         KeyCommands::SignCsr {
             key_id,
+            owner,
             common_name,
             organization,
             organization_identifier,
@@ -129,7 +142,8 @@ pub(crate) async fn run(
                 uri,
                 email,
             };
-            keys::cmd_key_sign_csr(client, &key_id, &subject, out.as_deref()).await
+            keys::cmd_key_sign_csr(client, &key_id, owner.as_deref(), &subject, out.as_deref())
+                .await
         }
         KeyCommands::Seeds => keys::cmd_seeds_list(client).await,
         KeyCommands::RotateSeed {

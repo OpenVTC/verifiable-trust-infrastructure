@@ -147,6 +147,7 @@ pub async fn build_did_secrets_bundle(
             deps.keys_ks,
             auth,
             super::keys::ListKeysParams {
+                owner_handle: None,
                 cursor: cursor.take(),
                 limit: Some(page_size),
                 status: Some(KeyStatus::Active),
@@ -605,6 +606,8 @@ mod tests {
                 .expect("allocate path");
             let now = Utc::now();
             let record = KeyRecord {
+                owner: None,
+                owner_handle: None,
                 exportable: None,
                 key_id: kid.to_string(),
                 derivation_path: path,

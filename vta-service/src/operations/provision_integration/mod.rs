@@ -1172,6 +1172,14 @@ async fn register_admin(
             Some(context),
         )
         .await?;
+        // The rollover carries the ephemeral's key namespace to its successor
+        // (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
+        crate::operations::keys::owners::carry_owner_namespace(
+            &state.keys_ks,
+            client_did,
+            admin_did,
+        )
+        .await;
         return Ok(());
     }
     if rolling_over_itself {

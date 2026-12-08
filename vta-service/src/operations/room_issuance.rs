@@ -334,6 +334,7 @@ mod tests {
             &ts.acl_ks,
             &auth,
             crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,

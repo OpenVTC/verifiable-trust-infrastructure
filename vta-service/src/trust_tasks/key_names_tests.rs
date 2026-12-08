@@ -1,0 +1,344 @@
+//! VTI-B084: free-standing key names are unique per owner
+//! (`keys/_shared/0.2` CONVENTIONS §6). One test per requirement.
+
+use serde_json::{Value, json};
+use trust_tasks_rs::{TrustTask, TypeUri};
+
+use crate::acl::Role;
+use crate::auth::AuthClaims;
+use crate::server::AppState;
+use crate::test_support::build_signing_test_app_state;
+
+use crate::trust_tasks::keys;
+
+const ALICE: &str = "did:key:z6MkAliceOwnerNamespaceTest";
+const BOB: &str = "did:key:z6MkBobOwnerNamespaceTest";
+
+/// A super-admin: reaches every key, so only naming decides what it finds.
+fn super_admin(did: &str) -> AuthClaims {
+    AuthClaims {
+        did: did.into(),
+        role: Role::Admin,
+        allowed_contexts: vec![],
+        ..Default::default()
+    }
+}
+
+/// An admin of one context, who cannot reach a key outside it.
+fn context_admin(did: &str) -> AuthClaims {
+    AuthClaims {
+        did: did.into(),
+        role: Role::Admin,
+        allowed_contexts: vec!["elsewhere".into()],
+        ..Default::default()
+    }
+}
+
+/// A fresh derivation path for each key a test mints.
+fn next_index() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A refusal's code and message: what a producer could compare between two
+/// answers (`inResponseTo` names each request, so it differs by design).
+fn refusal(v: &Value) -> (Value, Value) {
+    (
+        v["payload"]["code"].clone(),
+        v["payload"]["message"].clone(),
+    )
+}
+
+fn doc(uri: &str, payload: Value) -> TrustTask<Value> {
+    let uri: TypeUri = uri.parse().expect("a type URI");
+    TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload)
+}
+
+fn body(out: &crate::trust_tasks::helpers::TrustTaskOutcome) -> Value {
+    serde_json::from_slice(&out.body).expect("a JSON document")
+}
+
+async fn create(state: &AppState, auth: &AuthClaims, name: &str) -> Value {
+    body(
+        &keys::handle_create(
+            state,
+            auth,
+            doc(
+                vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2,
+                json!({
+                    "keyId": name,
+                    "keyType": "ed25519",
+                    "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                }),
+            ),
+        )
+        .await,
+    )
+}
+
+async fn show(state: &AppState, auth: &AuthClaims, name: &str, owner: Option<&str>) -> Value {
+    let mut payload = json!({ "keyId": name });
+    if let Some(owner) = owner {
+        payload["keyOwner"] = owner.into();
+    }
+    body(
+        &keys::handle_get(
+            state,
+            auth,
+            doc(vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2, payload),
+        )
+        .await,
+    )
+}
+
+async fn sign(state: &AppState, auth: &AuthClaims, name: &str, owner: Option<&str>) -> Value {
+    let mut payload = json!({ "keyId": name, "payload": "aGVsbG8", "algorithm": "EdDSA" });
+    if let Some(owner) = owner {
+        payload["keyOwner"] = owner.into();
+    }
+    body(
+        &keys::handle_sign(
+            state,
+            auth,
+            doc(vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_2, payload),
+        )
+        .await,
+    )
+}
+
+async fn revoke(state: &AppState, auth: &AuthClaims, name: &str, owner: Option<&str>) -> Value {
+    let mut payload = json!({ "keyId": name });
+    if let Some(owner) = owner {
+        payload["keyOwner"] = owner.into();
+    }
+    body(
+        &keys::handle_revoke(
+            state,
+            auth,
+            doc(vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_2, payload),
+        )
+        .await,
+    )
+}
+
+fn code(v: &Value) -> Option<&str> {
+    v.pointer("/payload/code").and_then(Value::as_str)
+}
+
+/// §6.1 item 2: a name another owner took first does not refuse mine, and
+/// each owner's name resolves to its own key.
+#[tokio::test]
+async fn vti_b084_squatting_by_another_owner_no_longer_blocks_a_name() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let a = create(&state, &super_admin(ALICE), "signing").await;
+    let b = create(&state, &super_admin(BOB), "signing").await;
+    let a_key = a.pointer("/payload/key").expect("alice's key");
+    let b_key = b.pointer("/payload/key").expect("bob's key");
+    assert_eq!(a_key["keyId"], "signing", "{a}");
+    assert_eq!(b_key["keyId"], "signing", "{b}");
+    assert_eq!(a_key["owner"], ALICE, "{a}");
+    assert_eq!(b_key["owner"], BOB, "{b}");
+    assert_ne!(a_key["publicKey"], b_key["publicKey"]);
+
+    let mine = show(&state, &super_admin(BOB), "signing", None).await;
+    assert_eq!(
+        mine["payload"]["key"]["publicKey"], b_key["publicKey"],
+        "{mine}"
+    );
+    assert!(
+        mine["payload"]["key"].get("ownerHandle").is_none(),
+        "the storage handle never leaves the VTA: {mine}"
+    );
+}
+
+/// §6.4 last paragraph: `alreadyExists` answers only a name taken in the
+/// caller's own namespace.
+#[tokio::test]
+async fn vti_b084_already_exists_only_within_the_callers_own_namespace() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let first = create(&state, &super_admin(ALICE), "signing").await;
+    assert!(first.pointer("/payload/key").is_some(), "{first}");
+    let again = create(&state, &super_admin(ALICE), "signing").await;
+    assert!(again.pointer("/payload/key").is_none(), "{again}");
+    assert_eq!(code(&again), Some("keys:alreadyExists"), "{again}");
+    let message = again["payload"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("signing"), "{again}");
+    assert!(
+        !message.contains('/'),
+        "no storage id in the refusal: {again}"
+    );
+
+    let other = create(&state, &super_admin(BOB), "signing").await;
+    assert!(other.pointer("/payload/key").is_some(), "{other}");
+}
+
+/// §6.4: a key that exists but is out of the caller's reach is answered
+/// exactly as one that does not exist — on `keys/show`, `keys/sign` and
+/// `keys/revoke`.
+#[tokio::test]
+async fn vti_b084_out_of_reach_is_answered_as_absent() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    create(&state, &super_admin(ALICE), "signing").await;
+    let bob = context_admin(BOB);
+    // A name in an owner namespace that does not exist, and one in Alice's
+    // that does but that Bob, an admin of another context, may not act on.
+    let nobody = "did:key:z6MkNobodyOwnsThisNamespace";
+
+    let (seen, absent) = (
+        show(&state, &bob, "signing", Some(ALICE)).await,
+        show(&state, &bob, "signing", Some(nobody)).await,
+    );
+    assert_eq!(seen["payload"], json!({ "key": null }), "{seen}");
+    assert_eq!(seen["payload"], absent["payload"]);
+
+    let (seen, absent) = (
+        sign(&state, &bob, "signing", Some(ALICE)).await,
+        sign(&state, &bob, "signing", Some(nobody)).await,
+    );
+    assert_eq!(code(&seen), Some("keys:notFound"), "{seen}");
+    assert_eq!(refusal(&seen), refusal(&absent));
+
+    let (seen, absent) = (
+        revoke(&state, &bob, "signing", Some(ALICE)).await,
+        revoke(&state, &bob, "signing", Some(nobody)).await,
+    );
+    assert_eq!(code(&seen), Some("keys:notFound"), "{seen}");
+    assert_eq!(refusal(&seen), refusal(&absent));
+
+    // And the key is still there: the refusal changed nothing.
+    let still = show(&state, &super_admin(ALICE), "signing", None).await;
+    assert_eq!(still["payload"]["key"]["status"], "active", "{still}");
+}
+
+/// §6.3 item 2: `keyOwner` reaches another owner's key where policy lets the
+/// caller act on it; §6.3 item 1: without it, a name never falls back to
+/// another namespace.
+#[tokio::test]
+async fn vti_b084_key_owner_reaches_another_owners_key_under_policy() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    create(&state, &super_admin(ALICE), "signing").await;
+    let bob = super_admin(BOB);
+
+    let signed = sign(&state, &bob, "signing", Some(ALICE)).await;
+    assert!(signed["payload"]["signature"].is_string(), "{signed}");
+    assert_eq!(signed["payload"]["keyId"], "signing", "{signed}");
+
+    let own = sign(&state, &bob, "signing", None).await;
+    assert_eq!(code(&own), Some("keys:notFound"), "no fallback: {own}");
+}
+
+/// §6.3 item 3: a DID URL names its key on its own; `keyOwner` beside it is
+/// refused.
+#[tokio::test]
+async fn vti_b084_a_did_url_with_key_owner_is_invalid() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let out = show(
+        &state,
+        &super_admin(ALICE),
+        "did:key:z6MkSomething#key-0",
+        Some(BOB),
+    )
+    .await;
+    assert_eq!(code(&out), Some("keys:invalidArgument"), "{out}");
+}
+
+/// §6.2 item 3: when an owner's DID rotates, its namespace moves with it, and
+/// the old DID no longer names it.
+#[tokio::test]
+async fn vti_b084_did_rotation_moves_the_namespace() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let created = create(&state, &super_admin(ALICE), "signing").await;
+    let public_key = created["payload"]["key"]["publicKey"].clone();
+    let rotated = "did:key:z6MkAliceAfterRotation";
+
+    crate::operations::keys::owners::carry_owner_namespace(&state.keys_ks, ALICE, rotated).await;
+
+    let after = show(&state, &super_admin(rotated), "signing", None).await;
+    assert_eq!(after["payload"]["key"]["publicKey"], public_key, "{after}");
+    assert_eq!(after["payload"]["key"]["owner"], rotated, "{after}");
+
+    let old = show(&state, &super_admin(ALICE), "signing", None).await;
+    assert_eq!(old["payload"], json!({ "key": null }), "{old}");
+    let by_old = show(&state, &super_admin(BOB), "signing", Some(ALICE)).await;
+    assert_eq!(by_old["payload"], json!({ "key": null }), "{by_old}");
+}
+
+/// The boot migration, the user's option (b): a legacy record goes to the
+/// creator the audit log names, and to the VTA where it names none. Records
+/// keep their ids; a second run changes nothing.
+#[tokio::test]
+async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta() {
+    use crate::operations::keys::owners::{legacy_owner, migrate_legacy_owners};
+    use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+
+    // The owner choice, on its own.
+    assert_eq!(legacy_owner(Some(ALICE)).as_deref(), Some(ALICE));
+    assert_eq!(legacy_owner(None), None);
+    assert_eq!(legacy_owner(Some("")), None);
+
+    let (state, _dir) = build_signing_test_app_state().await;
+    // `build_signing_test_app_state` has booted no migration; the VTA's own
+    // provisioning keys are DID-bound or already the VTA's.
+    let now = chrono::Utc::now();
+    for id in ["legacy-alice", "legacy-unknown"] {
+        let record = KeyRecord {
+            owner: None,
+            owner_handle: None,
+            key_id: id.into(),
+            derivation_path: "m/26'/0'/0'/9'".into(),
+            key_type: KeyType::Ed25519,
+            status: KeyStatus::Active,
+            public_key: format!("z6Mk{id}"),
+            label: None,
+            context_id: None,
+            seed_id: None,
+            exportable: None,
+            origin: KeyOrigin::Derived,
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .keys_ks
+            .insert(crate::keys::store_key(id), &record)
+            .await
+            .unwrap();
+    }
+    let row = vta_sdk::protocols::audit_management::list::AuditLogEntry {
+        id: "a1".into(),
+        timestamp: 1,
+        action: "key.create".into(),
+        actor: ALICE.into(),
+        resource: Some("legacy-alice".into()),
+        outcome: "success".into(),
+        channel: None,
+        context_id: None,
+        detail: None,
+    };
+    state
+        .audit_ks
+        .insert(format!("log:{:020}:a1", 1), &row)
+        .await
+        .unwrap();
+
+    let vta_did = state.config.read().await.vta_did.clone();
+    let report = migrate_legacy_owners(&state.keys_ks, &state.audit_ks, vta_did.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(report.to_creator, 1, "{report:?}");
+    assert!(report.to_vta >= 1, "{report:?}");
+
+    let alice_view = show(&state, &super_admin(ALICE), "legacy-alice", None).await;
+    assert_eq!(alice_view["payload"]["key"]["owner"], ALICE, "{alice_view}");
+    assert_eq!(alice_view["payload"]["key"]["keyId"], "legacy-alice");
+    let not_bobs = show(&state, &super_admin(BOB), "legacy-alice", None).await;
+    assert_eq!(not_bobs["payload"], json!({ "key": null }), "{not_bobs}");
+
+    let vta = vta_did.expect("the test VTA has a DID");
+    let vta_view = show(&state, &super_admin(BOB), "legacy-unknown", Some(&vta)).await;
+    assert_eq!(vta_view["payload"]["key"]["owner"], vta, "{vta_view}");
+
+    let again = migrate_legacy_owners(&state.keys_ks, &state.audit_ks, Some(&vta))
+        .await
+        .unwrap();
+    assert!(again.already_done, "{again:?}");
+}

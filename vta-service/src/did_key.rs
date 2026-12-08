@@ -197,6 +197,8 @@ async fn import_ed25519_did_key(
 
     let now = Utc::now();
     let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
         exportable: None,
         key_id: key_id.clone(),
         derivation_path: String::new(),
