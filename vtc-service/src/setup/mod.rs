@@ -10,6 +10,8 @@
 //! - [`phase1`] — `vtc setup --setup-key-out <path>`: phase 1 of the
 //!   headless two-phase flow (mint + persist the ephemeral key, print
 //!   the grant command). Phase 2 is [`from_toml`].
+//! - [`secrets_prompt`] — the wizard's secret-store question, over the
+//!   host probe and menu it shares with `vta setup` (`vti_secrets::setup`).
 //!
 //! See `tasks/vtc-mvp/vta-driven-keys.md` for the design that
 //! drove this module's shape.
@@ -20,6 +22,8 @@ pub mod from_toml;
 #[cfg(feature = "setup")]
 pub mod phase1;
 pub mod refresh;
+#[cfg(feature = "setup")]
+pub(crate) mod secrets_prompt;
 #[cfg(feature = "setup")]
 pub mod wizard;
 
