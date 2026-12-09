@@ -258,6 +258,8 @@ vta-sdk = { path = "../vta-sdk", version = "0.107", features = [
   # opener so it can bootstrap the VTC's identity against a VTA
   # (see `tasks/vtc-mvp/vta-driven-keys.md` §3).
   "provision-client",
+  # `[messaging] setup_acl`: the VTC opens its own mediator account on connect.
+  "acl-setup",
   # `openapi` gates ToSchema on the vta-sdk protocol wire types the VTC
   # surface references (credential-exchange, discovery, etc.).
   "openapi",

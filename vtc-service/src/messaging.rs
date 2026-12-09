@@ -404,8 +404,8 @@ pub async fn run_didcomm_service(
     state: AppState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
-    let mediator_did = match &config.messaging {
-        Some(m) => m.mediator_did.clone(),
+    let (mediator_did, setup_acl) = match &config.messaging {
+        Some(m) => (m.mediator_did.clone(), m.setup_acl),
         None => {
             warn!("messaging not configured — inbound message handling disabled");
             let _ = shutdown_rx.changed().await;
@@ -654,6 +654,24 @@ pub async fn run_didcomm_service(
         });
     }
 
+    // `[messaging] setup_acl`: open the VTC's own mediator account, over the
+    // transport the mediator's document says reaches it, on this listener's
+    // profile, and again after every reconnect (`crate::mediator_account`).
+    let account = if setup_acl {
+        let arm =
+            crate::mediator_account::resolve_arm(state.did_resolver.as_ref(), &mediator_did).await;
+        Some(tokio::spawn(crate::mediator_account::keep_open(
+            atm.clone(),
+            profile.clone(),
+            vtc_did.to_string(),
+            mediator_did.clone(),
+            arm,
+            service.primary_transport().map(|t| t.connection_state()),
+        )))
+    } else {
+        None
+    };
+
     // Collect what live delivery missed, without waiting for a reconnect
     // (VTI-50), and recover when nothing is being delivered at all.
     //
@@ -720,6 +738,9 @@ pub async fn run_didcomm_service(
     .await;
 
     catch_up.abort();
+    if let Some(account) = account {
+        account.abort();
+    }
     if let Some(unprocessable) = unprocessable {
         unprocessable.abort();
     }

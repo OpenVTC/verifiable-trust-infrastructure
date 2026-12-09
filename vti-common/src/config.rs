@@ -464,7 +464,9 @@ pub struct MessagingConfig {
     /// Automatically provision a per-DID allow-all ACL on the mediator after
     /// establishing the DIDComm connection. Required when the mediator uses
     /// `ExplicitAllow` mode; harmless (and default-off) with `ExplicitDeny`.
-    /// Set `setup_acl = true` during setup to enable. Defaults to `false`.
+    /// `vtc setup` asks for it; either service's `setup --from` TOML and
+    /// `config.toml` take it as `[messaging] setup_acl`.
+    /// Defaults to `false`.
     #[serde(default)]
     pub setup_acl: bool,
     /// Drain this DID's mediator inbox over REST at startup, *before* the live

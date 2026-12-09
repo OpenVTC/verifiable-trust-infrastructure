@@ -1320,7 +1320,7 @@ mod transport_harness {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use affinidi_messaging_test_mediator::{TestMediator, TestMediatorHandle};
+    use affinidi_messaging_test_mediator::{AccessListModeType, TestMediator, TestMediatorHandle};
     use affinidi_tdk::common::TDKSharedState;
     use affinidi_tdk::common::config::TDKConfig;
     use affinidi_tdk::didcomm::Message;
@@ -2707,7 +2707,14 @@ mod transport_harness {
         /// messaging wired), and a connected applicant. Returns once everything
         /// is bound and the dispatch loop is running.
         pub async fn start() -> MockVtcTransport {
-            MockVtcTransport::start_inner(false, None).await
+            MockVtcTransport::start_inner(false, None, None).await
+        }
+
+        /// As [`start`](Self::start), with the VTC's mediator account closed the
+        /// way an explicit-allow `global_acl_default` leaves it, and
+        /// `[messaging] setup_acl` as given.
+        pub async fn start_with_closed_account(setup_acl: bool) -> MockVtcTransport {
+            MockVtcTransport::start_inner(false, None, Some(setup_acl)).await
         }
 
         /// As [`start`](Self::start), with community elections on: `[voting]` as given, and
@@ -2717,7 +2724,7 @@ mod transport_harness {
         pub async fn start_with_elections(
             voting: crate::elections::VotingConfig,
         ) -> MockVtcTransport {
-            MockVtcTransport::start_inner(false, Some(voting)).await
+            MockVtcTransport::start_inner(false, Some(voting), None).await
         }
 
         /// As [`start`](Self::start), but the VTC's DID additionally advertises
@@ -2730,12 +2737,15 @@ mod transport_harness {
         /// [`TestJoinClient::send_tsp`] for the sending half.
         #[cfg(feature = "tsp")]
         pub async fn start_with_tsp() -> MockVtcTransport {
-            MockVtcTransport::start_inner(true, None).await
+            MockVtcTransport::start_inner(true, None, None).await
         }
 
+        /// `closed_account`: `Some(setup_acl)` closes the VTC's mediator account
+        /// before its listener connects (see [`start_with_closed_account`](Self::start_with_closed_account)).
         async fn start_inner(
             advertise_tsp: bool,
             voting: Option<crate::elections::VotingConfig>,
+            closed_account: Option<bool>,
         ) -> MockVtcTransport {
             // Transport identities. The applicant's is generated up front so it
             // can be registered LOCAL on the mediator (needed to open inbound).
@@ -2843,7 +2853,26 @@ mod transport_harness {
             // running", was swallowed by the best-effort `warn!` on the
             // delivery path, and no issued credential ever reached the holder.
             let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-            let config = vtc.state.config.read().await.clone();
+            let mut config = vtc.state.config.read().await.clone();
+            if let Some(setup_acl) = closed_account {
+                // Closed, with self-change left on so the VTC can reopen it.
+                let mut closed = affinidi_messaging_test_mediator::acl::allow_all();
+                closed
+                    .set_access_list_mode(AccessListModeType::ExplicitAllow, true, true)
+                    .expect("set the access-list mode");
+                closed
+                    .set_receive_forwarded(false, true, true)
+                    .expect("refuse forwarded messages");
+                mediator
+                    .set_acl(&vtc_did, closed)
+                    .await
+                    .expect("close the VTC's mediator account");
+                config
+                    .messaging
+                    .as_mut()
+                    .expect("the harness configures messaging")
+                    .setup_acl = setup_acl;
+            }
             let state = vtc.state.clone();
             let listener_did = vtc_did.clone();
             let loop_handle = tokio::spawn(async move {
@@ -2950,6 +2979,19 @@ mod transport_harness {
         /// The shared mediator's DID.
         pub fn mediator_did(&self) -> &str {
             self.mediator.did()
+        }
+
+        /// Whether the mediator lets messages be forwarded to the VTC: its
+        /// account is in explicit-deny mode and receives forwards.
+        pub async fn vtc_account_open(&self) -> bool {
+            let acl = self
+                .mediator
+                .get_acl(&self.vtc_did)
+                .await
+                .expect("read the VTC's mediator ACL")
+                .expect("the VTC has a mediator account");
+            acl.get_access_list_mode().0 == AccessListModeType::ExplicitDeny
+                && acl.get_receive_forwarded().0
         }
 
         /// Register `did` as a local account on the shared mediator, so a

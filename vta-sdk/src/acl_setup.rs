@@ -227,6 +227,48 @@ pub async fn set_client_acl_with_profile(
     channel: &str,
     client_name: &str,
 ) {
+    match try_set_client_acl_with_profile(atm, profile, client_did).await {
+        Ok(()) => info!(
+            channel,
+            client_did = %client_did,
+            client = client_name,
+            "client ACL configured on mediator"
+        ),
+        Err(e) => debug!(
+            channel,
+            client_did = %client_did,
+            error = %e,
+            client = client_name,
+            "client ACL request did not complete (mediator may still process asynchronously)"
+        ),
+    }
+}
+
+/// Why [`try_set_client_acl_with_profile`] could not confirm the update.
+///
+/// Neither case proves the update was *not* applied: the mediator applies the
+/// ACL before it answers, so a lost or late reply can follow a successful
+/// change. A caller that must not stay silent about a closed account (a
+/// service whose inbound depends on it) reports these; a client connect, which
+/// tolerates either, uses [`set_client_acl_with_profile`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AclSetupError {
+    /// The mediator answered with an error, or the request failed in transit.
+    #[error("account/update failed: {0}")]
+    Failed(String),
+    /// No answer within the bound.
+    #[error("account/update unanswered after {0:?}")]
+    TimedOut(std::time::Duration),
+}
+
+/// [`set_client_acl_with_profile`], returning the outcome instead of logging
+/// it, so the caller decides how loudly to report a failure.
+pub async fn try_set_client_acl_with_profile(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    client_did: &str,
+) -> Result<(), AclSetupError> {
     // SHA-256 hex of the DID — the mediator's account-key convention.
     let client_did_hash = client_acl_hash(client_did);
 
@@ -241,25 +283,9 @@ pub async fn set_client_acl_with_profile(
     )
     .await
     {
-        Ok(Ok(_)) => info!(
-            channel,
-            client_did = %client_did,
-            client = client_name,
-            "client ACL configured on mediator"
-        ),
-        Ok(Err(e)) => debug!(
-            channel,
-            client_did = %client_did,
-            error = %e,
-            client = client_name,
-            "client ACL request error (mediator may still process asynchronously)"
-        ),
-        Err(_) => debug!(
-            channel,
-            client_did = %client_did,
-            client = client_name,
-            "client ACL request timed out (mediator may still process asynchronously)"
-        ),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(AclSetupError::Failed(e.to_string())),
+        Err(_) => Err(AclSetupError::TimedOut(ACL_TIMEOUT)),
     }
 }
 
