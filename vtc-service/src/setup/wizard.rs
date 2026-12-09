@@ -51,8 +51,7 @@ use vta_sdk::provision_client::{
 use vti_common::config::StoreConfig;
 use vti_common::error::AppError;
 use vti_common::setup::secrets_prompt::{
-    AvailableBackends, BackendResolvers, SecretsBackendChoice, SecretsPromptError,
-    configure_secrets,
+    BackendResolvers, SecretsBackendChoice, SecretsPromptError,
 };
 use vti_common::store::Store;
 
@@ -174,7 +173,7 @@ async fn collect_interactive(
     //    wrong); resolving the keyring path before the VTA
     //    round-trip avoids burning a useful slot at the storage
     //    layer.
-    let secrets = prompt_secrets_config()?;
+    let secrets = super::secrets_prompt::prompt_secrets_config(&config_path)?;
 
     Ok(WizardPlan {
         config_path,
@@ -1588,7 +1587,10 @@ fn check_hosted_path(method: IdentityMethod, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn prompt_secrets_config() -> Result<SecretsConfig, AppError> {
+/// The cloud backends' listing resolvers (list existing secrets so the
+/// operator can pick one), for the shared prompt
+/// ([`super::secrets_prompt`] decides which backend is asked).
+pub(super) fn cloud_resolvers() -> BackendResolvers<'static> {
     #[cfg_attr(
         not(any(
             feature = "aws-secrets",
@@ -1610,21 +1612,7 @@ fn prompt_secrets_config() -> Result<SecretsConfig, AppError> {
     {
         resolvers.azure = Some(Box::new(azure_resolver));
     }
-    let choice = configure_secrets(
-        &AvailableBackends {
-            keyring: cfg!(feature = "keyring"),
-            aws: cfg!(feature = "aws-secrets"),
-            gcp: cfg!(feature = "gcp-secrets"),
-            azure: cfg!(feature = "azure-secrets"),
-            k8s: cfg!(feature = "k8s-secrets"),
-            inline_config: cfg!(feature = "config-secret"),
-            plaintext: true,
-        },
-        "vtc",
-        resolvers,
-    )
-    .map_err(secrets_prompt_err)?;
-    Ok(secrets_choice_to_config(choice))
+    resolvers
 }
 
 /// AWS Secrets Manager: prompt for region, list existing secrets,
@@ -1804,7 +1792,7 @@ fn azure_resolver() -> Result<(String, String), SecretsPromptError> {
     Ok((vault_url, secret_name))
 }
 
-fn secrets_choice_to_config(choice: SecretsBackendChoice) -> SecretsConfig {
+pub(super) fn secrets_choice_to_config(choice: SecretsBackendChoice) -> SecretsConfig {
     let mut config = SecretsConfig::default();
     match choice {
         SecretsBackendChoice::Keyring { service } => config.keyring_service = service,
@@ -2474,7 +2462,7 @@ fn prompt_err(e: dialoguer::Error) -> AppError {
     AppError::Internal(format!("interactive prompt failed: {e}"))
 }
 
-fn secrets_prompt_err(e: SecretsPromptError) -> AppError {
+pub(super) fn secrets_prompt_err(e: SecretsPromptError) -> AppError {
     match e {
         SecretsPromptError::Dialoguer(d) => prompt_err(d),
         other => {
@@ -2680,6 +2668,55 @@ mod tests {
         assert_eq!(signer.assertion_method_id(), ids.signing);
         assert_eq!(signer.authentication_method_id(), ids.signing);
         assert_eq!(signer.key_count(), 1);
+    }
+
+    /// End to end on the tester's host, a plain Linux VPS: take the secret
+    /// backend's defaults (an encrypted file under a passphrase file setup
+    /// creates), let setup write everything, then boot from what it wrote.
+    /// The config names the encrypted file, the bundle reads back through the
+    /// daemon's own factory, the at-rest storage key derives from it as the
+    /// daemon derives it, and the boot's cleartext warning does not fire.
+    #[tokio::test]
+    async fn the_default_on_a_plain_linux_vps_sets_up_and_boots_without_a_cleartext_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let secrets = crate::setup::secrets_prompt::tests::vps_defaults(&config_path);
+        let (provision, document) = webs_provision_result();
+        let did = document["id"].as_str().unwrap().to_string();
+        let outcome = persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webs),
+            secrets,
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes");
+
+        let config = AppConfig::load(Some(config_path.clone())).unwrap();
+        assert_eq!(
+            config.secrets.backend,
+            Some(crate::config::SecretBackend::EncryptedFile)
+        );
+        assert!(config.secrets.secret.is_none(), "no bundle in config.toml");
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("encrypted-file"), "{written}");
+        assert!(
+            !outcome.data_dir.join("secret.plaintext").exists(),
+            "no cleartext bundle on disk"
+        );
+        assert!(outcome.data_dir.join("secret.enc").is_file());
+
+        let store = create_secret_store(&config).expect("the daemon's factory builds it");
+        assert!(
+            crate::server::cleartext_storage_key_warning(true, &*store).is_none(),
+            "no SECURITY warning at boot"
+        );
+        let stored = store.get().await.unwrap().expect("the bundle was written");
+        crate::setup::bundle::own_key_material(&did, &stored).expect("it is this VTC's bundle");
+        crate::server::offline_storage_key(&config)
+            .await
+            .expect("the at-rest storage key derives as at boot");
     }
 
     /// A VTA that ignores `DID_METHOD=webs` and mints a did:webvh is refused,
