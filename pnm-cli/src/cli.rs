@@ -5250,9 +5250,11 @@ pub(crate) enum ContextCommands {
         /// compatibility.
         #[arg(long = "admin-key", alias = "key")]
         admin_key: Option<String>,
-        /// Label for a newly created admin key (used when no
-        /// `--admin-key` is provided and the interactive prompt selects
-        /// "create new").
+        /// Label of the admin ACL entry for a newly created admin key (used
+        /// when no `--admin-key` is provided and the interactive prompt
+        /// selects "create new"). A new admin key is minted by pnm, not by
+        /// the VTA; only its `did:key` is registered. Defaults to
+        /// `admin-reprovision`.
         #[arg(long)]
         admin_label: Option<String>,
         /// Path to a BootstrapRequest JSON file produced by `pnm bootstrap request`.

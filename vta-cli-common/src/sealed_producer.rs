@@ -251,26 +251,77 @@ pub async fn emit_raw_private_key_bundle(
 /// When `out` is `Some(path)`, the armor is written to that file; when
 /// `None`, it is printed to stdout. Either way the banner + digest +
 /// producer DID go to stderr.
+///
+/// Its two halves are [`seal_context_provision_bundle`] and
+/// [`emit_sealed_context_provision`], for a caller that must do something
+/// between sealing the bundle and handing it out.
 pub async fn emit_context_provision_bundle(
     bundle: vta_sdk::context_provision::ContextProvisionBundle,
     recipient: &SealedRecipient,
     out: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let sealed = seal_context_provision_bundle(bundle, recipient).await?;
+    emit_sealed_context_provision(&sealed, recipient, out)
+}
+
+/// A context provision bundle sealed to its recipient and not yet handed
+/// out. Only the ciphertext and what the banner shows are kept, so no
+/// private key outlives the seal.
+#[non_exhaustive]
+pub struct SealedContextProvision {
+    /// The sealed, armored bundle.
+    pub sealed: SealedOutput,
+    /// The context the bundle provisions.
+    pub context_id: String,
+    /// That context's display name.
+    pub context_name: String,
+    /// The `did:key` of the admin credential inside the bundle.
+    pub admin_did: String,
+    /// The context's DID, when the bundle carries its material.
+    pub did: Option<String>,
+}
+
+/// Seal a context provision bundle to `recipient` without emitting it.
+///
+/// Sealing is local (HPKE to the recipient's key). The plaintext bundle,
+/// and every private key in it, is dropped when this returns.
+pub async fn seal_context_provision_bundle(
+    bundle: vta_sdk::context_provision::ContextProvisionBundle,
+    recipient: &SealedRecipient,
+) -> Result<SealedContextProvision, Box<dyn std::error::Error>> {
     let context_id = bundle.context_id.clone();
     let context_name = bundle.context_name.clone();
     let admin_did = bundle.admin_did.clone();
     let did = bundle.did.as_ref().map(|d| d.id.clone());
     let payload = SealedPayloadV1::ContextProvision(Box::new(bundle));
     let sealed = seal_for_recipient(recipient, &payload).await?;
+    Ok(SealedContextProvision {
+        sealed,
+        context_id,
+        context_name,
+        admin_did,
+        did,
+    })
+}
 
+/// Print the banner of a sealed context provision bundle and emit its armor
+/// to `out`, or to stdout when `out` is `None`.
+pub fn emit_sealed_context_provision(
+    sealed: &SealedContextProvision,
+    recipient: &SealedRecipient,
+    out: Option<&std::path::Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!();
     eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════════╗");
     eprintln!("║  Context provision bundle (sealed — hand off armored output) ║");
     eprintln!("╚══════════════════════════════════════════════════════════════╝\x1b[0m");
     eprintln!();
-    eprintln!("  Context:   {context_id} ({context_name})");
-    eprintln!("  Admin DID: {admin_did}");
-    if let Some(ref d) = did {
+    eprintln!(
+        "  Context:   {} ({})",
+        sealed.context_id, sealed.context_name
+    );
+    eprintln!("  Admin DID: {}", sealed.admin_did);
+    if let Some(ref d) = sealed.did {
         eprintln!("  DID:       {d}");
     }
     if let Some(ref label) = recipient.label {
@@ -278,7 +329,7 @@ pub async fn emit_context_provision_bundle(
     }
     eprintln!();
 
-    emit_sealed_output(&sealed, out)
+    emit_sealed_output(&sealed.sealed, out)
 }
 
 /// Emit a sealed bundle. When `out` is `Some`, the armor is written to

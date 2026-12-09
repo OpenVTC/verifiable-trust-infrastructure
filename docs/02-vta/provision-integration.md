@@ -574,12 +574,22 @@ on an admin workstation that can reach the VTA over REST — the wire
 shapes and sealing logic are shared via `vta-cli-common`.
 
 `vta context reprovision`'s `--admin-key` is optional. When omitted
-(recommended default), the VTA mints a fresh Ed25519 key scoped to
-the context, derives its `did:key`, writes an admin ACL row for it,
-and packs the resulting `CredentialBundle` into the sealed output.
+(recommended default), the command mints a fresh Ed25519 key itself,
+outside the VTA's keystore, as `pnm contexts provision` does
+(VTI-CLT-001): the VTA keeps no key record for it and never exports
+it (VTI-CLT-002). Only the public `did:key` is registered, as an admin
+ACL row acting in that context alone (label `admin-reprovision` unless
+`--admin-label` says otherwise), and the private key leaves the command
+only inside the sealed `CredentialBundle`. The bundle is sealed before
+the ACL row is written, so a failure before then writes nothing; if the
+bundle then cannot be emitted, the row is removed again. Because such a
+key has no record at the VTA, a later reprovision cannot offer it for
+reuse: it mints another.
 Pass `--admin-key <existing-key-id>` only when reusing a specific
 already-stored identity — rotation, backup recovery, or a deliberate
-multi-admin setup. The DID's operational keys (signing, KA, any
+multi-admin setup. That key's private half is held by the VTA and is
+exported into the bundle (`keys/export-secret`), so it remains in the
+VTA's custody. The DID's operational keys (signing, KA, any
 pre-rotation) are always included regardless — and are never the admin
 credential: `--admin-key` naming a verification method of a DID is
 refused, since one key does not serve as both a DID's key and an
