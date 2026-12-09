@@ -23,18 +23,27 @@ use vta_sdk::tee_bootstrap::{FirstBootAck, FirstBootClaim, FirstBootClaimInfo};
 use crate::auth;
 use crate::config;
 
-/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical]`
+/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical] [--no-admin-grant]`
 pub async fn run_request(
     out: PathBuf,
     label: Option<String>,
     classical: bool,
+    admin_grant: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_dir = config::config_dir()?;
-    let created = if classical {
-        vta_cli_common::sealed_consumer::create_bootstrap_request_classical(&config_dir, label)?
+    // `bootstrap open --out` takes a context admin grant up, so say so,
+    // signed by the request key (`BootstrapRequest::accepts`).
+    let accepts: &[&str] = if admin_grant {
+        &[vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT]
     } else {
-        vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?
+        &[]
     };
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
+        &config_dir,
+        label,
+        classical,
+        accepts,
+    )?;
     let json = serde_json::to_string_pretty(&created.request)?;
     fs::write(&out, json.as_bytes())?;
 
@@ -54,6 +63,12 @@ pub async fn run_request(
     println!();
     if classical {
         println!("Hand the Client DID and Bundle-Id to the producer.");
+        if admin_grant {
+            println!(
+                "(Hand over the file instead if the producer will reprovision a context to you: \
+                 only the file carries the declaration that lets it send a grant, not a key.)"
+            );
+        }
     } else {
         println!("Hand the request file itself to the producer (it carries the post-quantum key;");
         println!("the Client DID and Bundle-Id alone are not enough).");

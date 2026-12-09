@@ -386,14 +386,25 @@ async fn vti_clt_002_offline_reprovision_mints_the_new_admin_key_locally() {
 fn offline_request(
     dir: &Path,
     name: &str,
+    declare: bool,
 ) -> (
     vta_cli_common::sealed_consumer::CreatedRequest,
     std::path::PathBuf,
     std::path::PathBuf,
 ) {
     let consumer_dir = dir.join(format!("consumer-{name}"));
-    let request = vta_cli_common::sealed_consumer::create_bootstrap_request(&consumer_dir, None)
-        .expect("bootstrap request");
+    let accepts: &[&str] = if declare {
+        &[vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT]
+    } else {
+        &[]
+    };
+    let request = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
+        &consumer_dir,
+        None,
+        false,
+        accepts,
+    )
+    .expect("bootstrap request");
     let request_path = dir.join(format!("request-{name}.json"));
     std::fs::write(
         &request_path,
@@ -431,7 +442,7 @@ async fn vti_clt_014_offline_default_reprovision_enrols_the_recipient_key() {
     let (ok, out) = vta(&config, &["contexts", "create", "--id", "app"]);
     assert!(ok, "contexts create failed: {out}");
     let keys_before = key_record_count(dir.path()).await;
-    let (request, request_path, consumer_dir) = offline_request(dir.path(), "a");
+    let (request, request_path, consumer_dir) = offline_request(dir.path(), "a", true);
     let client_did = request.request.client_did.clone();
     let bundle_path = dir.path().join("bundle.armor");
 
@@ -504,7 +515,7 @@ async fn offline_reprovision_revokes_the_previous_reprovision_entry() {
 
     let mut dids = Vec::new();
     for (name, extra) in [("a", None), ("b", Some("--revoke-previous"))] {
-        let (request, request_path, _) = offline_request(dir.path(), name);
+        let (request, request_path, _) = offline_request(dir.path(), name, true);
         let bundle_path = dir.path().join(format!("bundle-{name}.armor"));
         let mut args = vec![
             "contexts",
@@ -533,4 +544,94 @@ async fn offline_reprovision_revokes_the_previous_reprovision_entry() {
         "{rows:?}"
     );
     assert_chain_verifies(dir.path()).await;
+}
+
+/// The bundle a request gets is what it said it can take up: an undeclared
+/// request (an older pnm, mediator setup, a trust registry) gets a
+/// `ContextProvision` carrying a minted admin key it can install; a declared
+/// one gets the `ContextAdminGrant`, with no admin key. `--grant` refuses an
+/// undeclared request and writes nothing.
+#[tokio::test]
+async fn an_undeclared_request_gets_a_context_provision_and_a_declared_one_the_grant() {
+    use vta_cli_common::sealed_consumer::open_armored_bundle;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path());
+    let (ok, out) = vta(&config, &["contexts", "create", "--id", "app"]);
+    assert!(ok, "contexts create failed: {out}");
+
+    let mut payloads = Vec::new();
+    for (name, declare) in [("old", false), ("new", true)] {
+        let (request, request_path, consumer_dir) = offline_request(dir.path(), name, declare);
+        let bundle_path = dir.path().join(format!("bundle-{name}.armor"));
+        let (ok, out) = vta(
+            &config,
+            &[
+                "contexts",
+                "reprovision",
+                "--id",
+                "app",
+                "--recipient",
+                request_path.to_str().unwrap(),
+                "--out",
+                bundle_path.to_str().unwrap(),
+                "--keep-previous",
+            ],
+        );
+        assert!(ok, "contexts reprovision {name} failed: {out}");
+        if !declare {
+            assert!(out.contains("--grant"), "the fallback is said: {out}");
+        }
+        let armored = std::fs::read_to_string(&bundle_path).expect("bundle");
+        let digest = vta_sdk::sealed_transfer::bundle_digest(
+            &vta_sdk::sealed_transfer::armor::decode(&armored).expect("armor")[0],
+        );
+        let opened =
+            open_armored_bundle(&bundle_path, &consumer_dir, Some(&digest), false).expect("open");
+        payloads.push((request.request.client_did.clone(), opened.payload));
+    }
+
+    let (old_did, old) = &payloads[0];
+    let SealedPayloadV1::ContextProvision(bundle) = old else {
+        panic!("an undeclared request gets a ContextProvision");
+    };
+    assert_ne!(
+        &bundle.admin_did, old_did,
+        "a minted key, not the request key"
+    );
+    assert_eq!(bundle.credential.did, bundle.admin_did);
+    assert!(offline_acl_entry(dir.path(), old_did).await.is_none());
+
+    let (new_did, new) = &payloads[1];
+    let SealedPayloadV1::ContextAdminGrant(grant) = new else {
+        panic!("a declared request gets the grant");
+    };
+    assert_eq!(&grant.admin_did, new_did);
+    assert!(
+        !serde_json::to_string(new)
+            .unwrap()
+            .contains("privateKeyMultibase")
+    );
+
+    let (request, request_path, _) = offline_request(dir.path(), "refused", false);
+    let (ok, out) = vta(
+        &config,
+        &[
+            "contexts",
+            "reprovision",
+            "--id",
+            "app",
+            "--recipient",
+            request_path.to_str().unwrap(),
+            "--grant",
+        ],
+    );
+    assert!(!ok, "--grant refuses: {out}");
+    assert!(out.contains("bootstrap request"), "{out}");
+    assert!(
+        offline_acl_entry(dir.path(), &request.request.client_did)
+            .await
+            .is_none()
+    );
 }

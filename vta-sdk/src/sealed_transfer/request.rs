@@ -65,7 +65,31 @@ pub struct BootstrapRequest {
     /// kem_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_key_proof: Option<String>,
+
+    /// Sealed payload kinds, by their `SealedPayloadV1` tag, that this
+    /// consumer can take up beyond installing what a bundle carries — today
+    /// only [`ACCEPTS_CONTEXT_ADMIN_GRANT`]. Absent means none: a producer
+    /// then sends what every consumer can install. Read it only through
+    /// [`BootstrapRequest::accepts`], which checks [`Self::accepts_proof`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts: Option<Vec<String>>,
+
+    /// The `client_did` key's Ed25519 signature, base64url-no-pad, over
+    /// `ACCEPTS_DOMAIN_TAG || client Ed25519 key || nonce || accepts`
+    /// (each entry followed by a NUL), so a relay cannot add a declaration
+    /// the consumer did not make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_proof: Option<String>,
 }
+
+/// Domain tag of the signature over a request's [`BootstrapRequest::accepts`].
+/// Used for nothing else.
+pub const ACCEPTS_DOMAIN_TAG: &[u8] = b"vta-sealed-transfer/request-accepts/v1\0";
+
+/// The [`BootstrapRequest::accepts`] entry declaring that the consumer can
+/// take up a `context_admin_grant`: sign in with its request key and roll the
+/// provisional entry over to a key of its own (`pnm bootstrap open --out`).
+pub const ACCEPTS_CONTEXT_ADMIN_GRANT: &str = "context_admin_grant";
 
 impl BootstrapRequest {
     /// Build a new request from raw Ed25519 pubkey + nonce bytes. The pubkey
@@ -78,7 +102,68 @@ impl BootstrapRequest {
             label,
             kem_key: None,
             kem_key_proof: None,
+            accepts: None,
+            accepts_proof: None,
         }
+    }
+
+    /// Declare, signed by the request key, the payload kinds this consumer
+    /// can take up ([`Self::accepts`]). `client_ed25519_seed` must be the seed
+    /// behind `client_did`.
+    pub fn declare_accepts(
+        mut self,
+        client_ed25519_seed: &[u8; 32],
+        accepts: &[&str],
+    ) -> Result<Self, SealedTransferError> {
+        let signing = SigningKey::from_bytes(client_ed25519_seed);
+        let ed_pub = signing.verifying_key().to_bytes();
+        if ed_pub != self.decode_client_ed25519_pub()? {
+            return Err(SealedTransferError::Wire(
+                "the seed is not the key behind client_did".into(),
+            ));
+        }
+        let accepts: Vec<String> = accepts.iter().map(|a| a.to_string()).collect();
+        check_accepts_entries(&accepts)?;
+        let proof = signing.sign(&accepts_message(&ed_pub, &self.decode_nonce()?, &accepts));
+        self.accepts = Some(accepts);
+        self.accepts_proof = Some(BASE64.encode(proof.to_bytes()));
+        Ok(self)
+    }
+
+    /// The payload kinds this consumer declared it can take up, once the
+    /// declaration's signature verifies under `client_did`. No declaration
+    /// is an empty list. A declaration whose signature does not verify — or a
+    /// signature without one — is an error, never read as "none": something
+    /// changed the request after its consumer made it.
+    pub fn accepts(&self) -> Result<Vec<String>, SealedTransferError> {
+        let (accepts, proof) = match (&self.accepts, &self.accepts_proof) {
+            (None, None) => return Ok(Vec::new()),
+            (Some(a), Some(p)) => (a, p),
+            _ => {
+                return Err(SealedTransferError::Wire(
+                    "accepts and accepts_proof travel together".into(),
+                ));
+            }
+        };
+        check_accepts_entries(accepts)?;
+        let proof = BASE64
+            .decode(proof)
+            .map_err(|e| SealedTransferError::Base64(format!("accepts_proof: {e}")))?;
+        let proof = Signature::from_slice(&proof)
+            .map_err(|e| SealedTransferError::Wire(format!("accepts_proof: {e}")))?;
+        let ed_pub = self.decode_client_ed25519_pub()?;
+        let vk = VerifyingKey::from_bytes(&ed_pub)
+            .map_err(|e| SealedTransferError::Wire(format!("client_did key: {e}")))?;
+        vk.verify_strict(
+            &accepts_message(&ed_pub, &self.decode_nonce()?, accepts),
+            &proof,
+        )
+        .map_err(|_| {
+            SealedTransferError::AssertionVerification(
+                "accepts_proof does not verify under client_did".into(),
+            )
+        })?;
+        Ok(accepts.clone())
     }
 
     /// Build a version 2 request from the consumer's Ed25519 seed: the X-Wing
@@ -97,6 +182,8 @@ impl BootstrapRequest {
             label,
             kem_key: Some(BASE64.encode(kem_key.as_bytes())),
             kem_key_proof: Some(BASE64.encode(proof.to_bytes())),
+            accepts: None,
+            accepts_proof: None,
         }
     }
 
@@ -183,10 +270,93 @@ fn kem_binding_message(ed_pub: &[u8; 32], nonce: &[u8; 16], kem_key: &XWingPubli
     msg
 }
 
+/// Entries are payload tags: short, lowercase, `_`-separated, never a NUL.
+fn check_accepts_entries(accepts: &[String]) -> Result<(), SealedTransferError> {
+    if accepts.len() > 16 {
+        return Err(SealedTransferError::Wire(
+            "accepts: at most 16 entries".into(),
+        ));
+    }
+    for a in accepts {
+        if a.is_empty()
+            || a.len() > 64
+            || !a
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+        {
+            return Err(SealedTransferError::Wire(format!(
+                "accepts: `{a}` is not a payload tag"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What a request's `accepts_proof` signs.
+fn accepts_message(ed_pub: &[u8; 32], nonce: &[u8; 16], accepts: &[String]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(ACCEPTS_DOMAIN_TAG.len() + 48 + accepts.len() * 24);
+    msg.extend_from_slice(ACCEPTS_DOMAIN_TAG);
+    msg.extend_from_slice(ed_pub);
+    msg.extend_from_slice(nonce);
+    for a in accepts {
+        msg.extend_from_slice(a.as_bytes());
+        msg.push(0);
+    }
+    msg
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sealed_transfer::generate_ed25519_keypair;
+
+    /// The declaration is signed by the request key: it round-trips, a relay
+    /// cannot add or change one, and no declaration reads as none.
+    #[test]
+    fn the_accepts_declaration_is_bound_to_the_request_key() {
+        let (seed, req) = v2();
+        assert!(req.accepts().unwrap().is_empty(), "absent is none");
+        let declared = req
+            .clone()
+            .declare_accepts(&seed, &[ACCEPTS_CONTEXT_ADMIN_GRANT])
+            .unwrap();
+        let json = serde_json::to_string(&declared).unwrap();
+        let back: BootstrapRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.accepts().unwrap(), vec![ACCEPTS_CONTEXT_ADMIN_GRANT]);
+        assert!(back.recipient().is_ok(), "the seal key is unaffected");
+
+        // Added by a relay, without the request key.
+        let (other_seed, _) = generate_ed25519_keypair();
+        assert!(req.clone().declare_accepts(&other_seed, &["x"]).is_err());
+        let mut forged = req.clone();
+        forged.accepts = Some(vec![ACCEPTS_CONTEXT_ADMIN_GRANT.into()]);
+        forged.accepts_proof = declared.accepts_proof.clone();
+        forged.nonce = BASE64.encode([1u8; 16]);
+        assert!(
+            forged.accepts().is_err(),
+            "a proof does not move between requests"
+        );
+        let mut changed = declared.clone();
+        changed.accepts = Some(vec!["admin_credential".into()]);
+        assert!(changed.accepts().is_err());
+        let mut half = declared.clone();
+        half.accepts_proof = None;
+        assert!(half.accepts().is_err());
+    }
+
+    /// An older producer's request (no declaration) still parses, and a
+    /// declaration also works on a version 1 request.
+    #[test]
+    fn a_v1_request_can_declare_and_an_old_one_still_parses() {
+        let (seed, ed) = generate_ed25519_keypair();
+        let req = BootstrapRequest::new(ed, [1u8; 16], None)
+            .declare_accepts(&seed, &[ACCEPTS_CONTEXT_ADMIN_GRANT])
+            .unwrap();
+        assert_eq!(req.accepts().unwrap().len(), 1);
+        let old = r#"{"version":1,"client_did":"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK","nonce":"AAAAAAAAAAAAAAAAAAAAAA"}"#;
+        let old: BootstrapRequest = serde_json::from_str(old).unwrap();
+        assert!(old.accepts().unwrap().is_empty());
+    }
 
     fn v2() -> (zeroize::Zeroizing<[u8; 32]>, BootstrapRequest) {
         let (seed, _) = generate_ed25519_keypair();

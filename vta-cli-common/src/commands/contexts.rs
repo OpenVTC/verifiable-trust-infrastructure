@@ -990,11 +990,19 @@ pub fn is_reprovision_admin(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReprovisionAdmin {
-    /// The default, and the most secure: the recipient's own request key
-    /// (`client_did`) is enrolled as the admin, provisionally and marked as a
-    /// hand-off, and the bundle carries no admin private key
-    /// (VTI-CLT-001/002, VTI-CLT-014, VTI-ACL-054).
+    /// The default: [`Self::RecipientKey`] when the recipient's request
+    /// declares, under its own key's signature, that it can take up a context
+    /// admin grant (`BootstrapRequest::accepts`); otherwise
+    /// [`Self::MintLocally`], so a consumer that can only install a
+    /// credential file (an older pnm, mediator setup, a trust registry) still
+    /// gets one. Resolved by [`Self::resolve_for`].
     #[default]
+    Auto,
+    /// The most secure: the recipient's own request key (`client_did`) is
+    /// enrolled as the admin, provisionally and marked as a hand-off, and the
+    /// bundle carries no admin private key (VTI-CLT-001/002, VTI-CLT-014,
+    /// VTI-ACL-054). `--grant` asks for it outright, refusing a request
+    /// that does not declare it can take one up.
     RecipientKey,
     /// Mint a new key in this process and seal its private half into the
     /// bundle (`--mint-admin-key`). The VTA never holds it, but it does travel.
@@ -1003,6 +1011,40 @@ pub enum ReprovisionAdmin {
     /// (`--admin-key [<id>]`). `None` asks which, from the context's existing
     /// admin credential keys. The key stays in the VTA's custody.
     ExistingKey(Option<String>),
+}
+
+impl ReprovisionAdmin {
+    /// The source to use for `recipient`: [`Self::Auto`] becomes the grant
+    /// or a minted key, saying which and why; [`Self::RecipientKey`] is
+    /// refused, with the fix, for a request that did not declare it can take
+    /// a grant up. Never [`Self::Auto`].
+    pub fn resolve_for(
+        self,
+        accepts_admin_grant: bool,
+        bin: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        match (self, accepts_admin_grant) {
+            (Self::Auto, true) | (Self::RecipientKey, true) => Ok(Self::RecipientKey),
+            (Self::Auto, false) => {
+                eprintln!(
+                    "The recipient's request does not declare that it can take up an admin \
+                     grant (an older pnm, an inline did:key, or a consumer that installs a \
+                     credential file), so an admin key is minted here and sealed into the \
+                     bundle. Pass --grant to require the grant instead."
+                );
+                Ok(Self::MintLocally)
+            }
+            (Self::RecipientKey, false) => Err(format!(
+                "--grant needs a request that declares it can take up an admin grant, and this \
+                 one does not: nothing was written. Ask the recipient for a request file made by \
+                 a current personal network manager's `bootstrap request` (without \
+                 --no-admin-grant), or drop --grant and {bin} mints an admin key into the bundle \
+                 for a consumer that installs a credential file."
+            )
+            .into()),
+            (other, _) => Ok(other),
+        }
+    }
 }
 
 /// What to do with the admin entries earlier reprovisions of the context
@@ -1055,7 +1097,7 @@ pub struct ReprovisionOptions {
     /// Added to [`REPROVISION_ADMIN_LABEL`] on the entry a reprovision
     /// creates.
     pub admin_label: Option<String>,
-    /// For [`ReprovisionAdmin::RecipientKey`]: when the provisional entry
+    /// When the recipient's own key is enrolled: when the provisional entry
     /// lapses, Unix seconds. `None`: [`REPROVISION_PROVISIONAL_SECS`] from now.
     pub admin_expires_at: Option<u64>,
     /// What to do with earlier reprovisions' admin entries.
@@ -1063,17 +1105,20 @@ pub struct ReprovisionOptions {
 }
 
 impl ReprovisionOptions {
-    /// The defaults: the recipient's key, a 24-hour provisional entry, and
+    /// The defaults: the recipient's key when it can take a grant up (else a
+    /// key minted here), a 24-hour provisional entry, and
     /// earlier entries asked about on a terminal and kept otherwise.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// The options `pnm` / `vta contexts reprovision`'s flags state:
-    /// `--admin-key [<id>]` (an empty id: pick), `--mint-admin-key`,
-    /// `--admin-label`, `--admin-expires` and `--revoke-previous` /
-    /// `--keep-previous`.
+    /// `--grant`, `--admin-key [<id>]` (an empty id: pick),
+    /// `--mint-admin-key`, `--admin-label`, `--admin-expires` and
+    /// `--revoke-previous` / `--keep-previous`.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_flags(
+        grant: bool,
         admin_key: Option<String>,
         mint_admin_key: bool,
         admin_label: Option<String>,
@@ -1081,18 +1126,26 @@ impl ReprovisionOptions {
         revoke_previous: bool,
         keep_previous: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let admin = match (admin_key, mint_admin_key) {
-            (Some(_), true) => {
-                return Err("--admin-key and --mint-admin-key are alternatives; pass one".into());
+        let admin = match (grant, admin_key, mint_admin_key) {
+            (true, Some(_), _) | (true, _, true) | (_, Some(_), true) => {
+                return Err(
+                    "--grant, --admin-key and --mint-admin-key are alternatives; pass one".into(),
+                );
             }
-            (Some(k), false) if k.trim().is_empty() => ReprovisionAdmin::ExistingKey(None),
-            (Some(k), false) => ReprovisionAdmin::ExistingKey(Some(k.trim().to_string())),
-            (None, true) => ReprovisionAdmin::MintLocally,
-            (None, false) => ReprovisionAdmin::RecipientKey,
+            (true, None, false) => ReprovisionAdmin::RecipientKey,
+            (false, Some(k), false) if k.trim().is_empty() => ReprovisionAdmin::ExistingKey(None),
+            (false, Some(k), false) => ReprovisionAdmin::ExistingKey(Some(k.trim().to_string())),
+            (false, None, true) => ReprovisionAdmin::MintLocally,
+            (false, None, false) => ReprovisionAdmin::Auto,
         };
-        if admin_expires.is_some() && admin != ReprovisionAdmin::RecipientKey {
+        if admin_expires.is_some()
+            && !matches!(
+                admin,
+                ReprovisionAdmin::Auto | ReprovisionAdmin::RecipientKey
+            )
+        {
             return Err(
-                "--admin-expires applies only to the recipient's own key (the default); \
+                "--admin-expires applies only to the recipient's own key (the grant); \
                  drop --admin-key / --mint-admin-key, or drop --admin-expires"
                     .into(),
             );
@@ -1252,8 +1305,9 @@ async fn context_did_material(
 /// Regenerate a hand-over bundle for an existing context, sealed to
 /// `recipient`.
 ///
-/// By default ([`ReprovisionAdmin::RecipientKey`]) the recipient's own request
-/// key becomes the context's admin and the bundle carries no admin private
+/// By default ([`ReprovisionAdmin::Auto`]) the recipient's own request key
+/// becomes the context's admin when its request declares it can take the
+/// grant up and the bundle carries no admin private
 /// key; see [`ReprovisionAdmin`] for the other ways.
 pub async fn cmd_context_reprovision(
     client: &VtaClient,
@@ -1297,7 +1351,14 @@ pub async fn cmd_context_reprovision(
 
     // 4. The admin identity.
     let admin_label = opts.admin_label.as_deref();
-    let admin = match opts.admin {
+    let resolved = opts
+        .admin
+        .clone()
+        .resolve_for(recipient.accepts_admin_grant, bin)?;
+    if resolved != ReprovisionAdmin::RecipientKey && opts.admin_expires_at.is_some() {
+        eprintln!("--admin-expires is ignored: no provisional entry is written for a minted key.");
+    }
+    let admin = match resolved {
         ReprovisionAdmin::RecipientKey => None,
         ReprovisionAdmin::MintLocally => {
             // Minted here, as `cmd_context_provision` does: no key record at
@@ -1323,6 +1384,7 @@ pub async fn cmd_context_reprovision(
         ReprovisionAdmin::ExistingKey(None) => {
             Some(pick_admin_credential(client, id, vta_did, config.public_url()).await?)
         }
+        other => return Err(format!("admin source {other:?} was not resolved").into()),
     };
 
     // What to do with the earlier entries is asked now, before anything is
@@ -1857,26 +1919,51 @@ mod tests {
     }
 
     #[test]
-    fn reprovision_flags_default_to_the_recipient_key() {
-        let o = ReprovisionOptions::from_flags(None, false, None, None, false, false).unwrap();
-        assert_eq!(o.admin, ReprovisionAdmin::RecipientKey);
+    fn reprovision_flags_default_to_auto() {
+        let f = |grant, key: Option<&str>, mint, exp: Option<&str>, rev, keep| {
+            ReprovisionOptions::from_flags(grant, key.map(String::from), mint, None, exp, rev, keep)
+        };
+        let o = f(false, None, false, None, false, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::Auto);
         assert_eq!(o.previous, PreviousAdmins::AskOrKeep);
-        let o = ReprovisionOptions::from_flags(Some(String::new()), false, None, None, true, false)
-            .unwrap();
+        let o = f(true, None, false, Some("1h"), false, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::RecipientKey);
+        assert!(o.admin_expires_at.is_some());
+        let o = f(false, Some(""), false, None, true, false).unwrap();
         assert_eq!(o.admin, ReprovisionAdmin::ExistingKey(None));
         assert_eq!(o.previous, PreviousAdmins::Revoke);
-        let o = ReprovisionOptions::from_flags(Some("k1".into()), false, None, None, false, true)
-            .unwrap();
+        let o = f(false, Some("k1"), false, None, false, true).unwrap();
         assert_eq!(o.admin, ReprovisionAdmin::ExistingKey(Some("k1".into())));
-        let o = ReprovisionOptions::from_flags(None, true, None, None, false, false).unwrap();
+        let o = f(false, None, true, None, false, false).unwrap();
         assert_eq!(o.admin, ReprovisionAdmin::MintLocally);
-        assert!(
-            ReprovisionOptions::from_flags(None, true, None, Some("1h"), false, false).is_err()
+        assert!(f(false, None, true, Some("1h"), false, false).is_err());
+        assert!(f(true, None, true, None, false, false).is_err());
+        assert!(f(true, Some("k"), false, None, false, false).is_err());
+        assert!(f(false, None, false, None, true, true).is_err());
+    }
+
+    /// The grant goes only to a request that declared it can take one up; the
+    /// rest get a minted key, and `--grant` refuses them.
+    #[test]
+    fn auto_sends_the_grant_only_to_a_declared_request() {
+        let r = |a: ReprovisionAdmin, d| a.resolve_for(d, "pnm");
+        assert_eq!(
+            r(ReprovisionAdmin::Auto, true).unwrap(),
+            ReprovisionAdmin::RecipientKey
         );
-        assert!(ReprovisionOptions::from_flags(None, false, None, None, true, true).is_err());
-        let o =
-            ReprovisionOptions::from_flags(None, false, None, Some("1h"), false, false).unwrap();
-        assert!(o.admin_expires_at.is_some());
+        assert_eq!(
+            r(ReprovisionAdmin::Auto, false).unwrap(),
+            ReprovisionAdmin::MintLocally
+        );
+        assert_eq!(
+            r(ReprovisionAdmin::RecipientKey, true).unwrap(),
+            ReprovisionAdmin::RecipientKey
+        );
+        assert!(r(ReprovisionAdmin::RecipientKey, false).is_err());
+        assert_eq!(
+            r(ReprovisionAdmin::MintLocally, true).unwrap(),
+            ReprovisionAdmin::MintLocally
+        );
     }
 
     /// The credential handed to the recipient signs as the `did:key` the ACL

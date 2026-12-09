@@ -197,10 +197,30 @@ fn request_recipient(
     vta_cli_common::sealed_consumer::CreatedRequest,
     SealedRecipient,
 ) {
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(dir, None)
-        .expect("bootstrap request");
+    request_recipient_declaring(dir, true)
+}
+
+/// [`request_recipient`], declaring (as current pnm does) or not (as an
+/// older pnm or a file-only consumer does) that it can take up a grant.
+fn request_recipient_declaring(
+    dir: &std::path::Path,
+    declare: bool,
+) -> (
+    vta_cli_common::sealed_consumer::CreatedRequest,
+    SealedRecipient,
+) {
+    let accepts: &[&str] = if declare {
+        &[vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT]
+    } else {
+        &[]
+    };
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
+        dir, None, false, accepts,
+    )
+    .expect("bootstrap request");
     let json = serde_json::to_string(&created.request).expect("request json");
     let recipient = SealedRecipient::from_json_str(&json).expect("recipient");
+    assert_eq!(recipient.accepts_admin_grant, declare);
     (created, recipient)
 }
 
@@ -471,4 +491,57 @@ async fn earlier_entries_are_kept_by_default_without_a_terminal() {
         .await
         .expect("reprovision");
     assert!(entry_of(&client, &earlier).await.is_some());
+}
+
+/// A request that does not declare it can take up a grant (an older pnm, a
+/// file-only consumer) gets a minted admin key by default — a permanent entry
+/// for a fresh `did:key`, never its request key — and `--grant` refuses it
+/// with the fix, writing nothing.
+#[tokio::test]
+async fn an_undeclared_request_gets_a_minted_key_and_grant_refuses_it() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (created, recipient) = request_recipient_declaring(dir.path(), false);
+    let acl_before = client.list_acl(None).await.unwrap().entries;
+    let keys_before = key_records(&mock).await;
+
+    cmd_context_reprovision(&client, CONTEXT, ReprovisionOptions::new(), recipient)
+        .await
+        .expect("reprovision");
+    assert!(
+        entry_of(&client, &created.request.client_did)
+            .await
+            .is_none()
+    );
+    let acl_after = client.list_acl(None).await.unwrap().entries;
+    let added: Vec<_> = acl_after
+        .iter()
+        .filter(|e| !acl_before.iter().any(|b| b.did == e.did))
+        .collect();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert_eq!(
+        added[0].expires_at, None,
+        "a minted key's entry is permanent"
+    );
+    assert!(!added[0].handoff());
+    assert_eq!(
+        key_records(&mock).await,
+        keys_before,
+        "minted here, not at the VTA"
+    );
+
+    let (created, recipient) = request_recipient_declaring(dir.path(), false);
+    let mut opts = ReprovisionOptions::new();
+    opts.admin = ReprovisionAdmin::RecipientKey;
+    let before = client.list_acl(None).await.unwrap().entries.len();
+    let err = cmd_context_reprovision(&client, CONTEXT, opts, recipient)
+        .await
+        .expect_err("--grant needs the declaration");
+    assert!(err.to_string().contains("bootstrap request"), "{err}");
+    assert_eq!(client.list_acl(None).await.unwrap().entries.len(), before);
+    assert!(
+        entry_of(&client, &created.request.client_did)
+            .await
+            .is_none()
+    );
 }

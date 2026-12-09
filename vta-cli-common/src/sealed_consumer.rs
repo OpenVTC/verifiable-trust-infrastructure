@@ -174,6 +174,43 @@ pub fn create_bootstrap_request(
     })
 }
 
+/// [`create_bootstrap_request`] (or, `classical`, its version 1 form) that
+/// also declares, signed by the request key, the payload kinds this consumer
+/// can take up (`BootstrapRequest::accepts`) — `pnm` declares
+/// `context_admin_grant`, which its `bootstrap open --out` takes up.
+pub fn create_bootstrap_request_accepting(
+    config_dir: &Path,
+    label: Option<String>,
+    classical: bool,
+    accepts: &[&str],
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    let (seed, public) = generate_ed25519_keypair();
+    let nonce: [u8; 16] = rand::random();
+    let bundle_id_hex = hex_lower(&nonce);
+    let (sp, request) = if classical {
+        (
+            secret_path(config_dir, &bundle_id_hex)?,
+            BootstrapRequest::new(public, nonce, label),
+        )
+    } else {
+        (
+            secret_path_v2(config_dir, &bundle_id_hex)?,
+            BootstrapRequest::new_v2(&seed, nonce, label),
+        )
+    };
+    let request = if accepts.is_empty() {
+        request
+    } else {
+        request.declare_accepts(&seed, accepts)?
+    };
+    write_secret(&sp, &seed)?;
+    Ok(CreatedRequest {
+        request,
+        bundle_id_hex,
+        secret_path: sp,
+    })
+}
+
 /// [`create_bootstrap_request`] as a version 1 (X25519-only) request, for a
 /// producer that takes only a `did:key` and a nonce and so cannot seal v2 —
 /// such as a VTA that serves only `vta/attestation/mnemonic-export/1.1`

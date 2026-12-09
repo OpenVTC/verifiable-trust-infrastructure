@@ -3398,6 +3398,11 @@ pub(crate) enum BootstrapCommands {
     /// The request is version 2: it carries a post-quantum (X-Wing) key the
     /// producer seals to, and `bootstrap open` refuses a bundle sealed
     /// without it.
+    ///
+    /// It also declares, signed by its key, that this pnm can take up a
+    /// context admin grant (`bootstrap open --out`), so `contexts
+    /// reprovision` sends one — no admin private key — instead of minting a
+    /// key for you.
     Request {
         /// Output path for the BootstrapRequest JSON.
         #[arg(long)]
@@ -3410,6 +3415,12 @@ pub(crate) enum BootstrapCommands {
         /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum.
         #[arg(long)]
         classical: bool,
+        /// Leave out the declaration that this pnm can take up a context
+        /// admin grant: a reprovision then mints an admin key and seals it in.
+        /// Needed only for a producer too old to read the declaration (it
+        /// refuses the request with "unknown field `accepts`").
+        #[arg(long)]
+        no_admin_grant: bool,
     },
     /// Open an armored sealed bundle returned by the producer.
     ///
@@ -3421,8 +3432,8 @@ pub(crate) enum BootstrapCommands {
     /// the admin `CredentialBundle` as JSON for services that read one
     /// from a file (e.g. the trust registry's `TR_VTA_CREDENTIAL`).
     ///
-    /// A `ContextAdminGrant` (what `contexts reprovision` makes by
-    /// default) carries no private key: it enrols this request's own key
+    /// A `ContextAdminGrant` (what `contexts reprovision` makes for a
+    /// request from this pnm) carries no private key: it enrols the request key
     /// provisionally. `--out` takes it up — signs in to the VTA with the
     /// request key, rolls the entry over to a long-term key minted here
     /// (VTI-CLT-017) and writes that key's credential. Run it before the
@@ -5240,21 +5251,24 @@ pub(crate) enum ContextCommands {
     },
     /// Regenerate a provision bundle for an existing context.
     ///
-    /// By default the recipient's own request key (the `did:key` in their
-    /// `pnm bootstrap request`) becomes the context's admin, and the bundle
-    /// carries **no admin private key** (VTI-CLT-001/002). Its entry is
-    /// provisional — it lapses after `--admin-expires` (24h) — and marked as a
-    /// one-time hand-off: `pnm bootstrap open --out` on the recipient's side
-    /// signs in with the request key and rolls the entry over to a long-term
-    /// key minted there (VTI-CLT-017, VTI-ACL-054). Confirm the recipient's
-    /// `did:key` with them out of band (VTI-CLT-015).
+    /// When the recipient's request declares it can take up an admin grant
+    /// (`pnm bootstrap request` does), their own request key (its
+    /// `did:key`) becomes the context's admin and the bundle carries **no
+    /// admin private key** (VTI-CLT-001/002). Its entry is provisional — it
+    /// lapses after `--admin-expires` (24h) — and marked as a one-time
+    /// hand-off: `pnm bootstrap open --out` on the recipient's side signs in
+    /// with the request key and rolls the entry over to a long-term key minted
+    /// there (VTI-CLT-017, VTI-ACL-054). Confirm the recipient's `did:key`
+    /// with them out of band (VTI-CLT-015).
     ///
-    /// Other ways, for consumers that can only install a credential file:
-    /// `--mint-admin-key` mints a key here and seals its private half into
-    /// the bundle; `--admin-key [<id>]` exports a VTA-held key into it (no
-    /// id: pick from the context's existing admin credential keys). A DID's
-    /// verification-method key is never offered, and `--admin-key` naming
-    /// one is refused (VTI-KEY-021).
+    /// A request without that declaration (an older pnm, an inline
+    /// --recipient-did, mediator or trust-registry setup) gets what it can
+    /// install: an admin key minted here, sealed into the bundle — and the
+    /// command says so. `--grant` requires the grant and refuses such a
+    /// request; `--mint-admin-key` always mints; `--admin-key [<id>]`
+    /// exports a VTA-held key (no id: pick from the context's existing admin
+    /// credential keys). A DID's verification-method key is never offered,
+    /// and `--admin-key` naming one is refused (VTI-KEY-021).
     ///
     /// The DID's operational keys (signing, KA, any pre-rotation) are
     /// included either way. Earlier reprovisions' admin entries for this
@@ -5266,6 +5280,10 @@ pub(crate) enum ContextCommands {
         /// Context ID to reprovision
         #[arg(long)]
         id: String,
+        /// Require the no-key grant: refuse a request that does not declare
+        /// it can take one up, rather than minting a key for it.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        grant: bool,
         /// Export an existing VTA-stored Ed25519 key into the bundle as the
         /// admin credential, instead of enrolling the recipient's own key.
         /// With no value, pick from the context's existing admin credential
@@ -5279,7 +5297,7 @@ pub(crate) enum ContextCommands {
         )]
         admin_key: Option<String>,
         /// Mint a new admin key here and seal its private half into the
-        /// bundle, instead of enrolling the recipient's own key. The VTA
+        /// bundle, even for a recipient that could take up a grant. The VTA
         /// never holds it; only its `did:key` is registered, permanently.
         #[arg(long)]
         mint_admin_key: bool,
@@ -5288,7 +5306,7 @@ pub(crate) enum ContextCommands {
         #[arg(long)]
         admin_label: Option<String>,
         /// How long the recipient's provisional entry lasts unless they take
-        /// it up (default 24h). E.g. `2h`, `3d`. Only for the default.
+        /// it up (default 24h). E.g. `2h`, `3d`. Only for the grant.
         #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
         admin_expires: Option<String>,
         /// Revoke earlier reprovisions' admin entries for this context once

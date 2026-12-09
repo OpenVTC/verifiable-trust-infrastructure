@@ -47,9 +47,14 @@ pub struct SealedRecipient {
     /// The recipient's own Ed25519 `did:key`, the request's `client_did`: a
     /// key the recipient minted and holds (VTI-CLT-001). The bundle is sealed
     /// to it (or, for a version 2 request, to the X-Wing key it signed), and
-    /// a context reprovision enrols it as the context's administrator by
-    /// default, so no admin private key has to travel.
+    /// a context reprovision can enrol it as the context's administrator,
+    /// so no admin private key has to travel.
     pub client_did: String,
+    /// Whether the request declared, under its own key's signature, that
+    /// its consumer can take up a `context_admin_grant`
+    /// (`BootstrapRequest::accepts`). Only then does a reprovision send the
+    /// grant by default; an inline recipient never declares.
+    pub accepts_admin_grant: bool,
 }
 
 impl SealedRecipient {
@@ -72,11 +77,19 @@ impl SealedRecipient {
         let recipient = request
             .recipient()
             .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
+        // A declaration is read only once its signature verifies; one that
+        // does not is a changed request, refused rather than ignored.
+        let accepts = request
+            .accepts()
+            .map_err(|e| format!("BootstrapRequest accepts: {e}"))?;
         Ok(Self {
             recipient,
             bundle_id: request.decode_nonce()?,
             label: request.label,
             client_did: request.client_did,
+            accepts_admin_grant: accepts
+                .iter()
+                .any(|a| a == vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT),
         })
     }
 
@@ -106,6 +119,7 @@ impl SealedRecipient {
             bundle_id,
             label: None,
             client_did: affinidi_crypto::did_key::ed25519_pub_to_did_key(&ed_pub),
+            accepts_admin_grant: false,
         })
     }
 }
@@ -504,6 +518,7 @@ mod tests {
             bundle_id,
             label: Some("test".into()),
             client_did: affinidi_crypto::did_key::ed25519_pub_to_did_key(&recip_ed_pub),
+            accepts_admin_grant: false,
         };
 
         // Producer seals.

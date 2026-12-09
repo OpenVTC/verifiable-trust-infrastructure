@@ -144,6 +144,7 @@ pub(crate) async fn run(
         }
         ContextCommands::Reprovision {
             id,
+            grant,
             admin_key,
             mint_admin_key,
             admin_label,
@@ -155,6 +156,7 @@ pub(crate) async fn run(
             recipient_nonce,
         } => {
             let opts = match contexts::ReprovisionOptions::from_flags(
+                grant,
                 admin_key,
                 mint_admin_key,
                 admin_label,

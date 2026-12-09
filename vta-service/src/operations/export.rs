@@ -23,9 +23,7 @@ use super::keys::ExportChannel;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
-use vta_sdk::context_provision::ContextProvisionBundle;
-#[cfg(feature = "webvh")]
-use vta_sdk::context_provision::ProvisionedDid;
+use vta_sdk::context_provision::{ContextProvisionBundle, ProvisionedDid};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry, select_secret_kid};
 use vta_sdk::keys::KeyStatus;

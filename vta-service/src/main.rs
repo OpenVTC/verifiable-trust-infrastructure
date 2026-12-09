@@ -839,27 +839,35 @@ enum ContextCommands {
     /// cold-start / air-gapped environments where PNM cannot reach the
     /// VTA.
     ///
-    /// By default the recipient's own request key becomes the admin: its
-    /// `did:key` gets a provisional admin entry for this context (24h, or
-    /// `--admin-expires`) marked as a hand-off, and the bundle carries no
-    /// admin private key (VTI-CLT-001/002). The recipient takes it up with
-    /// `pnm bootstrap open --out` once the VTA is running, which rolls the
-    /// entry over to a long-term key minted on their side (VTI-CLT-017).
-    /// `--mint-admin-key` instead mints a key here and seals its secret into
-    /// the bundle; `--admin-key <id>` exports an existing keystore key.
+    /// When the recipient's request declares it can take up an admin grant
+    /// (`pnm bootstrap request` does), their own request key becomes the
+    /// admin: its `did:key` gets a provisional admin entry for this context
+    /// (24h, or `--admin-expires`) marked as a hand-off, and the bundle
+    /// carries no admin private key (VTI-CLT-001/002). The recipient takes it
+    /// up with `pnm bootstrap open --out` once the VTA is running, which
+    /// rolls the entry over to a long-term key minted on their side
+    /// (VTI-CLT-017). A request without the declaration (an older pnm,
+    /// mediator setup, a trust registry) gets an admin key minted here and
+    /// sealed into the bundle, and the command says so. `--grant` requires
+    /// the grant; `--mint-admin-key` always mints; `--admin-key <id>` exports
+    /// an existing keystore key.
     /// Earlier reprovisions' admin entries for this context can be revoked
     /// once the bundle is out (`--revoke-previous`; asked on a terminal).
     Reprovision {
         /// Context ID to export.
         #[arg(long)]
         id: String,
+        /// Require the no-key grant: refuse a request that does not declare
+        /// it can take one up, rather than minting a key for it.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        grant: bool,
         /// Existing Ed25519 key whose seed backs an exported admin
         /// credential, instead of the recipient's own key. Kept as `--key`
         /// for backward compatibility.
         #[arg(long = "admin-key", alias = "key", conflicts_with = "mint_admin_key")]
         admin_key: Option<String>,
         /// Mint a fresh admin key outside the keystore and seal its secret
-        /// into the bundle, instead of enrolling the recipient's own key.
+        /// into the bundle, even for a recipient that could take up a grant.
         #[arg(long)]
         mint_admin_key: bool,
         /// Added to the `admin-reprovision` label of the admin ACL entry
@@ -867,7 +875,7 @@ enum ContextCommands {
         #[arg(long)]
         admin_label: Option<String>,
         /// How long the recipient's provisional entry lasts unless they take
-        /// it up (default 24h). Only for the default.
+        /// it up (default 24h). Only for the grant.
         #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
         admin_expires: Option<String>,
         /// Revoke earlier reprovisions' admin entries for this context once
@@ -2201,6 +2209,7 @@ async fn main() {
                 }
                 ContextCommands::Reprovision {
                     id,
+                    grant,
                     admin_key,
                     mint_admin_key,
                     admin_label,
@@ -2214,6 +2223,7 @@ async fn main() {
                 } => {
                     let prepared =
                         vta_cli_common::commands::contexts::ReprovisionOptions::from_flags(
+                            grant,
                             admin_key,
                             mint_admin_key,
                             admin_label,

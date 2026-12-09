@@ -1289,9 +1289,10 @@ pub async fn run_context_delete(
 ///
 /// The DID's operational keys (signing, KA, any pre-rotation) are
 /// auto-included — the operator does not need to enumerate them. The admin
-/// identity is chosen by `opts.admin`, as online:
+/// identity is chosen by `opts.admin`, as online; by default the first when
+/// the request declares it can take a grant up, else the second:
 ///
-/// - **The recipient's own request key** (the default): its `did:key` gets an
+/// - **The recipient's own request key** (`--grant`): its `did:key` gets an
 ///   admin entry in exactly this context, expiring after 24 hours (or
 ///   `--admin-expires`; VTI-CLT-014) and marked as a hand-off (VTI-ACL-054),
 ///   and the bundle is a `ContextAdminGrant` carrying no admin private key
@@ -1397,7 +1398,14 @@ pub async fn run_context_reprovision(
     // Build and seal the bundle before anything is written: every read is
     // done and the seal is local, so a failure up to here leaves the store as
     // it was (R2.1). Then the entry to write, if there is none yet.
-    let (sealed, admin_did, entry) = match opts.admin {
+    let resolved = opts
+        .admin
+        .clone()
+        .resolve_for(recipient.accepts_admin_grant, "vta")?;
+    if resolved != ReprovisionAdmin::RecipientKey && opts.admin_expires_at.is_some() {
+        eprintln!("--admin-expires is ignored: no provisional entry is written for a minted key.");
+    }
+    let (sealed, admin_did, entry) = match resolved {
         ReprovisionAdmin::RecipientKey => {
             let admin_did = recipient.client_did.clone();
             let expires_at = opts.admin_expires_at.unwrap_or_else(|| {

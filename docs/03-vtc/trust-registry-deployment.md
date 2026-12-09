@@ -370,8 +370,8 @@ The digest check is mandatory; there is no trust-on-first-use.
 
 Both `AdminCredential` and `ContextProvision` payloads yield a
 credential; `pnm contexts provision` produces the latter. A
-`ContextAdminGrant` (what `pnm contexts reprovision` produces by
-default) carries no private key: `--out` takes it up by signing in to
+`ContextAdminGrant` (what `pnm contexts reprovision` produces for a
+request from `pnm bootstrap request`) carries no private key: `--out` takes it up by signing in to
 the VTA with the request key and writes the long-term credential it
 rolls over to. Other
 payload variants are rejected with a per-variant message.

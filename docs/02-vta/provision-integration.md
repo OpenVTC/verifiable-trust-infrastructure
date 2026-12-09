@@ -543,7 +543,7 @@ A second offline scenario: the operator has an
 **already-provisioned** context and wants to hand it — its DID material
 and an admin identity — to a new or backup admin host. Same
 sealed-transfer envelope, different payload shape —
-`SealedPayloadV1::ContextAdminGrant` (the default),
+`SealedPayloadV1::ContextAdminGrant` (for a recipient that can take it up),
 `SealedPayloadV1::ContextProvision` or `SealedPayloadV1::DidSecrets`
 instead of `TemplateBootstrap`.
 
@@ -583,11 +583,26 @@ sources, most secure first:
 
 | Flag | Admin identity | Private key in the bundle | ACL entry |
 |---|---|---|---|
-| *(default)* | the recipient's own request key (`client_did`) | **none** | provisional (24 h, `--admin-expires`), hand-off |
+| `--grant` | the recipient's own request key (`client_did`) | **none** | provisional (24 h, `--admin-expires`), hand-off |
 | `--mint-admin-key` | a key minted by the reprovisioning command, outside the keystore | yes, sealed | permanent |
 | `--admin-key <id>` | an existing VTA-held key (`pnm`: no id = pick from the context's admin credential keys) | yes, exported (`keys/export-secret`) | permanent (written if absent) |
 
-**Default: the recipient's own key.** The bootstrap request already
+**The default picks by what the recipient can take up.** A bootstrap
+request may declare, signed by its own key, the payload kinds its
+consumer can take up (`accepts`, with `accepts_proof` over the domain
+tag, the key, the nonce and the list). `pnm bootstrap request` declares
+`context_admin_grant`. With the declaration the default is the grant;
+without it — an older pnm, an inline `--recipient-did`, mediator setup,
+a trust registry, anything that installs a credential file — the
+default is `--mint-admin-key`, and the command says so. `--grant`
+refuses a request without the declaration, with the fix. The signature
+means a relay cannot add a declaration; a relay that strips one only
+moves the recipient back to the minted bundle it can install.
+`pnm bootstrap request --no-admin-grant` leaves the declaration out, for
+a producer too old to read it (such a producer refuses the request as
+`unknown field accepts`).
+
+**The grant: the recipient's own key.** The bootstrap request already
 names an Ed25519 `did:key` the recipient minted and holds — the key
 the bundle is sealed to (a v2 request's X-Wing key is signed by it). The
 reprovision enrols that `did:key` as an admin acting in the context
@@ -622,10 +637,11 @@ the one that carried the request (VTI-CLT-015): enrolment is what it
 authorizes. A request key is single-use: reprovisioning to one that
 already has an entry is refused, with the `acl delete` that frees it.
 
-**`--mint-admin-key`** is for a consumer that can only install a
-credential file and cannot take a grant up (one that does not run
-`pnm bootstrap open`, or that is set up before the VTA can be reached —
-the *seal last* order in [Sealing and unsealing](seal-and-unseal.md)).
+**`--mint-admin-key`** is what a consumer that can only install a
+credential file gets by default, and forces it for any recipient — for
+one that is set up before the VTA can be reached, say (the *seal last*
+order in [Sealing and unsealing](seal-and-unseal.md)), where a grant
+could not be taken up yet.
 The key is minted in the command, as `pnm contexts provision` does: the
 VTA keeps no key record for it and never exports it; only its public
 `did:key` is registered, and the private key leaves the command only
