@@ -48,6 +48,9 @@ proof-verify = [
 # configured trust anchor instead of a DID (EUDI PID and Rulebook credentials,
 # #1988), and their Token Status Lists.
 x509-issuers = ["proof-verify", "dep:x509-parser"]
+# `key_assurance::webvh` — reading a validated did:webvh log as the history a
+# key assurance level is established over (VTI-KEY-199).
+key-assurance-webvh = ["proof-verify", "dep:didwebvh-rs"]
 didcomm = [
   "dep:affinidi-tdk",
   "dep:affinidi-did-resolver-cache-sdk",
@@ -346,6 +349,7 @@ affinidi-crypto = { workspace = true, optional = true, features = ["jose"] }
 affinidi-vc = { workspace = true, optional = true }
 affinidi-data-integrity = { workspace = true, optional = true }
 affinidi-secrets-resolver = { workspace = true, optional = true }
+didwebvh-rs = { workspace = true, optional = true }
 # The Trust Task framework (the workspace dependency enables `validate`) and
 # the wire types generated at the versions VTI pins (`trust-tasks-build`).
 # Required, not feature-gated: the always-compiled `protocols` modules re-export

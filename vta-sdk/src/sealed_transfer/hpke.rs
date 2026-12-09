@@ -453,6 +453,20 @@ mod tests {
         assert_eq!(open_v2(&sk, &decoded, b"aad").expect("open"), plaintext);
     }
 
+    /// A v2 chunk's fields are CBOR byte strings on the wire, not arrays.
+    #[test]
+    fn v2_chunk_fields_are_byte_strings() {
+        let sealed = HpkeSealedV2 {
+            kem_encap: vec![1, 2, 3],
+            aead_ciphertext: vec![4, 5],
+        };
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&sealed, &mut cbor).unwrap();
+        let value: ciborium::Value = ciborium::de::from_reader(&cbor[..]).unwrap();
+        let map = value.as_map().unwrap();
+        assert!(map.iter().all(|(_, v)| v.is_bytes()), "{value:?}");
+    }
+
     #[test]
     fn v2_wrong_secret_wrong_aad_and_tampered_encap_rejected() {
         let (sk, pk) = generate_xwing_keypair();

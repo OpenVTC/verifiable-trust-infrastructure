@@ -149,6 +149,8 @@ pub mod did_templates;
 /// Compact-JWS verification over a resolved key — EdDSA, ES256, ES256K.
 #[cfg(feature = "proof-verify")]
 pub mod jws;
+/// Key assurance levels, for verifiers (VTI-KEY-191, VTI-KEY-197 – VTI-KEY-201).
+pub mod key_assurance;
 pub mod node_keys;
 /// Notifications (`notifications/*`, VTI-NTF-001 – 063): verifying a delivered notification
 /// and every relay around it.
