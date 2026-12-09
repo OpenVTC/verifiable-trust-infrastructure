@@ -500,9 +500,13 @@ vta-service = { path = ".", features = ["test-support", "config-seed"] }
 # here rather than from `vta-sdk`'s own tests — the workspace patches `vta-sdk`
 # onto itself, so `-p vta-sdk --features test-loopback` leaves the built unit
 # Fresh and the feature never reaches the compiler.
+# `key-assurance-webvh` compiles `vta_sdk::key_assurance::webvh` for the
+# workspace test run, so its unit tests (a real, witnessed did:webvh log) run
+# in CI; nothing in a build of this crate uses it yet.
 vta-sdk = { path = "../vta-sdk", version = "0.107", features = [
   "provision-client",
   "test-loopback",
+  "key-assurance-webvh",
 ] }
 # `MockVta`, for the integration tests that drive a VTA over the wire. It moved
 # out of `test_support` into its own crate (#2570); path-only, so publishing
