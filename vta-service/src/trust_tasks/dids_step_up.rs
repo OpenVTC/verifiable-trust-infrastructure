@@ -1,0 +1,347 @@
+//! The step-up bound to a key-role plan, and the two holds that ask for it
+//! (CONVENTIONS §6.1 – 6.3; `vta/dids/create/1.2`, *A step-up hold is a next
+//! step*; `auth/step-up/approve-request/0.6`, *Inline delivery*; VTI-KEY-180,
+//! VTI-APV-013).
+//!
+//! A mutating `vta/dids/*` request this VTA holds for a human's step-up is
+//! answered with a `trust-task-next-step`, never an error response:
+//!
+//! - **no `previewId`**: the plan is computed and stored as for a dry run, and
+//!   the next step's one entry names the task itself, with the dry run's
+//!   `#response` payload as its hint ([`hold_with_preview`]);
+//! - **a live `previewId`, not yet approved**: the next step's one entry names
+//!   `approve-response/0.7`, with an `approve-request/0.6` payload as its hint —
+//!   `boundTo` the plan, no `sessionId` ([`hold_for_step_up`]).
+//!
+//! The approver's answer is consumed by `step_up::handle_approve_response`,
+//! which hands a plan-bound one to [`answer`]: it marks the plan approved, or
+//! declined, and elevates no session. The apply request then finds the mark
+//! on the plan ([`vta_key_roles::plan::Plan::is_approved`]); a session's `acr`
+//! is never read (§6.2).
+//!
+//! The holds' first caller is `vta/dids/create/1.2` (key-roles plan, step 7).
+
+use serde_json::{Value, json};
+use trust_tasks_rs::{RejectReason, TrustTask};
+use vta_key_roles::plan::{Plan, step_up_binding};
+use vti_common::auth::step_up::{PendingStepUp, new_pending_step_up, store_pending_step_up};
+use vti_specs::auth::step_up::approve_request::v0_6 as approve_request;
+use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
+
+use crate::audit::audit;
+use crate::operations::dids::plans::{MarkOutcome, PlanStore};
+use crate::server::AppState;
+
+use super::helpers::{TrustTaskOutcome, next_step_response, reject_with, success_response};
+use super::step_up::{
+    STEP_UP_TARGET_ACR, STEP_UP_TTL_SECS, fresh_challenge, step_up_failure, subject_has_passkey,
+};
+
+/// The prefix a pending step-up's `bound_to` carries when it is bound to a
+/// key-role plan, ahead of the `previewId`. Internal state, never wire: the
+/// approver sees [`step_up_binding`]. It tells the answer which store the
+/// binding names, so a plan is never looked for among persona previews, or
+/// the reverse.
+pub(super) const PLAN_BINDING: &str = "vta/dids/plan:";
+
+/// The VTA's own DID, which never approves a key-role change (CONVENTIONS
+/// §6.3 item 2).
+async fn node_did(state: &AppState) -> String {
+    state
+        .config
+        .read()
+        .await
+        .vta_did
+        .clone()
+        .unwrap_or_default()
+}
+
+fn in_response_to(doc: &TrustTask<Value>) -> Value {
+    json!({ "typeUri": doc.type_uri.to_string(), "id": doc.id })
+}
+
+fn next_step(doc: &TrustTask<Value>, payload: Value) -> TrustTaskOutcome {
+    match serde_json::from_value(payload) {
+        Ok(p) => next_step_response(doc, &p),
+        Err(e) => reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("next step: {e}"),
+            },
+        ),
+    }
+}
+
+/// Hold a request that carried no `previewId` (`vta/dids/create/1.2` item 2):
+/// the plan has been computed and stored as for a dry run, and `response` is
+/// the `#response` payload the dry run returns — `outcome: "preview"` with the
+/// `preview`, its `previewId` included — which the caller has built through
+/// the task's generated response type. Nothing is applied, and no step-up is
+/// issued, until a request carries that `previewId` back.
+#[cfg_attr(not(test), allow(dead_code))] // first caller: vta/dids/create/1.2 (step 7)
+pub(crate) fn hold_with_preview(doc: &TrustTask<Value>, response: Value) -> TrustTaskOutcome {
+    let own_type = vta_key_roles::plan::bare(&doc.type_uri.to_string()).to_string();
+    next_step(
+        doc,
+        json!({
+            "expects": [{
+                "typeUri": own_type,
+                "reason": "This change is held for a step-up bound to its preview. Show the \
+                           preview, then send the request again with its previewId.",
+                "hint": response,
+            }],
+            "continuation": "proceed",
+            "inResponseTo": in_response_to(doc),
+        }),
+    )
+}
+
+/// Hold a request whose `previewId` names `plan`, live and not yet approved,
+/// for a step-up bound to it (`vta/dids/create/1.2` item 1; CONVENTIONS §6.2).
+///
+/// `reason` is what the human consents to, and names the identity, the role
+/// and the operation in words — *"Rotate the attestation key of
+/// vtc.example: …"* — never "confirm this action".
+///
+/// The step-up is the caller's own: its subject and approver are the plan's
+/// caller, the pending record has no session, and the evidence offered is the
+/// session step-up's — a passkey only, once the caller has one. A caller who
+/// may not approve the plan at all (CONVENTIONS §6.3 item 2: the identity
+/// itself, or the node) is refused here rather than handed a step-up its
+/// answer could never satisfy.
+#[cfg_attr(not(test), allow(dead_code))] // first caller: vta/dids/create/1.2 (step 7)
+pub(crate) async fn hold_for_step_up(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    plan: &Plan,
+    reason: &str,
+) -> TrustTaskOutcome {
+    let vta_did = node_did(state).await;
+    if plan.check_approver(&plan.caller, &[&vta_did]).is_err() {
+        return reject_with(
+            doc,
+            RejectReason::PermissionDenied {
+                reason: "a key of the identity being changed, or of this VTA, cannot approve the \
+                         change; send it as an administrator acting under their own DID"
+                    .to_string(),
+            },
+        );
+    }
+
+    let approver_has_passkey = subject_has_passkey(state, &plan.caller).await;
+    let (acceptable, accepts): (Vec<String>, Vec<&str>) = if approver_has_passkey {
+        (vec!["webauthn".into()], vec!["webauthn"])
+    } else {
+        (
+            vec!["did-signed".into(), "webauthn".into()],
+            vec!["didSigned", "webauthn"],
+        )
+    };
+    let challenge = fresh_challenge();
+    let bound_to = match step_up_binding(&plan.type_uri, &plan.preview_id, &challenge) {
+        Ok(b) => b,
+        Err(e) => {
+            return reject_with(
+                doc,
+                RejectReason::InternalError {
+                    reason: format!("step-up binding: {e}"),
+                },
+            );
+        }
+    };
+
+    let mut webauthn = json!({ "challenge": challenge, "userVerification": "required" });
+    if let Some(rp_id) = rp_id(state).await {
+        webauthn["rpId"] = json!(rp_id);
+    }
+    let hint = json!({
+        "subject": plan.caller,
+        "challenge": challenge,
+        "boundTo": bound_to,
+        "reason": reason,
+        "targetAcr": STEP_UP_TARGET_ACR,
+        "accepts": accepts,
+        "webauthn": webauthn,
+        "ttlSeconds": STEP_UP_TTL_SECS,
+    });
+    if let Err(e) = vta_sdk::schema_cache::check_payload::<approve_request::Payload>(&hint) {
+        tracing::error!(error = %e, "a plan's step-up request does not conform to approve-request/0.6");
+        return reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: "failed to initiate step-up".to_string(),
+            },
+        );
+    }
+
+    // Sessionless: the step-up authorizes this plan and elevates nothing.
+    let mut pending = new_pending_step_up(
+        challenge,
+        "",
+        &plan.caller,
+        &plan.caller,
+        false,
+        STEP_UP_TARGET_ACR,
+        acceptable,
+        STEP_UP_TTL_SECS,
+    );
+    pending.bound_to = Some(format!("{PLAN_BINDING}{}", plan.preview_id));
+    if let Err(e) = store_pending_step_up(&state.sessions_ks, &pending).await {
+        tracing::error!(error = %e, "failed to persist a plan's pending step-up");
+        return reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: "failed to initiate step-up".to_string(),
+            },
+        );
+    }
+    audit!(
+        "did.step_up.requested",
+        actor = &plan.caller,
+        resource = &plan.preview_id,
+        outcome = "success"
+    );
+
+    next_step(
+        doc,
+        json!({
+            "expects": [{
+                "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+                "reason": "a step-up bound to this change's preview is required",
+                "hint": hint,
+            }],
+            "continuation": "resubmit",
+            "inResponseTo": in_response_to(doc),
+        }),
+    )
+}
+
+/// The WebAuthn relying-party id passkey assertions are checked against: the
+/// host of the VTA's public URL, as `vti_webauthn::VerifierConfig` reads it.
+async fn rp_id(state: &AppState) -> Option<String> {
+    let public_url = state.config.read().await.public_url.clone()?;
+    url::Url::parse(&public_url)
+        .ok()?
+        .host_str()
+        .map(str::to_string)
+}
+
+/// The approver's decision, as the verified approve-response states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Decision {
+    /// `approved`, its evidence verified.
+    Approved,
+    /// `denied`, with the approver's reason if it gave one.
+    Denied(Option<String>),
+}
+
+/// Record a verified answer to a step-up bound to the plan `preview_id`.
+/// Called by `handle_approve_response` once the answer's proof, its signer
+/// and — for an approval — its evidence have been verified and the pending
+/// step-up consumed.
+///
+/// An approval marks the plan and is acknowledged `recorded`, with the
+/// `boundTo` the approver was shown; nothing is elevated. A refusal ends the
+/// hold: the plan is marked declined, and the request is refused when it is
+/// next sent. An answer whose plan has lapsed, been replaced or been answered
+/// already changes nothing and is acknowledged `rejected`, so the approver
+/// knows the gesture authorized nothing.
+pub(super) async fn answer(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    pending: &PendingStepUp,
+    preview_id: &str,
+    issuer: &str,
+    challenge: &str,
+    decision: Decision,
+) -> TrustTaskOutcome {
+    let (approved, denied_reason) = match decision {
+        Decision::Approved => (true, None),
+        Decision::Denied(reason) => (false, reason),
+    };
+    let vta_did = node_did(state).await;
+    let outcome = PlanStore::new(&state.dids_plans_ks)
+        .answer_step_up(
+            preview_id,
+            issuer,
+            approved,
+            &[&vta_did],
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+    match outcome {
+        Ok(MarkOutcome::Marked(plan)) if approved => {
+            audit!(
+                "did.step_up.approved",
+                actor = &pending.subject,
+                resource = preview_id,
+                outcome = "success"
+            );
+            match step_up_binding(&plan.type_uri, preview_id, challenge) {
+                Ok(bound_to) => {
+                    success_response(doc, json!({ "status": "recorded", "boundTo": bound_to }))
+                }
+                Err(e) => reject_with(
+                    doc,
+                    RejectReason::InternalError {
+                        reason: format!("step-up binding: {e}"),
+                    },
+                ),
+            }
+        }
+        Ok(MarkOutcome::Marked(_)) => {
+            audit!(
+                "did.step_up.declined",
+                actor = &pending.subject,
+                resource = preview_id,
+                outcome = "declined"
+            );
+            success_response(
+                doc,
+                json!({
+                    "status": "rejected",
+                    "reason": denied_reason.unwrap_or_else(|| "user declined".to_string()),
+                }),
+            )
+        }
+        Ok(MarkOutcome::Gone) => {
+            audit!(
+                "did.step_up.unbound",
+                actor = &pending.subject,
+                resource = preview_id,
+                outcome = "expired"
+            );
+            success_response(
+                doc,
+                json!({
+                    "status": "rejected",
+                    "reason": "the change this step-up was bound to has expired, been replaced or \
+                               been answered already; preview it again",
+                }),
+            )
+        }
+        Ok(MarkOutcome::Refused(refusal)) => {
+            tracing::warn!(
+                security_alert = true,
+                preview_id,
+                issuer,
+                ?refusal,
+                "an answer to a plan's step-up came from a party that may not approve it"
+            );
+            reject_with(
+                doc,
+                step_up_failure("auth/step-up/approve-response:approverUnauthorized"),
+            )
+        }
+        Err(e) => reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("record the step-up: {e}"),
+            },
+        ),
+    }
+}
+
+#[cfg(test)]
+#[path = "dids_step_up_tests.rs"]
+mod tests;

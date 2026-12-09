@@ -1439,6 +1439,24 @@ pub const PCS_ENGINE_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     ],
 };
 
+/// [`DIDS_PLANS`]. Visible: the literal heads.
+pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
+    keyspace: DIDS_PLANS,
+    families: &[
+        Family {
+            name: "plan",
+            head: b"plan:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `open:<subject>\0<caller>\0<role>`.
+        Family {
+            name: "open",
+            head: b"open:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
+};
+
 /// [`WITNESS_SESSIONS`]. Visible: the literal head.
 pub const WITNESS_SESSIONS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: WITNESS_SESSIONS,
@@ -1980,6 +1998,7 @@ pub static LAYOUTS: &[KeyspaceLayout] = &[
     EXTERNAL_SECRETS_LAYOUT,
     PCS_ENGINE_LAYOUT,
     WITNESS_SESSIONS_LAYOUT,
+    DIDS_PLANS_LAYOUT,
     NOTIFICATIONS_LAYOUT,
     COLLECTION_LAYOUT,
     CALENDAR_LAYOUT,

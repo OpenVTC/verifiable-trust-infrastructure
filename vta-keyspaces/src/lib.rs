@@ -137,6 +137,17 @@ pub const WEBVH: &str = "webvh";
 /// `did:webs` DID records: the published `keri.cesr`, the controller state and
 /// the key ids that continue the key event log.
 pub const WEBS: &str = "webs";
+/// Preview plans of the key-role identity tasks (`vta/dids/*`; CONVENTIONS
+/// §6.1): one `vta_key_roles::plan::Plan` per `plan:<previewId>`, and per
+/// role it holds an `open:<subject>\0<caller>\0<role>` row naming the one
+/// outstanding plan of that subject, role and caller. A plan lives an hour
+/// unless it is applied; the sweep reaps it and destroys its pending keys.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: a plan does not survive a restore (key-roles
+/// plan, decision 5). A restored plan would name pending keys the restore did
+/// not bring and a version the restored identity may not be at, and its
+/// approval was given to the VTA that computed it.
+pub const DIDS_PLANS: &str = "dids_plans";
 /// In-flight passkey-as-verificationMethod enrolment state.
 pub const PASSKEY_VMS: &str = "passkey_vms";
 /// Persisted protocol-management drain set.
@@ -606,6 +617,7 @@ pub const OWNERS: &[(&str, &str)] = &[
     (SERVICE_STATE, "vta-service"),
     (SEALED_NONCES, "vta-service"),
     (WEBS, "vta-service"),
+    (DIDS_PLANS, "vta-service"),
     (PASSKEY_VMS, "vta-service"),
     (DRAINS, "vta-service"),
     (SNAPSHOT, "vta-service"),
@@ -661,6 +673,7 @@ pub const ALL: &[&str] = &[
     BACKUP_BUNDLES,
     WEBVH,
     WEBS,
+    DIDS_PLANS,
     PASSKEY_VMS,
     DRAINS,
     SNAPSHOT,
@@ -811,6 +824,11 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     BACKUP_BUNDLES,
     // TTL'd, in-flight passkey enrolment ceremonies.
     PASSKEY_VMS,
+    // Preview plans of key-role identity changes: an hour long, bound to the
+    // version and the pending keys of the VTA that computed them, so a
+    // restore destroys them rather than carrying them (key-roles plan,
+    // decision 5).
+    DIDS_PLANS,
     // The deployment's own boot material: KMS ciphertexts, the integrity
     // manifest, the staged restore itself. A restore writes the target's.
     BOOTSTRAP,
@@ -1115,6 +1133,12 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         b"outbox" | b"trust_task_pushes" | b"relationships" => Orphaned,
         // In-flight passkey enrolment for the DID (TTL'd).
         b"passkey_vms" => Orphaned,
+        // A preview plan of a change to the DID. It cannot be applied once
+        // the identity is gone (the version it was computed against no longer
+        // exists), and the plan sweep reaps it within the hour — destroying
+        // its pending keys — so the gap is bounded; the deletion should reap
+        // it at once.
+        b"dids_plans" => Orphaned,
         // Consent state and the vault are held *for* a holder; with the holder
         // gone they are unreachable by anyone.
         b"consent" | b"task_consent" | b"vault" => Orphaned,
@@ -1340,6 +1364,9 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // witness records likewise.
         b"sessions" | b"task_consent" | b"passkey_vms" => Lapses,
         b"idempotency" | b"accepted_ids" | b"witness_sessions" => Lapses,
+        // A creation plan names its context; it lapses within the hour and is
+        // checked against the caller's ACL again when it is applied.
+        b"dids_plans" => Lapses,
         // A watch whose caller loses standing in the context is forgotten by the
         // watch sweep's next pass, and every watch lapses within 30 days. Its member
         // is a persona DID, which a recreated context never holds again.

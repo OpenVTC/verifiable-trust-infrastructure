@@ -139,7 +139,7 @@ pub(super) async fn verify_did_signed_gate(
 
 /// A `task_failed` reject carrying a spec error code (e.g.
 /// `auth/step-up/approve-response:challengeUnknown`) as the reason.
-fn step_up_failure(code: &str) -> RejectReason {
+pub(super) fn step_up_failure(code: &str) -> RejectReason {
     RejectReason::TaskFailed {
         reason: code.to_string(),
         details: None,
@@ -342,6 +342,15 @@ async fn authorize_step_up_signer(
     Ok(())
 }
 
+/// The `previewId` of the key-role plan a pending step-up is bound to, if it
+/// is bound to one (`dids_step_up::PLAN_BINDING`).
+fn plan_binding(pending: &PendingStepUp) -> Option<&str> {
+    pending
+        .bound_to
+        .as_deref()
+        .and_then(|b| b.strip_prefix(super::dids_step_up::PLAN_BINDING))
+}
+
 /// Handler for `auth/step-up/approve-response/0.7`.
 ///
 /// Consumes the approver's ratification of a pending step-up and, on a verified
@@ -477,6 +486,20 @@ pub(super) async fn handle_approve_response(
     //    approver/issuer key, was verified in 2a — so audit, and elevate
     //    nothing.
     if payload.decision == approve_response::PayloadDecision::Denied {
+        // A refusal of a step-up bound to a key-role plan ends its hold
+        // (`vta/dids/create/1.2`, *A step-up hold is a next step*, item 3).
+        if let Some(preview_id) = plan_binding(&pending) {
+            return super::dids_step_up::answer(
+                state,
+                &doc,
+                &pending,
+                preview_id,
+                &issuer,
+                &challenge,
+                super::dids_step_up::Decision::Denied(payload.denied_reason.map(|r| r.to_string())),
+            )
+            .await;
+        }
         audit!(
             "auth.step_up_denied",
             actor = &subject,
@@ -579,6 +602,21 @@ pub(super) async fn handle_approve_response(
     // can arrive after its preview expired or was consumed; the disclosure it
     // would have authorised is gone, the holder previews again, and the honest
     // response is to have changed nothing.
+    //
+    // A key-role plan is marked in its own store, never among persona
+    // previews (CONVENTIONS §6.2).
+    if let Some(preview_id) = plan_binding(&pending) {
+        return super::dids_step_up::answer(
+            state,
+            &doc,
+            &pending,
+            preview_id,
+            &issuer,
+            &challenge,
+            super::dids_step_up::Decision::Approved,
+        )
+        .await;
+    }
     if let Some(preview_id) = pending.bound_to.as_deref() {
         let store = super::persona::store(state);
         match store.approve_preview(preview_id).await {
@@ -684,8 +722,8 @@ pub(super) async fn handle_approve_response(
 }
 
 /// Target assurance level and lifetime for a minted step-up challenge.
-const STEP_UP_TARGET_ACR: &str = "aal2";
-const STEP_UP_TTL_SECS: u64 = 300;
+pub(super) const STEP_UP_TARGET_ACR: &str = "aal2";
+pub(super) const STEP_UP_TTL_SECS: u64 = 300;
 /// How long a step-up elevation stays in force on the elevated session, after
 /// which the raised `acr` lapses back to `aal1`. Matches the REST access-token
 /// lifetime so intrinsic-sender and REST callers see the same elevation window.
@@ -757,7 +795,7 @@ async fn load_step_up_signing_secret(state: &AppState, vta_did: &str) -> Result<
 /// attestation records were lost to a restore — gets the gates of a subject
 /// with none, instead of a `webauthn`-only offer it cannot answer.
 #[cfg(feature = "webvh")]
-async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
+pub(super) async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
     crate::operations::passkey_requirement::has_qualifying_passkey_vm(
         &crate::operations::passkey_requirement::PasskeyRequirementDeps::of(state).await,
         did,
@@ -766,7 +804,7 @@ async fn subject_has_passkey(state: &AppState, did: &str) -> bool {
 }
 
 #[cfg(not(feature = "webvh"))]
-async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
+pub(super) async fn subject_has_passkey(_state: &AppState, _did: &str) -> bool {
     false // no webvh document, so no passkey VM either.
 }
 
@@ -835,12 +873,7 @@ async fn mint_pending_step_up(
         )
     };
 
-    // 256 bits of challenge entropy (two UUIDv4s) — comfortably over the spec's
-    // ≥128-bit / ≥16-char minimum, using deps already present.
-    let mut raw = Vec::with_capacity(32);
-    raw.extend_from_slice(Uuid::new_v4().as_bytes());
-    raw.extend_from_slice(Uuid::new_v4().as_bytes());
-    let challenge = general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    let challenge = fresh_challenge();
 
     let mut pending = new_pending_step_up(
         challenge.clone(),
@@ -921,6 +954,15 @@ async fn mint_pending_step_up(
         }
     }
     Ok(doc)
+}
+
+/// A fresh step-up challenge: 256 bits of entropy (two UUIDv4s, 244 random) —
+/// comfortably over the spec's ≥128-bit / ≥16-char minimum, base64url.
+pub(super) fn fresh_challenge() -> String {
+    let mut raw = Vec::with_capacity(32);
+    raw.extend_from_slice(Uuid::new_v4().as_bytes());
+    raw.extend_from_slice(Uuid::new_v4().as_bytes());
+    general_purpose::URL_SAFE_NO_PAD.encode(&raw)
 }
 
 /// Trust Task `type` of a step-up approve-request, from the generated module

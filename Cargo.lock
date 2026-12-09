@@ -11836,11 +11836,14 @@ dependencies = [
  "hex",
  "jsonschema 0.63.2",
  "multibase",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "trust-tasks-rs",
+ "uuid",
  "vta-sdk",
+ "vti-common",
  "vti-specs",
 ]
 

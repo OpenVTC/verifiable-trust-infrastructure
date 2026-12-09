@@ -192,6 +192,10 @@ const REACH: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "dids_plans_ks",
+        &["vta-service/src/trust_tasks/dids_step_up.rs"],
+    ),
+    (
         "drains_ks",
         &[
             "vta-service/src/messaging/router.rs",
@@ -396,6 +400,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/routes/auth.rs",
             "vta-service/src/routes/passkey_vms.rs",
             "vta-service/src/trust_tasks/auth.rs",
+            "vta-service/src/trust_tasks/dids_step_up.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/mod.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",

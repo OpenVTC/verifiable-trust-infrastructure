@@ -109,6 +109,7 @@ mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
+mod dids_step_up;
 mod discovery;
 #[cfg(test)]
 mod error_code_census;

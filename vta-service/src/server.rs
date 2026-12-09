@@ -288,6 +288,10 @@ pub struct AppState {
     /// Witnessed sessions in flight (`vta/witness/*`), one record per session —
     /// see [`crate::keyspaces::WITNESS_SESSIONS`].
     pub witness_sessions_ks: KeyspaceHandle,
+    /// Preview plans of key-role identity changes (`vta/dids/*`; CONVENTIONS
+    /// §6.1) — see [`crate::keyspaces::DIDS_PLANS`] and
+    /// [`crate::operations::dids::plans`].
+    pub dids_plans_ks: KeyspaceHandle,
     /// The notifications held for the principal (`vta/notifications/*`) — see
     /// [`crate::keyspaces::NOTIFICATIONS`].
     pub notifications_ks: KeyspaceHandle,
@@ -706,6 +710,9 @@ pub async fn build_app_state(
     // Witnessed sessions: a session record holds the session document, which names
     // both relationship DIDs — encrypted at rest like the rest of the vault's state.
     let witness_sessions_ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?;
+    // Preview plans: each holds the document a change would publish and the
+    // request it was previewed for, encrypted at rest like the rest.
+    let dids_plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
     // Held notifications: each names who the principal belongs to, so it is
     // encrypted at rest like the vault.
     let notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
@@ -892,6 +899,7 @@ pub async fn build_app_state(
         ),
         pcs_engine_ks,
         witness_sessions_ks,
+        dids_plans_ks,
         notifications_ks,
         calendar_ks,
         collection_ks,
@@ -1468,6 +1476,7 @@ pub async fn run_with(
         let storage_task_consent_ks = task_consent_ks.clone();
         let storage_vault_ks = vault_ks.clone();
         let storage_witness_sessions_ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS)?;
+        let storage_dids_plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
         let storage_notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
         let storage_notifications_retain_days = config.notifications.retain_lapsed_days;
         let storage_room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
@@ -2144,6 +2153,7 @@ pub async fn run_with(
                     storage_task_consent_ks,
                     storage_vault_ks,
                     storage_witness_sessions_ks,
+                    storage_dids_plans_ks,
                     storage_notifications_ks,
                     storage_notifications_retain_days,
                     storage_room_groups_ks,
@@ -2357,6 +2367,7 @@ fn run_storage_thread(
     task_consent_ks: KeyspaceHandle,
     vault_ks: KeyspaceHandle,
     witness_sessions_ks: KeyspaceHandle,
+    dids_plans_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2554,6 +2565,41 @@ fn run_storage_thread(
                             Ok(n) if n > 0 => debug!(removed = n, "witness session sweeper"),
                             Ok(_) => {}
                             Err(e) => warn!("witness session sweeper error: {e}"),
+                        }
+                        // Reap preview plans that lapsed or were replaced,
+                        // destroying their pending keys first (CONVENTIONS
+                        // §6.1); a lapsed one is audited `did.keys.expired`
+                        // (§12).
+                        match crate::operations::dids::plans::sweep(
+                            &dids_plans_ks,
+                            chrono::Utc::now().timestamp(),
+                        )
+                        .await
+                        {
+                            Ok(report) => {
+                                for (preview_id, lapsed) in &report.reaped {
+                                    if *lapsed {
+                                        vta_audit::record_best_effort(
+                                            &audit_sink,
+                                            "did.keys.expired",
+                                            "system:dids-plan-sweeper",
+                                            Some(preview_id),
+                                            "expired",
+                                            None,
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                for preview_id in &report.stuck_applying {
+                                    warn!(
+                                        security_alert = true,
+                                        preview_id = %preview_id,
+                                        "a plan is still claimed by an apply past its lapse"
+                                    );
+                                }
+                            }
+                            Err(e) => warn!("dids plan sweeper error: {e}"),
                         }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`
