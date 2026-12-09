@@ -576,8 +576,14 @@ pub struct MintedRoleKey {
 /// counter (so no two keys, of any role or identity, share one — CONVENTIONS
 /// §2.1 item 3), and the allocated path is checked against every context's
 /// base before anything is derived, so a path that would belong to a child
-/// context, or fall in a reserved subtree, is refused and reported. The caller
-/// is the one to have authorized `actor` for `context_id`.
+/// context, or fall in a reserved subtree, is refused and reported.
+///
+/// The gate is here, in the door, not only in the handler that will call it
+/// (FTL-29904; the operation holds the gate, not the transport): `auth` must
+/// be able to act in `context_id` (`has_context_access`, through its
+/// `ActScope`), or nothing is allocated or derived. A refusal is audited as
+/// `key.custody_violation` under the caller's DID and logged with
+/// `security_alert = true`.
 ///
 /// An X25519 key is the image of an Ed25519 key derived at its own fresh path
 /// for that purpose alone and published nowhere, which VTI-KEY-184 permits and
@@ -587,10 +593,36 @@ pub async fn mint_role_key(
     keys_ks: &KeyspaceHandle,
     engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
-    actor: &str,
+    auth: &AuthClaims,
     context_id: &str,
     key_type: &crate::keys::KeyType,
 ) -> Result<MintedRoleKey, AppError> {
+    if !auth.has_context_access(context_id) {
+        let reason = format!("the caller may not act in context `{context_id}`");
+        error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            context_id,
+            channel = "role-key",
+            reason = %reason,
+            "role key mint refused: caller has no authority in the context",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            CUSTODY_VIOLATION_ACTION,
+            &auth.did,
+            None,
+            "denied",
+            Some("role-key"),
+            Some(context_id),
+            Some(&reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "a role key in context `{context_id}` needs authority to act in that context"
+        )));
+    }
     let contexts = list_contexts(contexts_ks).await?;
     let Some(base) = contexts
         .iter()
@@ -606,7 +638,15 @@ pub async fn mint_role_key(
         .iter()
         .map(|c| (c.id.as_str(), c.base_path.as_str()));
     if let Err(v) = custody::check_explicit_key_path(&path, Some(context_id), pairs) {
-        report(audit_sink, actor, &v, None, Some(context_id), "role-key").await;
+        report(
+            audit_sink,
+            &auth.did,
+            &v,
+            None,
+            Some(context_id),
+            "role-key",
+        )
+        .await;
         return Err(v.into());
     }
     let seed_id = engine.active_seed_id(keys_ks).await?;

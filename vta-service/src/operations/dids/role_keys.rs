@@ -44,6 +44,7 @@ use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
 use super::plans::{ClaimedPlan, PlanStore};
+use crate::auth::AuthClaims;
 use crate::keys::engine::KeyEngine;
 use crate::keys::{KeyOrigin, KeyRecord, KeyStatus};
 use crate::operations::key_custody;
@@ -74,15 +75,15 @@ pub enum MintError {
 /// preview is computed, so the approval binds the exact public key).
 ///
 /// The whole set is checked before anything is minted, so a refusal mints
-/// nothing. `actor` is the caller the handler has authorized for
-/// `context_id`; it is only reported if key custody refuses a path.
+/// nothing. `auth` is the caller: key custody refuses it, audited, unless it
+/// may act in `context_id`, before any path is allocated.
 #[allow(clippy::too_many_arguments)]
 pub async fn mint_pending(
     contexts_ks: &KeyspaceHandle,
     keys_ks: &KeyspaceHandle,
     engine: &KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
-    actor: &str,
+    auth: &AuthClaims,
     context_id: &str,
     level: KeyAssuranceLevel,
     requests: &[RoleKeyRequest],
@@ -104,7 +105,7 @@ pub async fn mint_pending(
             keys_ks,
             engine,
             audit_sink,
-            actor,
+            auth,
             context_id,
             &key_type,
         )

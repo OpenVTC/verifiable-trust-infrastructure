@@ -122,13 +122,23 @@ impl H {
         level: KeyAssuranceLevel,
         requests: &[RoleKeyRequest],
     ) -> Result<Vec<PendingKey>, MintError> {
+        self.mint_as(&super_admin(), CONTEXT, level, requests).await
+    }
+
+    async fn mint_as(
+        &self,
+        auth: &AuthClaims,
+        context_id: &str,
+        level: KeyAssuranceLevel,
+        requests: &[RoleKeyRequest],
+    ) -> Result<Vec<PendingKey>, MintError> {
         mint_pending(
             &self.contexts_ks,
             &self.keys_ks,
             &self.engine,
             &self.audit,
-            ALICE,
-            CONTEXT,
+            auth,
+            context_id,
             level,
             requests,
         )
@@ -350,19 +360,90 @@ async fn vti_key_118_a_level_3_request_mints_nothing() {
 #[tokio::test]
 async fn ftl_29904_a_role_key_is_minted_only_under_a_context_that_exists() {
     let h = H::new().await;
-    let err = mint_pending(
-        &h.contexts_ks,
-        &h.keys_ks,
-        &h.engine,
-        &h.audit,
-        ALICE,
-        "no-such-context",
-        KeyAssuranceLevel::RoleSeparated,
-        &level_2_set(),
-    )
-    .await
-    .unwrap_err();
+    let err = h
+        .mint_as(
+            &super_admin(),
+            "no-such-context",
+            KeyAssuranceLevel::RoleSeparated,
+            &level_2_set(),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(err, MintError::Store(AppError::NotFound(_))));
+}
+
+fn admin_of(context: &str) -> AuthClaims {
+    AuthClaims {
+        did: "did:key:z6MkOtherAdmin".to_string(),
+        role: Role::Admin,
+        allowed_contexts: vec![context.to_string()],
+        session_id: "s".into(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: Vec::new(),
+        acr: String::new(),
+    }
+}
+
+/// FTL-29904 (defense in depth): the custody door holds the gate itself. A
+/// caller whose authority is another context's is refused — audited as a
+/// custody violation under its own DID — and nothing is minted: no path is
+/// allocated under the context's base.
+#[tokio::test]
+async fn ftl_29904_a_caller_of_another_context_mints_nothing() {
+    let h = H::new().await;
+    crate::contexts::create_context(&h.contexts_ks, "elsewhere", "Elsewhere")
+        .await
+        .unwrap();
+    let before = crate::keys::paths::peek_path_counter(&h.keys_ks, &h.base)
+        .await
+        .unwrap();
+    let outsider = admin_of("elsewhere");
+    let err = h
+        .mint_as(
+            &outsider,
+            CONTEXT,
+            KeyAssuranceLevel::RoleSeparated,
+            &level_2_set(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MintError::Store(AppError::Forbidden(_))),
+        "{err:?}"
+    );
+    assert_eq!(
+        crate::keys::paths::peek_path_counter(&h.keys_ks, &h.base)
+            .await
+            .unwrap(),
+        before,
+        "a refused caller allocated a path"
+    );
+    let refusals = h.recording.actions(key_custody::CUSTODY_VIOLATION_ACTION);
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].actor, outsider.did);
+    assert_eq!(refusals[0].outcome, "denied");
+    assert_eq!(refusals[0].context_id.as_deref(), Some(CONTEXT));
+}
+
+/// The gate admits the callers it should: a super-admin, and an admin of the
+/// context itself.
+#[tokio::test]
+async fn ftl_29904_a_super_admin_and_the_contexts_admin_may_mint() {
+    let h = H::new().await;
+    let set = [req(IdentityKeyRole::Operational, KeyType::Ed25519)];
+    for auth in [super_admin(), admin_of(CONTEXT)] {
+        let minted = h
+            .mint_as(&auth, CONTEXT, KeyAssuranceLevel::RoleSeparated, &set)
+            .await
+            .unwrap();
+        assert_eq!(minted.len(), 1, "{}", auth.did);
+    }
+    assert!(
+        h.recording
+            .actions(key_custody::CUSTODY_VIOLATION_ACTION)
+            .is_empty()
+    );
 }
 
 /// CONVENTIONS §6.1 items 1 – 3, §2.1 item 6, §5.5 item 1: applying the plan
