@@ -52,6 +52,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"key:",
             segments: &[Segment::hidden_rest()],
         },
+        // `role_binding:<key id>`: the custodian record of a key published in
+        // a role of a key-role identity (CONVENTIONS §2.1 item 6), kept beside
+        // its key record so a level-2 key and both its records are in the VTA's
+        // own backup together (VTI-KEY-112). Scanned whole by the plan sweep.
+        Family {
+            name: "role_binding",
+            head: b"role_binding:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
         // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
         Family {

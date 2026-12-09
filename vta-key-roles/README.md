@@ -37,6 +37,11 @@ And **preview plans** (CONVENTIONS §6.1 – 6.3, §6.5; VTI-KEY-180):
 - `plan::request_digest`: the request a plan is bound to;
   `plan::step_up_binding`: the `boundTo` of the step-up bound to it.
 - `plan::approval_floor`: the approval floor of §6.5, change by change.
+- `role_keys::plan_mint`: which keys a change may mint at a level, and from
+  where (level 2: derived; level 3: not yet); `role_keys::PendingKey`, a key
+  held by its plan until applied; `role_keys::RoleBinding` and
+  `role_keys::ExportPolicy`, the custodian record a published role key gets
+  and how it may leave the VTA (CONVENTIONS §2.1 item 6, §5.5).
 
 The store plans are kept in, and the step-up hold, are `vta-service`'s.
 

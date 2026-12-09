@@ -818,7 +818,7 @@ pub async fn revoke_key(
     key_id: &str,
     reason: Option<&str>,
     channel: &str,
-) -> Result<RevokeKeyResultBody, AppError> {
+) -> Result<RevokeKeyResultBody, KeyOpError> {
     // Absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -827,10 +827,32 @@ pub async fn revoke_key(
     let key_id = stored_id.as_str();
     let store_key = keys::store_key(key_id);
 
+    // A key published in a role of an identity is withdrawn with the document,
+    // never under it (CONVENTIONS §5.5 item 3).
+    if let Some(b) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? {
+        audit::record_with_detail_best_effort(
+            audit,
+            "key.revoke",
+            &auth.did,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            record.context_id.as_deref(),
+            Some("boundToIdentifier"),
+        )
+        .await;
+        return Err(KeyOpError::Refused(
+            KeyBoundRefusal::BoundToIdentifier,
+            format!(
+                "key `{key_id}` serves the `{}` role of {}; withdraw it with \
+                 vta/dids/keys/revoke, which changes the document and custody together",
+                b.role, b.did
+            ),
+        ));
+    }
+
     if record.status == KeyStatus::Revoked {
-        return Err(AppError::Conflict(format!(
-            "key {key_id} is already revoked"
-        )));
+        return Err(AppError::Conflict(format!("key {key_id} is already revoked")).into());
     }
 
     // Secure deletion for imported keys: destroy the encrypted secret

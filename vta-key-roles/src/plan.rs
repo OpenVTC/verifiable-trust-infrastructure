@@ -166,17 +166,7 @@ impl PlanSubject {
     }
 }
 
-/// A key a plan generated or derived when it was computed, held `pending` —
-/// unusable and unpublished — until the plan is applied, and destroyed if it
-/// is not (CONVENTIONS §6.1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingKey {
-    /// The role the key would serve.
-    pub role: String,
-    /// The key's record in the VTA's key store.
-    pub key_id: String,
-}
+pub use crate::role_keys::PendingKey;
 
 /// The human approval a plan carries (CONVENTIONS §6.2): who gave it, when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

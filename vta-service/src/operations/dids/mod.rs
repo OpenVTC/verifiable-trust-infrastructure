@@ -16,6 +16,7 @@
 
 pub mod plans;
 pub mod primary;
+pub mod role_keys;
 
 use std::collections::HashMap;
 

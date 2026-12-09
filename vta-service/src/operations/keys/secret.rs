@@ -111,6 +111,57 @@ impl KeyExportRefusal {
     }
 }
 
+/// Why a change to a key is refused **about the key**: it is bound to a role
+/// of a key-role identity (CONVENTIONS §5.5 items 2 and 3), so no authority
+/// changes the answer. Each is the local part of its task's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyBoundRefusal {
+    /// `keys/set-exportability:notPermittedForThisKey`: an `attestation` or
+    /// `update` key is never made exportable.
+    NotPermittedForThisKey,
+    /// `keys/revoke:boundToIdentifier`: a key published in a role of an
+    /// identity is withdrawn by `vta/dids/keys/revoke`, which changes the
+    /// document and custody together.
+    BoundToIdentifier,
+}
+
+impl KeyBoundRefusal {
+    /// The local part of the task's extended error code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotPermittedForThisKey => "notPermittedForThisKey",
+            Self::BoundToIdentifier => "boundToIdentifier",
+        }
+    }
+}
+
+/// The error of an operation that can refuse a key bound to an identity's
+/// role ([`set_key_exportability`], `revoke_key`), typed so a transport that
+/// can name the refusal does.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyOpError {
+    Refused(KeyBoundRefusal, String),
+    Other(AppError),
+}
+
+impl From<AppError> for KeyOpError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<KeyOpError> for AppError {
+    /// For transports with no code to carry: a 403 with the same message.
+    fn from(e: KeyOpError) -> Self {
+        match e {
+            KeyOpError::Refused(_, message) => AppError::Forbidden(message),
+            KeyOpError::Other(e) => e,
+        }
+    }
+}
+
 /// The error [`export_key_secret`] returns: a refusal about the key, typed so a
 /// transport that can name it (the Trust-Task spine) does, or any other error.
 #[derive(Debug)]
@@ -223,6 +274,23 @@ pub(super) async fn release_key_secret(
         return Err(KeyExportError::Other(AppError::Forbidden(format!(
             "key `{key_id}` is not active and its private half is not released"
         ))));
+    }
+
+    // A key bound to an `attestation` or `update` role is never exported,
+    // whatever the caller's authority and whatever `exportable` says
+    // (CONVENTIONS §5.5 item 2; VTI-KEY-110, VTI-KEY-112, VTI-KEY-113). Its
+    // level-2 copy in the VTA's own backup is the one place it may leave.
+    if crate::operations::dids::role_keys::binding(keys_ks, key_id)
+        .await?
+        .is_some_and(|b| b.export.never_exportable)
+    {
+        return Err(KeyExportError::Refused(
+            KeyExportRefusal::NeverExportable,
+            format!(
+                "key `{key_id}` is an attestation or update key of an identity and is never \
+                 exported"
+            ),
+        ));
     }
 
     // Internal keys are refused here too. `InternalAuthority` bypasses the ACL,
@@ -380,7 +448,7 @@ pub async fn set_key_exportability(
     key_id: &str,
     exportable: bool,
     channel: &str,
-) -> Result<KeyRecord, AppError> {
+) -> Result<KeyRecord, KeyOpError> {
     // Standing over the key's scope, exactly as the export path requires it;
     // absent and out-of-scope answer alike (no existence oracle).
     let mut record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
@@ -395,10 +463,27 @@ pub async fn set_key_exportability(
     // rather than a permission failure — retrying as super-admin changes
     // nothing, and saying "forbidden" would send the operator to look for more
     // authority that does not exist.
+    // An `attestation` or `update` key of an identity is never made
+    // exportable, by any authority (CONVENTIONS §5.5 item 2).
+    if exportable
+        && crate::operations::dids::role_keys::binding(keys_ks, key_id)
+            .await?
+            .is_some_and(|b| b.export.never_exportable)
+    {
+        return Err(KeyOpError::Refused(
+            KeyBoundRefusal::NotPermittedForThisKey,
+            format!(
+                "key `{key_id}` is an attestation or update key of an identity and is never \
+                 exportable"
+            ),
+        ));
+    }
+
     if record.origin == KeyOrigin::Internal && exportable {
         return Err(AppError::Validation(format!(
             "key `{key_id}` is an internal key: its private half is never released              regardless of this setting, so it cannot be made exportable"
-        )));
+        ))
+        .into());
     }
 
     let currently = record.exportable != Some(false);
@@ -873,6 +958,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
 
         assert!(
@@ -996,6 +1082,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)), "got: {err:?}");
     }
@@ -1019,6 +1106,7 @@ mod tests {
             "test",
         )
         .await
+        .map_err(AppError::from)
         .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("internal key")),

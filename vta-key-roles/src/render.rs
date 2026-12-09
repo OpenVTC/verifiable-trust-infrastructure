@@ -150,9 +150,9 @@ impl RenderError {
     }
 }
 
-/// The SDK's codec table for a generated key type. `None` for a value this
+/// The SDK key type, and so its codec table, of a generated key type. `None` for a value this
 /// build has no codec for, which is refused rather than encoded under a guess.
-fn codec(key_type: KeyType) -> Option<vta_sdk::keys::KeyType> {
+pub fn sdk_key_type(key_type: KeyType) -> Option<vta_sdk::keys::KeyType> {
     use vta_sdk::keys::KeyType as K;
     Some(match key_type {
         KeyType::Ed25519 => K::Ed25519,
@@ -191,7 +191,7 @@ fn well_formed(key_type: KeyType, key: &[u8]) -> bool {
 
 /// The multicodec-prefixed public key, the bytes a Multikey carries.
 fn prefixed(key_type: KeyType, key: &[u8]) -> Result<Vec<u8>, RenderError> {
-    let codec = codec(key_type).ok_or(RenderError::MalformedPublicKey(key_type))?;
+    let codec = sdk_key_type(key_type).ok_or(RenderError::MalformedPublicKey(key_type))?;
     if !well_formed(key_type, key) {
         return Err(RenderError::MalformedPublicKey(key_type));
     }

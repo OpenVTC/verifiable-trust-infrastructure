@@ -3,8 +3,10 @@ use serde_json::json;
 use vta_key_roles::plan::{
     DEFAULT_PLAN_TTL_SECS, PendingKey, PlanSubject, request_digest, step_up_binding,
 };
+use vta_key_roles::role_keys::{KeySlot, PendingMaterial};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_2::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_2::KeyType;
 
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
 const ROTATE: &str = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.1";
@@ -15,15 +17,37 @@ const VTA: &str = "did:webvh:QmVta:vta.example";
 const VTC: &str = "did:webvh:QmVtc:vtc.example";
 
 fn store() -> (tempfile::TempDir, KeyspaceHandle) {
+    let (dir, ks, _keys) = stores();
+    (dir, ks)
+}
+
+/// The plans keyspace and the keys keyspace the sweep checks custodian
+/// records in.
+fn stores() -> (tempfile::TempDir, KeyspaceHandle, KeyspaceHandle) {
     let dir = tempfile::tempdir().unwrap();
     let store = vti_common::store::test_fixture::open_with_keyspaces(
         dir.path(),
-        &[crate::keyspaces::DIDS_PLANS],
+        &[crate::keyspaces::DIDS_PLANS, crate::keyspaces::KEYS],
     )
     .unwrap()
     .with_layouts(crate::keyspaces::layouts::LAYOUTS);
     let ks = store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap();
-    (dir, ks)
+    let keys = store.keyspace(crate::keyspaces::KEYS).unwrap();
+    (dir, ks, keys)
+}
+
+fn no_audit() -> vta_audit::SharedAuditSink {
+    struct Discard;
+    #[async_trait::async_trait]
+    impl vta_audit::AuditSink for Discard {
+        async fn record(
+            &self,
+            _entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+    std::sync::Arc::new(Discard)
 }
 
 fn payload(var: &str) -> serde_json::Value {
@@ -427,7 +451,7 @@ async fn create_1_2_a_declined_step_up_refuses_the_request() {
 /// never a plan an apply holds.
 #[tokio::test]
 async fn conventions_6_1_the_sweep_reaps_lapsed_and_superseded_plans() {
-    let (_dir, ks) = store();
+    let (_dir, ks, keys) = stores();
     let plans = PlanStore::new(&ks);
     let superseded = plans
         .preview(create_draft(ALICE, "https://one.example"), NOW, 3600)
@@ -460,11 +484,13 @@ async fn conventions_6_1_the_sweep_reaps_lapsed_and_superseded_plans() {
         .await
         .unwrap();
 
-    let early = sweep(&ks, NOW + 2).await.unwrap();
+    let early = sweep(&ks, &keys, &no_audit(), NOW + 2).await.unwrap();
     assert_eq!(early.reaped, vec![(superseded.preview_id.clone(), false)]);
     assert!(plans.get(&current.preview_id).await.unwrap().is_some());
 
-    let late = sweep(&ks, NOW + 1 + 3600).await.unwrap();
+    let late = sweep(&ks, &keys, &no_audit(), NOW + 1 + 3600)
+        .await
+        .unwrap();
     assert_eq!(late.reaped, vec![(current.preview_id.clone(), true)]);
     assert_eq!(late.stuck_applying, vec![applying.preview_id.clone()]);
     assert!(plans.get(&applying.preview_id).await.unwrap().is_some());
@@ -474,32 +500,40 @@ async fn conventions_6_1_the_sweep_reaps_lapsed_and_superseded_plans() {
     assert_eq!(open[0].1, applying.preview_id.as_bytes());
 }
 
-/// CONVENTIONS §6.1 (fail closed): a plan naming pending keys this build
-/// cannot destroy is kept, never dropped with its keys unaccounted for.
+/// CONVENTIONS §6.1: a lapsed plan naming pending keys is reaped once its
+/// keys are destroyed (the derived key's only handle is the plan's row).
 #[tokio::test]
-async fn conventions_6_1_a_plan_with_pending_keys_is_never_dropped_unaccounted() {
-    let (_dir, ks) = store();
+async fn conventions_6_1_a_lapsed_plans_pending_keys_are_destroyed_with_it() {
+    let (_dir, ks, keys) = stores();
     let plans = PlanStore::new(&ks);
     let mut draft = create_draft(ALICE, "https://vtc.example");
     draft.pending_keys = vec![PendingKey {
         role: "attestation".into(),
-        key_id: "key-1".into(),
+        slot: KeySlot::Current,
+        key_type: KeyType::Ed25519,
+        public_key_multibase: vta_key_roles::public_key_multibase(KeyType::Ed25519, &[9; 32])
+            .unwrap(),
+        material: PendingMaterial::Derived {
+            context_id: "vtc-example".into(),
+            derivation_path: "m/26'/2'/0'/0'".into(),
+            seed_id: 0,
+        },
     }];
     let plan = plans.preview(draft, NOW, 3600).await.unwrap();
-    let report = sweep(&ks, NOW + 3600).await.unwrap();
-    assert_eq!(report.kept, vec![plan.preview_id.clone()]);
-    assert!(report.reaped.is_empty());
-    assert!(plans.get(&plan.preview_id).await.unwrap().is_some());
+    let report = sweep(&ks, &keys, &no_audit(), NOW + 3600).await.unwrap();
+    assert!(report.kept.is_empty());
+    assert_eq!(report.reaped, vec![(plan.preview_id.clone(), true)]);
+    assert!(plans.get(&plan.preview_id).await.unwrap().is_none());
 }
 
 /// A row the sweep cannot read is no plan anyone can spend: it is removed.
 #[tokio::test]
 async fn an_unreadable_plan_row_is_swept() {
-    let (_dir, ks) = store();
+    let (_dir, ks, keys) = stores();
     ks.insert_raw("plan:pv_garbage", b"not json".to_vec())
         .await
         .unwrap();
-    sweep(&ks, NOW).await.unwrap();
+    sweep(&ks, &keys, &no_audit(), NOW).await.unwrap();
     assert!(ks.get_raw("plan:pv_garbage").await.unwrap().is_none());
 }
 

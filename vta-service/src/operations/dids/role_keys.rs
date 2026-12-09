@@ -1,0 +1,316 @@
+//! Role keys of key-role identities — the store side (key-roles plan, step 5,
+//! level 2), over the pure model in [`vta_key_roles::role_keys`].
+//!
+//! A key's life, as this module keeps it:
+//!
+//! 1. **Minted at preview time** ([`mint_pending`]): derived through
+//!    [`key_custody::mint_role_key`] at a fresh path the VTA allocates under
+//!    the context's base, and held in the plan as a [`PendingKey`] — its
+//!    public half and its path, nothing else. No key record and no custodian
+//!    record exist for it, so no `keys/*` door, signing door or resolver can
+//!    reach it: it is unusable and unpublished (CONVENTIONS §6.1).
+//! 2. **Activated when the plan is applied** ([`activate_and_complete`]): the
+//!    claimed plan's keys get their key records and their custodian records
+//!    ([`RoleBinding`], CONVENTIONS §2.1 item 6) in one batch, and only then is
+//!    the plan spent. Only a [`ClaimedPlan`] activates, and only
+//!    [`PlanStore::claim`] makes one, so a key is activated only for the caller
+//!    who previewed it, the request it was previewed for and the version it was
+//!    computed against (§6.1 items 1 – 3).
+//! 3. **Destroyed with its plan otherwise** — the plan sweep
+//!    ([`super::plans::sweep`]) calls [`key_custody::destroy_pending_role_keys`]
+//!    before it drops the row.
+//!
+//! Custodian records live in the `keys` keyspace beside the key records, under
+//! [`BINDING_PREFIX`], so a level-2 key and its record are in the VTA's own
+//! backup together (VTI-KEY-112) and a restore brings both back.
+//!
+//! What the records then refuse is `keys/*`'s: `keys/export-secret`
+//! (`neverExportable`), `keys/set-exportability` (`notPermittedForThisKey`) and
+//! `keys/revoke` (`boundToIdentifier`) read [`binding`] (CONVENTIONS §5.5).
+//!
+//! Nothing is served yet: the first caller is `vta/dids/create/1.2`
+//! (key-roles plan, step 7).
+
+use chrono::Utc;
+use vta_key_roles::plan::Plan;
+use vta_key_roles::registry::registration_by_name;
+use vta_key_roles::role_keys::{
+    ExportPolicy, KeySlot, PendingKey, PendingMaterial, RoleBinding, RoleKeyRefusal,
+    RoleKeyRequest, plan_mint,
+};
+use vta_key_roles::sdk_key_type;
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vti_common::error::AppError;
+use vti_common::store::{Batch, KeyspaceHandle};
+
+use super::plans::{ClaimedPlan, PlanStore};
+use crate::auth::AuthClaims;
+use crate::keys::engine::KeyEngine;
+use crate::keys::{KeyOrigin, KeyRecord, KeyStatus};
+use crate::operations::key_custody;
+
+/// The prefix of a custodian record in the `keys` keyspace:
+/// `role_binding:<key id>`.
+pub const BINDING_PREFIX: &str = "role_binding:";
+
+fn binding_key(key_id: &str) -> String {
+    format!("{BINDING_PREFIX}{key_id}")
+}
+
+/// What [`mint_pending`] could not do.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MintError {
+    /// The change asks for a key this VTA may not mint (CONVENTIONS §2.2,
+    /// §2.3, §17); [`RoleKeyRefusal::code`] is the family code.
+    #[error(transparent)]
+    Refused(#[from] RoleKeyRefusal),
+    /// The key store, or key custody.
+    #[error(transparent)]
+    Store(#[from] AppError),
+}
+
+/// Mint the keys a change needs, at `level`, under `context_id`'s base, as
+/// pending keys for its plan (CONVENTIONS §6.1: generated or derived when the
+/// preview is computed, so the approval binds the exact public key).
+///
+/// The whole set is checked before anything is minted, so a refusal mints
+/// nothing. `auth` is the caller: key custody refuses it, audited, unless it
+/// may act in `context_id`, before any path is allocated.
+#[allow(clippy::too_many_arguments)]
+pub async fn mint_pending(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    context_id: &str,
+    level: KeyAssuranceLevel,
+    requests: &[RoleKeyRequest],
+) -> Result<Vec<PendingKey>, MintError> {
+    let planned = plan_mint(level, requests)?;
+    let mut pending = Vec::with_capacity(planned.len());
+    for (request, _origin) in planned {
+        let Some(key_type) = sdk_key_type(request.key_type) else {
+            // `plan_mint` refused every type without a codec; kept so this
+            // never mints under a guess if that changes.
+            return Err(RoleKeyRefusal::UnsupportedKeyType {
+                role: request.role.to_string(),
+                key_type: request.key_type.to_string(),
+            }
+            .into());
+        };
+        let minted = key_custody::mint_role_key(
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            auth,
+            context_id,
+            &key_type,
+        )
+        .await?;
+        pending.push(PendingKey {
+            role: request.role.to_string(),
+            slot: request.slot,
+            key_type: request.key_type,
+            public_key_multibase: minted.public_key_multibase,
+            material: PendingMaterial::Derived {
+                context_id: minted.context_id,
+                derivation_path: minted.derivation_path,
+                seed_id: minted.seed_id,
+            },
+        });
+    }
+    Ok(pending)
+}
+
+/// The custodian record of `key_id`, if it is a role key of an identity.
+pub async fn binding(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<RoleBinding>, AppError> {
+    let Some(raw) = keys_ks.get_raw(binding_key(key_id)).await? else {
+        return Ok(None);
+    };
+    // A custodian record this build cannot read still says the key is bound:
+    // read as the most restrictive binding rather than as none, so an
+    // unreadable row never re-opens an export (absence is most restrictive).
+    Ok(Some(serde_json::from_slice(&raw).unwrap_or_else(|_| {
+        RoleBinding {
+            key_id: key_id.to_string(),
+            did: String::new(),
+            role: String::new(),
+            slot: KeySlot::Current,
+            assurance_level: KeyAssuranceLevel::Recoverable.number(),
+            export: ExportPolicy {
+                never_exportable: true,
+                in_backups: false,
+            },
+            preview_id: String::new(),
+            bound_at: 0,
+        }
+    })))
+}
+
+/// Whether any custodian record names `preview_id` as the plan that minted
+/// it: a plan with bound keys was applied, and is never reaped.
+pub async fn plan_has_bound_keys(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<bool, AppError> {
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        match serde_json::from_slice::<RoleBinding>(&raw) {
+            Ok(b) if b.preview_id == preview_id => return Ok(true),
+            Ok(_) => {}
+            // Unreadable: it might name this plan. Fail closed.
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// What [`activate_and_complete`] could not do.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ActivateError {
+    /// The claimed plan is for another identity than `did`.
+    #[error("the plan is for another identity")]
+    WrongIdentity,
+    /// A key record or custodian record already exists for one of the plan's
+    /// keys, and is not this plan's own from an earlier attempt.
+    #[error("a key of this plan is already recorded: {0}")]
+    AlreadyRecorded(String),
+    /// The plan names a key this build cannot record.
+    #[error("the plan holds a key this build cannot activate: {0}")]
+    Unrecordable(String),
+    /// The store.
+    #[error(transparent)]
+    Store(#[from] AppError),
+}
+
+/// Activate the claimed plan's pending keys as `did`'s and spend the plan
+/// (CONVENTIONS §6.1 item 3, §2.1 item 6) — once the change they serve is
+/// durable (R2.1): the handler publishes first, then calls this.
+///
+/// Every key gets its key record and its custodian record in one batch, then
+/// the plan is completed. A crash between the two leaves the plan claimed,
+/// never reapable, and a retry by the claimant finds its own records and goes
+/// on (each key's records are recognised by their path and the plan's
+/// `previewId`), so keys are never re-minted for the same plan.
+pub async fn activate_and_complete(
+    plans: &PlanStore<'_>,
+    keys_ks: &KeyspaceHandle,
+    claimed: ClaimedPlan,
+    did: &str,
+) -> Result<Vec<String>, ActivateError> {
+    let plan = claimed.plan().clone();
+    if let vta_key_roles::plan::PlanSubject::Identity { did: subject } = &plan.subject
+        && subject != did
+    {
+        return Err(ActivateError::WrongIdentity);
+    }
+    let level = KeyAssuranceLevel::from_number(u64::from(plan.assurance_level))
+        .ok_or_else(|| ActivateError::Unrecordable("an unknown assurance level".into()))?;
+    let now = Utc::now();
+    let mut batch = Batch::new();
+    let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
+    for key in &plan.pending_keys {
+        let (record, bound) = records_for(&plan, key, did, level, now)?;
+        let record_key = crate::keys::store_key(&record.key_id);
+        let binding_row = binding_key(&record.key_id);
+        match (
+            keys_ks.get::<KeyRecord>(record_key.clone()).await?,
+            binding(keys_ks, &record.key_id).await?,
+        ) {
+            (None, None) => {
+                batch.require_absent(record_key.clone());
+                batch.require_absent(binding_row.clone());
+                batch.insert(record_key, &record)?;
+                batch.insert(binding_row, &bound)?;
+            }
+            // This plan's own, from an attempt that wrote them and then failed
+            // to complete the plan.
+            (Some(existing), Some(b))
+                if existing.derivation_path == record.derivation_path
+                    && existing.public_key == record.public_key
+                    && b.preview_id == plan.preview_id => {}
+            _ => return Err(ActivateError::AlreadyRecorded(record.key_id)),
+        }
+        key_ids.push(record.key_id);
+    }
+    if !batch.is_empty() && !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(ActivateError::AlreadyRecorded(
+            "a key of this plan was recorded concurrently".into(),
+        ));
+    }
+    plans.complete(claimed).await?;
+    Ok(key_ids)
+}
+
+/// The key record and custodian record of one pending key, as `did`'s.
+fn records_for(
+    plan: &Plan,
+    key: &PendingKey,
+    did: &str,
+    level: KeyAssuranceLevel,
+    now: chrono::DateTime<Utc>,
+) -> Result<(KeyRecord, RoleBinding), ActivateError> {
+    let Some(reg) = registration_by_name(&key.role) else {
+        return Err(ActivateError::Unrecordable(format!("role `{}`", key.role)));
+    };
+    let key_type = sdk_key_type(key.key_type)
+        .ok_or_else(|| ActivateError::Unrecordable(format!("key type {}", key.key_type)))?;
+    let fragment = key
+        .fragment()
+        .map_err(|e| ActivateError::Unrecordable(e.to_string()))?;
+    let export = ExportPolicy::of(reg.role(), level);
+    let PendingMaterial::Derived {
+        context_id,
+        derivation_path,
+        seed_id,
+    } = &key.material
+    else {
+        return Err(ActivateError::Unrecordable(format!(
+            "a pending `{}` key held other than derived",
+            key.role
+        )));
+    };
+    let key_id = format!("{did}#{fragment}");
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.clone(),
+        derivation_path: derivation_path.clone(),
+        key_type,
+        status: KeyStatus::Active,
+        public_key: key.public_key_multibase.clone(),
+        label: Some(match key.slot {
+            KeySlot::Successor => format!("{} successor", key.role),
+            _ => key.role.clone(),
+        }),
+        context_id: Some(context_id.clone()),
+        seed_id: Some(*seed_id),
+        // Explicit, not absent: an `attestation` or `update` key is
+        // non-exportable from the moment it is minted (CONVENTIONS §5.5 item 1).
+        exportable: export.never_exportable.then_some(false),
+        origin: KeyOrigin::Derived,
+        created_at: now,
+        updated_at: now,
+    };
+    let bound = RoleBinding {
+        key_id,
+        did: did.to_string(),
+        role: key.role.clone(),
+        slot: key.slot,
+        assurance_level: level.number(),
+        export,
+        preview_id: plan.preview_id.clone(),
+        bound_at: now.timestamp(),
+    };
+    Ok((record, bound))
+}
+
+#[cfg(test)]
+#[path = "role_keys_tests.rs"]
+mod tests;
