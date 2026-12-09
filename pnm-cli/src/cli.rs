@@ -5237,7 +5237,10 @@ pub(crate) enum ContextCommands {
     /// existing VTA-stored Ed25519 key's seed backs the admin credential
     /// — the `did:key` the mediator operator uses to authenticate back
     /// to the VTA for ACL-gated operations. Omit to interactively select
-    /// from existing keys or create a new one.
+    /// from the context's existing admin credential keys (keys whose
+    /// `did:key` already holds an admin entry for this context only) or
+    /// create a new one. A DID's verification-method key is never offered,
+    /// and `--admin-key` naming one is refused (VTI-KEY-021).
     Reprovision {
         /// Context ID to reprovision
         #[arg(long)]

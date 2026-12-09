@@ -580,7 +580,13 @@ and packs the resulting `CredentialBundle` into the sealed output.
 Pass `--admin-key <existing-key-id>` only when reusing a specific
 already-stored identity — rotation, backup recovery, or a deliberate
 multi-admin setup. The DID's operational keys (signing, KA, any
-pre-rotation) are always included regardless.
+pre-rotation) are always included regardless — and are never the admin
+credential: `--admin-key` naming a verification method of a DID is
+refused, since one key does not serve as both a DID's key and an
+administrator's identity (VTI-KEY-021). `pnm contexts reprovision`
+without `--admin-key` offers only the context's existing admin
+credential keys (keys whose `did:key` already holds an admin entry for
+that context alone), and creates a new one when there are none.
 
 ---
 
