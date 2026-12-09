@@ -1291,7 +1291,8 @@ pub async fn run_context_delete(
 /// auto-included — the operator does not need to enumerate them.
 /// `--admin-key` picks which existing keystore entry's seed backs the
 /// **admin credential** (a separate `did:key` identity the mediator
-/// operator uses to authenticate to the VTA afterwards). When omitted,
+/// operator uses to authenticate to the VTA afterwards). It is refused when
+/// it names a verification method of a DID (VTI-KEY-021). When omitted,
 /// a fresh Ed25519 admin key is minted in the context and the derived
 /// `did:key` is granted admin access automatically.
 #[allow(clippy::too_many_arguments)]
@@ -1351,7 +1352,11 @@ pub async fn run_context_reprovision(
     // this context. The derived `did:key` gets an ACL row written
     // further down if one doesn't already exist.
     let key_id = match admin_key {
-        Some(kid) => kid,
+        // Never a DID's verification-method key (VTI-KEY-021).
+        Some(kid) => {
+            vta_cli_common::commands::contexts::refuse_foreign_did_admin_key("vta", &id, &kid)?;
+            kid
+        }
         None => {
             let label = admin_label
                 .clone()
