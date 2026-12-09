@@ -1057,11 +1057,25 @@ fn prompt_messaging(
         }
     };
 
+    // An explicit-allow mediator refuses every message forwarded to an account
+    // it has not been told to open, so the VTC would receive nothing from its
+    // members. Asked here because nothing else in setup can know the
+    // mediator's default; written as `[messaging] setup_acl`.
+    println!();
+    println!("A mediator in explicit-allow mode refuses messages forwarded to an account");
+    println!("that has not been opened. The VTC can open its own account each time it");
+    println!("connects. Harmless on an explicit-deny mediator.");
+    let setup_acl = dialoguer::Confirm::new()
+        .with_prompt("Open the VTC's own account on the mediator when it connects?")
+        .default(true)
+        .interact()
+        .map_err(prompt_err)?;
+
     Ok(Some(MessagingConfig {
         mediator_url: String::new(),
         mediator_did,
         mediator_host: None,
-        setup_acl: false,
+        setup_acl,
         drain_inbox_on_start: false,
     }))
 }

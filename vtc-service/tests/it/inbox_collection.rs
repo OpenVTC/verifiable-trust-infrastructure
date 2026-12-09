@@ -94,15 +94,34 @@ async fn an_unreadable_frame_is_deleted_by_the_sdk_and_counted() {
 }
 
 /// `[messaging] setup_acl` opens the VTC's own mediator account when it
-/// connects, as the VTA does, so an explicit-allow mediator forwards to it;
-/// unset, the account stays as the mediator left it.
+/// connects, as the VTA does, so an explicit-allow mediator forwards to it.
+///
+/// The update is awaited on the listener's own socket, so it normally lands
+/// well inside a second; the window is wide only so a loaded runner does not
+/// fail it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setup_acl_opens_the_vtcs_own_mediator_account() {
     init_tracing();
-    for setup_acl in [true, false] {
-        let t = MockVtcTransport::start_with_closed_account(setup_acl).await;
-        let opened = eventually(Duration::from_secs(5), async || t.vtc_account_open().await).await;
-        assert_eq!(opened, setup_acl, "setup_acl = {setup_acl}");
-        t.shutdown().await;
-    }
+    let t = MockVtcTransport::start_with_closed_account(true).await;
+    let opened = eventually(Duration::from_secs(20), async || t.vtc_account_open().await).await;
+    assert!(
+        opened,
+        "setup_acl = true left the VTC's mediator account closed"
+    );
+    t.shutdown().await;
+}
+
+/// Unset, the account stays as the mediator left it. Read once after a pause:
+/// polling for something that must not happen proves no more than one read,
+/// and would pay the whole window on every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_setup_acl_the_vtcs_mediator_account_is_left_alone() {
+    init_tracing();
+    let t = MockVtcTransport::start_with_closed_account(false).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !t.vtc_account_open().await,
+        "setup_acl = false opened the VTC's mediator account"
+    );
+    t.shutdown().await;
 }

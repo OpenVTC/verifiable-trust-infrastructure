@@ -136,6 +136,10 @@ context = "default"   # the VTA context this community provisions under
 # mediator_did = "did:web:mediator.example.com"
 # transports   = ["tsp", "didcomm"]
 # mediator_url = "https://mediator.example.com"
+# Open the VTC's own account on the mediator each time it connects. Needed
+# when the mediator's `global_acl_default` is explicit-allow (it otherwise
+# refuses every message forwarded to the VTC); harmless when explicit-deny.
+# setup_acl    = true
 
 # ── Secret-store backend (required) ─────────────────────────────────────
 # Where the VTC's key bundle is stored. Same shape as the [secrets] block

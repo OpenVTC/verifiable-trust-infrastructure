@@ -553,24 +553,6 @@ pub async fn run_didcomm_service(
         }
     };
 
-    // Open the VTC's own mediator account, as the VTA does: an explicit-allow
-    // mediator otherwise refuses every message forwarded to it. The mediator keys
-    // the ACL on the DID, not on a transport, so this covers TSP delivery too.
-    if setup_acl {
-        if let Some(auth_atm) = state.atm.as_ref() {
-            vta_sdk::acl_setup::set_client_acl_on_connection(
-                auth_atm,
-                vtc_did,
-                &mediator_did,
-                "vtc-main",
-                "vtc",
-            )
-            .await;
-        } else {
-            warn!("setup_acl = true but no ATM available; skipping mediator ACL provisioning");
-        }
-    }
-
     // Boot-enumerate the durable TSP relationships (D9) and sweep idle ones
     // (D6). Spawned once, here — not in `build_messaging` — so it does not
     // depend on the mediator socket and cannot leak a task per reconnect.
@@ -672,6 +654,24 @@ pub async fn run_didcomm_service(
         });
     }
 
+    // `[messaging] setup_acl`: open the VTC's own mediator account, over the
+    // transport the mediator's document says reaches it, on this listener's
+    // profile, and again after every reconnect (`crate::mediator_account`).
+    let account = if setup_acl {
+        let arm =
+            crate::mediator_account::resolve_arm(state.did_resolver.as_ref(), &mediator_did).await;
+        Some(tokio::spawn(crate::mediator_account::keep_open(
+            atm.clone(),
+            profile.clone(),
+            vtc_did.to_string(),
+            mediator_did.clone(),
+            arm,
+            service.primary_transport().map(|t| t.connection_state()),
+        )))
+    } else {
+        None
+    };
+
     // Collect what live delivery missed, without waiting for a reconnect
     // (VTI-50), and recover when nothing is being delivered at all.
     //
@@ -738,6 +738,9 @@ pub async fn run_didcomm_service(
     .await;
 
     catch_up.abort();
+    if let Some(account) = account {
+        account.abort();
+    }
     if let Some(unprocessable) = unprocessable {
         unprocessable.abort();
     }
