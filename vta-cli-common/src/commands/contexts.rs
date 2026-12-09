@@ -911,6 +911,13 @@ fn admin_credential_candidates<'a>(
 
 /// Build a `CredentialBundle` from a VTA-stored key, deriving its `did:key`.
 ///
+/// Used only to reuse an **existing** admin credential key (`--admin-key`,
+/// or one picked from the menu). That key's private half lives in the VTA and
+/// is exported here, which is server-side custody of an administrator's key
+/// and is kept for the reuse cases (rotation, backup recovery, multi-admin).
+/// A new admin key is never made this way: it is minted locally
+/// (`local_keygen::generate_admin_did_key`, VTI-CLT-001/002).
+///
 /// The REST fetch is transport-specific; the derivation is shared via
 /// [`CredentialBundle::from_ed25519_seed_multibase`] with the offline
 /// path in `vta-service::operations::export::credential_from_key_offline`
@@ -924,6 +931,36 @@ async fn credential_from_key(
     let secret = client.get_key_secret(key).await?;
     CredentialBundle::from_ed25519_seed_multibase(&secret.private_key_multibase, vta_did, vta_url)
         .map_err(|e| format!("Cannot decode key secret: {e}").into())
+}
+
+/// The label a reprovision gives the admin ACL entry of a newly minted admin
+/// key when `--admin-label` is not passed. Shared with the offline
+/// `vta contexts reprovision`, so an entry reads the same whichever wrote it.
+pub const REPROVISION_ADMIN_LABEL: &str = "admin-reprovision";
+
+/// Where a reprovision's admin credential came from, which decides what the
+/// reprovision must write and what it leaves in the VTA's custody.
+enum AdminCredential {
+    /// An existing VTA-held key, exported with `keys/export-secret`. That key
+    /// stays in the VTA's custody, as before.
+    Exported(CredentialBundle, String),
+    /// A key minted here (VTI-CLT-001). The VTA holds no record of it and
+    /// never sees its private half (VTI-CLT-002): only the public `did:key`
+    /// is registered, and the secret leaves this process sealed to the
+    /// recipient.
+    Minted(CredentialBundle, String),
+}
+
+/// The admin ACL entry a reprovision registers for a newly minted admin key:
+/// the `did:key` alone, the admin role, acting in exactly this context.
+fn new_admin_acl_request(
+    admin_did: &str,
+    context_id: &str,
+    admin_label: Option<String>,
+) -> vta_sdk::client::CreateAclRequest {
+    vta_sdk::client::CreateAclRequest::new(admin_did, "admin")
+        .contexts(vec![context_id.to_string()])
+        .label(admin_label.unwrap_or_else(|| REPROVISION_ADMIN_LABEL.to_string()))
 }
 
 pub async fn cmd_context_reprovision(
@@ -942,11 +979,13 @@ pub async fn cmd_context_reprovision(
     let vta_did = config.vta_did().ok_or("VTA DID not configured")?;
 
     // 3. Resolve admin credential
-    let (admin_credential, admin_did) = if let Some(ref kid) = key_id {
+    let admin = if let Some(ref kid) = key_id {
         // Direct key ID specified — never a DID's verification-method key.
         refuse_foreign_did_admin_key(crate::render::bin_name(), id, kid)?;
         eprintln!("Using key '{kid}'...");
-        credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?
+        let (credential, did) =
+            credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?;
+        AdminCredential::Exported(credential, did)
     } else {
         // Offer only keys that already are this context's admin credentials;
         // a DID's keys and keys made for anything else are never offered.
@@ -1010,49 +1049,46 @@ pub async fn cmd_context_reprovision(
             Some(selected) => {
                 eprintln!("Using key '{}'...", selected.key_id);
                 // Named with its owner: a listed key may be another owner's (VTI-B084).
-                credential_from_key(
+                let (credential, did) = credential_from_key(
                     client,
                     vta_sdk::keys::KeyRef::with_owner(&selected.key_id, selected.owner.as_deref()),
                     vta_did,
                     config.public_url(),
                 )
-                .await?
+                .await?;
+                AdminCredential::Exported(credential, did)
             }
             None => {
-                // Create a new Ed25519 key in VTA scoped to this context
-                eprintln!("Creating new admin key...");
-                let key_resp = client
-                    .create_key(CreateKeyRequest {
-                        internal: None,
-                        key_type: KeyType::Ed25519,
-                        derivation_path: None,
-                        key_id: None,
-                        mnemonic: None,
-                        label: admin_label.or_else(|| Some("admin".to_string())),
-                        context_id: Some(id.to_string()),
-                    })
-                    .await?;
-                credential_from_key(
-                    client,
-                    (&key_resp.key_id).into(),
+                // Minted here, as `cmd_context_provision` does: no key record
+                // at the VTA and no secret export (VTI-CLT-001, VTI-CLT-002).
+                // Nothing is written yet; the `did:key` is registered in step
+                // 7, once the bundle is sealed.
+                eprintln!("Minting a new admin key locally...");
+                let (credential, did) = crate::local_keygen::generate_admin_did_key(
                     vta_did,
-                    config.public_url(),
-                )
-                .await?
+                    config.public_url().map(str::to_string),
+                );
+                AdminCredential::Minted(credential, did)
             }
         }
     };
 
-    // 4. Ensure an ACL entry exists for this admin DID
-    if client.get_acl(&admin_did).await.is_err() {
+    // 4. An exported key: ensure an ACL entry exists for its admin DID.
+    if let AdminCredential::Exported(_, ref admin_did) = admin
+        && client.get_acl(admin_did).await.is_err()
+    {
         eprintln!("Creating ACL entry for {admin_did}...");
         client
             .create_acl(
-                vta_sdk::client::CreateAclRequest::new(&admin_did, "admin")
+                vta_sdk::client::CreateAclRequest::new(admin_did, "admin")
                     .contexts(vec![id.to_string()]),
             )
             .await?;
     }
+    let (admin_credential, admin_did, minted) = match admin {
+        AdminCredential::Exported(credential, did) => (credential, did, false),
+        AdminCredential::Minted(credential, did) => (credential, did, true),
+    };
 
     // 5. Collect DID material (document, log, secrets) when the context has a DID
     let provisioned_did = if let Some(ref did_id) = ctx.did {
@@ -1082,26 +1118,63 @@ pub async fn cmd_context_reprovision(
         None
     };
 
-    // 6. Build the provision bundle
+    // 6. Build the provision bundle and seal it to the recipient. Sealing is
+    //    local; from here on the minted secret exists only as ciphertext.
     let bundle = ContextProvisionBundle {
         context_id: id.to_string(),
         context_name: ctx.name.clone(),
         vta_url: config.public_url().map(str::to_string),
         vta_did: config.vta_did().map(str::to_string),
         credential: admin_credential,
-        admin_did,
+        admin_did: admin_did.clone(),
         did: provisioned_did,
     };
+    let sealed = crate::sealed_producer::seal_context_provision_bundle(bundle, &recipient).await?;
 
-    // 7. Seal and emit via the shared helper
-    crate::sealed_producer::emit_context_provision_bundle(bundle, &recipient, None).await
+    // 7. A minted key: register its public `did:key` as an admin of this
+    //    context. This is the new-key path's only write, and it comes after
+    //    every read and the seal, so a failure up to here leaves nothing at
+    //    the VTA (R2.1). If it fails, nothing was written and the key, held
+    //    only in this process, is dropped.
+    if minted {
+        eprintln!("Registering {admin_did} as an admin of context '{id}'...");
+        client
+            .create_acl(new_admin_acl_request(&admin_did, id, admin_label))
+            .await?;
+    }
+
+    // 8. Hand the sealed bundle out. Should that fail, the entry just written
+    //    names a key nobody holds any more, so take it back out.
+    if let Err(e) = crate::sealed_producer::emit_sealed_context_provision(&sealed, &recipient, None)
+    {
+        if minted {
+            undo_minted_admin_entry(client, &admin_did).await;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Remove the admin entry a reprovision registered for a key it minted, after
+/// the bundle carrying that key could not be emitted. If the removal fails
+/// too, print the command that does it: the entry authorizes a key whose
+/// secret is gone, so it is inert, but it should not stay.
+async fn undo_minted_admin_entry(client: &VtaClient, admin_did: &str) {
+    match client.delete_acl(admin_did).await {
+        Ok(_) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
+        Err(e) => eprintln!(
+            "The admin entry for {admin_did} could not be removed ({e}). Its key was never \
+             handed out, so nobody can use it. Remove it with:\n\n  {} acl delete {admin_did}",
+            crate::render::bin_name()
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         admin_credential_candidates, context_admin_dids, create_request_for_path, deletion_outcome,
-        is_foreign_did_key, refuse_foreign_did_admin_key,
+        is_foreign_did_key, new_admin_acl_request, refuse_foreign_did_admin_key,
     };
     use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
 
@@ -1220,6 +1293,59 @@ mod tests {
         assert!(err.contains("pnm contexts reprovision --id trust-registry"));
         assert!(refuse_foreign_did_admin_key("pnm", "c", "admin-1").is_ok());
         assert!(refuse_foreign_did_admin_key("pnm", "c", "did:key:z6MkA#z6MkA").is_ok());
+    }
+
+    /// VTI-CLT-001/002: a new admin key is minted here and the VTA is told
+    /// only its public `did:key`, as an admin acting in this context alone.
+    #[test]
+    fn vti_clt_002_a_new_admin_key_is_registered_by_its_did_key_alone() {
+        let (credential, did) =
+            crate::local_keygen::generate_admin_did_key("did:key:z6MkVTA", None);
+        let req = new_admin_acl_request(&did, "app", None);
+        assert_eq!(req.did, did);
+        assert!(req.did.starts_with("did:key:z6Mk"));
+        assert_eq!(req.role, "admin");
+        assert_eq!(
+            req.allowed_contexts,
+            vec!["app".to_string()],
+            "an empty list would make the new key a super-admin"
+        );
+        assert_eq!(req.label.as_deref(), Some(super::REPROVISION_ADMIN_LABEL));
+        assert!(req.expires_at.is_none() && req.capabilities.is_empty());
+
+        // Nothing secret is in what is sent.
+        let sent = format!(
+            "{} {} {:?} {:?}",
+            req.did, req.role, req.label, req.allowed_contexts
+        );
+        assert!(!sent.contains(&credential.private_key_multibase));
+
+        let named = new_admin_acl_request(&did, "app", Some("ops".into()));
+        assert_eq!(named.label.as_deref(), Some("ops"));
+    }
+
+    /// The credential handed to the recipient signs as the `did:key` the ACL
+    /// entry names, so the minted key is the one that was registered.
+    #[test]
+    fn vti_clt_001_the_minted_credential_is_the_registered_did() {
+        let (credential, did) = crate::local_keygen::generate_admin_did_key(
+            "did:key:z6MkVTA",
+            Some("https://vta.example.com".into()),
+        );
+        let (rederived, rederived_did) =
+            vta_sdk::credentials::CredentialBundle::from_ed25519_seed_multibase(
+                &credential.private_key_multibase,
+                "did:key:z6MkVTA",
+                Some("https://vta.example.com"),
+            )
+            .unwrap();
+        assert_eq!(rederived_did, did);
+        assert_eq!(credential.did, did);
+        assert_eq!(rederived.vta_url, credential.vta_url);
+
+        // Two mints never share a key.
+        let (_, other) = crate::local_keygen::generate_admin_did_key("did:key:z6MkVTA", None);
+        assert_ne!(other, did);
     }
 
     fn response(

@@ -322,13 +322,45 @@ pub async fn build_context_provision_bundle(
 ) -> Result<ContextProvisionBundle, AppError> {
     let ContextReprovisionInputs { context_id, key_id } = inputs;
     auth.require_context(&context_id)?;
-
-    let ctx = crate::contexts::get_context(deps.contexts_ks, &context_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("context not found: {context_id}")))?;
+    // The context is checked before the key is exported, so a missing
+    // context exports nothing.
+    require_existing_context(deps, &context_id).await?;
 
     let (credential, admin_did) =
         credential_from_key_offline(deps, auth, &key_id, vta_did, vta_url, channel).await?;
+
+    build_context_provision_bundle_with_credential(
+        deps, auth, context_id, credential, admin_did, vta_did, vta_url, channel,
+    )
+    .await
+}
+
+async fn require_existing_context(
+    deps: &ExportDeps<'_>,
+    context_id: &str,
+) -> Result<crate::contexts::ContextRecord, AppError> {
+    crate::contexts::get_context(deps.contexts_ks, context_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("context not found: {context_id}")))
+}
+
+/// [`build_context_provision_bundle`] with an admin credential the caller
+/// already holds, for an admin key minted outside the VTA (VTI-CLT-001): no
+/// key record is read and no secret is exported for it. The caller registers
+/// `admin_did`'s ACL entry.
+#[allow(clippy::too_many_arguments)]
+pub async fn build_context_provision_bundle_with_credential(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: String,
+    credential: CredentialBundle,
+    admin_did: String,
+    vta_did: &str,
+    vta_url: Option<&str>,
+    channel: &str,
+) -> Result<ContextProvisionBundle, AppError> {
+    auth.require_context(&context_id)?;
+    let ctx = require_existing_context(deps, &context_id).await?;
 
     // Gather DID material when the context has a DID registered.
     #[cfg(feature = "webvh")]

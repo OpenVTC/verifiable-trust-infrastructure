@@ -251,3 +251,132 @@ async fn a_refused_offline_write_leaves_no_audit_row() {
         "nothing was written, so nothing is audited"
     );
 }
+
+/// How many key records the offline store holds.
+async fn key_record_count(dir: &Path) -> usize {
+    let store = Store::open(&StoreConfig {
+        data_dir: dir.join("data"),
+    })
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
+    store
+        .keyspace(vta_keyspaces::KEYS)
+        .expect("keys ks")
+        .with_encryption(storage_key())
+        .prefix_iter_raw("key:")
+        .await
+        .expect("scan keys")
+        .len()
+}
+
+/// VTI-CLT-001 / VTI-CLT-002 on the offline path: `vta contexts reprovision`
+/// without `--admin-key` mints the admin key in the command, not in the
+/// keystore. No key record is written and no secret export is audited; the
+/// only write is the admin entry for the minted `did:key`, scoped to the
+/// context, and the private key leaves only inside the sealed bundle, which
+/// opens to a credential for exactly that `did:key`.
+#[tokio::test]
+async fn vti_clt_002_offline_reprovision_mints_the_new_admin_key_locally() {
+    use vta_cli_common::sealed_consumer::{create_bootstrap_request, open_armored_bundle};
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path());
+    let (ok, out) = vta(&config, &["contexts", "create", "--id", "app"]);
+    assert!(ok, "contexts create failed: {out}");
+    let keys_before = key_record_count(dir.path()).await;
+
+    let consumer_dir = dir.path().join("consumer");
+    let request = create_bootstrap_request(&consumer_dir, None).expect("bootstrap request");
+    let request_path = dir.path().join("request.json");
+    std::fs::write(
+        &request_path,
+        serde_json::to_string(&request.request).expect("request json"),
+    )
+    .expect("write request");
+    let bundle_path = dir.path().join("bundle.armor");
+
+    let (ok, out) = vta(
+        &config,
+        &[
+            "contexts",
+            "reprovision",
+            "--id",
+            "app",
+            "--recipient",
+            request_path.to_str().unwrap(),
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "contexts reprovision failed: {out}");
+
+    assert_eq!(
+        key_record_count(dir.path()).await,
+        keys_before,
+        "the new admin key must not become a keystore record (VTI-CLT-002)"
+    );
+    let rows = audit_rows(dir.path()).await;
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.0 == "key.create" || r.0 == "key.secret_export"),
+        "no key created or exported for the admin credential: {rows:?}"
+    );
+
+    let armored = std::fs::read_to_string(&bundle_path).expect("bundle");
+    let digest = vta_sdk::sealed_transfer::bundle_digest(
+        &vta_sdk::sealed_transfer::armor::decode(&armored).expect("armor")[0],
+    );
+    let opened =
+        open_armored_bundle(&bundle_path, &consumer_dir, Some(&digest), false).expect("open");
+    let SealedPayloadV1::ContextProvision(bundle) = opened.payload else {
+        panic!("a context provision bundle");
+    };
+    let credential = bundle.credential;
+    assert_eq!(credential.did, bundle.admin_did);
+    assert!(
+        !armored.contains(&credential.private_key_multibase)
+            && !out.contains(&credential.private_key_multibase),
+        "the private key is never written or printed in cleartext"
+    );
+    let (_, derived) = vta_sdk::credentials::CredentialBundle::from_ed25519_seed_multibase(
+        &credential.private_key_multibase,
+        &credential.vta_did,
+        None,
+    )
+    .expect("an Ed25519 seed");
+    assert_eq!(
+        derived, credential.did,
+        "the key in the bundle is the registered key"
+    );
+
+    let created = rows
+        .iter()
+        .find(|r| r.0 == "acl.create" && r.2 == credential.did)
+        .unwrap_or_else(|| panic!("no acl.create row for {}: {rows:?}", credential.did));
+    assert_eq!(created.3, "success");
+
+    let store = Store::open(&StoreConfig {
+        data_dir: dir.path().join("data"),
+    })
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
+    let acl = store
+        .keyspace(vta_keyspaces::ACL)
+        .expect("acl ks")
+        .with_encryption(storage_key());
+    let entry = vta_service::acl::get_acl_entry(&acl, &credential.did)
+        .await
+        .expect("read acl")
+        .expect("the minted did:key is registered");
+    assert_eq!(entry.role, vta_service::acl::Role::Admin);
+    assert_eq!(entry.allowed_contexts, vec!["app".to_string()]);
+    assert_eq!(
+        entry.label.as_deref(),
+        Some(vta_cli_common::commands::contexts::REPROVISION_ADMIN_LABEL)
+    );
+    drop(acl);
+    drop(store);
+    assert_chain_verifies(dir.path()).await;
+}
