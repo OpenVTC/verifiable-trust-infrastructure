@@ -10,9 +10,12 @@ name: Backport
 # pull_request_target, so it runs with this repository's token even for a PR
 # from a fork. It checks out no PR code to run: the action only cherry-picks
 # the commits a maintainer already merged. The PR is opened with the release
-# token (.github/actions/release-token: the release GitHub App when configured,
-# else RELEASE_PLZ_TOKEN) because one opened with GITHUB_TOKEN triggers no
-# workflows, and the backport needs CI (required on release/**).
+# token (.github/actions/release-token: RELEASE_PLZ_TOKEN, or the optional
+# GitHub App) because one opened with GITHUB_TOKEN triggers no workflows, and
+# the backport needs CI (required on release/**). The token is a secret of the
+# `release-bot` environment, never of the repository (SEC-4254). Under
+# pull_request_target the run's ref is the PR's base branch, main, which is
+# what the environment's branch rule is checked against.
 #
 # A failed run drops nothing for good: re-run it from the Actions tab once the
 # token is fixed, or remove and re-add the label.
@@ -35,6 +38,7 @@ jobs:
       (github.event.action == 'closed' || startsWith(github.event.label.name, 'backport '))
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: release-bot
     permissions:
       contents: write
       pull-requests: write
@@ -46,8 +50,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/actions
 
-      # Fails here, naming the token, when it is bad. On 2026-11-10 an invalid
-      # RELEASE_PLZ_TOKEN failed every backport for eleven hours at the
+      # Fails here, naming the token, when it is bad or missing. On 2026-11-10
+      # an invalid RELEASE_PLZ_TOKEN failed every backport for eleven hours at the
       # checkout below with `could not read Username`, and any `backport
       # release/*` label in that window would have been dropped (#2646). No
       # GITHUB_TOKEN fallback: a backport PR it opened would run no CI, which
