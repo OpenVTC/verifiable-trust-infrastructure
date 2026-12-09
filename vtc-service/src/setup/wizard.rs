@@ -2675,7 +2675,7 @@ mod tests {
     /// creates), let setup write everything, then boot from what it wrote.
     /// The config names the encrypted file, the bundle reads back through the
     /// daemon's own factory, the at-rest storage key derives from it as the
-    /// daemon derives it, and the boot's cleartext warning does not fire.
+    /// daemon derives it, and nothing is left in cleartext.
     #[tokio::test]
     async fn the_default_on_a_plain_linux_vps_sets_up_and_boots_without_a_cleartext_bundle() {
         let dir = tempfile::tempdir().unwrap();
@@ -2707,11 +2707,10 @@ mod tests {
         );
         assert!(outcome.data_dir.join("secret.enc").is_file());
 
+        // release/fig has no boot-time cleartext-bundle warning (main's
+        // `cleartext_storage_key_warning`, #3096); the backend and on-disk
+        // checks above are what that warning keys on.
         let store = create_secret_store(&config).expect("the daemon's factory builds it");
-        assert!(
-            crate::server::cleartext_storage_key_warning(true, &*store).is_none(),
-            "no SECURITY warning at boot"
-        );
         let stored = store.get().await.unwrap().expect("the bundle was written");
         crate::setup::bundle::own_key_material(&did, &stored).expect("it is this VTC's bundle");
         crate::server::offline_storage_key(&config)
