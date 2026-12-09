@@ -31,7 +31,7 @@ jsonschema = { workspace = true }
 [dev-dependencies]
 hex = { workspace = true }
 trust-tasks-rs = { workspace = true }
-vti-specs = { path = "../vti-specs", version = "0.27" }
+vti-specs = { path = "../vti-specs" }
 
 [lints]
 workspace = true
