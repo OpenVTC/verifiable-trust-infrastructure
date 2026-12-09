@@ -253,7 +253,12 @@ When adding a flow, add it here and a line to the root index.
   `"keyring"|"config"|"plaintext"` selects the store explicitly (validated,
   fail-closed); omit for legacy implicit resolution. All backends except
   TEE-KMS (a permanent VTC non-goal) are supported. Factory:
-  `vtc-service/src/keys/seed_store/mod.rs::create_secret_store`.
+  `vtc-service/src/keys/seed_store/mod.rs::create_secret_store`. The
+  interactive wizard's question (`setup/secrets_prompt.rs`) is built on the
+  host probe and menu `vta setup` uses (`vti_secrets::setup`): never a
+  cleartext backend (the explicit `backend = "plaintext"|"config"` in a
+  `--from` file is the VTC's only way to one — don't add an interactive
+  opt-in), the keyring only where reachable, otherwise an encrypted file.
 - **First administrators**: the install claim writes the first
   `community-admin` (the passkey install `vtc/install/claim/passkey/*/0.1`,
   whose administrator DID is the passkey's own Ed25519 or P-256 `did:key`,

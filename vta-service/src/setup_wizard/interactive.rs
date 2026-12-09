@@ -360,101 +360,48 @@ fn prompt_services(p: &dyn Prompter) -> Result<ServiceSelection, DynErr> {
     }
 }
 
+// The host probe, the backend menu and the `encrypted_file` questions are
+// shared with `vtc setup` (`vti_secrets::setup`), so both wizards offer the
+// same backends, defaults and checks on the same host.
+use vti_secrets::setup::{BackendKind, BackendOption, CompiledBackends, SeedHost, ServiceNames};
+
+/// How the shared secret questions name the VTA.
+const VTA_NAMES: ServiceNames = ServiceNames {
+    service: "VTA",
+    setup_command: "vta setup",
+    noun: "seed",
+    encrypted_file_default: "<data_dir>/seed.enc",
+    recovery: "the mnemonic still recovers it",
+};
+
 /// What this host offers for keeping the master seed, read once before the
 /// backend question so the menu offers only what will work.
 ///
 /// A VTA's store is always encrypted under a key derived from the master seed
 /// (D8, #3084), so a seed kept in the clear is refused by setup's validation
-/// *and* at every boot (SEC-4254). The menu used to offer those backends anyway
-/// — "Config file" was even its first entry on a `config-seed` build — and the
-/// refusal came only after every question had been answered, writing nothing.
-/// The menu is now built from this: a backend the engine or the daemon would
-/// refuse is not offered, and the highlighted default is one that both setup
-/// and an unattended start can use on this host.
-#[derive(Debug, Clone)]
-pub(crate) struct SeedHost {
-    /// [`ALLOW_INSECURE_SEED_BACKEND_ENV`] is `1`: the cleartext backends are
-    /// offered, marked development only, because setup and boot both accept
-    /// them under the same variable.
-    ///
-    /// [`ALLOW_INSECURE_SEED_BACKEND_ENV`]: crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
-    pub insecure_allowed: bool,
-    /// Whether the platform keyring can be reached from here; `Err` says why
-    /// not. Only read on a build with the `keyring` feature.
-    pub keyring: Result<(), String>,
-    /// Linux: even a reachable keyring is the desktop Secret Service, which a
-    /// systemd unit does not have, so it is never the default there.
-    pub keyring_is_session_only: bool,
-    /// A TPM 2.0 resource manager is present and this build can seal to it.
-    pub tpm: bool,
-    /// `$CREDENTIALS_DIRECTORY`, when setup itself runs with systemd
-    /// credentials delivered (e.g. under `systemd-run`).
-    pub credentials_dir: Option<PathBuf>,
-}
-
-impl SeedHost {
-    /// Read the running host.
-    pub(crate) fn detect() -> Self {
-        Self {
-            insecure_allowed: std::env::var(
-                crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV,
-            )
+/// *and* at every boot (SEC-4254) unless
+/// [`ALLOW_INSECURE_SEED_BACKEND_ENV`] is `1`; the cleartext backends are
+/// offered, marked development only, under the same variable.
+///
+/// [`ALLOW_INSECURE_SEED_BACKEND_ENV`]: crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
+fn detect_seed_host() -> SeedHost {
+    SeedHost::detect(
+        std::env::var(crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV)
             .is_ok_and(|v| v == "1"),
-            keyring: detect_keyring(),
-            keyring_is_session_only: cfg!(target_os = "linux"),
-            tpm: detect_tpm(),
-            credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from),
-        }
+    )
+}
+
+/// The backends this build has.
+fn compiled_backends() -> CompiledBackends {
+    CompiledBackends {
+        aws: cfg!(feature = "aws-secrets"),
+        gcp: cfg!(feature = "gcp-secrets"),
+        azure: cfg!(feature = "azure-secrets"),
+        vault: cfg!(feature = "vault-secrets"),
+        k8s: cfg!(feature = "k8s-secrets"),
+        config: cfg!(feature = "config-seed"),
+        keyring: cfg!(feature = "keyring"),
     }
-}
-
-/// The Linux keyring is the D-Bus Secret Service on the *session* bus. A
-/// server reached over SSH, a container and a systemd unit have none, and then
-/// the seed write at the very end of setup is what fails.
-#[cfg(target_os = "linux")]
-fn detect_keyring() -> Result<(), String> {
-    let has_bus_env = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
-    let has_runtime_bus =
-        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
-    if has_bus_env || has_runtime_bus {
-        Ok(())
-    } else {
-        Err(
-            "there is no D-Bus session bus here (DBUS_SESSION_BUS_ADDRESS is unset), so the \
-             Secret Service the Linux keyring uses cannot be reached"
-                .into(),
-        )
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn detect_keyring() -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(all(feature = "tpm", target_os = "linux"))]
-fn detect_tpm() -> bool {
-    Path::new("/dev/tpmrm0").exists()
-}
-
-#[cfg(not(all(feature = "tpm", target_os = "linux")))]
-fn detect_tpm() -> bool {
-    false
-}
-
-const BACKEND_CONFIG_LABEL: &str =
-    "Config file (hex-encoded seed in config.toml; development only)";
-const BACKEND_KEYRING_LABEL: &str = "OS keyring";
-const BACKEND_ENCRYPTED_FILE_LABEL: &str = "Encrypted file (passphrase, systemd-creds or TPM key)";
-const BACKEND_PLAINTEXT_LABEL: &str = "Plaintext file (development only)";
-
-/// One entry of the seed-backend menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BackendOption {
-    label: &'static str,
-    tag: &'static str,
 }
 
 /// The seed-backend menu for `host`, and the index of its default.
@@ -463,55 +410,16 @@ struct BackendOption {
 /// default is one that also starts unattended here. Notes on what was left out,
 /// and why, are returned for the operator.
 fn backend_menu(host: &SeedHost) -> (Vec<BackendOption>, usize, Vec<String>) {
-    let mut options = Vec::new();
-    let mut notes = Vec::new();
-    let mut push = |label, tag| options.push(BackendOption { label, tag });
-
-    #[cfg(feature = "aws-secrets")]
-    push("AWS Secrets Manager", "aws");
-    #[cfg(feature = "gcp-secrets")]
-    push("GCP Secret Manager", "gcp");
-    #[cfg(feature = "azure-secrets")]
-    push("Azure Key Vault", "azure");
-    #[cfg(feature = "vault-secrets")]
-    push("HashiCorp Vault", "vault");
-    #[cfg(feature = "k8s-secrets")]
-    push("Kubernetes Secret", "k8s");
-    #[cfg(feature = "config-seed")]
-    if host.insecure_allowed {
-        push(BACKEND_CONFIG_LABEL, "config");
-    }
-    #[cfg(feature = "keyring")]
-    match &host.keyring {
-        Ok(()) => push(BACKEND_KEYRING_LABEL, "keyring"),
-        Err(why) => notes.push(format!("OS keyring is not offered: {why}.")),
-    }
-    push(BACKEND_ENCRYPTED_FILE_LABEL, "encrypted-file");
-    if host.insecure_allowed {
-        push(BACKEND_PLAINTEXT_LABEL, "plaintext");
-    } else {
-        notes.push(format!(
+    let mut menu = vti_secrets::setup::backend_menu(&compiled_backends(), host);
+    if menu.cleartext_withheld {
+        menu.notes.push(format!(
             "A seed kept in the clear (config.toml or a plaintext file) is not offered: the \
              store is encrypted under a key derived from the seed, so the VTA refuses to set \
              up or start on one. For local development only, set {}=1.",
             crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
         ));
     }
-
-    // The default must start unattended on this host. The keyring does on a
-    // desktop OS; on Linux it is the session's Secret Service, which a system
-    // service does not have, so an encrypted file is the default there.
-    let preferred = if host.keyring.is_ok() && !host.keyring_is_session_only {
-        "keyring"
-    } else {
-        "encrypted-file"
-    };
-    let default = options
-        .iter()
-        .position(|o| o.tag == preferred)
-        .or_else(|| options.iter().position(|o| o.tag == "encrypted-file"))
-        .unwrap_or(0);
-    (options, default, notes)
+    (menu.options, menu.default, menu.notes)
 }
 
 /// Prompt for the seed-store backend, returning the typed [`SecretsBackendInput`]
@@ -538,40 +446,39 @@ async fn configure_secrets(
     } else {
         p.select("Seed storage backend", &labels, default)?
     };
-    let tag = options[choice].tag;
+    let kind = options[choice].kind;
 
     #[cfg(feature = "aws-secrets")]
-    if tag == "aws" {
+    if kind == BackendKind::Aws {
         return prompt_aws_secrets(p).await;
     }
     #[cfg(feature = "gcp-secrets")]
-    if tag == "gcp" {
+    if kind == BackendKind::Gcp {
         return prompt_gcp_secrets(p).await;
     }
     #[cfg(feature = "azure-secrets")]
-    if tag == "azure" {
+    if kind == BackendKind::Azure {
         return prompt_azure_secrets(p);
     }
     #[cfg(feature = "vault-secrets")]
-    if tag == "vault" {
+    if kind == BackendKind::Vault {
         return prompt_vault_secrets(p);
     }
     #[cfg(feature = "k8s-secrets")]
-    if tag == "k8s" {
+    if kind == BackendKind::K8s {
         return prompt_k8s_secrets(p);
     }
     #[cfg(feature = "config-seed")]
-    if tag == "config" {
+    if kind == BackendKind::Config {
         return Ok(SecretsBackendInput::ConfigSeed);
     }
     #[cfg(feature = "keyring")]
-    if tag == "keyring" {
+    if kind == BackendKind::Keyring {
         if host.keyring_is_session_only {
             eprintln!();
             eprintln!(
-                "  \x1b[2mThe Linux keyring is your login session's Secret Service. A VTA run \
-                 as a system service has no session bus and will not start on it; use an \
-                 encrypted file for that.\x1b[0m"
+                "  \x1b[2m{}\x1b[0m",
+                vti_secrets::setup::session_keyring_note(&VTA_NAMES)
             );
         }
         let service = p.text(
@@ -582,10 +489,10 @@ async fn configure_secrets(
         )?;
         return Ok(SecretsBackendInput::Keyring { service });
     }
-    if tag == "encrypted-file" {
+    if kind == BackendKind::EncryptedFile {
         return prompt_encrypted_file_secrets(p, host, config_path);
     }
-    if tag == "plaintext" {
+    if kind == BackendKind::Plaintext {
         eprintln!();
         eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
         eprintln!("║  WARNING: Plaintext storage is NOT secure.               ║");
@@ -596,241 +503,40 @@ async fn configure_secrets(
         return Ok(SecretsBackendInput::Plaintext);
     }
 
-    unreachable!("selected backend tag does not match any compiled feature")
+    unreachable!("selected backend does not match any compiled feature")
 }
 
-const KEK_PASSPHRASE_FILE_LABEL: &str = "Passphrase in a file";
-const KEK_PASSPHRASE_CREDENTIAL_LABEL: &str = "Passphrase in a systemd credential";
-const KEK_SYSTEMD_KEY_LABEL: &str = "32-byte key in a systemd credential (systemd-creds)";
-#[cfg(all(feature = "tpm", target_os = "linux"))]
-const KEK_TPM_LABEL: &str = "Key sealed to this host's TPM 2.0";
-
-/// The `encrypted_file` backend's key-encryption key source and location.
-/// The KEK has to be readable now: setup writes the seed with it. So each
-/// choice is checked as it is made, not when the seed is written at the end.
+/// The `encrypted_file` backend's key-encryption key source and location
+/// (`vti_secrets::setup::prompt_encrypted_file`, each choice checked as it is
+/// made: setup writes the seed with it).
 fn prompt_encrypted_file_secrets(
     p: &dyn Prompter,
     host: &SeedHost,
     config_path: &Path,
 ) -> Result<SecretsBackendInput, DynErr> {
-    use vti_secrets::KekSource;
+    let (path, kek) = vti_secrets::setup::prompt_encrypted_file(p, host, config_path, &VTA_NAMES)?;
+    Ok(SecretsBackendInput::EncryptedFile { path, kek })
+}
 
-    #[allow(unused_mut)]
-    let mut labels = vec![
-        KEK_PASSPHRASE_FILE_LABEL,
-        KEK_PASSPHRASE_CREDENTIAL_LABEL,
-        KEK_SYSTEMD_KEY_LABEL,
-    ];
-    #[cfg(all(feature = "tpm", target_os = "linux"))]
-    if host.tpm {
-        labels.push(KEK_TPM_LABEL);
+/// The shared secret questions ask through the wizard's own prompter.
+impl vti_secrets::setup::SetupPrompter for dyn Prompter + '_ {
+    fn text(
+        &self,
+        prompt: &str,
+        default: Option<&str>,
+        allow_empty: bool,
+        validate: Option<&dyn Fn(&str) -> Result<(), String>>,
+    ) -> Result<String, DynErr> {
+        Prompter::text(self, prompt, default, allow_empty, validate)
     }
-    // A TPM, when there is one, keeps the key off the disk entirely; otherwise
-    // a passphrase file works on any host, unattended.
-    let default = if host.tpm { labels.len() - 1 } else { 0 };
-    let choice = labels[p.select("Key-encryption key source", &labels, default)?];
-    let kek = match choice {
-        KEK_PASSPHRASE_FILE_LABEL => KekSource::Passphrase {
-            file: Some(prompt_passphrase_file(p, config_path)?),
-            credential: None,
-        },
-        KEK_PASSPHRASE_CREDENTIAL_LABEL => KekSource::Passphrase {
-            file: None,
-            credential: Some(prompt_systemd_credential(
-                p,
-                host,
-                "systemd credential name (LoadCredential=/LoadCredentialEncrypted=)",
-            )?),
-        },
-        KEK_SYSTEMD_KEY_LABEL => KekSource::SystemdCreds {
-            credential: prompt_systemd_credential(
-                p,
-                host,
-                "systemd credential name holding the key",
-            )?,
-        },
-        _ => {
-            let pcrs = p.text(
-                "Bind to SHA-256 PCRs (comma-separated, e.g. 7; empty for none)",
-                None,
-                true,
-                Some(&|s: &str| parse_pcr_list(s).map(|_| ())),
-            )?;
-            KekSource::Tpm {
-                pcrs: parse_pcr_list(&pcrs)?,
-                tcti: None,
-            }
-        }
-    };
-    let path = p.text(
-        "Encrypted file path (empty for <data_dir>/seed.enc)",
-        None,
-        true,
-        None,
-    )?;
-    Ok(SecretsBackendInput::EncryptedFile {
-        path: (!path.trim().is_empty()).then(|| PathBuf::from(path.trim())),
-        kek,
-    })
-}
 
-/// A systemd credential must be delivered to setup itself, which seals the
-/// seed with it now. Refused at once — not after the remaining questions —
-/// when it is not.
-fn prompt_systemd_credential(
-    p: &dyn Prompter,
-    host: &SeedHost,
-    prompt: &str,
-) -> Result<String, DynErr> {
-    let Some(dir) = host.credentials_dir.clone() else {
-        return Err(
-            "a systemd credential can only be used when setup runs with it delivered \
-             ($CREDENTIALS_DIRECTORY is not set here), because setup encrypts the seed with it \
-             now. Run setup under the same credential, for example \
-             `systemd-run --pty -p LoadCredentialEncrypted=<name>:<path> vta setup`, or choose \
-             \"Passphrase in a file\"."
-                .into(),
-        );
-    };
-    let name = p.text(
-        prompt,
-        None,
-        false,
-        Some(&|s: &str| {
-            let s = s.trim();
-            if s.is_empty() || s.contains('/') || s == "." || s == ".." {
-                return Err(format!("{s:?} is not a credential name"));
-            }
-            if dir.join(s).is_file() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "no credential {s:?} is delivered in {}",
-                    dir.display()
-                ))
-            }
-        }),
-    )?;
-    Ok(name.trim().to_string())
-}
-
-/// What is at a proposed passphrase-file path.
-#[derive(Debug, PartialEq, Eq)]
-enum PassphraseFile {
-    /// Nothing yet: setup can create it.
-    Missing,
-    /// A usable passphrase file.
-    Usable,
-}
-
-/// Check a passphrase file the VTA will read at every start. Refused: a
-/// directory, an empty file, and (on Unix) one readable by anyone but its
-/// owner — whoever can read it decrypts the seed.
-fn check_passphrase_file(path: &Path) -> Result<PassphraseFile, String> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PassphraseFile::Missing),
-        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
-    };
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+    fn confirm(&self, prompt: &str, default: bool) -> Result<bool, DynErr> {
+        Prompter::confirm(self, prompt, default)
     }
-    if meta.len() == 0 {
-        return Err(format!("{} is empty", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} is readable by others (mode {mode:o}); run `chmod 600 {}`",
-                path.display(),
-                path.display()
-            ));
-        }
-    }
-    std::fs::File::open(path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
-    Ok(PassphraseFile::Usable)
-}
 
-/// Where a passphrase file goes by default: beside `config.toml`, so it is
-/// not inside the data directory (and so not in a copy of it), as an absolute
-/// path — the VTA may start from another working directory.
-fn default_passphrase_path(config_path: &Path) -> PathBuf {
-    let dir = config_path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::path::absolute(dir.join("seed.passphrase")).unwrap_or_else(|_| dir.join("seed.passphrase"))
-}
-
-/// Create a passphrase file holding 256 bits from the OS CSPRNG, owner-only
-/// (0600) from the moment it exists, refusing to replace anything.
-fn create_passphrase_file(path: &Path) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("{} could not be created: {e}", dir.display()))?;
+    fn select(&self, prompt: &str, items: &[&str], default: usize) -> Result<usize, DynErr> {
+        Prompter::select(self, prompt, items, default)
     }
-    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
-    rand::fill(&mut bytes[..]);
-    let mut contents = zeroize::Zeroizing::new(hex::encode(&bytes[..]));
-    contents.push('\n');
-    vti_common::secure_file::write_secret_file(path, contents.as_bytes())
-        .map_err(|e| format!("{} could not be written: {e}", path.display()))
-}
-
-/// Ask where the passphrase file is, check it now, and offer to create it.
-fn prompt_passphrase_file(p: &dyn Prompter, config_path: &Path) -> Result<PathBuf, DynErr> {
-    let default = default_passphrase_path(config_path);
-    let entered = p.text(
-        "Passphrase file (readable by the VTA user only; never put the passphrase in config)",
-        Some(&default.to_string_lossy()),
-        false,
-        Some(&|s: &str| check_passphrase_file(Path::new(s.trim())).map(|_| ())),
-    )?;
-    let entered = PathBuf::from(entered.trim());
-    let path = std::path::absolute(&entered).unwrap_or(entered);
-    match check_passphrase_file(&path)? {
-        PassphraseFile::Usable => Ok(path),
-        PassphraseFile::Missing => {
-            if !p.confirm(
-                &format!(
-                    "{} does not exist. Create it with a random passphrase (mode 0600)?",
-                    path.display()
-                ),
-                true,
-            )? {
-                return Err(format!(
-                    "the passphrase file must exist before setup encrypts the seed with it. \
-                     Create it readable by the VTA user only, for example \
-                     `(umask 077; head -c 32 /dev/urandom | base64 > {})`, and run setup again",
-                    path.display()
-                )
-                .into());
-            }
-            create_passphrase_file(&path)?;
-            eprintln!();
-            eprintln!(
-                "  \x1b[2mCreated {}. Keep a copy apart from the data directory: without it the \
-                 seed cannot be decrypted (the mnemonic still recovers it).\x1b[0m",
-                path.display()
-            );
-            Ok(path)
-        }
-    }
-}
-
-#[cfg_attr(not(all(feature = "tpm", target_os = "linux")), allow(dead_code))]
-fn parse_pcr_list(s: &str) -> Result<Vec<u8>, String> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| match t.parse::<u8>() {
-            Ok(n) if n <= 23 => Ok(n),
-            _ => Err(format!("'{t}' is not a PCR index (0-23)")),
-        })
-        .collect()
 }
 
 #[cfg(feature = "aws-secrets")]
@@ -1713,7 +1419,7 @@ pub async fn run_setup_wizard(config_path: Option<PathBuf>) -> Result<(), DynErr
     require_terminal(std::io::IsTerminal::is_terminal(&std::io::stdin()))?;
     eprintln!("Welcome to the VTA setup wizard.\n");
     let prompter = DialoguerPrompter;
-    let Some(inputs) = gather_inputs(&prompter, config_path, &SeedHost::detect()).await? else {
+    let Some(inputs) = gather_inputs(&prompter, config_path, &detect_seed_host()).await? else {
         return Ok(());
     };
     apply_inputs(
@@ -1746,6 +1452,12 @@ fn require_terminal(stdin_is_terminal: bool) -> Result<(), DynErr> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    #[cfg(feature = "config-seed")]
+    use vti_secrets::setup::BACKEND_CONFIG_LABEL;
+    use vti_secrets::setup::{
+        BACKEND_KEYRING_LABEL, BACKEND_PLAINTEXT_LABEL, KEK_SYSTEMD_KEY_LABEL, PassphraseFile,
+        check_passphrase_file,
+    };
 
     /// #2593: without a terminal the wizard refuses before its first prompt
     /// and names `vta setup --from`.
@@ -1909,16 +1621,15 @@ mod tests {
     fn the_menu_never_offers_a_cleartext_seed_by_default() {
         for host in [test_host(), plain_linux_vps()] {
             let (options, default, notes) = backend_menu(&host);
-            let tags: Vec<_> = options.iter().map(|o| o.tag).collect();
-            assert!(!tags.contains(&"plaintext"), "{tags:?}");
-            assert!(!tags.contains(&"config"), "{tags:?}");
+            let kinds: Vec<_> = options.iter().map(|o| o.kind).collect();
+            assert!(kinds.iter().all(|k| !k.is_cleartext()), "{kinds:?}");
             assert!(
                 notes
                     .iter()
                     .any(|n| n.contains(crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV)),
                 "the operator is told why: {notes:?}"
             );
-            assert!(!matches!(options[default].tag, "plaintext" | "config"));
+            assert!(!options[default].kind.is_cleartext());
         }
     }
 
@@ -1933,7 +1644,7 @@ mod tests {
         #[cfg(feature = "config-seed")]
         assert!(labels(&options).contains(&BACKEND_CONFIG_LABEL));
         // Never the default, even then.
-        assert!(!matches!(options[default].tag, "plaintext" | "config"));
+        assert!(!options[default].kind.is_cleartext());
     }
 
     /// The reported failure: on a plain Linux VPS the default must be one that
@@ -1941,7 +1652,7 @@ mod tests {
     #[test]
     fn a_plain_linux_vps_defaults_to_an_encrypted_file() {
         let (options, default, notes) = backend_menu(&plain_linux_vps());
-        assert_eq!(options[default].tag, "encrypted-file");
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
         assert!(!labels(&options).contains(&BACKEND_KEYRING_LABEL));
         #[cfg(feature = "keyring")]
         assert!(
@@ -1963,65 +1674,14 @@ mod tests {
         let (options, default, _) = backend_menu(&host);
         #[cfg(feature = "keyring")]
         assert!(labels(&options).contains(&BACKEND_KEYRING_LABEL));
-        assert_eq!(options[default].tag, "encrypted-file");
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
     }
 
     #[cfg(feature = "keyring")]
     #[test]
     fn a_desktop_keyring_is_the_default_where_it_starts_unattended() {
         let (options, default, _) = backend_menu(&test_host());
-        assert_eq!(options[default].tag, "keyring");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn passphrase_files_are_checked_before_the_seed_is_written() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("pass");
-        assert_eq!(check_passphrase_file(&path), Ok(PassphraseFile::Missing));
-
-        std::fs::write(&path, "").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(check_passphrase_file(&path).unwrap_err().contains("empty"));
-
-        std::fs::write(&path, "correct horse").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let err = check_passphrase_file(&path).unwrap_err();
-        assert!(err.contains("chmod 600"), "{err}");
-
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(check_passphrase_file(&path), Ok(PassphraseFile::Usable));
-
-        assert!(check_passphrase_file(dir.path()).is_err(), "a directory");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_created_passphrase_file_is_owner_only_random_and_never_replaces_one() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested/seed.passphrase");
-        create_passphrase_file(&path).unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(contents.trim().len(), 64, "256 bits, hex");
-        assert_eq!(check_passphrase_file(&path), Ok(PassphraseFile::Usable));
-
-        assert!(create_passphrase_file(&path).is_err(), "never overwritten");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-
-        let other = dir.path().join("other");
-        create_passphrase_file(&other).unwrap();
-        assert_ne!(std::fs::read_to_string(&other).unwrap(), contents);
-    }
-
-    #[test]
-    fn the_default_passphrase_file_sits_beside_the_config_as_an_absolute_path() {
-        let p = default_passphrase_path(Path::new("/etc/vta/config.toml"));
-        assert_eq!(p, PathBuf::from("/etc/vta/seed.passphrase"));
-        assert!(default_passphrase_path(Path::new("config.toml")).is_absolute());
+        assert_eq!(options[default].kind, BackendKind::Keyring);
     }
 
     /// A systemd credential setup cannot read is refused when chosen, not
@@ -2049,7 +1709,7 @@ mod tests {
         let passphrase = dir.path().join("seed.passphrase");
         let host = plain_linux_vps();
         let (options, default, _) = backend_menu(&host);
-        assert_eq!(options[default].tag, "encrypted-file");
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
 
         let mut answers = vec![
             text(config_path.to_str().unwrap()),
