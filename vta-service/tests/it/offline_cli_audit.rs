@@ -269,8 +269,8 @@ async fn key_record_count(dir: &Path) -> usize {
         .len()
 }
 
-/// VTI-CLT-001 / VTI-CLT-002 on the offline path: `vta contexts reprovision`
-/// without `--admin-key` mints the admin key in the command, not in the
+/// VTI-CLT-001 / VTI-CLT-002 on the offline path: `vta contexts reprovision
+/// --mint-admin-key` mints the admin key in the command, not in the
 /// keystore. No key record is written and no secret export is audited; the
 /// only write is the admin entry for the minted `did:key`, scoped to the
 /// context, and the private key leaves only inside the sealed bundle, which
@@ -307,6 +307,7 @@ async fn vti_clt_002_offline_reprovision_mints_the_new_admin_key_locally() {
             request_path.to_str().unwrap(),
             "--out",
             bundle_path.to_str().unwrap(),
+            "--mint-admin-key",
         ],
     );
     assert!(ok, "contexts reprovision failed: {out}");
@@ -378,5 +379,158 @@ async fn vti_clt_002_offline_reprovision_mints_the_new_admin_key_locally() {
     );
     drop(acl);
     drop(store);
+    assert_chain_verifies(dir.path()).await;
+}
+
+/// A bootstrap request written where `vta --recipient` reads it.
+fn offline_request(
+    dir: &Path,
+    name: &str,
+) -> (
+    vta_cli_common::sealed_consumer::CreatedRequest,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let consumer_dir = dir.join(format!("consumer-{name}"));
+    let request = vta_cli_common::sealed_consumer::create_bootstrap_request(&consumer_dir, None)
+        .expect("bootstrap request");
+    let request_path = dir.join(format!("request-{name}.json"));
+    std::fs::write(
+        &request_path,
+        serde_json::to_string(&request.request).expect("request json"),
+    )
+    .expect("write request");
+    (request, request_path, consumer_dir)
+}
+
+async fn offline_acl_entry(dir: &Path, did: &str) -> Option<vta_service::acl::AclEntry> {
+    let store = Store::open(&StoreConfig {
+        data_dir: dir.join("data"),
+    })
+    .expect("open store")
+    .with_layouts(vta_service::keyspaces::layouts::LAYOUTS);
+    let acl = store
+        .keyspace(vta_keyspaces::ACL)
+        .expect("acl ks")
+        .with_encryption(storage_key());
+    vta_service::acl::get_acl_entry(&acl, did)
+        .await
+        .expect("read acl")
+}
+
+/// VTI-CLT-001/002, VTI-CLT-014, VTI-ACL-054 offline: by default the
+/// recipient's request key is enrolled, provisionally and as a hand-off, and
+/// the bundle is a `ContextAdminGrant` with no admin private key in it.
+#[tokio::test]
+async fn vti_clt_014_offline_default_reprovision_enrols_the_recipient_key() {
+    use vta_cli_common::sealed_consumer::open_armored_bundle;
+    use vta_sdk::sealed_transfer::SealedPayloadV1;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path());
+    let (ok, out) = vta(&config, &["contexts", "create", "--id", "app"]);
+    assert!(ok, "contexts create failed: {out}");
+    let keys_before = key_record_count(dir.path()).await;
+    let (request, request_path, consumer_dir) = offline_request(dir.path(), "a");
+    let client_did = request.request.client_did.clone();
+    let bundle_path = dir.path().join("bundle.armor");
+
+    let (ok, out) = vta(
+        &config,
+        &[
+            "contexts",
+            "reprovision",
+            "--id",
+            "app",
+            "--recipient",
+            request_path.to_str().unwrap(),
+            "--out",
+            bundle_path.to_str().unwrap(),
+            "--admin-expires",
+            "2h",
+        ],
+    );
+    assert!(ok, "contexts reprovision failed: {out}");
+    assert!(
+        out.contains("VTI-CLT-015"),
+        "the operator is told to confirm: {out}"
+    );
+    assert_eq!(key_record_count(dir.path()).await, keys_before);
+
+    let entry = offline_acl_entry(dir.path(), &client_did)
+        .await
+        .expect("the request key is enrolled");
+    assert_eq!(entry.role, vta_service::acl::Role::Admin);
+    assert_eq!(entry.allowed_contexts, vec!["app".to_string()]);
+    assert!(entry.handoff.is_some(), "a hand-off (VTI-ACL-054)");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = entry.expires_at.expect("provisional (VTI-CLT-014)");
+    assert!(expires > now + 7000 && expires <= now + 7205, "{expires}");
+
+    let armored = std::fs::read_to_string(&bundle_path).expect("bundle");
+    let digest = vta_sdk::sealed_transfer::bundle_digest(
+        &vta_sdk::sealed_transfer::armor::decode(&armored).expect("armor")[0],
+    );
+    let opened =
+        open_armored_bundle(&bundle_path, &consumer_dir, Some(&digest), false).expect("open");
+    let payload = serde_json::to_string(&opened.payload).unwrap();
+    assert!(!payload.contains("privateKeyMultibase"), "{payload}");
+    let SealedPayloadV1::ContextAdminGrant(grant) = opened.payload else {
+        panic!("a context admin grant");
+    };
+    assert_eq!(grant.admin_did, client_did);
+    assert_eq!(grant.expires_at, expires);
+
+    let rows = audit_rows(dir.path()).await;
+    assert!(
+        rows.iter()
+            .any(|r| r.0 == "acl.create" && r.2 == client_did && r.3 == "success"),
+        "{rows:?}"
+    );
+    assert_chain_verifies(dir.path()).await;
+}
+
+/// Offline `--revoke-previous`: the entry an earlier reprovision of this
+/// context created is deleted, audited as `acl.delete`; the new one stays.
+#[tokio::test]
+async fn offline_reprovision_revokes_the_previous_reprovision_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = write_config(dir.path());
+    let (ok, out) = vta(&config, &["contexts", "create", "--id", "app"]);
+    assert!(ok, "contexts create failed: {out}");
+
+    let mut dids = Vec::new();
+    for (name, extra) in [("a", None), ("b", Some("--revoke-previous"))] {
+        let (request, request_path, _) = offline_request(dir.path(), name);
+        let bundle_path = dir.path().join(format!("bundle-{name}.armor"));
+        let mut args = vec![
+            "contexts",
+            "reprovision",
+            "--id",
+            "app",
+            "--recipient",
+            request_path.to_str().unwrap(),
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let (ok, out) = vta(&config, &args);
+        assert!(ok, "contexts reprovision {name} failed: {out}");
+        dids.push(request.request.client_did.clone());
+    }
+
+    assert!(
+        offline_acl_entry(dir.path(), &dids[0]).await.is_none(),
+        "the earlier reprovision's entry is revoked"
+    );
+    assert!(offline_acl_entry(dir.path(), &dids[1]).await.is_some());
+    let rows = audit_rows(dir.path()).await;
+    assert!(
+        rows.iter().any(|r| r.0 == "acl.delete" && r.2 == dids[0]),
+        "{rows:?}"
+    );
     assert_chain_verifies(dir.path()).await;
 }

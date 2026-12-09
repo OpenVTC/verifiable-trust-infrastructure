@@ -15,7 +15,6 @@
 //! image (`--expect-pcr0`), not a digest.
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 use vta_sdk::sealed_transfer::SealedPayloadV1;
@@ -205,6 +204,31 @@ pub async fn run_open(
                 );
             }
         }
+        SealedPayloadV1::ContextAdminGrant(g) => {
+            println!("Payload: ContextAdminGrant");
+            println!("  Context:   {} ({})", g.context_id, g.context_name);
+            println!("  Admin DID: {} (this request's own key)", g.admin_did);
+            println!("  VTA DID:   {}", g.vta_did);
+            if let Some(ref u) = g.vta_url {
+                println!("  VTA URL:   {u}");
+            }
+            if let Some(ref d) = g.did {
+                println!("  DID:       {} ({} secrets)", d.id, d.secrets.len());
+            }
+            println!(
+                "  Provisional until {}.",
+                vta_cli_common::duration::format_local_time(g.expires_at)
+            );
+            if out.is_none() {
+                println!();
+                println!(
+                    "Nothing was written. This bundle carries no admin private key: it enrols \
+                     this request's key provisionally. Re-open with --out <path> before it \
+                     lapses to sign in, roll the entry over to a long-term key minted here, and \
+                     write that key's credential."
+                );
+            }
+        }
         SealedPayloadV1::DidSecrets(s) => {
             println!("Payload: DidSecrets");
             println!("  DID:     {}", s.did);
@@ -350,7 +374,39 @@ pub async fn run_open(
         }
     }
 
-    if let Some(path) = out {
+    if let (Some(path), SealedPayloadV1::ContextAdminGrant(_)) = (&out, &opened.payload) {
+        // No credential travelled: the request key is the provisional admin,
+        // and taking it up rolls that entry over to a key minted here
+        // (VTI-CLT-017). Anchored first, like any install. The seed is
+        // removed only once the long-term key is confirmed (VTI-CLT-034); on
+        // an error it is kept so the same command resumes (VTI-CLT-035).
+        let verified = vta_cli_common::sealed_consumer::verify_context_admin_grant(
+            opened,
+            expect_digest.as_deref(),
+            expect_vta_did.as_deref(),
+            &secret,
+        )?;
+        println!();
+        println!(
+            "Taking up the grant of context '{}'...",
+            verified.grant.context_id
+        );
+        let did =
+            vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, path).await?;
+        vta_cli_common::sealed_consumer::consume_request_secret(&secret);
+        println!(
+            "Admin of context '{}' is now {did}. Its credential is in {} (0600); the request \
+             key's provisional entry is gone.",
+            verified.grant.context_id,
+            path.display()
+        );
+        if verified.grant.did.is_some() {
+            println!(
+                "The context DID's secrets in the bundle were not written; open it without --out \
+                 to see them listed, as for a ContextProvision bundle."
+            );
+        }
+    } else if let Some(path) = out {
         // Writing the credential out installs it for a file-based consumer, so
         // the bundle must be anchored first: the out-of-band digest, or a
         // signature by `--expect-vta-did` (see `verify_admin_bundle`). This
@@ -362,7 +418,7 @@ pub async fn run_open(
             expect_digest.as_deref(),
             expect_vta_did.as_deref(),
         )?;
-        write_credential_bundle(&path, &bundle)?;
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &bundle)?;
         vta_cli_common::sealed_consumer::consume_request_secret(&secret);
         println!();
         println!("Credential written to {} (0600).", path.display());
@@ -374,42 +430,6 @@ pub async fn run_open(
         );
     }
 
-    Ok(())
-}
-
-/// Serialize a [`CredentialBundle`] to `path`, owner-readable only.
-///
-/// Field names come from the type's serde renames (`privateKeyMultibase`,
-/// `vtaDid`, `vtaUrl`), so the output is exactly the shape file-based
-/// consumers expect — e.g. the trust registry's `TR_VTA_CREDENTIAL`.
-fn write_credential_bundle(
-    path: &std::path::Path,
-    bundle: &vta_sdk::credentials::CredentialBundle,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let json = serde_json::to_vec_pretty(bundle)?;
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    // Open at 0600 so the private key is never briefly world-readable
-    // between create and chmod — same rationale as `write_secret` in
-    // vta-cli-common's sealed_consumer.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(&json)?;
-    file.write_all(b"\n")?;
-    drop(file);
-
-    if let Err(e) = vta_cli_common::secure_file::restrict_file_to_owner(path) {
-        eprintln!(
-            "warning: could not restrict {} to owner ({e}) — the private key may be \
-             readable by other local users",
-            path.display()
-        );
-    }
     Ok(())
 }
 
@@ -1810,7 +1830,7 @@ mod tests {
     #[test]
     fn written_credential_uses_wire_field_names() {
         let path = scratch_path("fields");
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["did"], "did:key:z6MkTest");
@@ -1829,7 +1849,7 @@ mod tests {
         let path = scratch_path("nourl");
         let mut bundle = sample_bundle();
         bundle.vta_url = None;
-        super::write_credential_bundle(&path, &bundle).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &bundle).unwrap();
 
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(v.get("vtaUrl").is_none());
@@ -1843,7 +1863,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = scratch_path("perms");
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(
@@ -1862,7 +1882,7 @@ mod tests {
     fn written_credential_truncates_existing_file() {
         let path = scratch_path("truncate");
         std::fs::write(&path, vec![b'x'; 4096]).unwrap();
-        super::write_credential_bundle(&path, &sample_bundle()).unwrap();
+        vta_cli_common::sealed_consumer::write_credential_file(&path, &sample_bundle()).unwrap();
 
         // Parses cleanly => no leftover bytes from the longer previous file.
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

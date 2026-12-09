@@ -145,21 +145,37 @@ pub(crate) async fn run(
         ContextCommands::Reprovision {
             id,
             admin_key,
+            mint_admin_key,
             admin_label,
+            admin_expires,
+            revoke_previous,
+            keep_previous,
             recipient,
             recipient_did,
             recipient_nonce,
-        } => match resolve_recipient(
-            recipient.as_deref(),
-            recipient_did.as_deref(),
-            recipient_nonce.as_deref(),
-        ) {
-            Ok(recipient) => {
-                contexts::cmd_context_reprovision(client, &id, admin_key, admin_label, recipient)
-                    .await
+        } => {
+            let opts = match contexts::ReprovisionOptions::from_flags(
+                admin_key,
+                mint_admin_key,
+                admin_label,
+                admin_expires.as_deref(),
+                revoke_previous,
+                keep_previous,
+            ) {
+                Ok(o) => o,
+                Err(e) => return Err(e),
+            };
+            match resolve_recipient(
+                recipient.as_deref(),
+                recipient_did.as_deref(),
+                recipient_nonce.as_deref(),
+            ) {
+                Ok(recipient) => {
+                    contexts::cmd_context_reprovision(client, &id, opts, recipient).await
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
     }
 }
 

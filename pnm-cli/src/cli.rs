@@ -3421,6 +3421,13 @@ pub(crate) enum BootstrapCommands {
     /// the admin `CredentialBundle` as JSON for services that read one
     /// from a file (e.g. the trust registry's `TR_VTA_CREDENTIAL`).
     ///
+    /// A `ContextAdminGrant` (what `contexts reprovision` makes by
+    /// default) carries no private key: it enrols this request's own key
+    /// provisionally. `--out` takes it up — signs in to the VTA with the
+    /// request key, rolls the entry over to a long-term key minted here
+    /// (VTI-CLT-017) and writes that key's credential. Run it before the
+    /// grant lapses; an interrupted run resumes when run again.
+    ///
     /// Only a successful `--out` write consumes the single-use bootstrap
     /// secret. Inspecting keeps it, so the bundle can still be installed.
     Open {
@@ -3428,8 +3435,9 @@ pub(crate) enum BootstrapCommands {
         #[arg(long)]
         bundle: std::path::PathBuf,
         /// Write the extracted admin credential to this path as JSON
-        /// (created 0600). Only valid for `AdminCredential` and
-        /// `ContextProvision` payloads. The bundle must be anchored: by
+        /// (created 0600). Only valid for `AdminCredential`,
+        /// `ContextProvision` and `ContextAdminGrant` payloads (the last
+        /// writes the long-term key it takes the grant up with). The bundle must be anchored: by
         /// `--expect-digest`, or by a signature from `--expect-vta-did`.
         /// When `--expect-vta-did` is given, the credential must be for
         /// that VTA.
@@ -5232,31 +5240,65 @@ pub(crate) enum ContextCommands {
     },
     /// Regenerate a provision bundle for an existing context.
     ///
+    /// By default the recipient's own request key (the `did:key` in their
+    /// `pnm bootstrap request`) becomes the context's admin, and the bundle
+    /// carries **no admin private key** (VTI-CLT-001/002). Its entry is
+    /// provisional — it lapses after `--admin-expires` (24h) — and marked as a
+    /// one-time hand-off: `pnm bootstrap open --out` on the recipient's side
+    /// signs in with the request key and rolls the entry over to a long-term
+    /// key minted there (VTI-CLT-017, VTI-ACL-054). Confirm the recipient's
+    /// `did:key` with them out of band (VTI-CLT-015).
+    ///
+    /// Other ways, for consumers that can only install a credential file:
+    /// `--mint-admin-key` mints a key here and seals its private half into
+    /// the bundle; `--admin-key [<id>]` exports a VTA-held key into it (no
+    /// id: pick from the context's existing admin credential keys). A DID's
+    /// verification-method key is never offered, and `--admin-key` naming
+    /// one is refused (VTI-KEY-021).
+    ///
     /// The DID's operational keys (signing, KA, any pre-rotation) are
-    /// auto-included in the bundle. `--admin-key` separately picks which
-    /// existing VTA-stored Ed25519 key's seed backs the admin credential
-    /// — the `did:key` the mediator operator uses to authenticate back
-    /// to the VTA for ACL-gated operations. Omit to interactively select
-    /// from the context's existing admin credential keys (keys whose
-    /// `did:key` already holds an admin entry for this context only) or
-    /// create a new one. A DID's verification-method key is never offered,
-    /// and `--admin-key` naming one is refused (VTI-KEY-021).
+    /// included either way. Earlier reprovisions' admin entries for this
+    /// context (labelled `admin-reprovision`, acting in this context only)
+    /// can be revoked once the new bundle is out: asked on a terminal
+    /// (default yes), kept otherwise unless `--revoke-previous`. Your own
+    /// entry is never revoked.
     Reprovision {
         /// Context ID to reprovision
         #[arg(long)]
         id: String,
-        /// Key ID of an existing VTA-stored Ed25519 key whose seed backs
-        /// the exported admin credential. Kept as `--key` for backward
-        /// compatibility.
-        #[arg(long = "admin-key", alias = "key")]
+        /// Export an existing VTA-stored Ed25519 key into the bundle as the
+        /// admin credential, instead of enrolling the recipient's own key.
+        /// With no value, pick from the context's existing admin credential
+        /// keys. Kept as `--key` for backward compatibility.
+        #[arg(
+            long = "admin-key",
+            alias = "key",
+            num_args = 0..=1,
+            default_missing_value = "",
+            conflicts_with = "mint_admin_key"
+        )]
         admin_key: Option<String>,
-        /// Label of the admin ACL entry for a newly created admin key (used
-        /// when no `--admin-key` is provided and the interactive prompt
-        /// selects "create new"). A new admin key is minted by pnm, not by
-        /// the VTA; only its `did:key` is registered. Defaults to
-        /// `admin-reprovision`.
+        /// Mint a new admin key here and seal its private half into the
+        /// bundle, instead of enrolling the recipient's own key. The VTA
+        /// never holds it; only its `did:key` is registered, permanently.
+        #[arg(long)]
+        mint_admin_key: bool,
+        /// Added to the `admin-reprovision` label of the admin ACL entry
+        /// this creates (`admin-reprovision: <label>`).
         #[arg(long)]
         admin_label: Option<String>,
+        /// How long the recipient's provisional entry lasts unless they take
+        /// it up (default 24h). E.g. `2h`, `3d`. Only for the default.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        admin_expires: Option<String>,
+        /// Revoke earlier reprovisions' admin entries for this context once
+        /// the new bundle is out, without asking.
+        #[arg(long, conflicts_with = "keep_previous")]
+        revoke_previous: bool,
+        /// Keep earlier reprovisions' admin entries for this context, without
+        /// asking (the default with no terminal).
+        #[arg(long)]
+        keep_previous: bool,
         /// Path to a BootstrapRequest JSON file produced by `pnm bootstrap request`.
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
         recipient: Option<std::path::PathBuf>,

@@ -58,7 +58,11 @@ unseal dance entirely:
 1. `vta setup --from vta-setup.toml` with `admin_did` **omitted**
    → unsealed, ACL empty.
 2. Provision the mediator: `mediator-setup` Phase 1 →
-   `vta contexts reprovision …` → `mediator-setup` Phase 2.
+   `vta contexts reprovision --mint-admin-key …` → `mediator-setup` Phase 2.
+   (The mediator installs a credential file, and the VTA is not running
+   yet, so the default — the recipient's own key, taken up by signing in
+   — does not fit here; see
+   [provision-integration](provision-integration.md#where-the-admin-identity-comes-from).)
 3. Provision the did-hosting-daemon: `did-hosting-daemon setup-offline-prepare` →
    `vta contexts create webvh …` →
    `vta bootstrap provision-integration …` →

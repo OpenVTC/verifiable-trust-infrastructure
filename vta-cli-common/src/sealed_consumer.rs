@@ -525,6 +525,13 @@ pub fn extract_admin_credential(
              CredentialBundle"
                 .into(),
         ),
+        SealedPayloadV1::ContextAdminGrant(g) => Err(format!(
+            "this bundle carries no private key: it enrols this request's own key ({}) as an \
+             admin of context '{}'. Take it up with the personal network manager's \
+             `bootstrap open --bundle <file> --expect-digest <hex> --out <credential.json>`",
+            g.admin_did, g.context_id
+        )
+        .into()),
         // `SealedPayloadV1` is `#[non_exhaustive]`: only the two variants above
         // carry an admin credential.
         _ => Err("this sealed payload is not an admin credential bundle".into()),
@@ -648,6 +655,27 @@ pub fn verify_admin_bundle(
     expect_digest: Option<&str>,
     expected_vta_did: Option<&str>,
 ) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+    check_anchor(&opened, expect_digest, expected_vta_did)?;
+    let credential = extract_admin_credential(opened.payload)?;
+    if let Some(expected) = expected_vta_did
+        && credential.vta_did != expected
+    {
+        return Err(format!(
+            "the credential is for VTA {}, not the expected {expected}; refusing to install it",
+            credential.vta_did
+        )
+        .into());
+    }
+    Ok(credential)
+}
+
+/// The anchor rules of [`verify_admin_bundle`], whatever the payload: the
+/// out-of-band digest, or a signature by `expected_vta_did`.
+fn check_anchor(
+    opened: &OpenedArmored,
+    expect_digest: Option<&str>,
+    expected_vta_did: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(expected) = expect_digest
         && expected != opened.digest
     {
@@ -721,17 +749,224 @@ pub fn verify_admin_bundle(
         }
     }
 
-    let credential = extract_admin_credential(opened.payload)?;
+    Ok(())
+}
+
+/// A [`ContextAdminGrantBundle`](vta_sdk::context_provision::ContextAdminGrantBundle)
+/// that is anchored to its producer and names **this** request's key as the
+/// admin, with that key — the only way into [`take_up_context_admin_grant`].
+pub struct VerifiedContextAdminGrant {
+    /// The grant.
+    pub grant: vta_sdk::context_provision::ContextAdminGrantBundle,
+    /// The request key, as a credential for the provisional entry.
+    request_credential: CredentialBundle,
+}
+
+/// Written by hand so the request key never reaches a log.
+impl std::fmt::Debug for VerifiedContextAdminGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedContextAdminGrant")
+            .field("grant", &self.grant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Check that an opened bundle is a context admin grant, anchored as
+/// [`verify_admin_bundle`] requires, for the key stored at `request_secret`.
+///
+/// The grant names the DID the producer enrolled. That must be the `did:key`
+/// of this request's own seed: the grant is taken up by signing in with that
+/// key, and a bundle naming any other DID was not made for this request.
+pub fn verify_context_admin_grant(
+    opened: OpenedArmored,
+    expect_digest: Option<&str>,
+    expected_vta_did: Option<&str>,
+    request_secret: &Path,
+) -> Result<VerifiedContextAdminGrant, Box<dyn std::error::Error>> {
+    check_anchor(&opened, expect_digest, expected_vta_did)?;
+    let SealedPayloadV1::ContextAdminGrant(grant) = opened.payload else {
+        return Err("this sealed payload is not a context admin grant".into());
+    };
+    let grant = *grant;
     if let Some(expected) = expected_vta_did
-        && credential.vta_did != expected
+        && grant.vta_did != expected
     {
         return Err(format!(
-            "the credential is for VTA {}, not the expected {expected}; refusing to install it",
-            credential.vta_did
+            "the grant is for VTA {}, not the expected {expected}; refusing it",
+            grant.vta_did
         )
         .into());
     }
-    Ok(credential)
+    let seed = zeroize::Zeroizing::new(read_secret(request_secret)?);
+    let seed_multibase =
+        zeroize::Zeroizing::new(multibase::encode(multibase::Base::Base58Btc, *seed));
+    let (request_credential, request_did) = CredentialBundle::from_ed25519_seed_multibase(
+        &seed_multibase,
+        &grant.vta_did,
+        grant.vta_url.as_deref(),
+    )
+    .map_err(|e| format!("decode the request seed: {e}"))?;
+    if request_did != grant.admin_did {
+        return Err(format!(
+            "the grant enrols {}, not this request's key {request_did}: it was not made for \
+             this request, so nothing was written",
+            grant.admin_did
+        )
+        .into());
+    }
+    Ok(VerifiedContextAdminGrant {
+        grant,
+        request_credential,
+    })
+}
+
+/// Take a context admin grant up: sign in as the request key the producer
+/// enrolled, and roll its provisional, hand-off-marked entry over to a
+/// long-term key minted here (VTI-CLT-017, VTI-CLT-022, VTI-ACL-054 – 057),
+/// writing that key's credential to `out`. Returns the long-term DID.
+///
+/// The same order as `pnm bootstrap connect`'s hand-over:
+///
+/// 1. **Stage** the long-term key in `out` before anything is committed, so
+///    it is durable at the commit (VTI-CLT-033). A credential already there
+///    for the same VTA and another DID is reused: it may be the one a commit
+///    whose answer was lost already enrolled.
+/// 2. **Commit**, signed in as the request key: `acl/grant` exercising the
+///    hand-off. Not `acl/swap-key`, which keeps the provisional expiry
+///    exactly (VTI-CLT-029); the rollover bounds the successor by the
+///    granter instead. The label is kept, so a later reprovision finds it.
+/// 3. **Confirm** by signing in as the long-term key, whatever the commit
+///    answered.
+///
+/// The caller removes the request seed once this returns `Ok`
+/// (VTI-CLT-034); on an error it is kept, so the same command resumes while
+/// the provisional entry lives (VTI-CLT-035).
+pub async fn take_up_context_admin_grant(
+    verified: &VerifiedContextAdminGrant,
+    out: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let grant = &verified.grant;
+    let base_url = grant.vta_url.as_deref().ok_or_else(|| {
+        format!(
+            "the grant names no URL for {}, so there is nowhere to sign in and take it up. The \
+             VTA's public URL must be configured where the bundle was made; ask its operator to \
+             set it and reprovision",
+            grant.vta_did
+        )
+    })?;
+
+    // 1. Stage the long-term key.
+    let staged = fs::read(out)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CredentialBundle>(&b).ok())
+        .filter(|c| c.vta_did == grant.vta_did && c.did != grant.admin_did);
+    let successor = match staged {
+        Some(c) => c,
+        None => {
+            let (c, _) = crate::local_keygen::generate_admin_did_key(
+                grant.vta_did.clone(),
+                grant.vta_url.clone(),
+            );
+            write_credential_file(out, &c)?;
+            c
+        }
+    };
+
+    // 2. Commit, as the request key.
+    let request = &verified.request_credential;
+    let committed = async {
+        let token = vta_sdk::session::challenge_response(
+            base_url,
+            &request.did,
+            &request.private_key_multibase,
+            &grant.vta_did,
+        )
+        .await?;
+        let client = vta_sdk::client::VtaClient::authenticated(
+            base_url,
+            vta_sdk::client::ClientIdentity {
+                client_did: request.did.clone(),
+                private_key_multibase: request.private_key_multibase.clone(),
+                vta_did: grant.vta_did.clone(),
+                verification_method: None,
+            },
+            token.access_token,
+        )
+        .await;
+        client
+            .roll_over_handoff(
+                &successor.did,
+                "admin",
+                vec![grant.context_id.clone()],
+                grant.label.clone(),
+                // What a reprovision's entry states (`CreateAclRequest`'s
+                // default); the VTA refuses a rollover stating other purposes.
+                vta_sdk::acl::PurposeScope::Any,
+            )
+            .await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+
+    // 3. Confirm as the long-term key, whatever the commit reported.
+    if let Err(confirm) = vta_sdk::session::challenge_response(
+        base_url,
+        &successor.did,
+        &successor.private_key_multibase,
+        &grant.vta_did,
+    )
+    .await
+    {
+        let cause = match committed {
+            Err(e) => e.to_string(),
+            Ok(()) => confirm.to_string(),
+        };
+        return Err(format!(
+            "taking up the grant of context '{}' did not complete: {cause}\n\n\
+             The request key is kept. Run the same command again before {} to resume. If the \
+             VTA says the request key has no entry, the grant has lapsed or was revoked: ask \
+             the operator to reprovision.",
+            grant.context_id,
+            crate::duration::format_local_time(grant.expires_at),
+        )
+        .into());
+    }
+    Ok(successor.did)
+}
+
+/// Serialize a [`CredentialBundle`] to `path`, owner-readable only.
+///
+/// Field names come from the type's serde renames (`privateKeyMultibase`,
+/// `vtaDid`, `vtaUrl`), so the output is exactly the shape file-based
+/// consumers expect — e.g. the trust registry's `TR_VTA_CREDENTIAL`.
+pub fn write_credential_file(
+    path: &Path,
+    bundle: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = zeroize::Zeroizing::new(serde_json::to_vec_pretty(bundle)?);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    // Open at 0600 so the private key is never briefly world-readable
+    // between create and chmod.
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.write_all(&json)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Err(e) = crate::secure_file::restrict_file_to_owner(path) {
+        eprintln!(
+            "warning: could not restrict {} to owner ({e}) — the private key may be \
+             readable by other local users",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
