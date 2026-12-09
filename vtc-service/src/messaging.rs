@@ -656,17 +656,18 @@ pub async fn run_didcomm_service(
 
     // `[messaging] setup_acl`: open the VTC's own mediator account, over the
     // transport the mediator's document says reaches it, on this listener's
-    // profile, and again after every reconnect (`crate::mediator_account`).
+    // profile, and again after every reconnect (`vti_common::mediator_account`).
     let account = if setup_acl {
-        let arm =
-            crate::mediator_account::resolve_arm(state.did_resolver.as_ref(), &mediator_did).await;
-        Some(tokio::spawn(crate::mediator_account::keep_open(
+        use vti_common::mediator_account;
+        let arm = mediator_account::resolve_arm(state.did_resolver.as_ref(), &mediator_did).await;
+        Some(tokio::spawn(mediator_account::keep_open(
             atm.clone(),
             profile.clone(),
             vtc_did.to_string(),
             mediator_did.clone(),
             arm,
             service.primary_transport().map(|t| t.connection_state()),
+            "vtc",
         )))
     } else {
         None

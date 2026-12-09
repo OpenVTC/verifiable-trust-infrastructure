@@ -188,7 +188,9 @@ name = "it"
 path = "tests/it/main.rs"
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.83", features = ["encryption", "openapi", "rate-limit"] }
+# `mediator-account`: `[messaging] setup_acl`, the VTA opening its own mediator
+# account on the transport the mediator speaks, again after every reconnect.
+vti-common = { path = "../vti-common", version = "0.83", features = ["encryption", "openapi", "rate-limit", "mediator-account"] }
 # Passkey ceremonies and storage (passkey VMs), shared with the VTC; the
 # relying party underneath is `vti_webauthn::rp` (aws-lc-rs, no OpenSSL).
 vti-passkey = { path = "../vti-passkey", version = "0.4" }

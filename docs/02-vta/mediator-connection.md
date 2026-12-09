@@ -89,6 +89,18 @@ backoff. A connect that succeeds and instantly drops is treated as a failed
 attempt, so a flapping mediator escalates the backoff instead of being retried at
 full rate.
 
+### 4. The VTA's own mediator account (`setup_acl`)
+
+A mediator whose `global_acl_default` is explicit-allow refuses every message
+forwarded to an account it has not been told to open. With `[messaging]
+setup_acl = true` the VTA sends the mediator `messaging/account/update` for its
+own DID on each session's socket, over the transport the mediator's DID document
+advertises (DIDComm where it offers it, TSP when that is all it offers), and
+again each time the socket reconnects within the session, since a mediator that
+restarts without persistent storage closes the account again. A failed or
+unanswered update is logged as a warning. The VTC does the same, through the
+same code (`vti_common::mediator_account`).
+
 ## Configuration
 
 All optional, under `[mediator_readiness]` in the VTA's `config.toml`. The
