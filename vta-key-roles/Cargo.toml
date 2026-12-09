@@ -4,18 +4,23 @@ description = "Key roles for the VTA's durable identities: method profiles and t
 readme = "README.md"
 version = "0.1.0"
 edition.workspace = true
-# Not published yet: nothing published depends on it. Step 1 of the key-roles
-# plan (docs/05-design-notes/key-roles-implementation.md) adds only the method
-# profiles; `vta-service` takes it as a dependency when it serves the first
-# `vta/dids/*` key-role task, and that PR flips this to `publish.workspace`
-# (a published crate needs its whole dependency closure on crates.io).
-publish = false
+# Published: `vta-service`, which publishes, depends on it (step 3 of the
+# key-roles plan, the key-role-identity check), and a published crate needs its
+# whole dependency closure on crates.io.
+publish.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# `key_assurance` (the `keyAssurance` declaration and its recovery commitment),
+# `keys::KeyType`'s multicodec table, and the generated `vta/dids/*` wire types
+# re-exported as `vta_sdk::specs`. No feature: all three are unconditional.
+vta-sdk = { path = "../vta-sdk", version = "0.107", default-features = false }
+multibase = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Validates `methodParameters` against the method profile's own schema
@@ -24,7 +29,6 @@ thiserror = { workspace = true }
 jsonschema = { workspace = true }
 
 [dev-dependencies]
-sha2 = { workspace = true }
 hex = { workspace = true }
 trust-tasks-rs = { workspace = true }
 vti-specs = { path = "../vti-specs", version = "0.27" }

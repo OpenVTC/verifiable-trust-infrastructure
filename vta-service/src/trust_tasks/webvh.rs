@@ -66,7 +66,7 @@ use crate::server::AppState;
 
 use super::helpers::{
     TRANSPORT_TRUST_TASK, app_error_to_reject, parse_payload, reject_declared, reject_with,
-    success_response,
+    reject_with_code, success_response,
 };
 
 // ─── Server CRUD ────────────────────────────────────────────────────────
@@ -114,6 +114,61 @@ async fn log_did_of(
         )),
         Err(e) => Err(app_error_to_reject(doc, e)),
     }
+}
+
+/// The level-1 line (vta/dids/_shared/0.1 CONVENTIONS §3.1): `update/1.x` and
+/// `rotate-keys/1.0` change one key without the others, so they are served
+/// for a level-1 identity only and answer `unsupportedVersion` for a key-role
+/// identity — or any document that claims roles, so that none is "repaired"
+/// back to a single key. `None` lets the request through.
+///
+/// Asked only of a caller that could change the DID: for any other the
+/// operation answers as it always has, not found, so this is no oracle for
+/// which DIDs in a context the caller cannot reach carry roles. A log that
+/// cannot be read is left to the operation, which reads the same log and
+/// refuses it.
+async fn refuse_key_role_identity(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    log_did: &str,
+) -> Option<TrustTaskOutcome> {
+    let record = vta_webvh::webvh_store::get_did(&state.webvh_ks, log_did)
+        .await
+        .ok()
+        .flatten()?;
+    if auth.require_admin().is_err() || !auth.has_context_access(&record.context_id) {
+        return None;
+    }
+    let log = vta_webvh::webvh_store::get_did_log(&state.webvh_ks, &record.did)
+        .await
+        .ok()
+        .flatten()?;
+    let document = current_document(&log)?;
+    if vta_key_roles::is_single_key_identity(&document) {
+        return None;
+    }
+    let type_uri = doc.type_uri.to_string();
+    Some(reject_with_code(
+        doc,
+        trust_tasks_rs::TrustTaskCode::Standard(trust_tasks_rs::StandardCode::UnsupportedVersion),
+        format!(
+            "unsupported version: {type_uri} changes a single-key (level-1) identity, and \
+             {} is a key-role identity; change its keys with the vta/dids/* tasks \
+             (vta/dids/_shared/0.1 CONVENTIONS §3.1)",
+            record.did
+        ),
+        Some(serde_json::json!({
+            vta_sdk::protocols::trust_task_reject_details::REQUESTED_TYPE: type_uri,
+        })),
+    ))
+}
+
+/// The document of a did:webvh log's last entry (`state`).
+fn current_document(log: &str) -> Option<Value> {
+    let last = log.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut entry: Value = serde_json::from_str(last).ok()?;
+    Some(entry.get_mut("state")?.take())
 }
 
 /// `webvh/servers/list/1.0` — list registered webvh hosts.
@@ -367,6 +422,9 @@ pub(super) async fn handle_dids_update(
         Ok(did) => did,
         Err(reject) => return reject,
     };
+    if let Some(reject) = refuse_key_role_identity(state, auth, &doc, &did).await {
+        return reject;
+    }
     let options = match update_body_to_options(body) {
         Ok(o) => o,
         Err(resp) => return reject_with(&doc, resp),
@@ -640,6 +698,9 @@ pub(super) async fn handle_dids_rotate_keys(
         Ok(did) => did,
         Err(reject) => return reject,
     };
+    if let Some(reject) = refuse_key_role_identity(state, auth, &doc, &log_did).await {
+        return reject;
+    }
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -1172,3 +1233,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "webvh_key_role_gate_tests.rs"]
+mod key_role_gate_tests;
