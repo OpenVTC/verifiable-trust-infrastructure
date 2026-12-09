@@ -4,6 +4,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Cell, Row, Table},
 };
+use vta_sdk::keys::KeyRef;
 use vta_sdk::prelude::*;
 
 use crate::render::{is_full_display, print_full_entry, print_full_list_title, print_widget};
@@ -213,6 +214,7 @@ pub async fn cmd_key_import(
             })?;
             let sealed = seal_private_key(
                 &wrapping_key.wrapping_key,
+                wrapping_key.kem_key.as_deref().map(String::as_str),
                 &key_type,
                 &private_key_multibase,
             )
@@ -272,25 +274,26 @@ fn import_carrier(surface: vta_sdk::client::SurfaceTransport) -> ImportCarrier {
     }
 }
 
-/// Seal a multibase-encoded private key to the VTA's wrapping key — an
-/// Ed25519 `did:key`, sealed to its X25519 counterpart — using HPKE via
-/// `vta_sdk::sealed_transfer`. Returns an armored bundle suitable for the
-/// `private_key_sealed` field of `ImportKeyRequest`.
+/// Seal a multibase-encoded private key to the VTA's wrapping key — under the
+/// post-quantum sealed transfer v2 to its `kemKey` when the VTA gave one
+/// (`keys/import-wrapping-key/0.2`), otherwise to the X25519 counterpart of
+/// its Ed25519 `did:key` — using HPKE via `vta_sdk::sealed_transfer`. Returns
+/// an armored bundle suitable for the `private_key_sealed` field of
+/// `ImportKeyRequest`.
 async fn seal_private_key(
     wrapping_did_key: &str,
+    kem_key: Option<&str>,
     key_type: &KeyType,
     private_key_multibase: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
     use vta_sdk::sealed_transfer::{
-        AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, SealedPayloadV1,
-        armor, generate_ed25519_keypair, seal_payload,
+        AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
+        SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload_to,
     };
 
-    let vta_pub_bytes = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(
-        &affinidi_crypto::did_key::did_key_to_ed25519_pub(wrapping_did_key)?,
-    )?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key)?;
 
     let (_, key_bytes) = multibase::decode(private_key_multibase)?;
 
@@ -312,17 +315,19 @@ async fn seal_private_key(
     let bundle_id: [u8; 16] = rand::random();
 
     let nonce_store = InMemoryNonceStore::new();
-    let bundle = seal_payload(&vta_pub_bytes, bundle_id, producer, &payload, &nonce_store).await?;
+    let bundle = seal_payload_to(&recipient, bundle_id, producer, &payload, &nonce_store).await?;
     Ok(armor::encode(&bundle))
 }
 
 pub async fn cmd_key_get(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     secret: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let key = KeyRef::with_owner(key_id, owner);
     if secret {
-        let resp = client.get_key_secret(key_id).await?;
+        let resp = client.get_key_secret(key).await?;
         // JSON under --json or off a terminal, like every read (#2588).
         if crate::render::is_json_output() {
             crate::render::print_json(&resp)?;
@@ -336,13 +341,16 @@ pub async fn cmd_key_get(
         println!("Public Key Multibase: {}", resp.public_key_multibase);
         println!("Secret Key Multibase: {}", resp.private_key_multibase);
     } else {
-        let resp = client.get_key(key_id).await?;
+        let resp = client.get_key(key).await?;
         // JSON under --json or off a terminal, like every read (#2588).
         if crate::render::is_json_output() {
             crate::render::print_json(&resp)?;
             return Ok(());
         }
         println!("Key ID:          {}", resp.key_id);
+        if let Some(owner) = &resp.owner {
+            println!("Owner:           {owner}");
+        }
         println!("Key Type:        {}", key_type_with_posture(&resp.key_type));
         println!("Derivation Path: {}", resp.derivation_path);
         println!("Public Key:      {}", resp.public_key);
@@ -377,9 +385,12 @@ pub async fn cmd_key_get(
 pub async fn cmd_key_set_exportability(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     exportable: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resp = client.set_key_exportability(key_id, exportable).await?;
+    let resp = client
+        .set_key_exportability(KeyRef::with_owner(key_id, owner), exportable)
+        .await?;
     if crate::render::is_json_output() {
         crate::render::print_json(&resp)?;
         return Ok(());
@@ -422,13 +433,16 @@ pub fn read_mnemonic(
 pub async fn cmd_key_revoke(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     reason: Option<&str>,
     yes: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !crate::confirm::confirm_or_cancel(&format!("revoke key {key_id}"), yes)? {
         return Ok(());
     }
-    let resp = client.invalidate_key_with_reason(key_id, reason).await?;
+    let resp = client
+        .invalidate_key_with_reason(KeyRef::with_owner(key_id, owner), reason)
+        .await?;
     if crate::render::is_json_output() {
         crate::render::print_json(&resp)?;
         return Ok(());
@@ -446,9 +460,12 @@ pub async fn cmd_key_revoke(
 pub async fn cmd_key_rename(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     new_key_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let resp = client.rename_key(key_id, new_key_id).await?;
+    let resp = client
+        .rename_key(KeyRef::with_owner(key_id, owner), new_key_id)
+        .await?;
     println!("Key renamed:");
     println!("  Key ID:     {}", resp.key_id);
     println!(
@@ -464,13 +481,15 @@ pub async fn cmd_key_list(
     limit: u64,
     status: Option<String>,
     context_id: Option<String>,
+    owner: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resp = client
-        .list_keys(
+        .list_keys_of(
             cursor.as_deref(),
             limit,
             status.as_deref(),
             context_id.as_deref(),
+            owner.as_deref(),
         )
         .await?;
 
@@ -500,6 +519,8 @@ pub async fn cmd_key_list(
             let key_type = key.key_type.to_string();
             print_full_entry(&[
                 ("Key ID", &key.key_id),
+                // Two owners may each hold a key of the same name (VTI-B084).
+                ("Owner", key.owner.as_deref().unwrap_or("—")),
                 ("Label", label),
                 ("Type", &key_type),
                 ("Status", &status),
@@ -663,10 +684,13 @@ pub async fn cmd_key_bundle(
 pub async fn cmd_key_bundle_one(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     recipient: crate::sealed_producer::SealedRecipient,
     out: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let secret = client.get_key_secret(key_id).await?;
+    let secret = client
+        .get_key_secret(KeyRef::with_owner(key_id, owner))
+        .await?;
     if secret.key_type != KeyType::P256 {
         return Err(format!(
             "key {key_id} is {}; `{bin} keys bundle-key` seals a P-256 key that no DID publishes. \
@@ -784,12 +808,14 @@ impl CsrSubjectArgs {
 pub async fn cmd_key_sign_csr(
     client: &VtaClient,
     key_id: &str,
+    owner: Option<&str>,
     subject: &CsrSubjectArgs,
     out: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (rdns, names) = subject.to_request()?;
-    let record = client.get_key(key_id).await?;
-    let response = client.sign_csr(key_id, rdns, names).await?;
+    let key = KeyRef::with_owner(key_id, owner);
+    let record = client.get_key(key).await?;
+    let response = client.sign_csr(key, rdns, names).await?;
     if response.public_key.as_str() != record.public_key {
         return Err(format!(
             "the VTA's request certifies {}, not key {key_id} ({}); not writing it",
@@ -835,22 +861,23 @@ pub async fn cmd_key_secrets(
         let ctx = context.as_deref().ok_or(
             "provide key IDs as arguments, or use --context to export all active keys in a context",
         )?;
-        let resp = client
-            .list_keys(None, 10000, Some("active"), Some(ctx))
-            .await?;
-        resp.keys.into_iter().map(|k| k.key_id).collect()
+        let keys = client.list_all_keys(Some("active"), Some(ctx)).await?;
+        // Each with its owner: a listed key may be another owner's (VTI-B084).
+        keys.into_iter().map(|k| (k.key_id, k.owner)).collect()
     } else {
-        key_ids
+        key_ids.into_iter().map(|k| (k, None)).collect::<Vec<_>>()
     };
     if key_ids.is_empty() {
         println!("No active keys found.");
         return Ok(());
     }
-    for (i, key_id) in key_ids.iter().enumerate() {
+    for (i, (key_id, owner)) in key_ids.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        let resp = client.get_key_secret(key_id).await?;
+        let resp = client
+            .get_key_secret(KeyRef::with_owner(key_id, owner.as_deref()))
+            .await?;
         println!("Key ID:               {}", resp.key_id);
         println!(
             "Key Type:             {}",

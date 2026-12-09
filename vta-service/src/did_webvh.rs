@@ -1302,6 +1302,7 @@ mod tests {
             &keys_ks,
             &cli_super_admin(),
             operations::keys::ListKeysParams {
+                owner_handle: None,
                 cursor: None,
                 limit: Some(100),
                 status: None,

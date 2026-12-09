@@ -1016,6 +1016,9 @@ pub async fn run(
         if let Some(ka_id) = ka_id {
             storage = storage.with_key_agreement_id(ka_id);
         }
+        if let Some(resolver) = did_resolver.clone() {
+            storage = storage.with_did_resolver(resolver);
+        }
         room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 

@@ -649,12 +649,21 @@ pub struct ExtensionEntry {
     pub axes: Axes,
 }
 
-/// Why a deployment's extension table was refused.
+/// Why a row of a deployment's extension table was refused, or (for
+/// [`Self::AlreadyInstalled`]) why the table was.
 ///
-/// Every one of these fails startup rather than dropping the offending row.
-/// A registry that silently served fewer types than its operator wrote is one
-/// where a tightening they believed was in force is not, and the values it was
-/// meant to protect are the ones they would find out about last.
+/// A refused row does **not** fail startup: [`install_extensions`] leaves it
+/// out, applies the rest, and reports it ([`InstallReport::rejected`], the
+/// startup log, and the `persona/claim-types/list` response). Its token then
+/// resolves as it did before the file existed. For a token core does not cover
+/// that is the protective floor. For a row meant to **tighten** a core token
+/// it is not: the looser core value stays in force (VTI-B044, VTI-B066). That
+/// is why the refusal is carried to the holder's console rather than only
+/// logged; nothing else makes it visible. [`install_extensions`] returns only
+/// [`Self::AlreadyInstalled`] as an error. [`Self::Malformed`] is
+/// [`parse_extensions`]'s, for a file that is not a table at all: the whole
+/// table is then left out and noted ([`note_extension_file_error`]), and the
+/// agent still starts.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtensionError {

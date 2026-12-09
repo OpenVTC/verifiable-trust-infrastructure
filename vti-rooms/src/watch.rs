@@ -924,11 +924,18 @@ mod tests {
     }
 
     /// Moves the room on by one version, as a put would.
+    ///
+    /// The record is overwritten in place. Removing it and creating it again left a window
+    /// in which the room did not exist, and a one-shot signal spawned by the previous put
+    /// that read the room inside that window found nothing and sent nothing, so
+    /// `vti_watch_v2_a_request_without_live_makes_the_watch_one_shot` failed under load.
     async fn put(f: &Fixture) {
         let mut room = storage::get_room(&f.rooms, ROOM).await.unwrap();
         room.next_version += 1;
-        f.rooms.remove(storage::room_key(ROOM)).await.unwrap();
-        storage::create_room(&f.rooms, &room).await.unwrap();
+        f.rooms
+            .insert(storage::room_key(ROOM), &room)
+            .await
+            .unwrap();
         f.watches.room_moved(ROOM).await;
     }
 

@@ -634,6 +634,12 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     "rotate",
     "rotate-keys",
     "swap-key",
+    // `vta/dids/recover`: replaces a key-role identity's change authority with a
+    // custodian's recovery key; `vta/dids/upgrade`: raises an identity's assurance
+    // level with fresh keys for every role, retiring or revoking the old ones. Both
+    // move the identity's change authority, as `rotate-keys` does.
+    "recover",
+    "upgrade",
     "change-owner",
     "abort",
     "initiate-import",

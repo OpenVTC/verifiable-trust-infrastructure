@@ -176,8 +176,8 @@ pub fn create_bootstrap_request(
 
 /// [`create_bootstrap_request`] as a version 1 (X25519-only) request, for a
 /// producer that takes only a `did:key` and a nonce and so cannot seal v2 —
-/// today the TEE mnemonic export (`vta/attestation/mnemonic-export/1.1`),
-/// until its task carries the v2 key.
+/// such as a VTA that serves only `vta/attestation/mnemonic-export/1.1`
+/// (1.2 carries the v2 key).
 pub fn create_bootstrap_request_classical(
     config_dir: &Path,
     label: Option<String>,
@@ -435,7 +435,14 @@ pub async fn create_provision_request(
 ) -> Result<CreatedProvisionRequest, Box<dyn std::error::Error>> {
     let signed = builder.sign_ephemeral().await?;
     let bundle_id_hex = hex_lower(&signed.bundle_id);
-    let sp = secret_path(config_dir, &bundle_id_hex)?;
+    // A request carrying `kemKey` (`provision/integration/0.4`) asked for v2:
+    // the seed goes where `open_armored_bundle` reads "this host asked for v2",
+    // so a v1 bundle for it is refused as the downgrade it would be.
+    let sp = if signed.request.kem_key.is_some() {
+        secret_path_v2(config_dir, &bundle_id_hex)?
+    } else {
+        secret_path(config_dir, &bundle_id_hex)?
+    };
     write_secret(&sp, &signed.seed)?;
     Ok(CreatedProvisionRequest {
         request: signed.request,
@@ -789,6 +796,93 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// The default (v2, X-Wing) request round-trips a realistically sized
+    /// payload through the producer `vta context reprovision` and
+    /// `pnm contexts reprovision` share (`emit_context_provision_bundle`,
+    /// writing the armor to a file) and the opener `pnm bootstrap open` uses.
+    ///
+    /// The other round trips seal a one-line credential, which stays under
+    /// ciborium's 4 KiB reader scratch buffer; a real context bundle (a DID
+    /// document, its log entry, its secrets) does not, and every such v2
+    /// bundle failed to open with `invalid type: bytes, expected bytes`.
+    #[tokio::test]
+    async fn a_full_context_provision_bundle_opens_under_v2() {
+        use vta_sdk::context_provision::{ContextProvisionBundle, ProvisionedDid};
+        use vta_sdk::did_secrets::SecretEntry;
+
+        let tmp = std::env::temp_dir().join(format!("vta-test-{}", rand::random::<u32>()));
+        let created = create_bootstrap_request(&tmp, None).unwrap();
+        assert_eq!(
+            created.request.recipient().unwrap().version(),
+            vta_sdk::sealed_transfer::VERSION_V2,
+            "`bootstrap request` asks for v2 by default"
+        );
+        let recipient =
+            SealedRecipient::from_json_str(&serde_json::to_string(&created.request).unwrap())
+                .unwrap();
+
+        let did = "did:webvh:QmExample:example.com:app";
+        let services: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("{did}#service-{i}"),
+                    "type": "DIDCommMessaging",
+                    "serviceEndpoint": {"uri": format!("https://mediator-{i}.example.com/v1")},
+                })
+            })
+            .collect();
+        let bundle = ContextProvisionBundle {
+            context_id: "app".into(),
+            context_name: "Application".into(),
+            vta_url: Some("https://vta.example.com".into()),
+            vta_did: Some("did:key:z6MkVTA".into()),
+            credential: vta_sdk::credentials::CredentialBundle::new(
+                "did:key:z6Mk123",
+                "z1234567890",
+                "did:key:z6MkVTA",
+            ),
+            admin_did: "did:key:z6Mk123".into(),
+            did: Some(ProvisionedDid {
+                id: did.into(),
+                did_document: Some(serde_json::json!({"id": did, "service": services})),
+                log_entry: Some("x".repeat(6000)),
+                secrets: (0..4)
+                    .map(|i| SecretEntry {
+                        key_id: format!("{did}#key-{i}"),
+                        key_type: vta_sdk::keys::KeyType::Ed25519,
+                        private_key_multibase: "z3u2en7t5LR2WtQH5PfsRmmHBpPhRuyA8N1NzW3cP8dB"
+                            .into(),
+                    })
+                    .collect(),
+            }),
+        };
+
+        let bundle_path = tmp.join("bundle.armor");
+        crate::sealed_producer::emit_context_provision_bundle(
+            bundle,
+            &recipient,
+            Some(&bundle_path),
+        )
+        .await
+        .unwrap();
+        let armored = fs::read_to_string(&bundle_path).unwrap();
+        assert!(armored.contains("Version: 2"));
+        let digest = bundle_digest(&armor::decode(&armored).unwrap()[0]);
+
+        let opened = open_armored_bundle(&bundle_path, &tmp, Some(&digest), false).unwrap();
+        assert!(opened.kem_key.is_some(), "opened as a v2 bundle");
+        match opened.payload {
+            SealedPayloadV1::ContextProvision(b) => {
+                let d = b.did.unwrap();
+                assert_eq!(d.id, did);
+                assert_eq!(d.secrets.len(), 4);
+                assert_eq!(d.log_entry.unwrap().len(), 6000);
+            }
+            other => panic!("wrong payload variant: {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// VTI-53: inspecting a bundle must not destroy the only key that opens
     /// it. Opening with the seed kept leaves it in place, the bundle opens a
     /// second time, and only `consume_request_secret` removes the seed.
@@ -843,10 +937,13 @@ mod tests {
 
         let created = create_provision_request(&tmp, builder).await.unwrap();
 
-        // Seed persisted under bootstrap-secrets/<bundle_id>.key, 32 bytes.
+        // Seed persisted under bootstrap-secrets/<bundle_id>.v2.key, 32
+        // bytes: the request carries `kemKey` (provision/integration/0.4),
+        // so the opener must insist on a v2 bundle.
+        assert!(created.request.kem_key.is_some(), "v2 by default");
         assert!(created.secret_path.exists(), "secret must be persisted");
-        let stem = created.secret_path.file_stem().unwrap().to_str().unwrap();
-        assert_eq!(stem, created.bundle_id_hex);
+        let name = created.secret_path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name, format!("{}.v2.key", created.bundle_id_hex));
         let bytes = fs::read(&created.secret_path).unwrap();
         assert_eq!(bytes.len(), 32);
 

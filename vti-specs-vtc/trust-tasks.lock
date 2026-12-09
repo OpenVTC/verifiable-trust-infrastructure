@@ -2358,13 +2358,19 @@ digest = "sha256:ad5fb22ec8620c9455e65630b37b34cd9ddf6e54ae2f4d5fe04af32c51471e2
 slug = "vtc/storage/credentials/recipient"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1"
-digest = "sha256:2d382fef7064d9ce44a752db88c5ee23b5f379adfb1f50e8da543905b6eaa68a"
+digest = "sha256:b53e21ef671344f3d9cf2a48c557220cece0039ad57ff9b7dc19e30cd5041806"
+
+[[task]]
+slug = "vtc/storage/credentials/recipient"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.2"
+digest = "sha256:8ac959861dd0ae0b2c7178acfbf42c68fe625d7adc1f7764eba53724da2d02e6"
 
 [[task]]
 slug = "vtc/storage/credentials/set"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3"
-digest = "sha256:8f8d226c155d3e6f4eaed2143b84d8d1d1758f7bb67b4b1c64cc6324b4e291d8"
+digest = "sha256:324961b7f84cfa54c842829f32c6941691fc3fab9ef1cc15bffc3dd284120e91"
 
 [[task]]
 slug = "vtc/vetting/auto-grant/show"

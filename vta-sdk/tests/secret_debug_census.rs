@@ -56,6 +56,18 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "a public Ed25519 signature binding `kem_key` to `client_did`; anyone holding the request may verify it",
     ),
     (
+        "vta-sdk/src/provision_integration/request.rs",
+        "BootstrapRequest",
+        "kem_key",
+        "the holder's public X-Wing encapsulation key, carried under the VP proof so the VTA can seal v2 to it; the decapsulation key is derived on the holder and never sent",
+    ),
+    (
+        "vta-keys/src/wrapping.rs",
+        "GeneratedWrappingKey",
+        "kem_key",
+        "the wrapping key's public X-Wing encapsulation key, as keys/import-wrapping-key/0.2 publishes it; the decapsulation key stays in the wrapping-key cache",
+    ),
+    (
         "vti-oob-server/src/record.rs",
         "OobRequest",
         "start_key",
@@ -193,7 +205,7 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 23;
+const NOT_SECRET_COUNT: usize = 25;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.
@@ -209,6 +221,12 @@ const NOT_SECRET_EXACT: &[&str] = &[
     // A queue action's dedup key: the identifier of the record it is raised
     // for (a join request, a break-glass, a withdrawal and its member).
     "queue_key",
+    // `keyOwner` on a `keys/*/0.2` request: the DID of the owner whose
+    // namespace a key name resolves in (VTI-B084). A DID, not key material.
+    "key_owner",
+    // The VTC's record of the DID that owns the VTA key its OpenID4VP
+    // verifier signs with (VTI-B084). A DID, not key material.
+    "vta_key_owner",
 ];
 
 /// Words that, anywhere in a name, make it public material.

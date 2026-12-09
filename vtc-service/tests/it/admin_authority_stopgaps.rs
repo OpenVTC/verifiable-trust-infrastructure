@@ -15,6 +15,9 @@
 //!    the gesture and another unrestricted admin's consent.
 //! 4. `vtc/members/admin-remove` checks the actor covers the subject's entry,
 //!    as `acl/revoke` does (VTI-ACL-050).
+//! 5. `vtc/members/purge` is no way around 1 and 4: it refuses another
+//!    administrator (who is removed through `admin-remove`), and every purge
+//!    takes the actor's gesture, since it cannot be undone (VTI-B126).
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -35,6 +38,7 @@ const UPDATE: &str = "https://trusttasks.org/spec/acl/update/0.2";
 /// `vtc/members/role/set/0.1` — the community-role move.
 const CHANGE_ROLE: &str = "https://trusttasks.org/spec/vtc/members/role/set/0.1";
 const ADMIN_REMOVE: &str = "https://trusttasks.org/spec/vtc/members/admin-remove/0.1";
+const PURGE: &str = "https://trusttasks.org/spec/vtc/members/purge/0.1";
 const PATCH: &str = "https://trusttasks.org/spec/config/patch/0.1";
 const IMPORT: &str = "https://trusttasks.org/spec/vtc/config/import/0.1";
 const EXPORT: &str = "https://trusttasks.org/spec/vtc/config/export/0.1";
@@ -500,6 +504,138 @@ async fn vti_acl_050_admin_remove_refuses_a_subject_the_actor_does_not_cover() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+}
+
+// ─── 5. purge is no way around admin-remove (VTI-ACL-050, -APV-019, B126) ──
+
+/// A live member row for `did`.
+async fn live_member(fix: &Fixture, did: &str) {
+    store_member(&fix.vtc.state.members_ks, &Member::fresh(did))
+        .await
+        .unwrap();
+}
+
+async fn member_row_exists(fix: &Fixture, did: &str) -> bool {
+    get_member(&fix.vtc.state.members_ks, did)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// A moderator holds `vtc.members.manage`, which is what `purge` asks for, but
+/// not the `vtc.roles.assign` that covers an administrator. `admin-remove`
+/// refuses it an administrator (VTI-ACL-050); `purge` must refuse it too,
+/// before any gesture, and erase nothing.
+#[tokio::test]
+async fn a_moderator_cannot_purge_an_administrator() {
+    let mut fix = fixture().await;
+    let moderator = seed(&fix, VtcRole::Moderator, &[]).await;
+    fix.gesturer.enrol(&fix.vtc, &moderator.did).await;
+    let victim = admin(&fix).await;
+    live_member(&fix, &victim.did).await;
+
+    let (status, reply) = post(
+        &fix.vtc,
+        &signed(&moderator, PURGE, json!({ "did": victim.did })).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(error_code(&reply), Some("permissionDenied"), "{reply}");
+    assert!(
+        step_up_request(&reply).is_none(),
+        "refused before any gesture is asked for: {reply}"
+    );
+    assert!(entry(&fix, &victim.did).await.is_some(), "ACL entry kept");
+    assert!(
+        member_row_exists(&fix, &victim.did).await,
+        "member row kept"
+    );
+}
+
+/// Not even an unrestricted administrator purges another one: that removal
+/// takes VTI-APV-019's gesture and consent, which `admin-remove` (with
+/// `disposition: purge`) runs and `purge` does not.
+#[tokio::test]
+async fn purge_sends_another_administrators_removal_to_admin_remove() {
+    let mut fix = fixture().await;
+    let a = requester(&mut fix).await;
+    let b = admin(&fix).await;
+    live_member(&fix, &b.did).await;
+
+    let (status, reply) = post(&fix.vtc, &signed(&a, PURGE, json!({ "did": b.did })).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert!(step_up_request(&reply).is_none(), "{reply}");
+    assert!(
+        reply.to_string().contains("vtc/members/admin-remove"),
+        "the refusal names the way that has the gates: {reply}"
+    );
+    assert!(entry(&fix, &b.did).await.is_some());
+    assert!(member_row_exists(&fix, &b.did).await);
+}
+
+/// Every purge asks for the actor's gesture first, and erases nothing until
+/// it has one (VTI-B126).
+#[tokio::test]
+async fn a_purge_without_the_gesture_is_refused_and_erases_nothing() {
+    let mut fix = fixture().await;
+    let a = requester(&mut fix).await;
+    let target = seed(&fix, VtcRole::Member, &[]).await;
+    live_member(&fix, &target.did).await;
+
+    let doc = signed(&a, PURGE, json!({ "did": target.did })).await;
+    let (status, reply) = post(&fix.vtc, &doc).await;
+    assert_step_up(status, &reply);
+    assert!(entry(&fix, &target.did).await.is_some());
+    assert!(member_row_exists(&fix, &target.did).await);
+
+    // A gesture for a different purge does not authorize this one.
+    let other = seed(&fix, VtcRole::Member, &[]).await;
+    live_member(&fix, &other.did).await;
+    let (_, other_reply) = post(
+        &fix.vtc,
+        &signed(&a, PURGE, json!({ "did": other.did })).await,
+    )
+    .await;
+    fix.gesturer.gesture(&fix.vtc, &a, &other_reply).await;
+    let (status, reply) = post(
+        &fix.vtc,
+        &signed(&a, PURGE, json!({ "did": target.did })).await,
+    )
+    .await;
+    assert_step_up(status, &reply);
+    assert!(member_row_exists(&fix, &target.did).await);
+}
+
+/// An unrestricted administrator with the gesture purges a member: the
+/// refusal carries the ceremony, the gesture answers it, and the same document
+/// sent again erases the ACL entry and the member row.
+#[tokio::test]
+async fn an_administrator_with_the_gesture_purges_a_member() {
+    let mut fix = fixture().await;
+    let a = requester(&mut fix).await;
+    let target = seed(&fix, VtcRole::Member, &[]).await;
+    live_member(&fix, &target.did).await;
+
+    let doc = signed(&a, PURGE, json!({ "did": target.did })).await;
+    let (status, reply) = post(&fix.vtc, &doc).await;
+    assert_step_up(status, &reply);
+    fix.gesturer.gesture(&fix.vtc, &a, &reply).await;
+
+    let (status, reply) = post(&fix.vtc, &doc).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["payload"]["disposition"], "purge", "{reply}");
+    assert!(entry(&fix, &target.did).await.is_none());
+    assert!(!member_row_exists(&fix, &target.did).await);
+
+    // The gesture was spent: a second purge of the same subject asks again
+    // (the subject is gone, so it is `notFound` before any gesture).
+    let (status, reply) = post(
+        &fix.vtc,
+        &signed(&a, PURGE, json!({ "did": target.did })).await,
+    )
+    .await;
+    assert!(!status.is_success(), "{reply}");
+    assert!(step_up_request(&reply).is_none(), "{reply}");
 }
 
 // ─── 2. VTI-APV-020: lowering the consent threshold ────────────────────────

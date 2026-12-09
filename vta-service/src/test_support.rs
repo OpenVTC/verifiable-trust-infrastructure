@@ -2244,6 +2244,8 @@ pub async fn seed_holder_key(
     let key_id = format!("{did}#{multibase}");
 
     let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
         key_id: key_id.clone(),
         derivation_path: derivation_path.to_string(),
         key_type: KeyType::Ed25519,
@@ -2339,4 +2341,28 @@ pub async fn seed_room_membership(
         .await
         .expect("put the room credential in the vault");
     }
+}
+
+/// Give the stored free-standing key `key_id` to `did`'s owner namespace
+/// (VTI-B084), so a caller authenticated as `did` names it by its bare id.
+/// For fixtures that mint a key through an operation, which puts it in the
+/// VTA's own namespace, and then use it as the caller's.
+pub async fn give_key_to(state: &crate::server::AppState, key_id: &str, did: &str) {
+    let vta_did = state.config.read().await.vta_did.clone();
+    let handle = vta_keys::owner::ensure_handle(&state.keys_ks, did, vta_did.as_deref())
+        .await
+        .expect("an owner handle");
+    let raw = state
+        .keys_ks
+        .get_raw(crate::keys::store_key(key_id))
+        .await
+        .expect("read the key record")
+        .expect("the key record exists");
+    let mut record: vta_sdk::keys::KeyRecord = serde_json::from_slice(&raw).expect("a key record");
+    record.owner_handle = Some(handle);
+    state
+        .keys_ks
+        .insert(crate::keys::store_key(key_id), &record)
+        .await
+        .expect("write the key record");
 }

@@ -73,10 +73,15 @@ impl Fixture {
             "member-key",
         )
         .await;
+        // The persona's key is minted through an operation, into the VTA's
+        // namespace; the member it is for names it by its bare id, so it is
+        // the member's (VTI-B084).
+        let auth = claims(Role::Admin);
+        crate::test_support::give_key_to(&state, &persona.key_id, &auth.did).await;
         Self {
             state,
             _dir: dir,
-            auth: claims(Role::Admin),
+            auth,
             did: persona.did,
             key_id: persona.key_id,
         }
@@ -191,6 +196,7 @@ async fn a_relationship_did_signs_only_for_what_its_document_grants() {
         "relationship-key",
     )
     .await;
+    crate::test_support::give_key_to(&f.state, "relationship-key", &f.auth.did).await;
     let peer = format!(
         "did:peer:2.V{}",
         vta_sdk::did_key::ed25519_multibase_pubkey(&raw)
@@ -293,6 +299,7 @@ async fn sign_document_refuses_what_its_specification_declares() {
         &f.state.acl_ks,
         &crate::test_support::super_admin_claims(),
         crate::operations::keys::CreateKeyParams {
+            owner_handle: None,
             key_type: vta_keys::KeyType::P256,
             internal: true,
             derivation_path: None,
@@ -305,6 +312,7 @@ async fn sign_document_refuses_what_its_specification_declares() {
     )
     .await
     .expect("mint a P-256 key");
+    crate::test_support::give_key_to(&f.state, "p256-key", &f.auth.did).await;
     let p256 = f
         .sign(serde_json::json!({ "keyId": "p256-key", "document": f.credential() }))
         .await;
@@ -349,12 +357,21 @@ async fn sign_document_needs_its_own_capability() {
         crate::acl::store_acl_entry(&f.state.acl_ks, &entry)
             .await
             .unwrap();
-        let out = f
-            .sign_as(
-                &auth,
-                serde_json::json!({ "keyId": f.key_id, "document": f.credential() }),
-            )
-            .await;
+        // Another subject's key, so named by its owner (`keys/sign-document/0.2`,
+        // VTI-B084): a bare id names only the caller's own.
+        let uri: TypeUri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2
+            .parse()
+            .expect("task uri");
+        let doc = TrustTask::new(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            uri,
+            serde_json::json!({
+                "keyId": f.key_id,
+                "keyOwner": f.auth.did,
+                "document": f.credential(),
+            }),
+        );
+        let out = handle_sign_document(&f.state, &auth, doc).await;
         if allowed {
             assert!(out.status.is_success(), "{:#}", body(&out));
         } else {
@@ -542,6 +559,7 @@ async fn an_update_key_still_signs_as_the_did_webvh_it_serves() {
         "webvh-member-key",
     )
     .await;
+    crate::test_support::give_key_to(&f.state, &persona.key_id, &f.auth.did).await;
     mark_as_update_key(
         &f.state,
         &vta_sdk::did_key::ed25519_multibase_pubkey(&persona.public_key),

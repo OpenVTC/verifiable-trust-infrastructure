@@ -131,6 +131,7 @@ pub async fn cmd_secret_set(client: &VtaClient, context: &str, id: &str) -> CliR
     let wrapping = client.get_wrapping_key().await?;
     let armored = vta_sdk::client::seal_external_secret(
         &wrapping.wrapping_key,
+        wrapping.kem_key.as_deref().map(String::as_str),
         context,
         id,
         &secret,
@@ -251,7 +252,7 @@ pub async fn cmd_lifecycle(
 }
 
 /// `issue`: a credential for this CLI's own identity, as a bound consumer
-/// (`external/credentials/issue/0.3`, `scope`: every brokered model but
+/// (`external/credentials/issue/0.4`, `scope`: every brokered model but
 /// `s3-static-presign`, which takes [`cmd_issue_presign`]).
 /// The answer is printed still sealed — it is for the consumer's process, and
 /// a terminal is not where a provider credential should be opened.
@@ -270,7 +271,7 @@ pub async fn cmd_issue(
     if !actions.is_empty() {
         scope["actions"] = json!(actions);
     }
-    let req = payload::<ext::credentials::issue::v0_3::Payload>(
+    let req = payload::<ext::credentials::issue::v0_4::Payload>(
         "external/credentials/issue",
         json!({ "context": context, "account": account, "scope": scope, "ttlSeconds": ttl_seconds }),
     )?;
@@ -278,7 +279,7 @@ pub async fn cmd_issue(
 }
 
 /// `issue --presign`: a batch of presigned requests on one object of an
-/// `s3-static-presign` account (`external/credentials/issue/0.3`). `batch` is
+/// `s3-static-presign` account (`external/credentials/issue/0.4`). `batch` is
 /// the `PresignBatch` JSON, or `@path` to read it; at most 64 operations.
 /// Printed still sealed, like `issue`.
 ///
@@ -299,7 +300,7 @@ pub async fn cmd_issue_presign(
     };
     let presign: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("the presign batch is not JSON: {e}"))?;
-    let req = payload::<ext::credentials::issue::v0_3::Payload>(
+    let req = payload::<ext::credentials::issue::v0_4::Payload>(
         "external/credentials/issue",
         json!({ "context": context, "account": account, "presign": presign, "ttlSeconds": ttl_seconds }),
     )?;

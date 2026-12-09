@@ -5,6 +5,7 @@
 //! (Application or higher) for sign.
 
 use super::helpers::TrustTaskOutcome;
+use super::key_names;
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -30,7 +31,10 @@ use super::helpers::{
     success_response,
 };
 
-/// Handler for `keys/list/0.2`.
+/// Handler for `keys/list/0.2` and `keys/list/0.3`. `0.3` carries each
+/// record's `owner` and may filter by it; a filter naming an owner with no
+/// namespace answers an empty page, as one naming an owner whose keys the
+/// caller may not see.
 pub(super) async fn handle_list(
     state: &AppState,
     auth: &AuthClaims,
@@ -40,10 +44,19 @@ pub(super) async fn handle_list(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let owner_aware = key_names::owner_aware(&doc);
+    let owner_handle = match req.owner.as_deref() {
+        Some(owner) => match key_names::filter_handle(state, owner, &doc).await {
+            Ok(handle) => Some(handle),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
     match operations::keys::list_keys(
         &state.keys_ks,
         auth,
         operations::keys::ListKeysParams {
+            owner_handle,
             cursor: req.cursor,
             limit: req.limit,
             status: req.status,
@@ -53,9 +66,36 @@ pub(super) async fn handle_list(
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
+        Ok(mut body) => {
+            let mut keys = Vec::with_capacity(body.keys.len());
+            for record in std::mem::take(&mut body.keys) {
+                keys.push(key_names::wire_record(state, record, owner_aware).await);
+            }
+            body.keys = keys;
+            success_response(&doc, body)
+        }
         Err(e) => app_error_to_reject(&doc, e),
     }
+}
+
+/// `body` as `keys/create` and `keys/import` answer it: the wire name, and on
+/// `0.2` the owner — the authenticated caller, whose namespace it was created
+/// in (CONVENTIONS §6.2 item 1).
+fn wire_created(
+    mut body: vta_sdk::protocols::key_management::create::CreateKeyResultBody,
+    handle: &str,
+    auth: &AuthClaims,
+    owner_aware: bool,
+) -> vta_sdk::protocols::key_management::create::CreateKeyResultBody {
+    if let Some(name) = body
+        .key_id
+        .strip_prefix(handle)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        body.key_id = name.to_string();
+    }
+    body.owner = owner_aware.then(|| auth.did.clone());
+    body
 }
 
 /// Handler for `keys/create/0.1`. Gated on `KeyMint` in the operation
@@ -69,6 +109,12 @@ pub(super) async fn handle_create(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // In the authenticated caller's own namespace, on every version: a name
+    // taken by another owner no longer refuses it (VTI-B084).
+    let handle = match key_names::creator_handle(state, auth, &doc).await {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
     match operations::keys::create_key(
         &state.keys_ks,
         &state.internal_ks,
@@ -78,6 +124,7 @@ pub(super) async fn handle_create(
         &state.acl_ks,
         auth,
         operations::keys::CreateKeyParams {
+            owner_handle: Some(handle.clone()),
             internal: req.internal.unwrap_or(false),
             key_type: req.key_type,
             derivation_path: req.derivation_path,
@@ -104,9 +151,11 @@ pub(super) async fn handle_create(
         // family, so a consumer cannot end up holding two spellings of it.
         Ok(body) => success_response(
             &doc,
-            vta_sdk::protocols::key_management::create::CreateKeyResponseBody { key: body },
+            vta_sdk::protocols::key_management::create::CreateKeyResponseBody {
+                key: wire_created(body, &handle, auth, key_names::owner_aware(&doc)),
+            },
         ),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => key_names::naming_refusal(&doc, e),
     }
 }
 
@@ -116,16 +165,32 @@ pub(super) async fn handle_get(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: GetKeyBody = match parse_payload(&doc) {
-        Ok(r) => r,
+    if let Err(resp) = parse_payload::<GetKeyBody>(&doc) {
+        return resp;
+    }
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
         Err(resp) => return resp,
     };
-    match operations::keys::get_key(&state.keys_ks, auth, &req.key_id, TRANSPORT_TRUST_TASK).await {
+    let owner_aware = key_names::owner_aware(&doc);
+    match operations::keys::get_key(&state.keys_ks, auth, &named.storage, TRANSPORT_TRUST_TASK)
+        .await
+    {
         Ok(record) => success_response(
             &doc,
-            vta_sdk::protocols::key_management::get::GetKeyResponseBody { key: Some(record) },
+            vta_sdk::protocols::key_management::get::GetKeyResponseBody {
+                key: Some(key_names::wire_record(state, record, owner_aware).await),
+            },
         ),
-        Err(e) => app_error_to_reject(&doc, e),
+        // `keys/show/0.2` answers absence as data, and a key out of reach as
+        // absence (CONVENTIONS §6.4).
+        Err(e) if owner_aware && operations::keys::is_key_unreachable(&e, &named.storage) => {
+            success_response(
+                &doc,
+                vta_sdk::protocols::key_management::get::GetKeyResponseBody { key: None },
+            )
+        }
+        Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -142,18 +207,24 @@ pub(super) async fn handle_rename(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    // The new name stays in the key's own namespace (`keys/rename/0.2`).
     match operations::keys::rename_key(
         &state.keys_ks,
         &state.audit_sink,
         auth,
-        &req.key_id,
+        &named.storage,
         &req.new_key_id,
         TRANSPORT_TRUST_TASK,
     )
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e @ crate::error::AppError::Conflict(_)) => key_names::naming_refusal(&doc, e),
+        Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -171,19 +242,26 @@ pub(super) async fn handle_revoke(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
     match operations::keys::revoke_key(
         &state.keys_ks,
         &state.imported_ks,
         &state.audit_sink,
         auth,
-        &req.key_id,
+        &named.storage,
         req.reason.as_deref(),
         TRANSPORT_TRUST_TASK,
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Ok(mut body) => {
+            body.key_id = key_names::wire_id(&named, &body.key_id);
+            success_response(&doc, body)
+        }
+        Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -204,12 +282,16 @@ pub(super) async fn handle_set_exportability(
             Ok(r) => r,
             Err(resp) => return resp,
         };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
     match operations::keys::set_key_exportability(
         &state.keys_ks,
         &state.sessions_ks,
         &state.audit_sink,
         auth,
-        &req.key_id,
+        &named.storage,
         req.exportable,
         TRANSPORT_TRUST_TASK,
     )
@@ -218,10 +300,10 @@ pub(super) async fn handle_set_exportability(
         Ok(key) => success_response(
             &doc,
             vta_sdk::protocols::key_management::set_exportability::SetKeyExportabilityResultBody {
-                key,
+                key: key_names::wire_record(state, key, key_names::owner_aware(&doc)).await,
             },
         ),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -243,8 +325,11 @@ pub(super) async fn handle_export_secret(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: GetKeySecretBody = match parse_payload(&doc) {
-        Ok(r) => r,
+    if let Err(resp) = parse_payload::<GetKeySecretBody>(&doc) {
+        return resp;
+    }
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
         Err(resp) => return resp,
     };
     match operations::keys::export_key_secret(
@@ -255,12 +340,15 @@ pub(super) async fn handle_export_secret(
         &state.key_engine,
         &state.audit_sink,
         auth,
-        &req.key_id,
+        &named.storage,
         export_channel(),
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
+        Ok(mut body) => {
+            body.key_id = key_names::wire_id(&named, &body.key_id);
+            success_response(&doc, body)
+        }
         // The two refusals about the key carry the codes the task declares.
         // Only reachable once key-export, the channel and scope have all
         // passed, so they are said only to a caller entitled to the key.
@@ -271,7 +359,7 @@ pub(super) async fn handle_export_secret(
                 Err(_) => app_error_to_reject(&doc, crate::error::AppError::Forbidden(message)),
             }
         }
-        Err(operations::keys::KeyExportError::Other(e)) => app_error_to_reject(&doc, e),
+        Err(operations::keys::KeyExportError::Other(e)) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -308,6 +396,10 @@ pub(super) async fn handle_sign(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
     let payload_bytes = match base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&req.payload)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&req.payload))
@@ -331,7 +423,7 @@ pub(super) async fn handle_sign(
         &state.key_engine,
         &state.audit_sink,
         auth,
-        &req.key_id,
+        &named.storage,
         &payload_bytes,
         &req.algorithm,
         // A payload from a task caller: the VTA cannot parse it.
@@ -340,8 +432,11 @@ pub(super) async fn handle_sign(
     )
     .await
     {
-        Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Ok(mut body) => {
+            body.key_id = key_names::wire_id(&named, &body.key_id);
+            success_response(&doc, body)
+        }
+        Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -368,6 +463,10 @@ pub(super) async fn handle_sign_sshsig(
     }
     let req: SignSshsigPayload = match parse_payload(&doc) {
         Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
         Err(resp) => return resp,
     };
     let invalid = |reason: String| reject_declared(&doc, error_codes::INVALID_ARGUMENT, reason);
@@ -398,7 +497,7 @@ pub(super) async fn handle_sign_sshsig(
         &state.key_engine,
         &state.audit_sink,
         auth,
-        req.key_id.as_str(),
+        &named.storage,
         &algorithm,
         req.namespace.as_str(),
         hash_name,
@@ -410,7 +509,7 @@ pub(super) async fn handle_sign_sshsig(
     {
         Ok(body) => {
             let response = SignSshsigResponse::builder()
-                .key_id(body.key_id)
+                .key_id(key_names::wire_id(&named, &body.key_id))
                 .algorithm(response_algorithm)
                 .signature(body.signature);
             match SignSshsigResponse::try_from(response) {
@@ -427,7 +526,7 @@ pub(super) async fn handle_sign_sshsig(
             reject_declared(&doc, error_codes::FAILED_PRECONDITION, m)
         }
         Err(SshsigRefusal::InvalidArgument(m)) => invalid(m),
-        Err(SshsigRefusal::App(e)) => app_error_to_reject(&doc, e),
+        Err(SshsigRefusal::App(e)) => key_names::refusal(&doc, &named, e),
     }
 }
 
@@ -437,6 +536,7 @@ pub(super) async fn handle_sign_sshsig(
 /// scope are the same refusal.
 fn protocol_sign_refusal(
     doc: &TrustTask<Value>,
+    named: &key_names::Named,
     refusal: operations::keys::ProtocolSignRefusal,
     codes: ProtocolSignCodes,
 ) -> TrustTaskOutcome {
@@ -527,8 +627,10 @@ fn protocol_sign_refusal(
             format!("the signer DID does not list the key under {purpose}"),
             Some(serde_json::json!({ "proofPurpose": purpose })),
         ),
-        R::App(crate::error::AppError::NotFound(m)) => reject_declared(doc, codes.not_found, m),
-        R::App(e) => app_error_to_reject(doc, e),
+        R::App(e) => match key_names::reword(doc, named, e) {
+            crate::error::AppError::NotFound(m) => reject_declared(doc, codes.not_found, m),
+            e => app_error_to_reject(doc, e),
+        },
     }
 }
 
@@ -580,23 +682,19 @@ pub(super) async fn handle_sign_jws(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let (key_id, header, payload) = match &req {
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let (header, payload) = match &req {
         SignJwsPayload::Variant0 {
-            key_id,
-            header,
-            payload,
-            ..
-        } => (key_id.as_str(), header, JwsPayload::Json(payload)),
+            header, payload, ..
+        } => (header, JwsPayload::Json(payload)),
         SignJwsPayload::Variant1 {
-            key_id,
             header,
             payload_base64_url,
             ..
-        } => (
-            key_id.as_str(),
-            header,
-            JwsPayload::Base64Url(payload_base64_url.as_str()),
-        ),
+        } => (header, JwsPayload::Base64Url(payload_base64_url.as_str())),
         _ => {
             return reject_with(
                 &doc,
@@ -619,7 +717,7 @@ pub(super) async fn handle_sign_jws(
         &state.key_engine,
         &state.audit_sink,
         auth,
-        key_id,
+        &named.storage,
         header,
         payload,
         TRANSPORT_TRUST_TASK,
@@ -630,7 +728,7 @@ pub(super) async fn handle_sign_jws(
             let response = (|| {
                 SignJwsResponse::try_from(
                     SignJwsResponse::builder()
-                        .key_id(key_id)
+                        .key_id(named.wire.as_str())
                         .alg(alg.parse::<SignJwsAlg>()?)
                         .jws(jws),
                 )
@@ -647,6 +745,7 @@ pub(super) async fn handle_sign_jws(
         }
         Err(refusal) => protocol_sign_refusal(
             &doc,
+            &named,
             refusal,
             ProtocolSignCodes {
                 not_found: error_codes::NOT_FOUND,
@@ -681,6 +780,10 @@ pub(super) async fn handle_sign_csr(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
     let signed = operations::keys::sign_csr(
         &state.keys_ks,
         &state.imported_ks,
@@ -690,7 +793,7 @@ pub(super) async fn handle_sign_csr(
         &state.key_engine,
         &state.audit_sink,
         auth,
-        req.key_id.as_str(),
+        &named.storage,
         &req.subject,
         req.subject_alt_names.as_ref(),
         TRANSPORT_TRUST_TASK,
@@ -702,7 +805,7 @@ pub(super) async fn handle_sign_csr(
         Ok((csr, public_key)) => {
             let response = SignCsrResponse::try_from(
                 SignCsrResponse::builder()
-                    .key_id(req.key_id.as_str())
+                    .key_id(named.wire.as_str())
                     .csr(csr)
                     .public_key(public_key),
             );
@@ -718,6 +821,7 @@ pub(super) async fn handle_sign_csr(
         }
         Err(refusal) => protocol_sign_refusal(
             &doc,
+            &named,
             refusal,
             ProtocolSignCodes {
                 not_found: error_codes::NOT_FOUND,
@@ -748,8 +852,11 @@ pub(super) async fn handle_sign_document(
     if let Err(e) = auth.require_write() {
         return app_error_to_reject(&doc, e);
     }
-    let req: SignDocumentPayload = match parse_payload(&doc) {
-        Ok(r) => r,
+    if let Err(resp) = parse_payload::<SignDocumentPayload>(&doc) {
+        return resp;
+    }
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
         Err(resp) => return resp,
     };
     let Some(document) = doc.payload.get("document").cloned() else {
@@ -772,7 +879,7 @@ pub(super) async fn handle_sign_document(
         operations::persona::PersonaStores::from_state(state),
         state.did_resolver.as_ref(),
         auth,
-        req.key_id.as_str(),
+        &named.storage,
         &document,
         text("proofPurpose"),
         text("created"),
@@ -784,7 +891,7 @@ pub(super) async fn handle_sign_document(
     match signed {
         Ok(s) => {
             let body = serde_json::json!({
-                "keyId": req.key_id.as_str(),
+                "keyId": named.wire.as_str(),
                 "signerDid": s.signer_did,
                 "document": s.document,
                 "proof": s.proof,
@@ -804,6 +911,7 @@ pub(super) async fn handle_sign_document(
         }
         Err(refusal) => protocol_sign_refusal(
             &doc,
+            &named,
             refusal,
             ProtocolSignCodes {
                 not_found: error_codes::NOT_FOUND,
@@ -904,13 +1012,15 @@ pub(super) async fn handle_derive_and_sign_document(
     }
 }
 
-/// Handler for `keys/import-wrapping-key/0.1`. Admin only — the authority
+/// Handler for `keys/import-wrapping-key/0.1` and `0.2`. Admin only — the authority
 /// `keys/import` needs, since a wrapping key is useful for nothing else and
 /// each one costs this agent memory until it expires.
 ///
 /// Mints a fresh Ed25519 key pair per request and keeps only its X25519
 /// counterpart, in memory, single-use, for 60 seconds
-/// ([`vta_keys::wrapping::WrappingKeyCache`]). The public half goes back as a
+/// ([`vta_keys::wrapping::WrappingKeyCache`]), with an X-Wing key pair held
+/// the same way; 0.2 returns its public half as `kemKey`, for the post-quantum
+/// sealed transfer v2. The public half goes back as a
 /// `did:key` in this agent's signed response, which a producer must verify
 /// before sealing to it: the transports that need a wrapping key are the ones
 /// with an intermediary that could substitute its own. Replaces
@@ -922,23 +1032,39 @@ pub(super) async fn handle_import_wrapping_key(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use vti_specs::keys::import_wrapping_key::v0_1 as spec;
+    use vti_specs::keys::import_wrapping_key::v0_2 as spec;
     if let Err(e) = auth.require_admin() {
         return app_error_to_reject(&doc, e);
     }
+    // 0.2 is 0.1 plus `kemKey` in the response; the request is the same empty
+    // object, so one payload type reads both.
     if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
         return resp;
     }
+    let v0_2 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2;
     let key = state.wrapping_cache.generate().await;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "wrappingKey": key.public_did,
         "keyId": key.kid,
         "expiresAt": key.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     });
-    // Through the generated type, so the `did:key:z6Mk…` pattern is checked on
-    // the way out.
-    match serde_json::from_value::<spec::Response>(body) {
-        Ok(r) => success_response(&doc, r),
+    // The X-Wing key generated with the wrapping key: a 0.2 producer seals the
+    // post-quantum v2 to it. 0.1's response is closed, so it is left out there
+    // — the cache opens a v1 bundle to the same entry either way.
+    if v0_2 {
+        body["kemKey"] = serde_json::json!(key.kem_key);
+    }
+    // Through the generated type, so the `did:key:z6Mk…` and `kemKey`
+    // patterns are checked on the way out.
+    let checked = if v0_2 {
+        serde_json::from_value::<spec::Response>(body).map(|r| success_response(&doc, r))
+    } else {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        serde_json::from_value::<vti_specs::keys::import_wrapping_key::v0_1::Response>(body)
+            .map(|r| success_response(&doc, r))
+    };
+    match checked {
+        Ok(outcome) => outcome,
         Err(e) => reject_with(
             &doc,
             RejectReason::InternalError {
@@ -972,6 +1098,46 @@ pub(super) async fn handle_import(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // In the authenticated caller's own namespace (CONVENTIONS §6.2 item 1),
+    // settled before any key material is unwrapped.
+    let handle = match key_names::creator_handle(state, auth, &doc).await {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
+
+    // `keys/import/0.3` dropped the legacy JWE carrier: a key arrives sealed
+    // (sealed transfer v1, or v2 to the wrapping key's `kemKey`) or in the
+    // clear over an end-to-end channel. The 0.3 schema refuses the member
+    // already; refused here too, so a 0.3 request can never reach the JWE
+    // opener, which stays only while 0.1 and 0.2 are served.
+    if req.private_key_jwe.is_some()
+        && doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "keys/import/0.3 has no `privateKeyJwe` carrier — seal the key to a \
+                         wrapping key (`keys/import-wrapping-key`) and send `privateKeySealed`"
+                    .to_string(),
+            },
+        );
+    }
+
+    // `keys/import` 0.1 and 0.2 are deprecated in favour of 0.3 (post-quantum
+    // plan step 4): served until a later release unpins them and removes the
+    // JWE opener, and every use is logged so operators can see who still sends
+    // them.
+    let uri = doc.type_uri.to_string();
+    if uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3 {
+        tracing::warn!(
+            caller = %auth.did,
+            task = %uri,
+            jwe = req.private_key_jwe.is_some(),
+            "deprecated: keys/import 0.1 and 0.2 will be removed; move the caller to \
+             keys/import/0.3 and seal the key with `privateKeySealed` (the JWE carrier \
+             goes with them)"
+        );
+    }
 
     if req.private_key_multibase.is_some()
         && crate::trust_tasks::transport::current()
@@ -1062,6 +1228,7 @@ pub(super) async fn handle_import(
         &state.audit_sink,
         auth,
         operations::keys::ImportKeyParams {
+            owner_handle: Some(handle.clone()),
             key_type: req.key_type,
             private_key_bytes,
             label: req.label,
@@ -1071,8 +1238,13 @@ pub(super) async fn handle_import(
     )
     .await
     {
-        Ok(body) => success_response(&doc, ImportKeyResponseBody { key: body }),
-        Err(e) => app_error_to_reject(&doc, e),
+        Ok(body) => success_response(
+            &doc,
+            ImportKeyResponseBody {
+                key: wire_created(body, &handle, auth, key_names::owner_aware(&doc)),
+            },
+        ),
+        Err(e) => key_names::naming_refusal(&doc, e),
     }
 }
 
@@ -1187,6 +1359,8 @@ mod key_export_tests {
                 .insert(
                     crate::keys::store_key(id),
                     &KeyRecord {
+                        owner: None,
+                        owner_handle: None,
                         key_id: id.into(),
                         derivation_path: "m/26'/0'/0'/0'".into(),
                         key_type: KeyType::Ed25519,
@@ -1213,6 +1387,9 @@ mod key_export_tests {
             );
             let mut super_admin = claims("did:key:zRootAdmin", Role::Admin);
             super_admin.allowed_contexts.clear();
+            // The caller's own key (VTI-B084): a bare id names a key in the
+            // caller's namespace.
+            crate::test_support::give_key_to(&state, id, &super_admin.did).await;
             let out = super::super::transport::with_confidentiality(
                 super::super::transport::TransportConfidentiality::EndToEnd,
                 handle_export_secret(&state, &super_admin, doc),
@@ -1279,15 +1456,32 @@ mod import_wrapping_key_tests {
     use serde_json::{Value, json};
 
     async fn ask(state: &crate::server::AppState, seed: u8, role: Role) -> Value {
+        ask_task(
+            state,
+            seed,
+            role,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            json!({}),
+        )
+        .await
+    }
+
+    async fn ask_task(
+        state: &crate::server::AppState,
+        seed: u8,
+        role: Role,
+        type_uri: &str,
+        payload: Value,
+    ) -> Value {
         let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
         let (did, _) = crate::test_support::did_for_seed(seed);
         let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            "type": vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            "type": type_uri,
             "issuer": did,
             "recipient": vta_did,
             "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "payload": {},
+            "payload": payload,
         }))
         .unwrap();
         crate::test_support::sign_as(seed, &mut doc);
@@ -1362,6 +1556,92 @@ mod import_wrapping_key_tests {
             state.wrapping_cache.unwrap_sealed(&armored).await.is_err(),
             "single use"
         );
+    }
+
+    /// keys/import-wrapping-key/0.2 + keys/import/0.3: the answer carries a
+    /// `kemKey` (0.1's does not), and a key sealed under the post-quantum v2 to
+    /// it imports over HTTPS — the whole v2 round trip.
+    #[tokio::test]
+    async fn a_key_sealed_v2_to_the_wrapping_kem_key_imports() {
+        use base64::Engine as _;
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
+            SealedPayloadV1, VERSION_V2, armor, seal_payload_to,
+        };
+        let (state, _dir) = build_signing_test_app_state().await;
+        let v0_1 = ask(&state, 0x68, Role::Admin).await;
+        assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
+
+        let answer = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            json!({}),
+        )
+        .await;
+        assert!(
+            answer["proof"].is_object(),
+            "the answer is signed: {answer}"
+        );
+        let recipient = Recipient::for_published_key(
+            answer["payload"]["wrappingKey"].as_str().expect("{answer}"),
+            answer["payload"]["kemKey"].as_str(),
+        )
+        .unwrap();
+        assert!(matches!(recipient, Recipient::XWing(_)), "{answer}");
+        let bundle = seal_payload_to(
+            &recipient,
+            [8u8; 16],
+            ProducerAssertion {
+                producer_did: "did:key:z6MkProducer".into(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::RawPrivateKey(RawPrivateKey {
+                key_type: "ed25519".into(),
+                key_bytes_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode([0x44u8; 32]),
+            }),
+            &InMemoryNonceStore::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle.version, VERSION_V2);
+        let imported = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+            json!({
+                "keyType": "ed25519",
+                "privateKeySealed": armor::encode(&bundle),
+                "label": "pq-imported",
+            }),
+        )
+        .await;
+        assert_eq!(
+            imported["payload"]["key"]["origin"], "imported",
+            "{imported}"
+        );
+    }
+
+    /// keys/import/0.3 has no `privateKeyJwe` carrier: a request naming one is
+    /// malformed, and never reaches the legacy opener.
+    #[tokio::test]
+    async fn keys_import_0_3_refuses_a_jwe_carrier_as_malformed() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let out = ask_task(
+            &state,
+            0x68,
+            Role::Admin,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+            json!({
+                "keyType": "ed25519",
+                "privateKeyJwe": "kid.eph.nonce.ct",
+            }),
+        )
+        .await;
+        assert_eq!(out["payload"]["code"], "malformedRequest", "{out}");
     }
 
     /// The authority `keys/import` needs: anyone else is refused.

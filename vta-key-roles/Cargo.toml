@@ -1,0 +1,37 @@
+[package]
+name = "vta-key-roles"
+description = "Key roles for the VTA's durable identities: method profiles and the key-role eligibility gate"
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+# Published: `vta-service`, which publishes, depends on it (step 3 of the
+# key-roles plan, the key-role-identity check), and a published crate needs its
+# whole dependency closure on crates.io.
+publish.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `key_assurance` (the `keyAssurance` declaration and its recovery commitment),
+# `keys::KeyType`'s multicodec table, and the generated `vta/dids/*` wire types
+# re-exported as `vta_sdk::specs`. No feature: all three are unconditional.
+vta-sdk = { path = "../vta-sdk", version = "0.107", default-features = false }
+multibase = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Validates `methodParameters` against the method profile's own schema
+# (CONVENTIONS §3.3). Default features off, as the workspace pins it: no
+# remote or file resolvers, so a schema can never reach out.
+jsonschema = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+trust-tasks-rs = { workspace = true }
+vti-specs = { path = "../vti-specs" }
+
+[lints]
+workspace = true

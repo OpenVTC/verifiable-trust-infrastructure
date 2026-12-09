@@ -148,6 +148,10 @@ pub(super) async fn sign_payload_bytes(
     // Scope before existence: an out-of-scope caller gets the same refusal for
     // a key that exists and one that does not.
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
 
     if record.status != KeyStatus::Active {
         return Err(AppError::Validation(
@@ -173,7 +177,7 @@ pub(super) async fn sign_payload_bytes(
         // contexts by naming it here — the filter intersects with the context
         // scope, never widens it. Placed BEFORE the policy quota so a refused
         // call burns none of the context's daily sign budget.
-        require_key_in_caller_scope(&caller, key_id)?;
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
         // Context policy is a resource-bound guardrail: it constrains the key's
         // context regardless of the actor — even the super-admin. This is what
         // lets a higher authority (e.g. a VTC/fleet-pushed policy) or the
@@ -184,7 +188,7 @@ pub(super) async fn sign_payload_bytes(
         // (and super-admin-only, gated below).
         let context = crate::operations::key_custody::load_sign_context(contexts_ks, ctx).await?;
         let policy = context.policy();
-        if !policy.allows_signing_key(key_id) {
+        if !policy.allows_signing_key(vta_keys::owner::wire_name(&record)) {
             return Err(AppError::Forbidden(format!(
                 "signing key {key_id} is not permitted by the policy of context {ctx}"
             )));
@@ -202,7 +206,7 @@ pub(super) async fn sign_payload_bytes(
         // Gate 4 applies to unscoped keys too: the filter can only ever
         // *narrow* whatever the context dimension allowed, and a super-admin
         // whose entry names specific keys asked to be bound to them.
-        require_key_in_caller_scope(&caller, key_id)?;
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
     }
 
     // What gets signed, which is not always what was handed in: an opaque
@@ -410,6 +414,10 @@ pub async fn sign_sshsig(
     }
 
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     if record.status != KeyStatus::Active {
         return Err(SshsigRefusal::KeyNotActive(format!(
             "key {key_id} is not active and cannot sign"
@@ -513,6 +521,10 @@ pub(super) async fn protocol_signing_key(
     key_id: &str,
 ) -> Result<(KeyRecord, SignAlgorithm, vta_sdk::jws::JwsKey), ProtocolSignRefusal> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
+    // From here on, the key as stored: a name the caller gave may have resolved
+    // in its own namespace (VTI-B084).
+    let stored_id = record.key_id.clone();
+    let key_id = stored_id.as_str();
     if record.status != KeyStatus::Active {
         return Err(ProtocolSignRefusal::KeyNotActive(format!(
             "key {key_id} is not active and cannot sign"
@@ -1235,6 +1247,7 @@ mod tests {
             &h.acl_ks,
             &super_admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1257,6 +1270,7 @@ mod tests {
             &h.acl_ks,
             &tenant,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/0'/0'/0'".into()),
@@ -1279,6 +1293,8 @@ mod tests {
         // neither exported nor used to sign, even by its own context's admin.
         let now = chrono::Utc::now();
         let planted = KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: "planted".into(),
             derivation_path: "m/26'/0'/0'/0'".into(),
             key_type: KeyType::Ed25519,
@@ -1384,6 +1400,7 @@ mod tests {
             &h.acl_ks,
             &auth,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1466,6 +1483,7 @@ mod tests {
             &h.keys_ks,
             &auth,
             ListKeysParams {
+                owner_handle: None,
                 cursor: None,
                 limit: None,
                 status: None,
@@ -1634,6 +1652,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1712,6 +1731,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -1764,6 +1784,7 @@ mod tests {
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1877,6 +1898,7 @@ mod tests {
                 &h.acl_ks,
                 &admin,
                 CreateKeyParams {
+                    owner_handle: None,
                     internal: false,
                     key_type: KeyType::Ed25519,
                     derivation_path: None,
@@ -1985,6 +2007,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2051,6 +2074,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/77'/0'".into()),
@@ -2149,6 +2173,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2206,6 +2231,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,
@@ -2258,6 +2284,7 @@ mod tests {
             &h.acl_ks,
             &admin,
             CreateKeyParams {
+                owner_handle: None,
                 internal: false,
                 key_type: KeyType::Ed25519,
                 derivation_path: Some("m/26'/2'/99'/0'".into()),
@@ -2499,6 +2526,7 @@ mod tests {
             &h.acl_ks,
             &h.super_admin_auth(),
             CreateKeyParams {
+                owner_handle: None,
                 internal: true,
                 key_type: KeyType::Ed25519,
                 derivation_path: None,

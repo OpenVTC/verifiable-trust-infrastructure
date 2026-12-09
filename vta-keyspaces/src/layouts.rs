@@ -52,6 +52,25 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"key:",
             segments: &[Segment::hidden_rest()],
         },
+        // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
+        // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
+        Family {
+            name: "owner_did",
+            head: b"owner_did:",
+            segments: &[Segment::hidden_rest()],
+        },
+        Family {
+            name: "owner_handle",
+            head: b"owner_handle:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // Set once the boot-time owner migration has attributed every key
+        // record written before owner namespaces.
+        Family {
+            name: "owner_migrated",
+            head: b"key_owner_migrated",
+            segments: &[],
+        },
         Family {
             name: "seed",
             head: b"seed:",

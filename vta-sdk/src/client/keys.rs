@@ -6,11 +6,32 @@ use super::{
     RotateSeedRequest, RotateSeedResponse, SignResponse, VtaClient, WrappingKeyResponse,
 };
 use crate::error::VtaError;
-use crate::keys::{KeyRecord, KeyType};
+use crate::keys::{KeyRecord, KeyRef, KeyType};
 use crate::protocols::key_management::derive_and_sign::DeriveAndSignResultBody;
 use crate::protocols::key_management::derive_and_sign_document::DeriveAndSignDocumentResultBody;
 use crate::protocols::key_management::sign::SignAlgorithm;
 use crate::trust_tasks;
+
+/// The largest page `keys/list/0.3` allows (its schema's `limit.maximum`).
+/// The client checks every request against the schema before sending, so a
+/// larger `limit` is refused locally; [`VtaClient::list_all_keys`] pages at
+/// this size.
+pub const KEYS_LIST_MAX_LIMIT: u64 = 100;
+
+/// The most pages [`VtaClient::list_all_keys`] reads before deciding the VTA
+/// is misbehaving: a cursor that never ends must not spin a client. At the
+/// maximum page size this is 100,000 keys.
+const KEYS_LIST_MAX_PAGES: usize = 1000;
+
+/// `{ "keyId", "keyOwner"? }` — how every `keys/*` 0.2 request names a key.
+#[cfg(feature = "client")]
+fn key_body(key: KeyRef<'_>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "keyId": key.key_id });
+    if let Some(owner) = key.owner {
+        body["keyOwner"] = owner.into();
+    }
+    body
+}
 
 #[cfg(feature = "client")]
 impl VtaClient {
@@ -52,7 +73,7 @@ impl VtaClient {
         };
         let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody = self
             .rpc_tt(
-                trust_tasks::TASK_KEYS_CREATE_0_1,
+                trust_tasks::TASK_KEYS_CREATE_0_2,
                 serde_json::to_value(&body)?,
                 30,
             )
@@ -72,7 +93,9 @@ impl VtaClient {
 
     /// Import an externally-created private key.
     ///
-    /// Canonical `keys/import/0.1` on **every** transport. The carrier is a
+    /// `keys/import/0.3` on **every** transport, or 0.2 when the request
+    /// carries `private_key_jwe` (0.3 has no JWE carrier) or the VTA does not
+    /// serve 0.3. The carrier is a
     /// confidentiality decision the VTA enforces rather than a formatting one:
     /// `private_key_sealed` and `private_key_jwe` encrypt to the VTA and are
     /// accepted anywhere, while the cleartext `private_key_multibase` is
@@ -93,13 +116,29 @@ impl VtaClient {
             label: req.label.clone(),
             context_id: req.context_id.clone(),
         };
-        let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody = self
-            .rpc_tt(
-                trust_tasks::TASK_KEYS_IMPORT_0_1,
-                serde_json::to_value(&body)?,
-                30,
-            )
-            .await?;
+        let value = serde_json::to_value(&body)?;
+        // `keys/import/0.3` is 0.2 without the JWE carrier (post-quantum plan
+        // step 4: a JWE is sealed by a classical key agreement only). A request
+        // with no JWE asks 0.3; a VTA that does not serve 0.3 yet
+        // (`unsupportedType` / `unsupportedVersion`) refuses before doing
+        // anything, so the same request is asked at 0.2, whose response is
+        // 0.3's. A JWE request can only be 0.2.
+        let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody =
+            if req.private_key_jwe.is_none() {
+                match self
+                    .rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_3, value.clone(), 30)
+                    .await
+                {
+                    Err(VtaError::UnsupportedTaskType { .. }) => {
+                        self.rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_2, value, 30)
+                            .await?
+                    }
+                    other => other?,
+                }
+            } else {
+                self.rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_2, value, 30)
+                    .await?
+            };
         Ok(ImportKeyResponse {
             key_id: wrapped.key.key_id,
             key_type: wrapped.key.key_type,
@@ -113,7 +152,8 @@ impl VtaClient {
 
     /// `keys/list/0.2` — one page of key records. Pass the previous page's
     /// `next_cursor` as `cursor` (`None` for the first page); a page carrying
-    /// no `next_cursor` is the last.
+    /// no `next_cursor` is the last. `limit` is at most
+    /// [`KEYS_LIST_MAX_LIMIT`]; to read every key, use [`Self::list_all_keys`].
     pub async fn list_keys(
         &self,
         cursor: Option<&str>,
@@ -121,8 +161,52 @@ impl VtaClient {
         status: Option<&str>,
         context_id: Option<&str>,
     ) -> Result<ListKeysResponse, VtaError> {
+        self.list_keys_of(cursor, limit, status, context_id, None)
+            .await
+    }
+
+    /// `keys/list/0.3`, read to the end: every key record matching `status`
+    /// and `context_id`, paged by the cursor at [`KEYS_LIST_MAX_LIMIT`]. Only
+    /// an absent `nextCursor` ends it; a listing that does not end within
+    /// 1000 pages is refused rather than returned partial.
+    ///
+    /// Use this, not one [`Self::list_keys`] call with a large `limit`, when
+    /// the caller needs every key: the specification caps a page at 100.
+    pub async fn list_all_keys(
+        &self,
+        status: Option<&str>,
+        context_id: Option<&str>,
+    ) -> Result<Vec<KeyRecord>, VtaError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..KEYS_LIST_MAX_PAGES {
+            let page = self
+                .list_keys(cursor.as_deref(), KEYS_LIST_MAX_LIMIT, status, context_id)
+                .await?;
+            all.extend(page.keys);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(all),
+            }
+        }
+        Err(VtaError::Protocol(format!(
+            "keys/list did not end after {KEYS_LIST_MAX_PAGES} pages; refusing to return a \
+             partial list"
+        )))
+    }
+
+    /// [`Self::list_keys`] narrowed to one owner's namespace — `keys/list/0.3`,
+    /// whose records carry `owner`.
+    pub async fn list_keys_of(
+        &self,
+        cursor: Option<&str>,
+        limit: u64,
+        status: Option<&str>,
+        context_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<ListKeysResponse, VtaError> {
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_LIST_0_2,
+            trust_tasks::TASK_KEYS_LIST_0_3,
             serde_json::to_value(crate::protocols::key_management::list::ListKeysBody {
                 cursor: cursor.map(str::to_string),
                 limit: Some(limit),
@@ -130,23 +214,24 @@ impl VtaClient {
                     .map(str::to_string)
                     .and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()),
                 context_id: context_id.map(str::to_string),
+                owner: owner.map(str::to_string),
             })?,
             30,
         )
         .await
     }
 
-    pub async fn get_key(&self, key_id: &str) -> Result<KeyRecord, VtaError> {
+    /// `keys/show/0.2`. A key this caller may not read is answered exactly as
+    /// one that does not exist, so both are [`VtaError::NotFound`].
+    pub async fn get_key<'a>(&self, key: impl Into<KeyRef<'a>>) -> Result<KeyRecord, VtaError> {
+        let key = key.into();
+        let key_id = key.key_id;
         // Canonical `keys/show/0.1` answers `{ key }`, with `key: null` for a
         // key the maintainer does not hold — a successful answer, not an error.
         // This method promises a record, so absence becomes `NotFound` here
         // rather than a decode failure the caller cannot interpret.
         let wrapped: crate::protocols::key_management::get::GetKeyResponseBody = self
-            .rpc_tt(
-                trust_tasks::TASK_KEYS_SHOW_0_1,
-                serde_json::json!({ "keyId": key_id }),
-                30,
-            )
+            .rpc_tt(trust_tasks::TASK_KEYS_SHOW_0_2, key_body(key), 30)
             .await?;
         wrapped
             .key
@@ -164,11 +249,16 @@ impl VtaClient {
     ///
     /// The response is private key material in the clear: never log it, never
     /// cache it in a shared store, never put it in a diagnostic bundle.
-    pub async fn get_key_secret(&self, key_id: &str) -> Result<GetKeySecretResponse, VtaError> {
+    pub async fn get_key_secret<'a>(
+        &self,
+        key: impl Into<KeyRef<'a>>,
+    ) -> Result<GetKeySecretResponse, VtaError> {
+        let key = key.into();
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1,
+            trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2,
             serde_json::to_value(crate::protocols::key_management::secret::GetKeySecretBody {
-                key_id: key_id.to_string(),
+                key_id: key.key_id.to_string(),
+                key_owner: key.owner.map(str::to_string),
             })?,
             30,
         )
@@ -179,24 +269,18 @@ impl VtaClient {
     ///
     /// Sends the base64url-encoded payload to the VTA, which derives the key,
     /// signs in memory, and returns the signature. Key material never leaves VTA.
-    pub async fn sign(
+    pub async fn sign<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         payload: &[u8],
         algorithm: SignAlgorithm,
     ) -> Result<SignResponse, VtaError> {
         use base64::Engine;
         let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_0_1,
-            serde_json::json!({
-                "keyId": key_id,
-                "payload": payload_b64,
-                "algorithm": algorithm,
-            }),
-            30,
-        )
-        .await
+        let mut body = key_body(key.into());
+        body["payload"] = payload_b64.into();
+        body["algorithm"] = serde_json::to_value(algorithm)?;
+        self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_0_2, body, 30).await
     }
 
     /// `keys/sign-sshsig/0.1` — an SSHSIG signature over `message_hash` (the
@@ -211,9 +295,9 @@ impl VtaClient {
     /// verify the signature over the same signed data before using it.
     ///
     /// Needs the `sign-sshsig` capability (or `sign`, which confers more).
-    pub async fn sign_sshsig(
+    pub async fn sign_sshsig<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         algorithm: crate::protocols::key_management::sign_sshsig::SignSshsigAlgorithm,
         namespace: &str,
         hash_algorithm: crate::protocols::key_management::sign_sshsig::SshsigHashAlgorithm,
@@ -221,8 +305,15 @@ impl VtaClient {
     ) -> Result<crate::protocols::key_management::sign_sshsig::SignSshsigResponse, VtaError> {
         use crate::protocols::key_management::sign_sshsig::SignSshsigPayload;
         use base64::Engine;
+        let key = key.into();
         let payload = SignSshsigPayload::builder()
-            .key_id(key_id)
+            .key_id(key.key_id)
+            .key_owner(
+                key.owner
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|e| VtaError::Validation(format!("keyOwner: {e}")))?,
+            )
             .algorithm(algorithm)
             .namespace(namespace)
             .hash_algorithm(hash_algorithm)
@@ -230,7 +321,7 @@ impl VtaClient {
         let payload = SignSshsigPayload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("keys/sign-sshsig request: {e}")))?;
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1,
+            trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-sshsig: {e}")))?,
             30,
@@ -247,14 +338,15 @@ impl VtaClient {
     /// against the key's public half before relying on it.
     ///
     /// Needs the `sign-jws` capability; `sign` does not confer it.
-    pub async fn sign_jws(
+    pub async fn sign_jws<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         header: serde_json::Map<String, serde_json::Value>,
         payload: serde_json::Map<String, serde_json::Value>,
     ) -> Result<crate::protocols::key_management::sign_jws::SignJwsResponse, VtaError> {
         use crate::protocols::key_management::sign_jws::SignJwsPayload;
-        let mut body = serde_json::json!({ "keyId": key_id, "payload": payload });
+        let mut body = key_body(key.into());
+        body["payload"] = serde_json::Value::Object(payload);
         if !header.is_empty() {
             body["header"] = serde_json::Value::Object(header);
         }
@@ -263,7 +355,7 @@ impl VtaClient {
         let payload: SignJwsPayload = serde_json::from_value(body)
             .map_err(|e| VtaError::Validation(format!("keys/sign-jws request: {e}")))?;
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+            trust_tasks::TASK_KEYS_SIGN_JWS_0_2,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-jws: {e}")))?,
             30,
@@ -279,15 +371,16 @@ impl VtaClient {
     /// Use the returned `document` exactly as it is: the proof covers every
     /// member sent. Needs the `sign-document` capability; `sign` does not
     /// confer it.
-    pub async fn sign_document(
+    pub async fn sign_document<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         document: serde_json::Value,
         proof_purpose: Option<&str>,
     ) -> Result<crate::protocols::key_management::sign_document::SignDocumentResponse, VtaError>
     {
         use crate::protocols::key_management::sign_document::SignDocumentPayload;
-        let mut body = serde_json::json!({ "keyId": key_id, "document": document });
+        let mut body = key_body(key.into());
+        body["document"] = document;
         if let Some(purpose) = proof_purpose {
             body["proofPurpose"] = purpose.into();
         }
@@ -296,7 +389,7 @@ impl VtaClient {
         // whole.
         serde_json::from_value::<SignDocumentPayload>(body.clone())
             .map_err(|e| VtaError::Validation(format!("keys/sign-document request: {e}")))?;
-        self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1, body, 30)
+        self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, body, 30)
             .await
     }
 
@@ -310,23 +403,30 @@ impl VtaClient {
     /// before submitting the request to a CA.
     ///
     /// Needs the `sign-csr` capability; `sign` does not confer it.
-    pub async fn sign_csr(
+    pub async fn sign_csr<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         subject: Vec<crate::protocols::key_management::sign_csr::SignCsrRdnAttribute>,
         subject_alt_names: Option<
             crate::protocols::key_management::sign_csr::SignCsrSubjectAltNames,
         >,
     ) -> Result<crate::protocols::key_management::sign_csr::SignCsrResponse, VtaError> {
         use crate::protocols::key_management::sign_csr::SignCsrPayload;
+        let key = key.into();
         let payload = SignCsrPayload::builder()
-            .key_id(key_id)
+            .key_id(key.key_id)
+            .key_owner(
+                key.owner
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|e| VtaError::Validation(format!("keyOwner: {e}")))?,
+            )
             .subject(subject)
             .subject_alt_names(subject_alt_names);
         let payload = SignCsrPayload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("keys/sign-csr request: {e}")))?;
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_SIGN_CSR_0_1,
+            trust_tasks::TASK_KEYS_SIGN_CSR_0_2,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-csr: {e}")))?,
             30,
@@ -399,35 +499,36 @@ impl VtaClient {
         .await
     }
 
-    pub async fn invalidate_key(&self, key_id: &str) -> Result<InvalidateKeyResponse, VtaError> {
-        self.invalidate_key_with_reason(key_id, None).await
+    pub async fn invalidate_key<'a>(
+        &self,
+        key: impl Into<KeyRef<'a>>,
+    ) -> Result<InvalidateKeyResponse, VtaError> {
+        self.invalidate_key_with_reason(key, None).await
     }
 
     /// [`Self::invalidate_key`] with the `reason` member of `keys/revoke/0.1`.
-    pub async fn invalidate_key_with_reason(
+    pub async fn invalidate_key_with_reason<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         reason: Option<&str>,
     ) -> Result<InvalidateKeyResponse, VtaError> {
-        let mut body = serde_json::json!({ "keyId": key_id });
+        let mut body = key_body(key.into());
         if let Some(r) = reason {
             body["reason"] = serde_json::Value::String(r.to_string());
         }
-        self.rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_1, body, 30)
+        self.rpc_tt(trust_tasks::TASK_KEYS_REVOKE_0_2, body, 30)
             .await
     }
 
-    pub async fn rename_key(
+    pub async fn rename_key<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         new_key_id: &str,
     ) -> Result<RenameKeyResponse, VtaError> {
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_RENAME_0_1,
-            serde_json::json!({ "keyId": key_id, "newKeyId": new_key_id }),
-            30,
-        )
-        .await
+        let mut body = key_body(key.into());
+        body["newKeyId"] = new_key_id.into();
+        self.rpc_tt(trust_tasks::TASK_KEYS_RENAME_0_2, body, 30)
+            .await
     }
 
     /// Set whether a key's private half may be released.
@@ -441,30 +542,30 @@ impl VtaClient {
     /// or a live step-up. A restriction the party who imposed it can lift
     /// unilaterally protects against accident but not against a compromised
     /// caller holding that party's credentials, which is the case it exists for.
-    pub async fn set_key_exportability(
+    pub async fn set_key_exportability<'a>(
         &self,
-        key_id: &str,
+        key: impl Into<KeyRef<'a>>,
         exportable: bool,
     ) -> Result<
         crate::protocols::key_management::set_exportability::SetKeyExportabilityResultBody,
         VtaError,
     > {
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1,
-            serde_json::json!({ "keyId": key_id, "exportable": exportable }),
-            30,
-        )
-        .await
+        let mut body = key_body(key.into());
+        body["exportable"] = exportable.into();
+        self.rpc_tt(trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, body, 30)
+            .await
     }
 
     // ── Import key methods ──────────────────────────────────────────
 
     /// A fresh, single-use wrapping key to seal a private key to before
-    /// [`import_key`](Self::import_key) — `keys/import-wrapping-key/0.1`.
+    /// [`import_key`](Self::import_key) — `keys/import-wrapping-key/0.2`.
     ///
-    /// The key is an Ed25519 `did:key`; seal to its X25519 counterpart
-    /// (`affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes`) before
-    /// `expiresAt`, and use it once. Reachable over every transport, though a
+    /// The key is an Ed25519 `did:key` plus, from a VTA that seals v2, an
+    /// X-Wing `kemKey`: seal under the post-quantum v2 to `kemKey` when it is
+    /// present, otherwise to the `did:key`'s X25519 counterpart
+    /// ([`crate::sealed_transfer::Recipient::for_published_key`] chooses),
+    /// before `expiresAt`, and use it once. Reachable over every transport, though a
     /// DIDComm or TSP client does not need it: those carry the cleartext
     /// `privateKeyMultibase` end-to-end encrypted.
     ///
@@ -488,7 +589,7 @@ impl VtaClient {
             ));
         }
         self.rpc_tt(
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
+            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
             serde_json::json!({}),
             30,
         )
@@ -539,7 +640,7 @@ mod exportability_tests {
         let _ = client.set_key_exportability("app-signing-key", false).await;
 
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1);
+        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2);
         assert_eq!(payload["keyId"], "app-signing-key");
         assert_eq!(
             payload["exportable"], false,
@@ -563,7 +664,7 @@ mod exportability_tests {
             .invalidate_key_with_reason("k1", Some("leaked in a log"))
             .await;
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_REVOKE_0_1);
+        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_REVOKE_0_2);
         assert_eq!(payload["keyId"], "k1");
         assert_eq!(payload["reason"], "leaked in a log");
 
@@ -591,7 +692,25 @@ mod exportability_tests {
         let _ = client.set_key_exportability("app-signing-key", true).await;
 
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1);
+        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2);
         assert_eq!(payload["exportable"], true);
+    }
+}
+
+#[cfg(test)]
+mod list_limit_tests {
+    /// [`super::KEYS_LIST_MAX_LIMIT`] is the pinned `keys/list/0.3` schema's
+    /// own maximum: a page size above it is refused before anything is sent
+    /// (`pnm contexts reprovision` asked for 10000 and never reached the VTA).
+    #[test]
+    fn the_page_size_is_the_specification_maximum() {
+        let schema = vti_specs::schema_index::schema_for(crate::trust_tasks::TASK_KEYS_LIST_0_3)
+            .expect("keys/list/0.3 is pinned");
+        let schema: serde_json::Value = serde_json::from_str(schema).unwrap();
+        let max = schema
+            .pointer("/properties/limit/maximum")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("no limit maximum in {schema}"));
+        assert_eq!(super::KEYS_LIST_MAX_LIMIT, max);
     }
 }

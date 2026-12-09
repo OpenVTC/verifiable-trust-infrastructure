@@ -32,11 +32,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // the payload is what the VTA actually acts on.
 
 const TASK_ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.4";
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.2";
+const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.3";
 const TASK_AUDIT_LIST: &str = "https://trusttasks.org/spec/audit/list/0.2";
 /// `get_key_secret` dispatches this: the operation moved to the seeds slice
 /// because it acts on the seed behind the key, not the key itself.
-const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.1";
+const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.2";
 const TASK_VTA_DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 
 /// A success response document carrying `payload`.
@@ -491,6 +491,49 @@ async fn list_keys_paginates_query_params() {
     assert_eq!(resp.keys.len(), 1);
 }
 
+/// `list_all_keys` pages by the cursor at the specification's maximum page
+/// size, never past it, and stops only on a page with no `nextCursor`.
+#[tokio::test]
+async fn list_all_keys_follows_the_cursor_at_the_maximum_page_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "limit": KEYS_LIST_MAX_LIMIT, "status": "active", "contextId": "ctx-a" }
+        })))
+        .and(no_payload_key("cursor"))
+        .respond_with(
+            tt_ok(json!({
+                "keys": [key_record_json("k1"), key_record_json("k2")],
+                "nextCursor": "page-2"
+            }))
+            .await,
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(auth_match())
+        .and(body_partial_json(json!({
+            "type": TASK_KEYS_LIST,
+            "payload": { "cursor": "page-2", "limit": KEYS_LIST_MAX_LIMIT }
+        })))
+        .respond_with(tt_ok(json!({ "keys": [key_record_json("k3")] })).await)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = client(&server).await;
+    let keys = c
+        .list_all_keys(Some("active"), Some("ctx-a"))
+        .await
+        .unwrap();
+    let ids: Vec<_> = keys.iter().map(|k| k.key_id.as_str()).collect();
+    assert_eq!(ids, ["k1", "k2", "k3"]);
+}
+
 #[tokio::test]
 async fn get_key_path_encodes_did_fragment() {
     let server = MockServer::start().await;
@@ -673,6 +716,71 @@ async fn import_key_posts() {
     let resp = c.import_key(req).await.unwrap();
     assert_eq!(resp.key_id, "imported");
     assert_eq!(resp.origin, KeyOrigin::Imported);
+}
+
+/// A request without a JWE asks `keys/import/0.3`; a VTA that does not serve
+/// 0.3 refuses it before doing anything, and the same request is asked at 0.2.
+#[tokio::test]
+async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.3", 1).await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: Some("armored".into()),
+        private_key_jwe: None,
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["privateKeySealed"], "armored");
+}
+
+/// `keys/import/0.3` has no JWE carrier, so a JWE request goes at 0.2 only.
+#[tokio::test]
+async fn a_jwe_import_goes_at_0_2_only() {
+    let server = MockServer::start().await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/import/0.2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(imported_key_envelope("imported")).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = ImportKeyRequest {
+        key_type: KeyType::Ed25519,
+        private_key_sealed: None,
+        private_key_jwe: Some("a.b.c.d.e".into()),
+        private_key_multibase: None,
+        label: None,
+        context_id: None,
+    };
+    assert_eq!(c.import_key(req).await.unwrap().key_id, "imported");
 }
 
 // ── Seeds ───────────────────────────────────────────────────────────
@@ -2353,7 +2461,7 @@ async fn mount_presign_vta(
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
-) -> vti_specs::external::credentials::issue::v0_3::Payload {
+) -> vti_specs::external::credentials::issue::v0_4::Payload {
     let mut presign = json!({ "prefix": "rooms/x/", "objectKey": "o", "requests": ops });
     if let Some(id) = upload_id {
         presign["uploadId"] = json!(id);
@@ -2361,7 +2469,7 @@ fn presign_request(
     serde_json::from_value(json!({
         "account": "a", "context": "c", "ttlSeconds": 300, "presign": presign,
     }))
-    .expect("a valid issue/0.3 presign payload")
+    .expect("a valid issue/0.4 presign payload")
 }
 
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
@@ -2436,6 +2544,58 @@ async fn a_single_operation_too_large_is_not_asked_again() {
         "{err:?}"
     );
     assert_eq!(*asked.lock().unwrap(), [(1, false)]);
+}
+
+// ── external/credentials/issue 0.4, falling back to 0.3 ─────────────────
+
+/// `external/credentials/issue/0.4`: a VTA that does not serve 0.4 refuses it
+/// `unsupportedType` before doing anything, and is asked the same request at
+/// 0.3, whose request and response are 0.4's.
+#[tokio::test]
+async fn external_credentials_issue_falls_back_to_0_3_at_a_vta_without_0_4() {
+    let server = MockServer::start().await;
+    let _v4 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/external/credentials/issue/0.4",
+        1,
+    )
+    .await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/external/credentials/issue/0.3",
+        ))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response(json!({
+                    "expiresAt": "2030-01-01T00:00:00Z",
+                    "sealedCredential": format!(
+                        "-----BEGIN VTA SEALED BUNDLE-----\n{}\n-----END VTA SEALED BUNDLE-----\n",
+                        "x".repeat(64)
+                    ),
+                    "presign": { "prefix": "rooms/x/", "objectKey": "o",
+                                 "requests": [{ "operation": "head" }] },
+                }))
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = presign_request(None, vec![json!({ "operation": "head" })]);
+    c.external_credentials_issue(&req).await.unwrap();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["presign"]["objectKey"], "o");
 }
 
 // ── rooms/keys/act 0.2, falling back to 0.1 ─────────────────────────

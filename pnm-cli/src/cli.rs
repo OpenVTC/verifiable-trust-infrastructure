@@ -3406,8 +3406,8 @@ pub(crate) enum BootstrapCommands {
         #[arg(long)]
         label: Option<String>,
         /// Make a version 1 (X25519-only) request, for a producer that takes
-        /// only a did:key and a nonce — today the TEE mnemonic export
-        /// (`vta/attestation/mnemonic-export/1.1`). Not post-quantum.
+        /// only a did:key and a nonce — such as a VTA serving only
+        /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum.
         #[arg(long)]
         classical: bool,
     },
@@ -3848,7 +3848,7 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
-    /// Open a sealed `vta/attestation/mnemonic-export/1.1` backup bundle.
+    /// Open a sealed `vta/attestation/mnemonic-export` (1.1 or 1.2) backup bundle.
     Mnemonic {
         #[command(subcommand)]
         command: MnemonicCommands,
@@ -5237,7 +5237,10 @@ pub(crate) enum ContextCommands {
     /// existing VTA-stored Ed25519 key's seed backs the admin credential
     /// — the `did:key` the mediator operator uses to authenticate back
     /// to the VTA for ACL-gated operations. Omit to interactively select
-    /// from existing keys or create a new one.
+    /// from the context's existing admin credential keys (keys whose
+    /// `did:key` already holds an admin entry for this context only) or
+    /// create a new one. A DID's verification-method key is never offered,
+    /// and `--admin-key` naming one is refused (VTI-KEY-021).
     Reprovision {
         /// Context ID to reprovision
         #[arg(long)]
@@ -6138,6 +6141,11 @@ pub(crate) enum KeyCommands {
     Get {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Reveal private key material (multibase)
         #[arg(long)]
         secret: bool,
@@ -6147,6 +6155,11 @@ pub(crate) enum KeyCommands {
     Revoke {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Optional rationale, recorded in the audit log (`keys/revoke/0.1`
         /// `reason`).
         #[arg(long)]
@@ -6175,6 +6188,11 @@ pub(crate) enum KeyCommands {
     SetExportability {
         /// Key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Whether the private half may be released.
         #[arg(long)]
         exportable: bool,
@@ -6183,6 +6201,11 @@ pub(crate) enum KeyCommands {
     Rename {
         /// Current key ID
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// New key ID
         new_key_id: String,
     },
@@ -6200,6 +6223,10 @@ pub(crate) enum KeyCommands {
         /// FILTER: only keys belonging to this context.
         #[arg(long)]
         context: Option<String>,
+        /// FILTER: only free-standing keys this owner (a DID) holds
+        /// (`keys/list/0.3`).
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
     },
     /// Export secret key material for one or more keys
     Secrets {
@@ -6232,6 +6259,11 @@ pub(crate) enum KeyCommands {
     BundleKey {
         /// The key's id (`pnm keys list`)
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// Path to the recipient's request JSON (`vtc oid4vp request`,
         /// `pnm bootstrap request`).
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
@@ -6254,6 +6286,11 @@ pub(crate) enum KeyCommands {
     SignCsr {
         /// The key's id (`pnm keys list`); P-256 or Ed25519
         key_id: String,
+        /// The key's owner (a DID), for a free-standing key another owner
+        /// holds. Without it a bare key ID names one of your own keys
+        /// (`keys/*/0.2`, VTI-B084); a DID URL needs no owner.
+        #[arg(long, value_name = "DID")]
+        owner: Option<String>,
         /// CN: the common name
         #[arg(long)]
         common_name: String,

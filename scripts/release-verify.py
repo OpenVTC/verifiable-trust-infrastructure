@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Verify-build the crates a release will publish, in a job that cannot publish.
+
+    python3 scripts/release-verify.py verify [CRATE]     `cargo package` them (or CRATE alone)
+    python3 scripts/release-verify.py covered CRATES...  fail unless every crate a release
+                                                         would publish is among CRATES
+
+Why (SEC-4254, the openvtc #651 / dtg-credentials #54 shape). `cargo publish`
+without `--no-verify` compiles the packaged crate's whole dependency tree, and
+every build script and proc macro in it runs as a child of the publishing step.
+In a job with `id-token: write` each of them can read
+ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN and mint its own crates.io token, and the
+step's CARGO_REGISTRY_TOKEN is in their environment. The `release` environment's
+approval does not help: the build runs after it.
+
+So publish.yml verifies in `release-plz-verify` (contents: read, no environment,
+no id-token) with `verify`, and the publishing job runs release-plz with
+`publish_no_verify = true` (release-plz.toml) and RUSTC=/bin/false, so nothing
+compiles there and a step that tried to would fail closed. `covered` runs in the
+publishing job, before the token exchange, and refuses to go on if the set of
+crates about to publish is not one this script verified.
+
+"The crates a release publishes" is what release-plz publishes: every
+publishable workspace member (`publish` unset in its manifest) whose version is
+not on crates.io yet, read from the sparse index. Unlike release-pending.py this
+includes a crate with no version on crates.io at all, because release-plz
+attempts those too.
+
+`verify` packages every one of them in a single `cargo package` call: cargo
+orders them and resolves an unpublished workspace dependency from the packages
+it just built, so a dependent is verified against the version about to ship, as
+the old `cargo publish` per crate did against the one it had just uploaded.
+Index errors fail the run (unlike release-pending.py, which fails toward asking
+for approval): a verify set read from a broken index is not a verify set.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+INDEX = "https://index.crates.io"
+CRATE_NAME = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+
+# What a cargo child must never see. The OIDC request pair mints a crates.io
+# token; a registry token publishes with one.
+OIDC_VARS = ("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+
+
+def child_env():
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k not in OIDC_VARS
+        and k != "CARGO_REGISTRY_TOKEN"
+        and not (k.startswith("CARGO_REGISTRIES_") and k.endswith("_TOKEN"))
+    }
+
+
+def index_path(name):
+    n = name.lower()
+    if len(n) <= 2:
+        return f"{len(n)}/{n}"
+    if len(n) == 3:
+        return f"3/{n[0]}/{n}"
+    return f"{n[0:2]}/{n[2:4]}/{n}"
+
+
+def published_versions(name):
+    """Every version of `name` the index lists; empty if it has none."""
+    req = urllib.request.Request(
+        f"{INDEX}/{index_path(name)}",
+        headers={"User-Agent": "vti-release-verify (CI)", "Cache-Control": "no-cache"},
+    )
+    err = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                body = resp.read().decode()
+            return {json.loads(line)["vers"] for line in body.splitlines() if line.strip()}
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return set()
+            err = e
+        except (urllib.error.URLError, TimeoutError) as e:
+            err = e
+        time.sleep(5 * (attempt + 1))
+    sys.exit(f"could not read the crates.io index for {name}: {err}")
+
+
+def publishable():
+    """[(name, version)] of every publishable workspace member, sorted by name."""
+    meta = json.loads(
+        subprocess.run(
+            ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+            cwd=ROOT, capture_output=True, text=True, check=True, env=child_env(),
+        ).stdout
+    )
+    # `publish = false` reads as `[]`; publishable crates have `null`.
+    return sorted((p["name"], p["version"]) for p in meta["packages"] if p.get("publish") is None)
+
+
+def pending():
+    return [(n, v) for n, v in publishable() if v not in published_versions(n)]
+
+
+def output(**kv):
+    lines = "".join(f"{k}={v}\n" for k, v in kv.items())
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write(lines)
+    print(lines, end="")
+
+
+def cmd_verify(args):
+    present = [k for k in OIDC_VARS if k in os.environ]
+    if present or os.environ.get("CARGO_REGISTRY_TOKEN"):
+        # The whole point of this script. Refuse rather than build there.
+        sys.exit(
+            f"refusing to verify-build with {', '.join(present) or 'CARGO_REGISTRY_TOKEN'} set: "
+            "run this in a job without `id-token: write` or a registry token (publish.yml "
+            "`release-plz-verify`)"
+        )
+    if args:
+        if len(args) != 1 or not re.fullmatch(CRATE_NAME, args[0]):
+            sys.exit("verify takes at most one crate name")
+        names = dict(publishable())
+        if args[0] not in names:
+            sys.exit(f"{args[0]} is not a publishable workspace member")
+        crates = [args[0]]
+    else:
+        crates = [n for n, _ in pending()]
+    if not crates:
+        print("nothing to verify: every publishable crate's version is on crates.io")
+        output(crates="")
+        return 0
+    print(f"verify: {' '.join(crates)}", flush=True)
+    cmd = ["cargo", "package"]
+    # vtc-service only (`publish_allow_dirty`, release-plz.toml): its web
+    # bundles are gitignored, and the job checks before this that they are the
+    # only difference from the commit. `--allow-dirty` applies to the whole
+    # call, so it is passed only when vtc-service is in it.
+    if "vtc-service" in crates:
+        cmd.append("--allow-dirty")
+    for c in crates:
+        cmd += ["-p", c]
+    print(f"$ {' '.join(cmd)}", flush=True)
+    rc = subprocess.run(cmd, cwd=ROOT, env=child_env()).returncode
+    if rc:
+        sys.exit(f"cargo package failed (exit {rc}); nothing was published")
+    output(crates=" ".join(crates))
+    return 0
+
+
+def cmd_covered(args):
+    verified = set(" ".join(args).split())
+    todo = [n for n, _ in pending()]
+    missing = [n for n in todo if n not in verified]
+    if missing:
+        for n in missing:
+            print(f"::error::{n} would publish but was not verified by release-plz-verify")
+        return 1
+    print(f"every crate about to publish was verified: {' '.join(todo) or '(none)'}")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("verify", "covered"):
+        sys.exit(__doc__)
+    return {"verify": cmd_verify, "covered": cmd_covered}[sys.argv[1]](sys.argv[2:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

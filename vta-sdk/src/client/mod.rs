@@ -428,6 +428,7 @@ mod credentials;
 mod did_templates;
 mod dids;
 mod keys;
+pub use keys::KEYS_LIST_MAX_LIMIT;
 // Consumed from `vta-service`'s dev-dependency, which enables the feature the
 // ordinary way. `cargo -p vta-sdk --features test-loopback` does *not* rebuild
 // this crate — the workspace patches `vta-sdk` onto itself, so the `-p` node
@@ -437,7 +438,10 @@ mod app_state;
 mod external;
 pub use external::presign_split_at;
 #[cfg(feature = "sealed-transfer")]
-pub use external::{open_external_credential, seal_external_secret};
+pub use external::{
+    open_external_credential, open_external_credential_either, open_external_credential_pq,
+    seal_external_secret,
+};
 mod calendar;
 mod collection;
 mod findtime;
@@ -1036,7 +1040,7 @@ impl VtaClient {
         session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
 
         Ok(Self::tsp_transport(
             session,
@@ -1093,7 +1097,7 @@ impl VtaClient {
         session
             .relate(vta_did)
             .await
-            .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}")))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
 
         Ok(Self::tsp_transport(
             session,
@@ -1332,7 +1336,7 @@ impl VtaClient {
             Transport::Tsp { session, .. } => session
                 .relate(vta_did)
                 .await
-                .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
             Transport::DIDComm { session, tsp, .. } => match tsp {
                 // TSP rides the DIDComm session's own socket, so the
                 // relationship is formed on that session.
@@ -1341,7 +1345,7 @@ impl VtaClient {
                 Some(TspLeg::Separate { session, .. }) => session
                     .relate(vta_did)
                     .await
-                    .map_err(|e| VtaError::TspTransport(format!("TSP relationship failed: {e}"))),
+                    .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref())),
                 // The Trust-Task surface is on DIDComm. Authcrypt carries its
                 // own sender authentication and has no relationship concept,
                 // so there is nothing to form.
@@ -2654,7 +2658,9 @@ impl VtaClient {
     fn reply_proof_is_load_bearing(doc_type: &str) -> bool {
         doc_type.strip_suffix("#response").is_some_and(|uri| {
             uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1
+                || uri == crate::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2
                 || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
+                || uri == crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
         })
     }
 
@@ -2859,6 +2865,16 @@ impl VtaClient {
             .is_some_and(|(_, local)| local == "notFound")
         {
             return Some(VtaError::NotFound(message.to_string()));
+        }
+
+        // `keys:alreadyExists` (`keys/{create,import,rename}/0.2`): the name is
+        // taken in the caller's own namespace — the same `Conflict` the
+        // `taskFailed` marker carries, so the CLI's guidance still fires.
+        if code
+            .rsplit_once(':')
+            .is_some_and(|(_, local)| local == "alreadyExists")
+        {
+            return Some(VtaError::Conflict(message.to_string()));
         }
 
         // `permissionDenied` is the caller's authorization, which is a

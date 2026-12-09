@@ -119,6 +119,7 @@ pub(crate) mod hcp;
 mod health;
 mod helpers;
 mod idempotency;
+mod key_names;
 mod keys;
 mod management;
 mod memory;
@@ -266,9 +267,11 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PASSKEY_VMS_REVOKE_0_1,
     // Provision-integration — requires `webvh`.
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
     // The attestation slice — requires `tee`: the mnemonic export and the
     // three public reads.
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
@@ -3084,17 +3087,39 @@ dispatch_table! {
     // ─── Keys slice ──────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_2 => keys::handle_list
         [ None Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_3 => keys::handle_list
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_1 => keys::handle_create
+        [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2 => keys::handle_create
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_1 => keys::handle_import
         [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_2 => keys::handle_import
+        [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3 => keys::handle_import
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1 => keys::handle_import_wrapping_key
+        [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2 => keys::handle_import_wrapping_key
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1 => keys::handle_get
         [ None Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2 => keys::handle_get
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_1 => keys::handle_rename
         [ Mutating None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_2 => keys::handle_rename
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_1 => keys::handle_revoke
+        [ Destructive None false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_2 => keys::handle_revoke
         [ Destructive None false ],
     // `Mutating` and `Metadata`: it changes one member of a key record and
     // discloses only the record. It never reads or releases key material — the
@@ -3102,10 +3127,16 @@ dispatch_table! {
     // one.
     vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1 => keys::handle_set_exportability
         [ Mutating Metadata false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2 => keys::handle_set_exportability
+        [ Mutating Metadata false ],
     // `None Secret false`: it reads existing material and changes nothing, and
     // what it discloses is a private key. Same classification as
     // `vta/contexts/secrets`, for the same reason — the act is disclosure.
     vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1 => keys::handle_export_secret
+        [ None Secret false ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2 => keys::handle_export_secret
         [ None Secret false ],
     // ─── Health + restore slice ─────────────────────────────────
     // The public flags (any caller, `vta_sdk::trust_tasks::PUBLIC_URIS`) and
@@ -3120,6 +3151,9 @@ dispatch_table! {
     // any caller may send with no identity (`vta_sdk::trust_tasks::PUBLIC_URIS`).
     #[cfg(feature = "tee")]
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1 => attestation::handle_mnemonic_export
+        [ Mutating Secret false ],
+    #[cfg(feature = "tee")]
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2 => attestation::handle_mnemonic_export
         [ Mutating Secret false ],
     #[cfg(feature = "tee")]
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1 => attestation::handle_status
@@ -3143,18 +3177,33 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_1 => keys::handle_sign
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_2 => keys::handle_sign
+        [ None None true ],
     // Matches the spec's declarations (none / none / actsAsSubject), as
     // `keys/sign` beside it does.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1 => keys::handle_sign_sshsig
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2 => keys::handle_sign_sshsig
+        [ None None true ],
     // Both declare sideEffects none, discloses none, actsAsSubject.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1 => keys::handle_sign_jws
         [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2 => keys::handle_sign_jws
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_1 => keys::handle_sign_csr
+        [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_2 => keys::handle_sign_csr
         [ None None true ],
     // sideEffects none, discloses none, actsAsSubject — the proof is the
     // signer DID's own assertion.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1 => keys::handle_sign_document
+        [ None None true ],
+    // The same task under owner namespaces (VTI-B084).
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2 => keys::handle_sign_document
         [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
@@ -3309,6 +3358,8 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_EXTERNAL_ACCOUNTS_DELETE_0_1 => external::handle_delete
         [ Destructive Metadata false ],
     vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3 => external::handle_issue
+        [ Mutating Secret true ],
+    vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4 => external::handle_issue
         [ Mutating Secret true ],
     // ─── Hidden-vetting PCS engine (`vta/pcs/*`) ───────────────────
     // Classes match each specification's own declarations. `actsAsSubject` is
@@ -3684,6 +3735,10 @@ dispatch_table! {
     // for the principal's key — NOT on `Sign`, which would grant far more.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2 => room_keys::handle_present
         [ None Metadata false ],
+    // 0.2, plus an optional earlier end for the leaf and an opaque grant identifier for the
+    // audit row; neither enters the authorization decision.
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3 => room_keys::handle_present_v0_3
+        [ None Metadata false ],
     // Group custody: how a group reaches this VTA, and what it does with one.
     // Three inbound (a room's owner reaching us) and one outbound-facing; only
     // `open` is capability-gated, because only it is our own principal asking.
@@ -4053,6 +4108,12 @@ dispatch_table! {
     // renamed member. Cut over instead.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_3
+        => provision_integration::handle_request
+        [ Mutating Secret false ],
+    // 0.4: 0.3 plus the holder's `kemKey` (sealed transfer v2). The response is
+    // 0.3's, so both are served from one handler.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
         => provision_integration::handle_request
         [ Mutating Secret false ],
     // ─── WebVH-DID-lifecycle slice (feature-gated: webvh) ────────

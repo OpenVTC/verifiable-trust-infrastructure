@@ -11,34 +11,17 @@ impl VtaClient {
         &self,
         context_id: &str,
     ) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, VtaError> {
-        let page_size = 100u64;
-        let mut cursor: Option<String> = None;
         let mut secrets = Vec::new();
-
-        loop {
-            let resp = self
-                .list_keys(
-                    cursor.as_deref(),
-                    page_size,
-                    Some("active"),
-                    Some(context_id),
-                )
+        for key in self.list_all_keys(Some("active"), Some(context_id)).await? {
+            // Named with its owner: a listed key may be another owner's
+            // (VTI-B084), and a bare name means only the caller's own.
+            let secret_resp = self
+                .get_key_secret(crate::keys::KeyRef::with_owner(
+                    &key.key_id,
+                    key.owner.as_deref(),
+                ))
                 .await?;
-
-            if resp.keys.is_empty() {
-                break;
-            }
-
-            for key in &resp.keys {
-                let secret_resp = self.get_key_secret(&key.key_id).await?;
-                let secret = crate::did_key::secret_from_key_response(&secret_resp)?;
-                secrets.push(secret);
-            }
-
-            match resp.next_cursor {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
+            secrets.push(crate::did_key::secret_from_key_response(&secret_resp)?);
         }
 
         Ok(secrets)

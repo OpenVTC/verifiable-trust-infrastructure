@@ -503,6 +503,7 @@ mod tests {
         async fn sign_jws(
             &self,
             _: &str,
+            _: Option<&str>,
             _: serde_json::Map<String, Value>,
             _: serde_json::Map<String, Value>,
         ) -> Result<String, AppError> {

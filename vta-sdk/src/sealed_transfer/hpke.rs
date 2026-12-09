@@ -191,6 +191,23 @@ impl XWingPublicKey {
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.0.as_slice()).into()
     }
+
+    /// Parse the key as a Trust Task carries it (`kemKey`): base64url without
+    /// padding, 1622 characters.
+    pub fn from_wire(text: &str) -> Result<Self, SealedTransferError> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(|e| SealedTransferError::Base64(format!("kemKey: {e}")))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// The key as a Trust Task carries it (`kemKey`): base64url without
+    /// padding.
+    pub fn to_wire(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
 }
 
 impl std::fmt::Debug for XWingPublicKey {
@@ -281,6 +298,31 @@ pub fn derive_xwing_keypair(ed25519_seed: &[u8; 32]) -> (XWingSecret, XWingPubli
     xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
 }
 
+/// Domain tag for [`derive_xwing_keypair_for_key_agreement`]: an X-Wing key
+/// derived from an X25519 key-agreement secret, as a DID's published
+/// `XWingKeyAgreementKey2026` method is (keys/_shared/0.2 CONVENTIONS §7).
+const XWING_FROM_X25519_KA_TAG: &[u8] = b"vta-sealed-transfer/v2/kem-from-x25519-ka\0";
+
+/// Derive the X-Wing key pair a DID publishes beside its X25519 key-agreement
+/// key, from that key's 32-byte secret.
+///
+/// Whoever holds the X25519 key-agreement secret holds the X-Wing one too, so
+/// a DID that gains the post-quantum method needs no second secret delivered or
+/// stored. The input is domain-separated (SHA-256 over a tag of its own), so
+/// the X-Wing key — its X25519 half included — is independent of the classical
+/// key it is derived from, and of the X-Wing key
+/// [`derive_xwing_keypair`] makes from an Ed25519 seed.
+pub fn derive_xwing_keypair_for_key_agreement(
+    x25519_secret: &[u8; 32],
+) -> (XWingSecret, XWingPublicKey) {
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    let mut h = Sha256::new();
+    h.update(XWING_FROM_X25519_KA_TAG);
+    h.update(x25519_secret);
+    ikm.copy_from_slice(h.finalize().as_slice());
+    xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
+}
+
 fn xwing_pair(
     (sk, pk): (
         <XWing as KemTrait>::PrivateKey,
@@ -316,7 +358,11 @@ mod cbor_bytes {
                 Ok(v)
             }
         }
-        d.deserialize_bytes(V)
+        // `deserialize_byte_buf`, not `deserialize_bytes`: ciborium's
+        // `deserialize_bytes` reads only into its 4 KiB scratch buffer and
+        // refuses a longer byte string ("invalid type: bytes, expected
+        // bytes"), so a chunk carrying more than that would not open.
+        d.deserialize_byte_buf(V)
     }
 }
 
@@ -391,6 +437,34 @@ mod tests {
         let sealed = seal_v2(&pk, b"payload", b"aad").expect("seal");
         assert_eq!(sealed.kem_encap.len(), XWING_ENCAP_LEN);
         assert_eq!(open_v2(&sk, &sealed, b"aad").expect("open"), b"payload");
+    }
+
+    /// A chunk's ciphertext can be far larger than ciborium's 4 KiB scratch
+    /// buffer (an admin-rotation bundle is); its CBOR byte string must still
+    /// decode.
+    #[test]
+    fn v2_sealed_bytes_larger_than_the_cbor_scratch_buffer_round_trip() {
+        let (sk, pk) = generate_xwing_keypair();
+        let plaintext = vec![0x5a; 64 * 1024];
+        let sealed = seal_v2(&pk, &plaintext, b"aad").expect("seal");
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&sealed, &mut cbor).expect("encode");
+        let decoded: HpkeSealedV2 = ciborium::de::from_reader(&cbor[..]).expect("decode");
+        assert_eq!(open_v2(&sk, &decoded, b"aad").expect("open"), plaintext);
+    }
+
+    /// A v2 chunk's fields are CBOR byte strings on the wire, not arrays.
+    #[test]
+    fn v2_chunk_fields_are_byte_strings() {
+        let sealed = HpkeSealedV2 {
+            kem_encap: vec![1, 2, 3],
+            aead_ciphertext: vec![4, 5],
+        };
+        let mut cbor = Vec::new();
+        ciborium::ser::into_writer(&sealed, &mut cbor).unwrap();
+        let value: ciborium::Value = ciborium::de::from_reader(&cbor[..]).unwrap();
+        let map = value.as_map().unwrap();
+        assert!(map.iter().all(|(_, v)| v.is_bytes()), "{value:?}");
     }
 
     #[test]

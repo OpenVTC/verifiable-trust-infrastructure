@@ -80,6 +80,7 @@ VTA via the `vtc-host` DID template.
 | A community's received notifications and relay decisions | [Community notifications](03-vtc/notifications.md) |
 | Look up a BIP-32 path | [BIP-32 paths](04-reference/bip32-paths.md) |
 | Point Kubernetes liveness / readiness probes at a VTA or VTC | [Health probes](04-reference/health-probes.md) |
+| Configure the TLS terminator in front of a VTA or VTC for post-quantum key exchange (TLS 1.3, `X25519MLKEM768` first) | [Inbound TLS](04-reference/inbound-tls.md) |
 | See or configure what a passkey's attestation records (FIDO metadata, trusted roots), or require attested / certified passkeys per role | [Passkey attestation](04-reference/passkey-attestation.md) |
 | Read the threat model | [Security model](01-concepts/security-model.md) |
 
@@ -156,6 +157,9 @@ How to operate, deploy, and integrate against a VTA.
   what is not in it; staged, boot-applied restore.
 - **[Internal keys](02-vta/internal-keys.md)** — non-extractable signing
   keys the VTA never gives out, not even in a backup or the mnemonic.
+- **[Key owner namespaces](02-vta/key-owner-namespaces.md)** — a
+  free-standing key's name is unique per owner; `keyOwner`, the boot-time
+  attribution of older keys, and DID rotation.
 - **[External accounts](02-vta/external-accounts.md)** — identities a VTA
   holds at clouds and third-party services (an S3-compatible bucket), used by
   bound integrations only through short-lived, sealed credentials.
@@ -287,6 +291,7 @@ How to operate and integrate against a VTC.
 
 - **[BIP-32 paths](04-reference/bip32-paths.md)** — the VTA's
   hierarchical-key derivation specification.
+- **[Inbound TLS](04-reference/inbound-tls.md)** — the services do not terminate TLS; configure the proxy or load balancer in front of them for TLS 1.3 with `X25519MLKEM768` first, on every hop you control, and check it with `openssl s_client`.
 - **[Health probes](04-reference/health-probes.md)** — `/livez`,
   `/readyz` and `/health` on the VTA and VTC: what each checks and the
   Kubernetes probe settings.
@@ -364,6 +369,7 @@ Others:
   *down* is what lets `deny_unknown_fields` stay. Design only; §2 is a proposal
   for the shared registry.
 - **[Key roles — design](05-design-notes/key-roles.md)** — why durable identities split keys by role (attestation, operational, messaging, update, authenticator), protection boundaries, the external recovery key (and why not the VTA's BIP-32 seed), rotation vs revocation, approvals, method profiles, benefits and implications.
+- **[Post-quantum protection for the VTA and its DID document](05-design-notes/post-quantum-vta.md)** — draft: hardened mode by default, HS384 session tokens, sealed transfer v2 over the TSP hybrid KEM (MLKEM768-X25519), post-quantum TLS profiles and the TEE KMS channel; ML-DSA-44 / ML-DSA-65 / MLKEM768-X25519 beside the classical keys in each role, verifiers requiring the post-quantum proof where published, pre-rotation on by default; measured costs and the CNSA 2.0 upgrade path.
 - **[did:webs on KERI v2 — positions](05-design-notes/did-webs-keri-v2.md)** — why VTI's `did:webs` integration is KERI v2 and alpha, our position on each open v1/v2 question (stream versions, mixed logs, v2 designation schemas and their SAIDs, blindable registries, critical designations, superseding recovery), and the rule that every piece is checked both ways against keripy v2.
 - **[did:webs in the VTA](05-design-notes/did-webs-in-the-vta.md)** — creating, hosting, updating and acting as a `did:webs` persona, relationship or integration DID (level 1); why a service DID stays `did:webvh` / `did:scid:vh:1` (VTI-KEY-001); the `vta/webs/dids/*` family, keys, hosting and order of work.
 - **[Key roles — implementation plan](05-design-notes/key-roles-implementation.md)** —

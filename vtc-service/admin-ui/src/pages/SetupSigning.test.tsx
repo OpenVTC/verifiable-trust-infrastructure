@@ -26,12 +26,78 @@ describe("setting up signing", () => {
   it("explains why, and enrols with a label naming this browser", async () => {
     vi.mocked(enrolThisBrowser).mockReturnValue(new Promise(() => {}));
     renderWithProviders(
-      <SetupSigning whoami={WHOAMI} status={{ state: "not-enrolled", consoleDid: "did:key:z6MkOld" }} />,
+      <SetupSigning whoami={WHOAMI} status={{ state: "unrecognised", consoleDid: "did:key:z6MkOld" }} />,
     );
-    expect(screen.getByText(/no longer accepted here/i)).toBeTruthy();
+    expect(screen.getByText(/not one this community recognises/i)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /set up signing/i }));
     expect(await screen.findByRole("button", { name: /waiting for your passkey/i })).toBeTruthy();
     expect(vi.mocked(enrolThisBrowser).mock.calls[0]![0]).toBe(suggestedLabel());
+  });
+
+  // A key the VTC does not recognise is, on a fresh install, usually one left
+  // from an earlier install at the same address: saying it "expired" or "was
+  // revoked" is wrong there, and revoking it afterwards is only a `notFound`.
+  it("claims no revocation for a key the community does not recognise, and asks for none", async () => {
+    vi.mocked(enrolThisBrowser).mockReturnValue(new Promise(() => {}));
+    renderWithProviders(
+      <SetupSigning whoami={WHOAMI} status={{ state: "unrecognised", consoleDid: "did:key:z6MkOld" }} />,
+    );
+    expect(screen.queryByText(/revoked|expired|no longer accepted/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /set up signing/i }));
+    await screen.findByRole("button", { name: /waiting for your passkey/i });
+    expect(vi.mocked(enrolThisBrowser).mock.calls[0]![2]?.revokePrevious).toBeUndefined();
+  });
+
+  it("says a listed key was revoked or expired, and asks for no revocation", async () => {
+    vi.mocked(enrolThisBrowser).mockReturnValue(new Promise(() => {}));
+    const { unmount } = renderWithProviders(
+      <SetupSigning
+        whoami={WHOAMI}
+        status={{
+          state: "lapsed",
+          consoleDid: "did:key:z6MkOld",
+          revokedAt: "2026-10-01T00:00:00Z",
+          expiresAt: "2026-10-23T00:00:00Z",
+        }}
+      />,
+    );
+    expect(screen.getByText(/signing key was revoked on/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /set up signing/i }));
+    await screen.findByRole("button", { name: /waiting for your passkey/i });
+    expect(vi.mocked(enrolThisBrowser).mock.calls[0]![2]?.revokePrevious).toBeUndefined();
+    unmount();
+
+    renderWithProviders(
+      <SetupSigning
+        whoami={WHOAMI}
+        status={{
+          state: "lapsed",
+          consoleDid: "did:key:z6MkOld",
+          revokedAt: null,
+          expiresAt: "2026-10-23T00:00:00Z",
+        }}
+      />,
+    );
+    expect(screen.getByText(/signing key expired on/i)).toBeTruthy();
+  });
+
+  it("revokes another administrator's active key once this browser has its own", async () => {
+    vi.mocked(enrolThisBrowser).mockReturnValue(new Promise(() => {}));
+    renderWithProviders(
+      <SetupSigning
+        whoami={WHOAMI}
+        status={{
+          state: "other-identity",
+          consoleDid: "did:key:z6MkTheirs",
+          identityDid: "did:key:z6MkBob",
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /set up signing/i }));
+    await screen.findByRole("button", { name: /waiting for your passkey/i });
+    expect(vi.mocked(enrolThisBrowser).mock.calls[0]![2]?.revokePrevious).toBe(
+      "did:key:z6MkTheirs",
+    );
   });
 
   it("says the passkey is an existing one, possibly on another device", () => {

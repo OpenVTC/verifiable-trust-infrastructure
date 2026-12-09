@@ -8018,6 +8018,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
  "vta-cli-common",
  "vta-sdk",
@@ -9009,6 +9010,7 @@ dependencies = [
  "affinidi-messaging-core",
  "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
+ "affinidi-rate-limit",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
  "anyhow",
@@ -9020,6 +9022,7 @@ dependencies = [
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
  "futures-util",
+ "ipnetwork",
  "multibase",
  "openmls_rust_crypto",
  "reqwest",
@@ -11826,6 +11829,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vta-key-roles"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "jsonschema 0.63.2",
+ "multibase",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "trust-tasks-rs",
+ "vta-sdk",
+ "vti-specs",
+]
+
+[[package]]
 name = "vta-keys"
 version = "0.61.0"
 dependencies = [
@@ -12130,6 +12149,7 @@ dependencies = [
  "vta-config",
  "vta-external",
  "vta-hcp",
+ "vta-key-roles",
  "vta-keys",
  "vta-keyspaces",
  "vta-persona",
@@ -12948,6 +12968,7 @@ name = "vti-voting-service"
 version = "0.1.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-rate-limit",
  "anyhow",
  "async-trait",
  "axum",
@@ -12955,6 +12976,7 @@ dependencies = [
  "clap",
  "ed25519-dalek 3.0.0",
  "http-body-util",
+ "ipnetwork",
  "multibase",
  "serde",
  "serde_ignored",

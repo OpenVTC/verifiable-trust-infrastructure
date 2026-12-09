@@ -26,6 +26,55 @@ pub(super) fn validate(tpl: &DidTemplate) -> Result<(), TemplateError> {
     Ok(())
 }
 
+/// The rules for an X-Wing key-agreement slot (see [`super::XWING_ALGORITHM`]).
+fn check_xwing_slot(
+    tpl: &DidTemplate,
+    declared: &std::collections::BTreeMap<String, super::KeySlot>,
+    slot: &str,
+    spec: &super::KeySlot,
+) -> Result<(), TemplateError> {
+    if spec.purpose != super::KeyPurpose::KeyAgreement {
+        return Err(TemplateError::Invalid(format!(
+            "key slot '{slot}' names '{}', which only a keyAgreement slot may",
+            super::XWING_ALGORITHM
+        )));
+    }
+    if spec.algorithms.len() != 1 {
+        return Err(TemplateError::Invalid(format!(
+            "key slot '{slot}' names '{}' with other algorithms; an X-Wing slot names it alone, \
+             since its method type is post-quantum and a classical key cannot stand in for it",
+            super::XWING_ALGORITHM
+        )));
+    }
+    if slot == super::SLOT_KA {
+        return Err(TemplateError::Invalid(format!(
+            "the '{}' slot is the DID's X25519 key-agreement key; declare the X-Wing key as a \
+             slot of its own, derived from it",
+            super::SLOT_KA
+        )));
+    }
+    let ka_is_x25519 = declared
+        .get(super::SLOT_KA)
+        .is_some_and(|ka| ka.algorithms.iter().any(|a| a == "x25519"));
+    if !ka_is_x25519 {
+        return Err(TemplateError::Invalid(format!(
+            "key slot '{slot}' is an X-Wing key, which is derived from the X25519 '{}' slot, and \
+             template '{}' declares no such slot",
+            super::SLOT_KA,
+            tpl.name
+        )));
+    }
+    if declared
+        .iter()
+        .any(|(other, s)| other != slot && s.algorithms.iter().any(|a| a == super::XWING_ALGORITHM))
+    {
+        return Err(TemplateError::Invalid(
+            "a template declares at most one X-Wing key-agreement slot".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The `keys` block: only at `schemaVersion` 2+, and every slot must name at
 /// least one algorithm this build recognises.
 fn check_key_slots(tpl: &DidTemplate) -> Result<(), TemplateError> {
@@ -66,6 +115,23 @@ fn check_key_slots(tpl: &DidTemplate) -> Result<(), TemplateError> {
             return Err(TemplateError::Invalid(format!(
                 "key slot '{slot}' names no algorithms; list them most-preferred first"
             )));
+        }
+
+        // An X-Wing key-agreement slot (`keys/_shared/0.2` CONVENTIONS §7):
+        // derived from the `ka` slot's X25519 secret rather than minted at a
+        // path of its own, so it needs that slot, names `xwing` alone (there is
+        // no classical fallback for a key whose method type is post-quantum),
+        // and is published as an `XWingKeyAgreementKey2026` method.
+        if spec.algorithms.iter().any(|a| a == super::XWING_ALGORITHM) {
+            check_xwing_slot(tpl, declared, slot, spec)?;
+            if !used.contains(&DidTemplate::slot_var(slot)) {
+                return Err(TemplateError::Invalid(format!(
+                    "key slot '{slot}' is declared but `{{{}}}` does not appear in the \
+                     document, so the X-Wing key would never be published",
+                    DidTemplate::slot_var(slot)
+                )));
+            }
+            continue;
         }
 
         for algorithm in &spec.algorithms {

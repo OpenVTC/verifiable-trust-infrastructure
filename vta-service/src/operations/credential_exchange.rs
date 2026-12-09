@@ -2849,6 +2849,8 @@ mod tests {
             .insert(
                 crate::keys::store_key(&key_id),
                 &KeyRecord {
+                    owner: None,
+                    owner_handle: None,
                     exportable: None,
                     key_id: key_id.clone(),
                     derivation_path: path.into(),
@@ -3113,6 +3115,8 @@ mod tests {
             .insert(
                 crate::keys::store_key(&key_id),
                 &KeyRecord {
+                    owner: None,
+                    owner_handle: None,
                     exportable: None,
                     key_id: key_id.clone(),
                     derivation_path: path.into(),

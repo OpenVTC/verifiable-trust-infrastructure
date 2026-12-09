@@ -44,7 +44,7 @@ entry. Three layers, each useful alone:
 use layer 2 (§5.2, built in #3135) from the next VTA release, whose
 leaf-lifetime cap shortens how long a withdrawal takes to bite; take layer 3 through the
 credential specification the same way purposes went. The grant itself stays
-the client's: the VTA does not verify it, and `present/0.3` takes only plain
+the client's: the VTA does not verify it, and `present/0.3` (built) takes only plain
 narrowing members and an opaque grant id for its audit row (§5.3). Counts and
 sizes (20 posts, 1000 characters, 12 KiB) stay client policy: §5.4 explains
 why a host cannot hold them cheaply.
@@ -290,6 +290,14 @@ same way an end time does on an older VTA.
 
 ### 5.3 The client's grant on `present`
 
+> **Built.** `rooms/keys/present/0.3` (trustoverip/dtgwg-trust-tasks-tf#1514) is
+> pinned in `vti-specs-rooms` and served beside `0.2`, which is unchanged
+> (`vta-service/src/trust_tasks/room_keys.rs`,
+> `operations/room_oracle.rs::present_as_until`). The audit row records
+> `requestedValidUntil` and `grantId` beside the leaf's `validUntil`; the SDK
+> call is `VtaClient::room_present_v0_3`. Documented in
+> `docs/02-vta/data-rooms.md` §7.
+
 The VTA does not verify the client's grant. Narrowing needs no proof of the
 owner's intent, because asking for less is always allowed; and the bound that
 holds whether or not the agent cooperates is the entry (§5.1, §5.2), not the
@@ -432,8 +440,9 @@ the host is out of scope for this note. If Keyring wants VTI to define an
 2. The next VTA release, with §5.2 (built in #3135: cap, per-room objects,
    tolerant readers): Keyring updates its room-list reader, then writes the
    cap, and end times for offers that end.
-3. `present/0.3` (§5.3), after its dtgwg-trust-tasks-tf change: not built yet.
-   Until then Keyring uses `present/0.2`, which the entry's cap and end times
+3. `present/0.3` (§5.3): built (dtgwg-trust-tasks-tf#1514, pinned and served
+   beside `0.2`). A VTA from before it answers `0.3` with `unsupportedVersion`,
+   and Keyring then uses `present/0.2`, which the entry's cap and end times
    already bound, with the grant under its own `ext` namespace.
 4. Specification and credential work for §5.4, then a VTA and host release;
    Keyring writes per-room floors, and clients show "held by the host", where a
@@ -472,6 +481,7 @@ credential member (§5.4) goes to dtgwg-cred-spec.
   closed schema).
 - `present/0.3` `validUntil` earlier than the entry's limits: the leaf takes
   it; later: the entry's (never widened). `grantId` appears in the audit row.
+  (Built: the `present_0_3_*` tests in `vta-service/src/trust_tasks/room_act.rs`.)
 - Layer 3, if built: a floor on the leaf; `list` omits and `get` refuses older
   records; a curated old record is still refused; a record without `createdAt`
   is refused; a child link lowering the floor invalidates the chain; a chain
@@ -483,7 +493,7 @@ credential member (§5.4) goes to dtgwg-cred-spec.
 |---|---|
 | §5.1 | none (documentation of the intended use) |
 | §5.2 cap, per-room end time, tolerant readers, subset rule, audit, `pnm acl rooms --until` | built (#3135) |
-| §5.3 `present/0.3` with `validUntil` and `grantId` | S, about 1 day, plus the dtgwg-trust-tasks-tf change and pin |
+| §5.3 `present/0.3` with `validUntil` and `grantId` | built (dtgwg-trust-tasks-tf#1514, pinned and served) |
 | §5.4 floor: credential member, library rule, VTA mint, both hosts | M-L, about 1-2 weeks, gated on the credential specification |
 
 ## 8. Decisions asked of the maintainers

@@ -333,6 +333,8 @@ pub async fn run_from_file(path: &Path) -> anyhow::Result<()> {
             mediator_did: inputs.mediator_did.clone(),
         }),
         communities: Default::default(),
+        rate_limits: Default::default(),
+        trust_xff_cidrs: Vec::new(),
     };
     config.validate()?;
     if let Some(parent) = inputs

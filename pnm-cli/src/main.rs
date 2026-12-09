@@ -894,6 +894,7 @@ mod tests {
                 cursor: None,
                 status: None,
                 context: None,
+                owner: None,
             },
         };
         assert!(requires_auth(&cmd));

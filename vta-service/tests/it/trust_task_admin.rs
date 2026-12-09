@@ -44,7 +44,6 @@ struct TestApp {
 /// issues can carry a proof the spine verifies as its own issuer.
 struct Caller {
     seed: u8,
-    #[allow(dead_code)]
     did: String,
     token: String,
 }
@@ -1726,17 +1725,21 @@ async fn scoped_admin_can_only_access_own_context_keys() {
     let scoped_b = ctx
         .login(SEED_SCOPED_B, "admin", vec!["ctx-b".into()])
         .await;
+    // The key is the super-admin's, so it is named with its owner
+    // (`keys/show/0.2`, VTI-B084): a bare name means the caller's own.
     let (status, body) = app
         .task(
             &ctx,
             &scoped_b,
-            vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1,
-            json!({"keyId": key_id}),
+            vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2,
+            json!({"keyId": key_id, "keyOwner": super_admin.did}),
         )
         .await;
+    // Out of reach reads as absent (CONVENTIONS §6.4).
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        !status.is_success(),
-        "scoped admin should not access other context's key, got {status} {body}"
+        body["key"].is_null(),
+        "scoped admin should not see another context's key: {body}"
     );
 
     let scoped_a = ctx
@@ -1746,8 +1749,8 @@ async fn scoped_admin_can_only_access_own_context_keys() {
         .task(
             &ctx,
             &scoped_a,
-            vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1,
-            json!({"keyId": key_id}),
+            vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2,
+            json!({"keyId": key_id, "keyOwner": super_admin.did}),
         )
         .await;
     assert_eq!(status, StatusCode::OK);

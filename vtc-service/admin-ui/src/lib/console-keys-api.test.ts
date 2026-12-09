@@ -4,7 +4,7 @@
 // actually sign with and the identity the session belongs to, it goes through
 // the bound step-up (`postSignedWithStepUp`), a browser with no enrolled key
 // lists nothing rather than failing, and the status the shell gates on is
-// `not-enrolled` only when the VTC said so.
+// `unrecognised` or `lapsed` only when the VTC said so.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -108,15 +108,37 @@ describe("enrolment", () => {
       signingKey: signingKey((payload as { signingKeyDid: string }).signingKeyDid),
     }));
     vi.mocked(postSignedTrustTask).mockResolvedValue({});
-    await enrolThisBrowser("   ", yes);
+    await enrolThisBrowser("   ", yes, { revokePrevious: existing.consoleDid });
     const payload = vi.mocked(postSignedWithStepUp).mock.calls[0]![1] as Record<string, unknown>;
     expect(payload.signingKeyDid).not.toBe(existing.consoleDid);
     expect("deviceLabel" in payload).toBe(false);
-    // The new key is this browser's now, and the one it replaced is retired.
+    // The new key is this browser's now, and the active one it replaced is retired.
     expect((await loadConsoleKey())!.consoleDid).toBe(payload.signingKeyDid);
     expect(vi.mocked(postSignedTrustTask).mock.calls).toEqual([
       [TASK_SIGNING_KEY_REVOKE, { signingKeyDid: existing.consoleDid }],
     ]);
+  });
+
+  // A key the VTC never listed as active (one left from an earlier install at
+  // this address, or a lapsed one) has no delegation to withdraw: revoking it
+  // is only ever answered `notFound`.
+  it("revokes the key it replaces only when told the VTC listed it active", async () => {
+    const existing = await generateConsoleKey();
+    vi.mocked(postSignedWithStepUp).mockImplementation(async (_t, payload) => ({
+      signingKey: signingKey((payload as { signingKeyDid: string }).signingKeyDid),
+    }));
+    await enrolThisBrowser("x", yes);
+    expect((await loadConsoleKey())!.consoleDid).not.toBe(existing.consoleDid);
+    expect(postSignedTrustTask).not.toHaveBeenCalled();
+  });
+
+  it("does not revoke when the key named is not the one this browser held", async () => {
+    await generateConsoleKey();
+    vi.mocked(postSignedWithStepUp).mockImplementation(async (_t, payload) => ({
+      signingKey: signingKey((payload as { signingKeyDid: string }).signingKeyDid),
+    }));
+    await enrolThisBrowser("x", yes, { revokePrevious: "did:key:z6MkSomeoneElse" });
+    expect(postSignedTrustTask).not.toHaveBeenCalled();
   });
 
   it("leaves the key this browser held in place when enrolment fails", async () => {
@@ -289,18 +311,42 @@ describe("signing status", () => {
     expect(status).toMatchObject({ state: "ready", key: { consoleDid: key.consoleDid } });
   });
 
-  it("is not-enrolled when the VTC does not recognise the key", async () => {
+  it("is unrecognised when the VTC does not recognise the key", async () => {
     const key = await generateConsoleKey();
     vi.mocked(postSignedRead).mockRejectedValue({ status: 403, code: "permissionDenied", message: "x" });
     expect(await signingStatus(ADMIN_DID)).toEqual({
-      state: "not-enrolled",
+      state: "unrecognised",
       consoleDid: key.consoleDid,
+    });
+  });
+
+  it("is unrecognised when the VTC's listing does not name the key", async () => {
+    const key = await generateConsoleKey();
+    vi.mocked(postSignedRead).mockResolvedValue({ signingKeys: [signingKey("did:key:z6MkOther")] });
+    expect(await signingStatus(ADMIN_DID)).toEqual({
+      state: "unrecognised",
+      consoleDid: key.consoleDid,
+    });
+  });
+
+  it("is lapsed when the VTC lists the key as no longer active", async () => {
+    const key = await generateConsoleKey();
+    vi.mocked(postSignedRead).mockResolvedValue({
+      signingKeys: [
+        signingKey(key.consoleDid, { active: false, revokedAt: "2026-09-24T00:00:00Z" }),
+      ],
+    });
+    expect(await signingStatus(ADMIN_DID)).toEqual({
+      state: "lapsed",
+      consoleDid: key.consoleDid,
+      revokedAt: "2026-09-24T00:00:00Z",
+      expiresAt: "2026-10-23T10:00:00Z",
     });
   });
 
   // A rate limit, an outage or a 5xx says nothing about the key; sending the
   // operator to enrol on one would be the original bug in a new place.
-  it("throws, rather than answering not-enrolled, when the check itself fails", async () => {
+  it("throws, rather than answering unrecognised, when the check itself fails", async () => {
     await generateConsoleKey();
     vi.mocked(postSignedRead).mockRejectedValue({ status: 429, code: "rateLimited", message: "slow" });
     await expect(signingStatus(ADMIN_DID)).rejects.toMatchObject({ status: 429 });

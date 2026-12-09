@@ -173,7 +173,8 @@ pub(super) async fn load_vta_trust_bundle(
 /// Sign the sealed-transfer producer assertion with the VTA's
 /// purpose-specific Ed25519 key (`{vta_did}#sealed-transfer-0`).
 ///
-/// Signed target: domain-tagged `client_x25519_pub || bundle_id`. The
+/// Signed target: domain-tagged `client_x25519_pub || bundle_id` (v2: with
+/// the SHA-256 of the holder's `kemKey` between them). The
 /// domain tag (`"vta-sealed-transfer/v1\0"`) alone already prevents
 /// signature replay into other signing contexts; separating this key
 /// from `#key-0` adds defence-in-depth:
@@ -185,6 +186,7 @@ pub(super) async fn load_vta_trust_bundle(
 pub(super) async fn build_did_signed_assertion(
     signer: &crate::operations::keys::InternalKeySigner<'_>,
     client_x25519_pub: &[u8; 32],
+    recipient: &vta_sdk::sealed_transfer::Recipient,
     bundle_id: [u8; 16],
 ) -> Result<ProducerAssertion, AppError> {
     use affinidi_data_integrity::signer::Signer as _;
@@ -197,11 +199,18 @@ pub(super) async fn build_did_signed_assertion(
         .ok_or_else(|| AppError::Internal("VTA signing key id missing fragment".into()))?;
     let vta_did = vta_did.to_string();
 
-    let mut to_sign =
-        Vec::with_capacity(vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG.len() + 48);
-    to_sign.extend_from_slice(vta_sdk::sealed_transfer::verify::DID_SIGNED_DOMAIN_TAG);
-    to_sign.extend_from_slice(client_x25519_pub);
-    to_sign.extend_from_slice(&bundle_id);
+    // A v2 assertion binds the KEM key the bundle is sealed to as well, under
+    // its own domain tag, so it cannot be lifted onto a v1 bundle.
+    let to_sign = match recipient {
+        vta_sdk::sealed_transfer::Recipient::XWing(kem) => {
+            vta_sdk::sealed_transfer::verify::did_signed_message_v2(
+                client_x25519_pub,
+                kem,
+                &bundle_id,
+            )
+        }
+        _ => vta_sdk::sealed_transfer::verify::did_signed_message(client_x25519_pub, &bundle_id),
+    };
 
     let signature = signer
         .sign(&to_sign)
@@ -275,9 +284,14 @@ mod assertion_tests {
             .expect("the sealed-transfer key, in custody");
         let client = [7u8; 32];
         let bundle_id = [3u8; 16];
-        let assertion = build_did_signed_assertion(&signer, &client, bundle_id)
-            .await
-            .expect("assertion");
+        let assertion = build_did_signed_assertion(
+            &signer,
+            &client,
+            &vta_sdk::sealed_transfer::Recipient::X25519(client),
+            bundle_id,
+        )
+        .await
+        .expect("assertion");
         assert_eq!(assertion.producer_did, vta_did);
 
         let AssertionProof::DidSigned(proof) = &assertion.proof else {

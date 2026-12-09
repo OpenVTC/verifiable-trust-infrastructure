@@ -215,6 +215,9 @@ vta-support = { path = "../vta-support", version = "0.58" }
 # Key management (seed store, BIP-32 derivation, wrapping), extracted and
 # re-exported as `crate::keys`. Backend features chain to `vta-keys/*`.
 vta-keys = { path = "../vta-keys", version = "0.61" }
+# Key roles (VTI-KEY-070 onward): the key-role-identity check that keeps the
+# level-1 webvh tasks off a key-role identity (CONVENTIONS §3.1).
+vta-key-roles = { path = "../vta-key-roles", version = "0.1" }
 # The bytes a JWS or an eddsa-jcs-2022 proof signs, and the signature itself.
 vta-signing = { path = "../vta-signing", version = "0.1" }
 # Holder credential vault (storage/query/receive/present/status), extracted to
@@ -500,9 +503,13 @@ vta-service = { path = ".", features = ["test-support", "config-seed"] }
 # here rather than from `vta-sdk`'s own tests — the workspace patches `vta-sdk`
 # onto itself, so `-p vta-sdk --features test-loopback` leaves the built unit
 # Fresh and the feature never reaches the compiler.
+# `key-assurance-webvh` compiles `vta_sdk::key_assurance::webvh` for the
+# workspace test run, so its unit tests (a real, witnessed did:webvh log) run
+# in CI; nothing in a build of this crate uses it yet.
 vta-sdk = { path = "../vta-sdk", version = "0.107", features = [
   "provision-client",
   "test-loopback",
+  "key-assurance-webvh",
 ] }
 # `MockVta`, for the integration tests that drive a VTA over the wire. It moved
 # out of `test_support` into its own crate (#2570); path-only, so publishing

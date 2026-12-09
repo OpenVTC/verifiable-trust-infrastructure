@@ -168,13 +168,15 @@ pub(super) async fn handle_member_admin_remove(
 
 /// `vtc/members/purge/0.1` — irreversibly erase a member record.
 ///
-/// **Super-administrator only**, which is a stricter gate than the other three
-/// and must stay one: the bearer route required a super-admin, so the signed
-/// door asks [`AuthClaims::require_super_admin`] the same question —
-/// `Role::Admin` **and** an unrestricted [`vti_common::acl::ActScope`]. Reading
-/// `allowed_contexts.is_empty()` here instead would be the exact inversion
-/// `CLAUDE.md` names: empty means *unrestricted* for an admin and *authorized
-/// nowhere* for anybody else.
+/// `vtc.members.manage`, as `vtc-admin-roles.md` §4 assigns purge (#1924
+/// replaced the super-admin gate the bearer route had with that capability).
+/// What keeps the capability from reaching further than `admin-remove` does is
+/// in [`crate::ceremony::purge_member`]: another live administrator is refused
+/// there (its removal takes VTI-ACL-050's cover check and VTI-APV-019's
+/// consent, which `admin-remove` runs), and every purge takes the actor's
+/// gesture bound to this document, since it cannot be undone. The refusal
+/// asking for the gesture carries `details.stepUpRequest`; the console answers
+/// it with the administrator's passkey and sends the same document again.
 pub(super) async fn handle_member_purge(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -201,7 +203,17 @@ pub(super) async fn handle_member_purge(
     if let Err(e) = vti_common::identifier::validate_did("did", checked.did.as_str()) {
         return app_error_to_reject(&doc, &e);
     }
-    match crate::ceremony::purge_member(state, &actor.did, checked.did.as_str()).await {
+    match crate::ceremony::purge_member(
+        state,
+        &actor.did,
+        checked.did.as_str(),
+        crate::acl::admin_consent::Operation {
+            type_uri: &doc.type_uri.for_routing().to_string(),
+            payload: &doc.payload,
+        },
+    )
+    .await
+    {
         Ok(outcome) => success_response(
             &doc,
             crate::members::ops::remove::RemoveResponse::from(outcome),
@@ -299,9 +311,10 @@ pub(super) async fn handle_member_vmc(
 /// - **The gate the bearer route applied must still refuse what it refused.**
 ///   Losing one silently is the risk in the whole migration, so each refusal
 ///   the REST extractors made has a test here: not an admin (`AdminAuth`), and
-///   for `purge` a context-scoped admin who is not a super-admin
-///   (`require_super_admin`). Plus the operations' own refusals — unknown member,
-///   `role: admin`.
+///   for `purge` an administrator without `vtc.members.manage` (#1924 replaced
+///   the super-admin gate with that capability; the refusal of another
+///   administrator and the gesture are in `tests/it/admin_authority_stopgaps.rs`).
+///   Plus the operations' own refusals — unknown member, `role: admin`.
 #[cfg(test)]
 mod members_admin_tests {
     use super::*;
@@ -519,8 +532,6 @@ mod members_admin_tests {
         assert_eq!(error_code(&out).as_deref(), Some("permissionDenied"));
     }
 
-    // ─── the scope gate `purge` rests on ─────────────────────────────────
-
     // ─── the capability `purge` rests on ─────────────────────────────────
 
     /// An administrator of this community, with a role, who does not hold
@@ -542,6 +553,19 @@ mod members_admin_tests {
         .await
         .expect("seed an auditor");
         p
+    }
+
+    /// Record `actor`'s gesture for purging `did`, as if their passkey had
+    /// answered the step-up every purge asks for (VTI-B126).
+    async fn gesture_for_purge(vtc: &TestVtc, actor: &Party, did: &str) {
+        crate::acl::bound_step_up::record_mark_for_test(
+            &vtc.state,
+            &actor.did,
+            MEMBER_PURGE_TYPE,
+            &json!({ "did": did }),
+        )
+        .await
+        .expect("record the gesture");
     }
 
     /// **`purge` takes `vtc.members.manage`** (`vtc-admin-roles.md` §4). An
@@ -1039,10 +1063,12 @@ mod members_admin_tests {
         );
     }
 
-    /// A super-admin purging a member, over the signed door.
+    /// A super-admin purging a member, over the signed door, with the gesture
+    /// every purge takes.
     #[tokio::test]
     async fn purge_erases_the_member_from_a_signed_document() {
         let fix = fixture().await;
+        gesture_for_purge(&fix.vtc, &fix.admin, TARGET).await;
         let doc = signed(&fix.admin, MEMBER_PURGE_TYPE, json!({ "did": TARGET })).await;
         let out = dispatch(&fix.vtc, &doc).await;
 
@@ -1072,6 +1098,7 @@ mod members_admin_tests {
     #[tokio::test]
     async fn vti_ops_025_a_redelivered_document_is_answered_not_re_executed() {
         let fix = fixture().await;
+        gesture_for_purge(&fix.vtc, &fix.admin, TARGET).await;
         let doc = signed(&fix.admin, MEMBER_PURGE_TYPE, json!({ "did": TARGET })).await;
 
         let first = dispatch(&fix.vtc, &doc).await;
@@ -1105,6 +1132,7 @@ mod members_admin_tests {
             .await
             .expect("seed second member");
 
+        gesture_for_purge(&fix.vtc, &fix.admin, TARGET).await;
         let first = signed(&fix.admin, MEMBER_PURGE_TYPE, json!({ "did": TARGET })).await;
         let out = dispatch(&fix.vtc, &first).await;
         assert!(

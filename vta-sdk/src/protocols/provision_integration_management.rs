@@ -72,6 +72,16 @@ pub const CANONICAL_PROVISION_INTEGRATION_0_3: &str =
 pub const CANONICAL_PROVISION_INTEGRATION_0_3_RESULT: &str =
     "https://trusttasks.org/spec/provision/integration/0.3#response";
 
+/// Inbound VP + provisioning options — canonical Trust Task URI, v0.4: 0.3
+/// plus the holder's `kemKey` in the VP, asking for the post-quantum sealed
+/// transfer v2. The response is 0.3's.
+pub const CANONICAL_PROVISION_INTEGRATION_0_4: &str =
+    "https://trusttasks.org/spec/provision/integration/0.4";
+
+/// Outbound sealed bundle + summary — canonical Trust Task URI, v0.4.
+pub const CANONICAL_PROVISION_INTEGRATION_0_4_RESULT: &str =
+    "https://trusttasks.org/spec/provision/integration/0.4#response";
+
 /// Match the result URI to whichever request URI the caller used.
 /// Centralised here so the routing decision lives next to the URI
 /// constants — handlers downstream just call this.
@@ -136,6 +146,7 @@ pub enum ProvisionSpecVersion {
     V0_1,
     V0_2,
     V0_3,
+    V0_4,
 }
 
 impl ProvisionSpecVersion {
@@ -146,7 +157,7 @@ impl ProvisionSpecVersion {
     /// gets forgotten: `request_uri` below is an exhaustive `match`, so a new
     /// variant cannot compile without an entry, but nothing forced the
     /// corresponding *inbound* mapping to move — and at 0.3 it did not.
-    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3];
+    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3, Self::V0_4];
 
     /// The version every client in this workspace dispatches under.
     ///
@@ -163,7 +174,19 @@ impl ProvisionSpecVersion {
     /// that [`request_body_for_version`] and `is_v0_1` case bodies for, and
     /// they are public API. What they no longer are is something a client
     /// picks.
-    pub const CURRENT: Self = Self::V0_3;
+    pub const CURRENT: Self = Self::V0_4;
+
+    /// The version to send `req` under: [`CURRENT`](Self::CURRENT) when its VP
+    /// carries `kemKey`, which only 0.4 admits, and 0.3 when it does not — a
+    /// classical request means the same at both, and 0.3 still reaches a VTA
+    /// that serves nothing newer.
+    pub fn for_request(req: &ProvisionIntegrationRequest) -> Self {
+        if req.request.get("kemKey").is_some() {
+            Self::V0_4
+        } else {
+            Self::V0_3
+        }
+    }
 
     /// The canonical request URI to address this version at.
     pub fn request_uri(self) -> &'static str {
@@ -171,6 +194,7 @@ impl ProvisionSpecVersion {
             ProvisionSpecVersion::V0_1 => CANONICAL_PROVISION_INTEGRATION,
             ProvisionSpecVersion::V0_2 => CANONICAL_PROVISION_INTEGRATION_0_2,
             ProvisionSpecVersion::V0_3 => CANONICAL_PROVISION_INTEGRATION_0_3,
+            ProvisionSpecVersion::V0_4 => CANONICAL_PROVISION_INTEGRATION_0_4,
         }
     }
 
@@ -186,6 +210,7 @@ impl ProvisionSpecVersion {
             ProvisionSpecVersion::V0_1 => CANONICAL_PROVISION_INTEGRATION_RESULT,
             ProvisionSpecVersion::V0_2 => CANONICAL_PROVISION_INTEGRATION_0_2_RESULT,
             ProvisionSpecVersion::V0_3 => CANONICAL_PROVISION_INTEGRATION_0_3_RESULT,
+            ProvisionSpecVersion::V0_4 => CANONICAL_PROVISION_INTEGRATION_0_4_RESULT,
         }
     }
 
@@ -360,11 +385,13 @@ mod tests {
             ProvisionSpecVersion::V0_1,
             ProvisionSpecVersion::V0_2,
             ProvisionSpecVersion::V0_3,
+            ProvisionSpecVersion::V0_4,
         ] {
             match v {
                 ProvisionSpecVersion::V0_1
                 | ProvisionSpecVersion::V0_2
-                | ProvisionSpecVersion::V0_3 => {}
+                | ProvisionSpecVersion::V0_3
+                | ProvisionSpecVersion::V0_4 => {}
             }
             assert!(
                 ProvisionSpecVersion::ALL.contains(&v),

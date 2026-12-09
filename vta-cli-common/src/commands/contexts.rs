@@ -814,6 +814,101 @@ pub async fn cmd_context_provision(
     crate::sealed_producer::emit_context_provision_bundle(bundle, &recipient, None).await
 }
 
+/// Whether `key_id` names a verification method of a DID document other than
+/// the key's own `did:key` — a key that belongs to that DID (its signing,
+/// key-agreement or pre-rotation key), not to an administrator.
+///
+/// A key bound to a DID document is named by its DID URL
+/// (`vta_keys::owner::is_did_url`). The one DID URL that is *not* another
+/// identity's key is `did:key:<mb>#<mb>`: a `did:key` admin identity the VTA
+/// minted (provision-integration's admin template, `vta setup`), whose
+/// fragment is its own method-specific id.
+pub fn is_foreign_did_key(key_id: &str) -> bool {
+    let Some((did, fragment)) = key_id.split_once('#') else {
+        return false;
+    };
+    if !did.starts_with("did:") {
+        return false;
+    }
+    did.strip_prefix("did:key:") != Some(fragment)
+}
+
+/// Refuse `--admin-key` naming a DID's verification-method key as the admin
+/// credential of a reprovision bundle.
+///
+/// Turning such a key into an admin `did:key` would use one key for two
+/// purposes — the DID's signatures and an administrator's sign-in — which
+/// VTI-KEY-021 forbids, and would export the DID's signing key a second time
+/// under another identity. The refusal names the fix: omit the flag.
+pub fn refuse_foreign_did_admin_key(
+    bin: &str,
+    context_id: &str,
+    key_id: &str,
+) -> Result<(), String> {
+    if !is_foreign_did_key(key_id) {
+        return Ok(());
+    }
+    let did = key_id.split_once('#').map_or(key_id, |(d, _)| d);
+    Err(format!(
+        "key '{key_id}' is a verification method of {did}, not an admin credential key. \
+         A DID's key is never reused as an administrator's identity (VTI-KEY-021). \
+         Omit --admin-key to use a dedicated admin key for context '{context_id}' \
+         instead:\n\n  \
+         {bin} contexts reprovision --id {context_id} <recipient flags>"
+    ))
+}
+
+/// The `did:key` an Ed25519 key record's public key is, if it decodes.
+fn did_key_of(record: &KeyRecord) -> Option<String> {
+    if record.key_type != KeyType::Ed25519 {
+        return None;
+    }
+    let public = vta_sdk::did_key::decode_ed25519_public_key_multibase(&record.public_key).ok()?;
+    Some(format!(
+        "did:key:{}",
+        vta_sdk::did_key::ed25519_multibase_pubkey(&public)
+    ))
+}
+
+/// The subjects of the ACL entries that make a DID an administrator of
+/// `context_id` and of nothing else: an admin role acting in exactly that
+/// context. A super-admin's or a wider admin's key is never handed out in one
+/// context's bundle.
+fn context_admin_dids(
+    entries: &[vta_sdk::client::AclEntryResponse],
+    context_id: &str,
+) -> std::collections::HashSet<String> {
+    entries
+        .iter()
+        .filter(|e| e.role == "admin")
+        .filter(|e| {
+            matches!(e.act(), vta_sdk::acl::ActScope::Contexts(cs)
+                if cs.len() == 1 && cs[0] == context_id)
+        })
+        .map(|e| e.did.clone())
+        .collect()
+}
+
+/// The keys a reprovision may offer as the context's admin credential.
+///
+/// A key record states no purpose, so what marks a key as an admin credential
+/// is that it already is one: an Ed25519 key whose `did:key` holds an admin
+/// entry for this context (written by an earlier reprovision, or by
+/// provision-integration's admin mint). A DID's verification-method key is
+/// never offered, whatever the ACL says (VTI-KEY-021), and neither is any
+/// other key the context holds — offering one would export its secret and turn
+/// it into an administrator's sign-in.
+fn admin_credential_candidates<'a>(
+    keys: &'a [KeyRecord],
+    admin_dids: &std::collections::HashSet<String>,
+) -> Vec<&'a KeyRecord> {
+    keys.iter()
+        .filter(|k| k.status == KeyStatus::Active)
+        .filter(|k| !is_foreign_did_key(&k.key_id))
+        .filter(|k| did_key_of(k).is_some_and(|did| admin_dids.contains(&did)))
+        .collect()
+}
+
 /// Build a `CredentialBundle` from a VTA-stored key, deriving its `did:key`.
 ///
 /// The REST fetch is transport-specific; the derivation is shared via
@@ -822,11 +917,11 @@ pub async fn cmd_context_provision(
 /// so the `did:key` encoding and bundle shape can't drift.
 async fn credential_from_key(
     client: &VtaClient,
-    key_id: &str,
+    key: vta_sdk::keys::KeyRef<'_>,
     vta_did: &str,
     vta_url: Option<&str>,
 ) -> Result<(CredentialBundle, String), Box<dyn std::error::Error>> {
-    let secret = client.get_key_secret(key_id).await?;
+    let secret = client.get_key_secret(key).await?;
     CredentialBundle::from_ed25519_seed_multibase(&secret.private_key_multibase, vta_did, vta_url)
         .map_err(|e| format!("Cannot decode key secret: {e}").into())
 }
@@ -848,71 +943,103 @@ pub async fn cmd_context_reprovision(
 
     // 3. Resolve admin credential
     let (admin_credential, admin_did) = if let Some(ref kid) = key_id {
-        // Direct key ID specified
+        // Direct key ID specified — never a DID's verification-method key.
+        refuse_foreign_did_admin_key(crate::render::bin_name(), id, kid)?;
         eprintln!("Using key '{kid}'...");
-        credential_from_key(client, kid, vta_did, config.public_url()).await?
+        credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?
     } else {
-        // Interactive: list existing Ed25519 keys and let user choose
-        let keys_resp = client
-            .list_keys(None, 10000, Some("active"), Some(id))
-            .await?;
-        let ed25519_keys: Vec<_> = keys_resp
-            .keys
-            .iter()
-            .filter(|k| k.key_type == KeyType::Ed25519)
-            .collect();
+        // Offer only keys that already are this context's admin credentials;
+        // a DID's keys and keys made for anything else are never offered.
+        let keys = client.list_all_keys(Some("active"), Some(id)).await?;
+        let admin_dids = match client.list_acl(Some(id)).await {
+            Ok(acl) => context_admin_dids(&acl.entries, id),
+            Err(e) => {
+                // Without the ACL no key can be shown to be an admin
+                // credential, so none is offered.
+                eprintln!("Could not read the ACL of context '{id}' ({e}).");
+                std::collections::HashSet::new()
+            }
+        };
+        let candidates = admin_credential_candidates(&keys, &admin_dids);
 
-        eprintln!();
-        eprintln!("Select an admin credential key for context '{id}':");
-        eprintln!();
-        for (i, key) in ed25519_keys.iter().enumerate() {
-            let label = key
-                .label
-                .as_deref()
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default();
-            eprintln!("  [{}] {}{}", i + 1, key.key_id, label);
-        }
-        let new_option = ed25519_keys.len() + 1;
-        eprintln!("  [{}] Create a new admin key", new_option);
-        eprintln!();
-        eprint!("Choice [{}]: ", new_option);
-        io::stderr().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let input = input.trim();
-
-        // Default to creating a new key if empty
-        let choice: usize = if input.is_empty() {
-            new_option
+        let selected = if candidates.is_empty() {
+            eprintln!(
+                "No existing admin credential key in context '{id}'; creating a new admin key."
+            );
+            None
         } else {
-            input
-                .parse()
-                .map_err(|_| format!("Invalid choice: {input}"))?
+            eprintln!();
+            eprintln!("Select an admin credential key for context '{id}':");
+            eprintln!();
+            for (i, key) in candidates.iter().enumerate() {
+                let label = key
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" ({l})"))
+                    .unwrap_or_default();
+                eprintln!("  [{}] {}{}", i + 1, key.key_id, label);
+            }
+            let new_option = candidates.len() + 1;
+            eprintln!("  [{}] Create a new admin key", new_option);
+            eprintln!();
+            eprint!("Choice [{}]: ", new_option);
+            io::stderr().flush()?;
+
+            let mut input = String::new();
+            io::stdin().read_line(&mut input)?;
+            let input = input.trim();
+
+            // Default to creating a new key if empty
+            let choice: usize = if input.is_empty() {
+                new_option
+            } else {
+                input
+                    .parse()
+                    .map_err(|_| format!("Invalid choice: {input}"))?
+            };
+            if choice == new_option {
+                None
+            } else if choice >= 1 && choice <= candidates.len() {
+                Some(candidates[choice - 1])
+            } else {
+                return Err(format!("Invalid choice: {choice}").into());
+            }
         };
 
-        if choice == new_option {
-            // Create a new Ed25519 key in VTA scoped to this context
-            eprintln!("Creating new admin key...");
-            let key_resp = client
-                .create_key(CreateKeyRequest {
-                    internal: None,
-                    key_type: KeyType::Ed25519,
-                    derivation_path: None,
-                    key_id: None,
-                    mnemonic: None,
-                    label: admin_label.or_else(|| Some("admin".to_string())),
-                    context_id: Some(id.to_string()),
-                })
-                .await?;
-            credential_from_key(client, &key_resp.key_id, vta_did, config.public_url()).await?
-        } else if choice >= 1 && choice <= ed25519_keys.len() {
-            let selected = &ed25519_keys[choice - 1];
-            eprintln!("Using key '{}'...", selected.key_id);
-            credential_from_key(client, &selected.key_id, vta_did, config.public_url()).await?
-        } else {
-            return Err(format!("Invalid choice: {choice}").into());
+        match selected {
+            Some(selected) => {
+                eprintln!("Using key '{}'...", selected.key_id);
+                // Named with its owner: a listed key may be another owner's (VTI-B084).
+                credential_from_key(
+                    client,
+                    vta_sdk::keys::KeyRef::with_owner(&selected.key_id, selected.owner.as_deref()),
+                    vta_did,
+                    config.public_url(),
+                )
+                .await?
+            }
+            None => {
+                // Create a new Ed25519 key in VTA scoped to this context
+                eprintln!("Creating new admin key...");
+                let key_resp = client
+                    .create_key(CreateKeyRequest {
+                        internal: None,
+                        key_type: KeyType::Ed25519,
+                        derivation_path: None,
+                        key_id: None,
+                        mnemonic: None,
+                        label: admin_label.or_else(|| Some("admin".to_string())),
+                        context_id: Some(id.to_string()),
+                    })
+                    .await?;
+                credential_from_key(
+                    client,
+                    (&key_resp.key_id).into(),
+                    vta_did,
+                    config.public_url(),
+                )
+                .await?
+            }
         }
     };
 
@@ -972,7 +1099,128 @@ pub async fn cmd_context_reprovision(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_request_for_path, deletion_outcome};
+    use super::{
+        admin_credential_candidates, context_admin_dids, create_request_for_path, deletion_outcome,
+        is_foreign_did_key, refuse_foreign_did_admin_key,
+    };
+    use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+
+    /// An Ed25519 key whose public key is `[byte; 32]`, and its `did:key`.
+    fn ed25519_key(key_id: &str, byte: u8, label: Option<&str>) -> (KeyRecord, String) {
+        let mb = vta_sdk::did_key::ed25519_multibase_pubkey(&[byte; 32]);
+        let now = chrono::Utc::now();
+        let record = KeyRecord {
+            key_id: key_id.replace("{mb}", &mb),
+            owner: None,
+            owner_handle: None,
+            derivation_path: "m/26'/2'/0'/0'".into(),
+            key_type: KeyType::Ed25519,
+            status: KeyStatus::Active,
+            public_key: mb.clone(),
+            label: label.map(String::from),
+            context_id: Some("trust-registry".into()),
+            seed_id: None,
+            exportable: None,
+            origin: KeyOrigin::Derived,
+            created_at: now,
+            updated_at: now,
+        };
+        (record, format!("did:key:{mb}"))
+    }
+
+    fn acl_entry(subject: &str, role: &str, scopes: &[&str]) -> vta_sdk::client::AclEntryResponse {
+        serde_json::from_value(serde_json::json!({
+            "subject": subject, "role": role, "scopes": scopes,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_did_verification_method_is_a_foreign_did_key() {
+        assert!(is_foreign_did_key("did:webvh:QmScid:example.com:reg#key-0"));
+        assert!(is_foreign_did_key(
+            "did:webvh:QmScid:example.com:reg#pre-rotation-0"
+        ));
+        assert!(is_foreign_did_key("did:key:z6MkA#z6MkB"));
+        // A did:key admin identity's own key, and free-standing keys, are not.
+        assert!(!is_foreign_did_key("did:key:z6MkA#z6MkA"));
+        assert!(!is_foreign_did_key("admin-key"));
+        assert!(!is_foreign_did_key("vta/admin-key"));
+    }
+
+    /// The tester's `trust-registry` context: the registry DID's `#key-0` was
+    /// offered as an admin credential. It must not be, even if an earlier
+    /// reprovision already registered its `did:key` as an admin (VTI-KEY-021).
+    #[test]
+    fn vti_key_021_a_dids_key_is_never_offered_as_an_admin_credential() {
+        let (vm, vm_did) = ed25519_key("did:webvh:QmScid:example.com:reg#key-0", 1, None);
+        let (unrelated, _) = ed25519_key("signing-key", 2, Some("signing"));
+        let keys = vec![vm, unrelated];
+        let acl = vec![acl_entry(&vm_did, "admin", &["trust-registry"])];
+        let admins = context_admin_dids(&acl, "trust-registry");
+        assert!(admin_credential_candidates(&keys, &admins).is_empty());
+    }
+
+    /// Keys that already are this context's admin credentials are offered:
+    /// one an earlier reprovision created, and a VTA-minted `did:key` admin.
+    #[test]
+    fn existing_admin_credential_keys_are_offered() {
+        let (reprovisioned, rep_did) = ed25519_key("admin-1", 3, Some("admin"));
+        let (minted, minted_did) = ed25519_key("did:key:{mb}#{mb}", 4, None);
+        let (labelled_only, _) = ed25519_key("admin-2", 5, Some("admin"));
+        let keys = vec![reprovisioned, minted, labelled_only];
+        let acl = vec![
+            acl_entry(&rep_did, "admin", &["trust-registry"]),
+            acl_entry(&minted_did, "admin", &["trust-registry"]),
+        ];
+        let admins = context_admin_dids(&acl, "trust-registry");
+        let offered: Vec<&str> = admin_credential_candidates(&keys, &admins)
+            .iter()
+            .map(|k| k.key_id.as_str())
+            .collect();
+        assert_eq!(offered.len(), 2, "{offered:?}");
+        assert!(offered.contains(&"admin-1"));
+        assert!(offered[1].starts_with("did:key:"));
+    }
+
+    /// Only an admin of exactly this context marks a key: never a wider admin
+    /// (whose key would carry more authority than the bundle), nor another
+    /// role, nor a revoked key.
+    #[test]
+    fn only_a_live_admin_of_this_context_alone_marks_a_key() {
+        let (wide, wide_did) = ed25519_key("wide", 6, None);
+        let (super_admin, super_did) = ed25519_key("root", 7, None);
+        let (reader, reader_did) = ed25519_key("reader", 8, None);
+        let (mut revoked, revoked_did) = ed25519_key("revoked", 9, None);
+        revoked.status = KeyStatus::Revoked;
+        let keys = vec![wide, super_admin, reader, revoked];
+        let acl = vec![
+            acl_entry(&wide_did, "admin", &["trust-registry", "other"]),
+            acl_entry(&super_did, "admin", &[]),
+            acl_entry(&reader_did, "reader", &["trust-registry"]),
+            acl_entry(&revoked_did, "admin", &["trust-registry"]),
+        ];
+        let admins = context_admin_dids(&acl, "trust-registry");
+        assert_eq!(admins.len(), 1);
+        assert!(admin_credential_candidates(&keys, &admins).is_empty());
+    }
+
+    /// `--admin-key` naming a DID's key is refused, and the refusal names the
+    /// command to run instead (omit the flag).
+    #[test]
+    fn vti_key_021_admin_key_naming_a_dids_key_is_refused_with_the_fix() {
+        let err = refuse_foreign_did_admin_key(
+            "pnm",
+            "trust-registry",
+            "did:webvh:QmScid:example.com:reg#key-0",
+        )
+        .unwrap_err();
+        assert!(err.contains("verification method of did:webvh:QmScid:example.com:reg"));
+        assert!(err.contains("VTI-KEY-021"));
+        assert!(err.contains("pnm contexts reprovision --id trust-registry"));
+        assert!(refuse_foreign_did_admin_key("pnm", "c", "admin-1").is_ok());
+        assert!(refuse_foreign_did_admin_key("pnm", "c", "did:key:z6MkA#z6MkA").is_ok());
+    }
 
     fn response(
         deleted: bool,

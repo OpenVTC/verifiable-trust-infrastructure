@@ -22,6 +22,7 @@ pub mod request;
 pub mod storage;
 pub mod template_bootstrap;
 pub mod verify;
+pub mod xwing_vm;
 
 pub use bundle::{
     ArmoredChunk, AssertionProof, AttestationQuoteAssertion, DidSignedAssertion,
@@ -36,9 +37,9 @@ pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{
-    HpkeSealed, HpkeSealedV2, XWingPublicKey, XWingSecret, derive_xwing_keypair, generate_keypair,
-    generate_xwing_keypair, open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal,
-    seal_v2 as hpke_seal_v2,
+    HpkeSealed, HpkeSealedV2, XWingPublicKey, XWingSecret, derive_xwing_keypair,
+    derive_xwing_keypair_for_key_agreement, generate_keypair, generate_xwing_keypair,
+    open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal, seal_v2 as hpke_seal_v2,
 };
 pub use nonce::{InMemoryNonceStore, NonceStore};
 pub use request::BootstrapRequest;
@@ -157,6 +158,24 @@ pub enum Recipient {
 }
 
 impl Recipient {
+    /// Whom to seal to for a published wrapping key: its `kemKey` under v2
+    /// when the publisher gave one (`keys/import-wrapping-key/0.2`,
+    /// `vtc/storage/credentials/recipient/0.2`), otherwise the X25519
+    /// counterpart of its Ed25519 `did:key` under v1. A producer that can seal
+    /// v2 seals to the post-quantum key whenever it is offered.
+    pub fn for_published_key(
+        did_key: &str,
+        kem_key: Option<&str>,
+    ) -> Result<Self, SealedTransferError> {
+        match kem_key {
+            Some(kem) => Ok(Self::XWing(XWingPublicKey::from_wire(kem)?)),
+            None => affinidi_crypto::did_key::did_key_to_ed25519_pub(did_key)
+                .and_then(|ed| affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed))
+                .map(Self::X25519)
+                .map_err(|e| SealedTransferError::Wire(format!("not an Ed25519 did:key: {e}"))),
+        }
+    }
+
     /// The wire version a bundle sealed to this recipient carries.
     pub fn version(&self) -> u8 {
         match self {
@@ -449,6 +468,32 @@ pub fn open_bundle_v2(
         expect_digest,
         pinned_policy,
     )
+}
+
+/// Open a bundle of either version, by the version its armor names: v1 with
+/// `x25519_secret`, v2 with `xwing_secret`.
+///
+/// For a recipient that **published** both keys and takes either — a VTA's
+/// import wrapping key (`keys/import-wrapping-key/0.2`), a community's storage
+/// key (`vtc/storage/credentials/recipient/0.2`) — where the producer chooses
+/// the suite. A consumer that **asked** for v2 must use [`open_bundle_v2`]
+/// instead, which refuses v1: here a v1 bundle is not a downgrade, because the
+/// recipient never asked for anything. A v2 bundle with no `xwing_secret` is
+/// refused as [`SealedTransferError::UnsupportedVersion`].
+pub fn open_bundle_by_version(
+    x25519_secret: &[u8; 32],
+    xwing_secret: Option<&XWingSecret>,
+    bundle: &SealedBundle,
+    expect_digest: Option<&str>,
+    pinned_policy: PinnedOnlyPolicy,
+) -> Result<OpenedBundle, SealedTransferError> {
+    match (bundle.version, xwing_secret) {
+        (VERSION, _) => {
+            open_bundle_with_policy(x25519_secret, bundle, expect_digest, pinned_policy)
+        }
+        (VERSION_V2, Some(sk)) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
+        (other, _) => Err(SealedTransferError::UnsupportedVersion(other)),
+    }
 }
 
 /// The secret a bundle is opened with; its suite must be the bundle's.
@@ -1202,5 +1247,66 @@ mod tests {
             armor::decode(&text),
             Err(SealedTransferError::UnsupportedVersion(3))
         ));
+    }
+
+    /// Both suites open what they seal at every payload size, not just the
+    /// one-line credential the other tests use: below and above ciborium's
+    /// 4 KiB reader scratch buffer, at a full 32 KiB fragment, and across
+    /// several chunks. Every v2 bundle over about 4 KiB once failed to open
+    /// (`invalid type: bytes, expected bytes`) because only tiny payloads were
+    /// ever sealed under v2 here.
+    #[tokio::test]
+    async fn both_suites_round_trip_every_payload_size() {
+        let (seed, ed_pub) = generate_ed25519_keypair();
+        let x_pub = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed_pub).unwrap();
+        let x_sk = ed25519_seed_to_x25519_secret(&seed);
+        let (kem_sk, kem_pk) = derive_xwing_keypair(&seed);
+        let store = InMemoryNonceStore::new();
+        for n in [0usize, 16, 64, 120, 400, 1200] {
+            let keys: Vec<LabeledKey> = (0..n)
+                .map(|i| LabeledKey {
+                    label: format!("k-{i}"),
+                    key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                    key_type: Some("ed25519".to_string()),
+                })
+                .collect();
+            let payload = SealedPayloadV1::AdminKeySet(keys);
+            for recipient in [Recipient::X25519(x_pub), Recipient::XWing(kem_pk.clone())] {
+                let version = recipient.version();
+                let mut id = [0u8; 16];
+                getrandom::fill(&mut id).unwrap();
+                let bundle = seal_payload_to(
+                    &recipient,
+                    id,
+                    sample_assertion("did:key:zP".into()),
+                    &payload,
+                    &store,
+                )
+                .await
+                .unwrap();
+                let decoded = armor::decode(&armor::encode(&bundle)).unwrap().remove(0);
+                let digest = bundle_digest(&decoded);
+                let opened = if version == VERSION_V2 {
+                    open_bundle_v2(
+                        &kem_sk,
+                        &decoded,
+                        Some(&digest),
+                        PinnedOnlyPolicy::RequireOobDigest,
+                    )
+                } else {
+                    open_bundle(&x_sk, &decoded, Some(&digest))
+                }
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "v{version}, {n} keys, {} chunk(s): {e}",
+                        decoded.chunks.len()
+                    )
+                });
+                match opened.payload {
+                    SealedPayloadV1::AdminKeySet(keys) => assert_eq!(keys.len(), n),
+                    _ => panic!("wrong variant"),
+                }
+            }
+        }
     }
 }

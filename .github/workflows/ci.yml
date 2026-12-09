@@ -871,65 +871,56 @@ jobs:
           path: target/semver-checks/cache
           key: ${{ steps.held.outputs.key }}
 
-      # The guard's finding, applied. semver-report.sh writes each crate whose
-      # API change needs a breaking bump to semver-raise.txt, and
+      # The guard's finding, and how to apply it. semver-report.sh writes each
+      # crate whose API change needs a breaking bump to semver-raise.txt, and
       # fix-release-bump-sizes.py --raise is the whole fix: it raises each one
       # to its next breaking version, moves its dependents' requirements, and
-      # converges the cascade the other release guards would ask for. Pushed
-      # onto the Release PR with RELEASE_PLZ_TOKEN so CI runs on it, where this
-      # job then skips the raised crates (already breaking) and passes.
+      # converges the cascade the other release guards would ask for.
       #
-      # This run stays red: the verdict is the run on the pushed commit. Only
-      # when the branch is still at the commit checked (a newer push has its
-      # own run), and never for a fork or without the token. The token is
-      # given to git, not to the script. release-plz rewrites the Release PR
-      # on every merge to main, which drops the raise; the next run of this
-      # job applies it again.
-      - name: Raise the under-bumped crates on the Release PR
-        if: failure() && steps.guard.outcome == 'failure' && github.event.pull_request.head.repo.full_name == github.repository
+      # This step used to apply it, pushing onto the Release PR with
+      # RELEASE_PLZ_TOKEN. That put the release identity's token in a
+      # pull_request job, and a same-repository PR runs its own copy of this
+      # file, so any writer could have printed it (SEC-4254). Nothing in this
+      # workflow holds a token that can push. The raise now runs in publish.yml's
+      # `Release-plz PR` job, behind the `release-bot` environment: dispatch the
+      # Release-plz workflow on main with `raise` set to the crates named below
+      # (or run the script on the branch and push). The run on the pushed
+      # commit skips the raised crates and is the verdict. release-plz drops
+      # the raise the next time it rewrites the PR, so apply it once the
+      # Release PR is otherwise final.
+      - name: How to raise the under-bumped crates
+        if: failure() && steps.guard.outcome == 'failure'
         env:
-          PUSH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           HEAD_REF: ${{ github.head_ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ ! -s semver-raise.txt ]; then
             echo "no breaking finding to apply; the failure above is for a person to read"
             exit 0
           fi
-          if [ -z "$PUSH_TOKEN" ]; then
-            echo "::warning::RELEASE_PLZ_TOKEN is not set; apply the fix named above by hand"
-            exit 0
-          fi
-          # A bad token says so by name instead of failing the fetch below (#2646).
-          if ! err=$(GH_TOKEN=$PUSH_TOKEN gh api "repos/$REPO" --jq .full_name 2>&1 >/dev/null); then
-            echo "::error::RELEASE_PLZ_TOKEN is invalid or cannot see $REPO (expired, revoked or rotated?): $err"
-            exit 1
-          fi
           crates=()
           while IFS= read -r c; do
             [[ "$c" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::unexpected crate name '$c'"; exit 1; }
             crates+=("$c")
           done < semver-raise.txt
-          url="https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git"
-          git fetch --quiet "$url" "+refs/heads/$HEAD_REF:refs/remotes/origin/$HEAD_REF"
-          if [ "$(git rev-parse "origin/$HEAD_REF")" != "$HEAD_SHA" ]; then
-            echo "$HEAD_REF has moved on from $HEAD_SHA; the run on the newer commit decides"
-            exit 0
-          fi
-          git switch --quiet --force -C "$HEAD_REF" "$HEAD_SHA"
-          env -u PUSH_TOKEN python3 scripts/fix-release-bump-sizes.py --raise "${crates[@]}"
-          if git diff --quiet; then
-            echo "nothing to change"; exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -qas -m "chore(release): raise under-bumped crates to breaking versions" \
-            -m "Applied by ci.yml's release bump guard: cargo-semver-checks found API changes in ${crates[*]} that a compatible bump cannot carry."
-          git push --quiet "$url" "HEAD:refs/heads/$HEAD_REF"
-          git diff --stat HEAD~1 HEAD
-          echo "::notice::raised ${crates[*]} and pushed to $HEAD_REF; the run on that commit is the verdict"
+          msg="Raise ${crates[*]} to breaking versions: Actions > Release-plz > Run workflow on main, with raise = '${crates[*]}'. Or on $HEAD_REF: python3 scripts/fix-release-bump-sizes.py --raise ${crates[*]}, then commit -s and push."
+          echo "::error::$msg"
+          {
+            echo "### Under-bumped crates"
+            echo
+            echo "cargo-semver-checks found API changes that a compatible bump cannot carry in: \`${crates[*]}\`."
+            echo
+            echo "Apply the fix with **one** of:"
+            echo
+            echo "- Actions → **Release-plz** → *Run workflow* on \`main\`, with **raise** = \`${crates[*]}\`."
+            echo "- Locally, on \`$HEAD_REF\`:"
+            echo
+            echo "  \`\`\`"
+            echo "  python3 scripts/fix-release-bump-sizes.py --raise ${crates[*]}"
+            echo "  git commit -as -m 'chore(release): raise under-bumped crates to breaking versions'"
+            echo "  git push"
+            echo "  \`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   lockfile-self-pins:
     # Sibling guard to release-guards: the version bump can be correct and the

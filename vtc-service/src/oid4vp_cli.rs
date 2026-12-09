@@ -189,11 +189,13 @@ pub async fn run_attach(
     config_path: Option<PathBuf>,
     identity: String,
     vta_key: String,
+    vta_key_owner: Option<String>,
     public_key: String,
     swiyu: Option<(String, String)>,
 ) -> CliResult {
     let config = AppConfig::load(config_path)?;
-    let record = attach_record(&identity, &vta_key, &public_key, swiyu)?;
+    let mut record = attach_record(&identity, &vta_key, &public_key, swiyu)?;
+    record.vta_key_owner = attach_key_owner(&vta_key, vta_key_owner)?;
     crate::oid4vp::VtaHeldSigner::from_record(&record, Default::default())?;
 
     let storage_key = crate::server::offline_storage_key(&config).await?;
@@ -211,6 +213,9 @@ pub async fn run_attach(
     );
     print_identity(&record);
     println!();
+    if let Some(owner) = &record.vta_key_owner {
+        println!("The key is named in {owner}'s namespace at the VTA (keys/sign-jws/0.2).");
+    }
     println!("The VTA must let this VTC sign with that key. On the admin workstation:");
     println!(
         "  pnm acl create --did {} --role application --contexts <the key's context> \
@@ -232,6 +237,28 @@ pub async fn run_attach(
         println!("Then start the VTC to load it.");
     }
     Ok(())
+}
+
+/// The `--vta-key-owner` an attach records: a DID (never a DID URL), and none
+/// for a key named by its DID URL, which has no owner namespace (VTI-B084).
+fn attach_key_owner(
+    vta_key: &str,
+    owner: Option<String>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let Some(owner) = owner.map(|o| o.trim().to_string()) else {
+        return Ok(None);
+    };
+    vti_common::identifier::validate_did("--vta-key-owner", &owner)?;
+    if owner.contains('#') || owner.contains('?') {
+        return Err("--vta-key-owner is a DID, not a DID URL".into());
+    }
+    if vta_key.trim().starts_with("did:") && vta_key.contains('#') {
+        return Err(
+            "--vta-key names a DID-bound key by its DID URL, which has no owner: drop              --vta-key-owner"
+                .into(),
+        );
+    }
+    Ok(Some(owner))
 }
 
 /// The record `attach` stores: a P-256 public key and the VTA's id for it,
@@ -277,6 +304,7 @@ fn attach_record(
         public_jwk,
         private_key_multibase: None,
         vta_key_id: Some(vta_key.trim().to_string()),
+        vta_key_owner: None,
         x5c: None,
         verifier_info: None,
         installed_at: now_secs(),
@@ -560,6 +588,7 @@ fn open_and_select(
         public_jwk,
         private_key_multibase: Some(entry.private_key_multibase.clone()),
         vta_key_id: None,
+        vta_key_owner: None,
         x5c: None,
         verifier_info: None,
         installed_at: now_secs(),
@@ -609,6 +638,7 @@ fn eudi_record(
         public_jwk,
         private_key_multibase: Some(secret.get_private_keymultibase()?),
         vta_key_id: None,
+        vta_key_owner: None,
         x5c: None,
         verifier_info: None,
         installed_at: now_secs(),
@@ -776,6 +806,26 @@ mod tests {
                 "k",
                 &p256,
                 Some((DID.into(), "did:example:other#key-1".into()))
+            )
+            .is_err()
+        );
+    }
+
+    /// VTI-B084: a key another DID created is named with its owner — a DID,
+    /// never a DID URL — and a DID-bound key, which has no owner, refuses one.
+    #[test]
+    fn attach_records_the_owner_of_a_key_another_did_created() {
+        assert_eq!(attach_key_owner("verifier-p256", None).unwrap(), None);
+        assert_eq!(
+            attach_key_owner("verifier-p256", Some(" did:web:admin.example ".into())).unwrap(),
+            Some("did:web:admin.example".into())
+        );
+        assert!(attach_key_owner("verifier-p256", Some("did:web:admin.example#k".into())).is_err());
+        assert!(attach_key_owner("verifier-p256", Some("admin".into())).is_err());
+        assert!(
+            attach_key_owner(
+                "did:web:vtc.example#key-1",
+                Some("did:web:admin.example".into())
             )
             .is_err()
         );

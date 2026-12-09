@@ -29,7 +29,12 @@ jemalloc = ["dep:tikv-jemallocator"]
 [dependencies]
 vti-voting = { path = "../vti-voting" }
 # `host_session`: the service identity's mediator session, TSP and DIDComm on it.
-vti-common = { path = "../vti-common", version = "0.83", features = ["host-session"] }
+vti-common = { path = "../vti-common", version = "0.83", features = ["host-session", "rate-limit"] }
+# The per-address limiter on the HTTPS cast door (`http`), keyed as every per-IP limiter here is
+# (`vti_common::rate_limit`).
+affinidi-rate-limit = { workspace = true }
+# `trust_xff_cidrs`: the reverse proxies whose `X-Forwarded-For` that limiter reads.
+ipnetwork = { workspace = true }
 async-trait = { workspace = true }
 # As vti-witness: `provision-client` for the VTA-provisioned identity
 # (`run_phase1_init`, the `ballot-box` template), `tsp` for the binding

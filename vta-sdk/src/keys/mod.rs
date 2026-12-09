@@ -144,6 +144,59 @@ fn default_derived() -> KeyOrigin {
     KeyOrigin::Derived
 }
 
+/// How a client names a key in a `keys/*` 0.2 request (`keys/_shared/0.2`
+/// CONVENTIONS §6.3).
+///
+/// A free-standing key's name is unique only within its owner's namespace, so
+/// a bare name means "mine" — the caller's own namespace and nowhere else. A
+/// key another owner holds is named with that owner's DID as well, which the
+/// VTA uses only to know where to look: whether the caller may act on what it
+/// finds is decided exactly as for any other key. A key bound to a DID
+/// document is named by its DID URL alone.
+///
+/// `&str` converts to a `KeyRef` naming the caller's own key (or a DID URL),
+/// so existing call sites keep compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRef<'a> {
+    pub key_id: &'a str,
+    pub owner: Option<&'a str>,
+}
+
+impl<'a> KeyRef<'a> {
+    /// `key_id` in the caller's own namespace, or a DID URL.
+    pub fn own(key_id: &'a str) -> Self {
+        Self {
+            key_id,
+            owner: None,
+        }
+    }
+
+    /// `key_id` in `owner`'s namespace.
+    pub fn owned_by(owner: &'a str, key_id: &'a str) -> Self {
+        Self {
+            key_id,
+            owner: Some(owner),
+        }
+    }
+
+    /// `owner` when given, else the caller's own namespace.
+    pub fn with_owner(key_id: &'a str, owner: Option<&'a str>) -> Self {
+        Self { key_id, owner }
+    }
+}
+
+impl<'a> From<&'a str> for KeyRef<'a> {
+    fn from(key_id: &'a str) -> Self {
+        Self::own(key_id)
+    }
+}
+
+impl<'a> From<&'a String> for KeyRef<'a> {
+    fn from(key_id: &'a String) -> Self {
+        Self::own(key_id)
+    }
+}
+
 /// One key as the maintainer holds it — canonical
 /// `keys/_shared/0.1/key-record#KeyRecord`.
 ///
@@ -156,8 +209,32 @@ fn default_derived() -> KeyOrigin {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct KeyRecord {
+    /// The key's identifier **as the maintainer stores it**.
+    ///
+    /// For a key bound to a DID document this is its DID URL (`did:…#…`), the
+    /// same on the wire. For a free-standing key created since owner
+    /// namespaces (`keys/_shared/0.2` CONVENTIONS §6, VTI-B084) it is
+    /// `<owner handle>/<name>`, and the wire `keyId` is `<name>` alone — the
+    /// VTA translates at the Trust Task boundary, so a record a client holds
+    /// always carries the wire form.
     #[serde(alias = "key_id")]
     pub key_id: String,
+    /// The DID that owns a free-standing key's namespace
+    /// (`keys/_shared/0.2`'s `owner`). Set on the records a `keys/*` 0.2
+    /// (`keys/list` 0.3) response carries; absent on a DID-bound key, on a
+    /// 0.1 response, and on the stored record, which carries
+    /// [`Self::owner_handle`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// **Maintainer storage only, never on the wire.** The stable handle of the
+    /// owner namespace a free-standing key lives in: `vta` for the VTA's own
+    /// keys, otherwise an opaque token the VTA's owner index maps to the
+    /// owner's current DID, so an owner's DID rotation moves one index entry
+    /// rather than every key. `None` on a stored free-standing record means
+    /// the VTA's own namespace. Stripped from every response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    pub owner_handle: Option<String>,
     #[serde(alias = "derivation_path")]
     pub derivation_path: String,
     #[serde(alias = "key_type")]

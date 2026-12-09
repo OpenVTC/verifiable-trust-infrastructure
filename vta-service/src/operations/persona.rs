@@ -600,6 +600,7 @@ pub(crate) mod test_fixture {
             acl_ks,
             &crate::test_support::super_admin_claims(),
             crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
                 key_type: vta_keys::KeyType::Ed25519,
                 internal: true,
                 derivation_path: None,

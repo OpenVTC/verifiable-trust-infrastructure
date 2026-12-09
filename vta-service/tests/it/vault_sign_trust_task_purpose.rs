@@ -91,7 +91,16 @@ async fn app() -> (axum::Router, String, String, Vec<u8>) {
     .await;
     assert_eq!(status, StatusCode::OK, "keys/create: {body}");
     let key = &body["payload"]["key"];
-    let key_id = key["keyId"].as_str().expect("keyId").to_string();
+    // The entry keeps the key as stored, as `vault/upsert` writes it: the
+    // name `keys/create` answered with resolves in the creator's namespace
+    // (VTI-B084).
+    let name = key["keyId"].as_str().expect("keyId");
+    let handle = vta_keys::owner::handle_of(&ctx.keys_ks, &did_for_seed(CALLER_SEED).0, None)
+        .await
+        .expect("creator's handle");
+    let key_id = vta_keys::owner::resolve(&ctx.keys_ks, handle.as_deref(), name)
+        .await
+        .expect("creator's key");
     let public_key = key["publicKey"].as_str().expect("publicKey").to_string();
     let principal = format!("did:key:{public_key}");
     let (_, multicodec) = multibase::decode(&public_key).expect("multibase public key");

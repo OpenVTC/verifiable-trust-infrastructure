@@ -944,7 +944,7 @@ it holds and when it began enforcing it), `refused` (with its code) or
 own client — `pnm`, the browser extension, your phone — *is* you, and acts as
 your persona through `rooms/keys/act/0.8` (§9): the host records the persona.
 An **agent** you equip is a different party, rightly recorded as itself: it
-asks for a presentation with `rooms/keys/present/0.2`, signs its own requests
+asks for a presentation with `rooms/keys/present` (0.2 or 0.3), signs its own requests
 and its own record bodies, and is refused `act` and `seal`'s `signAsPrincipal`
 with `permissionDenied`. Your VTA tells the two apart by what you set when you
 granted the caller access: only an `admin` entry is your own client. An entry with
@@ -971,7 +971,7 @@ The member's VTA does both halves:
 
 | Task | What it does | Gate |
 |---|---|---|
-| `rooms/keys/present/0.2` | Attenuates the principal persona's VAC into a one-action leaf granted to the caller, signed as the persona, and returns a presentation | `roomPresent` capability + acting in the persona's context |
+| `rooms/keys/present/0.2`, `0.3` | Attenuates the principal persona's VAC into a one-action leaf granted to the caller, signed as the persona, and returns a presentation. 0.3 also takes an earlier end (`validUntil`) and an opaque `grantId` for the audit row | `roomPresent` capability + acting in the persona's context |
 | `rooms/keys/open/0.2` (and `0.1`) | Takes ciphertext, returns plaintext | `roomOpen` capability |
 
 ```jsonc
@@ -993,9 +993,10 @@ have become the credential hand-off it exists to replace:
 - **A presentation made out to somebody else** — the leaf grants to the DID the
   *transport* authenticated, never one named in the payload. Minted for A, it is
   worthless to B.
-- **A long-lived leaf** — the lifetime is at most a constant (4 hours), not a
-  request parameter; the agent's ACL entry can only shorten it (a lifetime cap,
-  a room's end time: *Rooms* below).
+- **A long-lived leaf** — the lifetime is at most a constant (4 hours); the
+  agent's ACL entry can only shorten it (a lifetime cap, a room's end time:
+  *Rooms* below), and so can the agent itself with 0.3's `validUntil` (*Asking
+  for an earlier end* below). Nothing in a request lengthens it.
 - **Somebody else's standing** — the credentials narrowed are those the room
   issued to a persona the caller may act as (§5), and the leaf is signed as that
   persona. A caller acting in one context never presents a credential whose
@@ -1100,7 +1101,49 @@ whose own leaves are capped cannot write a longer cap, or none.
 
 Each `rooms.keys.present` audit row's detail records the leaf's `validUntil`, and
 the room's end time (`roomUntil`) and the cap (`lifetimeCapSecs`) where the entry
-has them.
+has them. A 0.3 request adds the end it asked for (`requestedValidUntil`) and its
+`grantId`, each where sent.
+
+**Asking for an earlier end, and naming the grant (`rooms/keys/present/0.3`).**
+0.3 is 0.2 plus two optional request members; the response is unchanged, and 0.2
+is still served exactly as before.
+
+```jsonc
+// rooms/keys/present/0.3 payload
+{
+  "roomId":     "did:webvh:…:room-b",
+  "action":     "read",
+  "validUntil": "2026-12-07T10:45:00Z",                   // optional: an earlier end
+  "grantId":    "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44",   // optional: opaque, audited
+  "ext": { "com.example.client": { "readGrant": { … } } } // ignored, never verified
+}
+```
+
+- **`validUntil` only narrows.** The leaf's `validUntil` (and the response's
+  `expiresAt`) is the earliest of the request's `validUntil`, the entry's end
+  time for the room (`presentation_room_until`), the entry's leaf-lifetime cap
+  (`presentation_lifetime_secs`) and four hours from the mint. A later value
+  changes nothing and is not an error. It is applied after the VTA decided to
+  mint, so it never decides whether the caller may present.
+- **A `validUntil` at or before the VTA's current time** is refused with the
+  framework's `malformedRequest`; nothing is minted and no `success` audit row is
+  written. The leaf carries whole seconds, so a fractional end is rounded down,
+  never up. Leave a margin: an end within plausible clock skew of now can be
+  refused or yield a leaf a host refuses moments later.
+- **`grantId`** — 1 to 128 printable ASCII characters, no whitespace
+  (`^[!-~]{1,128}$`; anything else is `malformedRequest`) — names the client
+  grant the agent acts under. The VTA records it in the `rooms.keys.present`
+  audit row as an opaque string and nowhere else: it never affects the decision,
+  the action or the lifetime (two requests that differ only in it are decided
+  identically, refusals included), and it is never placed in the presentation.
+  Make it random, never personal data: anyone reading the audit log can join
+  every mint under one grant, which is its purpose.
+- A client's own description of the grant travels under its own `ext`
+  namespace, on 0.2 or 0.3; the VTA ignores it and does not verify it.
+- A caller that relies on the narrowing checks `expiresAt` against what it asked
+  for: a VTA that serves only 0.2 answers 0.3 with `unsupportedVersion`, and a
+  caller falling back to 0.2 gets the leaf the entry's policy sets. The SDK's
+  `VtaClient::room_present_v0_3` never falls back.
 
 **Reading entries back, and older versions.** `acl/show` and `acl/list` render
 a room as its plain id unless it has an end time, and the cap only when one is
@@ -1200,11 +1243,25 @@ room-host \
   serves almost nothing — but turning it on means an *unauthenticated* request
   can make this host fetch. `did:key`-only is the conservative construction and
   is what the example and the tests run on.
-- **The binary is deliberately thin.** No TLS, no rate limiter, no admin
-  surface, no roster, and no body cap of its own beyond axum's 2 MB default. Put
-  it behind a reverse proxy that provides the first two. The absence of the
-  roster is the portability guarantee: there is nothing in the binary that could
-  consult one.
+- **The binary is deliberately thin.** No TLS, no admin surface, no roster,
+  and no body cap of its own beyond axum's 2 MB default. Put it behind a reverse
+  proxy that provides TLS. The absence of the roster is the portability
+  guarantee: there is nothing in the binary that could consult one.
+- **`POST /trust-tasks` is rate limited**, before the body is read: per client
+  address a burst of `--address-rate-burst` (default 400), then one every
+  `--address-rate-interval-ms` (default 10), the VTC's own per-address ceiling
+  on room documents, refused `429` with `Retry-After`; and across every client
+  `--total-rate-per-sec` (default 200) with bursts of `--total-rate-burst`
+  (default 400), refused as the retryable `unavailable`. `/health` is not
+  limited. The client address is the TCP peer's (an IPv6 client's `/64`), so
+  behind a reverse proxy every client shares the proxy's budget unless the
+  proxy is named with `--trust-xff-cidrs <CIDR>` (repeatable or
+  comma-separated; none by default), as the VTA's and VTC's `trust_xff_cidrs`:
+  `X-Forwarded-For` is then read only when the TCP peer is inside a named
+  range, walked from the right past each named proxy, and an unreadable chain
+  from one is refused `400`. A range covering every address (`0.0.0.0/0`,
+  `::/0`) is refused. Name only proxies that overwrite or append to the header,
+  never a layer-4 (TCP) forwarder.
 - **It is not part of the VTA, on purpose.** The process guarding a master seed
   should not also terminate presentations from arbitrary DIDs. The host's own
   identity comes from its VTA context (above), never from the VTA's own DID.

@@ -71,6 +71,7 @@ pub fn oid4vp_test_identity(id: &str, seed: u8) -> crate::oid4vp::VerifierIdenti
                 .expect("private key multibase"),
         ),
         vta_key_id: None,
+        vta_key_owner: None,
         x5c: None,
         verifier_info: None,
         installed_at: 0,

@@ -1146,6 +1146,9 @@ spec_types! {
     /// `vtc/storage/credentials/recipient/0.1#response` — the key a sealed credential is
     /// sealed to, as its `did:key`, and the verification method publishing it.
     StorageCredentialsRecipient01Response(storage_credentials_recipient::v0_1::Response);
+    /// `vtc/storage/credentials/recipient/0.2#response` — 0.1's answer plus `kemKey`, the
+    /// community's X-Wing key for the post-quantum sealed transfer v2.
+    StorageCredentialsRecipient02Response(storage_credentials_recipient::v0_2::Response);
     /// `git-ns/view/0.6#response` — namespaces, repositories and recorded git
     /// rights.
     GitNsView06Response(git_ns_view::v0_6::Response);

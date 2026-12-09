@@ -182,22 +182,33 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_SERVICES_DRAIN_CANCEL_1_0, Keyed),
     // ── Keys ────────────────────────────────────────────────────────────
     (trust_tasks::TASK_KEYS_LIST_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_LIST_0_3, ReadOnly),
     // The orphan-key case the OpenVTC retry helper already documents: a lost
     // reply mints a second key nobody references.
     (trust_tasks::TASK_KEYS_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_KEYS_CREATE_0_2, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_1, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_2, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_3, Keyed),
     // A repeat mints a second wrapping key, held only in memory, single-use,
     // gone in 60 seconds: the inert, self-expiring duplicate `RetrySafe` names.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1, RetrySafe),
+    // 0.2 adds an X-Wing key pair beside the wrapping key: as inert, and as
+    // short-lived.
+    (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_RENAME_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_RENAME_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_REVOKE_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_REVOKE_0_2, RetrySafe),
     // `RetrySafe`, not `Keyed`: `exportable` is an absolute state, so a second
     // execution converges on the same record rather than leaving a second
     // artefact. That is the property the spec insists on, and it is exactly
     // what makes a blind retry safe — a producer that retried a lost `false`
     // must land on `false`, never toggle back to `true`.
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1, RetrySafe),
+    (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, RetrySafe),
     // `ReadOnly`, for the same reason as `vta/contexts/secrets` above: it reads
     // one key and changes nothing, so it needs no dedup record and therefore
     // parks no secret in one. The URI it replaces was classified `KeyedSecret`
@@ -205,22 +216,28 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // guard, and there never had been. The name said mnemonic, the comment said
     // guard, and the code did neither.
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2, ReadOnly),
     // Signing is a pure function of key + payload; the same request signs the
     // same bytes. No durable effect beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_0_2, ReadOnly),
     // The same digest under the same key signs the same bytes (Ed25519 is
     // deterministic; an ES256 retry yields another valid signature). Nothing
     // durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_2, ReadOnly),
     // The VTA builds the same signing input from the same request (RFC 8785),
     // and a certificate request from the same subject and key; a retry yields
     // another valid signature over it. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_JWS_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_CSR_0_2, ReadOnly),
     // The same document and proof configuration hash to the same bytes, and
     // Ed25519 signs them the same way; with `created` left to the VTA a retry
     // is another valid proof. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
@@ -356,6 +373,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // HPKE-sealed. Non-convergent in every one of those, and the response is the
     // secret bundle. Remediation-plan F3.
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_3, KeyedSecret),
+    (trust_tasks::TASK_PROVISION_INTEGRATION_0_4, KeyedSecret),
     // ── WebVH servers ───────────────────────────────────────────────────
     (trust_tasks::TASK_WEBVH_SERVERS_LIST_1_0, ReadOnly),
     (trust_tasks::TASK_WEBVH_SERVERS_REGISTER_1_0, Keyed),
@@ -464,6 +482,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // the (sealed) root mnemonic, which never sits in the dedup store.
     (
         trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
+        KeyedSecret,
+    ),
+    (
+        trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
         KeyedSecret,
     ),
     // A status read over the export window: no durable effect, no secret in
@@ -833,6 +855,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // item 5) — not by sending this one again — and spent none of the
     // binding's rate.
     (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3, RetrySafe),
+    // 0.4: 0.3's request and response, sealed v2 to a published X-Wing key.
+    (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4, RetrySafe),
     // The room oracle mints a presentation and **stores nothing** — the spec's
     // own `sideEffects: none`. A second execution leaves this VTA's state
     // byte-identical, which is what `RetrySafe` means; it does not mean the
@@ -846,6 +870,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Keying it would buy a dedup record against a duplicate that costs
     // nothing, at the price of failing a retry the caller legitimately needs.
     (trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_2, RetrySafe),
+    // 0.3 as 0.2: a retry mints another leaf no longer-lived than the first (the same
+    // `validUntil` narrows it the same way, and one now in the past is refused) and writes a
+    // second audit row of a mint that did happen. `grantId` decides nothing.
+    (trust_tasks::TASK_ROOMS_KEYS_PRESENT_0_3, RetrySafe),
     // Signs and records the disclosure, like `rooms/keys/present`: a retry makes a
     // second presentation of the same claims for the same audience and nonce,
     // which the verifier accepts at most once, and a second record of a

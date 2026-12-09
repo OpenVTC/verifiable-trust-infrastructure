@@ -138,6 +138,7 @@ pub(super) async fn mint_derived(h: &TestHarness, key_id: &str) -> KeyRecord {
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -167,6 +168,7 @@ pub(super) async fn mint_internal(h: &TestHarness, key_id: &str) -> CreateKeyRes
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: true,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -339,6 +341,7 @@ pub(super) async fn create_as(
         &h.acl_ks,
         auth,
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type: KeyType::Ed25519,
             derivation_path: None,
@@ -410,6 +413,7 @@ pub(super) async fn mint_of_type(h: &TestHarness, key_id: &str, key_type: KeyTyp
         &h.acl_ks,
         &h.super_admin_auth(),
         CreateKeyParams {
+            owner_handle: None,
             internal: false,
             key_type,
             derivation_path: None,

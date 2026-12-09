@@ -34,6 +34,7 @@ const CREATE: &str = "https://trusttasks.org/spec/vtc/storage/configs/create/0.3
 const UPDATE: &str = "https://trusttasks.org/spec/vtc/storage/configs/update/0.3";
 const SET: &str = "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3";
 const RECIPIENT: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1";
+const RECIPIENT_0_2: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.2";
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/northwind-rooms-writer";
 const SECRET: &str = "example-secret-not-a-real-one";
@@ -695,6 +696,27 @@ async fn vtc_storage_credentials_recipient_names_the_key_a_did_webs_community_op
         test_community_x25519_public(),
         "the answer is the key the community opens with"
     );
+}
+
+/// `vtc/storage/credentials/recipient/0.2`: the same answer plus `kemKey`, the
+/// X-Wing key a producer seals the post-quantum v2 to; 0.1's answer has none.
+#[tokio::test]
+async fn vtc_storage_credentials_recipient_0_2_publishes_the_kem_key() {
+    let fix = fixture(permits(false, true)).await;
+    let a = admin(&fix).await;
+    let reply = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    let kem = reply["payload"]["kemKey"].as_str().expect("kemKey");
+    vta_sdk::sealed_transfer::XWingPublicKey::from_wire(kem).expect("a usable X-Wing key");
+    assert_eq!(reply["payload"]["communityDid"], TEST_VTC_DID, "{reply}");
+
+    let again = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    assert_eq!(
+        again["payload"]["kemKey"], kem,
+        "stable: the signing key's own"
+    );
+
+    let v0_1 = send(&fix, &a, RECIPIENT, json!({})).await;
+    assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
 }
 
 /// Item 3: a document that publishes another signing key — a rotation not yet

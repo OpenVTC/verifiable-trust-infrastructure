@@ -272,11 +272,16 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
+            // VTI-B084: an owner's key namespace moves with its ACL entry
+            // (acl/swap-key, a hand-off rollover).
+            "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/cred_vault.rs",
             "vta-service/src/trust_tasks/credential_exchange.rs",
             "vta-service/src/trust_tasks/external.rs",
             "vta-service/src/trust_tasks/health.rs",
+            // VTI-B084: the keys/* boundary's owner-namespace resolution.
+            "vta-service/src/trust_tasks/key_names.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/room_group.rs",
             "vta-service/src/trust_tasks/room_list_delivery.rs",

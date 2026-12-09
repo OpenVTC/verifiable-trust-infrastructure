@@ -236,6 +236,29 @@ pub(super) fn restated_narrowing(entry: &vti_common::acl::AclEntry) -> Option<St
     Some(names.join(","))
 }
 
+/// The refusal of a key the caller may not reach, as
+/// [`load_record_in_caller_scope`] gives it.
+pub(crate) fn key_out_of_reach(key_id: &str) -> AppError {
+    AppError::Forbidden(format!("key `{key_id}` is not within the caller's scope"))
+}
+
+/// The refusal of a key that does not exist, given only to a caller who can
+/// reach every key.
+pub(crate) fn key_absent(key_id: &str) -> AppError {
+    AppError::NotFound(format!("key {key_id} not found"))
+}
+
+/// Whether `err` is [`load_record_in_caller_scope`]'s answer for `key_id` —
+/// absent or out of reach — so a `keys/*` 0.2 door can answer both with the
+/// one `keys:notFound` its specification requires (CONVENTIONS §6.4).
+pub(crate) fn is_key_unreachable(err: &AppError, key_id: &str) -> bool {
+    match (err, key_out_of_reach(key_id), key_absent(key_id)) {
+        (AppError::Forbidden(m), AppError::Forbidden(reach), _) => *m == reach,
+        (AppError::NotFound(m), _, AppError::NotFound(absent)) => *m == absent,
+        _ => false,
+    }
+}
+
 /// Load the record `key_id` names **for a caller**, answering "absent" and
 /// "not yours" identically.
 ///
@@ -251,12 +274,26 @@ pub(crate) async fn load_record_in_caller_scope(
     auth: &AuthClaims,
     key_id: &str,
 ) -> Result<KeyRecord, AppError> {
-    let out_of_reach =
-        || AppError::Forbidden(format!("key `{key_id}` is not within the caller's scope"));
-    let record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    let out_of_reach = || key_out_of_reach(key_id);
+    let mut record: Option<KeyRecord> = keys_ks.get(keys::store_key(key_id)).await?;
+    // A free-standing name not stored as given is looked up in the caller's
+    // own namespace, and nowhere else (`keys/_shared/0.2` CONVENTIONS §6.3,
+    // VTI-B084): every door that takes a key id — not only `keys/*` — reaches
+    // a key the caller created by the name it was given. The `keys/*` doors
+    // resolve before they get here, and hand over a storage id.
+    if record.is_none()
+        && !vta_keys::owner::is_did_url(key_id)
+        && let Some(handle) = vta_keys::owner::handle_of(keys_ks, &auth.did, None).await?
+    {
+        record = keys_ks
+            .get(keys::store_key(&vta_keys::owner::storage_id(
+                &handle, key_id,
+            )))
+            .await?;
+    }
     let Some(record) = record else {
         return Err(if auth.is_super_admin() {
-            AppError::NotFound(format!("key {key_id} not found"))
+            key_absent(key_id)
         } else {
             out_of_reach()
         });
@@ -294,7 +331,8 @@ pub(crate) async fn require_key_nameable(
     if let Some(ref ctx) = record.context_id {
         auth.require_context(ctx)?;
         let caller = CallerAcl::read(acl_ks, auth).await?;
-        require_key_in_caller_scope(&caller, key_id)?;
+        // The filter names keys as their owners do (VTI-B084).
+        require_key_in_caller_scope(&caller, vta_keys::owner::wire_name(&record))?;
     }
     Ok(record)
 }

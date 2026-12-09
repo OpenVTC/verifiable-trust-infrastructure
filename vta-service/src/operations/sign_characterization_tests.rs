@@ -101,6 +101,7 @@ async fn import(
         &state.audit_sink,
         auth,
         ImportKeyParams {
+            owner_handle: None,
             key_type,
             private_key_bytes: secret,
             label: Some(label.to_string()),

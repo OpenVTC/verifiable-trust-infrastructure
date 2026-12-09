@@ -270,7 +270,13 @@ digest = "sha256:c57fc1ba3b9404257736c1e2d351d868012994b0f28b31f399281422040519b
 slug = "rooms/keys/present"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/rooms/keys/present/0.2"
-digest = "sha256:a510f41352c3ab10083f40269cbaf28dd5460f351eb641900a6aa549e5295b67"
+digest = "sha256:02581e356d23b9caf8a1277713c0a2d46f6585e15d95d3a113f5843f20c6be09"
+
+[[task]]
+slug = "rooms/keys/present"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/rooms/keys/present/0.3"
+digest = "sha256:46a0470b2b8f1023c85bf2c8fbec45548df58ac64e86503ac4a32168525bb97a"
 
 [[task]]
 slug = "rooms/keys/profile/read"

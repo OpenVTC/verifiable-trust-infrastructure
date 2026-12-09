@@ -15,6 +15,15 @@
 //! [communities]                       # whose elections this box registers
 //! allowed = ["did:webvh:…"]           # or `allow_any = true` for an open ballot box
 //! max_unfinished = 20                 # per community: elections not yet tallied or cancelled
+//!
+//! trust_xff_cidrs = ["10.0.0.0/8"]     # optional: the reverse proxies whose X-Forwarded-For the
+//!                                     # rate limits read; none by default
+//!
+//! [rate_limits]                       # optional: `POST /trust-tasks`, these are the defaults
+//! address_burst = 120                 # per client address: back-to-back requests,
+//! address_interval_ms = 250           #   then one per interval
+//! total_per_sec = 200                 # every client together: the flood backstop
+//! total_burst = 400
 //! ```
 //!
 //! With no `[communities]` the box registers no election: which communities it serves is the
@@ -23,6 +32,7 @@
 //! With no `[identity]` the service runs as a `did:key` minted into `data_dir`, over HTTPS only:
 //! enough for a test, and nothing a community could reach over TSP or DIDComm.
 
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +47,19 @@ pub struct VotingConfig {
     /// The address the HTTPS binding is served on.
     #[serde(default = "default_listen")]
     pub listen: String,
+    /// The reverse proxies in front of `listen` whose `X-Forwarded-For` the cast door's
+    /// per-address limit reads ([`crate::http`]), as the VTA's and VTC's `trust_xff_cidrs`.
+    /// Empty by default: every request is charged to its TCP peer. A request is charged to
+    /// the address its chain names only when its TCP peer is inside one of these ranges, and
+    /// the chain is walked from the right past every listed proxy. A range covering every
+    /// address (`0.0.0.0/0`, `::/0`) is refused at load. Name only proxies that overwrite or
+    /// append to the header, never a layer-4 forwarder.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "vti_common::rate_limit::deserialize_trusted_proxy_cidrs"
+    )]
+    pub trust_xff_cidrs: Vec<ipnetwork::IpNetwork>,
     /// The VTA that minted `[identity]`. The service answers as an identity of its own, never as
     /// this one (VTI-KEY-007).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +76,72 @@ pub struct VotingConfig {
     /// Whose elections this box registers, and how many each may hold open.
     #[serde(default)]
     pub communities: CommunitiesConfig,
+    /// How many requests the HTTPS door takes ([`crate::http`]).
+    #[serde(default, skip_serializing_if = "RateLimitsConfig::is_default")]
+    pub rate_limits: RateLimitsConfig,
+}
+
+/// The HTTPS door's rate limits (`POST /trust-tasks`): one per client address, then one across
+/// every client. Each value is at least 1, so neither limit can be turned off by configuration.
+///
+/// The client is the TCP peer, unless that peer is a proxy named in
+/// [`VotingConfig::trust_xff_cidrs`], when it is the client the proxy's `X-Forwarded-For` names.
+/// Behind a reverse proxy (which terminates TLS in front of `listen`) that is not named there,
+/// every client is charged to the proxy's address.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitsConfig {
+    /// Requests one address may send back to back.
+    #[serde(default = "default_address_burst")]
+    pub address_burst: NonZeroU32,
+    /// Then one request per this many milliseconds.
+    #[serde(default = "default_address_interval_ms")]
+    pub address_interval_ms: NonZeroU64,
+    /// Requests a second across every client, sustained: a backstop against a flood.
+    #[serde(default = "default_total_per_sec")]
+    pub total_per_sec: NonZeroU32,
+    /// Requests across every client admitted at once after a quiet spell.
+    #[serde(default = "default_total_burst")]
+    pub total_burst: NonZeroU32,
+}
+
+/// The per-address burst unless configured: the VTC's per-address ceiling on its own Trust Task
+/// door before anything is verified (a burst of 120, then one every 250 ms).
+pub const DEFAULT_ADDRESS_BURST: NonZeroU32 = NonZeroU32::new(120).expect("non-zero");
+/// The per-address interval unless configured, in milliseconds.
+pub const DEFAULT_ADDRESS_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(250).expect("non-zero");
+
+fn default_address_burst() -> NonZeroU32 {
+    DEFAULT_ADDRESS_BURST
+}
+
+fn default_address_interval_ms() -> NonZeroU64 {
+    DEFAULT_ADDRESS_INTERVAL_MS
+}
+
+fn default_total_per_sec() -> NonZeroU32 {
+    vti_trust_task_server::http::RequestLimit::DEFAULT.per_sec
+}
+
+fn default_total_burst() -> NonZeroU32 {
+    vti_trust_task_server::http::RequestLimit::DEFAULT.burst
+}
+
+impl Default for RateLimitsConfig {
+    fn default() -> Self {
+        Self {
+            address_burst: DEFAULT_ADDRESS_BURST,
+            address_interval_ms: DEFAULT_ADDRESS_INTERVAL_MS,
+            total_per_sec: default_total_per_sec(),
+            total_burst: default_total_burst(),
+        }
+    }
+}
+
+impl RateLimitsConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Whose elections the box registers. Every registration is otherwise refused: a box anyone can
@@ -247,6 +336,67 @@ mod tests {
         assert_eq!(
             again.identity.unwrap().did,
             "did:webvh:QmBBX:votes.example.net:b1"
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_none_and_refuse_a_catch_all() {
+        let config = VotingConfig::from_toml_str("data_dir = \"d\"\n").unwrap();
+        assert!(config.trust_xff_cidrs.is_empty());
+        assert!(
+            !config.to_toml_string().unwrap().contains("trust_xff_cidrs"),
+            "none is not written out"
+        );
+        let config = VotingConfig::from_toml_str(
+            "data_dir = \"d\"\ntrust_xff_cidrs = [\"10.0.0.0/8\", \"::1/128\"]\n",
+        )
+        .unwrap();
+        assert_eq!(config.trust_xff_cidrs.len(), 2);
+        let again = VotingConfig::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again.trust_xff_cidrs, config.trust_xff_cidrs);
+        for catch_all in ["0.0.0.0/0", "::/0"] {
+            let err = VotingConfig::from_toml_str(&format!(
+                "data_dir = \"d\"\ntrust_xff_cidrs = [\"10.0.0.0/8\", \"{catch_all}\"]\n"
+            ))
+            .unwrap_err();
+            assert!(format!("{err}").contains("trust_xff_cidrs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rate_limits_default_and_refuse_zero() {
+        let config = VotingConfig::from_toml_str("data_dir = \"d\"\n").unwrap();
+        assert_eq!(config.rate_limits, RateLimitsConfig::default());
+        assert_eq!(config.rate_limits.address_burst.get(), 120);
+        assert_eq!(config.rate_limits.address_interval_ms.get(), 250);
+        assert_eq!(config.rate_limits.total_per_sec.get(), 200);
+        assert_eq!(config.rate_limits.total_burst.get(), 400);
+        assert!(
+            !config.to_toml_string().unwrap().contains("rate_limits"),
+            "defaults are not written out"
+        );
+
+        let config = VotingConfig::from_toml_str(
+            "data_dir = \"d\"\n[rate_limits]\naddress_burst = 600\naddress_interval_ms = 50\n",
+        )
+        .unwrap();
+        assert_eq!(config.rate_limits.address_burst.get(), 600);
+        assert_eq!(config.rate_limits.address_interval_ms.get(), 50);
+        assert_eq!(config.rate_limits.total_burst.get(), 400);
+        let again = VotingConfig::from_toml_str(&config.to_toml_string().unwrap()).unwrap();
+        assert_eq!(again.rate_limits, config.rate_limits);
+
+        for zero in [
+            "address_burst",
+            "address_interval_ms",
+            "total_per_sec",
+            "total_burst",
+        ] {
+            let raw = format!("data_dir = \"d\"\n[rate_limits]\n{zero} = 0\n");
+            assert!(VotingConfig::from_toml_str(&raw).is_err(), "{zero} = 0");
+        }
+        assert!(
+            VotingConfig::from_toml_str("data_dir = \"d\"\n[rate_limits]\nburst = 5\n").is_err()
         );
     }
 

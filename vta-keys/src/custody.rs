@@ -1033,6 +1033,8 @@ mod tests {
 
     fn record(ctx: Option<&str>, path: &str) -> KeyRecord {
         KeyRecord {
+            owner: None,
+            owner_handle: None,
             key_id: "k".into(),
             derivation_path: path.into(),
             key_type: KeyType::Ed25519,
