@@ -115,7 +115,7 @@ it** (`vta_sdk::keys::KeyPurpose`, rules in `vta_keys::purpose`):
 A caller never chooses it. It is **storage only**: the shared `keys/_shared`
 `KeyRecord` has no such member (`additionalProperties: false`), so
 `wire_record` strips it as it strips `owner_handle`, and it survives a
-`keys/rename` (the record moves whole), which a DID URL id does not.
+`keys/rename` (the record moves whole).
 
 Records written before purposes existed are backfilled at boot
 (`backfill_purposes`) from the id the VTA stored them under: a DID URL other
@@ -124,8 +124,23 @@ than a `did:key`'s own is a key of that DID — sound because `keys/create`,
 caller's free-standing key. A `did:key:<mb>#<mb>` record is left unmarked (it
 was minted both as admin credentials and as integration identities, and
 neither makes it another DID's key). Until the backfill runs,
-`KeyRecord::effective_purpose` reads the same inference. The one case it cannot
-recover: a DID's key renamed to a free-standing name before the upgrade.
+`KeyRecord::effective_purpose` reads the same inference.
+
+**A DID's keys are never renamed.** `keys/rename` refuses a key whose purpose
+— recorded, or for an unmarked record read off its id — is `didVerificationMethod`
+or `didUpdate`: such a key is named by its DID URL (`keys/_shared/0.2`
+CONVENTIONS §6.1), and the VTA finds a DID's keys by those ids. The refusal is
+in the operation (`operations::keys::rename_key`), so every transport shares it,
+with one `key.rename` / `denied` audit row and a `security_alert` log line.
+Renaming a key *to* a DID URL is refused too (the identifier gate), so a rename
+never moves a key into or out of a DID document.
+
+So the one case the backfill cannot recover — a DID's key renamed to a bare
+name **before the upgrade**, which it marks `freeStanding` — can no longer
+arise; it exists only in stores that did it before. `pnm did-mgmt dids
+realign-keys <did>` repairs it for a `did:webvh`: it matches records to the
+document's methods by public key, names each after its method again and
+records `didVerificationMethod`, after which a rename is refused.
 
 ### A DID's key is never an ACL subject
 

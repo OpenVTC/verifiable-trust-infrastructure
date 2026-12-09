@@ -153,6 +153,10 @@ pub async fn realign_did_key_records(
             held.label = Some(vm_id.to_string());
         }
         held.key_id = vm_id.to_string();
+        // The document publishes it as this DID's method, so that is what it
+        // is for (VTI-KEY-021) — whatever the boot backfill read off a bare
+        // name it had been renamed to before purposes existed.
+        held.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
         held.updated_at = chrono::Utc::now();
         plan.push((moved.last().unwrap().from.clone(), held));
     }
@@ -468,6 +472,9 @@ mod tests {
                         .await
                         .expect("held");
                     r.key_id = "vdr-host-key-2".into();
+                    // What the boot backfill reads off a bare name: a key
+                    // renamed before purposes existed looks free-standing.
+                    r.purpose = Some(vta_sdk::keys::KeyPurpose::FreeStanding);
                     r
                 })
                 .await
@@ -500,6 +507,12 @@ mod tests {
         // The label followed the id: `select_secret_kid` rule 2 adopts a
         // VM-shaped label as the kid, so a stale one is a second wrong answer.
         assert_eq!(ka.label.as_deref(), Some(&*format!("{did}#key-2")));
+        // And its purpose is the document's again (VTI-KEY-021), so
+        // `keys/rename` refuses it from here on.
+        assert_eq!(
+            ka.purpose,
+            Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod)
+        );
     }
 
     /// `next_fragment_id` is repaired too. Left at 2, this DID's first rotation
