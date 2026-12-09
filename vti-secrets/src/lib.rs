@@ -13,6 +13,9 @@
 //! - [`create_seed_store`] — the feature-aware factory that picks a backend
 //!   from a [`SecretsConfig`].
 //! - [`SecretsConfig`] — the `[secrets]` config shape.
+//! - [`setup`] — what `vta setup` and `vtc setup` share to ask where the
+//!   secret is kept: the host probe, the backend menu and the
+//!   `encrypted_file` key-encryption-key questions.
 //! - (feature `onboarding`) [`onboarding::IntegrationOnboarding`] — the
 //!   ephemeral-`did:key` → ACL-grant → auto-rotate cold-start flow, wrapping
 //!   `vta-sdk`'s `SessionStore`.
@@ -32,6 +35,7 @@
 pub mod config;
 pub mod discovery;
 pub mod seed_store;
+pub mod setup;
 
 #[cfg(feature = "onboarding")]
 pub mod onboarding;

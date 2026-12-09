@@ -1291,9 +1291,11 @@ pub async fn run_context_delete(
 /// auto-included — the operator does not need to enumerate them.
 /// `--admin-key` picks which existing keystore entry's seed backs the
 /// **admin credential** (a separate `did:key` identity the mediator
-/// operator uses to authenticate to the VTA afterwards). When omitted,
-/// a fresh Ed25519 admin key is minted in the context and the derived
-/// `did:key` is granted admin access automatically.
+/// operator uses to authenticate to the VTA afterwards). It is refused when
+/// it names a verification method of a DID (VTI-KEY-021). When omitted,
+/// a fresh Ed25519 admin key is minted in this process — not in the VTA's
+/// keystore — and its `did:key` alone is granted admin access to the context
+/// (VTI-CLT-001/002, the same as `pnm contexts reprovision`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_context_reprovision(
     config_path: Option<PathBuf>,
@@ -1307,11 +1309,10 @@ pub async fn run_context_reprovision(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::acl::Role;
     use crate::auth::AuthClaims;
-    use crate::keys::KeyType;
     use crate::operations::export::{
         ContextReprovisionInputs, ExportDeps, build_context_provision_bundle,
+        build_context_provision_bundle_with_credential,
     };
-    use crate::operations::keys::{CreateKeyParams, create_key};
     use crate::server::build_app_state;
     use tokio::sync::watch;
 
@@ -1346,45 +1347,6 @@ pub async fn run_context_reprovision(
 
     let auth = AuthClaims::unsafe_local_cli_super_admin("context-reprovision");
 
-    // Resolve the admin key: reuse an existing keystore entry when
-    // `--admin-key` was passed, otherwise mint a fresh one scoped to
-    // this context. The derived `did:key` gets an ACL row written
-    // further down if one doesn't already exist.
-    let key_id = match admin_key {
-        Some(kid) => kid,
-        None => {
-            let label = admin_label
-                .clone()
-                .unwrap_or_else(|| "admin-reprovision".to_string());
-            let result = create_key(
-                &state.keys_ks,
-                &state.internal_ks,
-                &state.contexts_ks,
-                &state.key_engine,
-                &state.audit_sink,
-                &state.acl_ks,
-                &auth,
-                CreateKeyParams {
-                    owner_handle: None,
-                    internal: false,
-                    key_type: KeyType::Ed25519,
-                    derivation_path: None,
-                    key_id: None,
-                    mnemonic: None,
-                    label: Some(label),
-                    context_id: Some(id.clone()),
-                },
-                "vta-context-reprovision",
-            )
-            .await?;
-            eprintln!(
-                "Minted fresh admin key '{}' in context '{id}'",
-                result.key_id
-            );
-            result.key_id
-        }
-    };
-
     let deps = ExportDeps {
         keys_ks: &state.keys_ks,
         contexts_ks: &state.contexts_ks,
@@ -1397,24 +1359,61 @@ pub async fn run_context_reprovision(
         engine: &state.key_engine,
     };
 
-    let bundle = build_context_provision_bundle(
-        &deps,
-        &auth,
-        ContextReprovisionInputs {
-            context_id: id.clone(),
-            key_id,
-        },
-        &vta_did,
-        vta_url.as_deref(),
-        "vta-context-reprovision",
-    )
-    .await?;
+    // Resolve the admin credential. `--admin-key` reuses an existing keystore
+    // entry, exported as before (server-side custody of that key). Without
+    // it, the key is minted here, in this process, exactly as
+    // `pnm contexts reprovision` does (VTI-CLT-001): no key record is written,
+    // so the VTA keeps no copy it could derive or export again (VTI-CLT-002),
+    // and the secret leaves only sealed to the recipient.
+    let (bundle, minted) = match admin_key {
+        // Never a DID's verification-method key (VTI-KEY-021).
+        Some(kid) => {
+            vta_cli_common::commands::contexts::refuse_foreign_did_admin_key("vta", &id, &kid)?;
+            let bundle = build_context_provision_bundle(
+                &deps,
+                &auth,
+                ContextReprovisionInputs {
+                    context_id: id.clone(),
+                    key_id: kid,
+                },
+                &vta_did,
+                vta_url.as_deref(),
+                "vta-context-reprovision",
+            )
+            .await?;
+            (bundle, false)
+        }
+        None => {
+            let (credential, admin_did) = vta_cli_common::local_keygen::generate_admin_did_key(
+                vta_did.clone(),
+                vta_url.clone(),
+            );
+            eprintln!("Minted a new admin key locally: {admin_did}");
+            let bundle = build_context_provision_bundle_with_credential(
+                &deps,
+                &auth,
+                id.clone(),
+                credential,
+                admin_did,
+                &vta_did,
+                vta_url.as_deref(),
+                "vta-context-reprovision",
+            )
+            .await?;
+            (bundle, true)
+        }
+    };
+
+    // Seal before anything is written: every read is done and the seal is
+    // local, so a failure up to here leaves the store as it was (R2.1).
+    let admin_did = bundle.admin_did.clone();
+    let sealed =
+        vta_cli_common::sealed_producer::seal_context_provision_bundle(bundle, &recipient).await?;
 
     // Ensure the derived admin DID has an ACL entry for this context.
     // Mirrors the online cmd_context_reprovision behaviour — if the
     // consumer is a new admin, this is the write that makes their
     // future REST auth succeed.
-    let admin_did = bundle.admin_did.clone();
     let existing = crate::acl::get_acl_entry(&state.acl_ks, &admin_did).await?;
     // Conditional: an entry written for this DID after the check above is kept
     // as it is, the same as one that existed before it.
@@ -1423,8 +1422,14 @@ pub async fn run_context_reprovision(
         None => {
             use crate::acl::AclEntry;
             use chrono::Utc;
+            let label = minted.then(|| {
+                admin_label.clone().unwrap_or_else(|| {
+                    vta_cli_common::commands::contexts::REPROVISION_ADMIN_LABEL.to_string()
+                })
+            });
             let entry = AclEntry::new(admin_did.clone(), Role::Admin, auth.did.clone())
                 .with_contexts(vec![id.clone()])
+                .with_label(label)
                 .with_created_at(Utc::now().timestamp() as u64);
             let written = serde_json::to_vec(&entry)?;
             crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
@@ -1433,8 +1438,8 @@ pub async fn run_context_reprovision(
                 .then_some(written)
         }
     };
-    if let Some(written) = created {
-        // The state's own sink, not the CLI store's: `create_key` above wrote
+    if let Some(ref written) = created {
+        // The state's own sink, not the CLI store's: the exports above wrote
         // through it, and a second chained sink would start from a stale head.
         if let Err(audit) = vta_audit::record(
             &state.audit_sink,
@@ -1447,7 +1452,7 @@ pub async fn run_context_reprovision(
         )
         .await
         {
-            undo_created_entry(&state.acl_ks, &admin_did, written)
+            undo_created_entry(&state.acl_ks, &admin_did, written.clone())
                 .await
                 .map_err(|undo| {
                     format!(
@@ -1467,12 +1472,61 @@ pub async fn run_context_reprovision(
         eprintln!("Created ACL entry for {admin_did} in context '{id}'");
     }
 
-    vta_cli_common::sealed_producer::emit_context_provision_bundle(
-        bundle,
+    let emitted = vta_cli_common::sealed_producer::emit_sealed_context_provision(
+        &sealed,
         &recipient,
         out.as_deref(),
+    );
+    if let Err(e) = emitted {
+        // A minted key exists only inside the bundle that was not handed
+        // out, so the entry just written authorizes a key nobody holds: take
+        // it back out, audited like any other offline delete.
+        if minted && let Some(written) = created {
+            withdraw_unissued_admin_entry(&state, &cs, &id, &admin_did, written).await;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Remove the admin entry `vta contexts reprovision` wrote for a key it
+/// minted, after the bundle carrying that key could not be emitted. Reports,
+/// rather than fails, when it cannot: the entry's key was never handed out,
+/// so it is inert, and the operator is given the command that removes it.
+async fn withdraw_unissued_admin_entry(
+    state: &crate::server::AppState,
+    cs: &CliStore,
+    context_id: &str,
+    admin_did: &str,
+    written: Vec<u8>,
+) {
+    let fix = format!(
+        "Its key was never handed out, so nobody can use it. Remove it with:\n\n  \
+         vta acl delete {admin_did}"
+    );
+    if let Err(e) = undo_created_entry(&state.acl_ks, admin_did, written).await {
+        eprintln!("The admin entry for {admin_did} could not be removed ({e}). {fix}");
+        return;
+    }
+    if let Err(e) = vta_audit::record(
+        &state.audit_sink,
+        "acl.delete",
+        crate::cli_store::BREAK_GLASS_ACTOR,
+        Some(admin_did),
+        "success",
+        Some(crate::cli_store::BREAK_GLASS_CHANNEL),
+        Some(context_id),
     )
     .await
+    {
+        eprintln!("Removed the admin entry for {admin_did}, but its audit row failed ({e}).");
+    }
+    match cs.persist().await {
+        Ok(()) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
+        Err(e) => {
+            eprintln!("The removal of {admin_did}'s admin entry was not persisted ({e}). {fix}")
+        }
+    }
 }
 
 /// Undo an ACL create whose audit row could not be written: remove the entry

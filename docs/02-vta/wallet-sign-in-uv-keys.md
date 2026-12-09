@@ -251,14 +251,20 @@ UV key needs nothing extra):
 
 ```text
 payloadDigest == challenge == multibase(sha2-256 multihash(
-    utf8("org.openvtc.uv-key-change/v1|") ‖ JCS(new enrolment)))
+    utf8("org.openvtc.uv-key-change/v2|") ‖ utf8(device DID) ‖ utf8("|")
+    ‖ JCS(new enrolment)))
 ```
 
-where the new enrolment is the `org.openvtc.uv-key` value exactly as sent
-(`vta_service::operations::device::uv_key_change_digest`;
-`vta_sdk::protocols::device_management::UV_KEY_CHANGE_DOMAIN` and
-`uv_key_change_ext`). The domain prefix means no grant decision can ever
-authorise a key change. Refusals ride `details.code`:
+where the device DID is the heartbeat sender's (the device whose key
+changes) and the new enrolment is the `org.openvtc.uv-key` value exactly as
+sent (`vta_service::operations::device::uv_key_change_digest`;
+`vta_sdk::protocols::device_management::UV_KEY_CHANGE_DOMAIN`,
+`uv_key_change_digest_input` and `uv_key_change_ext`). The domain prefix means
+no grant decision can ever authorise a key change. The device DID binds the
+decision to one device: two devices enrolled with the same hardware UV key
+cannot have one decision replace both. (`v1` hashed the enrolment alone, so a
+decision used on one such device also replaced the other's key; a `v1`
+decision no longer verifies.) Refusals ride `details.code`:
 `device:uvKeyChangeProofRequired` (no approval) and
 `device:uvKeyChangeProofInvalid` (the approval does not verify, is stale, is
 for another key, or is by the wrong signer).
@@ -281,11 +287,11 @@ the new enrolment (`vta_service::operations::uv_key_change`):
 1. The VTA re-checks that the enrolled approver is still one the browser may
    name, then raises a task-consent request **bound to that approver** whose
    `challenge` and `payloadDigest` are both the key-change digest above —
-   **not salted**: the phone recomputes it from the effect's `after` and
-   signs exactly that. The VTA-signed `task-consent/request/0.1` carries
-   `taskType` `device/heartbeat/0.3`, `requester` the browser,
-   `approverSet` `org.openvtc.uv-key-change`, `subject` the browser's display
-   name, and exactly one effect:
+   **not salted**: the phone recomputes it from the request's `requester`
+   (the device DID) and the effect's `after`, and signs exactly that. The
+   VTA-signed `task-consent/request/0.1` carries `taskType`
+   `device/heartbeat/0.3`, `requester` and `subject` the browser's DID,
+   `approverSet` `org.openvtc.uv-key-change`, and exactly one effect:
    `{ "kind": "uvKeyChange", "path": "org.openvtc.uv-key", "before": <current
    enrolment>, "after": <new enrolment exactly as sent>, "summary": … }`.
    The heartbeat is refused `device:uvKeyChangePending` with
@@ -314,15 +320,22 @@ second change.
 | `device:uvKeyChangeDeclined` | the phone declined this change |
 | `device:uvKeyChangeExpired` | the request lapsed, or the decision was not collected in time; after a further 60 s the same change may be asked for again |
 | `device:uvKeyChangeTooMany` | two requests from this device are already awaiting the phone |
-| `device:uvKeyChangeBusy` | another device has a request for an identical enrolment in flight (the digest is unsalted); retry shortly |
+| `device:uvKeyChangeBusy` | a concurrent poll raised the request and it has since been answered or lapsed; retry shortly |
 | `device:uvKeyChangeProofInvalid` | the approver is no longer designated, or the phone's decision did not verify or was already used |
+
+The browser's display name is one it sets itself (`device/register`,
+`device/heartbeat`), so the phone is never shown it as a fact: the effect's
+summary quotes it after "Name the browser gave itself, not checked by your
+VTA:", stripped of quotes and control characters. A phone app that shows a
+name of its own should label it the same way.
 
 The request shows the new enrolment to the phone in full; for a new `vtaPin`
 that includes the PIN's public verifier, which otherwise never leaves the VTA.
 It travels only to the member's own approver, inside the signed request.
 
-**Client work.** The wallet must build the decision with the current key
-before sending the new enrolment; for a `remoteApprover` it sends
+**Client work.** The wallet must build the decision with the current key,
+over the `v2` digest (its own device DID included), before sending the new
+enrolment; for a `remoteApprover` it sends
 `{ "remote": true }` and polls as above, showing the match code. The phone
 app (iOS) answers key-change requests from a dedicated, always
 owner-authenticated screen.

@@ -845,19 +845,20 @@ enum ContextCommands {
     /// separately names the existing Ed25519 seed that becomes the
     /// **admin credential** — the `did:key` the mediator operator uses
     /// to authenticate back to the VTA for ACL-gated operations.
-    /// When omitted, a fresh admin key is minted in the context and
-    /// the derived `did:key` is granted admin access automatically.
+    /// When omitted, a fresh admin key is minted by this command, outside
+    /// the keystore, and only its `did:key` is granted admin access to the
+    /// context; its private key leaves only inside the sealed bundle.
     Reprovision {
         /// Context ID to export.
         #[arg(long)]
         id: String,
         /// Existing Ed25519 key whose seed backs the exported admin
-        /// credential. When omitted, a fresh admin key is minted in
-        /// the context. Kept as `--key` for backward compatibility.
+        /// credential. When omitted, a fresh admin key is minted outside
+        /// the keystore. Kept as `--key` for backward compatibility.
         #[arg(long = "admin-key", alias = "key")]
         admin_key: Option<String>,
-        /// Label applied to the freshly-minted admin key when
-        /// `--admin-key` is omitted. Defaults to
+        /// Label of the admin ACL entry written for the freshly-minted
+        /// admin key when `--admin-key` is omitted. Defaults to
         /// `"admin-reprovision"`.
         #[arg(long)]
         admin_label: Option<String>,

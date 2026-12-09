@@ -45,9 +45,11 @@ A running `vtc` binary on port 8200 with:
   wizard; you'll paste it into `pnm acl create --did ... --role
   admin --contexts <ctx> --expires 1h`.
 - Rust 1.95.0+ + `cargo` on your local box.
-- OS keyring support (default — see the alternatives in the
-  [secret backends doc](../02-vta/secret-backends.md), which apply
-  equally to the VTC).
+- Somewhere to keep the VTC's key bundle: the OS keyring on macOS /
+  Windows, or on a Linux server an encrypted file (the wizard can create
+  its passphrase file). See [Secret storage](#secret-storage) below and the
+  [secret backends doc](../02-vta/secret-backends.md), which applies equally
+  to the VTC.
 
 ## Setup flow
 
@@ -136,6 +138,37 @@ then runs over the auto-selected transport (DIDComm-first when both are
 advertised). If the VTA DID can't be resolved or reached, the wizard
 falls back to the VTA's own 0-or-1-server auto-selection (no path
 prompt — the VTA picks a server or self-hosts).
+
+### Secret storage
+
+The wizard then asks where to keep the VTC's key bundle. It offers only
+backends this build has and this host can use, with the same choices and
+defaults as `vta setup`:
+
+- **macOS / Windows**: **OS keyring** is the default (Keychain, Credential
+  Manager).
+- **Linux**: **Encrypted file** → **Passphrase in a file** is the default. The
+  Linux keyring is the login session's Secret Service, which a VTC run as a
+  system service does not have; on a host with no session bus (a VPS over
+  SSH, a container) it is not offered at all. The wizard suggests
+  `seed.passphrase` beside `config.toml` and offers to create it with a random
+  passphrase at mode 0600; one that exists must be a non-empty file readable
+  by its owner only. Keep a copy of it apart from the data directory. The
+  bundle goes to `<data_dir>/secret.enc` unless you give a path. On a host
+  with a TPM 2.0 (feature `tpm`) the TPM is the default key source instead.
+- Cloud backends (AWS, GCP, Azure, Kubernetes) are offered when compiled in.
+  A systemd credential can key the encrypted file only when setup itself runs
+  with that credential delivered (`$CREDENTIALS_DIRECTORY`); the wizard
+  refuses it at once otherwise.
+
+A key bundle kept in the clear — inline in `config.toml` or in a plaintext
+file — is **not offered**. The VTC's at-rest storage key is derived from the
+bundle, so anyone who can read that file can decrypt the whole store. For
+local development only, ask for one explicitly with `backend = "plaintext"`
+under `[secrets]` in a [`setup --from`](non-interactive-setup.md) file. A VTC
+already set up on one keeps starting, with a `SECURITY:` warning at every
+boot; [moving it](non-interactive-setup.md#choosing-a-secret-store-backend)
+clears the warning.
 
 It then drives the provision-integration round trip against the VTA,
 opens the sealed bundle, and writes:

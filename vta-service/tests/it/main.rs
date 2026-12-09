@@ -25,6 +25,7 @@ mod auth_authcrypt_sender_binding;
 mod auth_flow;
 mod authenticate_trust_task;
 mod client_round_trip;
+mod context_reprovision;
 mod delegated_consent_e2e;
 mod did_resolve_trust_task;
 mod embedded_vta;

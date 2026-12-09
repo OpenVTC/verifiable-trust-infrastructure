@@ -236,7 +236,6 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "internal_ks",
         &[
-            "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
