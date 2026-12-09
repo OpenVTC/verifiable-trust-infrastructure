@@ -75,11 +75,12 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
     // Printed, not only logged: it is what a community names as `ballotBox`.
     println!("ballot box DID: {}", identity.did);
 
-    let journal = Arc::new(FileJournal::open(&config.data_dir.join("journal"))?);
+    let journal_dir = config.data_dir.join("journal");
+    let journal = Arc::new(FileJournal::open(&journal_dir)?);
     let restored = journal.load()?;
     let elections = restored.len();
     let ballot_boxes = Boxes::restore(&identity.did, journal, restored)
-        .map_err(|f| anyhow::anyhow!("restoring the journal: {} ({})", f.reason, f.local))?;
+        .map_err(|f| restore_failed(&f, &journal_dir))?;
 
     if !config.communities.allow_any && config.communities.allowed.is_empty() {
         warn!(
@@ -209,3 +210,26 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
 }
 
 use vti_common::runtime::shutdown_signal;
+
+/// The startup error for a journal that cannot be restored, with the remedy when the cause is an
+/// earlier key format.
+fn restore_failed(
+    f: &vti_voting::service::Failure,
+    journal_dir: &std::path::Path,
+) -> anyhow::Error {
+    if f.local == vti_voting::service::RESTORE_EARLIER_FORMAT {
+        anyhow::anyhow!(
+            "restoring the journal: {}.\n\
+             This journal was written by an earlier release, before voting moved to PCS 0.2; its \
+             elections, and the voters' credentials for them, cannot be carried forward. Stop \
+             here if any of them still matter. Otherwise move the journal aside, start the \
+             service, and register the elections again from the community:\n    \
+             mv {} {}.pcs-0.1",
+            f.reason,
+            journal_dir.display(),
+            journal_dir.display(),
+        )
+    } else {
+        anyhow::anyhow!("restoring the journal: {} ({})", f.reason, f.local)
+    }
+}

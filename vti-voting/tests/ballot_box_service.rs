@@ -12,6 +12,46 @@ use vti_voting::{
     voter::{Ticket, Voter},
 };
 
+/// A journalled election whose `votingKey` no longer decodes was written in an earlier key
+/// format (PCS 0.1, before #3007): the restore names the election and says so, as
+/// `RESTORE_EARLIER_FORMAT`, never as a malformed request nobody sent.
+#[test]
+fn a_journal_in_an_earlier_key_format_is_named_as_one() {
+    use std::sync::Arc;
+    use vti_voting::service::{MemoryJournal, NoJournal, RESTORE_EARLIER_FORMAT};
+
+    let s = setup("public", "replace", false);
+    let journal = Arc::new(MemoryJournal::default());
+    let mut bb = BallotBox::with_journal(BOX, journal.clone());
+    let reg_payload = json!({
+        "community": COMMUNITY,
+        "manifest": s.manifest,
+        "manifestDigest": digest_multibase(&s.digest),
+        "parameters": { "suite": "ps-ddh-bls12381", "votingKey": s.reg.public_text(&s.election()).unwrap() },
+    });
+    bb.register(COMMUNITY, &reg_payload, t("2026-10-30T00:00:00Z"))
+        .unwrap();
+
+    let mut contents = journal.contents();
+    let stored = contents
+        .iter_mut()
+        .find_map(|r| r.election.as_mut())
+        .expect("the registration is journalled");
+    // Multibase base58btc that decodes to bytes no current key is.
+    stored.parameters["votingKey"] = json!("z1111111111111111");
+
+    let Err(f) = BallotBox::restore(BOX, Arc::new(NoJournal), contents) else {
+        panic!("a key in an earlier format restored");
+    };
+    assert_eq!(f.local, RESTORE_EARLIER_FORMAT);
+    let id = s.manifest["electionId"].as_str().unwrap();
+    assert!(
+        f.reason.contains(id),
+        "the failure names the election: {}",
+        f.reason
+    );
+}
+
 #[test]
 fn a_restored_ballot_box_answers_as_the_original() {
     use std::sync::Arc;

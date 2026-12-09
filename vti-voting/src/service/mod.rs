@@ -154,6 +154,19 @@ impl From<RuleError> for Failure {
     }
 }
 
+/// The [`Failure::local`] of a [`BallotBox::restore`] that met an election written in a key
+/// format this release cannot read: its `votingKey` decoded when it was registered and no longer
+/// does. The PCS 0.2 move (#3007) changed that format with no migration, and the voters'
+/// credentials changed with it, so the election cannot be carried forward; the operator moves
+/// the journal aside and the community registers its elections again.
+pub const RESTORE_EARLIER_FORMAT: &str = "earlierFormat";
+
+/// `community` / `electionId` of a journalled manifest, for naming it in a restore failure.
+fn journalled_election(manifest: &Value) -> String {
+    let field = |k: &str| manifest.get(k).and_then(Value::as_str).unwrap_or("?");
+    format!("{} / {}", field("community"), field("electionId"))
+}
+
 /// Who asked. A read of a public board needs nobody; everything else is decided on the DID the
 /// binding proved.
 #[derive(Debug, Clone, Copy)]
@@ -808,11 +821,31 @@ impl BallotBox {
             let Some(stored) = r.election else {
                 continue;
             };
-            let mut record = bb.build_record(stored.manifest, stored.parameters)?;
-            record.replay(r.entries, &r.receipts)?;
+            let named = journalled_election(&stored.manifest);
+            let in_journal = |f: Failure| Failure {
+                reason: format!("election {named}: {}", f.reason),
+                ..f
+            };
+            // A key that decoded when the election was registered and does not now was written
+            // in an earlier format: say so, rather than as a malformed request nobody sent.
+            if let Some(key) = stored.parameters.get("votingKey").and_then(Value::as_str)
+                && let Err(e) = vti_vetting_pcs::scheme::dec::<Hvk>(key)
+            {
+                return Err(Failure::task(
+                    RESTORE_EARLIER_FORMAT,
+                    format!(
+                        "election {named}: its votingKey is in a format this release cannot \
+                         read ({e})"
+                    ),
+                ));
+            }
+            let mut record = bb
+                .build_record(stored.manifest, stored.parameters)
+                .map_err(in_journal)?;
+            record.replay(r.entries, &r.receipts).map_err(in_journal)?;
             // A close, or a last partial, whose result never reached the board: finish it now,
             // as the step that was cut short would have.
-            record.resume()?;
+            record.resume().map_err(in_journal)?;
             let key = (record.community.clone(), record.id().to_string());
             bb.elections.insert(key, record);
         }
