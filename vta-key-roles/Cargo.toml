@@ -1,0 +1,33 @@
+[package]
+name = "vta-key-roles"
+description = "Key roles for the VTA's durable identities: method profiles and the key-role eligibility gate"
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+# Not published yet: nothing published depends on it. Step 1 of the key-roles
+# plan (docs/05-design-notes/key-roles-implementation.md) adds only the method
+# profiles; `vta-service` takes it as a dependency when it serves the first
+# `vta/dids/*` key-role task, and that PR flips this to `publish.workspace`
+# (a published crate needs its whole dependency closure on crates.io).
+publish = false
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# Validates `methodParameters` against the method profile's own schema
+# (CONVENTIONS §3.3). Default features off, as the workspace pins it: no
+# remote or file resolvers, so a schema can never reach out.
+jsonschema = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+hex = { workspace = true }
+trust-tasks-rs = { workspace = true }
+vti-specs = { path = "../vti-specs", version = "0.27" }
+
+[lints]
+workspace = true

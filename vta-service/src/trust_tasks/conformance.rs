@@ -872,9 +872,9 @@ fn external_account() -> Value {
 /// holds the two in lockstep, in both directions.
 ///
 /// `#[allow(deprecated)]`: the table witnesses every version this VTA still
-/// serves, and some are superseded — `vta/webvh/dids/update/1.0` and
-/// `rotate-keys/1.0` (whether to move is a pending decision), and
-/// `trust-task-discovery/0.3`.
+/// serves, and some are superseded — `vta/webvh/dids/update/1.0` (by 1.1,
+/// both served) and `trust-task-discovery/0.3`. `rotate-keys/1.0` is live in
+/// the registry again (2.x is retired), so it needs no exemption.
 #[allow(deprecated)]
 fn table() -> Vec<(&'static str, Conformance)> {
     let mut t: Vec<(&'static str, Conformance)> = vec![
@@ -9058,7 +9058,6 @@ fn did_summaries() -> Vec<Value> {
     vec![webvh.to_value(), webs.to_value(), key.to_value()]
 }
 
-#[allow(deprecated)] // vta/webvh/dids/rotate-keys/1.0: still served; whether to move is a pending decision
 fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::vta::{contexts as ctx, services as svc, webvh as wv};
 
