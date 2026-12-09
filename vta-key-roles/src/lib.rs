@@ -29,13 +29,20 @@
 //!   never guessing a role; [`is_single_key_identity`] is the line the
 //!   method-specific level-1 tasks stay behind (CONVENTIONS §3.1).
 //!
-//! The role-key store, preview plans and the recovery commitment follow in
-//! later steps (`docs/05-design-notes/key-roles-implementation.md` §3).
-//! Orchestration stays in `vta-service`; this crate does no I/O.
+//! **Preview plans** (step 4): [`plan`] holds what a preview is (CONVENTIONS
+//! §6.1), the digest it binds the request by, whether an apply request may
+//! spend it (`vta/dids:previewStale` otherwise), the `boundTo` of a step-up
+//! bound to it (§6.2), who may approve it (§6.3) and the approval floor of
+//! §6.5 (VTI-KEY-180).
+//!
+//! The role-key store and the recovery commitment follow in later steps
+//! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration, and
+//! the store plans are kept in, stay in `vta-service`; this crate does no I/O.
 
 use serde_json::{Map, Value, json};
 
 mod identity;
+pub mod plan;
 pub mod registry;
 mod render;
 

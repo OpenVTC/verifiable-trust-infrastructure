@@ -28,5 +28,12 @@ The method-neutral, pure part of the key-roles work
   an ML-DSA key's SHA2-256 multihash (its multibase is too long for a DID URL).
   Its output must keep round-tripping through `vta_sdk::key_assurance` to the
   level it declares; `roles_tests.rs` holds that.
+- **Preview plans** (`plan`): the model, never the store (`vta-service`'s
+  `operations::dids::plans`, keyspace `dids_plans`). A plan is spent only by
+  the request it was previewed for (`request_digest`), by its caller, at its
+  base version, once. A step-up is bound to a plan by `step_up_binding` and
+  marks the plan; never read a session's `acr` in its place (CONVENTIONS §6.2).
+  The digest's excluded members are CONVENTIONS §6.1 item 2's, plus the
+  recovery commitment's proof of possession, which signs the `previewId`.
 - **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
   document that claims roles and breaks §2 is refused naming every violation.

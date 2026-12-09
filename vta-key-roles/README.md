@@ -29,7 +29,18 @@ It also holds the **role model and the document** (VTI-KEY-070 – 075, 090 – 
   every other with `vta/dids:notKeyRoleIdentity` and never guessing a role;
   `is_single_key_identity` is the line the level-1 webvh tasks stay behind.
 
-Role keys, preview plans and the recovery commitment follow, step by step, as
+And **preview plans** (CONVENTIONS §6.1 – 6.3, §6.5; VTI-KEY-180):
+
+- `plan::Plan`: what a preview holds, and whether an apply request may spend it
+  (`vta/dids:previewStale` otherwise) — the same request, by the same caller,
+  against the same version, before it lapses, once.
+- `plan::request_digest`: the request a plan is bound to;
+  `plan::step_up_binding`: the `boundTo` of the step-up bound to it.
+- `plan::approval_floor`: the approval floor of §6.5, change by change.
+
+The store plans are kept in, and the step-up hold, are `vta-service`'s.
+
+Role keys and the recovery commitment follow, step by step, as
 `docs/05-design-notes/key-roles-implementation.md` sets out.
 
 Part of the [Verifiable Trust Infrastructure](https://github.com/OpenVTC/verifiable-trust-infrastructure)

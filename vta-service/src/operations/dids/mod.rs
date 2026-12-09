@@ -14,6 +14,7 @@
 //! update, rotate, delete, its log or key event log) stays with its method's
 //! own operations.
 
+pub mod plans;
 pub mod primary;
 
 use std::collections::HashMap;
