@@ -15,17 +15,47 @@
 //!   against the profile's own schema and refuse any member it does not define
 //!   with `vta/dids:methodParameterUnsupported` (CONVENTIONS §3.3).
 //!
-//! The role registry, the document renderer, the role-key store, preview plans
-//! and the recovery commitment follow in later steps
-//! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration stays
-//! in `vta-service`; this crate does no I/O.
+//! The **role model and the document** (step 3):
+//!
+//! - [`registry`] is the registry of CONVENTIONS §2.1 and §2.2: for each role,
+//!   its one relationship, the algorithms that suit it, its origin at each
+//!   level and its custody (VTI-KEY-072 – 075);
+//! - [`render()`] writes role keys into a document as `verificationMethod`, the
+//!   relationships, top-level `keyRoles` and `keyAssurance`, with the
+//!   VTI-KEY-096 and VTI-KEY-198 terms in `@context`, CID `revoked` for a key
+//!   revoked for compromise, and fragments derived from the key (VTI-KEY-150);
+//! - [`check_key_role_identity`] says whether a document is a key-role
+//!   identity, refusing every other with `vta/dids:notKeyRoleIdentity` and
+//!   never guessing a role; [`is_single_key_identity`] is the line the
+//!   method-specific level-1 tasks stay behind (CONVENTIONS §3.1).
+//!
+//! The role-key store, preview plans and the recovery commitment follow in
+//! later steps (`docs/05-design-notes/key-roles-implementation.md` §3).
+//! Orchestration stays in `vta-service`; this crate does no I/O.
 
 use serde_json::{Map, Value, json};
+
+mod identity;
+pub mod registry;
+mod render;
+
+pub use identity::{
+    KeyRoleIdentity, NotKeyRoleIdentity, RoleViolation, check_key_role_identity,
+    is_single_key_identity,
+};
+pub use render::{
+    Assurance, MULTIKEY_CONTEXT, RenderError, RevokedKey, RoleKey, fragment_for,
+    key_assurance_term, key_roles_term, key_type_of_multikey, public_key_multibase, render,
+};
 
 /// `vta/dids:methodNotEligible` (CONVENTIONS §17).
 pub const METHOD_NOT_ELIGIBLE: &str = "vta/dids:methodNotEligible";
 /// `vta/dids:methodParameterUnsupported` (CONVENTIONS §17).
 pub const METHOD_PARAMETER_UNSUPPORTED: &str = "vta/dids:methodParameterUnsupported";
+/// `vta/dids:notKeyRoleIdentity` (CONVENTIONS §3.1, §17).
+pub const NOT_KEY_ROLE_IDENTITY: &str = "vta/dids:notKeyRoleIdentity";
+/// `vta/dids:unsupportedKeyType` (CONVENTIONS §2.2, §17).
+pub const UNSUPPORTED_KEY_TYPE: &str = "vta/dids:unsupportedKeyType";
 
 /// The six eligibility criteria of CONVENTIONS §3.2, by number (VTI-KEY-170).
 ///
@@ -169,6 +199,15 @@ pub enum KeyRoleRefusal {
         /// Which member, and why.
         reason: String,
     },
+    /// `vta/dids:notKeyRoleIdentity` (CONVENTIONS §3.1).
+    #[error("{0}")]
+    NotKeyRoleIdentity(NotKeyRoleIdentity),
+}
+
+impl From<NotKeyRoleIdentity> for KeyRoleRefusal {
+    fn from(reason: NotKeyRoleIdentity) -> Self {
+        Self::NotKeyRoleIdentity(reason)
+    }
 }
 
 fn not_eligible_message(missing: Option<&'static [u8]>) -> String {
@@ -189,6 +228,7 @@ impl KeyRoleRefusal {
         match self {
             Self::MethodNotEligible { .. } => METHOD_NOT_ELIGIBLE,
             Self::MethodParameterUnsupported { .. } => METHOD_PARAMETER_UNSUPPORTED,
+            Self::NotKeyRoleIdentity(_) => NOT_KEY_ROLE_IDENTITY,
         }
     }
 
@@ -286,5 +326,7 @@ pub fn require_eligible(method: &str) -> Result<&'static MethodProfile, KeyRoleR
     }
 }
 
+#[cfg(test)]
+mod roles_tests;
 #[cfg(test)]
 mod tests;

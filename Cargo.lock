@@ -11832,12 +11832,15 @@ dependencies = [
 name = "vta-key-roles"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "hex",
  "jsonschema 0.63.2",
+ "multibase",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "trust-tasks-rs",
+ "vta-sdk",
  "vti-specs",
 ]
 
@@ -12146,6 +12149,7 @@ dependencies = [
  "vta-config",
  "vta-external",
  "vta-hcp",
+ "vta-key-roles",
  "vta-keys",
  "vta-keyspaces",
  "vta-persona",

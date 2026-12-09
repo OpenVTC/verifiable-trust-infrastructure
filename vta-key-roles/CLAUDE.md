@@ -19,3 +19,14 @@ The method-neutral, pure part of the key-roles work
   edit them.
 - Refusals are `KeyRoleRefusal`, carrying the family codes of CONVENTIONS §17,
   and a test holds each code to the pinned task that declares it.
+- **The role model** (`registry`) is CONVENTIONS §2.1 and §2.2, and nothing
+  else. A role this build does not know has no registration and is relied on
+  for nothing (VTI-KEY-074); never add a default.
+- **The renderer writes the key-bearing members from the roles held**, never
+  from a template (CONVENTIONS §15), and replaces them wholesale. Fragments
+  are a function of the key alone (VTI-KEY-150): a classical key's multibase,
+  an ML-DSA key's SHA2-256 multihash (its multibase is too long for a DID URL).
+  Its output must keep round-tripping through `vta_sdk::key_assurance` to the
+  level it declares; `roles_tests.rs` holds that.
+- **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
+  document that claims roles and breaks §2 is refused naming every violation.

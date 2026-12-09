@@ -215,6 +215,9 @@ vta-support = { path = "../vta-support", version = "0.58" }
 # Key management (seed store, BIP-32 derivation, wrapping), extracted and
 # re-exported as `crate::keys`. Backend features chain to `vta-keys/*`.
 vta-keys = { path = "../vta-keys", version = "0.61" }
+# Key roles (VTI-KEY-070 onward): the key-role-identity check that keeps the
+# level-1 webvh tasks off a key-role identity (CONVENTIONS §3.1).
+vta-key-roles = { path = "../vta-key-roles", version = "0.1" }
 # The bytes a JWS or an eddsa-jcs-2022 proof signs, and the signature itself.
 vta-signing = { path = "../vta-signing", version = "0.1" }
 # Holder credential vault (storage/query/receive/present/status), extracted to
