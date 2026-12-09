@@ -166,18 +166,65 @@ echo "base: $BASE" >&2
 # changed file must be a manifest, the lockfile or a changelog. The branch name
 # (`release-plz-*`) is still required, but it is never enough on its own: any
 # author picks it. Unset or unmatched, the PR is built like any other.
+#
+# And a manifest or lockfile change counts as a build change unless every line
+# it changes is a version move (SEC-4254). "Only manifests changed" is not
+# "only versions changed": a `[patch]` section, a new dependency, a feature or a
+# `path` is a manifest-only change that alters what compiles, and anyone who can
+# push to the Release PR's branch can add one under the release identity's PR.
+# So each hunk of the manifests' and lockfile's diff must remove and add the
+# same lines once every version string ("0.21.4", "^0.27", "vti-common 0.16.2")
+# is blanked out. A registry crate moved in Cargo.lock changes its checksum
+# line, so it is not a version move. Anything else — or a diff that cannot be
+# read — builds.
 is_release_bot() {
   local bots=",${CI_AFFECTS_RELEASE_BOTS// /},"
   [ -n "${CI_AFFECTS_PR_AUTHOR:-}" ] && [ "$bots" != ",," ] \
     && [[ "$bots" == *",${CI_AFFECTS_PR_AUTHOR},"* ]]
 }
+# Succeeds when every hunk of a `git diff -U0` (stdin) removes and adds the same
+# lines once version strings are blanked; fails on anything else, and on an
+# empty diff (a manifest listed as changed with no diff is not understood).
+versions_only_diff() {
+  awk '
+    function norm(l) {
+      gsub(/[0-9]+\.[0-9]+(\.[0-9]+)?([-+][0-9A-Za-z.+-]*)?"/, "V\"", l)
+      return l
+    }
+    function close_hunk() {
+      if (nm != np) bad = 1
+      for (i = 1; i <= nm; i++) if (m[i] != p[i]) bad = 1
+      nm = 0; np = 0
+    }
+    /^diff --git / { close_hunk(); header = 1; next }
+    /^@@/          { close_hunk(); header = 0; hunks++; next }
+    header         { next }
+    /^-/           { m[++nm] = norm(substr($0, 2)); next }
+    /^\+/          { p[++np] = norm(substr($0, 2)); next }
+    /^\\/          { next }
+                   { bad = 1 }
+    END { close_hunk(); exit (bad || hunks == 0) ? 1 : 0 }
+  '
+}
+manifest_diff() {
+  if [ -n "${CI_AFFECTS_TEST_CHANGED:-}" ]; then
+    # Tests: the diff is given, as the file list is.
+    printf '%s\n' "${CI_AFFECTS_TEST_DIFF:-}"
+  else
+    git diff -U0 "$BASE" HEAD -- Cargo.lock ':(glob)**/Cargo.toml'
+  fi
+}
 RELEASE_FILES='^(Cargo\.lock|([^/]+/)*Cargo\.toml|([^/]+/)*CHANGELOG\.md)$'
+MANIFESTS='^(Cargo\.lock|([^/]+/)*Cargo\.toml)$'
 case "${GITHUB_HEAD_REF:-}" in
   release-plz-*)
     if ! is_release_bot; then
       echo "a release-plz-* branch not opened by a release identity — building it" >&2
     elif other=$(echo "$CHANGED" | grep -Ev "$RELEASE_FILES" | head -3) && [ -n "$other" ]; then
       echo "a Release PR that changes more than versions: $(echo "$other" | tr '\n' ' ')— building it" >&2
+    elif echo "$CHANGED" | grep -Eq "$MANIFESTS" \
+        && ! { mdiff=$(manifest_diff) && versions_only_diff <<< "$mdiff"; }; then
+      echo "a Release PR whose manifests or lockfile change more than versions — building it" >&2
     else
       emit false "a Release PR (by ${CI_AFFECTS_PR_AUTHOR}, versions only) — main's own CI covers what it releases"
     fi

@@ -74,15 +74,42 @@ permissions:
 # never put layers into the cache main builds from.
 
 jobs:
-  image:
-    name: Docker image (${{ matrix.name }})
-    # Pull requests and pushes to nightly; main is `image-main` below. Not on
-    # the Release PR: it changes only versions and changelogs, and its merge
-    # is a push to main, which builds both images.
+  # Is this the Release PR? Not on the Release PR: it changes only versions
+  # and changelogs, and its merge is a push to main, which builds both images.
+  # That used to be read from the branch name (`release-plz-*`), which any
+  # writer chooses. ci.yml decides it from the PR's author and from a diff
+  # that moves versions and nothing else (VTI-B002, SEC-4254), and this asks
+  # the same script: `--paths .` matches every changed file, so the answer is
+  # `false` only for that Release PR. A push (nightly) always builds.
+  release-pr:
+    name: Is this the Release PR?
     if: >-
       (github.event_name == 'pull_request' || github.event_name == 'push')
       && github.ref != 'refs/heads/main'
-      && !startsWith(github.head_ref, 'release-plz-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CI_AFFECTS_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      CI_AFFECTS_RELEASE_BOTS: ${{ vars.RELEASE_BOT_LOGINS }}
+    outputs:
+      build: ${{ steps.affects.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The diff is the whole input; a shallow clone has no base to diff from.
+          fetch-depth: 0
+          persist-credentials: false
+      - id: affects
+        run: bash scripts/ci-affects.sh --paths .
+
+  image:
+    name: Docker image (${{ matrix.name }})
+    # Pull requests and pushes to nightly; main is `image-main` below. Not on
+    # the Release PR (the job above).
+    needs: release-pr
+    if: needs.release-pr.outputs.build != 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read

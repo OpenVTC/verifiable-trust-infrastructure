@@ -23,7 +23,8 @@ trap 'rm -f "$out"' EXIT
 
 # check <expected run> <head ref> <changed files, newline-separated> <ci-affects args...>
 # The PR author is $AUTHOR (default: an ordinary contributor); the release
-# identities are always `release-bot[bot]`.
+# identities are always `release-bot[bot]`. $DIFF is the manifests' and
+# lockfile's `git diff -U0` (default: none, which reads as not understood).
 check() {
   local want=$1 head=$2 files=$3
   shift 3
@@ -31,7 +32,7 @@ check() {
   local why
   why=$(GITHUB_EVENT_NAME=pull_request GITHUB_HEAD_REF=$head GITHUB_OUTPUT=$out \
     CI_AFFECTS_PR_AUTHOR="${AUTHOR:-contributor}" CI_AFFECTS_RELEASE_BOTS="release-bot[bot], other-bot" \
-    GITHUB_STEP_SUMMARY='' CI_AFFECTS_TEST_CHANGED=$files \
+    GITHUB_STEP_SUMMARY='' CI_AFFECTS_TEST_CHANGED=$files CI_AFFECTS_TEST_DIFF="${DIFF:-}" \
     bash scripts/ci-affects.sh "$@" HEAD 2>/dev/null)
   local got
   got=$(sed -n 's/^run=//p' "$out")
@@ -57,12 +58,47 @@ check true  "$br" "not-a-crate/file.rs"                 vta-mobile-core
 # ── The Release PR exemption (VTI-B002): author AND paths, never the name ──
 rp=release-plz-2026-11-13T00-00-00Z
 rp_files=$'Cargo.lock\nvta-sdk/Cargo.toml\nvta-sdk/CHANGELOG.md'
+# What release-plz writes: a version, a requirement on it, its lockfile entry.
+v_diff='diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9000 +9000 @@ name = "vta-sdk"
+-version = "0.38.2"
++version = "0.39.0"
+@@ -9100 +9100 @@ dependencies = [
+- "vta-sdk 0.38.2",
++ "vta-sdk 0.39.0",
+diff --git a/vta-sdk/Cargo.toml b/vta-sdk/Cargo.toml
+--- a/vta-sdk/Cargo.toml
++++ b/vta-sdk/Cargo.toml
+@@ -3 +3 @@
+-version = "0.38.2"
++version = "0.39.0"
+diff --git a/vta-enclave/Cargo.toml b/vta-enclave/Cargo.toml
+--- a/vta-enclave/Cargo.toml
++++ b/vta-enclave/Cargo.toml
+@@ -20 +20 @@
+-vta-sdk = { version = "^0.38", path = "../vta-sdk" }
++vta-sdk = { version = "^0.39", path = "../vta-sdk" }'
 # Anyone can name a branch release-plz-*: that alone skips nothing.
 check true  "$rp" "vta-sdk/src/lib.rs"                  vta-mobile-core
-check true  "$rp" "$rp_files"                           vta-mobile-core
+DIFF=$v_diff check true "$rp" "$rp_files"               vta-mobile-core
 # The release identity, versions only: skipped.
-AUTHOR='release-bot[bot]' check false "$rp" "$rp_files" vta-mobile-core
-AUTHOR=other-bot          check false "$rp" "$rp_files" --any
+AUTHOR='release-bot[bot]' DIFF=$v_diff check false "$rp" "$rp_files" vta-mobile-core
+AUTHOR=other-bot          DIFF=$v_diff check false "$rp" "$rp_files" --any
+# The release identity, manifests only, but not only versions (SEC-4254): built.
+# A [patch] section, a new dependency, a moved feature, a registry crate moved
+# in the lockfile (its checksum changes), and a manifest with no diff to read.
+AUTHOR='release-bot[bot]' DIFF="$v_diff"$'\n@@ -40,0 +41,2 @@\n+[patch.crates-io]\n+serde = { git = "https://example.com/serde" }' \
+  check true "$rp" "$rp_files" vta-mobile-core
+AUTHOR='release-bot[bot]' DIFF=$'@@ -12,0 +13 @@\n+evil = "1.0.0"' check true "$rp" "$rp_files" --any
+AUTHOR='release-bot[bot]' DIFF=$'@@ -5 +4,0 @@\n-features = ["a"]\n@@ -9,0 +9 @@\n+features = ["a"]' \
+  check true "$rp" "$rp_files" --any
+AUTHOR='release-bot[bot]' DIFF=$'@@ -1 +1 @@\n-version = "1.0.154"\n+version = "1.0.157"\n@@ -3 +3 @@\n-checksum = "e7e9"\n+checksum = "debc"' \
+  check true "$rp" "$rp_files" --any
+AUTHOR='release-bot[bot]' check true "$rp" "$rp_files" --any
+# Changelogs alone need no diff.
+AUTHOR='release-bot[bot]' check false "$rp" "vta-sdk/CHANGELOG.md" --any
 # The release identity, but source changed too: built.
 AUTHOR='release-bot[bot]' check true "$rp" $'vta-sdk/Cargo.toml\nvta-sdk/src/lib.rs' vta-enclave
 AUTHOR='release-bot[bot]' check true "$rp" $'Cargo.lock\nscripts/x.sh' --any

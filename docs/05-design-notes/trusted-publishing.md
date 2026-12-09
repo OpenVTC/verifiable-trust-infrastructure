@@ -61,8 +61,8 @@ Trusted Publisher config matches this repo + workflow, and it expires
 30 minutes after it is minted.
 
 That lifetime is shorter than a large release. release-plz publishes the
-whole workspace in one pass, packaging and verify-building each crate, so a
-release of 30+ crates can outlive its token: the #1821 release published 29
+whole workspace in one pass on one token (it used to verify-build each crate
+in that pass too; see below), so a release of 30+ crates can outlive its token: the #1821 release published 29
 crates and then got `403 Forbidden: Invalid authentication token` on the
 30th. The release job therefore runs up to three passes, each on a freshly
 minted token. A pass skips every crate already on crates.io, so a retry
@@ -74,10 +74,15 @@ fails every pass the same way and fails the job.
 The publishing job (`release-plz-release`) is the only job with
 `id-token: write`, and it runs in the GitHub Environment `release`, behind a
 ref guard (`main` or `release/**`; a `workflow_dispatch` from any other ref is
-skipped). Everything it needs that does not need the token — whether a
-release is pending (`scripts/release-pending.py`) and the VTC web bundles'
-`npm ci` — runs first in `release-plz-prepare`, which has no `id-token`, so no
-npm lifecycle script ever runs where an OIDC token can be requested.
+skipped). Everything it needs that does not need the token runs first, in
+jobs with no `id-token`, no environment and no secret:
+
+- `release-plz-prepare`: whether a release is pending
+  (`scripts/release-pending.py`) and the VTC web bundles' `npm ci`, so no npm
+  lifecycle script runs where an OIDC token can be requested;
+- `release-plz-verify`: `cargo package` of every crate about to publish
+  (`scripts/release-verify.py`), the verify build that compiles every
+  dependency's build script and proc macro.
 
 The job runs only when a published crate's version is not on crates.io yet
 (in practice, the merged Release PR) or on a recovery dispatch, so an
@@ -97,10 +102,25 @@ start the job without it), then update crates.io — a blank environment name
 on crates.io accepts the job's token either way, a named one accepts only
 that environment.
 
-**What still shares the token's job.** release-plz packages, verify-builds and
-publishes each crate in one command, in dependency order, waiting for each to
-reach the index before the next — so the verify build (every dependency's
-build script) runs with `CARGO_REGISTRY_TOKEN` in its environment. Splitting
-packaging out would mean re-implementing release-plz's ordering and resume
-logic; the environment's reviewer, the ref guard and `Cargo.lock` (every
-dependency pinned and reviewed in a PR) are what bound that step.
+**Nothing compiles beside the token (SEC-4254).** `id-token: write` puts the
+OIDC request credential (`ACTIONS_ID_TOKEN_REQUEST_URL` / `_TOKEN`) in every
+process of the job, not one step, so a build script or proc macro running
+there could mint its own crates.io token; the environment's approval does not
+help, because the build runs after it. So the publishing job does not build:
+
+- release-plz runs with `publish_no_verify = true` (release-plz.toml), so each
+  crate goes up with `cargo publish --no-verify`, in release-plz's own
+  dependency order and with its resume, tagging and GitHub Releases unchanged.
+  The single-crate recovery path passes `--no-verify` too.
+- `RUSTC=/bin/false` is set on the job, so anything that does reach for the
+  compiler fails instead of building. `cargo metadata --no-deps` and
+  `cargo publish --no-verify` do not run rustc.
+- Before the token exchange, `release-verify.py covered` checks that every
+  crate about to publish is one `release-plz-verify` verified, and the job
+  refuses to run if `publish_no_verify` is missing from release-plz.toml.
+
+`release-plz-verify` packages every pending crate in one `cargo package`
+call; cargo orders them and resolves an unpublished workspace dependency from
+the packages it just built, so a dependent is verified against the version
+about to ship. Both jobs check out the same commit and use the same web
+bundles.
