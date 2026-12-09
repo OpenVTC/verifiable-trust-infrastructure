@@ -35,5 +35,13 @@ The method-neutral, pure part of the key-roles work
   marks the plan; never read a session's `acr` in its place (CONVENTIONS §6.2).
   The digest's excluded members are CONVENTIONS §6.1 item 2's, plus the
   recovery commitment's proof of possession, which signs the `previewId`.
+- **Role keys** (`role_keys`): `plan_mint` decides what a change may mint at a
+  level, and refuses the whole change rather than substitute an algorithm,
+  origin or level (VTI-KEY-184). Level 2 derives every role; level 3 is
+  refused (`unsupportedKeyType`) until its generated keys and role-key KEK
+  land — never minted derived in their place. A `PendingKey` holds a public
+  key and a handle (its path), never private material. Derivation, storage and
+  destruction are `vta-service`'s (`operations::dids::role_keys`, through
+  `operations::key_custody`); this crate chooses no path.
 - **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
   document that claims roles and breaks §2 is refused naming every violation.

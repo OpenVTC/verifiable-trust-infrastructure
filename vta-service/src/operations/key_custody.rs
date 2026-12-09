@@ -551,6 +551,153 @@ pub async fn scan_key_custody(
     Ok(report_out)
 }
 
+/// The public half of a key minted for a key role (key-roles plan, step 5).
+/// Nothing here can be used to sign or decrypt: the private half stays a
+/// function of the seed and [`Self::derivation_path`], which only this door
+/// chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedRoleKey {
+    /// The context whose base the key was derived under.
+    pub context_id: String,
+    /// The path the VTA allocated, strictly under that base.
+    pub derivation_path: String,
+    /// The seed generation it was derived from.
+    pub seed_id: u32,
+    /// Its `publicKeyMultibase`, multicodec-prefixed (VTI-KEY-012).
+    pub public_key_multibase: String,
+}
+
+/// Mint a level-2 role key (VTI-KEY-110, VTI-KEY-116; CONVENTIONS §5.1): a
+/// `key_type` key derived at a **fresh path the VTA allocates** under
+/// `context_id`'s base, returning only its public half.
+///
+/// The caller names a context and an algorithm, never a path or a key id
+/// (FTL-29904): the base is read here, the path comes from the context's
+/// counter (so no two keys, of any role or identity, share one — CONVENTIONS
+/// §2.1 item 3), and the allocated path is checked against every context's
+/// base before anything is derived, so a path that would belong to a child
+/// context, or fall in a reserved subtree, is refused and reported. The caller
+/// is the one to have authorized `actor` for `context_id`.
+///
+/// An X25519 key is the image of an Ed25519 key derived at its own fresh path
+/// for that purpose alone and published nowhere, which VTI-KEY-184 permits and
+/// which every existing secret door re-derives the same way.
+pub async fn mint_role_key(
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    context_id: &str,
+    key_type: &crate::keys::KeyType,
+) -> Result<MintedRoleKey, AppError> {
+    let contexts = list_contexts(contexts_ks).await?;
+    let Some(base) = contexts
+        .iter()
+        .find(|c| c.id == context_id)
+        .map(|c| c.base_path.clone())
+    else {
+        return Err(AppError::NotFound(format!(
+            "context `{context_id}` does not exist"
+        )));
+    };
+    let path = crate::keys::paths::allocate_path(keys_ks, &base).await?;
+    let pairs = contexts
+        .iter()
+        .map(|c| (c.id.as_str(), c.base_path.as_str()));
+    if let Err(v) = custody::check_explicit_key_path(&path, Some(context_id), pairs) {
+        report(audit_sink, actor, &v, None, Some(context_id), "role-key").await;
+        return Err(v.into());
+    }
+    let seed_id = engine.active_seed_id(keys_ks).await?;
+    let public_key_multibase = engine
+        .public_key_at(keys_ks, seed_id, &path, key_type)
+        .await?;
+    Ok(MintedRoleKey {
+        context_id: context_id.to_string(),
+        derivation_path: path,
+        seed_id,
+        public_key_multibase,
+    })
+}
+
+/// Audit action for a pending role key destroyed with its plan (CONVENTIONS
+/// §6.1, §12). Distinct from `did.keys.destroy`, which §12 keeps for a
+/// *retired* key's private half.
+pub const PENDING_KEY_DESTROYED_ACTION: &str = "did.keys.pendingDestroyed";
+
+/// Destroy the pending keys of a plan that lapsed, was superseded or aborted
+/// (CONVENTIONS §6.1), before its row is dropped.
+///
+/// A level-2 key is derived: the plan's row is its only handle, so destroying
+/// it is refusing that the key ever gained another. That is checked here —
+/// a pending key is refused destruction, and its plan kept, if a custodian
+/// record already binds the plan's keys (the plan was applied and must not be
+/// reaped) — and each destroyed key is audited with its public key, never its
+/// path. Its path is never allocated again, so nothing derives it afterwards.
+pub async fn destroy_pending_role_keys(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    plan: &vta_key_roles::plan::Plan,
+) -> Result<usize, AppError> {
+    if plan.pending_keys.is_empty() {
+        return Ok(0);
+    }
+    if crate::operations::dids::role_keys::plan_has_bound_keys(keys_ks, &plan.preview_id).await? {
+        error!(
+            security_alert = true,
+            preview_id = %plan.preview_id,
+            "a plan to be reaped has keys bound to an identity; its keys are not destroyed"
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            PENDING_KEY_DESTROYED_ACTION,
+            "system:dids-plan-sweeper",
+            Some(&plan.preview_id),
+            "denied",
+            None,
+            None,
+            Some("the plan's keys are bound to an identity"),
+        )
+        .await;
+        return Err(AppError::Conflict(format!(
+            "plan `{}` has keys bound to an identity; it is not reaped",
+            plan.preview_id
+        )));
+    }
+    for key in &plan.pending_keys {
+        match &key.material {
+            vta_key_roles::role_keys::PendingMaterial::Derived { context_id, .. } => {
+                let detail = format!(
+                    "role={} slot={:?} publicKeyMultibase={}",
+                    key.role, key.slot, key.public_key_multibase
+                );
+                audit::record_with_detail_best_effort(
+                    audit_sink,
+                    PENDING_KEY_DESTROYED_ACTION,
+                    "system:dids-plan-sweeper",
+                    Some(&plan.preview_id),
+                    "success",
+                    None,
+                    Some(context_id),
+                    Some(&detail),
+                )
+                .await;
+            }
+            // `#[non_exhaustive]`: a pending key held some other way (level 3's
+            // generated keys) needs its own destruction. Refuse rather than drop
+            // its handle and leave its material behind.
+            other => {
+                return Err(AppError::Internal(format!(
+                    "plan `{}` holds a pending key this build cannot destroy: {other:?}",
+                    plan.preview_id
+                )));
+            }
+        }
+    }
+    Ok(plan.pending_keys.len())
+}
+
 async fn report(
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,

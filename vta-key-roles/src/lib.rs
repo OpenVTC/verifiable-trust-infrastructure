@@ -35,7 +35,13 @@
 //! bound to it (§6.2), who may approve it (§6.3) and the approval floor of
 //! §6.5 (VTI-KEY-180).
 //!
-//! The role-key store and the recovery commitment follow in later steps
+//! **Role keys by level** (step 5, level 2): [`role_keys`] says which keys a
+//! change may mint at a level and from where (`plan_mint`: level 2 derives
+//! every role; level 3 is refused until its generated keys land), what a
+//! pending key is while its plan waits, and the custodian record and export
+//! policy a key gets when its plan is applied (CONVENTIONS §2.1 item 6, §5.5).
+//!
+//! Level-3 role keys and the recovery commitment follow in later steps
 //! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration, and
 //! the store plans are kept in, stay in `vta-service`; this crate does no I/O.
 
@@ -45,6 +51,7 @@ mod identity;
 pub mod plan;
 pub mod registry;
 mod render;
+pub mod role_keys;
 
 pub use identity::{
     KeyRoleIdentity, NotKeyRoleIdentity, RoleViolation, check_key_role_identity,
@@ -53,6 +60,7 @@ pub use identity::{
 pub use render::{
     Assurance, MULTIKEY_CONTEXT, RenderError, RevokedKey, RoleKey, fragment_for,
     key_assurance_term, key_roles_term, key_type_of_multikey, public_key_multibase, render,
+    sdk_key_type,
 };
 
 /// `vta/dids:methodNotEligible` (CONVENTIONS §17).

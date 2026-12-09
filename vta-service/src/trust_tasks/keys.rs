@@ -261,7 +261,25 @@ pub(super) async fn handle_revoke(
             body.key_id = key_names::wire_id(&named, &body.key_id);
             success_response(&doc, body)
         }
-        Err(e) => key_names::refusal(&doc, &named, e),
+        Err(operations::keys::KeyOpError::Refused(refusal, message)) => {
+            bound_key_refusal(&doc, "keys/revoke", refusal, message)
+        }
+        Err(operations::keys::KeyOpError::Other(e)) => key_names::refusal(&doc, &named, e),
+    }
+}
+
+/// A refusal about a key bound to an identity's role, under the code the task
+/// declares (CONVENTIONS §5.5). Reached only once the key was found in the
+/// caller's scope, so it is said only to a caller entitled to the key.
+fn bound_key_refusal(
+    doc: &TrustTask<Value>,
+    task: &str,
+    refusal: operations::keys::KeyBoundRefusal,
+    message: String,
+) -> TrustTaskOutcome {
+    match trust_tasks_rs::TrustTaskCode::new_extended(task, refusal.code()) {
+        Ok(code) => super::helpers::reject_with_code(doc, code, message, None),
+        Err(_) => app_error_to_reject(doc, crate::error::AppError::Forbidden(message)),
     }
 }
 
@@ -303,7 +321,10 @@ pub(super) async fn handle_set_exportability(
                 key: key_names::wire_record(state, key, key_names::owner_aware(&doc)).await,
             },
         ),
-        Err(e) => key_names::refusal(&doc, &named, e),
+        Err(operations::keys::KeyOpError::Refused(refusal, message)) => {
+            bound_key_refusal(&doc, "keys/set-exportability", refusal, message)
+        }
+        Err(operations::keys::KeyOpError::Other(e)) => key_names::refusal(&doc, &named, e),
     }
 }
 

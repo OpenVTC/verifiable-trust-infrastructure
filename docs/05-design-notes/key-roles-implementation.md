@@ -92,10 +92,13 @@ to be met at level 1.
    rows live in a new keyspace `role_keys` listed in `EXCLUDED_FROM_BACKUP`.
    A restore reports each lost level-3 role key (as `internal_keys` already
    does); the remedy is `vta/dids/recover`, never the backup (VTI-KEY-117).
-4. **X25519 is derived as X25519** (VTI-KEY-184): 32 bytes HMAC-domain-separated
-   at the role's own path and clamped, the same pattern `derivation.rs` already
-   uses for P-256 and ML-DSA. The birational derivation stays only for the
-   level-1 paths that published it, which keep working until raised.
+4. **X25519 is derived for its role alone** (VTI-KEY-184). Planned as 32 bytes
+   HMAC-domain-separated at the role's own path and clamped; **narrowed in step
+   5** to the image of an Ed25519 key derived at a fresh path for the
+   `messaging` key alone and published nowhere, which VTI-KEY-184 permits and
+   every existing secret door re-derives (see *Step 5, as built*). The
+   birational derivation of a *published* key stays only for the level-1 paths
+   that published it, which keep working until raised.
 5. **Preview plans are first-class rows** (`dids_plans` keyspace, excluded from
    backup: a plan does not survive a restore, and its pending keys are
    destroyed). A plan holds the canonical request digest, the base version, the
@@ -159,6 +162,49 @@ means the Appendix F row is updated in step 13, citing the PR.
 | 13 | `feat(vta)!` | **Passkeys are `authenticator` keys; clients.** Enrolment only on a persona, bound in `keyRoles.authenticator` (the persona's only `keyRoles` entry); `VtaClient` methods for the family; `pnm dids create --level`, `pnm dids upgrade`, `cnm dids …`, with errors that name the fix (`notKeyRoleIdentity` → "raise it with `dids upgrade`, or create a new identity"). | VTI-KEY-154, 155, 191 | KEY-154 |
 | 14 | spec PR (dtgwg-vti-spec) | **Appendix F.** Move each row to *implemented* (or narrow it) with the PR numbers. | — | all of the above |
 | 15 | `feat(...)` | **Second-VTA and FROST custodians** — deferred until the `vta/threshold/*` ceremony tasks are specified (CONVENTIONS §19). A crate over `frost-ed25519` (RFC 9591): dealerless DKG with transcript agreement, signing with single-use in-memory nonces, identifiable abort, refresh, liveness; shares in the excluded keyspace under the level-3 KEK; the VTI-KEY-211 boundary rules checked at group formation (no ACL subject approving at t participants). | VTI-KEY-206, 210–221 | KEY-205 row (custodian kinds) |
+
+**Step 5, as built (level 2).** `vta_key_roles::role_keys` decides what a
+change may mint (`plan_mint`): at level 2 every role is derived; a level-3
+request is refused with `vta/dids:unsupportedKeyType` rather than minted
+derived in place of generated. `vta-service`'s `operations::dids::role_keys`
+mints at preview time through a new custody door,
+`key_custody::mint_role_key` — the caller names a context and an algorithm,
+the VTA allocates a fresh path under the context's base (re-checked against
+every context's base) and only the public half leaves — and holds the key in
+the plan as a `PendingKey` (its path and public key; no key record, no
+custodian record, so nothing can use it). `activate_and_complete` takes only a
+`ClaimedPlan`, writes each key's record and its custodian record
+(`RoleBinding`, `role_binding:<key id>` in the `keys` keyspace, so a level-2
+key and its record are in the VTA's own backup together) in one batch, then
+spends the plan; a crash between the two leaves the plan claimed, never
+reaped, and a retry recognises its own records. The plan sweep destroys a
+reaped plan's keys through `key_custody::destroy_pending_role_keys` (audited
+`did.keys.pendingDestroyed` by public key, never by path — §12's
+`did.keys.destroy` is a retired key's) and keeps, with a security alert, a plan
+whose keys a custodian record binds. `keys/export-secret` answers
+`neverExportable`, `keys/set-exportability` `notPermittedForThisKey` and
+`keys/revoke` `boundToIdentifier` for a bound key (CONVENTIONS §5.5).
+
+Decided in step 5:
+
+- **The `messaging` key is the X25519 image of an Ed25519 key derived at its
+  own fresh path, for it alone, and published nowhere** — which VTI-KEY-184
+  (as narrowed) and CONVENTIONS §5.1 permit — not decision 4's native X25519
+  derivation. Every existing secret door (the DIDComm and TSP resolvers,
+  `RecordKey`) re-derives X25519 this way, so a native derivation would need a
+  derivation marker carried through each of them; this keeps one way. Decision
+  4 is narrowed accordingly.
+- **The update key's successor is minted as a key of its own** (`KeySlot::Successor`),
+  derived at its own path, so the commitment a method writes (webvh
+  `nextKeyHashes`) names a key the VTA already holds a record for once applied.
+
+Left for later steps: level 3 (the `role_keys` keyspace, the role-key KEK,
+generated keys, `ProtectionClass`), and the use gates on a bound key —
+an `attestation` key signs only through the signing oracle for an attestation
+artefact of its identity (VTI-VTA-009), an `update` key only that identity's
+changes (VTI-KEY-113). Until step 7 serves activation no key is bound, but
+**step 7 must not land without those gates**: a bound key is an ordinary key
+record to `keys/sign*` today.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

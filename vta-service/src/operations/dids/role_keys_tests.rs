@@ -1,0 +1,802 @@
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::json;
+use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, request_digest};
+use vta_key_roles::role_keys::{KeySlot, PendingMaterial, RoleKeyRefusal, RoleKeyRequest};
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::protocols::audit_management::list::AuditLogEntry;
+use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vti_common::acl::Role;
+
+use super::*;
+use crate::auth::AuthClaims;
+use crate::keys::seed_store::SeedStore;
+use crate::operations::dids::plans::{ClaimError, sweep};
+use crate::operations::keys::{
+    ExportChannel, KeyBoundRefusal, KeyExportError, KeyExportRefusal, KeyOpError,
+};
+
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
+const CONTEXT: &str = "vtc-example";
+const ALICE: &str = "did:key:z6MkAliceAdmin";
+const BOB: &str = "did:key:z6MkBobAdmin";
+const VTC: &str = "did:webvh:QmVtc:vtc.example";
+const NOW: i64 = 1_800_000_000;
+
+struct Seed(Vec<u8>);
+
+impl SeedStore for Seed {
+    fn get(
+        &self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, AppError>> + Send + '_>>
+    {
+        let seed = self.0.clone();
+        Box::pin(async move { Ok(Some(seed)) })
+    }
+    fn set(
+        &self,
+        _seed: &[u8],
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct Recording(Mutex<Vec<AuditLogEntry>>);
+
+#[async_trait]
+impl vta_audit::AuditSink for Recording {
+    async fn record(&self, entry: &AuditLogEntry) -> Result<(), AppError> {
+        self.0.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
+}
+
+impl Recording {
+    fn actions(&self, action: &str) -> Vec<AuditLogEntry> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.action == action)
+            .cloned()
+            .collect()
+    }
+}
+
+struct H {
+    keys_ks: KeyspaceHandle,
+    contexts_ks: KeyspaceHandle,
+    plans_ks: KeyspaceHandle,
+    imported_ks: KeyspaceHandle,
+    acl_ks: KeyspaceHandle,
+    sessions_ks: KeyspaceHandle,
+    engine: KeyEngine,
+    recording: Arc<Recording>,
+    audit: vta_audit::SharedAuditSink,
+    base: String,
+    _dir: tempfile::TempDir,
+}
+
+impl H {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ks = crate::keyspaces::layouts::LAYOUTS;
+        let store = vti_common::store::test_fixture::open_with_keyspaces(
+            dir.path(),
+            &[
+                crate::keyspaces::KEYS,
+                crate::keyspaces::CONTEXTS,
+                crate::keyspaces::DIDS_PLANS,
+                crate::keyspaces::IMPORTED_SECRETS,
+                crate::keyspaces::ACL,
+                crate::keyspaces::SESSIONS,
+            ],
+        )
+        .unwrap()
+        .with_layouts(ks);
+        let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
+        let ctx = crate::contexts::create_context(&contexts_ks, CONTEXT, "VTC")
+            .await
+            .unwrap();
+        let recording = Arc::new(Recording::default());
+        Self {
+            keys_ks: store.keyspace(crate::keyspaces::KEYS).unwrap(),
+            contexts_ks,
+            plans_ks: store.keyspace(crate::keyspaces::DIDS_PLANS).unwrap(),
+            imported_ks: store.keyspace(crate::keyspaces::IMPORTED_SECRETS).unwrap(),
+            acl_ks: store.keyspace(crate::keyspaces::ACL).unwrap(),
+            sessions_ks: store.keyspace(crate::keyspaces::SESSIONS).unwrap(),
+            engine: KeyEngine::new(Arc::new(Seed(vec![0x5Au8; 32]))),
+            audit: recording.clone() as vta_audit::SharedAuditSink,
+            recording,
+            base: ctx.base_path,
+            _dir: dir,
+        }
+    }
+
+    async fn mint(
+        &self,
+        level: KeyAssuranceLevel,
+        requests: &[RoleKeyRequest],
+    ) -> Result<Vec<PendingKey>, MintError> {
+        mint_pending(
+            &self.contexts_ks,
+            &self.keys_ks,
+            &self.engine,
+            &self.audit,
+            ALICE,
+            CONTEXT,
+            level,
+            requests,
+        )
+        .await
+    }
+
+    async fn key_records(&self) -> usize {
+        self.keys_ks.prefix_iter_raw("key:").await.unwrap().len()
+    }
+
+    async fn bindings(&self) -> usize {
+        self.keys_ks
+            .prefix_iter_raw(BINDING_PREFIX)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    fn plans(&self) -> PlanStore<'_> {
+        PlanStore::new(&self.plans_ks)
+    }
+}
+
+fn req(role: IdentityKeyRole, key_type: KeyType) -> RoleKeyRequest {
+    RoleKeyRequest {
+        role,
+        key_type,
+        slot: KeySlot::Current,
+    }
+}
+
+/// The keys of a level-2 service identity: one per role, and the routine
+/// successor of its update key (VTI-KEY-116).
+fn level_2_set() -> Vec<RoleKeyRequest> {
+    vec![
+        req(IdentityKeyRole::Attestation, KeyType::Ed25519),
+        req(IdentityKeyRole::Operational, KeyType::P256),
+        req(IdentityKeyRole::Messaging, KeyType::X25519),
+        req(IdentityKeyRole::Update, KeyType::Ed25519),
+        RoleKeyRequest {
+            role: IdentityKeyRole::Update,
+            key_type: KeyType::Ed25519,
+            slot: KeySlot::Successor,
+        },
+    ]
+}
+
+fn payload(var: &str) -> serde_json::Value {
+    json!({ "contextId": CONTEXT, "method": "webvh", "assuranceLevel": 2, "templateVars": { "V": var } })
+}
+
+fn draft(caller: &str, var: &str, pending_keys: Vec<PendingKey>) -> PlanDraft {
+    PlanDraft {
+        type_uri: CREATE.into(),
+        subject: PlanSubject::Creation {
+            context_id: CONTEXT.into(),
+        },
+        caller: caller.into(),
+        roles: vec![
+            IdentityKeyRole::Attestation,
+            IdentityKeyRole::Operational,
+            IdentityKeyRole::Messaging,
+            IdentityKeyRole::Update,
+        ],
+        assurance_level: KeyAssuranceLevel::RoleSeparated,
+        request_digest: request_digest(CREATE, &payload(var)).unwrap(),
+        base_version_id: None,
+        identity_keys: pending_keys
+            .iter()
+            .map(|k| k.public_key_multibase.clone())
+            .collect(),
+        preview: json!({}),
+        pending_keys,
+    }
+}
+
+fn apply<'a>(caller: &'a str, digest: &'a str) -> ApplyRequest<'a> {
+    ApplyRequest {
+        type_uri: CREATE,
+        caller,
+        request_digest: digest,
+        current_version_id: None,
+    }
+}
+
+fn path_of(key: &PendingKey) -> &str {
+    match &key.material {
+        PendingMaterial::Derived {
+            derivation_path, ..
+        } => derivation_path,
+        _ => unreachable!("level 2 derives"),
+    }
+}
+
+/// An admin of the identity's context — every key operation below runs with
+/// the authority that reaches the key, so a refusal is about the key alone.
+fn super_admin() -> AuthClaims {
+    AuthClaims {
+        did: "did:key:z6MkTestAdmin".to_string(),
+        role: Role::Admin,
+        allowed_contexts: vec![],
+        session_id: "s".into(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: Vec::new(),
+        acr: String::new(),
+    }
+}
+
+/// Mint the level-2 set, preview it, claim it as ALICE and activate it as
+/// VTC's: the keys as published.
+async fn published(h: &H) -> (Vec<PendingKey>, Vec<String>) {
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending.clone()), NOW, 3600)
+        .await
+        .unwrap();
+    let digest = plan.request_digest.clone();
+    let claimed = h
+        .plans()
+        .claim(&plan.preview_id, &apply(ALICE, &digest), NOW + 1)
+        .await
+        .unwrap();
+    let ids = activate_and_complete(&h.plans(), &h.keys_ks, claimed, VTC)
+        .await
+        .unwrap();
+    (pending, ids)
+}
+
+/// VTI-KEY-110, VTI-KEY-116, CONVENTIONS §5.1: a level-2 identity's keys are
+/// derived, each at a fresh path the VTA allocated strictly under the
+/// context's base, each a distinct key (§2.1 item 3), and each reproducible
+/// from the seed at its path — which is what a restore relies on.
+#[tokio::test]
+async fn vti_key_110_level_2_keys_are_derived_at_fresh_paths_under_the_context() {
+    let h = H::new().await;
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 5);
+    let base: vti_common::slip10::DerivationPath = h.base.parse().unwrap();
+    let mut paths = std::collections::BTreeSet::new();
+    let mut publics = std::collections::BTreeSet::new();
+    for key in &pending {
+        let path: vti_common::slip10::DerivationPath = path_of(key).parse().unwrap();
+        assert!(
+            crate::keys::custody::is_strictly_within(&base, &path),
+            "{} is not under {}",
+            path_of(key),
+            h.base
+        );
+        assert!(paths.insert(path_of(key).to_string()));
+        assert!(publics.insert(key.public_key_multibase.clone()));
+        let PendingMaterial::Derived { seed_id, .. } = &key.material else {
+            unreachable!()
+        };
+        let again = h
+            .engine
+            .public_key_at(
+                &h.keys_ks,
+                *seed_id,
+                path_of(key),
+                &sdk_key_type(key.key_type).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, key.public_key_multibase);
+        // The public key is the algorithm asked for, not a substitute
+        // (VTI-KEY-184).
+        assert!(key.raw_public_key().is_ok(), "{}", key.role);
+    }
+}
+
+/// CONVENTIONS §6.1: a pending key is unusable and unpublished — minting it
+/// writes no key record and no custodian record, so no `keys/*` door, signing
+/// door or resolver can reach it.
+#[tokio::test]
+async fn conventions_6_1_a_pending_key_has_no_record_any_door_can_reach() {
+    let h = H::new().await;
+    let before = h.key_records().await;
+    h.mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    assert_eq!(h.key_records().await, before);
+    assert_eq!(h.bindings().await, 0);
+}
+
+/// VTI-KEY-118: a level-3 request mints nothing — refused before any path is
+/// allocated, never minted derived in place of generated.
+#[tokio::test]
+async fn vti_key_118_a_level_3_request_mints_nothing() {
+    let h = H::new().await;
+    let before = crate::keys::paths::peek_path_counter(&h.keys_ks, &h.base)
+        .await
+        .unwrap();
+    let err = h
+        .mint(KeyAssuranceLevel::Recoverable, &level_2_set())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        MintError::Refused(RoleKeyRefusal::LevelNotMintable)
+    ));
+    assert_eq!(
+        crate::keys::paths::peek_path_counter(&h.keys_ks, &h.base)
+            .await
+            .unwrap(),
+        before
+    );
+}
+
+/// FTL-29904: the caller names a context, never a path; a context that does
+/// not exist mints nothing anywhere.
+#[tokio::test]
+async fn ftl_29904_a_role_key_is_minted_only_under_a_context_that_exists() {
+    let h = H::new().await;
+    let err = mint_pending(
+        &h.contexts_ks,
+        &h.keys_ks,
+        &h.engine,
+        &h.audit,
+        ALICE,
+        "no-such-context",
+        KeyAssuranceLevel::RoleSeparated,
+        &level_2_set(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, MintError::Store(AppError::NotFound(_))));
+}
+
+/// CONVENTIONS §6.1 items 1 – 3, §2.1 item 6, §5.5 item 1: applying the plan
+/// records each key as the identity's with its custodian record, `attestation`
+/// and `update` explicitly non-exportable, and spends the plan.
+#[tokio::test]
+async fn conventions_6_1_applying_activates_every_pending_key_and_spends_the_plan() {
+    let h = H::new().await;
+    let (pending, ids) = published(&h).await;
+    assert_eq!(ids.len(), pending.len());
+    for (key, id) in pending.iter().zip(&ids) {
+        assert_eq!(id, &format!("{VTC}#{}", key.fragment().unwrap()));
+        let record: KeyRecord = h
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.derivation_path, path_of(key));
+        assert_eq!(record.public_key, key.public_key_multibase);
+        assert_eq!(record.status, KeyStatus::Active);
+        let bound = binding(&h.keys_ks, id).await.unwrap().unwrap();
+        assert_eq!(bound.did, VTC);
+        assert_eq!(bound.role, key.role);
+        let sealed = matches!(key.role.as_str(), "attestation" | "update");
+        assert_eq!(bound.export.never_exportable, sealed, "{}", key.role);
+        assert!(
+            bound.export.in_backups,
+            "level 2 is in the VTA's own backup"
+        );
+        assert_eq!(
+            record.exportable,
+            sealed.then_some(false),
+            "{}: exportable",
+            key.role
+        );
+    }
+    assert!(
+        h.plans_ks
+            .prefix_iter_raw("plan:")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// CONVENTIONS §6.1 item 1, §6.3: another caller cannot activate a plan's
+/// keys — the plan cannot be claimed for them, and only a claimed plan
+/// activates.
+#[tokio::test]
+async fn conventions_6_1_another_caller_cannot_activate_a_plans_keys() {
+    let h = H::new().await;
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending), NOW, 3600)
+        .await
+        .unwrap();
+    let digest = plan.request_digest.clone();
+    let refused = h
+        .plans()
+        .claim(&plan.preview_id, &apply(BOB, &digest), NOW + 1)
+        .await;
+    assert!(matches!(refused, Err(ClaimError::Refused(_))));
+    assert_eq!(h.bindings().await, 0);
+    assert_eq!(h.key_records().await, 0);
+}
+
+/// CONVENTIONS §6.1: a plan for an identity activates as that identity only.
+#[tokio::test]
+async fn conventions_6_1_a_plan_activates_only_as_its_own_identity() {
+    let h = H::new().await;
+    let pending = h
+        .mint(
+            KeyAssuranceLevel::RoleSeparated,
+            &[req(IdentityKeyRole::Attestation, KeyType::Ed25519)],
+        )
+        .await
+        .unwrap();
+    let p = json!({ "did": VTC, "role": "attestation" });
+    let rotate = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.1";
+    let plan = h
+        .plans()
+        .preview(
+            PlanDraft {
+                type_uri: rotate.into(),
+                subject: PlanSubject::Identity { did: VTC.into() },
+                caller: ALICE.into(),
+                roles: vec![IdentityKeyRole::Attestation],
+                assurance_level: KeyAssuranceLevel::RoleSeparated,
+                request_digest: request_digest(rotate, &p).unwrap(),
+                base_version_id: Some("2-Qm".into()),
+                identity_keys: vec![],
+                preview: json!({}),
+                pending_keys: pending,
+            },
+            NOW,
+            3600,
+        )
+        .await
+        .unwrap();
+    let digest = plan.request_digest.clone();
+    let claimed = h
+        .plans()
+        .claim(
+            &plan.preview_id,
+            &ApplyRequest {
+                type_uri: rotate,
+                caller: ALICE,
+                request_digest: &digest,
+                current_version_id: Some("2-Qm"),
+            },
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+    let err = activate_and_complete(&h.plans(), &h.keys_ks, claimed, "did:webvh:QmOther:x")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActivateError::WrongIdentity));
+    assert_eq!(h.bindings().await, 0);
+}
+
+/// CONVENTIONS §2.1 item 3: activation never overwrites a record another key
+/// already holds under the same id.
+#[tokio::test]
+async fn conventions_2_1_activation_never_overwrites_an_existing_record() {
+    let h = H::new().await;
+    let pending = h
+        .mint(
+            KeyAssuranceLevel::RoleSeparated,
+            &[req(IdentityKeyRole::Operational, KeyType::Ed25519)],
+        )
+        .await
+        .unwrap();
+    let squatter = format!("{VTC}#{}", pending[0].fragment().unwrap());
+    crate::keys::save_key_record(
+        &h.keys_ks,
+        &squatter,
+        &format!("{}/999'", h.base),
+        crate::keys::KeyType::Ed25519,
+        &pending[0].public_key_multibase,
+        "squatter",
+        Some(CONTEXT),
+        None,
+    )
+    .await
+    .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending), NOW, 3600)
+        .await
+        .unwrap();
+    let digest = plan.request_digest.clone();
+    let claimed = h
+        .plans()
+        .claim(&plan.preview_id, &apply(ALICE, &digest), NOW + 1)
+        .await
+        .unwrap();
+    let err = activate_and_complete(&h.plans(), &h.keys_ks, claimed, VTC)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ActivateError::AlreadyRecorded(_)));
+    assert_eq!(h.bindings().await, 0);
+    // The plan is still claimed: never reapable, and never spent unapplied.
+    assert!(h.plans().get(&plan.preview_id).await.unwrap().is_some());
+}
+
+/// CONVENTIONS §6.1, §12: a lapsed plan's pending keys are destroyed with it
+/// — audited by public key, never by path — and nothing of them remains.
+#[tokio::test]
+async fn conventions_6_1_an_expired_plans_keys_are_destroyed() {
+    let h = H::new().await;
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending.clone()), NOW, 3600)
+        .await
+        .unwrap();
+    let report = sweep(&h.plans_ks, &h.keys_ks, &h.audit, NOW + 3600)
+        .await
+        .unwrap();
+    assert_eq!(report.reaped, vec![(plan.preview_id.clone(), true)]);
+    assert!(report.kept.is_empty());
+    assert!(h.plans().get(&plan.preview_id).await.unwrap().is_none());
+    assert_eq!(h.key_records().await, 0);
+    let destroyed = h
+        .recording
+        .actions(key_custody::PENDING_KEY_DESTROYED_ACTION);
+    assert_eq!(destroyed.len(), pending.len());
+    for row in &destroyed {
+        let detail = row.detail.as_deref().unwrap_or_default();
+        assert!(
+            pending
+                .iter()
+                .any(|k| detail.contains(&k.public_key_multibase)),
+            "{detail}"
+        );
+        assert!(
+            pending.iter().all(|k| !detail.contains(path_of(k))),
+            "a path is a handle to the key: {detail}"
+        );
+    }
+}
+
+/// CONVENTIONS §6.1: a superseded plan's keys are destroyed at the next
+/// sweep, without waiting for it to lapse; the plan that replaced it keeps
+/// its own.
+#[tokio::test]
+async fn conventions_6_1_a_replaced_plans_keys_are_destroyed() {
+    let h = H::new().await;
+    let first = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let old = h
+        .plans()
+        .preview(draft(ALICE, "a", first), NOW, 3600)
+        .await
+        .unwrap();
+    let second = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let new = h
+        .plans()
+        .preview(draft(ALICE, "b", second.clone()), NOW + 1, 3600)
+        .await
+        .unwrap();
+    let report = sweep(&h.plans_ks, &h.keys_ks, &h.audit, NOW + 2)
+        .await
+        .unwrap();
+    assert_eq!(report.reaped, vec![(old.preview_id.clone(), false)]);
+    let kept = h.plans().get(&new.preview_id).await.unwrap().unwrap();
+    assert_eq!(kept.pending_keys, second);
+}
+
+/// CONVENTIONS §6.1, R2.1: a plan an apply holds is never reaped, even past
+/// its lapse — whether its keys were published is the applying request's to
+/// say — and its keys are not destroyed.
+#[tokio::test]
+async fn conventions_6_1_a_plan_mid_apply_is_never_reaped() {
+    let h = H::new().await;
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending), NOW, 3600)
+        .await
+        .unwrap();
+    let digest = plan.request_digest.clone();
+    let _claimed = h
+        .plans()
+        .claim(&plan.preview_id, &apply(ALICE, &digest), NOW + 1)
+        .await
+        .unwrap();
+    let report = sweep(&h.plans_ks, &h.keys_ks, &h.audit, NOW + 7200)
+        .await
+        .unwrap();
+    assert!(report.reaped.is_empty());
+    assert_eq!(report.stuck_applying, vec![plan.preview_id.clone()]);
+    assert!(
+        h.recording
+            .actions(key_custody::PENDING_KEY_DESTROYED_ACTION)
+            .is_empty()
+    );
+}
+
+/// CONVENTIONS §6.1 (fail closed): a plan whose keys a custodian record
+/// already binds was applied; the sweep keeps it rather than destroy keys an
+/// identity publishes.
+#[tokio::test]
+async fn conventions_6_1_bound_keys_are_never_destroyed() {
+    let h = H::new().await;
+    let pending = h
+        .mint(KeyAssuranceLevel::RoleSeparated, &level_2_set())
+        .await
+        .unwrap();
+    let plan = h
+        .plans()
+        .preview(draft(ALICE, "a", pending), NOW, 3600)
+        .await
+        .unwrap();
+    let forged = vta_key_roles::role_keys::RoleBinding {
+        key_id: format!("{VTC}#zKey"),
+        did: VTC.into(),
+        role: "attestation".into(),
+        slot: KeySlot::Current,
+        assurance_level: 2,
+        export: vta_key_roles::role_keys::ExportPolicy::of(
+            IdentityKeyRole::Attestation,
+            KeyAssuranceLevel::RoleSeparated,
+        ),
+        preview_id: plan.preview_id.clone(),
+        bound_at: NOW,
+    };
+    h.keys_ks
+        .insert(binding_key(&forged.key_id), &forged)
+        .await
+        .unwrap();
+    let report = sweep(&h.plans_ks, &h.keys_ks, &h.audit, NOW + 3600)
+        .await
+        .unwrap();
+    assert_eq!(report.kept, vec![plan.preview_id.clone()]);
+    assert!(h.plans().get(&plan.preview_id).await.unwrap().is_some());
+}
+
+/// CONVENTIONS §5.5 item 2; VTI-KEY-110, VTI-KEY-113: an `attestation` or
+/// `update` key is never exported and never made exportable, whatever the
+/// caller's authority — a super-admin included — while an `operational` key
+/// is not sealed by its role.
+#[tokio::test]
+async fn conventions_5_5_attestation_and_update_keys_never_leave() {
+    let h = H::new().await;
+    let (pending, ids) = published(&h).await;
+    let auth = super_admin();
+    for (key, id) in pending.iter().zip(&ids) {
+        let sealed = matches!(key.role.as_str(), "attestation" | "update");
+        let export = crate::operations::keys::export_key_secret(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.acl_ks,
+            &h.engine,
+            &h.audit,
+            &auth,
+            id,
+            ExportChannel::Local("test"),
+        )
+        .await;
+        let lift = crate::operations::keys::set_key_exportability(
+            &h.keys_ks,
+            &h.sessions_ks,
+            &h.audit,
+            &auth,
+            id,
+            true,
+            "test",
+        )
+        .await;
+        if sealed {
+            assert!(
+                matches!(
+                    export,
+                    Err(KeyExportError::Refused(
+                        KeyExportRefusal::NeverExportable,
+                        _
+                    ))
+                ),
+                "{}: {export:?}",
+                key.role
+            );
+            assert!(
+                matches!(
+                    lift,
+                    Err(KeyOpError::Refused(
+                        KeyBoundRefusal::NotPermittedForThisKey,
+                        _
+                    ))
+                ),
+                "{}: {lift:?}",
+                key.role
+            );
+        } else {
+            assert!(lift.is_ok(), "{}: {lift:?}", key.role);
+        }
+    }
+}
+
+/// CONVENTIONS §5.5 item 3: a key published in a role of an identity is not
+/// withdrawn under the identity by `keys/revoke`, by any authority, and stays
+/// active.
+#[tokio::test]
+async fn conventions_5_5_keys_revoke_refuses_a_key_bound_to_an_identity() {
+    let h = H::new().await;
+    let (_pending, ids) = published(&h).await;
+    for id in &ids {
+        let err = crate::operations::keys::revoke_key(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.audit,
+            &super_admin(),
+            id,
+            None,
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                KeyOpError::Refused(KeyBoundRefusal::BoundToIdentifier, _)
+            ),
+            "{err:?}"
+        );
+        let record: KeyRecord = h
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, KeyStatus::Active);
+    }
+    assert_eq!(
+        h.recording
+            .actions("key.revoke")
+            .iter()
+            .filter(|e| e.outcome == "denied")
+            .count(),
+        ids.len()
+    );
+}
+
+/// Absence is most restrictive: a custodian record this build cannot read
+/// still seals its key.
+#[tokio::test]
+async fn an_unreadable_custodian_record_still_seals_its_key() {
+    let h = H::new().await;
+    h.keys_ks
+        .insert_raw(binding_key("did:example:1#k"), b"{\"garbage\":1}".to_vec())
+        .await
+        .unwrap();
+    let b = binding(&h.keys_ks, "did:example:1#k")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.export.never_exportable);
+    assert!(plan_has_bound_keys(&h.keys_ks, "any").await.unwrap());
+}

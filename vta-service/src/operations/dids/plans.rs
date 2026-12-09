@@ -15,7 +15,7 @@
 //! once (§6.1 item 3) and an approval mark exactly one plan (§6.2).
 //!
 //! A plan's pending keys are destroyed only by [`reap`](PlanStore::reap)'s
-//! caller, after which the row goes: never the other way round, so a crash
+//! caller ([`sweep`], through `key_custody`), after which the row goes: never the other way round, so a crash
 //! between the two leaves a plan to reap again rather than keys nobody holds a
 //! record of. The sweep is [`sweep`].
 //!
@@ -379,14 +379,19 @@ pub struct SweepReport {
 }
 
 /// One pass of the plan sweep: reap every plan that lapsed or was set aside,
-/// destroying its pending keys first (CONVENTIONS §6.1).
+/// destroying its pending keys first (CONVENTIONS §6.1), through
+/// [`key_custody::destroy_pending_role_keys`](crate::operations::key_custody::destroy_pending_role_keys).
 ///
-/// No plan this build holds has pending keys yet: keys are minted at preview
-/// time from key-roles step 5 on, which brings the door that destroys them
-/// (through `key_custody`). Until then a plan naming one is **kept**, with a
-/// security alert, rather than dropped with its keys unaccounted for — the
-/// fail-closed answer, and unreachable while nothing mints them.
-pub async fn sweep(ks: &KeyspaceHandle, now: i64) -> Result<SweepReport, AppError> {
+/// A plan whose keys cannot be destroyed — one whose keys a custodian record
+/// already binds, or one holding a key this build has no destruction for — is
+/// **kept**, with a security alert, rather than dropped with its keys
+/// unaccounted for.
+pub async fn sweep(
+    ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    now: i64,
+) -> Result<SweepReport, AppError> {
     let store = PlanStore::new(ks);
     let due = store.due(now).await?;
     let mut report = SweepReport {
@@ -398,12 +403,19 @@ pub async fn sweep(ks: &KeyspaceHandle, now: i64) -> Result<SweepReport, AppErro
     }
     for reapable in due.reapable {
         let id = reapable.plan.preview_id.clone();
-        if !reapable.plan.pending_keys.is_empty() {
+        if let Err(e) = crate::operations::key_custody::destroy_pending_role_keys(
+            keys_ks,
+            audit_sink,
+            &reapable.plan,
+        )
+        .await
+        {
             tracing::error!(
                 security_alert = true,
                 preview_id = %id,
                 pending_keys = reapable.plan.pending_keys.len(),
-                "a lapsed plan names pending keys this build cannot destroy; it is kept"
+                error = %e,
+                "a plan's pending keys could not be destroyed; it is kept"
             );
             report.kept.push(id);
             continue;
