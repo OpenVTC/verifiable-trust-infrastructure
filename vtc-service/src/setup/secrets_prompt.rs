@@ -3,15 +3,14 @@
 //! The VTC's at-rest storage key is derived from the key bundle (SEC-4254),
 //! so the bundle in a cleartext file (`plaintext`, or `config` inline in
 //! `config.toml`) leaves the whole store readable by anyone who can read that
-//! file; the daemon warns at every boot on one. The menu therefore offers
+//! file. The menu therefore offers
 //! only protected backends, with the same host probe, defaults and checks as
 //! `vta setup` (`vti_secrets::setup`):
 //!
 //! - no cleartext backend. The VTC's one opt-in for a cleartext bundle is the
 //!   explicit `[secrets] backend = "plaintext"` / `"config"` selector
 //!   (VTI-B184), written in a `vtc setup --from` file; the interactive wizard
-//!   offers no second, weaker way in. Existing installs on one keep starting
-//!   (with the warning);
+//!   offers no second, weaker way in. Existing installs on one keep starting;
 //! - the OS keyring only where it can be reached, and the default only on
 //!   macOS / Windows;
 //! - otherwise an encrypted file, keyed by the TPM where there is one, else a

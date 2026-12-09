@@ -166,9 +166,9 @@ file — is **not offered**. The VTC's at-rest storage key is derived from the
 bundle, so anyone who can read that file can decrypt the whole store. For
 local development only, ask for one explicitly with `backend = "plaintext"`
 under `[secrets]` in a [`setup --from`](non-interactive-setup.md) file. A VTC
-already set up on one keeps starting, with a `SECURITY:` warning at every
-boot; [moving it](non-interactive-setup.md#choosing-a-secret-store-backend)
-clears the warning.
+already set up on one keeps starting;
+[move it](non-interactive-setup.md#choosing-a-secret-store-backend) to a
+protected backend.
 
 It then drives the provision-integration round trip against the VTA,
 opens the sealed bundle, and writes:

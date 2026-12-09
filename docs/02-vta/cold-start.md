@@ -102,11 +102,12 @@ hierarchy.
 
 ### 2.3 Seed storage
 
-The wizard offers only backends that this build has and that setup and the
-VTA will accept. A VTA's store is always encrypted under a key derived from
-the seed, so a seed kept in the clear (inlined in `config.toml` or in a
-plaintext file) is not offered unless `VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1`
-is set, for local development only.
+The wizard offers only backends that this build has. The storage-encryption
+and JWT signing keys derive from the seed, so a seed kept in the clear
+(inlined in `config.toml` or in a plaintext file) is not offered unless
+`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1` is set, for local development
+only. (`vta setup --from` and the VTA itself still accept one on this
+release.)
 
 The highlighted default is one that also starts unattended on this host:
 
@@ -564,7 +565,7 @@ vta acl delete <temp-did>
 Common in headless / SSH sessions. For the VTA seed, choose **Encrypted
 file** → **Passphrase in a file** in `vta setup` (the default on Linux); the
 VTA reads the passphrase file at every start, so it starts unattended. A seed
-inlined in `config.toml` is refused (see 2.3).
+inlined in `config.toml` is not offered (see 2.3).
 
 ---
 

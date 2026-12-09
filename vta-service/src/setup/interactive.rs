@@ -388,11 +388,11 @@ const VTA_NAMES: ServiceNames = ServiceNames {
 /// What this host offers for keeping the master seed, read once before the
 /// backend question so the menu offers only what will work.
 ///
-/// A VTA's store is always encrypted under a key derived from the master seed
-/// (D8, #3084), so a seed kept in the clear is refused by setup's validation
-/// *and* at every boot (SEC-4254) unless
-/// [`ALLOW_INSECURE_SEED_BACKEND_ENV`] is `1`; the cleartext backends are
-/// offered, marked development only, under the same variable.
+/// The storage-encryption and JWT signing keys derive from the master seed, so
+/// a seed kept in the clear protects nothing. The wizard withholds the
+/// cleartext backends unless [`ALLOW_INSECURE_SEED_BACKEND_ENV`] is `1`, and
+/// then offers them marked development only. (On this release line `vta setup
+/// --from` and the daemon still accept one; later releases refuse it, SEC-4254.)
 ///
 /// [`ALLOW_INSECURE_SEED_BACKEND_ENV`]: crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
 fn detect_seed_host() -> SeedHost {
@@ -425,8 +425,8 @@ fn backend_menu(host: &SeedHost) -> (Vec<BackendOption>, usize, Vec<String>) {
     if menu.cleartext_withheld {
         menu.notes.push(format!(
             "A seed kept in the clear (config.toml or a plaintext file) is not offered: the \
-             store is encrypted under a key derived from the seed, so the VTA refuses to set \
-             up or start on one. For local development only, set {}=1.",
+             storage-encryption and JWT signing keys derive from the seed, so anyone who can \
+             read that file holds them. For local development only, set {}=1.",
             crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
         ));
     }
@@ -1621,7 +1621,7 @@ mod tests {
         options.iter().map(|o| o.label).collect()
     }
 
-    /// SEC-4254 / D8: a cleartext seed is refused by setup and at boot, so the
+    /// A cleartext seed protects nothing (the keys derive from it), so the
     /// menu never offers one — on any build, `config-seed` included — unless
     /// the development opt-in is set.
     #[test]
@@ -1765,8 +1765,7 @@ mod tests {
             check_passphrase_file(&passphrase),
             Ok(PassphraseFile::Usable)
         );
-        // Not a cleartext seed: setup's validation (SEC-4254) has nothing to
-        // refuse, with or without the development override.
+        // Not a cleartext seed, with or without the development override.
         assert!(!matches!(
             gathered.secrets,
             SecretsBackendInput::ConfigSeed | SecretsBackendInput::Plaintext
