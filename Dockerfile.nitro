@@ -147,6 +147,7 @@ COPY tests/ tests/
 COPY vta-cli-common/ vta-cli-common/
 COPY vta-config/ vta-config/
 COPY vta-keyspaces/ vta-keyspaces/
+COPY vta-key-roles/ vta-key-roles/
 COPY vta-audit/ vta-audit/
 COPY vta-backup/ vta-backup/
 COPY vta-keys/ vta-keys/

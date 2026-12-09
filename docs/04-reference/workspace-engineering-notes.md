@@ -42,8 +42,8 @@ feature, so the default-feature reproduction the report printed never touched
 it. A dependency break of this shape is fixed upstream or by a raised floor,
 never by a change here.
 
-**44 of 55 crates publish.** The count is of workspace members; the
-authoritative list of the eleven that set `publish = false` is in
+**44 of 56 crates publish.** The count is of workspace members; the
+authoritative list of the twelve that set `publish = false` is in
 [RELEASING.md](../../RELEASING.md#what-gets-published), and
 `scripts/check-docs.py` holds both to the manifests. (`vti-fuzz` and the
 excluded `deploy/nitro/enclave-proxy` are not members and not counted; both
