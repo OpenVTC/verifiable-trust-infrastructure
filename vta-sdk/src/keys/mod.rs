@@ -144,6 +144,98 @@ fn default_derived() -> KeyOrigin {
     KeyOrigin::Derived
 }
 
+/// What the VTA minted a key **for** — recorded by the VTA itself on the path
+/// that creates the key, never taken from a caller (VTI-KEY-021: "A key
+/// authorized for one purpose MUST NOT be used for another").
+///
+/// A key record otherwise says how a key was made ([`KeyOrigin`]) and where it
+/// lives (`contextId`), but not what it is for. Without this, "an Ed25519 key in
+/// this context" was read as "may be an administrator's credential", and a DID's
+/// own verification-method key could be exported and enrolled as an admin
+/// `did:key` (#3198). The VTA's guards read the purpose, never the label.
+///
+/// **Maintainer storage only.** The shared `keys/_shared` `KeyRecord` component
+/// has no such member (`additionalProperties: false`), so the VTA strips it from
+/// every response, as it does [`KeyRecord::owner_handle`].
+///
+/// `#[non_exhaustive]`: a new kind of key states its purpose here rather than
+/// borrowing the nearest one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum KeyPurpose {
+    /// A verification method of a DID document the VTA holds (`did:webvh`,
+    /// `did:webs`, `did:scid`, `did:peer`, a template's DID, the VTA's own). It
+    /// authenticates, signs or agrees keys only as that DID.
+    DidVerificationMethod,
+    /// A DID's update authority over its verifiable history — a `did:webvh`
+    /// pre-rotation key, a `did:webs` next key. Never a verification method.
+    DidUpdate,
+    /// The key of a `did:key` the VTA minted as an **administrator's
+    /// credential**: the `did:key` is meant to be an ACL subject.
+    AdminCredential,
+    /// The key of a `did:key` the VTA minted as an identity of its own (an
+    /// integration's or a persona's `did:key`): the DID *is* the key.
+    DidKeyIdentity,
+    /// A free-standing key a caller created or imported (`keys/create`,
+    /// `keys/import`), bound to no DID document.
+    FreeStanding,
+}
+
+impl KeyPurpose {
+    /// Whether the key belongs to a DID document other than its own `did:key`
+    /// — a verification method or update key of a DID the VTA holds. Such a key
+    /// is never anything else's credential (VTI-KEY-021).
+    pub fn is_bound_to_a_did_document(&self) -> bool {
+        match self {
+            KeyPurpose::DidVerificationMethod | KeyPurpose::DidUpdate => true,
+            KeyPurpose::AdminCredential | KeyPurpose::DidKeyIdentity | KeyPurpose::FreeStanding => {
+                false
+            }
+        }
+    }
+
+    /// The purpose a record written before purposes existed **must** have had,
+    /// read from the id the VTA stored it under, or `None` where the id does
+    /// not settle it.
+    ///
+    /// Sound because a DID URL (`did:…#…`) is a key id only the VTA's own DID
+    /// paths write: `keys/create`, `keys/import` and `keys/rename` refuse one.
+    /// A `did:key`'s own `did:key:<mb>#<mb>` is left open — it was minted both
+    /// as admin credentials and as integration identities, and the id cannot
+    /// tell which. A key that is not a DID URL was a caller's free-standing key.
+    pub fn inferred_from_key_id(key_id: &str) -> Option<KeyPurpose> {
+        let Some((did, fragment)) = key_id.split_once('#') else {
+            return Some(KeyPurpose::FreeStanding);
+        };
+        if !did.starts_with("did:") {
+            return Some(KeyPurpose::FreeStanding);
+        }
+        if did.starts_with("did:key:") {
+            return None;
+        }
+        // A pre-rotation key (`#pre-rotation-<n>`, and its retired or staged
+        // copies) is update authority, never a verification method.
+        if fragment.starts_with("pre-rotation-") {
+            return Some(KeyPurpose::DidUpdate);
+        }
+        Some(KeyPurpose::DidVerificationMethod)
+    }
+}
+
+impl std::fmt::Display for KeyPurpose {
+    /// Agrees with the serde spelling, arm for arm.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyPurpose::DidVerificationMethod => "didVerificationMethod",
+            KeyPurpose::DidUpdate => "didUpdate",
+            KeyPurpose::AdminCredential => "adminCredential",
+            KeyPurpose::DidKeyIdentity => "didKeyIdentity",
+            KeyPurpose::FreeStanding => "freeStanding",
+        })
+    }
+}
+
 /// How a client names a key in a `keys/*` 0.2 request (`keys/_shared/0.2`
 /// CONVENTIONS §6.3).
 ///
@@ -280,10 +372,40 @@ pub struct KeyRecord {
     pub exportable: Option<bool>,
     #[serde(default = "default_derived")]
     pub origin: KeyOrigin,
+    /// **Maintainer storage only, never on the wire.** What the VTA minted the
+    /// key for ([`KeyPurpose`], VTI-KEY-021), set by the path that created it.
+    /// `None` on a record written before purposes existed and not yet
+    /// backfilled; read it through [`Self::effective_purpose`]. Stripped from
+    /// every response, as [`Self::owner_handle`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(ignore))]
+    pub purpose: Option<KeyPurpose>,
     #[serde(alias = "created_at")]
     pub created_at: DateTime<Utc>,
     #[serde(alias = "updated_at")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl KeyRecord {
+    /// The purpose the VTA recorded, or — for a record written before purposes
+    /// existed — the one its stored id settles
+    /// ([`KeyPurpose::inferred_from_key_id`]). `None` only for a legacy
+    /// `did:key:<mb>#<mb>` record, whose id cannot say whether it was an
+    /// administrator's credential or an identity of its own.
+    ///
+    /// The recorded purpose wins: it survives a `keys/rename`, which the id
+    /// does not.
+    pub fn effective_purpose(&self) -> Option<KeyPurpose> {
+        self.purpose
+            .or_else(|| KeyPurpose::inferred_from_key_id(&self.key_id))
+    }
+
+    /// Whether this is a key of a DID document the VTA holds — a verification
+    /// method or an update key — other than a `did:key`'s own (VTI-KEY-021).
+    pub fn is_bound_to_a_did_document(&self) -> bool {
+        self.effective_purpose()
+            .is_some_and(|p| p.is_bound_to_a_did_document())
+    }
 }
 
 impl KeyType {
@@ -401,6 +523,90 @@ impl std::fmt::Display for KeyStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PURPOSES: [KeyPurpose; 5] = [
+        KeyPurpose::DidVerificationMethod,
+        KeyPurpose::DidUpdate,
+        KeyPurpose::AdminCredential,
+        KeyPurpose::DidKeyIdentity,
+        KeyPurpose::FreeStanding,
+    ];
+
+    #[test]
+    fn key_purpose_display_matches_serde() {
+        for p in PURPOSES {
+            let serde_spelling = serde_json::to_string(&p).expect("serialises");
+            assert_eq!(p.to_string(), serde_spelling.trim_matches('"'));
+            assert_eq!(
+                serde_json::from_str::<KeyPurpose>(&serde_spelling).unwrap(),
+                p
+            );
+        }
+    }
+
+    /// VTI-KEY-021: only a key of another DID's document is bound to it; a
+    /// `did:key`'s own key, an admin credential and a free-standing key are not.
+    #[test]
+    fn vti_key_021_only_a_did_documents_keys_are_bound_to_it() {
+        let bound: Vec<_> = PURPOSES
+            .into_iter()
+            .filter(KeyPurpose::is_bound_to_a_did_document)
+            .collect();
+        assert_eq!(
+            bound,
+            [KeyPurpose::DidVerificationMethod, KeyPurpose::DidUpdate]
+        );
+    }
+
+    #[test]
+    fn a_legacy_records_id_settles_its_purpose_where_it_can() {
+        use KeyPurpose::*;
+        for (id, want) in [
+            (
+                "did:webvh:QmS:example.com#key-0",
+                Some(DidVerificationMethod),
+            ),
+            (
+                "did:webvh:QmS:example.com#key-0@3",
+                Some(DidVerificationMethod),
+            ),
+            ("did:webvh:QmS:example.com#pre-rotation-2", Some(DidUpdate)),
+            (
+                "did:webs:example.com:EAbc#EKey",
+                Some(DidVerificationMethod),
+            ),
+            ("did:peer:2.Vz6Mk#key-1", Some(DidVerificationMethod)),
+            ("did:key:z6MkSelf#z6MkSelf", None),
+            ("signing", Some(FreeStanding)),
+            ("a1b2c3/signing", Some(FreeStanding)),
+            ("not-a-did#frag", Some(FreeStanding)),
+        ] {
+            assert_eq!(KeyPurpose::inferred_from_key_id(id), want, "{id}");
+        }
+    }
+
+    /// The recorded purpose wins over the id, so a rename cannot launder a
+    /// DID's key into a free-standing one.
+    #[test]
+    fn a_recorded_purpose_outlives_a_rename() {
+        let record: KeyRecord = serde_json::from_value(serde_json::json!({
+            "keyId": "renamed",
+            "derivationPath": "m/26'/2'/0'/0'",
+            "keyType": "ed25519",
+            "status": "active",
+            "publicKey": "z6MkUnused",
+            "purpose": "didVerificationMethod",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(record.is_bound_to_a_did_document());
+        let legacy = KeyRecord {
+            purpose: None,
+            ..record
+        };
+        assert_eq!(legacy.effective_purpose(), Some(KeyPurpose::FreeStanding));
+    }
 
     /// `Display` and serde must spell a `KeyType` identically.
     ///

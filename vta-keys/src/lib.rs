@@ -5,6 +5,7 @@ pub mod imported;
 pub mod internal;
 pub mod owner;
 pub mod paths;
+pub mod purpose;
 pub mod seed_store;
 pub mod seeds;
 pub mod wrapping;
@@ -17,7 +18,7 @@ use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
 use vti_common::store::KeyspaceHandle;
 
-pub use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+pub use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyRecord, KeyStatus, KeyType};
 
 /// Encode raw private key bytes as multibase (Base58BTC) with multicodec prefix.
 /// This makes private key material self-describing and compatible with
@@ -46,6 +47,9 @@ pub fn store_key(key_id: &str) -> String {
 pub use vta_sdk::did_key::ed25519_multibase_pubkey;
 
 /// Persist a key as a [`KeyRecord`] in the `"keys"` keyspace.
+///
+/// `purpose` is what the calling path minted the key for (VTI-KEY-021): the
+/// VTA states it here, at creation, and never takes it from a caller.
 #[allow(clippy::too_many_arguments)]
 pub async fn save_key_record(
     keys_ks: &KeyspaceHandle,
@@ -56,6 +60,7 @@ pub async fn save_key_record(
     label: &str,
     context_id: Option<&str>,
     seed_id: Option<u32>,
+    purpose: KeyPurpose,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let now = Utc::now();
     let record = KeyRecord {
@@ -74,6 +79,7 @@ pub async fn save_key_record(
         // made. See `KeyRecord::exportable`.
         exportable: None,
         origin: KeyOrigin::Derived,
+        purpose: Some(purpose),
         created_at: now,
         updated_at: now,
     };
@@ -93,6 +99,7 @@ pub async fn derive_and_store_did_key(
     label: &str,
     keys_ks: &KeyspaceHandle,
     seed_id: Option<u32>,
+    purpose: KeyPurpose,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let dk_path = paths::allocate_path(keys_ks, base)
         .await
@@ -124,6 +131,7 @@ pub async fn derive_and_store_did_key(
         label,
         Some(context_id),
         seed_id,
+        purpose,
     )
     .await?;
 
@@ -296,6 +304,7 @@ pub async fn save_sealed_transfer_key_record(
         &derived.label,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await
 }
@@ -584,6 +593,7 @@ pub async fn save_entity_key_records_with_ids(
         signing_vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await?;
     save_key_record(
@@ -595,6 +605,7 @@ pub async fn save_entity_key_records_with_ids(
         ka_vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await?;
     Ok(())
@@ -622,6 +633,7 @@ pub async fn save_additional_signing_key_record(
         vm_id,
         context_id,
         seed_id,
+        KeyPurpose::DidVerificationMethod,
     )
     .await
 }

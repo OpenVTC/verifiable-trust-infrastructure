@@ -504,6 +504,7 @@ mod tests {
             context_id: Some("primary".into()),
             seed_id: Some(1),
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -2802,6 +2803,7 @@ mod pre_rotation_e2e_tests {
             "pq",
             Some(ctx_id),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();

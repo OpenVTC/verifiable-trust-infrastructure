@@ -568,6 +568,7 @@ async fn provision_vta_signing_identity(
         "VTA signing key",
         None,
         Some(0),
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .expect("save VTA key record");
@@ -592,6 +593,7 @@ async fn provision_vta_signing_identity(
         "VTA sealed-transfer producer-assertion key",
         None,
         Some(0),
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .expect("save VTA sealed-transfer key record");
@@ -2256,6 +2258,7 @@ pub async fn seed_holder_key(
         seed_id: None,
         exportable: None,
         origin: KeyOrigin::Derived,
+        purpose: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

@@ -93,6 +93,40 @@ operation decides and audits once.
 - A role check (`require_admin`, `AdminAuth`, `Gate::Admin`) never answers a
   scope question. See also `acl-scope-semantics.md`.
 
+## Key purposes (VTI-KEY-021)
+
+Custody answers *who may reach* a key; it does not say *what the key is for*.
+VTI-KEY-021 — "A key authorized for one purpose MUST NOT be used for another"
+— needs the second answer, and the record had no place for it: "an Ed25519 key
+in this context" was read as "may be an administrator's credential", so a DID's
+own verification-method key could become an admin `did:key` (#3198).
+
+Every key record now carries a **purpose the VTA sets on the path that creates
+it** (`vta_sdk::keys::KeyPurpose`, rules in `vta_keys::purpose`):
+
+| Purpose | Written by |
+|---|---|
+| `didVerificationMethod` | every DID mint and update: `did:webvh` (setup, TEE autogen, `vta/webvh/dids/create`, templates, added slots, rotation), `did:webs` (create, role keys, the committed next key), the sealed-transfer key |
+| `didUpdate` | `did:webvh` pre-rotation keys, the `did:webs` next key |
+| `adminCredential` | provision-integration's admin mint, `vta create-did-key --admin` |
+| `didKeyIdentity` | provision-integration's integration `did:key`, `vta create-did-key` without `--admin` |
+| `freeStanding` | `keys/create`, `keys/import` |
+
+A caller never chooses it. It is **storage only**: the shared `keys/_shared`
+`KeyRecord` has no such member (`additionalProperties: false`), so
+`wire_record` strips it as it strips `owner_handle`, and it survives a
+`keys/rename` (the record moves whole), which a DID URL id does not.
+
+Records written before purposes existed are backfilled at boot
+(`backfill_purposes`) from the id the VTA stored them under: a DID URL other
+than a `did:key`'s own is a key of that DID — sound because `keys/create`,
+`keys/import` and `keys/rename` refuse such an id — and any other id is a
+caller's free-standing key. A `did:key:<mb>#<mb>` record is left unmarked (it
+was minted both as admin credentials and as integration identities, and
+neither makes it another DID's key). Until the backfill runs,
+`KeyRecord::effective_purpose` reads the same inference. The one case it cannot
+recover: a DID's key renamed to a free-standing name before the upgrade.
+
 ## Known edges, deliberately left
 
 - **A parent's allocated key can equal a child's base.** The parent allocator

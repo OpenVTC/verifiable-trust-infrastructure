@@ -12,7 +12,7 @@ use crate::config::AppConfig;
 use crate::contexts::{self, get_context};
 use crate::keys;
 use crate::keys::seed_store::create_seed_store;
-use crate::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
+use crate::keys::{KeyOrigin, KeyPurpose, KeyRecord, KeyStatus, KeyType};
 
 pub struct CreateDidKeyArgs {
     pub config_path: Option<PathBuf>,
@@ -55,14 +55,30 @@ pub async fn run_create_did_key(args: CreateDidKeyArgs) -> Result<(), Box<dyn st
     };
 
     let label = args.label.as_deref().unwrap_or("did:key");
+    // `--admin` mints an administrator's credential; without it the did:key is
+    // an identity of its own (VTI-KEY-021).
+    let purpose = if args.admin {
+        KeyPurpose::AdminCredential
+    } else {
+        KeyPurpose::DidKeyIdentity
+    };
 
     // Derive (or import) and store the did:key.
     let (did, private_key_multibase) = match args.private_key_file.as_deref() {
-        Some(path) => import_ed25519_did_key(&cs, &keys_ks, &engine, &ctx.id, label, path).await?,
+        Some(path) => {
+            import_ed25519_did_key(&cs, &keys_ks, &engine, &ctx.id, label, purpose, path).await?
+        }
         None => {
             let active_seed_id = engine.active_seed_id(&keys_ks).await?;
             engine
-                .did_key(&keys_ks, active_seed_id, &ctx.base_path, &ctx.id, label)
+                .did_key(
+                    &keys_ks,
+                    active_seed_id,
+                    &ctx.base_path,
+                    &ctx.id,
+                    label,
+                    purpose,
+                )
                 .await?
         }
     };
@@ -188,6 +204,7 @@ async fn import_ed25519_did_key(
     engine: &keys::engine::KeyEngine,
     context_id: &str,
     label: &str,
+    purpose: KeyPurpose,
     path: &Path,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
     let key_bytes = read_private_key_file(path)?;
@@ -209,6 +226,7 @@ async fn import_ed25519_did_key(
         context_id: Some(context_id.to_string()),
         seed_id: None,
         origin: KeyOrigin::Imported,
+        purpose: Some(purpose),
         created_at: now,
         updated_at: now,
     };

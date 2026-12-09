@@ -618,6 +618,7 @@ mod tests {
                 context_id: Some(context_id.to_string()),
                 seed_id: None,
                 origin: KeyOrigin::Derived,
+                purpose: None,
                 created_at: now,
                 updated_at: now,
             };

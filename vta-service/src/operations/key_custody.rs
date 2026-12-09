@@ -623,6 +623,7 @@ mod tests {
             exportable: None,
             seed_id: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

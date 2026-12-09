@@ -115,6 +115,7 @@ pub(super) async fn create_internal_key(
         // No seed is involved, so there is no seed generation to pin to.
         seed_id: None,
         origin: keys::KeyOrigin::Internal,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
@@ -284,6 +285,7 @@ pub async fn create_key(
         exportable: None,
         seed_id: Some(active_id),
         origin: keys::KeyOrigin::Derived,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
@@ -466,6 +468,7 @@ pub async fn import_key(
         seed_id: None,
         exportable: None,
         origin: KeyOrigin::Imported,
+        purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
         created_at: now,
         updated_at: now,
     };
@@ -1145,6 +1148,50 @@ mod tests {
         let still_there: Option<KeyRecord> =
             h.keys_ks.get(keys::store_key("plain-key")).await.unwrap();
         assert!(still_there.is_some(), "record must remain at the old id");
+    }
+
+    /// VTI-KEY-021: `keys/create` records a free-standing key, whatever the
+    /// caller asks; and a DID's key keeps the purpose the VTA recorded through
+    /// a rename that takes its DID URL away.
+    #[tokio::test]
+    async fn vti_key_021_purpose_is_set_at_creation_and_survives_a_rename() {
+        use vta_sdk::keys::KeyPurpose;
+        let h = TestHarness::new().await;
+        let created = mint_derived(&h, "plain-purpose").await;
+        assert_eq!(created.purpose, Some(KeyPurpose::FreeStanding));
+
+        let vm_id = "did:webvh:QmScid:example.com#key-0";
+        vta_keys::save_key_record(
+            &h.keys_ks,
+            vm_id,
+            "m/26'/2'/0'/7'",
+            KeyType::Ed25519,
+            "z6MkRegistryKey",
+            vm_id,
+            Some("test-ctx"),
+            None,
+            KeyPurpose::DidVerificationMethod,
+        )
+        .await
+        .unwrap();
+        rename_key(
+            &h.keys_ks,
+            &h.audit,
+            &h.super_admin_auth(),
+            vm_id,
+            "looks-free-standing",
+            "test",
+        )
+        .await
+        .expect("rename");
+        let renamed: KeyRecord = h
+            .keys_ks
+            .get(keys::store_key("looks-free-standing"))
+            .await
+            .unwrap()
+            .expect("the renamed record");
+        assert_eq!(renamed.purpose, Some(KeyPurpose::DidVerificationMethod));
+        assert!(renamed.is_bound_to_a_did_document());
     }
 
     #[tokio::test]

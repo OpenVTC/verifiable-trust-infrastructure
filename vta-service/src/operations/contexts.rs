@@ -2736,6 +2736,7 @@ mod tests {
             seed_id: None,
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Imported,
+            purpose: None,
             created_at: now,
             updated_at: now,
         };
@@ -3984,6 +3985,7 @@ mod tests {
             seed_id: None,
             exportable: Some(false),
             origin: vta_sdk::keys::KeyOrigin::Derived,
+            purpose: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
