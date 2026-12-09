@@ -141,9 +141,12 @@ pub const EXT_UV_CONSENT: &str = "org.openvtc.uv-consent";
 ///   current PIN. Counted against the same guess limit as a sign-in approval.
 /// - any other kind: `{ "decision": <signed task-consent/decision/0.2> }`
 ///   approving the new enrolment: `payloadDigest` and `challenge` are the
-///   `DigestMultibase` of SHA-256 over [`UV_KEY_CHANGE_DOMAIN`] followed by
-///   the RFC 8785 (JCS) form of the new enrolment exactly as sent under
-///   [`EXT_UV_KEY`]. It is signed as the current key approves a grant — by the
+///   `DigestMultibase` of SHA-256 over [`UV_KEY_CHANGE_DOMAIN`], the DID of
+///   the device whose key changes (the heartbeat's sender), `|`, and the
+///   RFC 8785 (JCS) form of the new enrolment exactly as sent under
+///   [`EXT_UV_KEY`]. The device DID binds the approval to one device: two
+///   devices sharing one hardware UV key cannot have one decision replace
+///   both. It is signed as the current key approves a grant — by the
 ///   `hardwareKey` / `prfSealedKey` itself; by the transport key carrying a
 ///   user-verified assertion from the enrolled passkey for `webauthn`; by the
 ///   enrolled approver's `did:key` for `remoteApprover` — and addressed to the
@@ -153,10 +156,30 @@ pub const EXT_UV_CONSENT: &str = "org.openvtc.uv-consent";
 /// replace the second factor it is meant to be checked against.
 pub const EXT_UV_KEY_CHANGE: &str = "org.openvtc.uv-key-change";
 
-/// Domain prefix hashed before the new enrolment in the digest a
-/// [`EXT_UV_KEY_CHANGE`] `decision` approves, so that a decision made for a UV
-/// key change can never match one made for a grant.
-pub const UV_KEY_CHANGE_DOMAIN: &str = "org.openvtc.uv-key-change/v1|";
+/// Domain prefix of the digest a [`EXT_UV_KEY_CHANGE`] `decision` approves, so
+/// that a decision made for a UV key change can never match one made for a
+/// grant. The full input is this, the changing device's DID, `|`, and the JCS
+/// form of the new enrolment ([`uv_key_change_digest_input`]).
+///
+/// `v2` added the device DID: under `v1` (the enrolment alone) a decision used
+/// on one device also authorised the same change on any other device sharing
+/// that UV key (SEC-4254, VTI #3059). A `v1` decision no longer verifies.
+pub const UV_KEY_CHANGE_DOMAIN: &str = "org.openvtc.uv-key-change/v2|";
+
+/// The bytes SHA-256 is taken over for the digest a change decision approves:
+/// [`UV_KEY_CHANGE_DOMAIN`] ‖ `device_did` ‖ `|` ‖ `new_enrolment_jcs`. A DID
+/// never contains `|`, so the split is unambiguous.
+#[must_use]
+pub fn uv_key_change_digest_input(device_did: &str, new_enrolment_jcs: &str) -> Vec<u8> {
+    let mut input = Vec::with_capacity(
+        UV_KEY_CHANGE_DOMAIN.len() + device_did.len() + 1 + new_enrolment_jcs.len(),
+    );
+    input.extend_from_slice(UV_KEY_CHANGE_DOMAIN.as_bytes());
+    input.extend_from_slice(device_did.as_bytes());
+    input.push(b'|');
+    input.extend_from_slice(new_enrolment_jcs.as_bytes());
+    input
+}
 
 /// The `ext` members that replace the current UV key with `enrolment`, carrying
 /// `decision` — the current key's approval (see [`EXT_UV_KEY_CHANGE`]).
@@ -816,7 +839,11 @@ mod tests {
     fn the_pin_messages_are_the_contracts() {
         assert_eq!(uv_pin_grant_message("zAbc"), "org.openvtc.uv-pin/v2|zAbc");
         assert_eq!(UV_PIN_CHANGE_PREFIX, "org.openvtc.uv-pin/v2|change|");
-        assert_eq!(UV_KEY_CHANGE_DOMAIN, "org.openvtc.uv-key-change/v1|");
+        assert_eq!(UV_KEY_CHANGE_DOMAIN, "org.openvtc.uv-key-change/v2|");
+        assert_eq!(
+            uv_key_change_digest_input("did:key:zDev", "{}"),
+            b"org.openvtc.uv-key-change/v2|did:key:zDev|{}".to_vec()
+        );
     }
 
     #[test]

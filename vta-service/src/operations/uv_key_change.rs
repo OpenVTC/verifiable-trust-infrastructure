@@ -8,12 +8,14 @@
 //!
 //! 1. the VTA raises a task-consent request **bound to the enrolled approver**
 //!    whose `challenge` and `payloadDigest` are both
-//!    [`super::device::uv_key_change_digest`] of the new enrolment (not
-//!    salted: the phone recomputes it from the effect's `after`, so what it
-//!    signs is bound to the key it showed), pushes it to the phone with exactly
+//!    [`super::device::uv_key_change_digest`] of this device and the new
+//!    enrolment (not salted: the phone recomputes it from the request's
+//!    `requester` and the effect's `after`, so what it signs is bound to the
+//!    device and the key it showed), pushes it to the phone with exactly
 //!    one effect — `uvKeyChange` at `org.openvtc.uv-key`, `before` the current
-//!    enrolment, `after` the new one exactly as sent, `subject` the browser's
-//!    name — and refuses the heartbeat `device:uvKeyChangePending` with the
+//!    enrolment, `after` the new one exactly as sent; the request's `subject`
+//!    is the browser's DID, and its self-chosen name appears only labelled as
+//!    such in the summary — and refuses the heartbeat `device:uvKeyChangePending` with the
 //!    match code;
 //! 2. the phone answers with its ordinary `task-consent/decision/0.2`; the
 //!    decision handler keeps the **whole signed decision** for
@@ -69,7 +71,9 @@ pub const MAX_LIVE_PER_DEVICE: usize = 2;
 /// What the phone is shown about the change it is asked to approve.
 #[derive(Debug, Clone)]
 pub struct KeyChangeAsk {
-    /// The browser's display name (the request's `subject`).
+    /// The browser's display name, as the browser set it (by registration or
+    /// heartbeat): requester-controlled, so shown only labelled as its own
+    /// claim. The request's `subject` is the device DID.
     pub device_name: String,
     /// The current enrolment (the effect's `before`).
     pub before: Value,
@@ -187,7 +191,7 @@ pub(crate) async fn authorize_remote(
 
     let ks = port.task_consent_ks();
     let now_s = now_u64(now);
-    let digest = uv_key_change_digest(sent)?;
+    let digest = uv_key_change_digest(device_did, sent)?;
     let internal = request_digest(device_did, approver, &digest)?;
 
     // The phone approved: its decision is waiting. Taken single-use, then
@@ -261,8 +265,8 @@ pub(crate) async fn authorize_remote(
         expires_at,
     };
     if !consent::store_bound_pending(ks, &pending, expires_at + MARK_KEEP_SECS).await? {
-        // A concurrent poll raised it first — or another device has a request
-        // for an identical enrolment in flight (the wire digest is unsalted).
+        // A concurrent poll raised it first, and it has since lapsed or been
+        // answered.
         return Err(match consent::get_pending(ks, &internal, now_s).await? {
             Some(p) => pending_refusal(&p),
             None => refusal(
@@ -330,7 +334,7 @@ async fn check_stored(
             "the stored decision is not by the enrolled approver".into(),
         ));
     }
-    let expected = super::device::uv_key_change_digest_bytes(sent)?;
+    let expected = super::device::uv_key_change_digest_bytes(device_did, sent)?;
     let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_else(chrono::Utc::now);
     super::vault::oob_sign_in::verify_uv_key_change_decision(
         device_did,
