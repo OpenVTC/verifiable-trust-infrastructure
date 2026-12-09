@@ -25,6 +25,10 @@ tsp = [
   "affinidi-tdk/tsp",
   "vta-sdk/tsp",
 ]
+# `mediator_account`: a service opens its own mediator account
+# (`[messaging] setup_acl`) over the transport its mediator speaks, and again
+# after every reconnect. Used by the VTA and the VTC.
+mediator-account = ["vta-sdk/acl-setup"]
 # `host_session`: a host service's identity reached over TSP and DIDComm
 # through its own mediator session (the witness, the ballot box).
 host-session = ["tsp", "dep:trust-tasks-didcomm"]

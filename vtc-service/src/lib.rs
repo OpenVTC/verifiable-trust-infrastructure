@@ -59,7 +59,6 @@ pub mod install;
 pub mod join;
 pub mod keys;
 pub mod keys_cli;
-pub(crate) mod mediator_account;
 pub mod member_portal;
 pub mod member_push;
 pub mod members;

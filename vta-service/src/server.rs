@@ -31,10 +31,6 @@ use tracing::{debug, error, info, warn};
 // D2 P2a: the reliable-messaging delivery layer replaces the
 // `affinidi-messaging-didcomm-service` framework. `MessagingService` (built in
 // `messaging::service`) drives inbound + outbound over a `DidCommTransport`.
-// The mediator ACL is keyed on the VTA DID, so it authorises whichever
-// protocol rides the socket — either transport wires it on connect.
-#[cfg(any(feature = "didcomm", feature = "tsp"))]
-use vta_sdk::acl_setup;
 
 /// TEE context passed by the caller (main.rs or vta-enclave).
 /// None when running outside a TEE.
@@ -4014,6 +4010,13 @@ impl MessagingConnect {
                         info!("DIDComm messaging started");
                         let session_started = tokio::time::Instant::now();
 
+                        // `[messaging] setup_acl`: open the VTA's own mediator
+                        // account on this session's profile, over the transport
+                        // the mediator's document says reaches it, and again each
+                        // time the SDK reconnects the socket within the session
+                        // (`vti_common::mediator_account`). Ends with the session.
+                        let account = self.open_own_account(&messaging).await;
+
                         // Await the inbound loop rather than detaching it: its
                         // return is the only signal that this session is over.
                         crate::messaging::service::run_inbound_loop(
@@ -4024,6 +4027,9 @@ impl MessagingConnect {
                             reconnects.clone(),
                         )
                         .await;
+                        if let Some(account) = account {
+                            account.abort();
+                        }
 
                         // Session over. Unpublish before tearing down so no
                         // caller packs onto a socket we're about to stop, then
@@ -4131,6 +4137,34 @@ impl MessagingConnect {
         }
     }
 
+    /// Start keeping the VTA's own mediator account open for this session, if
+    /// `[messaging] setup_acl` asks for it.
+    async fn open_own_account(
+        &self,
+        messaging: &crate::messaging::service::VtaMessaging,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        use vti_common::mediator_account;
+        if !self.messaging_config.setup_acl {
+            return None;
+        }
+        let mediator_did = self.messaging_config.mediator_did.clone();
+        let arm =
+            mediator_account::resolve_arm(self.app_state.did_resolver.as_ref(), &mediator_did)
+                .await;
+        Some(tokio::spawn(mediator_account::keep_open(
+            messaging.atm.clone(),
+            messaging.profile.clone(),
+            self.vta_did.clone(),
+            mediator_did,
+            arm,
+            messaging
+                .service
+                .primary_transport()
+                .map(|t| t.connection_state()),
+            "vta",
+        )))
+    }
+
     /// One connect attempt: build the messaging service and, on success, wire
     /// the bridge/registry/ACL and hand the live session back to the caller,
     /// which owns its inbound loop. Returns `Err` (to be retried) if the connect
@@ -4195,24 +4229,6 @@ impl MessagingConnect {
                 endpoint: messaging_config.mediator_url.clone(),
             })
             .await;
-
-        // Set the VTA's own account ACL on the mediator (keyed on the VTA DID,
-        // so it authorises both DIDComm and TSP on the shared socket). Only when
-        // `setup_acl` is set (mediators in ExplicitAllow mode).
-        if messaging_config.setup_acl {
-            if let Some(atm) = app_state.atm.as_ref() {
-                acl_setup::set_client_acl_on_connection(
-                    atm,
-                    vta_did,
-                    messaging_config.mediator_did.as_str(),
-                    "vta-main",
-                    "vta",
-                )
-                .await;
-            } else {
-                warn!("setup_acl = true but no ATM available; skipping mediator ACL provisioning");
-            }
-        }
 
         Ok(messaging)
     }

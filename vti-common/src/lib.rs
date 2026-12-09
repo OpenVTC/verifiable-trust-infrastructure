@@ -24,6 +24,10 @@ pub mod identifier;
 /// the VTC.
 pub mod inbox;
 pub mod integrity;
+/// A service opening its own mediator account (`[messaging] setup_acl`), for
+/// the VTA and the VTC.
+#[cfg(feature = "mediator-account")]
+pub mod mediator_account;
 pub mod outbox_store;
 pub mod pagination;
 /// The bounded regorus engine the VTA and the VTC evaluate policy with (#2577).
