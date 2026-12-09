@@ -33,7 +33,7 @@ use crate::config::{SecretBackend, SecretsConfig};
 pub(crate) const VTC_NAMES: ServiceNames = ServiceNames {
     service: "VTC",
     setup_command: "vtc setup",
-    secret: "key bundle",
+    noun: "key bundle",
     encrypted_file_default: "<data_dir>/secret.enc",
     recovery: "an encrypted VTC backup still restores it",
 };

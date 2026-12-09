@@ -60,7 +60,7 @@ pub struct ServiceNames {
     /// The command that runs setup, for the systemd example (`"vta setup"`).
     pub setup_command: &'static str,
     /// What the secret is called in prose (`"seed"` / `"key bundle"`).
-    pub secret: &'static str,
+    pub noun: &'static str,
     /// The `encrypted_file` default, as shown (`"<data_dir>/seed.enc"`).
     pub encrypted_file_default: &'static str,
     /// What still recovers the secret without the passphrase file, said when
@@ -365,7 +365,7 @@ pub fn prompt_systemd_credential<P: SetupPrompter + ?Sized>(
              now. Run setup under the same credential, for example \
              `systemd-run --pty -p LoadCredentialEncrypted=<name>:<path> {}`, or choose \
              \"{KEK_PASSPHRASE_FILE_LABEL}\".",
-            names.secret, names.setup_command
+            names.noun, names.setup_command
         )
         .into());
     };
@@ -489,7 +489,7 @@ pub fn prompt_passphrase_file<P: SetupPrompter + ?Sized>(
                     "the passphrase file must exist before setup encrypts the {} with it. \
                      Create it readable by the {} user only, for example \
                      `(umask 077; head -c 32 /dev/urandom | base64 > {})`, and run setup again",
-                    names.secret,
+                    names.noun,
                     names.service,
                     path.display()
                 )
@@ -501,7 +501,7 @@ pub fn prompt_passphrase_file<P: SetupPrompter + ?Sized>(
                 "  \x1b[2mCreated {}. Keep a copy apart from the data directory: without it the \
                  {} cannot be decrypted ({}).\x1b[0m",
                 path.display(),
-                names.secret,
+                names.noun,
                 names.recovery
             );
             Ok(path)
@@ -564,7 +564,7 @@ mod tests {
     const NAMES: ServiceNames = ServiceNames {
         service: "TEST",
         setup_command: "test setup",
-        secret: "secret",
+        noun: "secret",
         encrypted_file_default: "<data_dir>/secret.enc",
         recovery: "nothing else recovers it",
     };

@@ -369,7 +369,7 @@ use vti_secrets::setup::{BackendKind, BackendOption, CompiledBackends, SeedHost,
 const VTA_NAMES: ServiceNames = ServiceNames {
     service: "VTA",
     setup_command: "vta setup",
-    secret: "seed",
+    noun: "seed",
     encrypted_file_default: "<data_dir>/seed.enc",
     recovery: "the mnemonic still recovers it",
 };
