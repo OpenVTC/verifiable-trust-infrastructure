@@ -1743,6 +1743,8 @@ mod tests {
             text(passphrase.to_str().unwrap()),
             Answer::Bool(true), // create it
             text(""),           // encrypted file path: <data_dir>/seed.enc
+            // release/fig still asks; main is always hardened (D8, #3084).
+            Answer::Bool(true), // hardened configuration? yes
             Answer::Index(1),   // VTA DID = did:key
         ]);
         let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &host)
