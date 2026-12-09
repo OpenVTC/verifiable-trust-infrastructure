@@ -101,6 +101,45 @@ pub const LEGACY_JWT_CT_KEY: &str = "hardened:jwt_ciphertext";
 /// alongside [`LEGACY_JWT_CT_KEY`] during the one-time move.
 pub const LEGACY_JWT_FINGERPRINT_KEY: &str = "hardened:jwt_fingerprint";
 
+/// Environment variable that lets `vta setup`'s interactive wizard offer a seed
+/// backend that keeps the master seed in clear (the plaintext seed file, or
+/// `[secrets] seed` inlined in `config.toml`). For local development and tests
+/// only.
+///
+/// On this release line the variable gates the wizard's menu only: `vta setup
+/// --from` and the daemon still accept a cleartext seed backend. Later
+/// releases also refuse one at setup and at boot without it (SEC-4254).
+pub const ALLOW_INSECURE_SEED_BACKEND_ENV: &str = "VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND";
+
+/// Which cleartext seed backend, if any, `secrets` resolves to.
+///
+/// Mirrors the factory's resolution order (`vti_secrets::create_seed_store`):
+/// an explicit `backend` wins; otherwise an inlined `seed` selects config-seed;
+/// otherwise, with no cloud selector set and no keyring compiled in, the
+/// factory falls through to the plaintext file.
+pub fn insecure_seed_backend(secrets: &vti_secrets::SecretsConfig) -> Option<&'static str> {
+    use vti_secrets::SecretBackend;
+    match secrets.backend {
+        Some(SecretBackend::Plaintext) => return Some("the plaintext seed file"),
+        Some(SecretBackend::ConfigSeed) => return Some("[secrets] seed inlined in config.toml"),
+        Some(_) => return None,
+        None => {}
+    }
+    if secrets.seed.is_some() {
+        return Some("[secrets] seed inlined in config.toml");
+    }
+    let any_selector = secrets.aws_secret_name.is_some()
+        || secrets.gcp_project.is_some()
+        || secrets.azure_vault_url.is_some()
+        || secrets.vault_addr.is_some()
+        || secrets.k8s_secret_name.is_some()
+        || secrets.encrypted_file.is_some();
+    if !any_selector && !cfg!(feature = "keyring") {
+        return Some("the plaintext seed file");
+    }
+    None
+}
+
 /// HKDF `info` for the storage-encryption key.
 ///
 /// Domain-separated from the VTC counterpart (`vtc-storage-key/v1`) so the
