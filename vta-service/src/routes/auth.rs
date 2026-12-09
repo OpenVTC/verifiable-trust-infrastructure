@@ -381,7 +381,13 @@ mod tests {
         }
         let (enrolled, _) = did_for_seed(41);
         let (stranger, _) = did_for_seed(42);
-        ctx.ensure_acl_entry(&enrolled, "admin", vec![]).await;
+        crate::test_support::seed_acl_entry(
+            &ctx.acl_ks,
+            &enrolled,
+            crate::acl::Role::Admin,
+            vec![],
+        )
+        .await;
         let mut resolver = ctx.state.did_resolver.clone().expect("resolver configured");
 
         let mut seen = Vec::new();
