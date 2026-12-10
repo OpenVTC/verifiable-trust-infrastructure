@@ -314,6 +314,15 @@ pub const TASK_VTA_DIDS_LIST_0_1: &str =
 pub const TASK_VTA_DIDS_GET_0_1: &str =
     <vti_specs::vta::dids::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
+/// level 2 or 3 from a key-role template (`schemaVersion` 3), under preview and
+/// approval: a request with no `previewId` returns the preview (or, when a
+/// step-up is required, a `trust-task-next-step` carrying it), and the same
+/// request with the `previewId`, once its bound step-up is approved, applies
+/// it. Auth: context access and key minting (CONVENTIONS §4, §6, §7).
+pub const TASK_VTA_DIDS_CREATE_1_2: &str =
+    <vti_specs::vta::dids::create::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
 pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
@@ -2238,6 +2247,26 @@ pub const TASK_DID_TEMPLATES_GET_3_1: &str =
 pub const TASK_DID_TEMPLATES_UPDATE_3_1: &str =
     "https://trusttasks.org/spec/vta/did-templates/update/3.1";
 
+/// `spec/vta/did-templates/list/3.2` — as 3.1, and a record may be a key-role
+/// template (`schemaVersion` 3, `keyRoles`; CONVENTIONS §4).
+pub const TASK_DID_TEMPLATES_LIST_3_2: &str =
+    <vti_specs::vta::did_templates::list::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/create/3.2` — as 3.1, and the template may be a
+/// key-role template (`schemaVersion` 3, `keyRoles`, no key members).
+pub const TASK_DID_TEMPLATES_CREATE_3_2: &str =
+    <vti_specs::vta::did_templates::create::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/get/3.2` — as 3.1, and the record may be a key-role
+/// template.
+pub const TASK_DID_TEMPLATES_GET_3_2: &str =
+    <vti_specs::vta::did_templates::get::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/update/3.2` — as 3.1, and the template may be a
+/// key-role template.
+pub const TASK_DID_TEMPLATES_UPDATE_3_2: &str =
+    <vti_specs::vta::did_templates::update::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/did-templates/delete/2.0` — delete a template from one
 /// scope. Payload:
 /// [`crate::protocols::did_template_management::delete::DeleteDidTemplateBody`].
@@ -3653,6 +3682,7 @@ pub const ALL_URIS: &[&str] = &[
     // Method-neutral DIDs (spec/vta/dids/*)
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
+    TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice
@@ -3793,6 +3823,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_DID_TEMPLATES_CREATE_3_1,
     TASK_DID_TEMPLATES_GET_3_1,
     TASK_DID_TEMPLATES_UPDATE_3_1,
+    TASK_DID_TEMPLATES_LIST_3_2,
+    TASK_DID_TEMPLATES_CREATE_3_2,
+    TASK_DID_TEMPLATES_GET_3_2,
+    TASK_DID_TEMPLATES_UPDATE_3_2,
     TASK_DID_TEMPLATES_DELETE_2_0,
     TASK_DID_TEMPLATES_RENDER_2_0,
     // 3.0: the four that carry a template shape, widened for the `keys`

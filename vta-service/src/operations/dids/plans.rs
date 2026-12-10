@@ -146,7 +146,24 @@ impl<'a> PlanStore<'a> {
         now: i64,
         ttl_secs: i64,
     ) -> Result<Plan, PreviewError> {
-        let plan = Plan::new(draft, new_preview_id(), now, ttl_secs);
+        self.preview_with_id(draft, new_preview_id(), None, now, ttl_secs)
+            .await
+    }
+
+    /// [`Self::preview`] under a `previewId` the caller drew with
+    /// [`new_preview_id`] — a method that binds the `previewId` into what it
+    /// prepares needs it first — holding `prepared`, the artefact the apply
+    /// publishes ([`Plan::prepared`]).
+    pub async fn preview_with_id(
+        &self,
+        draft: PlanDraft,
+        preview_id: String,
+        prepared: Option<serde_json::Value>,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<Plan, PreviewError> {
+        let mut plan = Plan::new(draft, preview_id, now, ttl_secs);
+        plan.prepared = prepared;
         let encoded = serde_json::to_vec(&plan).map_err(AppError::from)?;
         for _ in 0..ATTEMPTS {
             let mut batch = Batch::new();
@@ -223,6 +240,38 @@ impl<'a> PlanStore<'a> {
             }
         }
         Err(AppError::Conflict("the plan is changing; send the request again".into()).into())
+    }
+
+    /// Re-claim a plan whose apply was interrupted after it published
+    /// (R2.1): only the same caller's same request, and only once the claim is
+    /// `lease_secs` old, so the request that claimed it has stopped. The
+    /// re-claim is a compare-and-set, so of two resuming requests one wins.
+    pub async fn resume(
+        &self,
+        preview_id: &str,
+        request: &ApplyRequest<'_>,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<ClaimedPlan, ClaimError> {
+        let Some((mut plan, raw)) = self.get_raw(preview_id).await? else {
+            return Err(ClaimError::Refused(ApplyRefusal::Stale(
+                StaleReason::Unknown,
+            )));
+        };
+        plan.check_resume(request, now, lease_secs)
+            .map_err(ClaimError::Refused)?;
+        plan.resume_apply(now)
+            .map_err(|_| ClaimError::Refused(ApplyRefusal::Stale(StaleReason::Applied)))?;
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(preview_id), raw);
+        batch.insert(plan_key(preview_id), &plan)?;
+        if self.ks.apply_batch(batch).await?.is_applied() {
+            let raw = serde_json::to_vec(&plan).map_err(AppError::from)?;
+            return Ok(ClaimedPlan { plan, raw });
+        }
+        Err(ClaimError::Refused(ApplyRefusal::Stale(
+            StaleReason::Applied,
+        )))
     }
 
     /// The claimed plan was applied: drop it and its outstanding-plan rows.

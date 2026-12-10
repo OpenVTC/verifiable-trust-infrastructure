@@ -78,7 +78,7 @@ fn next_step(doc: &TrustTask<Value>, payload: Value) -> TrustTaskOutcome {
 /// `preview`, its `previewId` included — which the caller has built through
 /// the task's generated response type. Nothing is applied, and no step-up is
 /// issued, until a request carries that `previewId` back.
-#[cfg_attr(not(test), allow(dead_code))] // first caller: vta/dids/create/1.2 (step 7)
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))] // caller: vta/dids/create/1.2
 pub(crate) fn hold_with_preview(doc: &TrustTask<Value>, response: Value) -> TrustTaskOutcome {
     let own_type = vta_key_roles::plan::bare(&doc.type_uri.to_string()).to_string();
     next_step(
@@ -109,7 +109,7 @@ pub(crate) fn hold_with_preview(doc: &TrustTask<Value>, response: Value) -> Trus
 /// may not approve the plan at all (CONVENTIONS §6.3 item 2: the identity
 /// itself, or the node) is refused here rather than handed a step-up its
 /// answer could never satisfy.
-#[cfg_attr(not(test), allow(dead_code))] // first caller: vta/dids/create/1.2 (step 7)
+#[cfg_attr(not(feature = "webvh"), allow(dead_code))] // caller: vta/dids/create/1.2
 pub(crate) async fn hold_for_step_up(
     state: &AppState,
     doc: &TrustTask<Value>,

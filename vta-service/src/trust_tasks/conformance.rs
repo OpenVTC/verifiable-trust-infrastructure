@@ -6201,6 +6201,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 // v1: the keys are the implicit Ed25519/X25519 pair. See
                 // `DidTemplate::key_slots`, which is what reads this.
                 keys: None,
+                key_roles: None,
                 document: json!({
                     "id": "{DID}",
                     "service": [{
@@ -6260,6 +6261,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         },
                     ),
                 ])),
+                key_roles: None,
                 document: json!({
                     "id": "{DID}",
                     "verificationMethod": [
@@ -6466,6 +6468,156 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 ),
             ),
         ]);
+
+        // ── 3.2: a key-role template (`schemaVersion` 3) ──
+        //
+        // The witnesses carry the built-in `vtc-key-roles`: a `keyRoles`
+        // layout, no `keys`, no key member in the document. A 3.1 witness
+        // cannot carry it (3.1 caps `schemaVersion` at 2), which is the point.
+        fn record_v3() -> DidTemplateRecord {
+            DidTemplateRecord {
+                template: vta_sdk::did_templates::load_embedded("vtc-key-roles").unwrap(),
+                scope: Scope::Context {
+                    context_id: CTX.into(),
+                },
+                created_at: EPOCH,
+                updated_at: EPOCH,
+                created_by: "did:key:z6MkAdmin".into(),
+            }
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_2,
+                checked!(
+                    specs::vta::did_templates::list::v3_2::Payload,
+                    specs::vta::did_templates::list::v3_2::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_2,
+                checked!(
+                    specs::vta::did_templates::create::v3_2::Payload,
+                    specs::vta::did_templates::create::v3_2::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3().template,
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_2,
+                checked!(
+                    specs::vta::did_templates::get::v3_2::Payload,
+                    specs::vta::did_templates::get::v3_2::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-key-roles".into(),
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_2,
+                checked!(
+                    specs::vta::did_templates::update::v3_2::Payload,
+                    specs::vta::did_templates::update::v3_2::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-key-roles".into(),
+                        template: record_v3().template,
+                    }),
+                    to_v(record_v3())
+                ),
+            ),
+        ]);
+    }
+
+    // ─── vta/dids/create/1.2: a key-role identity (key-roles step 7) ─
+    //
+    // The applied response, in the shape `operations::did_webvh::key_roles`
+    // builds it; `trust_tasks::dids_create` tests parse the live preview and
+    // applied responses into the same generated type.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        fn custody(never_exportable: bool, key_id: &str) -> Value {
+            json!({
+                "exportable": false,
+                "neverExportable": never_exportable,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+                "keyId": key_id,
+            })
+        }
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_2,
+            checked!(
+                specs::vta::dids::create::v1_2::Payload,
+                specs::vta::dids::create::v1_2::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
     }
 
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────

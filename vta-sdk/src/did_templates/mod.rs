@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-pub use builtin::{BUILTIN_NAMES, load_embedded};
+pub use builtin::{BUILTIN_NAMES, KEY_ROLE_BUILTIN_NAMES, load_embedded};
 pub use sign_in_portal::{
     SIGN_IN_PORTAL_SERVICE_TYPE, SIGN_IN_PORTAL_SERVICE_VAR, sign_in_portal_endpoint,
     sign_in_portal_service,
@@ -75,7 +75,33 @@ pub const SCHEMA_VERSION_MIN: u32 = 1;
 /// **2** adds the `keys` block — see [`KeySlot`]. A v1 template is exactly a v2
 /// template whose `keys` block is the historical default, so raising this
 /// changes nothing about how a v1 template renders.
-pub const SCHEMA_VERSION_MAX: u32 = 2;
+///
+/// **3** is a key-role template (`vta/dids/_shared/0.1` CONVENTIONS §4): a
+/// `keyRoles` layout and a `document` with no key members, rendered only by
+/// `vta/dids/create` — see [`DidTemplate::is_key_role`].
+pub const SCHEMA_VERSION_MAX: u32 = 3;
+
+/// The `schemaVersion` of a key-role template (`vta/did-templates/*` 3.2;
+/// CONVENTIONS §4).
+pub const SCHEMA_VERSION_KEY_ROLES: u32 = 3;
+
+/// The document members a key-role template may not carry: the VTA renders
+/// every one of them from the template's `keyRoles` layout and the role
+/// registry, so a template cannot place a key in a relationship its role does
+/// not own (CONVENTIONS §4 item 1).
+pub const KEY_MEMBERS: &[&str] = &[
+    "verificationMethod",
+    "authentication",
+    "assertionMethod",
+    "keyAgreement",
+    "capabilityInvocation",
+    "capabilityDelegation",
+    "keyRoles",
+];
+
+/// One role's keys in a key-role template, as `vta/did-templates/*` 3.2
+/// specifies it (the generated type).
+pub type RoleLayout = crate::specs::vta::did_templates::create::v3_2::RoleLayout;
 
 /// The `schemaVersion` at which the `keys` block became expressible.
 pub const SCHEMA_VERSION_KEYS_BLOCK: u32 = 2;
@@ -246,6 +272,13 @@ pub struct DidTemplate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<std::collections::BTreeMap<String, KeySlot>>,
 
+    /// The key roles of a key-role identity, one [`RoleLayout`] per role
+    /// (`schemaVersion` 3 only, where it is required and `keys` is refused;
+    /// CONVENTIONS §4). Each listed algorithm is minted, one key each.
+    #[serde(default, rename = "keyRoles", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Vec<Object>>))]
+    pub key_roles: Option<Vec<RoleLayout>>,
+
     /// The DID document with `{TOKEN}` placeholders.
     pub document: Value,
 }
@@ -261,6 +294,11 @@ impl DidTemplate {
     /// code path — and is why raising `SCHEMA_VERSION_MAX` cannot change how a
     /// v1 template renders.
     pub fn key_slots(&self) -> std::collections::BTreeMap<String, KeySlot> {
+        // A key-role template has no slots: its keys come from `keyRoles`, and
+        // its document carries no key member a slot could fill.
+        if self.is_key_role() {
+            return std::collections::BTreeMap::new();
+        }
         if let Some(declared) = &self.keys {
             return declared.clone();
         }
@@ -359,7 +397,39 @@ impl DidTemplate {
     /// if set (e.g. by the server before handing the vars map to this
     /// function). Missing required vars, unknown placeholders, or reserved
     /// names in the wrong place all produce errors.
+    ///
+    /// A key-role template (`schemaVersion` 3) is refused: its document has no
+    /// key members, and a renderer that is not the key-role creation would
+    /// publish an identity with no keys. Render it with
+    /// [`Self::render_key_role_document`], from `vta/dids/create`.
     pub fn render(&self, vars: &TemplateVars) -> Result<Value, TemplateError> {
+        if self.is_key_role() {
+            return Err(TemplateError::Invalid(format!(
+                "template '{}' is a key-role template (schemaVersion {SCHEMA_VERSION_KEY_ROLES}); \
+                 it creates an identity only through vta/dids/create, which renders its keys \
+                 from its keyRoles layout",
+                self.name
+            )));
+        }
+        render::render(self, vars)
+    }
+
+    /// Whether this is a key-role template (`schemaVersion` 3; CONVENTIONS §4).
+    pub fn is_key_role(&self) -> bool {
+        self.schema_version >= SCHEMA_VERSION_KEY_ROLES
+    }
+
+    /// Render a key-role template's non-key members: its `document` with every
+    /// placeholder filled, and no key member — the caller renders those from
+    /// the layout (`vta-key-roles`' renderer). Refused for any other template.
+    pub fn render_key_role_document(&self, vars: &TemplateVars) -> Result<Value, TemplateError> {
+        if !self.is_key_role() {
+            return Err(TemplateError::Invalid(format!(
+                "template '{}' declares schemaVersion {}, not {SCHEMA_VERSION_KEY_ROLES}: it is not \
+                 a key-role template",
+                self.name, self.schema_version
+            )));
+        }
         render::render(self, vars)
     }
 
@@ -526,7 +596,7 @@ pub enum TemplateError {
     ReservedVar(String),
 
     #[error(
-        "builtin template '{0}' not found (available: ai-agent, ai-agent-peer, ballot-box, did-host-didcomm, did-host-http, did-host-http-didcomm, did-host-http-tsp, did-host-tsp, didcomm-mediator, dtg-witness, push-gateway, room, room-host, swiyu-verifier, trust-registry, vta-admin, vtc-event, vtc-group, vtc-host, vtc-host-classical)"
+        "builtin template '{0}' not found (available: ai-agent, ai-agent-peer, ballot-box, did-host-didcomm, did-host-http, did-host-http-didcomm, did-host-http-tsp, did-host-tsp, didcomm-mediator, dtg-witness, push-gateway, room, room-host, swiyu-verifier, trust-registry, vta-admin, vtc-event, vtc-group, vtc-host, vtc-host-classical; key-role: persona-key-roles, vta-key-roles, vtc-key-roles, vtn-key-roles)"
     )]
     BuiltinNotFound(String),
 }

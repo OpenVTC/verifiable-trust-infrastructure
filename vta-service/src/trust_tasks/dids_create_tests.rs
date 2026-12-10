@@ -1,0 +1,541 @@
+//! `vta/dids/create/1.2` end to end through its handler: preview, the two
+//! holds, the plan-bound step-up, the apply, and the refusals the
+//! specification declares (key-roles plan, step 7).
+
+use super::*;
+use affinidi_data_integrity::crypto_suites::CryptoSuite;
+use affinidi_data_integrity::{DataIntegrityProof, prepare_sign_input};
+use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+use ed25519_dalek::{Signer, SigningKey};
+use multibase::Base;
+use serde_json::json;
+use trust_tasks_rs::Proof;
+use vta_key_roles::plan::PlanState;
+
+use crate::operations::did_webvh::key_roles::APPLY_LEASE_SECS;
+use crate::operations::dids::plans::PlanStore;
+use crate::trust_tasks::step_up::handle_approve_response;
+
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
+const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
+const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
+const CONTEXT: &str = "vtc-example";
+
+fn did_key(sk: &SigningKey) -> (String, String) {
+    let mut mc = vec![0xed, 0x01];
+    mc.extend_from_slice(sk.verifying_key().as_bytes());
+    let mb = multibase::encode(Base::Base58Btc, mc);
+    (format!("did:key:{mb}"), mb)
+}
+
+fn auth_for(did: &str, contexts: &[&str]) -> AuthClaims {
+    AuthClaims {
+        did: did.to_string(),
+        role: crate::acl::Role::Admin,
+        allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
+        session_id: "sess-admin".into(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: vec![],
+        acr: String::new(),
+    }
+}
+
+fn payload() -> Value {
+    json!({
+        "contextId": CONTEXT,
+        "method": "webvh",
+        "template": "vtc-key-roles",
+        "templateVars": { "URL": "https://vtc.example" },
+        "assuranceLevel": 2,
+        "methodParameters": { "url": "https://vtc.example/" },
+    })
+}
+
+fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": type_uri,
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuer": caller,
+        "recipient": "did:web:vta.example",
+        "payload": payload,
+    }))
+    .unwrap()
+}
+
+/// A did-signed approve-response by `sk`, for a step-up with no session.
+fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
+    let (issuer, mb) = did_key(sk);
+    let mut doc = doc_with(&issuer, APPROVE_RESPONSE, payload);
+    let mut di = DataIntegrityProof::new(
+        CryptoSuite::EddsaJcs2022,
+        format!("{issuer}#{mb}"),
+        "assertionMethod".to_string(),
+        None,
+        Some("2026-05-31T00:00:00Z".to_string()),
+        None,
+    );
+    let input = prepare_sign_input(&doc, &di, CryptoSuite::EddsaJcs2022).unwrap();
+    di.proof_value = Some(multibase::encode(
+        Base::Base58Btc,
+        sk.sign(&input).to_bytes(),
+    ));
+    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc
+}
+
+fn body(out: &TrustTaskOutcome) -> Value {
+    serde_json::from_slice(&out.body).unwrap()
+}
+
+struct H {
+    state: AppState,
+    _dir: tempfile::TempDir,
+    sk: SigningKey,
+    caller: String,
+}
+
+impl H {
+    async fn new(seed: u8) -> Self {
+        let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap(),
+        );
+        crate::contexts::create_context(&state.contexts_ks, CONTEXT, "VTC")
+            .await
+            .unwrap();
+        crate::contexts::create_context(&state.contexts_ks, "other", "Other")
+            .await
+            .unwrap();
+        let sk = SigningKey::from_bytes(&[seed; 32]);
+        let caller = did_key(&sk).0;
+        Self {
+            state,
+            _dir: dir,
+            sk,
+            caller,
+        }
+    }
+
+    fn auth(&self) -> AuthClaims {
+        auth_for(&self.caller, &[CONTEXT])
+    }
+
+    async fn send(&self, payload: Value) -> (axum::http::StatusCode, Value) {
+        self.send_as(&self.auth(), payload).await
+    }
+
+    async fn send_as(&self, auth: &AuthClaims, payload: Value) -> (axum::http::StatusCode, Value) {
+        let out = handle_create(&self.state, auth, doc_with(&auth.did, CREATE, payload)).await;
+        (out.status, body(&out))
+    }
+
+    /// Preview (dry run): the response's `previewId`.
+    async fn preview(&self) -> Value {
+        let mut p = payload();
+        p["dryRun"] = json!(true);
+        let (status, b) = self.send(p).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+        b["payload"].clone()
+    }
+
+    /// Send the apply and return the inline approve-request it is held for.
+    async fn held_for_step_up(&self, preview_id: &str) -> Value {
+        let mut p = payload();
+        p["previewId"] = json!(preview_id);
+        let (status, b) = self.send(p).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+        assert_eq!(b["type"], NEXT_STEP, "{b}");
+        assert_eq!(b["payload"]["expects"][0]["typeUri"], APPROVE_RESPONSE);
+        b["payload"]["expects"][0]["hint"].clone()
+    }
+
+    async fn approve(&self, hint: &Value) {
+        let out = handle_approve_response(
+            &self.state,
+            &self.auth(),
+            answer_doc(
+                &self.sk,
+                json!({
+                    "subject": self.caller,
+                    "challenge": hint["challenge"],
+                    "decision": "approved",
+                }),
+            ),
+        )
+        .await;
+        let b = body(&out);
+        assert_eq!(b["payload"]["status"], "recorded", "{b}");
+    }
+
+    async fn apply(&self, preview_id: &str) -> (axum::http::StatusCode, Value) {
+        let mut p = payload();
+        p["previewId"] = json!(preview_id);
+        self.send(p).await
+    }
+
+    async fn approved_preview(&self) -> String {
+        let preview = self.preview().await;
+        let id = preview["preview"]["previewId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let hint = self.held_for_step_up(&id).await;
+        self.approve(&hint).await;
+        id
+    }
+}
+
+/// The response is the specification's: every member it declares, none it
+/// does not (the generated type denies unknown members).
+fn conforms(r: &Value) {
+    serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_2::Response>(r.clone())
+        .unwrap_or_else(|e| panic!("not a vta/dids/create/1.2 response: {e}\n{r:#}"));
+}
+
+fn code(b: &Value) -> String {
+    b["payload"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// CONVENTIONS §4 items 2 – 5, §6.1: the preview names the DID, renders every
+/// key from the layout, commits an update successor, declares level 2, warns
+/// `noWitnesses`, and stores a plan — nothing published, no key usable.
+#[tokio::test]
+async fn vti_key_110_a_preview_renders_fresh_role_keys_and_commits_a_successor() {
+    let h = H::new(91).await;
+    let r = h.preview().await;
+    assert_eq!(r["outcome"], "preview", "{r}");
+    conforms(&r);
+    let did = r["did"].as_str().unwrap();
+    assert!(did.starts_with("did:webvh:"), "{did}");
+    let doc = &r["preview"]["document"];
+    assert_eq!(doc["id"], did);
+    assert!(
+        doc["keyRoles"].is_object() || doc["keyRoles"].is_array(),
+        "{doc}"
+    );
+    let keys = r["keys"].as_array().unwrap();
+    let roles: Vec<&str> = keys.iter().map(|k| k["role"].as_str().unwrap()).collect();
+    for role in ["attestation", "operational", "messaging", "update"] {
+        assert!(roles.contains(&role), "{roles:?}");
+    }
+    assert!(
+        keys.iter()
+            .any(|k| k["role"] == "update" && k["state"] == "committed"),
+        "the update successor: {r}"
+    );
+    assert!(
+        keys.iter()
+            .filter(|k| k["state"] != "committed")
+            .all(|k| k["state"] == "pending"),
+        "{r}"
+    );
+    let warnings = r["preview"]["warnings"].as_array().unwrap();
+    assert!(warnings.contains(&json!("noWitnesses")), "{warnings:?}");
+
+    let plan = PlanStore::new(&h.state.dids_plans_ks)
+        .get(r["preview"]["previewId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plan.prepared.is_some());
+    assert!(
+        crate::webvh_store::get_did(&h.state.webvh_ks, did)
+            .await
+            .unwrap()
+            .is_none(),
+        "a preview commits no identity"
+    );
+}
+
+/// `vta/dids/create/1.2`, *A step-up hold is a next step*, item 2: a request
+/// to apply with no `previewId` is held with the preview as its hint.
+#[tokio::test]
+async fn create_1_2_an_apply_without_a_preview_is_held_with_one() {
+    let h = H::new(92).await;
+    let (status, b) = h.send(payload()).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["type"], NEXT_STEP);
+    assert_eq!(b["payload"]["expects"][0]["typeUri"], CREATE);
+    assert_eq!(b["payload"]["expects"][0]["hint"]["outcome"], "preview");
+}
+
+/// VTI-KEY-180, CONVENTIONS §6.1 – 6.2: the approved plan applies, the DID is
+/// recorded with its log, the keys activate, and `did.create` is audited.
+/// Sent again, the spent preview is stale.
+#[tokio::test]
+async fn vti_key_180_an_approved_creation_applies_once() {
+    let h = H::new(93).await;
+    let id = h.approved_preview().await;
+    let (status, b) = h.apply(&id).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    assert_eq!(r["outcome"], "applied", "{r}");
+    conforms(r);
+    let did = r["did"].as_str().unwrap();
+    assert_eq!(r["publication"]["selfPublish"], true);
+    assert!(
+        r["publication"]["artifacts"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(did)
+    );
+    assert!(
+        r["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|k| k["state"] != "committed")
+            .all(|k| k["state"] == "active"),
+        "{r}"
+    );
+    let record = crate::webvh_store::get_did(&h.state.webvh_ks, did)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.context_id, CONTEXT);
+    assert!(
+        PlanStore::new(&h.state.dids_plans_ks)
+            .get(&id)
+            .await
+            .unwrap()
+            .is_none_or(|p| p.state != PlanState::Pending)
+    );
+
+    // Apply twice.
+    let (_, again) = h.apply(&id).await;
+    assert_eq!(code(&again), "vta/dids:previewStale", "{again}");
+}
+
+/// CONVENTIONS §6.1 item 1: an unknown or altered preview is stale.
+#[tokio::test]
+async fn vti_key_180_a_stale_or_altered_preview_is_refused() {
+    let h = H::new(94).await;
+    let (_, b) = h.apply("pv_00000000000000000000000000000000").await;
+    assert_eq!(code(&b), "vta/dids:previewStale", "{b}");
+
+    let id = h.approved_preview().await;
+    let mut altered = payload();
+    altered["previewId"] = json!(id);
+    altered["label"] = json!("not what was approved");
+    let (_, b) = h.send(altered).await;
+    assert_eq!(code(&b), "vta/dids:previewStale", "{b}");
+}
+
+/// CONVENTIONS §6.2: a step-up approved for one plan does not apply another.
+#[tokio::test]
+async fn vti_key_180_a_step_up_for_another_plan_does_not_apply_this_one() {
+    let h = H::new(95).await;
+    let first = h.approved_preview().await;
+    let second = h.preview().await["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first, second);
+    let (status, b) = h.apply(&second).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    assert_eq!(b["payload"]["expects"][0]["typeUri"], APPROVE_RESPONSE);
+}
+
+/// CONVENTIONS §7: a caller without the context is told the context is not
+/// found, before anything is minted; a different caller cannot apply
+/// another's preview.
+#[tokio::test]
+async fn vti_key_110_a_caller_of_another_context_is_refused_not_found() {
+    let h = H::new(96).await;
+    let outsider = auth_for(&h.caller, &["other"]);
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    let (_, b) = h.send_as(&outsider, p).await;
+    assert_eq!(code(&b), "vta/dids:notFound", "{b}");
+
+    let id = h.approved_preview().await;
+    let stranger = auth_for(&did_key(&SigningKey::from_bytes(&[7u8; 32])).0, &[CONTEXT]);
+    let mut p = payload();
+    p["previewId"] = json!(id);
+    let (_, b) = h.send_as(&stranger, p).await;
+    assert_eq!(code(&b), "vta/dids:previewStale", "{b}");
+}
+
+/// R2.1: an apply that published and died before committing is resumed by the
+/// same request once its lease runs out, with the same identity.
+#[tokio::test]
+async fn r2_1_an_apply_interrupted_after_publishing_resumes() {
+    let h = H::new(97).await;
+    let id = h.approved_preview().await;
+    let plans = PlanStore::new(&h.state.dids_plans_ks);
+    let plan = plans.get(&id).await.unwrap().unwrap();
+    let did = plan.preview["document"]["id"].as_str().unwrap().to_string();
+
+    // Claim as the dead apply did, a lease ago.
+    let digest = vta_key_roles::plan::request_digest(CREATE, &{
+        let mut p = payload();
+        p["previewId"] = json!(id);
+        p
+    })
+    .unwrap();
+    let request = vta_key_roles::plan::ApplyRequest {
+        type_uri: CREATE,
+        caller: &h.caller,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+    let past = chrono::Utc::now().timestamp() - APPLY_LEASE_SECS - 1;
+    let _claimed = plans.claim(&id, &request, past).await.unwrap();
+
+    let (status, b) = h.apply(&id).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    assert_eq!(b["payload"]["did"], json!(did));
+}
+
+/// A live claim is not resumed: two applies never publish together.
+#[tokio::test]
+async fn r2_1_a_live_apply_is_not_resumed() {
+    let h = H::new(98).await;
+    let id = h.approved_preview().await;
+    let plans = PlanStore::new(&h.state.dids_plans_ks);
+    let mut p = payload();
+    p["previewId"] = json!(id);
+    let digest = vta_key_roles::plan::request_digest(CREATE, &p).unwrap();
+    let request = vta_key_roles::plan::ApplyRequest {
+        type_uri: CREATE,
+        caller: &h.caller,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+    let _claimed = plans
+        .claim(&id, &request, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    let (_, b) = h.apply(&id).await;
+    assert_eq!(code(&b), "vta/dids:previewStale", "{b}");
+}
+
+/// CONVENTIONS §5.1, VTI-KEY-118: level 3 is refused `unsupportedKeyType`;
+/// a recovery commitment at level 2 is `assuranceLevelMismatch`.
+#[tokio::test]
+async fn vti_key_118_level_3_is_refused_and_level_2_takes_no_commitment() {
+    let h = H::new(99).await;
+    let mut p = payload();
+    p["assuranceLevel"] = json!(3);
+    p["dryRun"] = json!(true);
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["recoveryCommitment"] = json!({
+        "keyType": "ed25519",
+        "publicKeyMultibase": did_key(&SigningKey::from_bytes(&[3u8; 32])).1,
+    });
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids:assuranceLevelMismatch", "{b}");
+}
+
+/// CONVENTIONS §4 items 1 and 7: a template that is not a key-role template is
+/// refused `templateNotKeyRole`; an unknown one `templateNotFound`.
+#[tokio::test]
+async fn create_1_2_only_a_key_role_template_creates() {
+    let h = H::new(100).await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("did-host-http");
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids/create:templateNotKeyRole", "{b}");
+
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("no-such-template");
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids/create:templateNotFound", "{b}");
+}
+
+/// CONVENTIONS §17: an ineligible method is refused before anything else.
+#[tokio::test]
+async fn vti_key_170_an_ineligible_method_is_refused() {
+    let h = H::new(101).await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["method"] = json!("key");
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids:methodNotEligible", "{b}");
+}
+
+/// A global copy of `vtc-key-roles` named `name`, changed by `edit`.
+async fn store_variant(h: &H, name: &str, edit: impl FnOnce(&mut Value)) {
+    let mut tpl =
+        serde_json::to_value(vta_sdk::did_templates::load_embedded("vtc-key-roles").unwrap())
+            .unwrap();
+    tpl["name"] = json!(name);
+    edit(&mut tpl);
+    let record = vta_sdk::did_templates::DidTemplateRecord {
+        template: serde_json::from_value(tpl).unwrap(),
+        scope: vta_sdk::did_templates::Scope::Global,
+        created_at: 0,
+        updated_at: 0,
+        created_by: "test".into(),
+    };
+    vta_support::did_templates::store_global_template(&h.state.did_templates_ks, &record)
+        .await
+        .unwrap();
+}
+
+/// CONVENTIONS §4 item 7: a template's `keyAssurance.minimum` is a floor.
+#[tokio::test]
+async fn create_1_2_a_template_floor_refuses_a_lower_level() {
+    let h = H::new(102).await;
+    store_variant(&h, "vtc-floor-3", |t| {
+        t["defaults"]["keyAssurance"]["minimum"] = json!(3);
+    })
+    .await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("vtc-floor-3");
+    let (_, b) = h.send(p).await;
+    assert_eq!(
+        code(&b),
+        "vta/dids/create:assuranceLevelBelowTemplate",
+        "{b}"
+    );
+}
+
+/// CONVENTIONS §4 item 2: `authenticator` keys are enrolled, never created.
+#[tokio::test]
+async fn create_1_2_an_authenticator_layout_is_not_applicable() {
+    let h = H::new(103).await;
+    store_variant(&h, "vtc-authenticator", |t| {
+        t["keyRoles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "role": "authenticator", "algorithms": ["p256"] }));
+    })
+    .await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("vtc-authenticator");
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids:notApplicableToRole", "{b}");
+}
+
+/// A profile parameter this VTA does not act on is refused, never dropped: a
+/// creation that ignored it would publish an identity other than the one
+/// approved.
+#[tokio::test]
+async fn create_1_2_an_unsupported_method_parameter_is_refused() {
+    let h = H::new(104).await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["methodParameters"] = json!({
+        "url": "https://vtc.example/",
+        "presentAs": "scid:vh",
+        "scidAlsoKnownAs": true,
+    });
+    let (_, b) = h.send(p).await;
+    assert_eq!(code(&b), "vta/dids:methodParameterUnsupported", "{b}");
+}
