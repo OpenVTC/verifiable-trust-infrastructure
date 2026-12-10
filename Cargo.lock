@@ -12259,6 +12259,8 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "libc",
+ "metrics",
+ "metrics-util",
  "rand 0.10.2",
  "serde",
  "serde_json",
