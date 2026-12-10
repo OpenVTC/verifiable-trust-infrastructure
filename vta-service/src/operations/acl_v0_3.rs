@@ -476,9 +476,11 @@ fn step_up_require(s: Option<&str>) -> Result<Option<String>, V03Error> {
 // ─── acl/grant/0.3 ───────────────────────────────────────────────────────
 
 /// `acl/grant/0.3`.
+#[allow(clippy::too_many_arguments)]
 pub async fn grant(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     entry: WireEntry,
@@ -551,6 +553,7 @@ pub async fn grant(
     let stored = v1::create_acl(
         acl_ks,
         audit,
+        keys_ks,
         contexts_ks,
         auth,
         CreateAclParams {
@@ -584,9 +587,11 @@ pub async fn grant(
 /// act and capabilities; everything else is refused rather than dropped, and
 /// `keys` must be `all` because the successor inherits the marked entry's key
 /// filter.
+#[allow(clippy::too_many_arguments)]
 pub async fn rollover(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     entry: WireEntry,
@@ -643,6 +648,7 @@ pub async fn rollover(
     let stored = v1::exercise_handoff(
         acl_ks,
         audit,
+        keys_ks,
         contexts_ks,
         auth,
         v1::HandOffSuccessor {

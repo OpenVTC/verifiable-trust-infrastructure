@@ -915,6 +915,8 @@ pub async fn run_context_create(
     // offline path can also do "create context + grant first admin" in
     // one shot.
     if let Some(did) = admin_did {
+        // Never a DID document's key as the admin's credential (VTI-KEY-021).
+        cs.refuse_a_did_documents_key(&did).await?;
         let entry = crate::acl::AclEntry::new(
             did.clone(),
             crate::acl::Role::Admin,
@@ -1408,6 +1410,16 @@ pub async fn run_context_reprovision(
     let (sealed, admin_did, entry) = match resolved {
         ReprovisionAdmin::RecipientKey => {
             let admin_did = recipient.client_did.clone();
+            // The request key becomes an ACL subject: never a DID document's
+            // key this VTA holds (VTI-KEY-021).
+            crate::operations::acl_subject::refuse_a_did_documents_key(
+                &state.keys_ks,
+                &state.audit_sink,
+                &auth.did,
+                &admin_did,
+                "vta-context-reprovision",
+            )
+            .await?;
             let expires_at = opts.admin_expires_at.unwrap_or_else(|| {
                 crate::auth::session::now_epoch() + REPROVISION_PROVISIONAL_SECS
             });
@@ -1486,6 +1498,22 @@ pub async fn run_context_reprovision(
             )?;
             // Never a DID's verification-method key (VTI-KEY-021).
             vta_cli_common::commands::contexts::refuse_foreign_did_admin_key("vta", &id, &kid)?;
+            // The shape check reads the id; the key's recorded purpose is what
+            // settles it, a DID's key renamed to a bare name included.
+            if let Some(record) = state
+                .keys_ks
+                .get::<crate::keys::KeyRecord>(crate::keys::store_key(&kid))
+                .await?
+            {
+                crate::operations::acl_subject::refuse_a_did_documents_key(
+                    &state.keys_ks,
+                    &state.audit_sink,
+                    &auth.did,
+                    &format!("did:key:{}", record.public_key),
+                    "vta-context-reprovision",
+                )
+                .await?;
+            }
             let bundle = build_context_provision_bundle(
                 &deps,
                 &auth,

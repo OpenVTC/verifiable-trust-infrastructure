@@ -164,6 +164,33 @@ impl CliStore {
         Ok(())
     }
 
+    /// Refuse an ACL entry for `subject` when its key is a DID document's key
+    /// this VTA holds (VTI-KEY-021), as every online path does. Break-glass
+    /// authority does not change what a key is for: the refusal is audited
+    /// and the error names the fix.
+    pub async fn refuse_a_did_documents_key(
+        &self,
+        subject: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let keys_ks = self.keyspace(crate::keyspaces::KEYS)?;
+        let refused = crate::operations::acl_subject::refuse_a_did_documents_key(
+            &keys_ks,
+            &self.audit_sink()?,
+            BREAK_GLASS_ACTOR,
+            subject,
+            BREAK_GLASS_CHANNEL,
+        )
+        .await;
+        if let Err(e) = refused {
+            // Keep the refusal's row even though nothing else is written.
+            if let Err(persist) = self.persist().await {
+                tracing::warn!(error = %persist, "could not persist the refusal's audit row");
+            }
+            return Err(e.to_string().into());
+        }
+        Ok(())
+    }
+
     /// Record `action` for a write just made, or undo the write.
     ///
     /// The write lands first so the row records what happened, not what was

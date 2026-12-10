@@ -2640,6 +2640,25 @@ async fn create_vta_did_webs(
     Ok(created.did)
 }
 
+/// Refuse a setup-seeded ACL subject whose key is a DID document's key this
+/// VTA already holds (the VTA's own DID is minted before the admin is seeded).
+async fn refuse_a_did_documents_key(
+    store: &Store,
+    subject: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+    let audit = vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT)?);
+    crate::operations::acl_subject::refuse_a_did_documents_key(
+        &keys_ks,
+        &audit,
+        "cli:setup-from-file",
+        subject,
+        "setup",
+    )
+    .await?;
+    Ok(())
+}
+
 /// Seed the first super-admin and seal the VTA. Library counterpart to
 /// `vta bootstrap-admin --did <X>`.
 ///
@@ -2681,6 +2700,8 @@ async fn seed_initial_admin(
         .into());
     }
 
+    // Never a DID document's key as the admin's credential (VTI-KEY-021).
+    refuse_a_did_documents_key(&store, did).await?;
     let entry = acl::AclEntry::new(did, acl::Role::Admin, "cli:setup-from-file").with_label(label);
     if acl::create_acl_entry_if_absent(&acl_ks, &entry, None)
         .await?
@@ -2740,6 +2761,8 @@ async fn seed_staff(
             s.did,
             s.context
         );
+        // Never a DID document's key as the staff member's credential (VTI-KEY-021).
+        refuse_a_did_documents_key(&store, &s.did).await?;
         let entry = acl::AclEntry::new(&s.did, role, "cli:setup-from-file")
             .with_contexts(vec![s.context.clone()])
             .with_label(s.label.clone());

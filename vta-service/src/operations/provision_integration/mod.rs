@@ -1167,6 +1167,7 @@ async fn register_admin(
         super::acl::exercise_handoff(
             &state.acl_ks,
             &state.audit,
+            &state.keys_ks,
             &state.contexts_ks,
             auth,
             super::acl::HandOffSuccessor {
@@ -1203,6 +1204,7 @@ async fn register_admin(
     match super::acl::create_acl(
         &state.acl_ks,
         &state.audit,
+        &state.keys_ks,
         &state.contexts_ks,
         auth,
         super::acl::CreateAclParams {
@@ -3513,6 +3515,7 @@ mod tests {
         crate::operations::acl::create_acl(
             &deps.acl_ks,
             &deps.audit,
+            &deps.keys_ks,
             &deps.contexts_ks,
             &super_admin_claims(),
             crate::operations::acl::CreateAclParams {
