@@ -592,6 +592,7 @@ async fn conventions_2_1_activation_never_overwrites_an_existing_record() {
         "squatter",
         Some(CONTEXT),
         None,
+        crate::keys::KeyPurpose::FreeStanding,
     )
     .await
     .unwrap();

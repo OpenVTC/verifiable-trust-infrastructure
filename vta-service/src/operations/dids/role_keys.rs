@@ -295,6 +295,15 @@ fn records_for(
         // non-exportable from the moment it is minted (CONVENTIONS §5.5 item 1).
         exportable: export.never_exportable.then_some(false),
         origin: KeyOrigin::Derived,
+        // The DID's own key either way (VTI-KEY-021): an `update` key and its
+        // committed successor control the DID, every other role serves it.
+        purpose: Some(
+            if key.role == "update" || matches!(key.slot, KeySlot::Successor) {
+                vta_sdk::keys::KeyPurpose::DidUpdate
+            } else {
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod
+            },
+        ),
         created_at: now,
         updated_at: now,
     };
