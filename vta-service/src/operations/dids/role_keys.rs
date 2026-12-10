@@ -40,6 +40,8 @@ use vta_key_roles::role_keys::{
 };
 use vta_key_roles::sdk_key_type;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::keys::KeyPurpose;
+use vta_sdk::specs::vta::dids::create::v1_2::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
@@ -295,6 +297,14 @@ fn records_for(
         // non-exportable from the moment it is minted (CONVENTIONS §5.5 item 1).
         exportable: export.never_exportable.then_some(false),
         origin: KeyOrigin::Derived,
+        // VTI-KEY-021: a role key belongs to the identity's DID document. The
+        // `update` role holds the identity's history; every other role is one
+        // of its verification methods. Never an administrator's credential.
+        purpose: Some(if reg.role() == IdentityKeyRole::Update {
+            KeyPurpose::DidUpdate
+        } else {
+            KeyPurpose::DidVerificationMethod
+        }),
         created_at: now,
         updated_at: now,
     };
