@@ -201,7 +201,8 @@ pub(super) async fn filter_handle(
 }
 
 /// `record` as a response carries it: its wire name, never the storage-only
-/// handle, and — on an owner-aware response — the owner's current DID.
+/// handle or purpose, and — on an owner-aware response — the owner's current
+/// DID.
 pub(super) async fn wire_record(
     state: &AppState,
     mut record: KeyRecord,
@@ -210,6 +211,9 @@ pub(super) async fn wire_record(
     let handle = vta_keys::owner::record_handle(&record).map(str::to_string);
     record.key_id = vta_keys::owner::wire_name(&record).to_string();
     record.owner_handle = None;
+    // Storage-only too: the shared `KeyRecord` component has no purpose member
+    // (`additionalProperties: false`), so it never reaches the wire.
+    record.purpose = None;
     record.owner = None;
     if owner_aware && let Some(handle) = handle {
         let vta_did = vta_did(state).await;

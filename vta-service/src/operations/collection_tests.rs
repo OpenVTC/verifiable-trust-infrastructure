@@ -579,6 +579,7 @@ async fn seed_old_integration(state: &AppState, did: &str, labelled: bool) {
             "did:key:z6MkHolderEphemeral signing key",
             Some(CTX),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();
@@ -614,6 +615,7 @@ async fn vti_ntf_080_the_upgrade_backfill_records_earlier_integrations_once() {
         "alice signing key",
         Some(CTX),
         Some(0),
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .unwrap();

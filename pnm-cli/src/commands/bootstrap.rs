@@ -26,7 +26,10 @@ pub(crate) async fn run_offline(
             out,
             label,
             classical,
-        } => Some(bootstrap::run_request(out.clone(), label.clone(), *classical).await),
+            no_admin_grant,
+        } => Some(
+            bootstrap::run_request(out.clone(), label.clone(), *classical, !*no_admin_grant).await,
+        ),
         BootstrapCommands::Open {
             bundle,
             out,

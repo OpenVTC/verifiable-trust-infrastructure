@@ -1527,6 +1527,7 @@ pub(crate) mod tests {
             seed_id: None,
             exportable: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         }

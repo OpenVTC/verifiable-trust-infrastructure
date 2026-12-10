@@ -20,6 +20,7 @@ async fn seed_did_key(state: &crate::server::AppState, mb: &str, context: Option
         "holder",
         context,
         None,
+        vta_sdk::keys::KeyPurpose::DidKeyIdentity,
     )
     .await
     .unwrap();
@@ -76,6 +77,7 @@ async fn a_did_key_is_summarised_from_its_own_key_record_and_nothing_else() {
         "",
         Some("alice"),
         None,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .unwrap();

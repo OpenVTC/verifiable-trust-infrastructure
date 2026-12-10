@@ -138,6 +138,16 @@ pub enum SealedPayloadV1 {
     /// or `update/0.2` (`icsAddress`). The address is a credential (VTI-CAL-124): write-only,
     /// no task ever returns it. Additive variant — no existing variant changes.
     CalendarIcsAddress(Box<super::calendar::CalendarIcsAddressPayload>),
+    /// An existing context handed over to the recipient's **own** key: the
+    /// producer enrolled the request's `client_did` as a provisional,
+    /// hand-off-marked admin of the context, and this carries what the
+    /// recipient needs to take it up — and no admin private key
+    /// (VTI-CLT-001/002). Produced by `pnm contexts reprovision` /
+    /// `vta contexts reprovision` by default. Additive variant —
+    /// [`Self::ContextProvision`] is unchanged, because every existing opener
+    /// requires its `credential`. See
+    /// [`crate::context_provision::ContextAdminGrantBundle`].
+    ContextAdminGrant(Box<crate::context_provision::ContextAdminGrantBundle>),
 }
 
 /// The payload of [`SealedPayloadV1::SeedMnemonic`].

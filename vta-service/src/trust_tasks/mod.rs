@@ -6209,6 +6209,7 @@ mod response_coverage {
             "",
             Some(context),
             None,
+            vta_sdk::keys::KeyPurpose::DidKeyIdentity,
         )
         .await
         .expect("seed a held did:key");

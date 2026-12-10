@@ -2581,6 +2581,20 @@ mod tests {
             Some(integration_did),
             "did:key path must set context primary when ctx.did was None"
         );
+
+        // VTI-KEY-021: an integration's did:key is an identity of its own, not
+        // an administrator's credential.
+        let mb = integration_did.strip_prefix("did:key:").unwrap();
+        let record: crate::keys::KeyRecord = deps
+            .keys_ks
+            .get(crate::keys::store_key(&format!("{integration_did}#{mb}")))
+            .await
+            .unwrap()
+            .expect("the integration key's record");
+        assert_eq!(
+            record.purpose,
+            Some(vta_sdk::keys::KeyPurpose::DidKeyIdentity)
+        );
     }
 
     #[tokio::test]
@@ -3233,6 +3247,23 @@ mod tests {
             acl_entry.allowed_contexts.iter().any(|c| c == "ctx-1"),
             "ACL row contexts must include ctx-1, got {:?}",
             acl_entry.allowed_contexts
+        );
+
+        // (5) VTI-KEY-021: the minted key is recorded as an administrator's
+        // credential, never as a DID's verification method.
+        let mb = output.summary.admin_did.strip_prefix("did:key:").unwrap();
+        let record: crate::keys::KeyRecord = deps
+            .keys_ks
+            .get(crate::keys::store_key(&format!(
+                "{}#{mb}",
+                output.summary.admin_did
+            )))
+            .await
+            .unwrap()
+            .expect("the admin key's record");
+        assert_eq!(
+            record.purpose,
+            Some(vta_sdk::keys::KeyPurpose::AdminCredential)
         );
     }
 

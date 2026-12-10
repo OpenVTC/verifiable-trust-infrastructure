@@ -259,6 +259,9 @@ async fn commit_staged(
             .await?
     {
         successor.key_id = staged.signing_key_id.clone();
+        // The committed next key is now the identity's signing method, no
+        // longer its update authority (VTI-KEY-021).
+        successor.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
         successor.status = KeyStatus::Active;
         successor.updated_at = now;
         keys_ks
@@ -385,6 +388,7 @@ async fn rotate_to<H: WebsHost>(
                 &key.label,
                 Some(&record.context_id),
                 Some(seed_id),
+                vta_sdk::keys::KeyPurpose::DidUpdate,
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -688,6 +692,7 @@ pub async fn update_did_webs<H: WebsHost>(
             &key.label,
             Some(&record.context_id),
             Some(seed_id),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -905,6 +910,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             &key_label,
             Some(&record.context_id),
             Some(seed_id),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
