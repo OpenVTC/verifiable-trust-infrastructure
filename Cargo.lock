@@ -12254,6 +12254,7 @@ dependencies = [
  "bip39",
  "cbc 0.2.1",
  "chrono",
+ "ciborium",
  "didwebvh-rs",
  "hex",
  "hmac 0.13.0",

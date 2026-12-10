@@ -183,6 +183,9 @@ async fn main() {
     hardening.log("vta-enclave");
     print_banner();
 
+    // Before anything stamps or checks a time: an enclave's clock runs free.
+    tee::clock_sync::start();
+
     // Are we on real Nitro hardware? Drives every un-baked-config security floor
     // and the attestation anchor below (all no-ops in simulated/dev, where the
     // config is trusted local input rather than parent-delivered).
