@@ -457,6 +457,14 @@ pub(super) async fn handle_sign(
             body.key_id = key_names::wire_id(&named, &body.key_id);
             success_response(&doc, body)
         }
+        // A key bound to a role the generic oracle may not use (VTI-VTA-009,
+        // VTI-KEY-113): the key exists and is the caller's to reach, and
+        // cannot sign here — `failedPrecondition`, never `notFound`.
+        Err(e) if operations::key_custody::is_key_role_refusal(&e) => reject_declared(
+            &doc,
+            vti_specs::keys::sign::v0_1::error_codes::FAILED_PRECONDITION,
+            role_refusal_message(&e),
+        ),
         Err(e) => key_names::refusal(&doc, &named, e),
     }
 }
@@ -547,6 +555,13 @@ pub(super) async fn handle_sign_sshsig(
             reject_declared(&doc, error_codes::FAILED_PRECONDITION, m)
         }
         Err(SshsigRefusal::InvalidArgument(m)) => invalid(m),
+        Err(SshsigRefusal::App(e)) if operations::key_custody::is_key_role_refusal(&e) => {
+            reject_declared(
+                &doc,
+                error_codes::FAILED_PRECONDITION,
+                role_refusal_message(&e),
+            )
+        }
         Err(SshsigRefusal::App(e)) => key_names::refusal(&doc, &named, e),
     }
 }
@@ -648,11 +663,26 @@ fn protocol_sign_refusal(
             format!("the signer DID does not list the key under {purpose}"),
             Some(serde_json::json!({ "proofPurpose": purpose })),
         ),
+        // A key bound to a role this task may not use (VTI-VTA-009,
+        // VTI-KEY-113): `keys/sign-document` names "bound to a protocol other
+        // than" this one as `failedPrecondition`, and the other signing tasks
+        // declare the same code for a key that cannot sign as it stands.
+        R::App(e) if operations::key_custody::is_key_role_refusal(&e) => {
+            reject_declared(doc, codes.failed_precondition, role_refusal_message(&e))
+        }
         R::App(e) => match key_names::reword(doc, named, e) {
             crate::error::AppError::NotFound(m) => reject_declared(doc, codes.not_found, m),
             e => app_error_to_reject(doc, e),
         },
     }
+}
+
+/// The message of a refusal [`operations::key_custody::is_key_role_refusal`]
+/// recognised: its reason, without the error's own prefix.
+fn role_refusal_message(e: &crate::error::AppError) -> String {
+    operations::key_custody::key_role_refusal_reason(e)
+        .unwrap_or("the key cannot sign here")
+        .to_string()
 }
 
 /// The codes only `keys/sign-document` declares.

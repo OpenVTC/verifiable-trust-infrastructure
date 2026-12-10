@@ -42,6 +42,11 @@ And **preview plans** (CONVENTIONS §6.1 – 6.3, §6.5; VTI-KEY-180):
   held by its plan until applied; `role_keys::RoleBinding` and
   `role_keys::ExportPolicy`, the custodian record a published role key gets
   and how it may leave the VTA (CONVENTIONS §2.1 item 6, §5.5).
+- `key_use::check_use`: what a bound key may be used for — an `attestation`
+  key only its own identity's attestation artefacts, an `update` key only its
+  own identity's history, a `messaging` key only its own identity's messaging
+  (VTI-KEY-110, VTI-KEY-113, VTI-VTA-009). `vta-service` calls it from every
+  door that signs with a stored key (`key_custody::require_key_use`).
 
 The store plans are kept in, and the step-up hold, are `vta-service`'s.
 

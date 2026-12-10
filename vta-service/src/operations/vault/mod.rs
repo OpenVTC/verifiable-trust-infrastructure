@@ -143,6 +143,18 @@ pub async fn load_entry_signer<'a>(
         tag,
     )
     .await?;
+    // An entry signs as its writer: general signing, which a key bound to an
+    // `attestation`, `update` or `messaging` role never does (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009).
+    crate::operations::key_custody::require_key_use(
+        keys_ks,
+        audit,
+        &format!("internal:{tag}"),
+        key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        channel,
+    )
+    .await?;
     let signer = crate::operations::keys::get_key_signer_internal(
         keys_ks,
         imported_ks,

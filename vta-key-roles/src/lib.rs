@@ -48,6 +48,7 @@
 use serde_json::{Map, Value, json};
 
 mod identity;
+pub mod key_use;
 pub mod plan;
 pub mod registry;
 mod render;

@@ -881,3 +881,6 @@ async fn an_unreadable_custodian_record_still_seals_its_key() {
     assert!(b.export.never_exportable);
     assert!(plan_has_bound_keys(&h.keys_ks, "any").await.unwrap());
 }
+
+#[path = "role_keys_use_tests.rs"]
+mod use_tests;

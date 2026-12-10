@@ -43,5 +43,13 @@ The method-neutral, pure part of the key-roles work
   key and a handle (its path), never private material. Derivation, storage and
   destruction are `vta-service`'s (`operations::dids::role_keys`, through
   `operations::key_custody`); this crate chooses no path.
+- **A bound key is held to its role** (`key_use`): `check_use` is the rule,
+  `vta-service`'s `key_custody::require_key_use` the door. Any new door that
+  signs with, or loads, a stored key by id calls it — the signing oracle's
+  chokepoint, the holder-key doors, the vault entry signer, the collection
+  loader and `did:webs` already do; a `did:webvh` key-role update (step 8)
+  must call it with `KeyUse::HistoryEntry`. A door that would make a key serve
+  a new identity calls `require_unbound`. An unreadable binding and an
+  unregistered role refuse every use (VTI-KEY-074).
 - **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
   document that claims roles and breaks §2 is refused naming every violation.

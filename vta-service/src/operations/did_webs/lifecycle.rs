@@ -193,6 +193,17 @@ async fn signer_for(
             record.did
         )));
     }
+    // A key event extends `record.did`'s history: a key bound to a role signs
+    // one only as that identity's `update` key (VTI-KEY-113).
+    crate::operations::key_custody::require_key_use(
+        deps.keys_ks,
+        deps.audit,
+        &auth.did,
+        key_id,
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did: &record.did },
+        channel,
+    )
+    .await?;
     let derived = crate::operations::key_custody::derive_record_key(
         deps.contexts_ks,
         deps.keys_ks,

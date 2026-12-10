@@ -738,6 +738,134 @@ pub async fn destroy_pending_role_keys(
     Ok(plan.pending_keys.len())
 }
 
+/// Audit action for a key bound to a role, refused a use its role does not
+/// permit.
+pub const KEY_ROLE_USE_REFUSED_ACTION: &str = "key.role_use_refused";
+
+/// The start of every [`require_key_use`] refusal's message, which is how
+/// [`is_key_role_refusal`] recognises one.
+const KEY_ROLE_REFUSAL_PREFIX: &str = "key role: ";
+
+/// Require that `key_id`, if it is bound to a role of an identity, may be used
+/// for `requested` (VTI-KEY-110, VTI-KEY-113, VTI-VTA-009; CONVENTIONS §5.5
+/// item 1).
+///
+/// A key with no custodian record is not bound and passes unchanged. A bound
+/// key is held to its role ([`vta_key_roles::key_use::check_use`]): an
+/// `attestation` key signs only its own identity's attestation artefacts, an
+/// `update` key only its own identity's history, a `messaging` key nothing.
+/// A custodian record this VTA cannot read refuses every use, and so does a
+/// failure to read one: the store's error is returned, never "unbound".
+///
+/// Called in the **operation**, before any key material is loaded, by every
+/// door that signs with a stored key — the signing oracle's chokepoint
+/// (`keys/sign*`, a room's credentials), the holder-key presentation doors,
+/// the internal signer and the identifier-history signers. A refusal is
+/// audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`: no honest client asks an `attestation` key for an
+/// opaque signature.
+pub async fn require_key_use(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    requested: vta_key_roles::key_use::KeyUse<'_>,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        return Ok(());
+    };
+    let Err(refusal) = vta_key_roles::key_use::check_use(&binding, requested) else {
+        return Ok(());
+    };
+    Err(refuse_key_use(
+        audit_sink,
+        actor,
+        key_id,
+        &binding,
+        &refusal.to_string(),
+        channel,
+    )
+    .await)
+}
+
+/// Require that `key_id` is bound to no role of any identity: for a door that
+/// would make the key serve an identity other than the one it is bound to —
+/// a new identifier built from keys a caller names. A key serves one role of
+/// one identity for its whole life (CONVENTIONS §2.1 item 3; VTI-KEY-113), so
+/// a bound key is refused whatever its role, audited and alerted as
+/// [`require_key_use`] does.
+pub async fn require_unbound(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        return Ok(());
+    };
+    let reason = if binding.did.is_empty() {
+        vta_key_roles::key_use::KeyUseRefusal::Unrecognised.to_string()
+    } else {
+        format!(
+            "the key serves the `{}` role of {} and serves no other identity",
+            binding.role, binding.did
+        )
+    };
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
+}
+
+/// Audit and alert a refused use of a bound key, and build the refusal.
+async fn refuse_key_use(
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    binding: &vta_key_roles::role_keys::RoleBinding,
+    reason: &str,
+    channel: &str,
+) -> AppError {
+    error!(
+        audit = true,
+        security_alert = true,
+        actor,
+        key_id,
+        bound_did = %binding.did,
+        role = %binding.role,
+        channel,
+        reason = %reason,
+        "a key bound to a role was refused a use its role does not permit",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        KEY_ROLE_USE_REFUSED_ACTION,
+        actor,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        None,
+        Some(reason),
+    )
+    .await;
+    AppError::Forbidden(format!("{KEY_ROLE_REFUSAL_PREFIX}{reason}"))
+}
+
+/// Whether `err` is [`require_key_use`]'s refusal, so a task that declares a
+/// code for a key that cannot sign in its current state can answer it with
+/// that code (`…:failedPrecondition`).
+pub fn is_key_role_refusal(err: &AppError) -> bool {
+    key_role_refusal_reason(err).is_some()
+}
+
+/// The reason of a [`require_key_use`] refusal, as a task's error message
+/// carries it; `None` for any other error.
+pub fn key_role_refusal_reason(err: &AppError) -> Option<&str> {
+    match err {
+        AppError::Forbidden(m) => m.strip_prefix(KEY_ROLE_REFUSAL_PREFIX),
+        _ => None,
+    }
+}
+
 async fn report(
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
