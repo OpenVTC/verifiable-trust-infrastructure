@@ -825,6 +825,9 @@ async fn update_secret(
         seed_id: Some(*seed_id),
         exportable: Some(false),
         origin: KeyOrigin::Derived,
+        // Never stored: only derives the pending update key that signs the
+        // identity's first log entry (VTI-KEY-021).
+        purpose: Some(vta_sdk::keys::KeyPurpose::DidUpdate),
         created_at: now,
         updated_at: now,
     };
