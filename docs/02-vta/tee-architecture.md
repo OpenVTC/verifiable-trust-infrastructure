@@ -560,6 +560,33 @@ See [hardened configuration](non-interactive-setup.md#hardened-configuration) fo
 > enters the hardened code path. The enclave logs a warning and ignores the
 > field. Use `[hardened]` only with the local `vta` binary on non-TEE hosts.
 
+### Enclave time
+
+A Nitro enclave's clock is set once, when the enclave starts, and then runs
+free: it starts up to half a second ahead of real time and drifts by parts per
+million. The VTA corrects it from the `timestamp` of fresh attestation
+documents, which the Nitro hypervisor writes and the parent instance cannot set
+(`vta-tee/src/clock_sync.rs`).
+
+- **At start**, before anything stamps, signs or checks a time, the clock is
+  stepped to the hypervisor's time. The measurement is retried every second;
+  if the clock cannot be measured and corrected within 30 s, the VTA refuses to
+  start.
+- **Every 60 s** the offset is measured again and handed to the kernel's clock
+  discipline, which slews the clock and learns its drift rate. The clock is
+  stepped again only if an offset above 0.5 s persists for five rounds.
+- **Bound**: the enclave clock stays within 50 ms of the hypervisor's time.
+- **Reporting**: each round logs one line, `enclave clock sync`, with
+  `offset_us`, `uncertainty_us`, `frequency_ppb` and `action` (`step`, `slew`,
+  `hold` or `refused`), and sets the gauges `enclave_clock_offset_seconds`,
+  `enclave_clock_error_bound_seconds`, `enclave_clock_frequency_ppm` and
+  `enclave_clock_measurement_age_seconds`, plus the counter
+  `enclave_clock_steps_total`. Alarm on an offset beyond the bound, or on the
+  line going missing.
+
+There is no setting: a switch would let the parent, which is outside the trust
+boundary, turn the correction off.
+
 ### Self-issued did:webvh identity and resolution
 
 When `[tee.kms].vta_did_template` is set, a TEE VTA is *serverless* with respect to
