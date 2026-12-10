@@ -757,6 +757,11 @@ async fn mint<H: WebsHost>(
                 &what,
                 Some(&context_id),
                 Some(active_seed_id),
+                // Every id here is one this function chose under the new DID:
+                // `#pre-rotation-0` is the next key (update authority), the
+                // rest are verification methods (VTI-KEY-021).
+                vta_sdk::keys::KeyPurpose::inferred_from_key_id(&key_id)
+                    .unwrap_or(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))

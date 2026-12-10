@@ -1583,6 +1583,22 @@ pub async fn run_with(
             }
         }
 
+        // Key records written before key purposes existed get the purpose
+        // their stored id settles (VTI-KEY-021, `vta_keys::purpose`), so it
+        // survives a later rename. Until then the guards read the same
+        // inference, so a failure is only logged and retried next boot.
+        match vta_keys::purpose::backfill_purposes(&app_state.keys_ks).await {
+            Ok(r) if r.marked == 0 => {}
+            Ok(r) => info!(
+                unmarked = r.unmarked,
+                marked = r.marked,
+                "keys: recorded the purpose of key records written before purposes"
+            ),
+            Err(e) => {
+                warn!(error = %e, "keys: could not record legacy key purposes; retried next boot")
+            }
+        }
+
         // The HCP one store before anything is served (hcp-memory-one-store.md
         // §9): half-done hard deletes finished, then source items written
         // before it become entries, so the first request reads a settled
@@ -4822,6 +4838,7 @@ mod tests {
             "VTA signing key",
             Some("vta"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();
@@ -4852,6 +4869,7 @@ mod tests {
             "VTA signing key",
             Some("vta"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();
@@ -4864,6 +4882,7 @@ mod tests {
             "VTA key-agreement key",
             Some("vta"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();
@@ -4929,6 +4948,7 @@ mod tests {
                 "VTA signing key",
                 Some("vta"),
                 Some(0),
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await
             .unwrap();
@@ -4977,6 +4997,7 @@ mod tests {
             "VTA signing key",
             Some("vta"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .unwrap();

@@ -1321,6 +1321,7 @@ mod tests {
             exportable: None,
             seed_id: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         };

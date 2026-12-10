@@ -2185,6 +2185,7 @@ pub(crate) async fn create_vta_did_key(
         "VTA signing key",
         Some(context_id),
         Some(active_seed_id),
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await?;
 

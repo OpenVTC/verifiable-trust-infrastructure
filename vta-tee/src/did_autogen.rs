@@ -278,6 +278,7 @@ pub async fn maybe_generate_vta_did(
             &pk.label,
             Some("vta"),
             Some(active_seed_id),
+            keys::KeyPurpose::DidUpdate,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;

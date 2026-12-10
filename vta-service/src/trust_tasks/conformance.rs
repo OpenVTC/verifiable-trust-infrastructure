@@ -406,6 +406,7 @@ fn key_record() -> KeyRecord {
         context_id: Some("app".into()),
         seed_id: Some(1),
         origin: KeyOrigin::Derived,
+        purpose: None,
         created_at: dt(),
         updated_at: dt(),
     }
@@ -1495,6 +1496,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         seed_id: None,
                         exportable: Some(false),
                         origin: vta_sdk::keys::KeyOrigin::Derived,
+                        purpose: None,
                         created_at: dt(),
                         updated_at: dt(),
                     },

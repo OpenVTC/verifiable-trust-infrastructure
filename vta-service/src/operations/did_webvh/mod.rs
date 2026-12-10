@@ -1776,6 +1776,7 @@ pub async fn create_did_webvh(
                 &vm_ids.signing,
                 Some(&params.context_id),
                 active_seed_id,
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1835,6 +1836,7 @@ pub async fn create_did_webvh(
             &derived.signing_label,
             Some(&params.context_id),
             active_seed_id,
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1849,6 +1851,7 @@ pub async fn create_did_webvh(
                 &derived.ka_label,
                 Some(&params.context_id),
                 active_seed_id,
+                vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1867,6 +1870,7 @@ pub async fn create_did_webvh(
             &pk.label,
             Some(&params.context_id),
             Some(pre_rotation_seed_id),
+            vta_sdk::keys::KeyPurpose::DidUpdate,
         )
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;

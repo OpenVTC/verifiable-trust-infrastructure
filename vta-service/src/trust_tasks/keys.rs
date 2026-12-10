@@ -1422,6 +1422,7 @@ mod key_export_tests {
                         seed_id: None,
                         exportable,
                         origin,
+                        purpose: None,
                         created_at: now,
                         updated_at: now,
                     },

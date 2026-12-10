@@ -375,6 +375,7 @@ mod tests {
             label.unwrap_or(key_id),
             Some("rooms"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .expect("plant key record");
@@ -688,6 +689,7 @@ mod tests {
             victim,
             Some("ctx-b"),
             Some(0),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
         )
         .await
         .expect("plant the other context's record");

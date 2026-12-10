@@ -322,6 +322,9 @@ pub(super) async fn handle_mnemonic_export(
         // sealed-transfer `kem_key_proof`, so it travels beside the request.
         kem_key: None,
         kem_key_proof: None,
+        // A mnemonic export takes nothing up.
+        accepts: None,
+        accepts_proof: None,
     };
     match operations::attestation::export_mnemonic_sealed(
         state,

@@ -289,6 +289,7 @@ mod tests {
             seed_id: None,
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Derived,
+            purpose: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

@@ -933,13 +933,303 @@ async fn credential_from_key(
         .map_err(|e| format!("Cannot decode key secret: {e}").into())
 }
 
-/// The label a reprovision gives the admin ACL entry of a newly minted admin
-/// key when `--admin-label` is not passed. Shared with the offline
-/// `vta contexts reprovision`, so an entry reads the same whichever wrote it.
+/// The label a reprovision gives the admin ACL entry it creates, and the
+/// prefix of every such label: `--admin-label <X>` gives
+/// `admin-reprovision: X`. Shared with the offline `vta contexts reprovision`,
+/// so an entry reads the same whichever wrote it.
+///
+/// It is how a later reprovision finds the entries earlier ones created
+/// ([`is_reprovision_admin`]). The ACL entry model has no structural marker a
+/// client can set for this (a hand-off marker is consumed by the rollover, and
+/// `createdBy` names whoever wrote the successor), so the label is it, and it
+/// is always kept: `--admin-label` adds to it, never replaces it.
 pub const REPROVISION_ADMIN_LABEL: &str = "admin-reprovision";
 
-/// Where a reprovision's admin credential came from, which decides what the
-/// reprovision must write and what it leaves in the VTA's custody.
+/// How long the entry a default reprovision writes for the recipient's own
+/// key stays good unless the recipient takes it up: 24 hours, as the TEE
+/// first-boot bootstrap entry (VTI-CLT-014). Long enough for a bundle and
+/// its digest to be relayed by people; short enough that an undelivered
+/// bundle, or a crash between the ACL write and the bundle write, leaves no
+/// long-lived grant behind.
+pub const REPROVISION_PROVISIONAL_SECS: u64 = 24 * 60 * 60;
+
+/// The label of an entry a reprovision creates: [`REPROVISION_ADMIN_LABEL`],
+/// with the operator's `--admin-label` after it.
+pub fn reprovision_label(admin_label: Option<&str>) -> String {
+    match admin_label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) if l == REPROVISION_ADMIN_LABEL => l.to_string(),
+        Some(l) => format!("{REPROVISION_ADMIN_LABEL}: {l}"),
+        None => REPROVISION_ADMIN_LABEL.to_string(),
+    }
+}
+
+/// Whether an ACL entry is one an earlier reprovision of `context_id` created
+/// (or the long-term entry its recipient rolled over to): an admin acting in
+/// exactly that context and nowhere else, labelled by a reprovision.
+///
+/// The scope is read through the entry's [`ActScope`](vta_sdk::acl::ActScope)
+/// — never by testing whether its context list is empty, which for an admin
+/// means everywhere. An entry acting anywhere else is never a candidate, so a
+/// revocation this answers yes to removes authority in this context only.
+pub fn is_reprovision_admin(
+    is_admin: bool,
+    act: &vta_sdk::acl::ActScope,
+    label: Option<&str>,
+    context_id: &str,
+) -> bool {
+    is_admin
+        && matches!(act, vta_sdk::acl::ActScope::Contexts(cs) if cs.len() == 1 && cs[0] == context_id)
+        && label.is_some_and(|l| {
+            l == REPROVISION_ADMIN_LABEL
+                || l.strip_prefix(REPROVISION_ADMIN_LABEL)
+                    .is_some_and(|rest| rest.starts_with(": "))
+        })
+}
+
+/// Where a reprovision's admin identity comes from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReprovisionAdmin {
+    /// The default: [`Self::RecipientKey`] when the recipient's request
+    /// declares, under its own key's signature, that it can take up a context
+    /// admin grant (`BootstrapRequest::accepts`); otherwise
+    /// [`Self::MintLocally`], so a consumer that can only install a
+    /// credential file (an older pnm, mediator setup, a trust registry) still
+    /// gets one. Resolved by [`Self::resolve_for`].
+    #[default]
+    Auto,
+    /// The most secure: the recipient's own request key (`client_did`) is
+    /// enrolled as the admin, provisionally and marked as a hand-off, and the
+    /// bundle carries no admin private key (VTI-CLT-001/002, VTI-CLT-014,
+    /// VTI-ACL-054). `--grant` asks for it outright, refusing a request
+    /// that does not declare it can take one up.
+    RecipientKey,
+    /// Mint a new key in this process and seal its private half into the
+    /// bundle (`--mint-admin-key`). The VTA never holds it, but it does travel.
+    MintLocally,
+    /// Reuse a VTA-held key, exporting its private half into the bundle
+    /// (`--admin-key [<id>]`). `None` asks which, from the context's existing
+    /// admin credential keys. The key stays in the VTA's custody.
+    ExistingKey(Option<String>),
+}
+
+impl ReprovisionAdmin {
+    /// The source to use for `recipient`: [`Self::Auto`] becomes the grant
+    /// or a minted key, saying which and why; [`Self::RecipientKey`] is
+    /// refused, with the fix, for a request that did not declare it can take
+    /// a grant up. Never [`Self::Auto`].
+    pub fn resolve_for(
+        self,
+        accepts_admin_grant: bool,
+        bin: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        match (self, accepts_admin_grant) {
+            (Self::Auto, true) | (Self::RecipientKey, true) => Ok(Self::RecipientKey),
+            (Self::Auto, false) => {
+                eprintln!(
+                    "The recipient's request does not declare that it can take up an admin \
+                     grant (an older pnm, an inline did:key, or a consumer that installs a \
+                     credential file), so an admin key is minted here and sealed into the \
+                     bundle. Pass --grant to require the grant instead."
+                );
+                Ok(Self::MintLocally)
+            }
+            (Self::RecipientKey, false) => Err(format!(
+                "--grant needs a request that declares it can take up an admin grant, and this \
+                 one does not: nothing was written. Ask the recipient for a request file made by \
+                 a current personal network manager's `bootstrap request` (without \
+                 --no-admin-grant), or drop --grant and {bin} mints an admin key into the bundle \
+                 for a consumer that installs a credential file."
+            )
+            .into()),
+            (other, _) => Ok(other),
+        }
+    }
+}
+
+/// What to do with the admin entries earlier reprovisions of the context
+/// created, once a new one is in place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PreviousAdmins {
+    /// Ask on a terminal (default: revoke); with no terminal, keep them and
+    /// print the command that revokes them.
+    #[default]
+    AskOrKeep,
+    /// `--revoke-previous`.
+    Revoke,
+    /// `--keep-previous`.
+    Keep,
+}
+
+/// The decision [`PreviousAdmins`] comes to, given whether there is a
+/// terminal to ask on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviousDecision {
+    Revoke,
+    Keep,
+    Ask,
+}
+
+impl PreviousAdmins {
+    /// The rule, apart from the terminal so it can be tested. Without a
+    /// terminal and without a flag the entries are **kept**: revoking is
+    /// irreversible, a script reprovisioning a second recipient must not lock
+    /// out the first, and the new entry is only provisional until its
+    /// recipient takes it up. A human at a terminal is asked, defaulting to
+    /// revoke, which is the usual intent of a reprovision.
+    pub fn decide(self, interactive: bool) -> PreviousDecision {
+        match (self, interactive) {
+            (Self::Revoke, _) => PreviousDecision::Revoke,
+            (Self::Keep, _) => PreviousDecision::Keep,
+            (Self::AskOrKeep, true) => PreviousDecision::Ask,
+            (Self::AskOrKeep, false) => PreviousDecision::Keep,
+        }
+    }
+}
+
+/// Options for [`cmd_context_reprovision`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ReprovisionOptions {
+    /// Where the admin identity comes from.
+    pub admin: ReprovisionAdmin,
+    /// Added to [`REPROVISION_ADMIN_LABEL`] on the entry a reprovision
+    /// creates.
+    pub admin_label: Option<String>,
+    /// When the recipient's own key is enrolled: when the provisional entry
+    /// lapses, Unix seconds. `None`: [`REPROVISION_PROVISIONAL_SECS`] from now.
+    pub admin_expires_at: Option<u64>,
+    /// What to do with earlier reprovisions' admin entries.
+    pub previous: PreviousAdmins,
+}
+
+impl ReprovisionOptions {
+    /// The defaults: the recipient's key when it can take a grant up (else a
+    /// key minted here), a 24-hour provisional entry, and
+    /// earlier entries asked about on a terminal and kept otherwise.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The options `pnm` / `vta contexts reprovision`'s flags state:
+    /// `--grant`, `--admin-key [<id>]` (an empty id: pick),
+    /// `--mint-admin-key`, `--admin-label`, `--admin-expires` and
+    /// `--revoke-previous` / `--keep-previous`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_flags(
+        grant: bool,
+        admin_key: Option<String>,
+        mint_admin_key: bool,
+        admin_label: Option<String>,
+        admin_expires: Option<&str>,
+        revoke_previous: bool,
+        keep_previous: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let admin = match (grant, admin_key, mint_admin_key) {
+            (true, Some(_), _) | (true, _, true) | (_, Some(_), true) => {
+                return Err(
+                    "--grant, --admin-key and --mint-admin-key are alternatives; pass one".into(),
+                );
+            }
+            (true, None, false) => ReprovisionAdmin::RecipientKey,
+            (false, Some(k), false) if k.trim().is_empty() => ReprovisionAdmin::ExistingKey(None),
+            (false, Some(k), false) => ReprovisionAdmin::ExistingKey(Some(k.trim().to_string())),
+            (false, None, true) => ReprovisionAdmin::MintLocally,
+            (false, None, false) => ReprovisionAdmin::Auto,
+        };
+        if admin_expires.is_some()
+            && !matches!(
+                admin,
+                ReprovisionAdmin::Auto | ReprovisionAdmin::RecipientKey
+            )
+        {
+            return Err(
+                "--admin-expires applies only to the recipient's own key (the grant); \
+                 drop --admin-key / --mint-admin-key, or drop --admin-expires"
+                    .into(),
+            );
+        }
+        let admin_expires_at = admin_expires
+            .map(crate::duration::duration_to_expires_at)
+            .transpose()?;
+        let previous = match (revoke_previous, keep_previous) {
+            (true, true) => {
+                return Err("--revoke-previous and --keep-previous are alternatives".into());
+            }
+            (true, false) => PreviousAdmins::Revoke,
+            (false, true) => PreviousAdmins::Keep,
+            (false, false) => PreviousAdmins::AskOrKeep,
+        };
+        Ok(Self {
+            admin,
+            admin_label,
+            admin_expires_at,
+            previous,
+        })
+    }
+}
+
+/// The admin entries of earlier reprovisions of `context_id` that a new one
+/// may revoke: never one named in `keep` (the caller's own entry, and the
+/// one just created).
+fn previous_reprovision_admins<'a>(
+    entries: &'a [vta_sdk::client::AclEntryResponse],
+    context_id: &str,
+    keep: &[&str],
+) -> Vec<&'a vta_sdk::client::AclEntryResponse> {
+    entries
+        .iter()
+        .filter(|e| !keep.contains(&e.did.as_str()))
+        .filter(|e| {
+            is_reprovision_admin(e.role == "admin", e.act(), e.label.as_deref(), context_id)
+        })
+        .collect()
+}
+
+/// Ask whether to revoke the earlier entries `dids`, on stderr. Default yes.
+pub fn ask_revoke_previous(
+    context_id: &str,
+    dids: &[(String, Option<String>)],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    eprintln!();
+    eprintln!("Earlier reprovisions of context '{context_id}' created these admin entries:");
+    for (did, label) in dids {
+        let label = label
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        eprintln!("  {did}{label}");
+    }
+    eprint!("Revoke them once the new bundle is handed out? [Y/n] ");
+    io::stderr().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    let input = input.trim().to_ascii_lowercase();
+    Ok(input.is_empty() || input == "y" || input == "yes")
+}
+
+/// Print the commands that revoke kept entries, so an operator who wanted
+/// them gone can do it.
+pub fn print_kept_previous(bin: &str, context_id: &str, dids: &[(String, Option<String>)]) {
+    if dids.is_empty() {
+        return;
+    }
+    eprintln!();
+    eprintln!(
+        "Kept {} admin entr{} that earlier reprovisions of '{context_id}' created. To revoke:",
+        dids.len(),
+        if dids.len() == 1 { "y" } else { "ies" }
+    );
+    for (did, _) in dids {
+        eprintln!("  {bin} acl delete {did}");
+    }
+    eprintln!("(or pass --revoke-previous next time).");
+}
+
+/// Where a reprovision's admin credential came from, when the bundle carries
+/// one, which decides what the reprovision must write and what it leaves in
+/// the VTA's custody.
 enum AdminCredential {
     /// An existing VTA-held key, exported with `keys/export-secret`. That key
     /// stays in the VTA's custody, as before.
@@ -951,25 +1241,82 @@ enum AdminCredential {
     Minted(CredentialBundle, String),
 }
 
-/// The admin ACL entry a reprovision registers for a newly minted admin key:
-/// the `did:key` alone, the admin role, acting in exactly this context.
+/// The admin ACL entry a reprovision registers: the `did:key` alone, the
+/// admin role, acting in exactly this context, labelled as a reprovision's.
 fn new_admin_acl_request(
     admin_did: &str,
     context_id: &str,
-    admin_label: Option<String>,
+    admin_label: Option<&str>,
 ) -> vta_sdk::client::CreateAclRequest {
     vta_sdk::client::CreateAclRequest::new(admin_did, "admin")
         .contexts(vec![context_id.to_string()])
-        .label(admin_label.unwrap_or_else(|| REPROVISION_ADMIN_LABEL.to_string()))
+        .label(reprovision_label(admin_label))
 }
 
+/// The entry a default reprovision writes for the recipient's own key: an
+/// admin acting in exactly this context (VTI-CLT-012), expiring at
+/// `expires_at` (VTI-CLT-014), and marked as a one-time hand-off
+/// (VTI-ACL-054) so the recipient can roll it over to a long-term key of its
+/// own that outlives it (VTI-CLT-017).
+fn recipient_admin_acl_request(
+    recipient_did: &str,
+    context_id: &str,
+    admin_label: Option<&str>,
+    expires_at: u64,
+) -> vta_sdk::client::CreateAclRequest {
+    new_admin_acl_request(recipient_did, context_id, admin_label)
+        .expires_at(expires_at)
+        .handoff()
+}
+
+/// The DID material of a context's DID, for a reprovision bundle.
+async fn context_did_material(
+    client: &VtaClient,
+    id: &str,
+    ctx: &ContextResponse,
+) -> Result<Option<ProvisionedDid>, Box<dyn std::error::Error>> {
+    let Some(ref did_id) = ctx.did else {
+        return Ok(None);
+    };
+    eprintln!("Fetching DID material...");
+
+    // Fetch the DID log and extract the DID document from it
+    let log_resp = client.get_did_webvh_log(did_id).await?;
+    let (did_document, log_entry) = if let Some(ref log_str) = log_resp.log {
+        let parsed: serde_json::Value =
+            serde_json::from_str(log_str).map_err(|e| format!("failed to parse DID log: {e}"))?;
+        let doc = parsed.get("state").cloned();
+        (doc, Some(log_str.clone()))
+    } else {
+        (None, None)
+    };
+
+    // Fetch all active key secrets for this context
+    let secrets_bundle = client.fetch_did_secrets_bundle(id).await?;
+
+    Ok(Some(ProvisionedDid {
+        id: did_id.clone(),
+        did_document,
+        log_entry,
+        secrets: secrets_bundle.secrets,
+    }))
+}
+
+/// Regenerate a hand-over bundle for an existing context, sealed to
+/// `recipient`.
+///
+/// By default ([`ReprovisionAdmin::Auto`]) the recipient's own request key
+/// becomes the context's admin when its request declares it can take the
+/// grant up and the bundle carries no admin private
+/// key; see [`ReprovisionAdmin`] for the other ways.
 pub async fn cmd_context_reprovision(
     client: &VtaClient,
     id: &str,
-    key_id: Option<String>,
-    admin_label: Option<String>,
+    opts: ReprovisionOptions,
     recipient: SealedRecipient,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let bin = crate::render::bin_name();
+
     // 1. Fetch the existing context
     eprintln!("Fetching context '{id}'...");
     let ctx = client.get_context(id).await?;
@@ -978,193 +1325,357 @@ pub async fn cmd_context_reprovision(
     let config = client.get_config().await?;
     let vta_did = config.vta_did().ok_or("VTA DID not configured")?;
 
-    // 3. Resolve admin credential
-    let admin = if let Some(ref kid) = key_id {
-        // Direct key ID specified — never a DID's verification-method key.
-        refuse_foreign_did_admin_key(crate::render::bin_name(), id, kid)?;
-        eprintln!("Using key '{kid}'...");
-        let (credential, did) =
-            credential_from_key(client, kid.as_str().into(), vta_did, config.public_url()).await?;
-        AdminCredential::Exported(credential, did)
-    } else {
-        // Offer only keys that already are this context's admin credentials;
-        // a DID's keys and keys made for anything else are never offered.
-        let keys = client.list_all_keys(Some("active"), Some(id)).await?;
-        let admin_dids = match client.list_acl(Some(id)).await {
-            Ok(acl) => context_admin_dids(&acl.entries, id),
-            Err(e) => {
-                // Without the ACL no key can be shown to be an admin
-                // credential, so none is offered.
-                eprintln!("Could not read the ACL of context '{id}' ({e}).");
-                std::collections::HashSet::new()
-            }
-        };
-        let candidates = admin_credential_candidates(&keys, &admin_dids);
-
-        let selected = if candidates.is_empty() {
+    // 3. Earlier reprovisions' admin entries. Never the caller's own entry:
+    //    without knowing which one that is, none is offered.
+    let caller = client.signer_did().map(str::to_string);
+    let previous: Vec<(String, Option<String>)> = match (client.list_acl(Some(id)).await, &caller) {
+        (Ok(acl), Some(caller)) => previous_reprovision_admins(&acl.entries, id, &[caller])
+            .into_iter()
+            .map(|e| (e.did.clone(), e.label.clone()))
+            .collect(),
+        (Err(e), _) => {
             eprintln!(
-                "No existing admin credential key in context '{id}'; creating a new admin key."
+                "Could not read the ACL of context '{id}' ({e}); no earlier entry is offered \
+                 for revocation."
             );
-            None
-        } else {
-            eprintln!();
-            eprintln!("Select an admin credential key for context '{id}':");
-            eprintln!();
-            for (i, key) in candidates.iter().enumerate() {
-                let label = key
-                    .label
-                    .as_deref()
-                    .map(|l| format!(" ({l})"))
-                    .unwrap_or_default();
-                eprintln!("  [{}] {}{}", i + 1, key.key_id, label);
-            }
-            let new_option = candidates.len() + 1;
-            eprintln!("  [{}] Create a new admin key", new_option);
-            eprintln!();
-            eprint!("Choice [{}]: ", new_option);
-            io::stderr().flush()?;
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
-            let input = input.trim();
-
-            // Default to creating a new key if empty
-            let choice: usize = if input.is_empty() {
-                new_option
-            } else {
-                input
-                    .parse()
-                    .map_err(|_| format!("Invalid choice: {input}"))?
-            };
-            if choice == new_option {
-                None
-            } else if choice >= 1 && choice <= candidates.len() {
-                Some(candidates[choice - 1])
-            } else {
-                return Err(format!("Invalid choice: {choice}").into());
-            }
-        };
-
-        match selected {
-            Some(selected) => {
-                eprintln!("Using key '{}'...", selected.key_id);
-                // Named with its owner: a listed key may be another owner's (VTI-B084).
-                let (credential, did) = credential_from_key(
-                    client,
-                    vta_sdk::keys::KeyRef::with_owner(&selected.key_id, selected.owner.as_deref()),
-                    vta_did,
-                    config.public_url(),
-                )
-                .await?;
-                AdminCredential::Exported(credential, did)
-            }
-            None => {
-                // Minted here, as `cmd_context_provision` does: no key record
-                // at the VTA and no secret export (VTI-CLT-001, VTI-CLT-002).
-                // Nothing is written yet; the `did:key` is registered in step
-                // 7, once the bundle is sealed.
-                eprintln!("Minting a new admin key locally...");
-                let (credential, did) = crate::local_keygen::generate_admin_did_key(
-                    vta_did,
-                    config.public_url().map(str::to_string),
-                );
-                AdminCredential::Minted(credential, did)
-            }
+            Vec::new()
+        }
+        (Ok(_), None) => {
+            eprintln!(
+                "This client's own DID is not known, so no earlier entry is offered for \
+                 revocation."
+            );
+            Vec::new()
         }
     };
 
-    // 4. An exported key: ensure an ACL entry exists for its admin DID.
-    if let AdminCredential::Exported(_, ref admin_did) = admin
-        && client.get_acl(admin_did).await.is_err()
-    {
-        eprintln!("Creating ACL entry for {admin_did}...");
-        client
-            .create_acl(
-                vta_sdk::client::CreateAclRequest::new(admin_did, "admin")
-                    .contexts(vec![id.to_string()]),
-            )
-            .await?;
+    // 4. The admin identity.
+    let admin_label = opts.admin_label.as_deref();
+    let resolved = opts
+        .admin
+        .clone()
+        .resolve_for(recipient.accepts_admin_grant, bin)?;
+    if resolved != ReprovisionAdmin::RecipientKey && opts.admin_expires_at.is_some() {
+        eprintln!("--admin-expires is ignored: no provisional entry is written for a minted key.");
     }
-    let (admin_credential, admin_did, minted) = match admin {
-        AdminCredential::Exported(credential, did) => (credential, did, false),
-        AdminCredential::Minted(credential, did) => (credential, did, true),
+    let admin = match resolved {
+        ReprovisionAdmin::RecipientKey => None,
+        ReprovisionAdmin::MintLocally => {
+            // Minted here, as `cmd_context_provision` does: no key record at
+            // the VTA and no secret export (VTI-CLT-001, VTI-CLT-002). Nothing
+            // is written yet; the `did:key` is registered once the bundle is
+            // sealed.
+            eprintln!("Minting a new admin key locally...");
+            let (credential, did) = crate::local_keygen::generate_admin_did_key(
+                vta_did,
+                config.public_url().map(str::to_string),
+            );
+            Some(AdminCredential::Minted(credential, did))
+        }
+        ReprovisionAdmin::ExistingKey(Some(kid)) => {
+            // Never a DID's verification-method key (VTI-KEY-021).
+            refuse_foreign_did_admin_key(bin, id, &kid)?;
+            eprintln!("Using key '{kid}'...");
+            let (credential, did) =
+                credential_from_key(client, kid.as_str().into(), vta_did, config.public_url())
+                    .await?;
+            Some(AdminCredential::Exported(credential, did))
+        }
+        ReprovisionAdmin::ExistingKey(None) => {
+            Some(pick_admin_credential(client, id, vta_did, config.public_url()).await?)
+        }
+        other => return Err(format!("admin source {other:?} was not resolved").into()),
+    };
+
+    // What to do with the earlier entries is asked now, before anything is
+    // written, and done only once the new bundle is out.
+    let decision = if previous.is_empty() {
+        PreviousDecision::Keep
+    } else {
+        match opts
+            .previous
+            .decide(io::IsTerminal::is_terminal(&io::stdin()))
+        {
+            PreviousDecision::Ask => {
+                if ask_revoke_previous(id, &previous)? {
+                    PreviousDecision::Revoke
+                } else {
+                    PreviousDecision::Keep
+                }
+            }
+            d => d,
+        }
     };
 
     // 5. Collect DID material (document, log, secrets) when the context has a DID
-    let provisioned_did = if let Some(ref did_id) = ctx.did {
-        eprintln!("Fetching DID material...");
+    let provisioned_did = context_did_material(client, id, &ctx).await?;
 
-        // Fetch the DID log and extract the DID document from it
-        let log_resp = client.get_did_webvh_log(did_id).await?;
-        let (did_document, log_entry) = if let Some(ref log_str) = log_resp.log {
-            let parsed: serde_json::Value = serde_json::from_str(log_str)
-                .map_err(|e| format!("failed to parse DID log: {e}"))?;
-            let doc = parsed.get("state").cloned();
-            (doc, Some(log_str.clone()))
-        } else {
-            (None, None)
-        };
+    // 6. Build the bundle and seal it to the recipient (local), then make the
+    //    one write each path needs (R2.1: every read and the seal come first).
+    let (sealed, admin_did, created) = match admin {
+        None => {
+            let admin_did = recipient.client_did.clone();
+            let expires_at = opts
+                .admin_expires_at
+                .unwrap_or_else(|| crate::duration::now_unix() + REPROVISION_PROVISIONAL_SECS);
+            let bundle = vta_sdk::context_provision::ContextAdminGrantBundle::new(
+                id,
+                ctx.name.clone(),
+                vta_did,
+                admin_did.clone(),
+                expires_at,
+            )
+            .with_vta_url(config.public_url().map(str::to_string))
+            .with_label(Some(reprovision_label(admin_label)))
+            .with_did(provisioned_did);
+            let sealed =
+                crate::sealed_producer::seal_context_admin_grant(bundle, &recipient).await?;
 
-        // Fetch all active key secrets for this context
-        let secrets_bundle = client.fetch_did_secrets_bundle(id).await?;
-
-        Some(ProvisionedDid {
-            id: did_id.clone(),
-            did_document,
-            log_entry,
-            secrets: secrets_bundle.secrets,
-        })
-    } else {
-        None
+            // The only write: the recipient's own key, provisional and marked
+            // as a hand-off. A failure here writes nothing; a crash after it
+            // leaves an entry that lapses at `expires_at`.
+            eprintln!(
+                "Enrolling the recipient's request key {admin_did} as a provisional admin of \
+                 context '{id}'..."
+            );
+            client
+                .create_acl(recipient_admin_acl_request(
+                    &admin_did,
+                    id,
+                    admin_label,
+                    expires_at,
+                ))
+                .await
+                .map_err(|e| recipient_enrol_error(bin, id, &admin_did, e))?;
+            (sealed, admin_did, true)
+        }
+        Some(AdminCredential::Exported(credential, admin_did)) => {
+            // An exported key: ensure an ACL entry exists for its admin DID.
+            let mut created = false;
+            if client.get_acl(&admin_did).await.is_err() {
+                eprintln!("Creating ACL entry for {admin_did}...");
+                client
+                    .create_acl(new_admin_acl_request(&admin_did, id, admin_label))
+                    .await?;
+                created = true;
+            }
+            let bundle = ContextProvisionBundle {
+                context_id: id.to_string(),
+                context_name: ctx.name.clone(),
+                vta_url: config.public_url().map(str::to_string),
+                vta_did: config.vta_did().map(str::to_string),
+                credential,
+                admin_did: admin_did.clone(),
+                did: provisioned_did,
+            };
+            let sealed =
+                crate::sealed_producer::seal_context_provision_bundle(bundle, &recipient).await?;
+            (sealed, admin_did, created)
+        }
+        Some(AdminCredential::Minted(credential, admin_did)) => {
+            let bundle = ContextProvisionBundle {
+                context_id: id.to_string(),
+                context_name: ctx.name.clone(),
+                vta_url: config.public_url().map(str::to_string),
+                vta_did: config.vta_did().map(str::to_string),
+                credential,
+                admin_did: admin_did.clone(),
+                did: provisioned_did,
+            };
+            let sealed =
+                crate::sealed_producer::seal_context_provision_bundle(bundle, &recipient).await?;
+            // The new-key path's only write. If it fails, nothing was written
+            // and the key, held only in this process, is dropped.
+            eprintln!("Registering {admin_did} as an admin of context '{id}'...");
+            client
+                .create_acl(new_admin_acl_request(&admin_did, id, admin_label))
+                .await?;
+            (sealed, admin_did, true)
+        }
     };
 
-    // 6. Build the provision bundle and seal it to the recipient. Sealing is
-    //    local; from here on the minted secret exists only as ciphertext.
-    let bundle = ContextProvisionBundle {
-        context_id: id.to_string(),
-        context_name: ctx.name.clone(),
-        vta_url: config.public_url().map(str::to_string),
-        vta_did: config.vta_did().map(str::to_string),
-        credential: admin_credential,
-        admin_did: admin_did.clone(),
-        did: provisioned_did,
-    };
-    let sealed = crate::sealed_producer::seal_context_provision_bundle(bundle, &recipient).await?;
-
-    // 7. A minted key: register its public `did:key` as an admin of this
-    //    context. This is the new-key path's only write, and it comes after
-    //    every read and the seal, so a failure up to here leaves nothing at
-    //    the VTA (R2.1). If it fails, nothing was written and the key, held
-    //    only in this process, is dropped.
-    if minted {
-        eprintln!("Registering {admin_did} as an admin of context '{id}'...");
-        client
-            .create_acl(new_admin_acl_request(&admin_did, id, admin_label))
-            .await?;
-    }
-
-    // 8. Hand the sealed bundle out. Should that fail, the entry just written
-    //    names a key nobody holds any more, so take it back out.
+    // 7. Hand the sealed bundle out. Should that fail, an entry just written
+    //    is for a grant nobody can take up, so take it back out.
     if let Err(e) = crate::sealed_producer::emit_sealed_context_provision(&sealed, &recipient, None)
     {
-        if minted {
-            undo_minted_admin_entry(client, &admin_did).await;
+        if created {
+            undo_unissued_admin_entry(client, &admin_did).await;
         }
         return Err(e);
+    }
+    if sealed.provisional_until.is_some() {
+        print_take_up_instructions(&admin_did, &sealed.sealed.digest);
+    }
+
+    // 8. Earlier reprovisions' entries, now that the new one is handed out.
+    //    Only when this run created an entry: reusing an existing admin key
+    //    replaces nobody.
+    let previous: Vec<_> = previous
+        .into_iter()
+        .filter(|(did, _)| *did != admin_did)
+        .collect();
+    match decision {
+        PreviousDecision::Revoke if created => revoke_previous(client, bin, id, &previous).await,
+        _ => print_kept_previous(bin, id, &previous),
     }
     Ok(())
 }
 
-/// Remove the admin entry a reprovision registered for a key it minted, after
-/// the bundle carrying that key could not be emitted. If the removal fails
-/// too, print the command that does it: the entry authorizes a key whose
-/// secret is gone, so it is inert, but it should not stay.
-async fn undo_minted_admin_entry(client: &VtaClient, admin_did: &str) {
+/// What the recipient runs to take a grant up, and the check the operator
+/// owes the enrolment (VTI-CLT-015).
+fn print_take_up_instructions(admin_did: &str, digest: &str) {
+    eprintln!();
+    eprintln!("The recipient takes the grant up, before it lapses, with:");
+    eprintln!(
+        "  pnm bootstrap open --bundle <file> --expect-digest {digest} --out <credential.json>"
+    );
+    eprintln!(
+        "which signs in with their request key, rolls the entry over to a long-term key \
+         minted there, and writes that credential."
+    );
+    eprintln!();
+    eprintln!(
+        "Confirm {admin_did} with the recipient over a channel other than the one that \
+         carried their request (VTI-CLT-015): it is now enrolled as an administrator."
+    );
+}
+
+/// The refusal of the recipient's enrolment, with the fix where there is one.
+fn recipient_enrol_error(
+    bin: &str,
+    context_id: &str,
+    did: &str,
+    e: vta_sdk::error::VtaError,
+) -> Box<dyn std::error::Error> {
+    match e {
+        vta_sdk::error::VtaError::Conflict(_) => format!(
+            "the recipient's request key {did} already has an ACL entry, so it was not enrolled \
+             again and nothing was written. A bootstrap request key is single-use: ask the \
+             recipient for a fresh bootstrap request, or, to reuse this one, remove its \
+             entry first:\n\n  {bin} acl delete {did}\n  \
+             {bin} contexts reprovision --id {context_id} --recipient <request.json>"
+        )
+        .into(),
+        other => other.into(),
+    }
+}
+
+/// Revoke the admin entries of earlier reprovisions. Each is reported; one
+/// that cannot be revoked is named with the command that does it.
+async fn revoke_previous(
+    client: &VtaClient,
+    bin: &str,
+    context_id: &str,
+    previous: &[(String, Option<String>)],
+) {
+    let reason = format!("superseded by a reprovision of context '{context_id}'");
+    for (did, _) in previous {
+        match client.delete_acl_with_reason(did, Some(&reason)).await {
+            Ok(()) => eprintln!("Revoked the earlier admin entry for {did}."),
+            Err(e) => eprintln!(
+                "Could not revoke the earlier admin entry for {did} ({e}). Revoke it with:\n  \
+                 {bin} acl delete {did}"
+            ),
+        }
+    }
+}
+
+/// The #3198 picker: the context's existing admin credential keys, or a new
+/// key minted here.
+async fn pick_admin_credential(
+    client: &VtaClient,
+    id: &str,
+    vta_did: &str,
+    vta_url: Option<&str>,
+) -> Result<AdminCredential, Box<dyn std::error::Error>> {
+    // Offer only keys that already are this context's admin credentials; a
+    // DID's keys and keys made for anything else are never offered.
+    let keys = client.list_all_keys(Some("active"), Some(id)).await?;
+    let admin_dids = match client.list_acl(Some(id)).await {
+        Ok(acl) => context_admin_dids(&acl.entries, id),
+        Err(e) => {
+            // Without the ACL no key can be shown to be an admin credential,
+            // so none is offered.
+            eprintln!("Could not read the ACL of context '{id}' ({e}).");
+            std::collections::HashSet::new()
+        }
+    };
+    let candidates = admin_credential_candidates(&keys, &admin_dids);
+
+    let selected = if candidates.is_empty() {
+        eprintln!("No existing admin credential key in context '{id}'; creating a new admin key.");
+        None
+    } else {
+        eprintln!();
+        eprintln!("Select an admin credential key for context '{id}':");
+        eprintln!();
+        for (i, key) in candidates.iter().enumerate() {
+            let label = key
+                .label
+                .as_deref()
+                .map(|l| format!(" ({l})"))
+                .unwrap_or_default();
+            eprintln!("  [{}] {}{}", i + 1, key.key_id, label);
+        }
+        let new_option = candidates.len() + 1;
+        eprintln!("  [{}] Create a new admin key", new_option);
+        eprintln!();
+        eprint!("Choice [{}]: ", new_option);
+        io::stderr().flush()?;
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        let input = input.trim();
+
+        // Default to creating a new key if empty
+        let choice: usize = if input.is_empty() {
+            new_option
+        } else {
+            input
+                .parse()
+                .map_err(|_| format!("Invalid choice: {input}"))?
+        };
+        if choice == new_option {
+            None
+        } else if choice >= 1 && choice <= candidates.len() {
+            Some(candidates[choice - 1])
+        } else {
+            return Err(format!("Invalid choice: {choice}").into());
+        }
+    };
+
+    Ok(match selected {
+        Some(selected) => {
+            eprintln!("Using key '{}'...", selected.key_id);
+            // Named with its owner: a listed key may be another owner's (VTI-B084).
+            let (credential, did) = credential_from_key(
+                client,
+                vta_sdk::keys::KeyRef::with_owner(&selected.key_id, selected.owner.as_deref()),
+                vta_did,
+                vta_url,
+            )
+            .await?;
+            AdminCredential::Exported(credential, did)
+        }
+        None => {
+            eprintln!("Minting a new admin key locally...");
+            let (credential, did) =
+                crate::local_keygen::generate_admin_did_key(vta_did, vta_url.map(str::to_string));
+            AdminCredential::Minted(credential, did)
+        }
+    })
+}
+
+/// Remove the admin entry a reprovision registered, after the bundle that
+/// takes it up could not be emitted. If the removal fails too, print the
+/// command that does it: nobody can take the entry up, but it should not
+/// stay.
+async fn undo_unissued_admin_entry(client: &VtaClient, admin_did: &str) {
     match client.delete_acl(admin_did).await {
         Ok(_) => eprintln!("Removed the admin entry for {admin_did}; nothing was left behind."),
         Err(e) => eprintln!(
-            "The admin entry for {admin_did} could not be removed ({e}). Its key was never \
-             handed out, so nobody can use it. Remove it with:\n\n  {} acl delete {admin_did}",
+            "The admin entry for {admin_did} could not be removed ({e}). Its bundle was never \
+             handed out. Remove it with:\n\n  {} acl delete {admin_did}",
             crate::render::bin_name()
         ),
     }
@@ -1172,6 +1683,10 @@ async fn undo_minted_admin_entry(client: &VtaClient, admin_did: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        PreviousAdmins, PreviousDecision, REPROVISION_ADMIN_LABEL, ReprovisionAdmin,
+        ReprovisionOptions, is_reprovision_admin, recipient_admin_acl_request, reprovision_label,
+    };
     use super::{
         admin_credential_candidates, context_admin_dids, create_request_for_path, deletion_outcome,
         is_foreign_did_key, new_admin_acl_request, refuse_foreign_did_admin_key,
@@ -1195,6 +1710,7 @@ mod tests {
             seed_id: None,
             exportable: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         };
@@ -1320,8 +1836,135 @@ mod tests {
         );
         assert!(!sent.contains(&credential.private_key_multibase));
 
-        let named = new_admin_acl_request(&did, "app", Some("ops".into()));
-        assert_eq!(named.label.as_deref(), Some("ops"));
+        // `--admin-label` adds to the reprovision label, never replaces it,
+        // so a later reprovision still finds the entry.
+        let named = new_admin_acl_request(&did, "app", Some("ops"));
+        assert_eq!(named.label.as_deref(), Some("admin-reprovision: ops"));
+    }
+
+    /// VTI-CLT-014, VTI-ACL-054: the recipient's own key is enrolled
+    /// provisionally, in exactly this context, marked as a hand-off.
+    #[test]
+    fn vti_clt_014_the_recipient_key_entry_is_provisional_and_a_handoff() {
+        let req = recipient_admin_acl_request("did:key:z6MkR", "app", None, 1_000);
+        assert_eq!(req.role, "admin");
+        assert_eq!(req.allowed_contexts, vec!["app".to_string()]);
+        assert_eq!(req.expires_at, Some(1_000));
+        assert_eq!(req.label.as_deref(), Some(REPROVISION_ADMIN_LABEL));
+        assert!(req.handoff, "the entry must be marked as a hand-off");
+    }
+
+    #[test]
+    fn reprovision_label_always_keeps_the_marker() {
+        assert_eq!(reprovision_label(None), "admin-reprovision");
+        assert_eq!(reprovision_label(Some("  ")), "admin-reprovision");
+        assert_eq!(
+            reprovision_label(Some("admin-reprovision")),
+            "admin-reprovision"
+        );
+        assert_eq!(reprovision_label(Some("bob")), "admin-reprovision: bob");
+    }
+
+    /// Only an admin acting in exactly this context, labelled by a
+    /// reprovision, is an earlier reprovision's entry: never a wider admin
+    /// (an empty context list is everywhere for an admin), another context's,
+    /// a non-admin, or an unrelated label.
+    #[test]
+    fn previous_reprovision_entries_are_admins_of_this_context_only() {
+        use vta_sdk::acl::ActScope;
+        let here = ActScope::Contexts(vec!["app".into()]);
+        let l = Some("admin-reprovision");
+        assert!(is_reprovision_admin(true, &here, l, "app"));
+        assert!(is_reprovision_admin(
+            true,
+            &here,
+            Some("admin-reprovision: bob"),
+            "app"
+        ));
+        assert!(!is_reprovision_admin(false, &here, l, "app"));
+        assert!(!is_reprovision_admin(true, &ActScope::All, l, "app"));
+        assert!(!is_reprovision_admin(
+            true,
+            &ActScope::Contexts(vec!["app".into(), "other".into()]),
+            l,
+            "app"
+        ));
+        assert!(!is_reprovision_admin(true, &here, l, "other"));
+        assert!(!is_reprovision_admin(
+            true,
+            &here,
+            Some("admin-reprovisioned"),
+            "app"
+        ));
+        assert!(!is_reprovision_admin(true, &here, Some("ops"), "app"));
+        assert!(!is_reprovision_admin(true, &here, None, "app"));
+    }
+
+    /// Revoking is irreversible: with no terminal and no flag the earlier
+    /// entries are kept; a terminal is asked; a flag decides.
+    #[test]
+    fn previous_entries_are_kept_without_a_terminal_or_a_flag() {
+        assert_eq!(
+            PreviousAdmins::AskOrKeep.decide(false),
+            PreviousDecision::Keep
+        );
+        assert_eq!(
+            PreviousAdmins::AskOrKeep.decide(true),
+            PreviousDecision::Ask
+        );
+        assert_eq!(
+            PreviousAdmins::Revoke.decide(false),
+            PreviousDecision::Revoke
+        );
+        assert_eq!(PreviousAdmins::Keep.decide(true), PreviousDecision::Keep);
+    }
+
+    #[test]
+    fn reprovision_flags_default_to_auto() {
+        let f = |grant, key: Option<&str>, mint, exp: Option<&str>, rev, keep| {
+            ReprovisionOptions::from_flags(grant, key.map(String::from), mint, None, exp, rev, keep)
+        };
+        let o = f(false, None, false, None, false, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::Auto);
+        assert_eq!(o.previous, PreviousAdmins::AskOrKeep);
+        let o = f(true, None, false, Some("1h"), false, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::RecipientKey);
+        assert!(o.admin_expires_at.is_some());
+        let o = f(false, Some(""), false, None, true, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::ExistingKey(None));
+        assert_eq!(o.previous, PreviousAdmins::Revoke);
+        let o = f(false, Some("k1"), false, None, false, true).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::ExistingKey(Some("k1".into())));
+        let o = f(false, None, true, None, false, false).unwrap();
+        assert_eq!(o.admin, ReprovisionAdmin::MintLocally);
+        assert!(f(false, None, true, Some("1h"), false, false).is_err());
+        assert!(f(true, None, true, None, false, false).is_err());
+        assert!(f(true, Some("k"), false, None, false, false).is_err());
+        assert!(f(false, None, false, None, true, true).is_err());
+    }
+
+    /// The grant goes only to a request that declared it can take one up; the
+    /// rest get a minted key, and `--grant` refuses them.
+    #[test]
+    fn auto_sends_the_grant_only_to_a_declared_request() {
+        let r = |a: ReprovisionAdmin, d| a.resolve_for(d, "pnm");
+        assert_eq!(
+            r(ReprovisionAdmin::Auto, true).unwrap(),
+            ReprovisionAdmin::RecipientKey
+        );
+        assert_eq!(
+            r(ReprovisionAdmin::Auto, false).unwrap(),
+            ReprovisionAdmin::MintLocally
+        );
+        assert_eq!(
+            r(ReprovisionAdmin::RecipientKey, true).unwrap(),
+            ReprovisionAdmin::RecipientKey
+        );
+        assert!(r(ReprovisionAdmin::RecipientKey, false).is_err());
+        assert_eq!(
+            r(ReprovisionAdmin::MintLocally, true).unwrap(),
+            ReprovisionAdmin::MintLocally
+        );
     }
 
     /// The credential handed to the recipient signs as the `did:key` the ACL
