@@ -830,38 +830,62 @@ enum ContextCommands {
         #[arg(long = "yes", short = 'y', alias = "force", short_alias = 'f')]
         yes: bool,
     },
-    /// Export an existing context — its admin credential + all DID
-    /// keys (signing + KA + any pre-rotation) + DID document + log —
-    /// as a sealed ContextProvision bundle for a new/backup admin to
-    /// import.
+    /// Hand an existing context to a new or backup admin — the context's
+    /// DID keys (signing + KA + any pre-rotation), DID document and log,
+    /// and an admin identity — as a sealed bundle.
     ///
     /// Reads the local keystore directly — no running VTA or network
     /// required. Mirrors `pnm contexts reprovision` but works in
     /// cold-start / air-gapped environments where PNM cannot reach the
     /// VTA.
     ///
-    /// The bundle always contains every key tied to the context's DID
-    /// document (operational keys are auto-included). `--admin-key`
-    /// separately names the existing Ed25519 seed that becomes the
-    /// **admin credential** — the `did:key` the mediator operator uses
-    /// to authenticate back to the VTA for ACL-gated operations.
-    /// When omitted, a fresh admin key is minted by this command, outside
-    /// the keystore, and only its `did:key` is granted admin access to the
-    /// context; its private key leaves only inside the sealed bundle.
+    /// When the recipient's request declares it can take up an admin grant
+    /// (`pnm bootstrap request` does), their own request key becomes the
+    /// admin: its `did:key` gets a provisional admin entry for this context
+    /// (24h, or `--admin-expires`) marked as a hand-off, and the bundle
+    /// carries no admin private key (VTI-CLT-001/002). The recipient takes it
+    /// up with `pnm bootstrap open --out` once the VTA is running, which
+    /// rolls the entry over to a long-term key minted on their side
+    /// (VTI-CLT-017). A request without the declaration (an older pnm,
+    /// mediator setup, a trust registry) gets an admin key minted here and
+    /// sealed into the bundle, and the command says so. `--grant` requires
+    /// the grant; `--mint-admin-key` always mints; `--admin-key <id>` exports
+    /// an existing keystore key.
+    /// Earlier reprovisions' admin entries for this context can be revoked
+    /// once the bundle is out (`--revoke-previous`; asked on a terminal).
     Reprovision {
         /// Context ID to export.
         #[arg(long)]
         id: String,
-        /// Existing Ed25519 key whose seed backs the exported admin
-        /// credential. When omitted, a fresh admin key is minted outside
-        /// the keystore. Kept as `--key` for backward compatibility.
-        #[arg(long = "admin-key", alias = "key")]
+        /// Require the no-key grant: refuse a request that does not declare
+        /// it can take one up, rather than minting a key for it.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        grant: bool,
+        /// Existing Ed25519 key whose seed backs an exported admin
+        /// credential, instead of the recipient's own key. Kept as `--key`
+        /// for backward compatibility.
+        #[arg(long = "admin-key", alias = "key", conflicts_with = "mint_admin_key")]
         admin_key: Option<String>,
-        /// Label of the admin ACL entry written for the freshly-minted
-        /// admin key when `--admin-key` is omitted. Defaults to
-        /// `"admin-reprovision"`.
+        /// Mint a fresh admin key outside the keystore and seal its secret
+        /// into the bundle, even for a recipient that could take up a grant.
+        #[arg(long)]
+        mint_admin_key: bool,
+        /// Added to the `admin-reprovision` label of the admin ACL entry
+        /// this creates (`admin-reprovision: <label>`).
         #[arg(long)]
         admin_label: Option<String>,
+        /// How long the recipient's provisional entry lasts unless they take
+        /// it up (default 24h). Only for the grant.
+        #[arg(long, conflicts_with_all = ["admin_key", "mint_admin_key"])]
+        admin_expires: Option<String>,
+        /// Revoke earlier reprovisions' admin entries for this context once
+        /// the bundle is out, without asking.
+        #[arg(long, conflicts_with = "keep_previous")]
+        revoke_previous: bool,
+        /// Keep earlier reprovisions' admin entries, without asking (the
+        /// default with no terminal).
+        #[arg(long)]
+        keep_previous: bool,
         /// Path to the consumer's BootstrapRequest JSON (v1). Mutually
         /// exclusive with `--recipient-did` / `--recipient-nonce`.
         #[arg(long, conflicts_with_all = ["recipient_did", "recipient_nonce"])]
@@ -2185,24 +2209,45 @@ async fn main() {
                 }
                 ContextCommands::Reprovision {
                     id,
+                    grant,
                     admin_key,
+                    mint_admin_key,
                     admin_label,
+                    admin_expires,
+                    revoke_previous,
+                    keep_previous,
                     recipient,
                     recipient_did,
                     recipient_nonce,
                     out,
                 } => {
-                    bootstrap_cli::run_context_reprovision(
-                        cli.config,
-                        id,
-                        admin_key,
-                        admin_label,
-                        recipient,
-                        recipient_did,
-                        recipient_nonce,
-                        out,
-                    )
-                    .await
+                    let prepared =
+                        vta_cli_common::commands::contexts::ReprovisionOptions::from_flags(
+                            grant,
+                            admin_key,
+                            mint_admin_key,
+                            admin_label,
+                            admin_expires.as_deref(),
+                            revoke_previous,
+                            keep_previous,
+                        )
+                        .and_then(|opts| {
+                            vta_cli_common::sealed_producer::resolve_recipient(
+                                recipient.as_deref(),
+                                recipient_did.as_deref(),
+                                recipient_nonce.as_deref(),
+                            )
+                            .map(|r| (opts, r))
+                        });
+                    match prepared {
+                        Ok((opts, recipient)) => {
+                            bootstrap_cli::run_context_reprovision(
+                                cli.config, id, opts, recipient, out,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
             };
             if let Err(e) = result {

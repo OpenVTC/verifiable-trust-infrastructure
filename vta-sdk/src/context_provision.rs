@@ -35,6 +35,96 @@ pub struct ContextProvisionBundle {
     pub did: Option<ProvisionedDid>,
 }
 
+/// A hand-over of an existing context whose administrator is the
+/// **recipient's own key**: the bundle carries no admin private key.
+///
+/// Produced by `pnm contexts reprovision` / `vta contexts reprovision` by
+/// default. The recipient's bootstrap request already names an Ed25519
+/// `did:key` the recipient minted and holds (`BootstrapRequest::client_did`,
+/// VTI-CLT-001); the producer enrols that DID as an admin of the context
+/// with a short expiry and a one-time hand-off marker (VTI-CLT-014,
+/// VTI-ACL-054), and seals this record to the same key. The private key never
+/// leaves the recipient (VTI-CLT-002). The recipient takes the grant up by
+/// rolling the provisional entry over to a long-term key it mints
+/// (VTI-CLT-017, VTI-CLT-022); if it never does, the entry lapses at
+/// [`Self::expires_at`].
+///
+/// Sealed as [`crate::sealed_transfer::SealedPayloadV1::ContextAdminGrant`],
+/// a variant of its own rather than a change to [`ContextProvisionBundle`],
+/// whose `credential` every existing opener requires.
+///
+/// The admin claim here is informational: the VTA's ACL is the authority, and
+/// the recipient learns whether it holds the grant by authenticating.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ContextAdminGrantBundle {
+    /// Context identifier.
+    pub context_id: String,
+    /// Human-readable context name.
+    pub context_name: String,
+    /// VTA service DID.
+    pub vta_did: String,
+    /// VTA service public URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vta_url: Option<String>,
+    /// The DID enrolled as the context's administrator: the recipient's own
+    /// request `did:key`.
+    pub admin_did: String,
+    /// Unix-epoch seconds at which the provisional entry lapses unless the
+    /// recipient has rolled it over.
+    pub expires_at: u64,
+    /// The label written on the provisional entry. The recipient keeps it on
+    /// the long-term entry it rolls over to, so a later reprovision can find
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// DID material, present when the context has a DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did: Option<ProvisionedDid>,
+}
+
+impl ContextAdminGrantBundle {
+    /// A grant of `context_id` to `admin_did` at `vta_did`, provisional until
+    /// `expires_at`.
+    pub fn new(
+        context_id: impl Into<String>,
+        context_name: impl Into<String>,
+        vta_did: impl Into<String>,
+        admin_did: impl Into<String>,
+        expires_at: u64,
+    ) -> Self {
+        Self {
+            context_id: context_id.into(),
+            context_name: context_name.into(),
+            vta_did: vta_did.into(),
+            vta_url: None,
+            admin_did: admin_did.into(),
+            expires_at,
+            label: None,
+            did: None,
+        }
+    }
+
+    /// Set the VTA's public URL.
+    pub fn with_vta_url(mut self, url: Option<String>) -> Self {
+        self.vta_url = url;
+        self
+    }
+
+    /// Set the label written on the provisional entry.
+    pub fn with_label(mut self, label: Option<String>) -> Self {
+        self.label = label;
+        self
+    }
+
+    /// Attach the context DID's material.
+    pub fn with_did(mut self, did: Option<ProvisionedDid>) -> Self {
+        self.did = did;
+        self
+    }
+}
+
 /// DID material included when a DID is created during context provisioning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvisionedDid {
@@ -56,6 +146,39 @@ mod tests {
 
     fn sample_credential() -> CredentialBundle {
         CredentialBundle::new("did:key:z6Mk123", "z1234567890", "did:key:z6MkVTA")
+    }
+
+    /// The grant round-trips as a sealed payload under its own tag, and has
+    /// no member that could carry an admin private key (VTI-CLT-002).
+    #[cfg(feature = "sealed-transfer")]
+    #[test]
+    fn context_admin_grant_round_trips_and_carries_no_admin_key() {
+        let grant = ContextAdminGrantBundle::new(
+            "my-app",
+            "My Application",
+            "did:webvh:abc:example.com",
+            "did:key:z6MkRecipient",
+            1_900_000_000,
+        )
+        .with_vta_url(Some("https://vta.example.com".into()))
+        .with_label(Some("admin-reprovision".into()));
+        let payload = crate::sealed_transfer::SealedPayloadV1::ContextAdminGrant(Box::new(grant));
+        let json = serde_json::to_value(&payload).unwrap();
+        let inner = &json["context_admin_grant"];
+        assert_eq!(inner["adminDid"], "did:key:z6MkRecipient");
+        assert_eq!(inner["expiresAt"], 1_900_000_000u64);
+        assert!(inner.get("credential").is_none());
+        assert!(!json.to_string().contains("privateKeyMultibase"));
+        let back: crate::sealed_transfer::SealedPayloadV1 = serde_json::from_value(json).unwrap();
+        let crate::sealed_transfer::SealedPayloadV1::ContextAdminGrant(back) = back else {
+            panic!("the same variant");
+        };
+        assert_eq!(back.context_id, "my-app");
+
+        // A member it does not know (say, a smuggled credential) is refused.
+        let mut extra = serde_json::to_value(&*back).unwrap();
+        extra["credential"] = serde_json::json!({"privateKeyMultibase": "z1"});
+        assert!(serde_json::from_value::<ContextAdminGrantBundle>(extra).is_err());
     }
 
     #[test]

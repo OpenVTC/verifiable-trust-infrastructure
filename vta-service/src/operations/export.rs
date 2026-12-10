@@ -23,9 +23,7 @@ use super::keys::ExportChannel;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
-use vta_sdk::context_provision::ContextProvisionBundle;
-#[cfg(feature = "webvh")]
-use vta_sdk::context_provision::ProvisionedDid;
+use vta_sdk::context_provision::{ContextProvisionBundle, ProvisionedDid};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry, select_secret_kid};
 use vta_sdk::keys::KeyStatus;
@@ -359,29 +357,45 @@ pub async fn build_context_provision_bundle_with_credential(
     vta_url: Option<&str>,
     channel: &str,
 ) -> Result<ContextProvisionBundle, AppError> {
-    auth.require_context(&context_id)?;
-    let ctx = require_existing_context(deps, &context_id).await?;
-
-    // Gather DID material when the context has a DID registered.
-    #[cfg(feature = "webvh")]
-    let provisioned_did = match ctx.did.as_deref() {
-        Some(did_id) => {
-            Some(fetch_did_material_offline(deps, auth, did_id, &context_id, channel).await?)
-        }
-        None => None,
-    };
-    #[cfg(not(feature = "webvh"))]
-    let provisioned_did = None;
+    let (context_name, provisioned_did) =
+        gather_context_did_material(deps, auth, &context_id, channel).await?;
 
     Ok(ContextProvisionBundle {
         context_id,
-        context_name: ctx.name,
+        context_name,
         vta_url: vta_url.map(String::from),
         vta_did: Some(vta_did.to_string()),
         credential,
         admin_did,
         did: provisioned_did,
     })
+}
+
+/// A context's name and, when it has a DID registered, that DID's material
+/// (document, log entry, active-key secrets): what a context reprovision
+/// hands over besides its admin identity. Requires access to the context.
+pub async fn gather_context_did_material(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+    channel: &str,
+) -> Result<(String, Option<ProvisionedDid>), AppError> {
+    auth.require_context(context_id)?;
+    let ctx = require_existing_context(deps, context_id).await?;
+
+    #[cfg(feature = "webvh")]
+    let provisioned_did = match ctx.did.as_deref() {
+        Some(did_id) => {
+            Some(fetch_did_material_offline(deps, auth, did_id, context_id, channel).await?)
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "webvh"))]
+    let provisioned_did = {
+        let _ = channel;
+        None
+    };
+    Ok((ctx.name, provisioned_did))
 }
 
 /// Load the DID document + log entry + all active-key secrets for a

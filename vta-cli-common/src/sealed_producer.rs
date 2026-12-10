@@ -39,10 +39,22 @@ use vta_sdk::sealed_transfer::{
 /// `pnm bootstrap request --out <file>`) or [`Self::from_inline`] (fallback:
 /// consumer pasted did:key / nonce over chat, no file transfer available).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SealedRecipient {
     pub recipient: Recipient,
     pub bundle_id: [u8; 16],
     pub label: Option<String>,
+    /// The recipient's own Ed25519 `did:key`, the request's `client_did`: a
+    /// key the recipient minted and holds (VTI-CLT-001). The bundle is sealed
+    /// to it (or, for a version 2 request, to the X-Wing key it signed), and
+    /// a context reprovision can enrol it as the context's administrator,
+    /// so no admin private key has to travel.
+    pub client_did: String,
+    /// Whether the request declared, under its own key's signature, that
+    /// its consumer can take up a `context_admin_grant`
+    /// (`BootstrapRequest::accepts`). Only then does a reprovision send the
+    /// grant by default; an inline recipient never declares.
+    pub accepts_admin_grant: bool,
 }
 
 impl SealedRecipient {
@@ -65,10 +77,19 @@ impl SealedRecipient {
         let recipient = request
             .recipient()
             .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
+        // A declaration is read only once its signature verifies; one that
+        // does not is a changed request, refused rather than ignored.
+        let accepts = request
+            .accepts()
+            .map_err(|e| format!("BootstrapRequest accepts: {e}"))?;
         Ok(Self {
             recipient,
             bundle_id: request.decode_nonce()?,
             label: request.label,
+            client_did: request.client_did,
+            accepts_admin_grant: accepts
+                .iter()
+                .any(|a| a == vta_sdk::sealed_transfer::ACCEPTS_CONTEXT_ADMIN_GRANT),
         })
     }
 
@@ -97,6 +118,8 @@ impl SealedRecipient {
             recipient: Recipient::X25519(pubkey),
             bundle_id,
             label: None,
+            client_did: affinidi_crypto::did_key::ed25519_pub_to_did_key(&ed_pub),
+            accepts_admin_grant: false,
         })
     }
 }
@@ -279,6 +302,10 @@ pub struct SealedContextProvision {
     pub admin_did: String,
     /// The context's DID, when the bundle carries its material.
     pub did: Option<String>,
+    /// When the admin is the recipient's own key
+    /// ([`seal_context_admin_grant`]): the provisional entry's expiry, Unix
+    /// seconds. `None` when the bundle carries the admin credential itself.
+    pub provisional_until: Option<u64>,
 }
 
 /// Seal a context provision bundle to `recipient` without emitting it.
@@ -301,6 +328,31 @@ pub async fn seal_context_provision_bundle(
         context_name,
         admin_did,
         did,
+        provisional_until: None,
+    })
+}
+
+/// Seal a [`vta_sdk::context_provision::ContextAdminGrantBundle`] — a context
+/// handed to the recipient's own key, with no admin private key in it — to
+/// `recipient`, without emitting it.
+pub async fn seal_context_admin_grant(
+    bundle: vta_sdk::context_provision::ContextAdminGrantBundle,
+    recipient: &SealedRecipient,
+) -> Result<SealedContextProvision, Box<dyn std::error::Error>> {
+    let context_id = bundle.context_id.clone();
+    let context_name = bundle.context_name.clone();
+    let admin_did = bundle.admin_did.clone();
+    let did = bundle.did.as_ref().map(|d| d.id.clone());
+    let provisional_until = Some(bundle.expires_at);
+    let payload = SealedPayloadV1::ContextAdminGrant(Box::new(bundle));
+    let sealed = seal_for_recipient(recipient, &payload).await?;
+    Ok(SealedContextProvision {
+        sealed,
+        context_id,
+        context_name,
+        admin_did,
+        did,
+        provisional_until,
     })
 }
 
@@ -321,6 +373,13 @@ pub fn emit_sealed_context_provision(
         sealed.context_id, sealed.context_name
     );
     eprintln!("  Admin DID: {}", sealed.admin_did);
+    if let Some(until) = sealed.provisional_until {
+        eprintln!("             the recipient's own request key; this bundle carries no admin");
+        eprintln!(
+            "             private key. Provisional until {} unless the recipient takes it up.",
+            crate::duration::format_local_time(until)
+        );
+    }
     if let Some(ref d) = sealed.did {
         eprintln!("  DID:       {d}");
     }
@@ -458,6 +517,8 @@ mod tests {
             recipient: Recipient::X25519(recip_pk),
             bundle_id,
             label: Some("test".into()),
+            client_did: affinidi_crypto::did_key::ed25519_pub_to_did_key(&recip_ed_pub),
+            accepts_admin_grant: false,
         };
 
         // Producer seals.

@@ -1848,6 +1848,19 @@ impl VtaClient {
         }
     }
 
+    /// The DID whose key proves this client's documents: the sender over
+    /// DIDComm or TSP ([`Self::caller_did`]), and over REST the identity the
+    /// client was given ([`Self::with_identity`]), which signs every document
+    /// it sends. `None` for a REST client with no identity.
+    ///
+    /// For a caller that must leave its own ACL entry alone — a command
+    /// that revokes other entries in a context, say — and so needs to know
+    /// which entry is its own on every transport.
+    pub fn signer_did(&self) -> Option<&str> {
+        self.caller_did()
+            .or_else(|| self.identity.as_deref().map(|i| i.client_did.as_str()))
+    }
+
     /// The **DIDComm leg dispatches a Trust Task**
     /// (binding envelope, `tt_uri`) instead of a raw protocol message, while the
     /// **REST leg keeps using the dedicated route** built by `build_rest`.

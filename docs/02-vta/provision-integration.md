@@ -540,15 +540,17 @@ wizard surfaces this as an interactive picker after the ACL grant.
 ### Exporting existing context state (offline admin handoff)
 
 A second offline scenario: the operator has an
-**already-provisioned** context and wants to hand its admin identity
-plus DID material to a new or backup admin host. Same sealed-transfer
-envelope, different payload shape — `SealedPayloadV1::ContextProvision`
-or `SealedPayloadV1::DidSecrets` instead of `TemplateBootstrap`.
+**already-provisioned** context and wants to hand it — its DID material
+and an admin identity — to a new or backup admin host. Same
+sealed-transfer envelope, different payload shape —
+`SealedPayloadV1::ContextAdminGrant` (for a recipient that can take it up),
+`SealedPayloadV1::ContextProvision` or `SealedPayloadV1::DidSecrets`
+instead of `TemplateBootstrap`.
 
 ```bash
-# Export a context's admin credential + all DID keys + DID document +
-# log. Consumer imports the bundle and is set up as admin of that
-# context. The DID's operational keys (signing, KA, pre-rotation) are
+# Hand a context to a new admin: all DID keys + DID document + log,
+# and the recipient's own request key enrolled as the context's admin.
+# The DID's operational keys (signing, KA, pre-rotation) are
 # auto-included — the operator doesn't name them.
 vta context reprovision \
     --id        mediator-prod \
@@ -563,40 +565,121 @@ vta keys bundle \
     --out       mediator-prod-keys.armor
 ```
 
-The consumer generates their bootstrap request with `vta bootstrap
-request` (v1 shape — any recipient keypair, not the VP-framed one
-the `provision-*` flow uses), hands the JSON to the VTA-host
-operator, and decrypts the returned armored bundle with `vta
-bootstrap open`.
+The consumer generates their bootstrap request with `pnm bootstrap
+request` (or `vta bootstrap request`; v1 or v2 shape — any recipient
+keypair, not the VP-framed one the `provision-*` flow uses), hands the
+JSON to the VTA-host operator, and opens the returned armored bundle
+with `pnm bootstrap open`.
 
 Same flags work with `pnm contexts reprovision` / `pnm keys bundle`
-on an admin workstation that can reach the VTA over REST — the wire
-shapes and sealing logic are shared via `vta-cli-common`.
+on an admin workstation that can reach the VTA — the wire shapes and
+sealing logic are shared via `vta-cli-common`.
 
-`vta context reprovision`'s `--admin-key` is optional. When omitted
-(recommended default), the command mints a fresh Ed25519 key itself,
-outside the VTA's keystore, as `pnm contexts provision` does
-(VTI-CLT-001): the VTA keeps no key record for it and never exports
-it (VTI-CLT-002). Only the public `did:key` is registered, as an admin
-ACL row acting in that context alone (label `admin-reprovision` unless
-`--admin-label` says otherwise), and the private key leaves the command
-only inside the sealed `CredentialBundle`. The bundle is sealed before
-the ACL row is written, so a failure before then writes nothing; if the
-bundle then cannot be emitted, the row is removed again. Because such a
-key has no record at the VTA, a later reprovision cannot offer it for
-reuse: it mints another.
-Pass `--admin-key <existing-key-id>` only when reusing a specific
-already-stored identity — rotation, backup recovery, or a deliberate
-multi-admin setup. That key's private half is held by the VTA and is
-exported into the bundle (`keys/export-secret`), so it remains in the
-VTA's custody. The DID's operational keys (signing, KA, any
-pre-rotation) are always included regardless — and are never the admin
-credential: `--admin-key` naming a verification method of a DID is
-refused, since one key does not serve as both a DID's key and an
-administrator's identity (VTI-KEY-021). `pnm contexts reprovision`
-without `--admin-key` offers only the context's existing admin
-credential keys (keys whose `did:key` already holds an admin entry for
-that context alone), and creates a new one when there are none.
+#### Where the admin identity comes from
+
+A client mints its own key and its private key never leaves it
+(VTI-CLT-001, VTI-CLT-002). A reprovision therefore offers three
+sources, most secure first:
+
+| Flag | Admin identity | Private key in the bundle | ACL entry |
+|---|---|---|---|
+| `--grant` | the recipient's own request key (`client_did`) | **none** | provisional (24 h, `--admin-expires`), hand-off |
+| `--mint-admin-key` | a key minted by the reprovisioning command, outside the keystore | yes, sealed | permanent |
+| `--admin-key <id>` | an existing VTA-held key (`pnm`: no id = pick from the context's admin credential keys) | yes, exported (`keys/export-secret`) | permanent (written if absent) |
+
+**The default picks by what the recipient can take up.** A bootstrap
+request may declare, signed by its own key, the payload kinds its
+consumer can take up (`accepts`, with `accepts_proof` over the domain
+tag, the key, the nonce and the list). `pnm bootstrap request` declares
+`context_admin_grant`. With the declaration the default is the grant;
+without it — an older pnm, an inline `--recipient-did`, mediator setup,
+a trust registry, anything that installs a credential file — the
+default is `--mint-admin-key`, and the command says so. `--grant`
+refuses a request without the declaration, with the fix. The signature
+means a relay cannot add a declaration; a relay that strips one only
+moves the recipient back to the minted bundle it can install.
+`pnm bootstrap request --no-admin-grant` leaves the declaration out, for
+a producer too old to read it (such a producer refuses the request as
+`unknown field accepts`).
+
+**The grant: the recipient's own key.** The bootstrap request already
+names an Ed25519 `did:key` the recipient minted and holds — the key
+the bundle is sealed to (a v2 request's X-Wing key is signed by it). The
+reprovision enrols that `did:key` as an admin acting in the context
+alone, with a short expiry (VTI-CLT-012, VTI-CLT-014) and a hand-off
+marker (VTI-ACL-054), and seals a `ContextAdminGrant`: the context,
+the VTA's DID and URL, the enrolled DID, the entry's expiry and label,
+and the DID material — no admin private key. The recipient takes it up
+with:
+
+```bash
+pnm bootstrap open --bundle mediator-prod-handoff.armor \
+    --expect-digest <sha256-hex> --out admin-credential.json
+```
+
+which checks that the grant names this request's own key, stages a
+fresh long-term `did:key` in `--out`, signs in as the request key, and
+rolls the provisional entry over to the long-term key (`acl/grant` with
+the hand-off rollover, VTI-CLT-017, VTI-ACL-055 – 057). The successor
+acts in the same context, keeps the label, and is bounded by the
+granter's authority and expiry rather than the provisional entry's —
+the reason this is a rollover, not `acl/swap-key`, which keeps an
+expiry exactly (VTI-CLT-029). `pnm` then confirms by signing in as the
+long-term key and deletes the request seed (VTI-CLT-034). An
+interrupted take-up is resumed by running the same command again
+before the entry lapses (VTI-CLT-035). A provisional entry that is never
+taken up — an undelivered bundle, or a crash between the ACL write and
+the bundle write — lapses by itself.
+
+The take-up needs the VTA running and reachable at its public URL.
+Confirm the recipient's `did:key` with them over a channel other than
+the one that carried the request (VTI-CLT-015): enrolment is what it
+authorizes. A request key is single-use: reprovisioning to one that
+already has an entry is refused, with the `acl delete` that frees it.
+
+**`--mint-admin-key`** is what a consumer that can only install a
+credential file gets by default, and forces it for any recipient — for
+one that is set up before the VTA can be reached, say (the *seal last*
+order in [Sealing and unsealing](seal-and-unseal.md)), where a grant
+could not be taken up yet.
+The key is minted in the command, as `pnm contexts provision` does: the
+VTA keeps no key record for it and never exports it; only its public
+`did:key` is registered, and the private key leaves the command only
+inside the sealed `CredentialBundle`. Because such a key has no record
+at the VTA, a later reprovision cannot offer it for reuse.
+
+**`--admin-key <id>`** reuses an already-stored identity — rotation,
+backup recovery, or a deliberate multi-admin setup. That key's private
+half is held by the VTA and exported into the bundle, so it remains in
+the VTA's custody. A verification method of a DID is refused, since
+one key does not serve as both a DID's key and an administrator's
+identity (VTI-KEY-021).
+
+Every path seals before it writes: a failure before the ACL write
+leaves nothing behind, and if the bundle then cannot be emitted, the
+entry is removed again. The DID's operational keys are always included
+and are never the admin credential.
+
+#### Revoking earlier reprovisions
+
+Every entry a reprovision creates is labelled `admin-reprovision`
+(`--admin-label X` gives `admin-reprovision: X`), so a later reprovision
+of the same context can find them — admins acting in exactly that
+context and nowhere else, with that label. Once the new bundle is
+handed out, they can be revoked:
+
+- on a terminal, they are listed and the command asks (default: revoke);
+- `--revoke-previous` revokes them without asking;
+- `--keep-previous`, or no terminal and no flag, keeps them and prints
+  the `acl delete` for each.
+
+Keeping is the non-interactive default because revoking cannot be
+undone: a script reprovisioning a second recipient must not lock out
+the first, and a new default entry is only provisional until its
+recipient takes it up. The caller's own entry, an admin acting in any
+other or any wider scope, and an entry with another label are never
+candidates. Online, nothing is offered when the client's own DID is
+unknown.
 
 ---
 

@@ -42,7 +42,7 @@ pub use hpke::{
     open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal, seal_v2 as hpke_seal_v2,
 };
 pub use nonce::{InMemoryNonceStore, NonceStore};
-pub use request::BootstrapRequest;
+pub use request::{ACCEPTS_CONTEXT_ADMIN_GRANT, BootstrapRequest};
 pub use storage::StorageCredentialPayload;
 pub use template_bootstrap::{
     AdminRotationPayload, DidKeyMaterial, DidKeyMaterialV2, KeyPair, SlotKeyPair,
