@@ -480,6 +480,13 @@ async fn conventions_6_1_applying_activates_every_pending_key_and_spends_the_pla
             "{}: exportable",
             key.role
         );
+        // VTI-KEY-021: a role key is its identity's, never a credential.
+        let purpose = if key.role == "update" {
+            vta_sdk::keys::KeyPurpose::DidUpdate
+        } else {
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod
+        };
+        assert_eq!(record.purpose, Some(purpose), "{}: purpose", key.role);
     }
     assert!(
         h.plans_ks
@@ -592,6 +599,7 @@ async fn conventions_2_1_activation_never_overwrites_an_existing_record() {
         "squatter",
         Some(CONTEXT),
         None,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
     )
     .await
     .unwrap();
