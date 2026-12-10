@@ -325,7 +325,8 @@ impl KeyEngine {
             .map_err(internal)
     }
 
-    /// A `did:key` at a path allocated under `base`, its record stored:
+    /// A `did:key` at a path allocated under `base`, its record stored with
+    /// `purpose` (an administrator's credential, or an identity of its own):
     /// the DID and its private key multibase.
     pub async fn did_key(
         &self,
@@ -334,10 +335,19 @@ impl KeyEngine {
         base: &str,
         context_id: &str,
         label: &str,
+        purpose: crate::KeyPurpose,
     ) -> Result<(String, String), AppError> {
         let seed = self.seed(keys_ks, seed_id).await?;
-        crate::derive_and_store_did_key(&seed, base, context_id, label, keys_ks, Some(seed_id))
-            .await
-            .map_err(internal)
+        crate::derive_and_store_did_key(
+            &seed,
+            base,
+            context_id,
+            label,
+            keys_ks,
+            Some(seed_id),
+            purpose,
+        )
+        .await
+        .map_err(internal)
     }
 }

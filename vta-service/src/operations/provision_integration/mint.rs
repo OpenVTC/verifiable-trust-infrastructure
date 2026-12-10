@@ -53,7 +53,9 @@ async fn mint_did_key_from_template(
     template: &vta_sdk::did_templates::DidTemplate,
     template_ref: &DidTemplateRef,
     label: String,
-    purpose: &str, // logged — "admin" / "integration"
+    // What the key is for, recorded on its key record (VTI-KEY-021) and logged:
+    // an administrator's credential, or the integration's own identity.
+    purpose: vta_sdk::keys::KeyPurpose,
 ) -> Result<MintedDidKey, AppError> {
     let ctx = crate::contexts::get_context(&state.contexts_ks, context)
         .await?
@@ -71,6 +73,7 @@ async fn mint_did_key_from_template(
             &ctx.base_path,
             context,
             &label,
+            purpose,
         )
         .await?;
 
@@ -124,7 +127,7 @@ async fn mint_did_key_from_template(
         did = %minted_did,
         context = %context,
         template = %template_ref.name,
-        purpose,
+        %purpose,
         "minted did:key via template"
     );
 
@@ -196,7 +199,7 @@ pub(super) async fn mint_admin_via_template(
         &admin_tpl,
         admin_template_ref,
         format!("admin DID for context {context} (provision-integration)"),
-        "admin",
+        vta_sdk::keys::KeyPurpose::AdminCredential,
     )
     .await?;
 
@@ -256,7 +259,7 @@ pub(super) async fn mint_integration_via_did_key_template(
         &template,
         &template_ref,
         label,
-        "integration",
+        vta_sdk::keys::KeyPurpose::DidKeyIdentity,
     )
     .await?;
 

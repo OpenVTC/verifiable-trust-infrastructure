@@ -294,6 +294,7 @@ async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta
             seed_id: None,
             exportable: None,
             origin: KeyOrigin::Derived,
+            purpose: None,
             created_at: now,
             updated_at: now,
         };

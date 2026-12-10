@@ -103,6 +103,7 @@ async fn held_did_key(ctx: &TestContext, context: &str, mb: &str) -> String {
         "",
         Some(context),
         None,
+        vta_keys::KeyPurpose::DidKeyIdentity,
     )
     .await
     .expect("seed a held did:key");

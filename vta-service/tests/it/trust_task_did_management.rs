@@ -946,6 +946,72 @@ async fn create_did_webvh_final_mode_stores_record() {
     assert_eq!(body["kaKeyId"].as_str().unwrap(), "");
 }
 
+/// VTI-KEY-021: the VTA records what it minted each of a DID's keys for — the
+/// signing and key-agreement keys as verification methods, a pre-rotation key
+/// as update authority — and that purpose never reaches the wire, whose
+/// `KeyRecord` has no such member.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_key_021_a_new_dids_keys_record_their_purpose_off_the_wire() {
+    use vta_sdk::keys::{KeyPurpose, KeyRecord};
+    let (app, ctx) = TestApp::new().await;
+    let admin = setup_context(&app, &ctx, "test-purpose").await;
+
+    let (status, created) = webvh_create(
+        &app,
+        &ctx,
+        &admin,
+        json!({
+            "contextId": "test-purpose",
+            "url": "https://example.com/.well-known/did/did.jsonl",
+            "preRotationCount": 1,
+            "setPrimary": false,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create: {created}");
+    let did = created["did"].as_str().expect("did");
+    let signing = created["signingKeyId"].as_str().expect("signing key id");
+    let ka = created["kaKeyId"].as_str().expect("ka key id");
+
+    let stored = |id: String| {
+        let ks = ctx.inner.keys_ks.clone();
+        async move {
+            ks.get::<KeyRecord>(vta_service::keys::store_key(&id))
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("a record for {id}"))
+        }
+    };
+    for id in [signing, ka] {
+        assert_eq!(
+            stored(id.to_string()).await.purpose,
+            Some(KeyPurpose::DidVerificationMethod),
+            "{id}"
+        );
+    }
+    let pre_rotation = stored(format!("{did}#pre-rotation-0")).await;
+    assert_eq!(pre_rotation.purpose, Some(KeyPurpose::DidUpdate));
+
+    let (status, shown) = app
+        .task(
+            &ctx,
+            &admin,
+            vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2,
+            json!({ "keyId": signing }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "keys/show: {shown}");
+    assert!(
+        shown["key"].is_object(),
+        "keys/show answers the key: {shown}"
+    );
+    assert!(
+        shown["key"].get("purpose").is_none(),
+        "the purpose is storage only: {shown}"
+    );
+}
+
 #[cfg(feature = "webvh")]
 #[tokio::test]
 async fn create_did_webvh_set_primary_false() {

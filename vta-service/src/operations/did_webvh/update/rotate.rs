@@ -707,6 +707,7 @@ fn new_record(
         // operator marked non-exportable is non-exportable too.
         exportable: r.previous.as_ref().and_then(|p| p.exportable),
         origin: KeyOrigin::Derived,
+        purpose: Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
         created_at: now,
         updated_at: now,
     }
