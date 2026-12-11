@@ -1197,6 +1197,14 @@ pub struct DidsConfig {
     /// service DID already created.
     #[serde(default)]
     pub webs_service_dids: bool,
+    /// Whether this VTA adds the wallet sign-in services (`TrustTaskHTTPS`,
+    /// `SignInPortal`) to the DID of a DID-hosting node it manages when the
+    /// published document lacks them, at start and about daily. Default
+    /// `true`. Only adds missing entries, never replaces one; off stops it
+    /// (`docs/02-vta/did-templates.md`, "Wallet sign-in on a DID-hosting
+    /// node").
+    #[serde(default = "default_true")]
+    pub did_host_sign_in_services: bool,
 }
 
 impl Default for DidsConfig {
@@ -1206,6 +1214,7 @@ impl Default for DidsConfig {
             scid_also_known_as: true,
             webs_enabled: false,
             webs_service_dids: false,
+            did_host_sign_in_services: true,
         }
     }
 }
