@@ -36,6 +36,7 @@ mod key_custody_census;
 mod keyring_vti_09_23_https;
 mod keyspace_reach_census;
 mod memory_audit;
+mod mldsa87_proof;
 mod offline_cli_audit;
 mod openapi_schema_names;
 mod operation_budget;
