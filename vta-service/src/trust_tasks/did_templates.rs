@@ -106,10 +106,27 @@ pub(super) async fn handle_list(
 /// conformance fixtures check payload shapes, not which URI dispatched them.
 ///
 /// So the handler reads its own dispatching URI and holds the template to what
-/// that version can say. Only 3.1 is served now, and it carries the wider
-/// schema; a version this does not recognise gets the narrow one.
+/// that version can say. 3.1 carries `schemaVersion` 2 and 3.2 the key-role
+/// `schemaVersion` 3 (CONVENTIONS §4); a version this does not recognise gets
+/// the narrow one.
 fn max_template_schema_version(type_uri: &str) -> u32 {
-    if type_uri.ends_with("/3.1") { 2 } else { 1 }
+    if type_uri.ends_with("/3.2") {
+        vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES
+    } else if type_uri.ends_with("/3.1") {
+        2
+    } else {
+        1
+    }
+}
+
+/// The lowest served task version that can carry a template of
+/// `schema_version`.
+fn version_for(schema_version: u32) -> &'static str {
+    if schema_version >= vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES {
+        "3.2"
+    } else {
+        "3.1"
+    }
 }
 
 /// Refuse a template whose `schemaVersion` the dispatching spec version cannot
@@ -127,8 +144,10 @@ fn check_template_schema_version(
         RejectReason::MalformedRequest {
             reason: format!(
                 "template declares schemaVersion {} but this task version accepts at most {} \
-                 — send it to the 3.1 task URI, which is the version that can express it",
-                template.schema_version, ceiling,
+                 — send it to the {} task URI, which is the version that can express it",
+                template.schema_version,
+                ceiling,
+                version_for(template.schema_version),
             ),
         },
     ))
@@ -162,7 +181,8 @@ fn check_record_schema_version(
         RejectReason::TaskFailed {
             reason: format!(
                 "a stored template declares schemaVersion {highest}, which this task version \
-                 cannot return — read it through the 3.1 task URI, which can"
+                 cannot return — read it through the {} task URI, which can",
+                version_for(highest)
             ),
             details: Some(serde_json::json!({ "reason": "schemaVersionTooHigh" })),
         },
@@ -437,6 +457,24 @@ mod schema_ceiling_tests {
     /// future task version silently accepted templates it had never promised
     /// to, and the failure would be invisible; defaulting narrow produces a
     /// clear rejection naming the version instead.
+    /// 3.2 is the version that carries a key-role template (`schemaVersion` 3,
+    /// CONVENTIONS §4); 3.1 still refuses one.
+    #[test]
+    fn did_templates_3_2_carries_a_key_role_template_and_3_1_does_not() {
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2),
+            3
+        );
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2),
+            3
+        );
+        assert_eq!(
+            max_template_schema_version(vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1),
+            2
+        );
+    }
+
     #[test]
     fn an_unrecognised_version_defaults_to_the_narrow_ceiling() {
         // Derived from a real constant rather than written as a literal. The

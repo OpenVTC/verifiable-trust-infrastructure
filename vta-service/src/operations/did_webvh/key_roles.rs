@@ -1,0 +1,1292 @@
+//! `vta/dids/create/1.2` under the did:webvh profile, at key assurance level 2
+//! (key-roles plan, step 7; CONVENTIONS §4, §6).
+//!
+//! A creation is two requests, bound by a preview plan (`operations::dids::plans`):
+//!
+//! 1. **The preview** (no `previewId`). The VTA checks the request — the
+//!    method's eligibility and parameters, the level, the key-role template
+//!    and its level floor, the layout — mints every key fresh at preview time
+//!    as a pending key of the plan (`operations::dids::role_keys`, through
+//!    `key_custody`), renders the document from the layout and the role
+//!    registry (`vta_key_roles::render`), and builds and signs the first log
+//!    entry with the new `update` key, committing its successor
+//!    (`nextKeyHashes`). The entry is the plan's [`Plan::prepared`] artefact:
+//!    the preview shows the exact DID, document and public keys, and the
+//!    approval binds exactly them (§6.1). Nothing is published and no key is
+//!    usable.
+//! 2. **The apply** (the same request with the `previewId`), once the plan's
+//!    bound step-up is approved (§6.2, §6.5 — this VTA takes the SHOULD for a
+//!    level-2 creation). The plan is claimed, the entry published (a hosting
+//!    service) or handed back (`selfPublish`), and only then is anything
+//!    committed locally — the DID record and log, the update-key handles, and
+//!    the keys' records and custodian records with the plan spent (R2.1). An
+//!    apply that dies after publishing leaves its plan claimed; the same
+//!    request resumes it after [`APPLY_LEASE_SECS`] and publishes the same
+//!    entry again rather than computing a second identity.
+//!
+//! Level 3 is refused: its keys are generated under a role-key KEK this build
+//! does not hold (`vta/dids:unsupportedKeyType`). `vta/dids/upgrade` is not
+//! served yet.
+
+use std::sync::Arc;
+
+use affinidi_tdk::secrets_resolver::secrets::Secret;
+use chrono::{DateTime, SecondsFormat, Utc};
+use didwebvh_rs::create::{CreateDIDConfig, create_did};
+use didwebvh_rs::log_entry::LogEntryMethods;
+use didwebvh_rs::parameters::Parameters as WebVHParameters;
+use didwebvh_rs::url::WebVHURL;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use url::Url;
+use vta_key_roles::plan::{
+    ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject,
+    StaleReason, new_preview_id, request_digest, requires_bound_step_up,
+};
+use vta_key_roles::registry::registration_by_name;
+use vta_key_roles::role_keys::{
+    ExportPolicy, KeySlot, PendingKey, PendingMaterial, RoleKeyRefusal, RoleKeyRequest,
+};
+use vta_key_roles::{Assurance, KeyRoleRefusal, RoleKey};
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus};
+use vta_sdk::specs::vta::dids::create::v1_2 as spec;
+use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::webvh::WebvhDidRecord;
+
+use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint, webvh_keys};
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::operations::dids::plans::{ClaimError, ClaimedPlan, PlanStore, PreviewError};
+use crate::operations::dids::role_keys::{
+    ActivateError, MintError, activate_and_complete, mint_pending,
+};
+use crate::store::KeyspaceHandle;
+use crate::webvh_store;
+use vta_support::version_time::next_version_time;
+
+/// How long a claimed apply is left to its claimant before the same request
+/// may resume it. Longer than any publish to a hosting service takes, so a
+/// resume never runs beside a live claimant.
+pub const APPLY_LEASE_SECS: i64 = 120;
+
+/// The audit action of a creation (CONVENTIONS §12).
+pub const DID_CREATE_ACTION: &str = "did.create";
+
+const CHANNEL: &str = "trust-task";
+
+/// `vta/dids:notFound`.
+const NOT_FOUND: &str = "vta/dids:notFound";
+/// `vta/dids:previewStale`.
+const PREVIEW_STALE: &str = "vta/dids:previewStale";
+/// `vta/dids:notApplicableToRole`.
+const NOT_APPLICABLE_TO_ROLE: &str = vta_key_roles::role_keys::NOT_APPLICABLE_TO_ROLE;
+/// `vta/dids:assuranceLevelMismatch`.
+const ASSURANCE_LEVEL_MISMATCH: &str = vta_key_roles::role_keys::ASSURANCE_LEVEL_MISMATCH;
+/// `vta/dids/create:templateNotFound`.
+const TEMPLATE_NOT_FOUND: &str = "vta/dids/create:templateNotFound";
+/// `vta/dids/create:templateNotKeyRole`.
+const TEMPLATE_NOT_KEY_ROLE: &str = "vta/dids/create:templateNotKeyRole";
+/// `vta/dids/create:assuranceLevelBelowTemplate`.
+const ASSURANCE_LEVEL_BELOW_TEMPLATE: &str = "vta/dids/create:assuranceLevelBelowTemplate";
+
+/// What a creation request came to.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleCreate {
+    /// A preview: the response, `outcome: "preview"`. `held` when the request
+    /// asked to apply (no `dryRun`) and the plan needs its bound step-up
+    /// first: the handler answers with the `trust-task-next-step` carrying it
+    /// (`vta/dids/create/1.2`, *A step-up hold is a next step*, item 2).
+    Previewed { response: Value, held: bool },
+    /// The plan named by `previewId` waits for its bound step-up.
+    AwaitingStepUp(Box<Plan>),
+    /// Applied: the response, `outcome: "applied"`.
+    Applied(Value),
+}
+
+/// What a creation request was refused with.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleCreateError {
+    /// A code `vta/dids/create/1.2` declares.
+    Refused {
+        code: &'static str,
+        message: String,
+        details: Option<Value>,
+    },
+    /// `permissionDenied`: the step-up bound to the plan was declined.
+    Denied(String),
+    /// Anything else, mapped as every operation's errors are.
+    App(AppError),
+}
+
+impl From<AppError> for KeyRoleCreateError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+fn refused(code: &'static str, message: impl Into<String>) -> KeyRoleCreateError {
+    KeyRoleCreateError::Refused {
+        code,
+        message: message.into(),
+        details: None,
+    }
+}
+
+impl From<KeyRoleRefusal> for KeyRoleCreateError {
+    fn from(r: KeyRoleRefusal) -> Self {
+        Self::Refused {
+            code: r.code(),
+            message: r.to_string(),
+            details: r.details(),
+        }
+    }
+}
+
+impl From<RoleKeyRefusal> for KeyRoleCreateError {
+    fn from(r: RoleKeyRefusal) -> Self {
+        refused(r.code(), r.to_string())
+    }
+}
+
+impl From<MintError> for KeyRoleCreateError {
+    fn from(e: MintError) -> Self {
+        match e {
+            MintError::Refused(r) => r.into(),
+            MintError::Store(e) => Self::App(e),
+        }
+    }
+}
+
+impl From<vta_key_roles::RenderError> for KeyRoleCreateError {
+    fn from(e: vta_key_roles::RenderError) -> Self {
+        match e.code() {
+            Some(code) => refused(code, e.to_string()),
+            None => Self::App(AppError::Internal(format!("render: {e}"))),
+        }
+    }
+}
+
+/// Where a creation's log is published.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+enum Publish {
+    /// Through a registered hosting service, at the URI it reserved.
+    #[serde(rename_all = "camelCase")]
+    Server {
+        server_id: String,
+        /// The host's path label for the DID (its "mnemonic"), not a
+        /// BIP-39 phrase.
+        path_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+    },
+    /// The caller publishes the log itself (`selfPublish`).
+    #[serde(rename_all = "camelCase")]
+    SelfPublish,
+}
+
+/// The plan's [`Plan::prepared`] artefact for a did:webvh creation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Prepared {
+    did: String,
+    scid: String,
+    version_id: String,
+    log_entry: String,
+    portable: bool,
+    publish: Publish,
+    /// The preview response, as the dry run returned it.
+    response: Value,
+}
+
+/// A request's members this module reads, from the generated payload.
+struct Request {
+    raw: Value,
+    payload: spec::Payload,
+    type_uri: String,
+}
+
+/// `vta/dids/create/1.2` for `auth`, under the did:webvh profile.
+pub async fn create_key_role_identity(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    type_uri: &str,
+    raw: &Value,
+) -> Result<KeyRoleCreate, KeyRoleCreateError> {
+    let payload: spec::Payload = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::Validation(format!("vta/dids/create/1.2 payload: {e}")))?;
+    let request = Request {
+        raw: raw.clone(),
+        payload,
+        type_uri: type_uri.to_string(),
+    };
+    let now = Utc::now().timestamp();
+
+    // §7: the context, then the right to mint. An unreachable context is
+    // `notFound`, never a hint that it exists.
+    let context_id = request.payload.context_id.as_str();
+    let ctx = crate::contexts::get_context(deps.contexts_ks, context_id).await?;
+    let Some(ctx) = ctx.filter(|_| auth.has_context_access(context_id)) else {
+        return Err(refused(
+            NOT_FOUND,
+            format!("context `{context_id}` does not exist or the caller cannot reach it"),
+        ));
+    };
+    ensure_may_mint(deps.acl_ks, auth).await?;
+
+    let level = requested_level(&request)?;
+    let profile = vta_key_roles::require_eligible(request.payload.method.as_str())?;
+    let params = request
+        .payload
+        .method_parameters
+        .as_ref()
+        .map(|m| Value::Object(m.clone()));
+    profile.validate_create_parameters(params.as_ref())?;
+    if request.payload.method.as_str() != "webvh" {
+        return Err(KeyRoleRefusal::MethodNotEligible {
+            method: request.payload.method.to_string(),
+            missing: None,
+        }
+        .into());
+    }
+    let params = WebvhCreateParameters::read(params.as_ref())?;
+
+    let template = resolve_key_role_template(deps, &request).await?;
+    check_level_floor(&template.template, level)?;
+    let requests = layout_requests(&template.template)?;
+
+    let dry_run = request.payload.dry_run.unwrap_or(false);
+    // A dry run never applies, whatever `previewId` it carries.
+    match request.payload.preview_id.as_deref().filter(|_| !dry_run) {
+        None => {
+            let response = preview(
+                deps, plans_ks, auth, &request, &ctx, level, &template, &requests, &params, now,
+            )
+            .await?;
+            Ok(KeyRoleCreate::Previewed {
+                held: !dry_run && requires_bound_step_up(KeyChange::Create, level),
+                response,
+            })
+        }
+        Some(preview_id) => apply(deps, plans_ks, auth, &request, preview_id, level, now).await,
+    }
+}
+
+/// `assuranceLevel`, and the recovery commitment it requires or forbids.
+fn requested_level(request: &Request) -> Result<KeyAssuranceLevel, KeyRoleCreateError> {
+    let n = *request.payload.assurance_level;
+    let level = u64::try_from(n)
+        .ok()
+        .and_then(KeyAssuranceLevel::from_number)
+        .filter(|l| *l >= KeyAssuranceLevel::RoleSeparated)
+        .ok_or_else(|| {
+            AppError::Validation(format!("assuranceLevel {n}: a creation is at level 2 or 3"))
+        })?;
+    if level == KeyAssuranceLevel::RoleSeparated && request.payload.recovery_commitment.is_some() {
+        return Err(refused(
+            ASSURANCE_LEVEL_MISMATCH,
+            "a recovery commitment is given for a level-2 identity, which has none; omit it, or \
+             create the identity at level 3",
+        ));
+    }
+    if level >= KeyAssuranceLevel::Recoverable {
+        // Before the commitment is even read: this VTA mints no level-3 key
+        // (CONVENTIONS §5.1, VTI-KEY-118), so no commitment could make the
+        // creation possible.
+        return Err(RoleKeyRefusal::LevelNotMintable.into());
+    }
+    Ok(level)
+}
+
+/// The webvh profile's `CreateParameters` this VTA acts on.
+#[derive(Debug, Default)]
+struct WebvhCreateParameters {
+    server_id: Option<String>,
+    url: Option<String>,
+    domain: Option<String>,
+    path: Option<String>,
+    portable: Option<bool>,
+    watchers: Option<Vec<String>>,
+    ttl_seconds: Option<u32>,
+}
+
+impl WebvhCreateParameters {
+    /// Read `methodParameters` (already validated against the profile).
+    /// A member the profile defines and this build does not act on yet is
+    /// refused rather than ignored: a creation that silently dropped a
+    /// witness set would publish an identity weaker than the one approved.
+    fn read(params: Option<&Value>) -> Result<Self, KeyRoleCreateError> {
+        let empty = json!({});
+        let p = params.unwrap_or(&empty);
+        for (member, why) in [
+            (
+                "witnesses",
+                "witnessed did:webvh creation is not supported by this VTA yet",
+            ),
+            (
+                "scidAlsoKnownAs",
+                "the did:scid alias of a key-role identity is not supported by this VTA yet",
+            ),
+        ] {
+            if p.get(member)
+                .is_some_and(|v| !v.is_null() && v != &json!(false))
+            {
+                return Err(KeyRoleRefusal::MethodParameterUnsupported {
+                    reason: format!("`{member}`: {why}"),
+                }
+                .into());
+            }
+        }
+        if let Some(form) = p.get("presentAs").and_then(Value::as_str)
+            && form != "webvh"
+        {
+            return Err(KeyRoleRefusal::MethodParameterUnsupported {
+                reason: format!(
+                    "`presentAs: {form}`: this VTA presents a key-role identity as did:webvh only, \
+                     so far"
+                ),
+            }
+            .into());
+        }
+        let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+        let out = Self {
+            server_id: s("serverId"),
+            url: s("url"),
+            domain: s("domain"),
+            path: s("path"),
+            portable: p.get("portable").and_then(Value::as_bool),
+            watchers: p.get("watchers").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            }),
+            ttl_seconds: p
+                .get("ttlSeconds")
+                .and_then(Value::as_u64)
+                .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
+        };
+        match (&out.server_id, &out.url) {
+            (Some(_), Some(_)) => Err(AppError::Validation(
+                "methodParameters names both `serverId` and `url`: publish through a hosting \
+                 service, or at `url` yourself, not both"
+                    .into(),
+            )
+            .into()),
+            (None, None) => Err(AppError::Validation(
+                "methodParameters names neither `serverId` (a hosting service publishes the log) \
+                 nor `url` (the caller publishes it there)"
+                    .into(),
+            )
+            .into()),
+            _ => Ok(out),
+        }
+    }
+}
+
+/// The key-role template the request names (CONVENTIONS §4 item 1).
+async fn resolve_key_role_template(
+    deps: &CreateDidWebvhDeps<'_>,
+    request: &Request,
+) -> Result<vta_sdk::did_templates::DidTemplateRecord, KeyRoleCreateError> {
+    let name = request.payload.template.as_str();
+    let scope = request
+        .payload
+        .template_context
+        .as_deref()
+        .map(String::as_str);
+    let record = match super::resolve_template_for_render(deps.did_templates_ks, name, scope).await
+    {
+        Ok(r) => r,
+        Err(AppError::NotFound(m)) => return Err(refused(TEMPLATE_NOT_FOUND, m)),
+        Err(e) => return Err(e.into()),
+    };
+    if !record.template.is_key_role() {
+        return Err(refused(
+            TEMPLATE_NOT_KEY_ROLE,
+            format!(
+                "template `{name}` declares schemaVersion {}, not 3: a key-role identity is \
+                 created only from a key-role template, whose document carries no key member",
+                record.template.schema_version
+            ),
+        ));
+    }
+    // Validated when it was stored or embedded; checked again here because a
+    // template that names a key member would let it choose a relationship.
+    if let Err(e) = record.template.validate() {
+        return Err(refused(TEMPLATE_NOT_KEY_ROLE, e.to_string()));
+    }
+    Ok(record)
+}
+
+/// The template's level floor (CONVENTIONS §4 item 7).
+fn check_level_floor(
+    template: &vta_sdk::did_templates::DidTemplate,
+    level: KeyAssuranceLevel,
+) -> Result<(), KeyRoleCreateError> {
+    let minimum = template
+        .defaults
+        .get("keyAssurance")
+        .and_then(|k| k.get("minimum"))
+        .and_then(Value::as_u64);
+    if let Some(minimum) = minimum
+        && u64::from(level.number()) < minimum
+    {
+        return Err(refused(
+            ASSURANCE_LEVEL_BELOW_TEMPLATE,
+            format!(
+                "template `{}` sets a floor of level {minimum}; ask for assuranceLevel {minimum} \
+                 or higher",
+                template.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The keys a layout asks for (CONVENTIONS §4 item 2): one per listed
+/// algorithm, an `update` successor beside the `update` key (item 4), and a
+/// refusal for a layout without `operational`, `messaging` and `update`, or
+/// with `authenticator`.
+fn layout_requests(
+    template: &vta_sdk::did_templates::DidTemplate,
+) -> Result<Vec<RoleKeyRequest>, KeyRoleCreateError> {
+    let layouts = template.key_roles.as_deref().unwrap_or_default();
+    let mut out = Vec::new();
+    let mut roles = Vec::new();
+    for layout in layouts {
+        let role: IdentityKeyRole = convert(&layout.role)
+            .map_err(|_| RoleKeyRefusal::UnregisteredRole(layout.role.to_string()))?;
+        if role == IdentityKeyRole::Authenticator {
+            return Err(refused(
+                NOT_APPLICABLE_TO_ROLE,
+                "the template's layout includes `authenticator`, whose keys are enrolled by a \
+                 person's passkey, never created",
+            ));
+        }
+        roles.push(role);
+        for algorithm in &layout.algorithms {
+            let key_type: KeyType =
+                convert(algorithm).map_err(|_| RoleKeyRefusal::UnsupportedKeyType {
+                    role: role.to_string(),
+                    key_type: algorithm.to_string(),
+                })?;
+            // did:webvh's update authority signs eddsa-jcs-2022 log proofs.
+            if role == IdentityKeyRole::Update && key_type != KeyType::Ed25519 {
+                return Err(RoleKeyRefusal::UnsupportedKeyType {
+                    role: role.to_string(),
+                    key_type: key_type.to_string(),
+                }
+                .into());
+            }
+            out.push(RoleKeyRequest {
+                role,
+                key_type,
+                slot: KeySlot::Current,
+            });
+        }
+    }
+    for required in [
+        IdentityKeyRole::Operational,
+        IdentityKeyRole::Messaging,
+        IdentityKeyRole::Update,
+    ] {
+        if !roles.contains(&required) {
+            return Err(refused(
+                NOT_APPLICABLE_TO_ROLE,
+                format!(
+                    "the template's layout has no `{required}` key, which every key-role identity needs"
+                ),
+            ));
+        }
+    }
+    if out
+        .iter()
+        .filter(|r| r.role == IdentityKeyRole::Update)
+        .count()
+        != 1
+    {
+        return Err(RoleKeyRefusal::UnsupportedKeyType {
+            role: IdentityKeyRole::Update.to_string(),
+            key_type: "more than one".into(),
+        }
+        .into());
+    }
+    out.push(RoleKeyRequest {
+        role: IdentityKeyRole::Update,
+        key_type: KeyType::Ed25519,
+        slot: KeySlot::Successor,
+    });
+    Ok(out)
+}
+
+/// One generated enum to another of the same wire shape.
+fn convert<A: Serialize, B: for<'de> Deserialize<'de>>(a: &A) -> Result<B, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(a)?)
+}
+
+/// Compute, mint, render, sign and hold the plan; return the dry run's
+/// response.
+#[allow(clippy::too_many_arguments)]
+async fn preview(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    request: &Request,
+    ctx: &crate::contexts::ContextRecord,
+    level: KeyAssuranceLevel,
+    template: &vta_sdk::did_templates::DidTemplateRecord,
+    requests: &[RoleKeyRequest],
+    params: &WebvhCreateParameters,
+    now: i64,
+) -> Result<Value, KeyRoleCreateError> {
+    // The document's non-key members, before any key is minted, so a
+    // template-variable mistake costs nothing.
+    let non_key = render_non_key(deps, request, ctx, template)?;
+
+    // Where the log goes. A hosting service reserves the URI now: the DID is
+    // derived from it, and the preview shows the DID.
+    let (address, publish) = match (&params.server_id, &params.url) {
+        (Some(server_id), _) => {
+            let server = webvh_store::get_server(deps.webvh_ks, server_id)
+                .await?
+                .ok_or_else(|| {
+                    AppError::NotFound(format!("webvh server not found: {server_id}"))
+                })?;
+            let transport = create_path_host_client(
+                deps.did_resolver,
+                deps.didcomm_bridge,
+                deps.config.vta_did.as_deref(),
+                &server,
+                #[cfg(feature = "tsp")]
+                deps.tsp.clone(),
+            )
+            .await?;
+            let uri = transport
+                .request_uri(params.path.as_deref(), params.domain.as_deref())
+                .await?;
+            (
+                uri.did_url,
+                Publish::Server {
+                    server_id: server_id.clone(),
+                    path_label: uri.mnemonic,
+                    domain: params.domain.clone(),
+                },
+            )
+        }
+        (None, Some(url)) => (url.clone(), Publish::SelfPublish),
+        (None, None) => unreachable!("WebvhCreateParameters::read requires one"),
+    };
+    let parsed = Url::parse(&address)
+        .map_err(|e| AppError::Validation(format!("invalid did:webvh url: {e}")))?;
+    WebVHURL::parse_url(&parsed)
+        .map_err(|e| AppError::Validation(format!("not a did:webvh url: {e}")))?;
+
+    // §6.1: minted fresh, now, held pending in the plan.
+    let pending = mint_pending(
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        auth,
+        &ctx.id,
+        level,
+        requests,
+    )
+    .await?;
+
+    let role_keys = pending
+        .iter()
+        .filter(|k| k.slot == KeySlot::Current && k.role != IdentityKeyRole::Update.to_string())
+        .map(|k| {
+            Ok(RoleKey {
+                role: convert(&k.role).map_err(|e| AppError::Internal(e.to_string()))?,
+                key_type: k.key_type,
+                public_key: k.raw_public_key()?,
+            })
+        })
+        .collect::<Result<Vec<_>, KeyRoleCreateError>>()?;
+    let document = vta_key_roles::render(&non_key, &role_keys, &[], &Assurance::RoleSeparated)?;
+
+    let update = pending_of(&pending, IdentityKeyRole::Update, KeySlot::Current)?;
+    let successor = pending_of(&pending, IdentityKeyRole::Update, KeySlot::Successor)?;
+    let successor_hash = Secret::base58_hash_string(&successor.public_key_multibase)
+        .map_err(|e| AppError::Internal(format!("hash the update successor: {e}")))?;
+    let secret = update_secret(deps, auth, update).await?;
+
+    // A template that says `portable: false` binds; only the safe direction.
+    let template_portable = template
+        .template
+        .defaults
+        .get("portable")
+        .and_then(Value::as_bool);
+    let portable = params.portable.unwrap_or(false) && template_portable != Some(false);
+
+    let parameters = WebVHParameters {
+        update_keys: Some(Arc::new(vec![update.public_key_multibase.clone().into()])),
+        next_key_hashes: Some(Arc::new(vec![successor_hash.clone().into()])),
+        portable: Some(portable),
+        watchers: params.watchers.clone().map(Arc::new),
+        ttl: params.ttl_seconds,
+        ..Default::default()
+    };
+    let config = CreateDIDConfig::builder()
+        .address(&address)
+        .authorization_key(secret)
+        .did_document(document)
+        .parameters(parameters)
+        .also_known_as_scid(false)
+        .version_time(next_version_time(None).await)
+        .build()
+        .map_err(|e| AppError::Internal(format!("build the first log entry: {e}")))?;
+    let created = create_did(config)
+        .await
+        .map_err(|e| AppError::Internal(format!("create the first log entry: {e}")))?;
+    let did = created.did().to_string();
+    let scid = created
+        .log_entry()
+        .get_scid()
+        .unwrap_or_default()
+        .to_string();
+    let version_id = created
+        .log_entry()
+        .get_version_id_fields()
+        .map(|(n, h)| format!("{n}-{h}"))
+        .map_err(|e| AppError::Internal(format!("read the first version id: {e}")))?;
+    let published_document = created
+        .log_entry()
+        .get_did_document()
+        .map_err(|e| AppError::Internal(format!("read the first document: {e}")))?;
+    let log_entry = serde_json::to_string(created.log_entry())
+        .map_err(|e| AppError::Internal(format!("serialize the first log entry: {e}")))?;
+
+    let preview_id = new_preview_id();
+    let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
+    let self_publish = matches!(publish, Publish::SelfPublish);
+    let response = preview_response(PreviewView {
+        did: &did,
+        context_id: &ctx.id,
+        level,
+        preview_id: &preview_id,
+        expires_at,
+        document: &published_document,
+        pending: &pending,
+        successor_hash: &successor_hash,
+        self_publish,
+        protection: derived_protection(deps.config),
+    })?;
+
+    let roles: Vec<IdentityKeyRole> = {
+        let mut r: Vec<IdentityKeyRole> = requests.iter().map(|q| q.role).collect();
+        r.sort_by_key(|x| x.to_string());
+        r.dedup();
+        r
+    };
+    let draft = PlanDraft {
+        type_uri: request.type_uri.clone(),
+        subject: PlanSubject::Creation {
+            context_id: ctx.id.clone(),
+        },
+        caller: auth.did.clone(),
+        roles,
+        assurance_level: level,
+        request_digest: digest(request)?,
+        base_version_id: None,
+        identity_keys: pending
+            .iter()
+            .map(|k| k.public_key_multibase.clone())
+            .collect(),
+        preview: response["preview"].clone(),
+        pending_keys: pending,
+    };
+    let prepared = Prepared {
+        did,
+        scid,
+        version_id,
+        log_entry,
+        portable,
+        publish,
+        response: response.clone(),
+    };
+    let prepared = serde_json::to_value(&prepared).map_err(AppError::from)?;
+    match PlanStore::new(plans_ks)
+        .preview_with_id(
+            draft,
+            preview_id,
+            Some(prepared),
+            now,
+            DEFAULT_PLAN_TTL_SECS,
+        )
+        .await
+    {
+        Ok(_) => Ok(response),
+        Err(PreviewError::RotationInProgress) => Err(AppError::Conflict(
+            "an earlier creation preview of this caller in this context is being applied; wait \
+             for it to finish"
+                .into(),
+        )
+        .into()),
+        Err(PreviewError::Store(e)) => Err(e.into()),
+    }
+}
+
+/// The template's document, every placeholder filled: the caller's
+/// variables and the ambient ones (CONVENTIONS §4: non-key members only).
+fn render_non_key(
+    deps: &CreateDidWebvhDeps<'_>,
+    request: &Request,
+    ctx: &crate::contexts::ContextRecord,
+    template: &vta_sdk::did_templates::DidTemplateRecord,
+) -> Result<Value, KeyRoleCreateError> {
+    let mut vars = vta_sdk::did_templates::TemplateVars::new();
+    if let Some(caller) = request.payload.template_vars.as_ref() {
+        let unknown = template
+            .template
+            .undeclared_vars(caller.keys().map(String::as_str));
+        if !unknown.is_empty() {
+            return Err(AppError::Validation(format!(
+                "templateVars names variables template `{}` does not declare: {}",
+                template.template.name,
+                unknown.join(", ")
+            ))
+            .into());
+        }
+        for (k, v) in caller {
+            vars.insert(k.clone(), v.clone());
+        }
+    }
+    vars.insert_string("DID", "{DID}");
+    vars.insert_string("CONTEXT_ID", ctx.id.clone());
+    if let Some(did) = &ctx.did {
+        vars.insert_string("CONTEXT_DID", did.clone());
+    }
+    if let Some(vta_did) = &deps.config.vta_did {
+        vars.insert_string("VTA_DID", vta_did.clone());
+    }
+    if let Some(url) = &deps.config.public_url {
+        vars.insert_string("VTA_URL", url.clone());
+    }
+    vars.insert_string("NOW", Utc::now().to_rfc3339());
+    template
+        .template
+        .render_key_role_document(&vars)
+        .map_err(|e| {
+            AppError::Validation(format!(
+                "template `{}` render failed: {e}",
+                template.template.name
+            ))
+            .into()
+        })
+}
+
+fn pending_of(
+    pending: &[PendingKey],
+    role: IdentityKeyRole,
+    slot: KeySlot,
+) -> Result<&PendingKey, KeyRoleCreateError> {
+    let name = role.to_string();
+    pending
+        .iter()
+        .find(|k| k.role == name && k.slot == slot)
+        .ok_or_else(|| AppError::Internal(format!("the plan minted no {name} {slot:?} key")).into())
+}
+
+/// The pending `update` key's signing secret, through the custody door:
+/// derived at the path the VTA allocated for it, which key custody checks
+/// against the context's base.
+async fn update_secret(
+    deps: &CreateDidWebvhDeps<'_>,
+    auth: &AuthClaims,
+    key: &PendingKey,
+) -> Result<Secret, KeyRoleCreateError> {
+    let PendingMaterial::Derived {
+        context_id,
+        derivation_path,
+        seed_id,
+    } = &key.material
+    else {
+        return Err(AppError::Internal("the update key is held other than derived".into()).into());
+    };
+    let now = Utc::now();
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: format!("pending:{}", key.public_key_multibase),
+        derivation_path: derivation_path.clone(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: key.public_key_multibase.clone(),
+        label: None,
+        context_id: Some(context_id.clone()),
+        seed_id: Some(*seed_id),
+        exportable: Some(false),
+        origin: KeyOrigin::Derived,
+        // Never stored: only derives the pending update key that signs the
+        // identity's first log entry (VTI-KEY-021).
+        purpose: Some(vta_sdk::keys::KeyPurpose::DidUpdate),
+        created_at: now,
+        updated_at: now,
+    };
+    let derived = crate::operations::key_custody::derive_record_key(
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        &auth.did,
+        &record,
+        "did-webvh",
+    )
+    .await?;
+    let bytes = derived.ed25519_signing_key_bytes()?;
+    let private =
+        crate::keys::encode_private_multibase(&vta_sdk::keys::KeyType::Ed25519, bytes.as_slice());
+    let mut secret = Secret::from_multibase(&private, None)
+        .map_err(|e| AppError::Internal(format!("the update key: {e}")))?;
+    // didwebvh-rs names the log proof's verification method by the key's own
+    // did:key.
+    let pub_mb = &key.public_key_multibase;
+    secret.id = format!("did:key:{pub_mb}#{pub_mb}");
+    Ok(secret)
+}
+
+/// How a derived role key's private half is protected (CONVENTIONS §5.2),
+/// stated no stronger than this VTA can show: a level-2 key is re-derivable
+/// from the seed, so it is protected as the seed is.
+fn derived_protection(config: &crate::config::AppConfig) -> &'static str {
+    use vti_secrets::config::SecretBackend;
+    #[cfg(feature = "tee")]
+    if config.tee.mode == vta_config::TeeMode::Required {
+        return "enclave";
+    }
+    match config.secrets.backend {
+        Some(
+            SecretBackend::Keyring
+            | SecretBackend::Aws
+            | SecretBackend::Gcp
+            | SecretBackend::Azure
+            | SecretBackend::Vault
+            | SecretBackend::Kubernetes
+            | SecretBackend::EncryptedFile,
+        ) => "encryptedAtRest",
+        _ => "software",
+    }
+}
+
+struct PreviewView<'a> {
+    did: &'a str,
+    context_id: &'a str,
+    level: KeyAssuranceLevel,
+    preview_id: &'a str,
+    expires_at: i64,
+    document: &'a Value,
+    pending: &'a [PendingKey],
+    successor_hash: &'a str,
+    self_publish: bool,
+    protection: &'static str,
+}
+
+fn rfc3339(secs: i64) -> String {
+    DateTime::<Utc>::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// One key as the response states it (`IdentityRoleKey`).
+fn role_key_view(
+    did: &str,
+    key: &PendingKey,
+    level: KeyAssuranceLevel,
+    applied: bool,
+    successor_hash: &str,
+    protection: &'static str,
+) -> Result<Value, KeyRoleCreateError> {
+    let reg = registration_by_name(&key.role)
+        .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", key.role)))?;
+    let export = ExportPolicy::of(reg.role(), level);
+    let mut custody = json!({
+        "exportable": false,
+        "neverExportable": export.never_exportable,
+        "inBackups": export.in_backups,
+        "protection": protection,
+        "origin": "derived",
+    });
+    let fragment = key.fragment()?;
+    if applied {
+        custody["keyId"] = json!(format!("{did}#{fragment}"));
+    }
+    let mut view = json!({
+        "role": key.role,
+        "keyType": key.key_type,
+        "custody": custody,
+    });
+    if reg.role() == IdentityKeyRole::Update {
+        // At level 2 every update key is the routine authority; there is no
+        // recovery key (CONVENTIONS §3.5).
+        view["updateKeyClass"] = json!("routine");
+    }
+    if key.slot == KeySlot::Successor {
+        view["state"] = json!("committed");
+        view["commitment"] = json!(successor_hash);
+        return Ok(view);
+    }
+    view["state"] = json!(if applied { "active" } else { "pending" });
+    view["publicKeyMultibase"] = json!(key.public_key_multibase);
+    if let Some(rel) = reg.relationship_name() {
+        view["verificationMethod"] = json!(format!("{did}#{fragment}"));
+        view["relationships"] = json!([rel]);
+    }
+    Ok(view)
+}
+
+fn preview_response(v: PreviewView<'_>) -> Result<Value, KeyRoleCreateError> {
+    let mut changes = Vec::new();
+    let mut keys = Vec::new();
+    for key in v.pending {
+        keys.push(role_key_view(
+            v.did,
+            key,
+            v.level,
+            false,
+            v.successor_hash,
+            v.protection,
+        )?);
+        let reg = registration_by_name(&key.role)
+            .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", key.role)))?;
+        match (key.slot, reg.relationship_name()) {
+            (KeySlot::Successor, _) => changes.push(json!({
+                "op": "commitUpdateKey",
+                "role": key.role,
+                "commitment": v.successor_hash,
+            })),
+            (_, Some(rel)) => changes.push(json!({
+                "op": "addKey",
+                "role": key.role,
+                "keyType": key.key_type,
+                "publicKeyMultibase": key.public_key_multibase,
+                "verificationMethod": format!("{}#{}", v.did, key.fragment()?),
+                "relationships": [rel],
+            })),
+            _ => {}
+        }
+    }
+    changes.push(json!({
+        "op": "declareAssuranceLevel",
+        "role": IdentityKeyRole::Update,
+        "assuranceLevel": v.level.number(),
+    }));
+    let mut warnings = vec!["noWitnesses", "roleKeysInBackups"];
+    if v.self_publish {
+        warnings.push("selfPublish");
+    }
+    Ok(json!({
+        "did": v.did,
+        "outcome": "preview",
+        "method": "webvh",
+        "contextId": v.context_id,
+        "assuranceLevel": v.level.number(),
+        "keys": keys,
+        "preview": {
+            "previewId": v.preview_id,
+            "method": "webvh",
+            "expiresAt": rfc3339(v.expires_at),
+            "assuranceLevel": v.level.number(),
+            "changes": changes,
+            "document": v.document,
+            "updateKeyRotates": false,
+            "warnings": warnings,
+        },
+    }))
+}
+
+/// The plan's request digest (CONVENTIONS §6.1 item 2).
+fn digest(request: &Request) -> Result<String, KeyRoleCreateError> {
+    request_digest(&request.type_uri, &request.raw)
+        .map_err(|e| AppError::Internal(format!("request digest: {e}")).into())
+}
+
+fn stale(reason: StaleReason) -> KeyRoleCreateError {
+    refused(PREVIEW_STALE, reason.message())
+}
+
+fn apply_refusal(r: ApplyRefusal) -> KeyRoleCreateError {
+    match r {
+        ApplyRefusal::Stale(reason) => stale(reason),
+        // `vta/dids/create/1.2`, *A step-up hold is a next step*, item 3: a
+        // declined step-up ends the hold.
+        ApplyRefusal::Declined => {
+            KeyRoleCreateError::Denied("the step-up bound to this preview was declined".into())
+        }
+        other => refused(PREVIEW_STALE, format!("{other:?}")),
+    }
+}
+
+/// Apply the plan `preview_id` (CONVENTIONS §6.1 items 1 – 3).
+async fn apply(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    request: &Request,
+    preview_id: &str,
+    level: KeyAssuranceLevel,
+    now: i64,
+) -> Result<KeyRoleCreate, KeyRoleCreateError> {
+    let plans = PlanStore::new(plans_ks);
+    let digest = digest(request)?;
+    let apply_request = ApplyRequest {
+        type_uri: &request.type_uri,
+        caller: &auth.did,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+    let step_up = requires_bound_step_up(KeyChange::Create, level);
+
+    // Not approved yet: held for the step-up bound to this plan, once the
+    // request is shown to be the one the plan is for. Any other answer is
+    // left to the claim, which checks the same things under compare-and-set.
+    if step_up
+        && let Some(plan) = plans.get(preview_id).await?
+        && plan.approval.is_none()
+        && plan.check_apply(&apply_request, now).is_ok()
+    {
+        return Ok(KeyRoleCreate::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let claimed = match plans.claim(preview_id, &apply_request, now).await {
+        Ok(c) => c,
+        Err(ClaimError::Refused(ApplyRefusal::Stale(StaleReason::Applied))) => {
+            match plans
+                .resume(preview_id, &apply_request, now, APPLY_LEASE_SECS)
+                .await
+            {
+                Ok(c) => c,
+                Err(ClaimError::Refused(r)) => return Err(apply_refusal(r)),
+                Err(ClaimError::Store(e)) => return Err(e.into()),
+            }
+        }
+        Err(ClaimError::Refused(r)) => return Err(apply_refusal(r)),
+        Err(ClaimError::Store(e)) => return Err(e.into()),
+    };
+    // The approval is read off the plan as claimed: one that raced the claim
+    // is not taken on trust from the earlier read.
+    if step_up && claimed.plan().approval.is_none() {
+        let plan = claimed.plan().clone();
+        plans.release(claimed).await?;
+        return Ok(KeyRoleCreate::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let prepared: Prepared = match claimed.plan().prepared.clone().map(serde_json::from_value) {
+        Some(Ok(p)) => p,
+        _ => {
+            plans.release(claimed).await?;
+            return Err(AppError::Internal(
+                "the plan holds no did:webvh entry to publish; preview the creation again".into(),
+            )
+            .into());
+        }
+    };
+
+    // R2.1: the remote effect first. A failure here publishes nothing, so the
+    // plan goes back, approval and all, for the same request to try again.
+    if let Err(e) = publish(deps, &prepared).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+
+    commit(deps, plans_ks, auth, claimed, &prepared, level).await
+}
+
+/// Publish the prepared entry: to the hosting service, or nothing to do when
+/// the caller publishes it.
+async fn publish(deps: &CreateDidWebvhDeps<'_>, prepared: &Prepared) -> Result<(), AppError> {
+    let Publish::Server {
+        server_id,
+        path_label,
+        domain,
+    } = &prepared.publish
+    else {
+        return Ok(());
+    };
+    let server = webvh_store::get_server(deps.webvh_ks, server_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("webvh server not found: {server_id}")))?;
+    let transport = create_path_host_client(
+        deps.did_resolver,
+        deps.didcomm_bridge,
+        deps.config.vta_did.as_deref(),
+        &server,
+        #[cfg(feature = "tsp")]
+        deps.tsp.clone(),
+    )
+    .await?;
+    transport
+        .publish_did(path_label, &prepared.log_entry, domain.as_deref())
+        .await
+}
+
+/// Everything local, once the entry is durable where it is published: the
+/// DID record and its log, the update-key handles, and — last, because it
+/// spends the plan — the keys' records and custodian records.
+async fn commit(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    claimed: ClaimedPlan,
+    prepared: &Prepared,
+    level: KeyAssuranceLevel,
+) -> Result<KeyRoleCreate, KeyRoleCreateError> {
+    let plan = claimed.plan().clone();
+    let PlanSubject::Creation { context_id } = &plan.subject else {
+        return Err(AppError::Internal("a creation plan for an existing identity".into()).into());
+    };
+    let now = Utc::now();
+    let (server_id, mnemonic) = match &prepared.publish {
+        Publish::Server {
+            server_id,
+            path_label,
+            ..
+        } => (server_id.clone(), path_label.clone()),
+        Publish::SelfPublish => ("serverless".to_string(), String::new()),
+    };
+    let record = WebvhDidRecord {
+        did: prepared.did.clone(),
+        server_id,
+        mnemonic,
+        scid: prepared.scid.clone(),
+        context_id: context_id.clone(),
+        portable: prepared.portable,
+        log_entry_count: 1,
+        pre_rotation_count: 1,
+        // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
+        next_fragment_id: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    webvh_store::store_did(deps.webvh_ks, &record).await?;
+    webvh_store::store_did_log(deps.webvh_ks, &prepared.did, &prepared.log_entry).await?;
+    if matches!(prepared.publish, Publish::Server { .. }) {
+        webvh_store::set_published_version(deps.webvh_ks, &prepared.did, &prepared.version_id)
+            .await?;
+    }
+
+    let update = pending_of(
+        &plan.pending_keys,
+        IdentityKeyRole::Update,
+        KeySlot::Current,
+    )?;
+    let successor = pending_of(
+        &plan.pending_keys,
+        IdentityKeyRole::Update,
+        KeySlot::Successor,
+    )?;
+    for (key, role, label) in [
+        (update, webvh_keys::WebvhKeyRole::UpdateKey, "update"),
+        (
+            successor,
+            webvh_keys::WebvhKeyRole::PreRotation,
+            "update successor",
+        ),
+    ] {
+        let PendingMaterial::Derived {
+            derivation_path,
+            seed_id,
+            ..
+        } = &key.material
+        else {
+            return Err(AppError::Internal("an update key held other than derived".into()).into());
+        };
+        let hash = Secret::base58_hash_string(&key.public_key_multibase)
+            .map_err(|e| AppError::Internal(format!("hash an update key: {e}")))?;
+        webvh_keys::install(
+            deps.keys_ks,
+            &webvh_keys::WebvhKeyHandle {
+                scid: prepared.scid.clone(),
+                version_id: prepared.version_id.clone(),
+                hash,
+                public_key: key.public_key_multibase.clone(),
+                derivation_path: derivation_path.clone(),
+                seed_id: Some(*seed_id),
+                role,
+                label: label.into(),
+                created_at: now,
+            },
+        )
+        .await?;
+    }
+
+    let plans = PlanStore::new(plans_ks);
+    match activate_and_complete(&plans, deps.keys_ks, claimed, &prepared.did).await {
+        Ok(_) => {}
+        Err(ActivateError::Store(e)) => return Err(e.into()),
+        Err(e) => return Err(AppError::Internal(e.to_string()).into()),
+    }
+    super::refresh_resolver_doc_from_log(
+        deps.did_resolver,
+        &prepared.did,
+        &prepared.log_entry,
+        CHANNEL,
+    )
+    .await;
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        DID_CREATE_ACTION,
+        &auth.did,
+        Some(&prepared.did),
+        "success",
+        Some(CHANNEL),
+        Some(context_id),
+        Some(&format!(
+            "assuranceLevel={} previewId={} versionId={}",
+            level.number(),
+            plan.preview_id,
+            prepared.version_id
+        )),
+    )
+    .await;
+    tracing::info!(
+        did = %prepared.did,
+        context = %context_id,
+        level = level.number(),
+        "key-role did:webvh created"
+    );
+
+    let protection = derived_protection(deps.config);
+    let successor_hash = prepared.response["preview"]["changes"]
+        .as_array()
+        .and_then(|c| {
+            c.iter()
+                .find(|x| x["op"] == "commitUpdateKey")
+                .and_then(|x| x["commitment"].as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+    let keys = plan
+        .pending_keys
+        .iter()
+        .map(|k| role_key_view(&prepared.did, k, level, true, &successor_hash, protection))
+        .collect::<Result<Vec<_>, _>>()?;
+    let publication = match prepared.publish {
+        Publish::Server { .. } => json!({ "selfPublish": false }),
+        Publish::SelfPublish => json!({
+            "selfPublish": true,
+            "artifacts": [{
+                "name": "did.jsonl",
+                "mediaType": "application/jsonl",
+                "content": format!("{}\n", prepared.log_entry),
+            }],
+        }),
+    };
+    Ok(KeyRoleCreate::Applied(json!({
+        "did": prepared.did,
+        "outcome": "applied",
+        "method": "webvh",
+        "contextId": context_id,
+        "assuranceLevel": level.number(),
+        "keys": keys,
+        "newVersionId": prepared.version_id,
+        "publication": publication,
+    })))
+}

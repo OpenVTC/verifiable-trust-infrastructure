@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 3,
+  "name": "vtn-key-roles",
+  "kind": "vtn-host",
+  "description": "Verifiable Trust Network (VTN) durable identity with separated key roles: an Ed25519 attestation key (assertionMethod: listings, membership acknowledgements, status lists, the network index), an Ed25519 operational key (authentication), an X25519 messaging key (keyAgreement) and an Ed25519 update key (the did:webvh log's updateKeys, with a committed successor). A key-role template (schemaVersion 3; vta/dids/_shared/0.1 CONVENTIONS §4): its document carries no key member, and the VTA renders every key from the keyRoles layout and the role registry when vta/dids/create creates the identity, at key assurance level 2 or 3. Messaging transports: supply SERVICE_TSP and/or SERVICE_DIDCOMM (built by vta_sdk::did_templates::tsp_service / didcomm_service) to advertise them, and omit either to prune it; both name the same mediator DID. TRUST_TASKS_BASE under URL (no trailing slash) is the Trust-Task base the TrustTaskHTTPS entry advertises.",
+  "methods": [
+    "webvh",
+    "scid:vh"
+  ],
+  "requiredVars": [
+    "URL"
+  ],
+  "optionalVars": {
+    "TRUST_TASKS_BASE": "/v1",
+    "SERVICE_DIDCOMM": null,
+    "SERVICE_TSP": null
+  },
+  "keyRoles": [
+    {
+      "role": "attestation",
+      "algorithms": [
+        "ed25519"
+      ]
+    },
+    {
+      "role": "operational",
+      "algorithms": [
+        "ed25519"
+      ]
+    },
+    {
+      "role": "messaging",
+      "algorithms": [
+        "x25519"
+      ]
+    },
+    {
+      "role": "update",
+      "algorithms": [
+        "ed25519"
+      ]
+    }
+  ],
+  "defaults": {
+    "portable": false,
+    "keyAssurance": {
+      "level": 2,
+      "minimum": 2
+    }
+  },
+  "document": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://www.w3.org/ns/cid/v1",
+      "https://w3id.org/security/multikey/v1"
+    ],
+    "id": "{DID}",
+    "service": [
+      "{SERVICE_TSP}",
+      "{SERVICE_DIDCOMM}",
+      {
+        "id": "{DID}#trust-tasks",
+        "type": "TrustTaskHTTPS",
+        "serviceEndpoint": "{URL}{TRUST_TASKS_BASE}"
+      }
+    ]
+  }
+}

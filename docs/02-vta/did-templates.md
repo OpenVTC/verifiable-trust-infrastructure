@@ -509,6 +509,22 @@ accepted transparently — unknown fields round-trip through
 serialize/deserialize, so a newer VTA's extra metadata survives an older CLI's
 edit-then-upload cycle.
 
+## Key-role templates (`schemaVersion` 3)
+
+A `schemaVersion` 3 template describes a **key-role identity**
+(`vta/dids/_shared/0.1` CONVENTIONS §4): instead of `keys`, it carries a
+`keyRoles` layout — one entry per role (`attestation`, `operational`,
+`messaging`, `update`), each listing its algorithms — and its `document` names
+no key member (`verificationMethod`, `authentication`, …) and no
+`{SLOT}_KEY_*` placeholder. The VTA renders every key itself from the layout
+and the role registry when `vta/dids/create/1.2` creates the identity; such a
+template is never rendered by the level-1 paths. `defaults.keyAssurance.minimum`
+is a floor a creation may not go under (`assuranceLevelBelowTemplate`).
+
+Only `vta/did-templates/*/3.2` stores or returns one; 3.1 callers never see it.
+Built-ins: `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` and
+`persona-key-roles` (`vta_sdk::did_templates::KEY_ROLE_BUILTIN_NAMES`).
+
 ## Tips
 
 - Prefer **one template per concern**. If you need "mediator with TLS" and

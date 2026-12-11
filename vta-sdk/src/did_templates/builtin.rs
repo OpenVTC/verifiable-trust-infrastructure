@@ -33,6 +33,23 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "vtc-host-classical",
 ];
 
+/// Names of the built-in **key-role** templates (`schemaVersion` 3,
+/// CONVENTIONS §4), in alphabetical order: one each for a VTA, a VTC, a VTN and
+/// a persona. Kept apart from [`BUILTIN_NAMES`] because they render only
+/// through `vta/dids/create` — every flow that walks [`BUILTIN_NAMES`] renders
+/// a level-1 document — but [`load_embedded`] resolves both lists.
+pub const KEY_ROLE_BUILTIN_NAMES: &[&str] = &[
+    "persona-key-roles",
+    "vta-key-roles",
+    "vtc-key-roles",
+    "vtn-key-roles",
+];
+
+const PERSONA_KEY_ROLES: &str = include_str!("../../templates/persona-key-roles.json");
+const VTA_KEY_ROLES: &str = include_str!("../../templates/vta-key-roles.json");
+const VTC_KEY_ROLES: &str = include_str!("../../templates/vtc-key-roles.json");
+const VTN_KEY_ROLES: &str = include_str!("../../templates/vtn-key-roles.json");
+
 const AI_AGENT: &str = include_str!("../../templates/ai-agent.json");
 const AI_AGENT_PEER: &str = include_str!("../../templates/ai-agent-peer.json");
 const DIDCOMM_MEDIATOR: &str = include_str!("../../templates/didcomm-mediator.json");
@@ -54,7 +71,7 @@ const DTG_WITNESS: &str = include_str!("../../templates/dtg-witness.json");
 const BALLOT_BOX: &str = include_str!("../../templates/ballot-box.json");
 
 /// Load a built-in template by name. Returns [`TemplateError::BuiltinNotFound`]
-/// for any name not in [`BUILTIN_NAMES`]. The legacy `webvh-*` / `did-hosting-*`
+/// for any name in neither [`BUILTIN_NAMES`] nor [`KEY_ROLE_BUILTIN_NAMES`]. The legacy `webvh-*` / `did-hosting-*`
 /// aliases were removed — operator configs must use the canonical `did-host-*`
 /// names.
 pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
@@ -79,6 +96,10 @@ pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
         "dtg-witness" => DTG_WITNESS,
         "ballot-box" => BALLOT_BOX,
         "vtc-host-classical" => return vtc_host_classical(),
+        "persona-key-roles" => PERSONA_KEY_ROLES,
+        "vta-key-roles" => VTA_KEY_ROLES,
+        "vtc-key-roles" => VTC_KEY_ROLES,
+        "vtn-key-roles" => VTN_KEY_ROLES,
         _ => return Err(TemplateError::BuiltinNotFound(name.to_string())),
     };
     let value: serde_json::Value = serde_json::from_str(raw)?;

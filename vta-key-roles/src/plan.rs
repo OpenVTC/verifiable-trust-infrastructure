@@ -289,6 +289,13 @@ pub struct Plan {
     /// The bound step-up's approval, once given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<Approval>,
+    /// What the method's apply publishes, computed with the preview so the
+    /// approval binds exactly it (CONVENTIONS §6.1): for did:webvh, the signed
+    /// first log entry and where it is published. Opaque to this crate. Held
+    /// with the plan so an apply interrupted after publishing resumes with the
+    /// same artefact rather than computing a second one (R2.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<Value>,
 }
 
 /// The apply request, as [`Plan::check_apply`] compares it.
@@ -339,6 +346,7 @@ impl Plan {
             expires_at: now.saturating_add(ttl_secs),
             state: PlanState::Pending,
             approval: None,
+            prepared: None,
         }
     }
 
@@ -401,6 +409,44 @@ impl Plan {
             return stale(StaleReason::VersionMovedPast);
         }
         Ok(())
+    }
+
+    /// Whether `request` may resume this plan's interrupted apply: it is the
+    /// same caller's same request, the plan was claimed (`Applying`) at least
+    /// `lease_secs` before `now`, so the request that claimed it has stopped,
+    /// and its preview is the one being applied (CONVENTIONS §6.1 items 1 – 3).
+    ///
+    /// The lease is what keeps two live applies from publishing together: a
+    /// resume is refused while the claimant may still be running.
+    pub fn check_resume(
+        &self,
+        request: &ApplyRequest<'_>,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<(), ApplyRefusal> {
+        let stale = |r| Err(ApplyRefusal::Stale(r));
+        if request.caller != self.caller {
+            return stale(StaleReason::Unknown);
+        }
+        if bare(request.type_uri) != self.type_uri || request.request_digest != self.request_digest
+        {
+            return stale(StaleReason::DifferentRequest);
+        }
+        match self.state {
+            PlanState::Applying { since } if now.saturating_sub(since) >= lease_secs => Ok(()),
+            _ => stale(StaleReason::Applied),
+        }
+    }
+
+    /// Re-claim a plan whose apply was interrupted, as of `now`.
+    pub fn resume_apply(&mut self, now: i64) -> Result<(), TransitionRefusal> {
+        match self.state {
+            PlanState::Applying { .. } => {
+                self.state = PlanState::Applying { since: now };
+                Ok(())
+            }
+            _ => Err(TransitionRefusal::NotPending),
+        }
     }
 
     /// Whether `approver` may answer this plan's bound step-up

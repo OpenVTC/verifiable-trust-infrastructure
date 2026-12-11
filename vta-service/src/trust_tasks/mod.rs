@@ -109,6 +109,8 @@ mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
+#[cfg(feature = "webvh")]
+mod dids_create;
 mod dids_step_up;
 mod discovery;
 #[cfg(test)]
@@ -4066,13 +4068,20 @@ dispatch_table! {
     // ─── DID-templates slice (optional contextId selects the scope).
     // `delete` and `render` carry no template shape, so they stay on 2.0;
     // the four that do are served at 3.1 ──
-    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_1 => did_templates::handle_list
+    // 3.2 is the same four, widened for a key-role template (`schemaVersion`
+    // 3, CONVENTIONS §4); each handler holds a template to what its own URI's
+    // version can say (`max_template_schema_version`).
+    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_1
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_2 => did_templates::handle_list
         [ None Metadata false ],
-    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1 => did_templates::handle_create
+    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2 => did_templates::handle_create
         [ Mutating None false ],
-    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_1 => did_templates::handle_get
+    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_1
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_2 => did_templates::handle_get
         [ None Metadata false ],
-    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_1 => did_templates::handle_update
+    vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_1
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2 => did_templates::handle_update
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0 => did_templates::handle_delete
         [ Mutating None false ],
@@ -4160,6 +4169,11 @@ dispatch_table! {
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2 => webvh::handle_dids_create
+        [ Mutating None false ],
+    // A key-role identity (key-roles plan, step 7): mints keys, publishes a
+    // DID. Held for a step-up bound to its preview at level 2.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_2 => dids_create::handle_create
         [ Mutating None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get

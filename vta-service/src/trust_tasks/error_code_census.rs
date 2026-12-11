@@ -422,6 +422,12 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::attestation::report::v0_1::error_codes::EVIDENCE_UNAVAILABLE,
         s::vta::attestation::report::v0_1::error_codes::NOT_ATTESTED,
         s::vta::attestation::status::v0_1::error_codes::NOT_ATTESTED,
+        // vta/dids/create/1.2 at level 2 only (key-roles step 7): a level-3
+        // request is refused `unsupportedKeyType` before its commitment is
+        // read, and this VTA has no witness policy to require one.
+        // Witnessed when level 3 (step 8) and witness policy land.
+        s::vta::dids::create::v1_2::error_codes::RECOVERY_COMMITMENT_REQUIRED,
+        s::vta::dids::create::v1_2::error_codes::WITNESS_REQUIRED,
         // BASELINE-END
     ]
 }
@@ -429,7 +435,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// The ceiling [`unwitnessed`]'s length may never exceed — a ratchet, not a
 /// count. Only *growing* the baseline past it needs an edit, which always
 /// wants a human decision.
-const UNWITNESSED_CEILING: usize = 350;
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

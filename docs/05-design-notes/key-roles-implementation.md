@@ -221,6 +221,53 @@ DIDComm/TSP secrets) and `derive-and-sign*`, confined to `m/26'/9'`. The
 credential issuance through the attestation operation rather than the
 self-key signer.
 
+**Step 7, as built (level 2, creation).** The pinned versions are
+`vta/dids/create/1.2` and `vta/did-templates/*/3.2` (template `schemaVersion`
+3), so the row's `create/1.1` reads as 1.2.
+
+- `vta_sdk::did_templates`: `schemaVersion` 3 is a *key-role template* — a
+  `keyRoles` layout, no `keys`, no key member or key placeholder in its
+  document (`validate::check_key_roles`). `render()` refuses one;
+  `render_key_role_document` renders its non-key members. Built-ins
+  `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` (attestation, operational,
+  messaging, update; `keyAssurance.minimum: 2`) and `persona-key-roles` (no
+  attestation), kept out of `BUILTIN_NAMES`, which callers walk to render
+  level-1 documents. `vta/did-templates/*/3.2` is served beside 3.1; only 3.2
+  stores or returns a v3 template.
+- `operations::did_webvh::key_roles`: the preview checks context (`notFound`
+  for one the caller cannot reach), `KeyMint`, eligibility and
+  `methodParameters`, the level (level 3 `unsupportedKeyType`; a recovery
+  commitment at level 2 `assuranceLevelMismatch`), the template
+  (`templateNotFound`, `templateNotKeyRole`, `assuranceLevelBelowTemplate`) and
+  the layout (`notApplicableToRole` for `authenticator`, or one missing
+  operational / messaging / update). It mints every key pending
+  (`mint_pending`), renders the document (`vta_key_roles::render`), and **signs
+  the first log entry at preview time** with the new update key, committing its
+  successor. The entry, and for a hosting service the URI it reserved, are the
+  plan's `prepared` artefact: the preview shows the exact DID and document, the
+  approval binds them, and an apply never computes a second identity (the SCID
+  is not deterministic across attempts). A hosting service therefore reserves
+  a path at preview; an abandoned preview leaves that reservation to the host's
+  own expiry.
+- The apply (same request plus `previewId`) is held for the plan-bound step-up
+  at level 2 (`dids_step_up::hold_for_step_up`); once approved it claims the
+  plan, **publishes first** (hosting service, or `selfPublish` artefacts), then
+  commits locally — DID record and log, the update-key handles, then the keys'
+  records with the plan spent (`activate_and_complete`) — and audits
+  `did.create`. A failed publish releases the claim. An apply that dies after
+  publishing leaves the plan `Applying`; the same request resumes it once
+  `APPLY_LEASE_SECS` have passed (`Plan::check_resume`, `PlanStore::resume`) and
+  republishes the same entry. A request with no `previewId` and no `dryRun` is
+  held with the preview (`hold_with_preview`).
+- `witnesses` and `scidAlsoKnownAs` / `presentAs: scid` are refused
+  `methodParameterUnsupported` rather than dropped.
+- `vta/dids/create/1.2` is `Keyed` in `vta_sdk::retry_safety`.
+
+**Not yet:** `vta/dids/upgrade/1.1` (a raise needs the webvh update path, whose
+new update key is constrained to the committed `nextKeyHashes`), and the use
+gates on bound keys above, built separately; this step must not merge before
+them.
+
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
 it at once and it changes nothing for level 1. 4 and 5 are the two disciplines

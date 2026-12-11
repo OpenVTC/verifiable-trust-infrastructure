@@ -390,6 +390,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // ── WebVH DIDs ──────────────────────────────────────────────────────
     (trust_tasks::TASK_VTA_DIDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_1, ReadOnly),
+    // A preview (no `previewId`) writes only a plan, and a repeat supersedes it
+    // — the sweep destroys the first plan's keys. An apply spends its plan, so a
+    // repeat cannot create a second identity: it is refused `previewStale`. But
+    // a lost reply to an apply leaves the caller without the new DID and its
+    // publication artefacts, which only the cached response can return: keyed,
+    // and replayed (the response carries public material only).
+    (trust_tasks::TASK_VTA_DIDS_CREATE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
@@ -440,6 +447,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_GET_3_1, ReadOnly),
     (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_1, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_LIST_3_2, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_GET_3_2, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0, RetrySafe),
     // Render is a pure function of template + variables.
     (trust_tasks::TASK_DID_TEMPLATES_RENDER_2_0, ReadOnly),
