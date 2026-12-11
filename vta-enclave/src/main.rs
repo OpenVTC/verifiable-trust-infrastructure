@@ -684,7 +684,12 @@ mod tests {
 
     #[test]
     fn clock_sync_runs_before_anything_that_reads_the_time() {
-        let main = include_str!("main.rs");
+        // Only `main`'s own body, so a mention elsewhere in the file (a doc
+        // comment, a helper above `main`) neither fails nor satisfies this.
+        let file = include_str!("main.rs");
+        let start = file.find("async fn main()").expect("main is in main.rs");
+        let len = file[start..].find("\n}\n").expect("main ends");
+        let main = &file[start..start + len];
         let at = |call: &str| {
             main.find(call)
                 .unwrap_or_else(|| panic!("{call} not in main"))
