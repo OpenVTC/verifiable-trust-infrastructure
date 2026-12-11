@@ -18,7 +18,9 @@ use vta_sdk::x509_issuer::X509TrustAnchors;
 use vti_common::auth::PurposeVmResolver;
 use vti_common::error::AppError;
 
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
+#[cfg(feature = "bbs")]
+use crate::credentials::vm_resolver::check_issuer_binding;
 
 // ── Verifier side: verify a presented vp_token (Phase 3, task 3.4) ──
 //
@@ -656,9 +658,11 @@ pub(crate) fn check_di_binding(
 /// Checks, in order: the holder `eddsa-jcs-2022` proof over the VP (minus its
 /// proof), with `proofPurpose` `authentication`; the nonce + audience bind
 /// `expected_nonce` + `expected_aud` ([`check_di_binding`]); then, for each `verifiableCredential`, the
-/// issuer's `eddsa-jcs-2022` proof (verification method **bound to the VC
-/// `issuer`**) and W3C temporal validity (`validFrom` / `validUntil`). Issuer
-/// and holder keys resolve through `did_resolver` (`did:key` locally).
+/// issuer's proof set (every proof's verification method **bound to the VC
+/// `issuer`**, and a proof under each algorithm the issuer publishes for
+/// attestation, VTI-KEY-222) and W3C temporal validity (`validFrom` /
+/// `validUntil`). Issuer and holder keys resolve through `did_resolver`
+/// (`did:key` locally).
 async fn verify_di_vp(
     vp: &Value,
     expected_aud: &str,
@@ -666,10 +670,18 @@ async fn verify_di_vp(
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     now: DateTime<Utc>,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
-    use affinidi_data_integrity::DataIntegrityProof;
-
     let resolver = DidVmResolver::new(did_resolver.cloned());
+    verify_di_vp_with(vp, expected_aud, expected_nonce, &resolver, now).await
+}
 
+/// [`verify_di_vp`] over a resolver the caller supplies.
+pub(super) async fn verify_di_vp_with(
+    vp: &Value,
+    expected_aud: &str,
+    expected_nonce: &str,
+    resolver: &dyn vti_common::auth::PurposeVmResolver,
+    now: DateTime<Utc>,
+) -> Result<Vec<VerifiedPresentation>, AppError> {
     // 1. Holder proof over the VP (minus its proof).
     let proof_val = vp
         .get("proof")
@@ -703,7 +715,7 @@ async fn verify_di_vp(
         let r = crate::credentials::proof_set::verify_one(
             proof,
             &vp_unsigned,
-            &resolver,
+            resolver,
             vti_common::auth::ProofPurpose::Authentication,
         )
         .await;
@@ -740,27 +752,15 @@ async fn verify_di_vp(
             })
             .ok_or_else(|| AppError::Validation("DI VC has no `issuer`".into()))?;
 
-        let vc_proof_val = vc
-            .get("proof")
-            .ok_or_else(|| AppError::Validation("DI VC has no issuer `proof`".into()))?;
-        let vc_proof: DataIntegrityProof =
-            serde_json::from_value(vc_proof_val.clone()).map_err(|e| {
-                AppError::Validation(format!("DI VC proof is not a Data-Integrity proof: {e}"))
-            })?;
-        // Bind the signing key to the VC issuer.
-        check_issuer_binding(&vc_proof.verification_method, &issuer_did)?;
-        let mut vc_unsigned = vc.clone();
-        if let Some(obj) = vc_unsigned.as_object_mut() {
-            obj.remove("proof");
+        if vc.get("proof").is_none() {
+            return Err(AppError::Validation("DI VC has no issuer `proof`".into()));
         }
-        crate::credentials::proof_set::verify_one(
-            &vc_proof,
-            &vc_unsigned,
-            &resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await
-        .map_err(|e| AppError::Validation(format!("DI VC issuer proof did not verify: {e}")))?;
+        // The issuer's proof set, read as every other VTC credential verifier
+        // reads it: each proof bound to the VC issuer, every evaluated proof
+        // valid, and none stripped from a hybrid issuer's set (VTI-KEY-222).
+        crate::credentials::proof_set::verify_issued(vc, &issuer_did, resolver)
+            .await
+            .map_err(|e| AppError::Validation(format!("DI VC issuer proof did not verify: {e}")))?;
 
         check_w3c_temporal(vc, now)?;
         // Also the VC 1.1 names, and a credential stating both refused.

@@ -1635,3 +1635,143 @@ fn refuses_a_proof_whose_alg_is_not_its_keys() {
         "{err:?}"
     );
 }
+
+// ── VTI-KEY-222: a presented credential from a hybrid issuer ──────────────
+
+const HYBRID_ISSUER: &str = "did:web:hybrid-issuer.example";
+
+/// An issuer whose DID document publishes an Ed25519 and an ML-DSA-44
+/// attestation key; every other DID (the did:key holder) resolves as usual.
+struct HybridIssuer {
+    keys: Vec<affinidi_secrets_resolver::secrets::Secret>,
+    others: crate::credentials::vm_resolver::DidVmResolver,
+}
+
+#[async_trait::async_trait]
+impl vti_common::auth::PurposeVmResolver for HybridIssuer {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        purpose: vti_common::auth::ProofPurpose,
+    ) -> Result<affinidi_data_integrity::ResolvedKey, affinidi_data_integrity::DataIntegrityError>
+    {
+        if !vm.starts_with(HYBRID_ISSUER) {
+            return self.others.resolve_vm_for_purpose(vm, purpose).await;
+        }
+        let key = self.keys.iter().find(|k| k.id == vm).ok_or_else(|| {
+            affinidi_data_integrity::DataIntegrityError::Resolver(format!("no key {vm}"))
+        })?;
+        Ok(affinidi_data_integrity::ResolvedKey::new(
+            key.get_key_type(),
+            key.get_public_bytes().to_vec(),
+        ))
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: vti_common::auth::ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        if did != HYBRID_ISSUER {
+            return self.others.published_key_types(did, purpose).await;
+        }
+        Ok(self.keys.iter().map(|k| k.get_key_type()).collect())
+    }
+}
+
+/// A did:key holder's DI VP over one credential `HYBRID_ISSUER` signed with
+/// the proofs at `kept` of its Ed25519 + ML-DSA-44 set.
+async fn hybrid_vp(issuer: &HybridIssuer, kept: &[usize], aud: &str, nonce: &str) -> Value {
+    use affinidi_data_integrity::signer::Signer as DiSigner;
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    use affinidi_secrets_resolver::secrets::Secret;
+
+    let holder_did = affinidi_crypto::did_key::ed25519_pub_to_did_key(
+        SigningKey::from_bytes(&[0x61; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let holder_vm = format!(
+        "{holder_did}#{}",
+        holder_did.strip_prefix("did:key:").unwrap()
+    );
+    let holder = Secret::generate_ed25519(Some(&holder_vm), Some(&[0x61; 32]));
+
+    let mut vc = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential", "MembershipCredential"],
+        "issuer": HYBRID_ISSUER,
+        "validFrom": "2020-01-01T00:00:00Z",
+        "credentialSubject": { "id": holder_did }
+    });
+    let signers: Vec<&dyn DiSigner> = issuer.keys.iter().map(|k| k as &dyn DiSigner).collect();
+    let proofs = DataIntegrityProof::sign_multi(
+        &vc,
+        &signers,
+        SignOptions::new().with_proof_purpose("assertionMethod"),
+    )
+    .await
+    .unwrap();
+    let kept: Vec<_> = kept.iter().map(|i| proofs[*i].clone()).collect();
+    vc["proof"] = if kept.len() == 1 {
+        serde_json::to_value(&kept[0]).unwrap()
+    } else {
+        serde_json::to_value(&kept).unwrap()
+    };
+
+    let mut vp = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiablePresentation"],
+        "holder": holder_did,
+        "verifiableCredential": [vc],
+        "nonce": nonce,
+        "domain": aud,
+    });
+    let proof = DataIntegrityProof::sign(
+        &vp,
+        &holder,
+        SignOptions::new().with_proof_purpose("authentication"),
+    )
+    .await
+    .unwrap();
+    vp["proof"] = serde_json::to_value(&proof).unwrap();
+    vp
+}
+
+/// VTI-KEY-222 on a presented Data Integrity credential: a hybrid issuer's
+/// credential verifies with its whole proof set, and is refused with either
+/// proof stripped — the classical one alone (the downgrade a quantum attacker
+/// would not need) or the post-quantum one alone.
+#[tokio::test]
+async fn vti_key_222_a_presented_credential_stripped_from_a_hybrid_set_is_refused() {
+    use affinidi_secrets_resolver::secrets::Secret;
+    let aud = "did:web:vtc.example";
+    let nonce = "hybrid-nonce";
+    let issuer = HybridIssuer {
+        keys: vec![
+            Secret::generate_ed25519(Some(&format!("{HYBRID_ISSUER}#key-0")), Some(&[0x62; 32])),
+            Secret::generate_ml_dsa_44(Some(&format!("{HYBRID_ISSUER}#key-1")), Some(&[0x63; 32])),
+        ],
+        others: crate::credentials::vm_resolver::DidVmResolver::new(None),
+    };
+
+    let full = hybrid_vp(&issuer, &[0, 1], aud, nonce).await;
+    let out = super::verify::verify_di_vp_with(&full, aud, nonce, &issuer, Utc::now())
+        .await
+        .expect("the whole set verifies");
+    assert_eq!(out[0].issuer_did, HYBRID_ISSUER);
+
+    for kept in [0, 1] {
+        let stripped = hybrid_vp(&issuer, &[kept], aud, nonce).await;
+        let err = super::verify::verify_di_vp_with(&stripped, aud, nonce, &issuer, Utc::now())
+            .await
+            .expect_err("a stripped set is refused");
+        assert!(
+            matches!(&err, AppError::Validation(m) if m.contains("VTI-KEY-222")),
+            "kept {kept}: {err:?}"
+        );
+    }
+}

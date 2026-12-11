@@ -9,7 +9,7 @@
 //! VTC's own [`DidVmResolver`](super::vm_resolver::DidVmResolver) to it.
 
 pub(crate) use vta_sdk::trust_task_proof::proof_set::{
-    accept_all, proof_set, proof_signer_did, verify_one,
+    accept_all, proof_set, proof_signer_did, require_published_algorithms, verify_one,
 };
 
 use serde_json::Value as JsonValue;
@@ -19,9 +19,11 @@ use vti_common::auth::{ProofPurpose, PurposeVmResolver};
 /// `issuer_did` — checked before any signature, so a proof naming someone else
 /// is refused as the wrong author rather than reached by happening to verify —
 /// and every checkable proof valid under `assertionMethod` over the
-/// proof-stripped document.
+/// proof-stripped document, with a proof under each algorithm the issuer
+/// publishes for attestation (VTI-KEY-222).
 ///
-/// The reading the invitation, recognition and join-criterion paths share.
+/// The reading the invitation, recognition, join-criterion, directory,
+/// election and presented-credential paths share.
 /// Errors are the reason, for the caller to wrap in its own refusal.
 pub(crate) async fn verify_issued(
     doc: &JsonValue,
@@ -45,9 +47,17 @@ pub(crate) async fn verify_issued(
         let r = verify_one(proof, &unsigned, resolver, ProofPurpose::AssertionMethod).await;
         outcomes.push((did, r));
     }
-    accept_all(&outcomes)
-        .map(|_| ())
-        .map_err(|e| format!("signature did not verify: {e}"))
+    let signer = accept_all(&outcomes).map_err(|e| format!("signature did not verify: {e}"))?;
+
+    // VTI-KEY-222: a credential carries a verifying proof under every
+    // algorithm its issuer publishes for attestation that this node accepts,
+    // so a proof stripped from a hybrid issuer's set is refused — as
+    // `vta_sdk::trust_task_proof::verify_proof_set` requires on the VTA.
+    let published = resolver
+        .published_key_types(&signer, ProofPurpose::AssertionMethod)
+        .await
+        .map_err(|e| format!("the issuer's published attestation keys could not be read: {e}"))?;
+    require_published_algorithms(&proofs, &published)
 }
 
 #[cfg(test)]
