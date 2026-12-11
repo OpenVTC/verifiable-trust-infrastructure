@@ -727,3 +727,202 @@ async fn an_ml_dsa_87_key_is_served_only_over_keys_shared_0_3() {
     .await;
     assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
 }
+
+// ── keys/rename/0.2 consumer item 3a ────────────────────────────────────
+
+/// A `keys/rename` request at `uri` from `caller`.
+async fn rename(
+    state: &AppState,
+    caller: &AuthClaims,
+    uri: &str,
+    key_id: &str,
+    owner: Option<&str>,
+    new_key_id: &str,
+) -> Value {
+    let mut payload = json!({ "keyId": key_id, "newKeyId": new_key_id });
+    if let Some(owner) = owner {
+        payload["keyOwner"] = owner.into();
+    }
+    body(&keys::handle_rename(state, caller, doc(uri, payload)).await)
+}
+
+/// Store a key record at `key_id` with `purpose`, in context `test-ctx`.
+async fn plant(state: &AppState, key_id: &str, purpose: vta_sdk::keys::KeyPurpose) {
+    vta_keys::save_key_record(
+        &state.keys_ks,
+        key_id,
+        &format!("m/26'/2'/0'/{}'", next_index()),
+        vta_sdk::keys::KeyType::Ed25519,
+        "z6MkPlantedRenameKey",
+        key_id,
+        Some("test-ctx"),
+        None,
+        purpose,
+    )
+    .await
+    .unwrap();
+}
+
+const RENAME_0_2: &str = vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_2;
+const DID_VM: &str = "did:webvh:QmScid:example.com#key-0";
+
+/// Item 3a, first case: a verification method or an update key of a DID
+/// document the VTA maintains is refused `keys:invalidArgument` with the fix
+/// in the message, and stays where it is.
+#[tokio::test]
+async fn keys_rename_0_2_refuses_a_did_documents_key_as_invalid_argument() {
+    use vta_sdk::keys::KeyPurpose;
+    let (state, _dir) = build_signing_test_app_state().await;
+    for (id, purpose) in [
+        (DID_VM, KeyPurpose::DidVerificationMethod),
+        (
+            "did:webvh:QmScid:example.com#pre-rotation-0",
+            KeyPurpose::DidUpdate,
+        ),
+    ] {
+        plant(&state, id, purpose).await;
+        let out = rename(&state, &super_admin(ALICE), RENAME_0_2, id, None, "bare").await;
+        assert_eq!(code(&out), Some("keys:invalidArgument"), "{out}");
+        assert!(
+            out["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("realign-keys")),
+            "the refusal names the fix: {out}"
+        );
+        let still: Option<vta_sdk::keys::KeyRecord> =
+            state.keys_ks.get(crate::keys::store_key(id)).await.unwrap();
+        assert!(still.is_some(), "{id} stays at its DID URL");
+    }
+}
+
+/// Item 3a: the DID-bound check is decided only for a key within the caller's
+/// reach. One out of reach is `keys:notFound`, the same answer as a key that
+/// does not exist.
+#[tokio::test]
+async fn keys_rename_0_2_answers_an_unreachable_did_documents_key_as_absent() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    plant(
+        &state,
+        DID_VM,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+    )
+    .await;
+    let bob = context_admin(BOB);
+    let seen = rename(&state, &bob, RENAME_0_2, DID_VM, None, "bare").await;
+    let absent = rename(
+        &state,
+        &bob,
+        RENAME_0_2,
+        "did:webvh:QmScid:example.com#key-9",
+        None,
+        "bare",
+    )
+    .await;
+    assert_eq!(code(&seen), Some("keys:notFound"), "{seen}");
+    assert_eq!(code(&absent), Some("keys:notFound"), "{absent}");
+}
+
+/// Item 3a, second case: a `newKeyId` that is a DID URL is
+/// `keys:invalidArgument`, whatever key `keyId` names.
+#[tokio::test]
+async fn keys_rename_0_2_refuses_a_did_url_new_key_id_as_invalid_argument() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    create(&state, &super_admin(ALICE), "signing").await;
+    for key_id in ["signing", "no-such-key"] {
+        let out = rename(
+            &state,
+            &super_admin(ALICE),
+            RENAME_0_2,
+            key_id,
+            None,
+            "did:web:example.com#key-0",
+        )
+        .await;
+        assert_eq!(code(&out), Some("keys:invalidArgument"), "{out}");
+    }
+}
+
+/// Item 3a, third case: a DID URL `keyId` with `keyOwner`
+/// (CONVENTIONS §6.3 item 3).
+#[tokio::test]
+async fn keys_rename_0_2_refuses_a_did_url_key_id_with_key_owner_as_invalid_argument() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let out = rename(
+        &state,
+        &super_admin(ALICE),
+        RENAME_0_2,
+        "did:key:z6MkSomething#key-0",
+        Some(BOB),
+        "bare",
+    )
+    .await;
+    assert_eq!(code(&out), Some("keys:invalidArgument"), "{out}");
+}
+
+/// Item 2: `permissionDenied` is decided first, before any of item 3a.
+#[tokio::test]
+async fn keys_rename_0_2_permission_denied_comes_first() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    plant(
+        &state,
+        DID_VM,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+    )
+    .await;
+    let reader = AuthClaims {
+        did: BOB.into(),
+        role: Role::Reader,
+        allowed_contexts: vec!["test-ctx".into()],
+        ..Default::default()
+    };
+    for (key_id, owner, new) in [
+        (DID_VM, None, "bare"),
+        ("signing", None, "did:web:example.com#key-0"),
+        ("did:key:z6MkSomething#key-0", Some(ALICE), "bare"),
+    ] {
+        let out = rename(&state, &reader, RENAME_0_2, key_id, owner, new).await;
+        assert_eq!(code(&out), Some("permissionDenied"), "{out}");
+    }
+}
+
+/// A `did:key` document is derived from its key and maintained by no one, so
+/// its key is still renamed.
+#[tokio::test]
+async fn keys_rename_0_2_still_renames_a_did_key_identity_key() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let id = "did:key:z6MkIdentity#z6MkIdentity";
+    plant(&state, id, vta_sdk::keys::KeyPurpose::DidKeyIdentity).await;
+    let out = rename(
+        &state,
+        &super_admin(ALICE),
+        RENAME_0_2,
+        id,
+        None,
+        "identity",
+    )
+    .await;
+    assert_eq!(out["payload"]["keyId"], "identity", "{out}");
+}
+
+/// `keys/rename/0.1` declares no `keys:invalidArgument`, so the same refusal
+/// stays `malformedRequest` there.
+#[tokio::test]
+async fn keys_rename_0_1_keeps_malformed_request_for_a_did_documents_key() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    plant(
+        &state,
+        DID_VM,
+        vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+    )
+    .await;
+    let out = rename(
+        &state,
+        &super_admin(ALICE),
+        vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_1,
+        DID_VM,
+        None,
+        "bare",
+    )
+    .await;
+    assert_eq!(code(&out), Some("malformedRequest"), "{out}");
+}

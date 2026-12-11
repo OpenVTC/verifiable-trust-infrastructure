@@ -1170,7 +1170,7 @@ digest = "sha256:998677fd1fb6323edc339b82bad9651fc1f0007c353c897acb97be01bd0b2a6
 slug = "keys/rename"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/rename/0.2"
-digest = "sha256:0e10a75acb1bd86ce032688998a43db5c8b47b84f68ebb54743c27b50a821476"
+digest = "sha256:6a2e95273ec9b0d0c6ded8536625c44dadf0b5ae7f0914b6485a2e420d42eb85"
 
 [[task]]
 slug = "keys/revoke"

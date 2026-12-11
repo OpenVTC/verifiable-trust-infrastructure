@@ -224,7 +224,7 @@ pub(super) async fn handle_rename(
         Err(resp) => return resp,
     };
     // The new name stays in the key's own namespace (`keys/rename/0.2`).
-    match operations::keys::rename_key(
+    match operations::keys::rename_key_typed(
         &state.keys_ks,
         &state.audit_sink,
         auth,
@@ -235,8 +235,21 @@ pub(super) async fn handle_rename(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e @ crate::error::AppError::Conflict(_)) => key_names::naming_refusal(&doc, e),
-        Err(e) => key_names::refusal(&doc, &named, e),
+        // `keys/rename/0.2` item 3a. 0.1 declares no such code, so there the
+        // refusal stays `malformedRequest`.
+        Err(operations::keys::KeyRenameError::InvalidArgument(m))
+            if key_names::owner_aware(&doc) =>
+        {
+            reject_declared(
+                &doc,
+                vti_specs::keys::rename::v0_2::error_codes::INVALID_ARGUMENT,
+                m,
+            )
+        }
+        Err(e) => match crate::error::AppError::from(e) {
+            e @ crate::error::AppError::Conflict(_) => key_names::naming_refusal(&doc, e),
+            e => key_names::refusal(&doc, &named, e),
+        },
     }
 }
 
