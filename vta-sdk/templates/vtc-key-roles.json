@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "name": "vtc-key-roles",
   "kind": "vtc-host",
-  "description": "Verifiable Trust Community (VTC) durable identity with separated key roles: an Ed25519 attestation key (assertionMethod, the only key credentials and status lists are signed with), an Ed25519 operational key (authentication), an X25519 messaging key (keyAgreement) and an Ed25519 update key (the did:webvh log's updateKeys, with a committed successor). A key-role template (schemaVersion 3; vta/dids/_shared/0.1 CONVENTIONS §4): its document carries no key member, and the VTA renders every key from the keyRoles layout and the role registry when vta/dids/create creates the identity, at key assurance level 2 or 3. Messaging transports: supply SERVICE_TSP and/or SERVICE_DIDCOMM (built by vta_sdk::did_templates::tsp_service / didcomm_service) to advertise them, and omit either to prune it; both name the same mediator DID. The services are vtc-host's: REST, status lists, the Trust-Task base and the member sign-in portal, under URL (no trailing slash).",
+  "description": "Verifiable Trust Community (VTC) durable identity with separated key roles: Ed25519 and ML-DSA-44 attestation keys (assertionMethod: the only keys credentials and status lists are signed with, as a proof set), an Ed25519 operational key (authentication), an X25519 messaging key (keyAgreement) and an Ed25519 update key (the did:webvh log's updateKeys, with a committed successor). A key-role template (schemaVersion 3; vta/dids/_shared/0.1 CONVENTIONS §4): its document carries no key member, and the VTA renders every key from the keyRoles layout and the role registry when vta/dids/create creates the identity, at key assurance level 2 or 3. Messaging transports: supply SERVICE_TSP and/or SERVICE_DIDCOMM (built by vta_sdk::did_templates::tsp_service / didcomm_service) to advertise them, and omit either to prune it; both name the same mediator DID. The services are vtc-host's: REST, status lists, the Trust-Task base and the member sign-in portal, under URL (no trailing slash).",
   "methods": [
     "webvh",
     "scid:vh"
@@ -23,7 +23,8 @@
     {
       "role": "attestation",
       "algorithms": [
-        "ed25519"
+        "ed25519",
+        "mldsa44"
       ]
     },
     {
