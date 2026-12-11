@@ -102,11 +102,28 @@ hierarchy.
 
 ### 2.3 Seed storage
 
-Choose **OS keyring** for local development. The seed is stored in your
-platform's credential manager (macOS Keychain, GNOME Keyring, etc.).
-For headless / server deployments see the built-in alternatives
-(AWS Secrets Manager, GCP Secret Manager, Azure Key Vault, config-seed
-in `config.toml`).
+The wizard offers only backends that this build has. The storage-encryption
+and JWT signing keys derive from the seed, so a seed kept in the clear
+(inlined in `config.toml` or in a plaintext file) is not offered unless
+`VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1` is set, for local development
+only. (`vta setup --from` and the VTA itself still accept one on this
+release.)
+
+The highlighted default is one that also starts unattended on this host:
+
+- **macOS / Windows**: **OS keyring** (Keychain, Credential Manager).
+- **Linux**: **Encrypted file** → **Passphrase in a file**. The Linux keyring is
+  the login session's Secret Service, which a system service does not have; on
+  a host with no session bus (a VPS over SSH, a container) it is not offered at
+  all. The wizard suggests `seed.passphrase` beside `config.toml` and offers to
+  create it with a random passphrase at mode 0600. Keep a copy of it apart from
+  the data directory. On a host with a TPM 2.0 (feature `tpm`), the TPM is the
+  default key source instead.
+
+Cloud backends (AWS, GCP, Azure, HashiCorp Vault, Kubernetes) are offered when
+compiled in. A systemd credential can key the encrypted file only when setup
+itself runs with that credential delivered (`$CREDENTIALS_DIRECTORY`); the
+wizard refuses it at once otherwise.
 
 ### 2.4 VTA DID (optional but recommended)
 
@@ -545,15 +562,10 @@ vta acl delete <temp-did>
 
 ### "Keyring not available" errors
 
-Common in headless / SSH sessions. Use `config-seed` for the VTA seed
-and a keyring-less PNM session:
-
-```bash
-# VTA: pick "Config file (hex in TOML)" during setup
-cargo run --package vta-service \
-    --no-default-features \
-    --features setup,config-seed,rest -- setup
-```
+Common in headless / SSH sessions. For the VTA seed, choose **Encrypted
+file** → **Passphrase in a file** in `vta setup` (the default on Linux); the
+VTA reads the passphrase file at every start, so it starts unattended. A seed
+inlined in `config.toml` is not offered (see 2.3).
 
 ---
 

@@ -371,86 +371,127 @@ fn prompt_services(p: &dyn Prompter) -> Result<ServiceSelection, DynErr> {
     }
 }
 
+// The host probe, the backend menu and the `encrypted_file` questions are
+// shared with `vtc setup` (`vti_secrets::setup`), so both wizards offer the
+// same backends, defaults and checks on the same host.
+use vti_secrets::setup::{BackendKind, BackendOption, CompiledBackends, SeedHost, ServiceNames};
+
+/// How the shared secret questions name the VTA.
+const VTA_NAMES: ServiceNames = ServiceNames {
+    service: "VTA",
+    setup_command: "vta setup",
+    noun: "seed",
+    encrypted_file_default: "<data_dir>/seed.enc",
+    recovery: "the mnemonic still recovers it",
+};
+
+/// What this host offers for keeping the master seed, read once before the
+/// backend question so the menu offers only what will work.
+///
+/// The storage-encryption and JWT signing keys derive from the master seed, so
+/// a seed kept in the clear protects nothing. The wizard withholds the
+/// cleartext backends unless [`ALLOW_INSECURE_SEED_BACKEND_ENV`] is `1`, and
+/// then offers them marked development only. (On this release line `vta setup
+/// --from` and the daemon still accept one; later releases refuse it, SEC-4254.)
+///
+/// [`ALLOW_INSECURE_SEED_BACKEND_ENV`]: crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
+fn detect_seed_host() -> SeedHost {
+    SeedHost::detect(
+        std::env::var(crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV)
+            .is_ok_and(|v| v == "1"),
+    )
+}
+
+/// The backends this build has.
+fn compiled_backends() -> CompiledBackends {
+    CompiledBackends {
+        aws: cfg!(feature = "aws-secrets"),
+        gcp: cfg!(feature = "gcp-secrets"),
+        azure: cfg!(feature = "azure-secrets"),
+        vault: cfg!(feature = "vault-secrets"),
+        k8s: cfg!(feature = "k8s-secrets"),
+        config: cfg!(feature = "config-seed"),
+        keyring: cfg!(feature = "keyring"),
+    }
+}
+
+/// The seed-backend menu for `host`, and the index of its default.
+///
+/// Every entry is a backend this build has and the engine will accept; the
+/// default is one that also starts unattended here. Notes on what was left out,
+/// and why, are returned for the operator.
+fn backend_menu(host: &SeedHost) -> (Vec<BackendOption>, usize, Vec<String>) {
+    let mut menu = vti_secrets::setup::backend_menu(&compiled_backends(), host);
+    if menu.cleartext_withheld {
+        menu.notes.push(format!(
+            "A seed kept in the clear (config.toml or a plaintext file) is not offered: the \
+             storage-encryption and JWT signing keys derive from the seed, so anyone who can \
+             read that file holds them. For local development only, set {}=1.",
+            crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV
+        ));
+    }
+    (menu.options, menu.default, menu.notes)
+}
+
 /// Prompt for the seed-store backend, returning the typed [`SecretsBackendInput`]
-/// the engine consumes. Only backends compiled into this build are offered.
-async fn configure_secrets(p: &dyn Prompter) -> Result<SecretsBackendInput, DynErr> {
-    let mut labels: Vec<&str> = Vec::new();
-    let mut tags: Vec<&str> = Vec::new();
+/// the engine consumes. Only backends compiled into this build, and accepted by
+/// setup and by the daemon on this host, are offered (see [`SeedHost`]).
+async fn configure_secrets(
+    p: &dyn Prompter,
+    host: &SeedHost,
+    config_path: &Path,
+) -> Result<SecretsBackendInput, DynErr> {
+    let (options, default, notes) = backend_menu(host);
+    if !notes.is_empty() {
+        eprintln!();
+        for note in &notes {
+            eprintln!("  \x1b[2m{note}\x1b[0m");
+        }
+    }
+    let labels: Vec<&str> = options.iter().map(|o| o.label).collect();
 
-    #[cfg(feature = "aws-secrets")]
-    {
-        labels.push("AWS Secrets Manager");
-        tags.push("aws");
-    }
-    #[cfg(feature = "gcp-secrets")]
-    {
-        labels.push("GCP Secret Manager");
-        tags.push("gcp");
-    }
-    #[cfg(feature = "azure-secrets")]
-    {
-        labels.push("Azure Key Vault");
-        tags.push("azure");
-    }
-    #[cfg(feature = "vault-secrets")]
-    {
-        labels.push("HashiCorp Vault");
-        tags.push("vault");
-    }
-    #[cfg(feature = "k8s-secrets")]
-    {
-        labels.push("Kubernetes Secret");
-        tags.push("k8s");
-    }
-    #[cfg(feature = "config-seed")]
-    {
-        labels.push("Config file (hex-encoded seed in config.toml)");
-        tags.push("config");
-    }
-    #[cfg(feature = "keyring")]
-    {
-        labels.push("OS keyring");
-        tags.push("keyring");
-    }
-    labels.push("Encrypted file (passphrase, systemd-creds or TPM key)");
-    tags.push("encrypted-file");
-    labels.push("Plaintext file (NOT recommended)");
-    tags.push("plaintext");
-
-    // If only one backend is compiled, use it without prompting.
+    // If only one backend is on offer, use it without prompting.
     let choice = if labels.len() == 1 {
+        eprintln!("  Seed storage backend: {}", labels[0]);
         0
     } else {
-        p.select("Seed storage backend", &labels, 0)?
+        p.select("Seed storage backend", &labels, default)?
     };
-    let tag = tags[choice];
+    let kind = options[choice].kind;
 
     #[cfg(feature = "aws-secrets")]
-    if tag == "aws" {
+    if kind == BackendKind::Aws {
         return prompt_aws_secrets(p).await;
     }
     #[cfg(feature = "gcp-secrets")]
-    if tag == "gcp" {
+    if kind == BackendKind::Gcp {
         return prompt_gcp_secrets(p).await;
     }
     #[cfg(feature = "azure-secrets")]
-    if tag == "azure" {
+    if kind == BackendKind::Azure {
         return prompt_azure_secrets(p);
     }
     #[cfg(feature = "vault-secrets")]
-    if tag == "vault" {
+    if kind == BackendKind::Vault {
         return prompt_vault_secrets(p);
     }
     #[cfg(feature = "k8s-secrets")]
-    if tag == "k8s" {
+    if kind == BackendKind::K8s {
         return prompt_k8s_secrets(p);
     }
     #[cfg(feature = "config-seed")]
-    if tag == "config" {
+    if kind == BackendKind::Config {
         return Ok(SecretsBackendInput::ConfigSeed);
     }
     #[cfg(feature = "keyring")]
-    if tag == "keyring" {
+    if kind == BackendKind::Keyring {
+        if host.keyring_is_session_only {
+            eprintln!();
+            eprintln!(
+                "  \x1b[2m{}\x1b[0m",
+                vti_secrets::setup::session_keyring_note(&VTA_NAMES)
+            );
+        }
         let service = p.text(
             "Keyring service name (use a unique name per VTA instance)",
             Some("vta"),
@@ -459,10 +500,10 @@ async fn configure_secrets(p: &dyn Prompter) -> Result<SecretsBackendInput, DynE
         )?;
         return Ok(SecretsBackendInput::Keyring { service });
     }
-    if tag == "encrypted-file" {
-        return prompt_encrypted_file_secrets(p);
+    if kind == BackendKind::EncryptedFile {
+        return prompt_encrypted_file_secrets(p, host, config_path);
     }
-    if tag == "plaintext" {
+    if kind == BackendKind::Plaintext {
         eprintln!();
         eprintln!("\x1b[1;33m╔══════════════════════════════════════════════════════════╗");
         eprintln!("║  WARNING: Plaintext storage is NOT secure.               ║");
@@ -473,78 +514,40 @@ async fn configure_secrets(p: &dyn Prompter) -> Result<SecretsBackendInput, DynE
         return Ok(SecretsBackendInput::Plaintext);
     }
 
-    unreachable!("selected backend tag does not match any compiled feature")
+    unreachable!("selected backend does not match any compiled feature")
 }
 
-/// The `encrypted_file` backend's key-encryption key source and location.
-/// The KEK has to be readable now: setup writes the seed with it.
-fn prompt_encrypted_file_secrets(p: &dyn Prompter) -> Result<SecretsBackendInput, DynErr> {
-    use vti_secrets::KekSource;
-
-    #[allow(unused_mut)]
-    let mut labels = vec![
-        "Passphrase in a file",
-        "Passphrase in a systemd credential",
-        "32-byte key in a systemd credential (systemd-creds)",
-    ];
-    #[cfg(all(feature = "tpm", target_os = "linux"))]
-    labels.push("Key sealed to this host's TPM 2.0");
-    let choice = p.select("Key-encryption key source", &labels, 0)?;
-    let credential = |prompt: &str| p.text(prompt, None, false, None);
-    let kek = match choice {
-        0 => KekSource::Passphrase {
-            file: Some(PathBuf::from(p.text(
-                "Passphrase file (readable by the VTA user only; never put the passphrase in config)",
-                None,
-                false,
-                None,
-            )?)),
-            credential: None,
-        },
-        1 => KekSource::Passphrase {
-            file: None,
-            credential: Some(credential(
-                "systemd credential name (LoadCredential=/LoadCredentialEncrypted=)",
-            )?),
-        },
-        2 => KekSource::SystemdCreds {
-            credential: credential("systemd credential name holding the key")?,
-        },
-        _ => {
-            let pcrs = p.text(
-                "Bind to SHA-256 PCRs (comma-separated, e.g. 7; empty for none)",
-                None,
-                true,
-                Some(&|s: &str| parse_pcr_list(s).map(|_| ())),
-            )?;
-            KekSource::Tpm {
-                pcrs: parse_pcr_list(&pcrs)?,
-                tcti: None,
-            }
-        }
-    };
-    let path = p.text(
-        "Encrypted file path (empty for <data_dir>/seed.enc)",
-        None,
-        true,
-        None,
-    )?;
-    Ok(SecretsBackendInput::EncryptedFile {
-        path: (!path.trim().is_empty()).then(|| PathBuf::from(path.trim())),
-        kek,
-    })
+/// The `encrypted_file` backend's key-encryption key source and location
+/// (`vti_secrets::setup::prompt_encrypted_file`, each choice checked as it is
+/// made: setup writes the seed with it).
+fn prompt_encrypted_file_secrets(
+    p: &dyn Prompter,
+    host: &SeedHost,
+    config_path: &Path,
+) -> Result<SecretsBackendInput, DynErr> {
+    let (path, kek) = vti_secrets::setup::prompt_encrypted_file(p, host, config_path, &VTA_NAMES)?;
+    Ok(SecretsBackendInput::EncryptedFile { path, kek })
 }
 
-#[cfg_attr(not(all(feature = "tpm", target_os = "linux")), allow(dead_code))]
-fn parse_pcr_list(s: &str) -> Result<Vec<u8>, String> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| match t.parse::<u8>() {
-            Ok(n) if n <= 23 => Ok(n),
-            _ => Err(format!("'{t}' is not a PCR index (0-23)")),
-        })
-        .collect()
+/// The shared secret questions ask through the wizard's own prompter.
+impl vti_secrets::setup::SetupPrompter for dyn Prompter + '_ {
+    fn text(
+        &self,
+        prompt: &str,
+        default: Option<&str>,
+        allow_empty: bool,
+        validate: Option<&dyn Fn(&str) -> Result<(), String>>,
+    ) -> Result<String, DynErr> {
+        Prompter::text(self, prompt, default, allow_empty, validate)
+    }
+
+    fn confirm(&self, prompt: &str, default: bool) -> Result<bool, DynErr> {
+        Prompter::confirm(self, prompt, default)
+    }
+
+    fn select(&self, prompt: &str, items: &[&str], default: usize) -> Result<usize, DynErr> {
+        Prompter::select(self, prompt, items, default)
+    }
 }
 
 #[cfg(feature = "aws-secrets")]
@@ -1094,6 +1097,7 @@ fn prompt_webvh_url(
 async fn gather_inputs(
     p: &dyn Prompter,
     default_config_path: Option<PathBuf>,
+    seed_host: &SeedHost,
 ) -> Result<Option<WizardInputs>, DynErr> {
     // 1. Config file path.
     let default_path = default_config_path
@@ -1327,7 +1331,7 @@ async fn gather_inputs(
     };
 
     // 10. Secrets backend.
-    let secrets = configure_secrets(p).await?;
+    let secrets = configure_secrets(p, seed_host, &config_path).await?;
 
     // 11. Hardened configuration.
     let hardened = prompt_hardened(p)?;
@@ -1422,7 +1426,7 @@ pub async fn run_setup_wizard(config_path: Option<PathBuf>) -> Result<(), DynErr
     require_terminal(std::io::IsTerminal::is_terminal(&std::io::stdin()))?;
     eprintln!("Welcome to the VTA setup wizard.\n");
     let prompter = DialoguerPrompter;
-    let Some(inputs) = gather_inputs(&prompter, config_path).await? else {
+    let Some(inputs) = gather_inputs(&prompter, config_path, &detect_seed_host()).await? else {
         return Ok(());
     };
     apply_inputs(
@@ -1455,6 +1459,12 @@ fn require_terminal(stdin_is_terminal: bool) -> Result<(), DynErr> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    #[cfg(feature = "config-seed")]
+    use vti_secrets::setup::BACKEND_CONFIG_LABEL;
+    use vti_secrets::setup::{
+        BACKEND_KEYRING_LABEL, BACKEND_PLAINTEXT_LABEL, KEK_SYSTEMD_KEY_LABEL, PassphraseFile,
+        check_passphrase_file,
+    };
 
     /// #2593: without a terminal the wizard refuses before its first prompt
     /// and names `vta setup --from`.
@@ -1583,6 +1593,204 @@ mod tests {
         Answer::Text(s.to_string())
     }
 
+    /// A host where every backend works and nothing insecure is allowed, so
+    /// the existing scripts (which pick the keyring) keep their prompts.
+    fn test_host() -> SeedHost {
+        SeedHost {
+            insecure_allowed: false,
+            keyring: Ok(()),
+            keyring_is_session_only: false,
+            tpm: false,
+            credentials_dir: None,
+        }
+    }
+
+    /// The tester's host: a plain Linux VPS — no TPM, no systemd credentials,
+    /// no session bus.
+    fn plain_linux_vps() -> SeedHost {
+        SeedHost {
+            insecure_allowed: false,
+            keyring: Err("no session bus".into()),
+            keyring_is_session_only: true,
+            tpm: false,
+            credentials_dir: None,
+        }
+    }
+
+    fn labels(options: &[BackendOption]) -> Vec<&'static str> {
+        options.iter().map(|o| o.label).collect()
+    }
+
+    /// A cleartext seed protects nothing (the keys derive from it), so the
+    /// menu never offers one — on any build, `config-seed` included — unless
+    /// the development opt-in is set.
+    #[test]
+    fn the_menu_never_offers_a_cleartext_seed_by_default() {
+        for host in [test_host(), plain_linux_vps()] {
+            let (options, default, notes) = backend_menu(&host);
+            let kinds: Vec<_> = options.iter().map(|o| o.kind).collect();
+            assert!(kinds.iter().all(|k| !k.is_cleartext()), "{kinds:?}");
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains(crate::hardened_bootstrap::ALLOW_INSECURE_SEED_BACKEND_ENV)),
+                "the operator is told why: {notes:?}"
+            );
+            assert!(!options[default].kind.is_cleartext());
+        }
+    }
+
+    #[test]
+    fn the_development_opt_in_offers_cleartext_seeds_marked_as_such() {
+        let host = SeedHost {
+            insecure_allowed: true,
+            ..test_host()
+        };
+        let (options, default, _) = backend_menu(&host);
+        assert!(labels(&options).contains(&BACKEND_PLAINTEXT_LABEL));
+        #[cfg(feature = "config-seed")]
+        assert!(labels(&options).contains(&BACKEND_CONFIG_LABEL));
+        // Never the default, even then.
+        assert!(!options[default].kind.is_cleartext());
+    }
+
+    /// The reported failure: on a plain Linux VPS the default must be one that
+    /// sets up and starts unattended there — an encrypted file.
+    #[test]
+    fn a_plain_linux_vps_defaults_to_an_encrypted_file() {
+        let (options, default, notes) = backend_menu(&plain_linux_vps());
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
+        assert!(!labels(&options).contains(&BACKEND_KEYRING_LABEL));
+        #[cfg(feature = "keyring")]
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("OS keyring is not offered"))
+        );
+        let _ = notes;
+    }
+
+    /// A reachable Linux keyring is still offered, but a system service has no
+    /// session bus, so it is not the default there.
+    #[test]
+    fn a_session_only_keyring_is_offered_but_not_the_default() {
+        let host = SeedHost {
+            keyring_is_session_only: true,
+            ..test_host()
+        };
+        let (options, default, _) = backend_menu(&host);
+        #[cfg(feature = "keyring")]
+        assert!(labels(&options).contains(&BACKEND_KEYRING_LABEL));
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
+    }
+
+    #[cfg(feature = "keyring")]
+    #[test]
+    fn a_desktop_keyring_is_the_default_where_it_starts_unattended() {
+        let (options, default, _) = backend_menu(&test_host());
+        assert_eq!(options[default].kind, BackendKind::Keyring);
+    }
+
+    /// A systemd credential setup cannot read is refused when chosen, not
+    /// after the remaining questions.
+    #[test]
+    fn a_systemd_credential_not_delivered_to_setup_is_refused_at_once() {
+        let p = ScriptedPrompter::new(vec![Answer::Label(KEK_SYSTEMD_KEY_LABEL)]);
+        let err =
+            prompt_encrypted_file_secrets(&p, &plain_linux_vps(), Path::new("/tmp/config.toml"))
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("CREDENTIALS_DIRECTORY"), "{err}");
+    }
+
+    /// End to end on the tester's host: take the defaults the menu offers,
+    /// let setup create the passphrase file, and the inputs pass setup's
+    /// validation with no override; the `[secrets]` they produce is not a
+    /// cleartext backend, so the daemon's boot check accepts it, and the seed
+    /// store it names writes and reads a seed unattended.
+    #[tokio::test]
+    async fn the_default_on_a_plain_linux_vps_sets_up_and_starts_unattended() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let data_dir = dir.path().join("data");
+        let passphrase = dir.path().join("seed.passphrase");
+        let host = plain_linux_vps();
+        let (options, default, _) = backend_menu(&host);
+        assert_eq!(options[default].kind, BackendKind::EncryptedFile);
+
+        let mut answers = vec![
+            text(config_path.to_str().unwrap()),
+            text(""),                        // vta name (skip)
+            Answer::Labels(vec![REST_ITEM]), // services: REST only
+            text("0.0.0.0"),                 // host
+            text("8100"),                    // port
+            text("https://t.example.com"),   // REST URL
+            text("info"),                    // log level
+            Answer::Index(0),                // log format
+            #[cfg(feature = "tee")]
+            text(""), // TEE-only: remote DID resolver URL (skip)
+            text("28"),                      // audit retention
+            text(data_dir.to_str().unwrap()), // data dir
+            Answer::Bool(false),             // advanced server opts? no
+        ];
+        // With no cloud backend compiled in, an encrypted file is the only
+        // backend on offer here and is taken without asking.
+        if options.len() > 1 {
+            answers.push(Answer::Index(default)); // seed backend: the default
+        }
+        answers.extend([
+            Answer::Index(0), // KEK source: the default (no TPM)
+            text(passphrase.to_str().unwrap()),
+            Answer::Bool(true), // create it
+            text(""),           // encrypted file path: <data_dir>/seed.enc
+            // release/fig still asks; main is always hardened (D8, #3084).
+            Answer::Bool(true), // hardened configuration? yes
+            Answer::Index(1),   // VTA DID = did:key
+        ]);
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &host)
+            .await
+            .expect("gather should succeed")
+            .expect("not cancelled");
+
+        let SecretsBackendInput::EncryptedFile { path, kek } = &gathered.secrets else {
+            panic!("expected an encrypted file, got {:?}", gathered.secrets);
+        };
+        assert!(path.is_none());
+        assert_eq!(
+            kek,
+            &vti_secrets::KekSource::Passphrase {
+                file: Some(passphrase.clone()),
+                credential: None,
+            }
+        );
+        assert_eq!(
+            check_passphrase_file(&passphrase),
+            Ok(PassphraseFile::Usable)
+        );
+        // Not a cleartext seed, with or without the development override.
+        assert!(!matches!(
+            gathered.secrets,
+            SecretsBackendInput::ConfigSeed | SecretsBackendInput::Plaintext
+        ));
+
+        let mut secrets = vti_secrets::SecretsConfig::default();
+        secrets.backend = Some(vti_secrets::SecretBackend::EncryptedFile);
+        secrets.encrypted_file = Some(vti_secrets::EncryptedFileConfig::new(kek.clone()));
+        assert_eq!(
+            crate::hardened_bootstrap::insecure_seed_backend(&secrets),
+            None,
+            "the boot check accepts it"
+        );
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = vti_secrets::create_seed_store(&secrets, &data_dir).unwrap();
+        store.set(&[7u8; 32]).await.unwrap();
+        let reopened = vti_secrets::create_seed_store(&secrets, &data_dir).unwrap();
+        assert_eq!(
+            reopened.get().await.unwrap().as_deref(),
+            Some(&[7u8; 32][..])
+        );
+    }
+
     /// Golden test: a scripted run of the interactive wizard produces a
     /// `WizardInputs` structurally identical to the equivalent `--from` TOML.
     /// REST + DIDComm, keyring backend, create-mediator, simple webvh VTA DID,
@@ -1635,7 +1843,7 @@ mod tests {
             Answer::Index(1),                          // VTA DID = did:key
         ];
         let p = ScriptedPrompter::new(answers);
-        let gathered = gather_inputs(&p, None)
+        let gathered = gather_inputs(&p, None, &test_host())
             .await
             .expect("gather should succeed")
             .expect("gather should not cancel");
@@ -1725,7 +1933,7 @@ mod tests {
             Answer::Bool(false),         // hardened configuration? no
             Answer::Index(1),            // VTA DID = did:key
         ];
-        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
             .await
             .expect("gather should succeed")
             .expect("an empty data directory must not cancel setup");
@@ -1768,7 +1976,7 @@ mod tests {
             text(data_dir.to_str().unwrap()),    // data dir — holds a store
             Answer::Index(0),                    // → cancel
         ];
-        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
             .await
             .expect("cancelling is not an error");
 
@@ -1814,7 +2022,7 @@ mod tests {
                 Answer::Index(2),                   // messaging = skip
                 Answer::Index(1),                   // VTA DID = did:key
             ];
-            let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
+            let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
                 .await
                 .expect("gather should succeed")
                 .expect("choosing reuse/delete must not cancel");
@@ -1859,7 +2067,7 @@ mod tests {
             Answer::Bool(true), // ...listing the did:scid alias
         ];
         let p = ScriptedPrompter::new(answers);
-        let gathered = gather_inputs(&p, None)
+        let gathered = gather_inputs(&p, None, &test_host())
             .await
             .expect("gather should succeed")
             .expect("gather should not cancel");
@@ -2029,7 +2237,7 @@ mod tests {
             Answer::Index(2),    // messaging = skip
             Answer::Index(1),    // VTA DID = did:key
         ];
-        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None)
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
             .await
             .expect("gather should succeed")
             .expect("gather should not cancel");
