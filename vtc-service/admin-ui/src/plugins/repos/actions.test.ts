@@ -303,6 +303,8 @@ describe("validation, as the specs state it", () => {
     expect(segmentError("Acme")).toMatch(/lowercase/);
     expect(segmentError("acme/widgets")).toMatch(/without slashes/);
     expect(segmentError(".github")).toMatch(/dot/);
+    expect(segmentError("a".repeat(255))).toBeNull();
+    expect(segmentError("a".repeat(256))).toMatch(/At most 255/);
   });
 
   it.each([
@@ -315,6 +317,7 @@ describe("validation, as the specs state it", () => {
     ["experiments//widgets", /slashes/],
     ["experiments/.git", /dot/],
     ["experiments/Widgets", /lowercase/],
+    [`experiments/${"w".repeat(256)}`, /At most 255/],
     ["", /Name the repository/],
   ])("takes a repository path %j, each name a segment", (path, refusal) => {
     const e = repoPathError(path);

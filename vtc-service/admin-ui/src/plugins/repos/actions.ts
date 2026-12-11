@@ -177,9 +177,13 @@ export function forgeHostError(value: string): string | null {
   return null;
 }
 
+/** The longest segment (`git-ns/_shared/0.6`'s `Segment`; 100 before it). */
+export const MAX_SEGMENT = 255;
+
 /** An owner or repository segment: lowercase, one segment, no leading dot. */
 export function segmentError(value: string, what = "owner"): string | null {
   if (!value) return `Name the ${what}.`;
+  if (value.length > MAX_SEGMENT) return `At most ${MAX_SEGMENT} characters in a name.`;
   if (/[A-Z]/.test(value)) return "Forges compare names case-insensitively, so they are sent lowercase.";
   if (value.includes("/")) return `One ${what} name, without slashes.`;
   if (value.startsWith(".")) return "A name cannot start with a dot.";

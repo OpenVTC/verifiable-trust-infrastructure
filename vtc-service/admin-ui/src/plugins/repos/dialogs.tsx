@@ -527,6 +527,7 @@ export function AdoptDialog({
           value={name}
           onChange={(v) => setName(v.trim())}
           placeholder="widgets"
+          hint="In a nested group, give its path: group/subgroup/widgets."
           error={errors.name}
         />
       )}
