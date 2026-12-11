@@ -1,5 +1,5 @@
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::registry::Origin;

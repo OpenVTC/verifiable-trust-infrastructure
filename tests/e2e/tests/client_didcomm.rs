@@ -270,9 +270,9 @@ async fn get_config_via_didcomm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_keys_via_didcomm() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_LIST_0_3) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_LIST_0_4) {
             tt_ok(
-                trust_tasks::TASK_KEYS_LIST_0_3,
+                trust_tasks::TASK_KEYS_LIST_0_4,
                 json!({"keys": [key_record_json("k1"), key_record_json("k2")]}),
             )
         } else {
@@ -291,9 +291,9 @@ async fn list_keys_via_didcomm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_key_via_didcomm() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_SHOW_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_SHOW_0_3) {
             assert_eq!(body["payload"]["keyId"], "k1", "{body}");
-            tt_ok(trust_tasks::TASK_KEYS_SHOW_0_2, key_envelope("k1"))
+            tt_ok(trust_tasks::TASK_KEYS_SHOW_0_3, key_envelope("k1"))
         } else {
             no_handler()
         }
@@ -309,9 +309,9 @@ async fn get_key_via_didcomm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_key_via_didcomm() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_CREATE_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_CREATE_0_3) {
             assert_eq!(body["payload"]["keyType"], "ed25519", "{body}");
-            tt_ok(trust_tasks::TASK_KEYS_CREATE_0_2, key_envelope("k1"))
+            tt_ok(trust_tasks::TASK_KEYS_CREATE_0_3, key_envelope("k1"))
         } else {
             no_handler()
         }
@@ -329,12 +329,12 @@ async fn create_key_via_didcomm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sign_via_didcomm_round_trips_payload() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_SIGN_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_SIGN_0_3) {
             // Verify the SDK base64url-encoded the payload-to-sign (which
             // sits at `payload.payload` inside the trust-task document).
             assert_eq!(body["payload"]["payload"], "aGVsbG8");
             tt_ok(
-                trust_tasks::TASK_KEYS_SIGN_0_2,
+                trust_tasks::TASK_KEYS_SIGN_0_3,
                 json!({"key_id": "k1", "signature": "AQID", "algorithm": "eddsa"}),
             )
         } else {
@@ -398,12 +398,12 @@ async fn rename_key_via_didcomm() {
 
 /// `import_key` is twinless — #861 left it on the legacy `rpc` path, so the
 /// mock still matches the `key-management/1.0` message type.
-/// A sealed carrier rides canonical `keys/import/0.3`, so it reaches TSP as
+/// A sealed carrier rides canonical `keys/import/0.4`, so it reaches TSP as
 /// well as DIDComm. The multibase test below pins the other half of the fork.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_3) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_4) {
             let p = &body["payload"];
             assert_eq!(p["keyType"], "ed25519", "{body}");
             assert!(p["privateKeySealed"].is_string(), "{body}");
@@ -411,7 +411,7 @@ async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
                 p.get("privateKeyMultibase").is_none_or(Value::is_null),
                 "the cleartext carrier must never ride the canonical task: {body}"
             );
-            tt_ok(trust_tasks::TASK_KEYS_IMPORT_0_3, key_envelope("imported"))
+            tt_ok(trust_tasks::TASK_KEYS_IMPORT_0_4, key_envelope("imported"))
         } else {
             no_handler()
         }
@@ -441,13 +441,13 @@ async fn sealed_import_key_via_didcomm_uses_the_canonical_task() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multibase_import_key_via_didcomm_uses_the_canonical_task() {
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_3) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_IMPORT_0_4) {
             assert_eq!(
                 body["payload"]["privateKeyMultibase"], "zSeed",
                 "the cleartext carrier must reach the canonical task: {body}"
             );
             tt_ok(
-                trust_tasks::TASK_KEYS_IMPORT_0_3,
+                trust_tasks::TASK_KEYS_IMPORT_0_4,
                 imported_key_envelope("imported"),
             )
         } else {
@@ -476,9 +476,9 @@ async fn get_key_secret_via_didcomm() {
     // `keys/export-secret/0.1` — the honest name, in the keys family. This
     // used to name a URI in the seeds slice that exported no seed.
     let (mediator, responder, client) = build_didcomm(|msg_type, body| {
-        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2) {
+        if is_tt(msg_type, body, trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3) {
             tt_ok(
-                trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2,
+                trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3,
                 json!({
                     "key_id": "k1",
                     "key_type": "ed25519",

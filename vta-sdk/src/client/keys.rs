@@ -35,6 +35,26 @@ fn key_body(key: KeyRef<'_>) -> serde_json::Value {
 
 #[cfg(feature = "client")]
 impl VtaClient {
+    /// Ask `current` — a `keys/*` version over `keys/_shared/0.3`, the first to
+    /// list `mldsa87` and `ML-DSA-87` — and, from a VTA that does not serve it
+    /// yet, the same request at `earlier`. Such a VTA answers `unsupportedType`
+    /// / `unsupportedVersion` before doing anything, so the second request is
+    /// the first one asked again at a version it serves, not a retry of work
+    /// that may have happened; and the earlier response is the current one less
+    /// the new enum values, so it decodes into the same type.
+    async fn rpc_tt_or_earlier<T: serde::de::DeserializeOwned>(
+        &self,
+        current: &str,
+        earlier: &str,
+        body: serde_json::Value,
+        timeout: u64,
+    ) -> Result<T, VtaError> {
+        match self.rpc_tt(current, body.clone(), timeout).await {
+            Err(VtaError::UnsupportedTaskType { .. }) => self.rpc_tt(earlier, body, timeout).await,
+            other => other,
+        }
+    }
+
     // ── Key methods ─────────────────────────────────────────────────
 
     /// Create a key.
@@ -71,8 +91,10 @@ impl VtaClient {
             label: req.label.clone(),
             context_id: req.context_id.clone(),
         };
+        // `keys/create/0.3` (`mldsa87`), else 0.2 from a VTA that predates it.
         let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody = self
-            .rpc_tt(
+            .rpc_tt_or_earlier(
+                trust_tasks::TASK_KEYS_CREATE_0_3,
                 trust_tasks::TASK_KEYS_CREATE_0_2,
                 serde_json::to_value(&body)?,
                 30,
@@ -122,11 +144,17 @@ impl VtaClient {
         // with no JWE asks 0.3; a VTA that does not serve 0.3 yet
         // (`unsupportedType` / `unsupportedVersion`) refuses before doing
         // anything, so the same request is asked at 0.2, whose response is
-        // 0.3's. A JWE request can only be 0.2.
+        // 0.3's. A JWE request can only be 0.2. `keys/import/0.4` is 0.3 over
+        // `keys/_shared/0.3` (`mldsa87`), asked first the same way.
         let wrapped: crate::protocols::key_management::create::CreateKeyResponseBody =
             if req.private_key_jwe.is_none() {
                 match self
-                    .rpc_tt(trust_tasks::TASK_KEYS_IMPORT_0_3, value.clone(), 30)
+                    .rpc_tt_or_earlier(
+                        trust_tasks::TASK_KEYS_IMPORT_0_4,
+                        trust_tasks::TASK_KEYS_IMPORT_0_3,
+                        value.clone(),
+                        30,
+                    )
                     .await
                 {
                     Err(VtaError::UnsupportedTaskType { .. }) => {
@@ -205,7 +233,10 @@ impl VtaClient {
         context_id: Option<&str>,
         owner: Option<&str>,
     ) -> Result<ListKeysResponse, VtaError> {
-        self.rpc_tt(
+        // `keys/list/0.4` lists `mldsa87` keys too; a VTA serving only 0.3
+        // leaves them out of its answer.
+        self.rpc_tt_or_earlier(
+            trust_tasks::TASK_KEYS_LIST_0_4,
             trust_tasks::TASK_KEYS_LIST_0_3,
             serde_json::to_value(crate::protocols::key_management::list::ListKeysBody {
                 cursor: cursor.map(str::to_string),
@@ -231,7 +262,12 @@ impl VtaClient {
         // This method promises a record, so absence becomes `NotFound` here
         // rather than a decode failure the caller cannot interpret.
         let wrapped: crate::protocols::key_management::get::GetKeyResponseBody = self
-            .rpc_tt(trust_tasks::TASK_KEYS_SHOW_0_2, key_body(key), 30)
+            .rpc_tt_or_earlier(
+                trust_tasks::TASK_KEYS_SHOW_0_3,
+                trust_tasks::TASK_KEYS_SHOW_0_2,
+                key_body(key),
+                30,
+            )
             .await?;
         wrapped
             .key
@@ -254,7 +290,8 @@ impl VtaClient {
         key: impl Into<KeyRef<'a>>,
     ) -> Result<GetKeySecretResponse, VtaError> {
         let key = key.into();
-        self.rpc_tt(
+        self.rpc_tt_or_earlier(
+            trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3,
             trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2,
             serde_json::to_value(crate::protocols::key_management::secret::GetKeySecretBody {
                 key_id: key.key_id.to_string(),
@@ -279,8 +316,21 @@ impl VtaClient {
         let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         let mut body = key_body(key.into());
         body["payload"] = payload_b64.into();
+        // `keys/sign/0.3` lists `ML-DSA-87`; 0.2 does not, so an ML-DSA-87
+        // request is asked at 0.3 only.
+        let listed_before_0_3 = algorithm.listed_before_keys_shared_0_3();
         body["algorithm"] = serde_json::to_value(algorithm)?;
-        self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_0_2, body, 30).await
+        if listed_before_0_3 {
+            self.rpc_tt_or_earlier(
+                trust_tasks::TASK_KEYS_SIGN_0_3,
+                trust_tasks::TASK_KEYS_SIGN_0_2,
+                body,
+                30,
+            )
+            .await
+        } else {
+            self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_0_3, body, 30).await
+        }
     }
 
     /// `keys/sign-sshsig/0.1` — an SSHSIG signature over `message_hash` (the
@@ -354,7 +404,10 @@ impl VtaClient {
         // refuses is refused here rather than by the VTA.
         let payload: SignJwsPayload = serde_json::from_value(body)
             .map_err(|e| VtaError::Validation(format!("keys/sign-jws request: {e}")))?;
-        self.rpc_tt(
+        // `keys/sign-jws/0.3` signs with an ML-DSA-87 key too; the request is
+        // the same at 0.2, which a VTA that predates 0.3 is asked instead.
+        self.rpc_tt_or_earlier(
+            trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
             trust_tasks::TASK_KEYS_SIGN_JWS_0_2,
             serde_json::to_value(payload)
                 .map_err(|e| VtaError::Protocol(format!("encode keys/sign-jws: {e}")))?,
@@ -389,8 +442,15 @@ impl VtaClient {
         // whole.
         serde_json::from_value::<SignDocumentPayload>(body.clone())
             .map_err(|e| VtaError::Validation(format!("keys/sign-document request: {e}")))?;
-        self.rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, body, 30)
-            .await
+        // `keys/sign-document/0.3` also signs with an ML-DSA-87 key
+        // (`mldsa87-jcs-2024`); the request is the same at 0.2.
+        self.rpc_tt_or_earlier(
+            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
+            body,
+            30,
+        )
+        .await
     }
 
     /// `keys/sign-csr/0.1` — a PKCS#10 certificate signing request (PEM) for a
@@ -552,8 +612,13 @@ impl VtaClient {
     > {
         let mut body = key_body(key.into());
         body["exportable"] = exportable.into();
-        self.rpc_tt(trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, body, 30)
-            .await
+        self.rpc_tt_or_earlier(
+            trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3,
+            trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2,
+            body,
+            30,
+        )
+        .await
     }
 
     // ── Import key methods ──────────────────────────────────────────
@@ -640,7 +705,7 @@ mod exportability_tests {
         let _ = client.set_key_exportability("app-signing-key", false).await;
 
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2);
+        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3);
         assert_eq!(payload["keyId"], "app-signing-key");
         assert_eq!(
             payload["exportable"], false,
@@ -692,7 +757,7 @@ mod exportability_tests {
         let _ = client.set_key_exportability("app-signing-key", true).await;
 
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2);
+        assert_eq!(uri, crate::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3);
         assert_eq!(payload["exportable"], true);
     }
 }

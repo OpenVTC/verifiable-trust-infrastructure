@@ -10,7 +10,7 @@
 //! support that level.
 //!
 //! **Algorithms.** Every algorithm CONVENTIONS §2.2 lets a role use is
-//! rendered: Ed25519, P-256, ML-DSA-44 and ML-DSA-65 for the signing roles, as
+//! rendered: Ed25519, P-256, ML-DSA-44, -65 and -87 for the signing roles, as
 //! `Multikey` under their multicodec, and X25519 for `messaging`. A role may
 //! hold several, which sign as a proof set (CONVENTIONS §14). An X-Wing
 //! key-agreement method (`XWingKeyAgreementKey2026`) is not a role key:
@@ -24,7 +24,7 @@ use multibase::Base;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use vta_sdk::key_assurance::{KeyAssuranceLevel, RecoveryCommitment};
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 
 use crate::registry::{self, RELATIONSHIPS};
 
@@ -160,6 +160,7 @@ pub fn sdk_key_type(key_type: KeyType) -> Option<vta_sdk::keys::KeyType> {
         KeyType::P256 => K::P256,
         KeyType::Mldsa44 => K::MlDsa44,
         KeyType::Mldsa65 => K::MlDsa65,
+        KeyType::Mldsa87 => K::MlDsa87,
         _ => return None,
     })
 }
@@ -175,6 +176,7 @@ pub fn key_type_of_multikey(public_key_multibase: &str) -> Option<KeyType> {
         K::P256 => KeyType::P256,
         K::MlDsa44 => KeyType::Mldsa44,
         K::MlDsa65 => KeyType::Mldsa65,
+        K::MlDsa87 => KeyType::Mldsa87,
         _ => return None,
     })
 }
@@ -185,6 +187,7 @@ fn well_formed(key_type: KeyType, key: &[u8]) -> bool {
         KeyType::P256 => key.len() == 33 && matches!(key[0], 0x02 | 0x03),
         KeyType::Mldsa44 => key.len() == 1312,
         KeyType::Mldsa65 => key.len() == 1952,
+        KeyType::Mldsa87 => key.len() == 2592,
         _ => false,
     }
 }

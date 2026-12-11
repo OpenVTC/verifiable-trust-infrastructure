@@ -582,3 +582,148 @@ async fn sign_jws_and_sign_csr_answer_key_type_unsupported_for_a_key_they_cannot
         "{jws}"
     );
 }
+
+/// `keys/_shared/0.3` (tt-tf #1531): an ML-DSA-87 key is created at
+/// `keys/create/0.3`, signs at `keys/sign/0.3` and `keys/sign-jws/0.3`, and is
+/// listed by `keys/list/0.4` and shown by `keys/show/0.3`. A version before
+/// `keys/_shared/0.3` cannot name `mldsa87` or carry an `ML-DSA-87` signature:
+/// `keys/list/0.3` leaves the key out, `keys/show/0.2` answers it absent,
+/// `keys/export-secret/0.2` and `keys/set-exportability/0.2` refuse it
+/// `notFound` before acting, and `keys/sign-jws/0.2` refuses it
+/// `keyTypeUnsupported`. Every answer conforms to its pinned response schema.
+#[tokio::test]
+#[allow(deprecated)] // the superseded versions, still served
+async fn an_ml_dsa_87_key_is_served_only_over_keys_shared_0_3() {
+    use base64::Engine as _;
+    use vta_sdk::trust_tasks as t;
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    let conforms = |out: &crate::trust_tasks::helpers::TrustTaskOutcome, what: &str| {
+        assert_eq!(
+            crate::test_support::response_conformance::observe(out.status, &out.body)
+                .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            None,
+            "{what} conforms to its response schema"
+        );
+    };
+
+    let out = keys::handle_create(
+        &state,
+        &admin,
+        doc(
+            t::TASK_KEYS_CREATE_0_3,
+            json!({
+                "keyId": "pq87",
+                "keyType": "mldsa87",
+                "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+            }),
+        ),
+    )
+    .await;
+    conforms(&out, "keys/create/0.3");
+    let created = body(&out);
+    assert_eq!(created["payload"]["key"]["keyType"], "mldsa87", "{created}");
+    let public = created["payload"]["key"]["publicKey"].as_str().unwrap();
+    let key = vta_sdk::jws::JwsKey::from_did_key(&format!("did:key:{public}")).unwrap();
+
+    // keys/sign/0.3.
+    let out = keys::handle_sign(
+        &state,
+        &admin,
+        doc(
+            t::TASK_KEYS_SIGN_0_3,
+            json!({ "keyId": "pq87", "payload": "aGVsbG8", "algorithm": "ML-DSA-87" }),
+        ),
+    )
+    .await;
+    conforms(&out, "keys/sign/0.3");
+    let signed = body(&out);
+    assert_eq!(signed["payload"]["algorithm"], "ML-DSA-87", "{signed}");
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signed["payload"]["signature"].as_str().unwrap())
+        .unwrap();
+    key.verify_signature(
+        &vta_sdk::protocols::key_management::sign::opaque_signing_input(b"hello"),
+        &signature,
+    )
+    .expect("the keys/sign signature verifies");
+
+    // keys/sign-jws: 0.3 signs, 0.2 cannot carry the `alg`.
+    let jws_at = |uri: &'static str| {
+        keys::handle_sign_jws(
+            &state,
+            &admin,
+            doc(
+                uri,
+                json!({ "keyId": "pq87", "payload": { "aud": "wallet" } }),
+            ),
+        )
+    };
+    let out = jws_at(t::TASK_KEYS_SIGN_JWS_0_3).await;
+    conforms(&out, "keys/sign-jws/0.3");
+    let signed = body(&out);
+    assert_eq!(signed["payload"]["alg"], "ML-DSA-87", "{signed}");
+    key.verify_compact(signed["payload"]["jws"].as_str().unwrap())
+        .expect("the JWS verifies under the key");
+    let refused = body(&jws_at(t::TASK_KEYS_SIGN_JWS_0_2).await);
+    assert_eq!(
+        code(&refused),
+        Some("keys/sign-jws:keyTypeUnsupported"),
+        "{refused}"
+    );
+
+    // keys/list: 0.4 lists it, 0.3 leaves it out.
+    let listed = |uri: &'static str| {
+        let state = &state;
+        let admin = &admin;
+        async move {
+            let out = keys::handle_list(state, admin, doc(uri, json!({}))).await;
+            conforms(&out, uri);
+            body(&out)["payload"]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["keyId"] == "pq87")
+        }
+    };
+    assert!(listed(t::TASK_KEYS_LIST_0_4).await);
+    assert!(!listed(t::TASK_KEYS_LIST_0_3).await);
+
+    // keys/show: 0.3 shows it, 0.2 answers absent.
+    let out = keys::handle_get(
+        &state,
+        &admin,
+        doc(t::TASK_KEYS_SHOW_0_3, json!({ "keyId": "pq87" })),
+    )
+    .await;
+    conforms(&out, "keys/show/0.3");
+    assert_eq!(body(&out)["payload"]["key"]["keyType"], "mldsa87");
+    let out = keys::handle_get(
+        &state,
+        &admin,
+        doc(t::TASK_KEYS_SHOW_0_2, json!({ "keyId": "pq87" })),
+    )
+    .await;
+    conforms(&out, "keys/show/0.2");
+    assert!(body(&out)["payload"]["key"].is_null(), "{}", body(&out));
+
+    // keys/set-exportability/0.2 and keys/export-secret/0.2: not found, and
+    // nothing changed.
+    let out = keys::handle_set_exportability(
+        &state,
+        &admin,
+        doc(
+            t::TASK_KEYS_SET_EXPORTABILITY_0_2,
+            json!({ "keyId": "pq87", "exportable": true }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
+    let out = keys::handle_export_secret(
+        &state,
+        &admin,
+        doc(t::TASK_KEYS_EXPORT_SECRET_0_2, json!({ "keyId": "pq87" })),
+    )
+    .await;
+    assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
+}

@@ -32,11 +32,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // the payload is what the VTA actually acts on.
 
 const TASK_ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.4";
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.3";
+const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.4";
 const TASK_AUDIT_LIST: &str = "https://trusttasks.org/spec/audit/list/0.2";
 /// `get_key_secret` dispatches this: the operation moved to the seeds slice
 /// because it acts on the seed behind the key, not the key itself.
-const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.2";
+const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.3";
 const TASK_VTA_DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 
 /// A success response document carrying `payload`.
@@ -718,11 +718,12 @@ async fn import_key_posts() {
     assert_eq!(resp.origin, KeyOrigin::Imported);
 }
 
-/// A request without a JWE asks `keys/import/0.3`; a VTA that does not serve
-/// 0.3 refuses it before doing anything, and the same request is asked at 0.2.
+/// A request without a JWE asks `keys/import/0.4`, then 0.3; a VTA that serves
+/// neither refuses each before doing anything, and the same request is asked at 0.2.
 #[tokio::test]
-async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3() {
+async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3_or_0_4() {
     let server = MockServer::start().await;
+    let _v4 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.4", 1).await;
     let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.3", 1).await;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let seen = asked.clone();

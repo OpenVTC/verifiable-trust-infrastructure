@@ -7,7 +7,7 @@ use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, request_digest};
 use vta_key_roles::role_keys::{KeySlot, PendingMaterial, RoleKeyRefusal, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::protocols::audit_management::list::AuditLogEntry;
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 use vti_common::acl::Role;
 
 use super::*;

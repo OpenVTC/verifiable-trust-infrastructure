@@ -477,6 +477,11 @@ pub enum ProtocolSignRefusal {
     /// `…:failedPrecondition` — the key is the caller's to use and not
     /// `active`.
     KeyNotActive(String),
+    /// `keys/sign-document:failedPrecondition` — the signer DID is longer than
+    /// the 2,048 characters the response's `signerDid` admits (an ML-DSA
+    /// `did:key`), refused before anything is signed (`keys/sign-document/0.3`
+    /// item 6).
+    SignerDidTooLong(String),
     /// `…:keyTypeUnsupported`, with the key's type.
     KeyTypeUnsupported(KeyType),
     /// A refusal of the request's own content.
@@ -522,12 +527,37 @@ pub(super) async fn ensure_may_protocol_sign(
     )))
 }
 
+/// Which `keys/_shared` vocabulary a `keys/*` version speaks: the key types and
+/// signing algorithms its schemas list. `keys/_shared/0.3` added `mldsa87` and
+/// `ML-DSA-87`, so a version before it can neither name such a key's type nor
+/// carry its signature, and a door at that version refuses or leaves out an
+/// `mldsa87` key rather than answer with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeysVocabulary {
+    /// `keys/_shared/0.1` or `0.2`: no `mldsa87`, no `ML-DSA-87`.
+    Before0_3,
+    /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included.
+    Shared0_3,
+}
+
+impl KeysVocabulary {
+    /// Whether this vocabulary lists `key_type`.
+    #[must_use]
+    pub fn lists(self, key_type: &KeyType) -> bool {
+        self == Self::Shared0_3 || key_type.listed_before_keys_shared_0_3()
+    }
+}
+
 /// The active record `key_id` names for a protocol signing task, the
-/// algorithm the chokepoint signs it with, and its public key.
+/// algorithm the chokepoint signs it with, and its public key. A key whose type
+/// `vocabulary` does not list is `keyTypeUnsupported`: the version asked cannot
+/// carry what it would sign with.
 pub(super) async fn protocol_signing_key(
     keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     key_id: &str,
+    vocabulary: KeysVocabulary,
 ) -> Result<(KeyRecord, SignAlgorithm, vta_sdk::jws::JwsKey), ProtocolSignRefusal> {
     let record = load_record_in_caller_scope(keys_ks, auth, key_id).await?;
     // From here on, the key as stored: a name the caller gave may have resolved
@@ -540,16 +570,19 @@ pub(super) async fn protocol_signing_key(
         )));
     }
     // The key alone decides the algorithm (RFC 8725 §2.1). The chokepoint signs
-    // Ed25519, P-256, ML-DSA-44 and ML-DSA-65; anything else this custodian
-    // does not implement.
+    // Ed25519, P-256 and ML-DSA-44 / -65 / -87; anything else this custodian
+    // does not implement, and ML-DSA-87 only at a version that lists it.
     let algorithm = SignAlgorithm::for_key_type(&record.key_type)
+        .filter(|_| vocabulary.lists(&record.key_type))
         .ok_or_else(|| ProtocolSignRefusal::KeyTypeUnsupported(record.key_type.clone()))?;
     let public = vta_sdk::jws::JwsKey::from_did_key(&format!("did:key:{}", record.public_key))
         .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
     Ok((record, algorithm, public))
 }
 
-/// `keys/sign-jws/0.1`: a compact JWS from a key that never leaves the VTA.
+/// `keys/sign-jws/0.1` – `0.3`: a compact JWS from a key that never leaves the
+/// VTA. An ML-DSA-87 key signs only at `0.3`, whose `alg` lists `ML-DSA-87`
+/// (`vocabulary`); an earlier version refuses it `keyTypeUnsupported`.
 ///
 /// The VTA writes `alg` from the key, refuses the header members it sets or
 /// never signs, checks an `x5c` names this key, and builds the signing input
@@ -571,6 +604,7 @@ pub async fn sign_jws(
     key_id: &str,
     header: &serde_json::Map<String, serde_json::Value>,
     payload: crate::operations::sign_formats::JwsPayload<'_>,
+    vocabulary: KeysVocabulary,
     channel: &str,
 ) -> Result<(String, &'static str), ProtocolSignRefusal> {
     use sha2::{Digest, Sha256};
@@ -582,7 +616,7 @@ pub async fn sign_jws(
         "sign-jws",
     )
     .await?;
-    let (_, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id).await?;
+    let (_, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
     // One name for the algorithm, used for the header, the audit row and the
     // answer alike, so none of them can describe a different signature.
     let core = algorithm.core();
@@ -671,7 +705,9 @@ pub async fn sign_csr(
         "sign-csr",
     )
     .await?;
-    let (record, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id).await?;
+    // `keys/sign-csr` has no version over `keys/_shared/0.3`.
+    let (record, algorithm, public) =
+        protocol_signing_key(keys_ks, auth, key_id, KeysVocabulary::Before0_3).await?;
     let key = CsrKey::from_jws_key(&public)
         .ok_or_else(|| ProtocolSignRefusal::KeyTypeUnsupported(record.key_type.clone()))?;
     check_csr_subject(subject)?;
@@ -745,8 +781,16 @@ pub struct SignedDocument {
 /// (`keys/sign-document` item 10).
 pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 
-/// `keys/sign-document/0.1`: an `eddsa-jcs-2022` Data Integrity proof over a
-/// JSON document, from a key that never leaves the VTA, made **only as the DID
+/// The `maxLength` of `keys/sign-document`'s response `signerDid`. A longer
+/// signer DID — a `did:key` encoding an ML-DSA key — is refused before signing
+/// (`keys/sign-document/0.3` item 6); `signer_did_bound_is_the_pinned_schemas`
+/// holds it to the pinned bundles.
+pub(crate) const SIGNER_DID_MAX_CHARS: usize = 2048;
+
+/// `keys/sign-document/0.1` – `0.3`: a Data Integrity proof over a JSON
+/// document — `eddsa-jcs-2022` for an Ed25519 key and, at `0.3`
+/// (`vocabulary`), `mldsa87-jcs-2024` for an ML-DSA-87 one: the key decides the
+/// suite — from a key that never leaves the VTA, made **only as the DID
 /// the document names** in `issuer` or `controller`, and only for a
 /// relationship that DID's document grants the key.
 ///
@@ -756,7 +800,8 @@ pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::m
 /// is never taken from the request: a `did:key`'s is read from the identifier,
 /// a `did:peer`'s derived from it, a `did:webvh` this VTA minted read from its
 /// own log, and anything else resolved. The VTA builds the proof configuration and the hash
-/// data itself ([`crate::operations::sign_formats`]) and signs those 64 bytes as
+/// data itself ([`crate::operations::sign_formats`]) and signs those bytes (64
+/// for `eddsa-jcs-2022`, 128 for `mldsa87-jcs-2024`) as
 /// [`SigningDomain::ProtocolDefined`] through the same chokepoint as
 /// `keys/sign`, so scope, the context's signing policy and its daily quota
 /// apply. The audit row names the signer, the method, the purpose, the
@@ -787,12 +832,14 @@ pub async fn sign_document(
     created: Option<&str>,
     challenge: Option<&str>,
     domain: Option<&str>,
+    vocabulary: KeysVocabulary,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
         FormatRefusal, did_key_methods, document_signer, signer_methods,
     };
     use sha2::{Digest, Sha256};
+    use vta_signing::di::Cryptosuite;
 
     // Items 1 – 2.
     ensure_may_protocol_sign(
@@ -814,13 +861,24 @@ pub async fn sign_document(
     }
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
-    // Items 5 – 7: the key — in scope, active, and Ed25519 (the one key type
-    // `eddsa-jcs-2022` has).
-    let (record, _, _) = protocol_signing_key(keys_ks, auth, key_id).await?;
-    if record.key_type != KeyType::Ed25519 {
-        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
+    // response can name (item 6, failedPrecondition, before any signing); and
+    // a key whose suite this version defines (item 7): Ed25519 signs
+    // `eddsa-jcs-2022`, and at 0.3 ML-DSA-87 signs `mldsa87-jcs-2024`. The key
+    // alone decides the suite.
+    let (record, algorithm, _) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
+    if signer.chars().count() > SIGNER_DID_MAX_CHARS {
+        return Err(ProtocolSignRefusal::SignerDidTooLong(format!(
+            "the signer DID is {} characters, longer than the {SIGNER_DID_MAX_CHARS} a \
+             keys/sign-document response admits; sign as a DID whose identifier does not \
+             carry the key, such as a did:webvh",
+            signer.chars().count()
+        )));
     }
-    let key = vta_sdk::did_key::decode_ed25519_public_key_multibase(&record.public_key)
+    let Some(suite) = Cryptosuite::for_algorithm(algorithm.core()) else {
+        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    };
+    let key = vta_signing::PublicKey::from_did_key(&record.public_key)
         .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
 
     // Item 6, for a key bound to another protocol: a key that authorizes the
@@ -934,10 +992,10 @@ pub async fn sign_document(
         None => now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     };
 
-    // Item 11: the proof is built here, and these 64 bytes are all that is
-    // signed.
+    // Item 11: the proof is built here, and the suite's hash data is all that
+    // is signed.
     let input = vta_signing::di::prepare_document(
-        document, &method.id, purpose, &created, challenge, domain,
+        suite, document, &method.id, purpose, &created, challenge, domain,
     )?;
     let hash_data = input.bytes();
     let detail = format!(
@@ -964,7 +1022,7 @@ pub async fn sign_document(
         auth,
         key_id,
         hash_data,
-        &SignAlgorithm::EdDSA,
+        &algorithm,
         SigningDomain::ProtocolDefined,
         channel,
         SignAuditRow {

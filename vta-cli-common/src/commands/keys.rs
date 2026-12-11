@@ -47,9 +47,10 @@ pub async fn cmd_key_create(
         // standing between an operator and a PQC key.
         "mldsa44" => KeyType::MlDsa44,
         "mldsa65" => KeyType::MlDsa65,
+        "mldsa87" => KeyType::MlDsa87,
         other => {
             return Err(format!(
-                "unknown key type '{other}', expected ed25519, x25519, p256, mldsa44 or mldsa65"
+                "unknown key type '{other}', expected ed25519, x25519, p256, mldsa44, mldsa65 or mldsa87"
             )
             .into());
         }
@@ -154,7 +155,7 @@ pub async fn cmd_key_import(
         // the far end. Named explicitly so the refusal reads as "not supported
         // yet" rather than "no such algorithm", which is what the generic
         // message would imply.
-        "mldsa44" | "mldsa65" => {
+        "mldsa44" | "mldsa65" | "mldsa87" => {
             return Err(format!(
                 "importing a post-quantum key ('{key_type}') is not supported yet — the VTA \
                  validates imported key material per algorithm and has no checker for ML-DSA. \

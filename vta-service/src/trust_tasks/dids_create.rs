@@ -1,4 +1,4 @@
-//! `vta/dids/create/1.2` — create a key-role identity (CONVENTIONS §4), at
+//! `vta/dids/create/1.2` and `1.3` — create a key-role identity (CONVENTIONS §4), at
 //! key assurance level 2, under the did:webvh profile (key-roles plan, step
 //! 7). The operation is `operations::did_webvh::key_roles`; this module is its
 //! wire: the dry run's `#response`, the two holds of *A step-up hold is a next
@@ -18,7 +18,7 @@ use crate::operations::did_webvh::key_roles::{
     KeyRoleCreate, KeyRoleCreateError, create_key_role_identity,
 };
 
-/// `vta/dids/create/1.2`.
+/// `vta/dids/create/1.2` and `1.3`.
 pub(super) async fn handle_create(
     state: &AppState,
     auth: &AuthClaims,

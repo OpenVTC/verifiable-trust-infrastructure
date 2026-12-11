@@ -1,4 +1,4 @@
-//! `vta/dids/create/1.2` end to end through its handler: preview, the two
+//! `vta/dids/create/1.3` (and 1.2) end to end through its handler: preview, the two
 //! holds, the plan-bound step-up, the apply, and the refusals the
 //! specification declares (key-roles plan, step 7).
 
@@ -16,7 +16,8 @@ use crate::operations::did_webvh::key_roles::APPLY_LEASE_SECS;
 use crate::operations::dids::plans::PlanStore;
 use crate::trust_tasks::step_up::handle_approve_response;
 
-const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
+const CREATE_1_2: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
 const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
 const CONTEXT: &str = "vtc-example";
@@ -192,8 +193,8 @@ impl H {
 /// The response is the specification's: every member it declares, none it
 /// does not (the generated type denies unknown members).
 fn conforms(r: &Value) {
-    serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_2::Response>(r.clone())
-        .unwrap_or_else(|e| panic!("not a vta/dids/create/1.2 response: {e}\n{r:#}"));
+    serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_3::Response>(r.clone())
+        .unwrap_or_else(|e| panic!("not a vta/dids/create/1.3 response: {e}\n{r:#}"));
 }
 
 fn code(b: &Value) -> String {
@@ -659,4 +660,38 @@ async fn vti_key_223_a_builtin_template_binds_an_ml_dsa_44_attestation_key_besid
         .unwrap()
         .unwrap();
     assert_eq!(pq_record.key_type, vta_sdk::keys::KeyType::MlDsa44);
+}
+
+/// CONVENTIONS §2.2 (`vta/dids/_shared/0.3`): the attestation role may hold an
+/// ML-DSA-87 key, and 1.3 mints one. 1.2 speaks `vta/dids/_shared/0.2`, whose
+/// response cannot name `mldsa87`, so the same layout is
+/// `vta/dids:unsupportedKeyType` there, before anything is minted.
+#[tokio::test]
+async fn vti_key_110_an_ml_dsa_87_attestation_key_is_created_at_1_3_only() {
+    let h = H::new(104).await;
+    store_variant(&h, "vtc-pq-attestation", |t| {
+        t["keyRoles"][0] = json!({ "role": "attestation", "algorithms": ["mldsa87"] });
+    })
+    .await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("vtc-pq-attestation");
+
+    let auth = h.auth();
+    let out = handle_create(&h.state, &auth, doc_with(&auth.did, CREATE_1_2, p.clone())).await;
+    let b = body(&out);
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+
+    let (status, b) = h.send(p).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    conforms(r);
+    assert!(
+        r["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["role"] == "attestation" && k["keyType"] == "mldsa87"),
+        "{r}"
+    );
 }

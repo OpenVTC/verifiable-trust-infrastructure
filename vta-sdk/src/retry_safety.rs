@@ -183,13 +183,16 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // ── Keys ────────────────────────────────────────────────────────────
     (trust_tasks::TASK_KEYS_LIST_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_LIST_0_3, ReadOnly),
+    (trust_tasks::TASK_KEYS_LIST_0_4, ReadOnly),
     // The orphan-key case the OpenVTC retry helper already documents: a lost
     // reply mints a second key nobody references.
     (trust_tasks::TASK_KEYS_CREATE_0_1, Keyed),
     (trust_tasks::TASK_KEYS_CREATE_0_2, Keyed),
+    (trust_tasks::TASK_KEYS_CREATE_0_3, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_1, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_2, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_3, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_4, Keyed),
     // A repeat mints a second wrapping key, held only in memory, single-use,
     // gone in 60 seconds: the inert, self-expiring duplicate `RetrySafe` names.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1, RetrySafe),
@@ -198,6 +201,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_SHOW_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_RENAME_0_1, RetrySafe),
     (trust_tasks::TASK_KEYS_RENAME_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_REVOKE_0_1, RetrySafe),
@@ -209,6 +213,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // must land on `false`, never toggle back to `true`.
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1, RetrySafe),
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, RetrySafe),
+    (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3, RetrySafe),
     // `ReadOnly`, for the same reason as `vta/contexts/secrets` above: it reads
     // one key and changes nothing, so it needs no dedup record and therefore
     // parks no secret in one. The URI it replaces was classified `KeyedSecret`
@@ -217,10 +222,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // guard, and the code did neither.
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3, ReadOnly),
     // Signing is a pure function of key + payload; the same request signs the
     // same bytes. No durable effect beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_0_3, ReadOnly),
     // The same digest under the same key signs the same bytes (Ed25519 is
     // deterministic; an ES256 retry yields another valid signature). Nothing
     // durable beyond the audit row.
@@ -231,6 +238,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // another valid signature over it. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_JWS_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_2, ReadOnly),
     // The same document and proof configuration hash to the same bytes, and
@@ -238,6 +246,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // is another valid proof. Nothing durable beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
@@ -397,6 +406,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // publication artefacts, which only the cached response can return: keyed,
     // and replayed (the response carries public material only).
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_CREATE_1_3, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
@@ -451,6 +461,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_GET_3_2, ReadOnly),
     (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_LIST_3_3, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_3, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_GET_3_3, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_3, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0, RetrySafe),
     // Render is a pure function of template + variables.
     (trust_tasks::TASK_DID_TEMPLATES_RENDER_2_0, ReadOnly),

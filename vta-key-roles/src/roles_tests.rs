@@ -7,7 +7,7 @@ use vta_sdk::key_assurance::{
     Cap, History, KeyAssuranceLevel, RecoveryCommitment, VersionFacts, WitnessFact,
     establish_levels,
 };
-use vta_sdk::specs::vta::dids::create::v1_2::{
+use vta_sdk::specs::vta::dids::create::v1_3::{
     DidVerificationRelationship, IdentityKeyRole, KeyType,
 };
 
@@ -21,6 +21,7 @@ fn key(role: IdentityKeyRole, key_type: KeyType, fill: u8) -> RoleKey {
         KeyType::P256 => 33,
         KeyType::Mldsa44 => 1312,
         KeyType::Mldsa65 => 1952,
+        KeyType::Mldsa87 => 2592,
         _ => 32,
     };
     let mut public_key = vec![fill; len];
@@ -110,8 +111,10 @@ fn vti_key_075_no_role_permits_a_capability_relationship() {
     }
 }
 
-/// CONVENTIONS §2.2: signing roles take ed25519, p256, mldsa44, mldsa65;
-/// `messaging` takes x25519 only, and no signing role takes x25519.
+/// `vta/dids/_shared/0.3` CONVENTIONS §2.2: every signing role, `attestation`
+/// included (an `mldsa87` key signs `mldsa87-jcs-2024` proofs), takes ed25519,
+/// p256, mldsa44, mldsa65 and mldsa87; `messaging` takes x25519 only, and no
+/// signing role takes x25519.
 #[test]
 fn conventions_2_2_algorithms_by_role() {
     let signing = [
@@ -119,6 +122,7 @@ fn conventions_2_2_algorithms_by_role() {
         KeyType::P256,
         KeyType::Mldsa44,
         KeyType::Mldsa65,
+        KeyType::Mldsa87,
     ];
     for role in [
         IdentityKeyRole::Attestation,
@@ -343,6 +347,7 @@ fn post_quantum_keys_render_as_multikey_under_their_codec() {
     for kt in [
         KeyType::Mldsa44,
         KeyType::Mldsa65,
+        KeyType::Mldsa87,
         KeyType::Ed25519,
         KeyType::P256,
     ] {
@@ -732,20 +737,28 @@ fn relative_ids_are_read_against_the_did() {
     check_key_role_identity(&doc).expect("still one");
 }
 
-/// The codes are declared by the pinned tasks that answer with them.
+/// The codes are declared by the pinned tasks that answer with them, at each
+/// pinned version (`vta/dids/_shared/0.3` moved them all).
 #[test]
+#[allow(deprecated)] // the superseded versions are still pinned
 fn the_step_3_codes_are_declared_by_the_pinned_tasks() {
     use trust_tasks_rs::Payload;
     let codes = |uri| vti_specs::schema_index::error_codes_for(uri).expect(uri);
     for uri in [
         <vti_specs::vta::dids::keys::rotate::v1_1::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::keys::rotate::v1_2::Payload as Payload>::TYPE_URI,
         <vti_specs::vta::dids::keys::list::v1_0::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::keys::list::v1_1::Payload as Payload>::TYPE_URI,
     ] {
         assert!(
             codes(uri).iter().any(|d| d.code == NOT_KEY_ROLE_IDENTITY),
             "{uri}"
         );
     }
-    let create = <vti_specs::vta::dids::create::v1_2::Payload as Payload>::TYPE_URI;
-    assert!(codes(create).iter().any(|d| d.code == UNSUPPORTED_KEY_TYPE));
+    for create in [
+        <vti_specs::vta::dids::create::v1_2::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::create::v1_3::Payload as Payload>::TYPE_URI,
+    ] {
+        assert!(codes(create).iter().any(|d| d.code == UNSUPPORTED_KEY_TYPE));
+    }
 }

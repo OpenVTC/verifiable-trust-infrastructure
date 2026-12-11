@@ -1,7 +1,8 @@
-//! Which key may sign as which DID, for `keys/sign-document/0.1`.
+//! Which key may sign as which DID, for `keys/sign-document`.
 //!
 //! Pure functions over a DID document: the DID a document names as its signer,
-//! and the Ed25519 verification methods a signer DID's document lists. Fetching
+//! and the Ed25519 and ML-DSA-87 verification methods a signer DID's document
+//! lists — the key types a document proof is made with. Fetching
 //! the document is the caller's: a VTA reads its own persona or resolves, a
 //! service that signs with its own keys reads its own DID document.
 
@@ -9,9 +10,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value};
 
-use crate::FormatRefusal;
 use crate::canonical::{canonicalize, check_i_json};
-use crate::key::decode_ed25519_public_key_multibase;
+use crate::di::Cryptosuite;
+use crate::{FormatRefusal, PublicKey};
 
 /// A DID as `keys/sign-document` admits one: `did:<method>:<id>`, never a DID
 /// URL with a path, query or fragment.
@@ -70,35 +71,42 @@ pub fn document_signer(document: &Value) -> Result<String, FormatRefusal> {
     Ok(signer.to_string())
 }
 
-/// One verification method of a signer DID: its identifier, its Ed25519 key,
-/// and the relationships its document lists it under.
+/// One verification method of a signer DID: its identifier, its key (Ed25519
+/// or ML-DSA-87), and the relationships its document lists it under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerMethod {
     pub id: String,
-    pub key: [u8; 32],
+    pub key: PublicKey,
     pub purposes: Vec<&'static str>,
 }
 
 /// The relationships a Data Integrity proof made here may be listed under.
 pub const DOCUMENT_PROOF_PURPOSES: [&str; 2] = ["assertionMethod", "authentication"];
 
-/// The Ed25519 key a verification method object publishes, if it publishes one.
-fn method_key(vm: &Map<String, Value>) -> Option<[u8; 32]> {
+/// A key a document proof can be made with: one a cryptosuite here signs with.
+fn proof_key(key: PublicKey) -> Option<PublicKey> {
+    Cryptosuite::for_algorithm(key.algorithm()).map(|_| key)
+}
+
+/// The Ed25519 or ML-DSA-87 key a verification method object publishes, if it
+/// publishes one (a JWK only for Ed25519).
+fn method_key(vm: &Map<String, Value>) -> Option<PublicKey> {
     if let Some(mb) = vm.get("publicKeyMultibase").and_then(Value::as_str) {
-        return decode_ed25519_public_key_multibase(mb).ok();
+        return PublicKey::from_did_key(mb).ok().and_then(proof_key);
     }
     let jwk = vm.get("publicKeyJwk")?.as_object()?;
     if jwk.get("kty")?.as_str()? != "OKP" || jwk.get("crv")?.as_str()? != "Ed25519" {
         return None;
     }
-    URL_SAFE_NO_PAD
+    let key: [u8; 32] = URL_SAFE_NO_PAD
         .decode(jwk.get("x")?.as_str()?)
         .ok()?
         .try_into()
-        .ok()
+        .ok()?;
+    Some(PublicKey::Ed25519(key))
 }
 
-/// The Ed25519 verification methods `did`'s document lists, in the order it
+/// The Ed25519 and ML-DSA-87 verification methods `did`'s document lists, in the order it
 /// lists them — in `verificationMethod` or embedded in a relationship — each
 /// with the signing relationships that name it. A relative identifier
 /// (`#key-1`) is read against `did`.
@@ -171,15 +179,11 @@ pub fn signer_methods(did: &str, document: &Value) -> Vec<SignerMethod> {
 }
 
 /// The methods of a `did:key`, read from the identifier itself: one Ed25519
-/// key, listed under every signing relationship.
+/// or ML-DSA-87 key, listed under every signing relationship.
 pub fn did_key_methods(did: &str) -> Option<Vec<SignerMethod>> {
     let mb = did.strip_prefix("did:key:")?;
-    let key = decode_ed25519_public_key_multibase(mb).ok()?;
-    // An X25519 did:key decodes to 32 bytes too; only the Ed25519 codec signs.
-    let (_, raw) = multibase::decode(mb).ok()?;
-    if raw.get(..2) != Some(&[0xed, 0x01]) {
-        return None;
-    }
+    // An X25519 or P-256 did:key makes no document proof here.
+    let key = proof_key(PublicKey::from_did_key(mb).ok()?)?;
     Some(vec![SignerMethod {
         id: format!("{did}#{mb}"),
         key,
@@ -194,10 +198,9 @@ mod tests {
     use super::*;
     use crate::{Signer, SigningSecret};
 
-    fn key_text(seed: u8) -> (String, [u8; 32]) {
+    fn key_text(seed: u8) -> (String, PublicKey) {
         let public = SigningSecret::ed25519([seed; 32]).public_key();
-        let key: [u8; 32] = public.as_bytes().try_into().unwrap();
-        (public.to_multibase(), key)
+        (public.to_multibase(), public)
     }
 
     #[test]
@@ -323,7 +326,7 @@ mod tests {
     #[test]
     fn a_jwk_method_is_read_when_it_is_ed25519_and_ignored_otherwise() {
         let (_, key) = key_text(3);
-        let x = URL_SAFE_NO_PAD.encode(key);
+        let x = URL_SAFE_NO_PAD.encode(key.as_bytes());
         let document = json!({
             "verificationMethod": [
                 { "id": "did:web:e#a", "publicKeyJwk": { "kty": "OKP", "crv": "Ed25519", "x": x } },
@@ -336,8 +339,37 @@ mod tests {
 
         assert_eq!(methods.len(), 1);
         assert_eq!(
-            (methods[0].id.as_str(), methods[0].key),
-            ("did:web:e#a", key)
+            (methods[0].id.as_str(), &methods[0].key),
+            ("did:web:e#a", &key)
         );
+    }
+
+    #[test]
+    fn an_ml_dsa_87_key_is_a_signer_method_and_a_p256_one_is_not() {
+        let ml = SigningSecret::ml_dsa_from_seed(crate::Algorithm::MlDsa87, &[7; 32])
+            .unwrap()
+            .public_key();
+        let p256 = SigningSecret::p256_from_slice(&[7; 32])
+            .unwrap()
+            .public_key();
+        let did = format!("did:key:{}", ml.to_multibase());
+        let document = json!({
+            "verificationMethod": [
+                { "id": "did:web:e#ml", "type": "Multikey", "publicKeyMultibase": ml.to_multibase() },
+                { "id": "did:web:e#p", "type": "Multikey", "publicKeyMultibase": p256.to_multibase() },
+            ],
+            "assertionMethod": ["did:web:e#ml", "did:web:e#p"],
+        });
+
+        assert_eq!(
+            signer_methods("did:web:e", &document),
+            vec![SignerMethod {
+                id: "did:web:e#ml".into(),
+                key: ml.clone(),
+                purposes: vec!["assertionMethod"],
+            }]
+        );
+        assert_eq!(did_key_methods(&did).unwrap()[0].key, ml);
+        assert_eq!(did_key_methods(&p256.to_did_key()), None);
     }
 }

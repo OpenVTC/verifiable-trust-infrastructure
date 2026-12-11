@@ -228,6 +228,7 @@ async fn a_jws_is_the_rfc_8785_signing_input_with_the_keys_own_signature() {
         &f.ed25519_key,
         &header,
         JwsPayload::Json(&payload),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -245,6 +246,7 @@ async fn a_jws_is_the_rfc_8785_signing_input_with_the_keys_own_signature() {
         &f.p256_key,
         &header,
         JwsPayload::Json(&payload),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -283,6 +285,7 @@ async fn a_base64url_jws_payload_is_signed_as_given() {
         &f.ed25519_key,
         &header,
         JwsPayload::Base64Url(&given),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await
@@ -327,6 +330,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         Some(&created),
         Some("a-challenge"),
         Some("example.com"),
+        crate::operations::keys::KeysVocabulary::Shared0_3,
         CHANNEL,
     )
     .await

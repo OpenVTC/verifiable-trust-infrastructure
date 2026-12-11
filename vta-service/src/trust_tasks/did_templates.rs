@@ -82,6 +82,11 @@ pub(super) async fn handle_list(
             ) {
                 return reject;
             }
+            if let Some(reject) =
+                check_record_algorithms(&doc, templates.iter().map(|t| &t.template))
+            {
+                return reject;
+            }
             success_response(&doc, ListDidTemplatesResultBody { templates })
         }
         Err(e) => app_error_to_reject(&doc, e),
@@ -110,7 +115,7 @@ pub(super) async fn handle_list(
 /// `schemaVersion` 3 (CONVENTIONS §4); a version this does not recognise gets
 /// the narrow one.
 fn max_template_schema_version(type_uri: &str) -> u32 {
-    if type_uri.ends_with("/3.2") {
+    if type_uri.ends_with("/3.2") || type_uri.ends_with("/3.3") {
         vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES
     } else if type_uri.ends_with("/3.1") {
         2
@@ -129,12 +134,45 @@ fn version_for(schema_version: u32) -> &'static str {
     }
 }
 
+/// Whether the dispatching version speaks `vta/_shared/0.11`, whose template
+/// algorithms list `mldsa87`. 3.2 and earlier do not, so a template naming it
+/// is neither accepted nor returned there — the same two-way rule as
+/// `schemaVersion`.
+fn lists_mldsa87(type_uri: &str) -> bool {
+    type_uri.ends_with("/3.3")
+}
+
+/// Whether `template` names `mldsa87` in a key slot or a key-role layout.
+fn names_mldsa87(template: &vta_sdk::did_templates::DidTemplate) -> bool {
+    let in_slots = template
+        .keys
+        .iter()
+        .flat_map(|slots| slots.values())
+        .any(|slot| slot.algorithms.iter().any(|a| a == "mldsa87"));
+    let in_layouts = template
+        .key_roles
+        .iter()
+        .flatten()
+        .any(|layout| layout.algorithms.iter().any(|a| a.to_string() == "mldsa87"));
+    in_slots || in_layouts
+}
+
 /// Refuse a template whose `schemaVersion` the dispatching spec version cannot
-/// express.
+/// express, or one naming an algorithm its vocabulary does not list.
 fn check_template_schema_version(
     doc: &TrustTask<Value>,
     template: &vta_sdk::did_templates::DidTemplate,
 ) -> Option<TrustTaskOutcome> {
+    if !lists_mldsa87(&doc.type_uri.to_string()) && names_mldsa87(template) {
+        return Some(reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: "the template names mldsa87, which this task version cannot express \
+                         — send it to the 3.3 task URI"
+                    .to_string(),
+            },
+        ));
+    }
     let ceiling = max_template_schema_version(&doc.type_uri.to_string());
     if template.schema_version <= ceiling {
         return None;
@@ -185,6 +223,30 @@ fn check_record_schema_version(
                 version_for(highest)
             ),
             details: Some(serde_json::json!({ "reason": "schemaVersionTooHigh" })),
+        },
+    ))
+}
+
+/// Refuse to return a template naming `mldsa87` through a version whose
+/// schema cannot carry it — refused, not filtered, for the reason
+/// [`check_record_schema_version`] gives.
+fn check_record_algorithms<'a>(
+    doc: &TrustTask<Value>,
+    templates: impl IntoIterator<Item = &'a vta_sdk::did_templates::DidTemplate>,
+) -> Option<TrustTaskOutcome> {
+    if lists_mldsa87(&doc.type_uri.to_string()) {
+        return None;
+    }
+    let named = templates.into_iter().find(|t| names_mldsa87(t))?;
+    Some(reject_with(
+        doc,
+        RejectReason::TaskFailed {
+            reason: format!(
+                "template `{}` names mldsa87, which this task version cannot return — read it \
+                 through the 3.3 task URI, which can",
+                named.name
+            ),
+            details: Some(serde_json::json!({ "reason": "algorithmNotExpressible" })),
         },
     ))
 }
@@ -268,6 +330,9 @@ pub(super) async fn handle_get(
             if let Some(reject) =
                 check_record_schema_version(&doc, [record.template.schema_version])
             {
+                return reject;
+            }
+            if let Some(reject) = check_record_algorithms(&doc, [&record.template]) {
                 return reject;
             }
             success_response(&doc, record)

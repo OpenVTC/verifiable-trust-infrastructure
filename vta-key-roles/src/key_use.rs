@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use vta_sdk::specs::vta::dids::create::v1_2::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
 
 use crate::registry;
 use crate::role_keys::RoleBinding;

@@ -8,7 +8,7 @@ use vta_key_roles::plan::{
     DEFAULT_PLAN_TTL_SECS, PlanDraft, PlanState, PlanSubject, request_digest,
 };
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_2::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
 use vti_common::auth::step_up::get_pending_step_up;
 
 use crate::auth::AuthClaims;

@@ -382,6 +382,7 @@ pub(crate) fn declared_key_type(
         crate::keys::KeyType::P256,
         crate::keys::KeyType::MlDsa44,
         crate::keys::KeyType::MlDsa65,
+        crate::keys::KeyType::MlDsa87,
     ] {
         if bytes.starts_with(candidate.multicodec_public()) {
             return Ok(match candidate {
@@ -390,6 +391,7 @@ pub(crate) fn declared_key_type(
                 crate::keys::KeyType::P256 => KeyType::P256,
                 crate::keys::KeyType::MlDsa44 => KeyType::MlDsa44,
                 crate::keys::KeyType::MlDsa65 => KeyType::MlDsa65,
+                crate::keys::KeyType::MlDsa87 => KeyType::MlDsa87,
                 // No wildcard: `#[non_exhaustive]` binds other crates, not the
                 // one that defines the type, and this module is inside it. So
                 // adding a `KeyType` variant breaks this match on purpose —
@@ -554,6 +556,12 @@ mod tests {
         assert_eq!(
             declared_key_type(&vm65, "did:example:alice#key-0").expect("ML-DSA-65 is recognised"),
             KeyType::MlDsa65,
+        );
+
+        let vm87 = vm_with(LocalKeyType::MlDsa87, 2592);
+        assert_eq!(
+            declared_key_type(&vm87, "did:example:alice#key-0").expect("ML-DSA-87 is recognised"),
+            KeyType::MlDsa87,
         );
     }
 
