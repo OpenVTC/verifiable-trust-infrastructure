@@ -15,6 +15,44 @@ pub enum SignAlgorithm {
     /// ECDSA with P-256 / ES256 signing.
     #[serde(rename = "ES256", alias = "es256")]
     ES256,
+    /// ML-DSA-44 (FIPS 204), pure, empty context (RFC 9964), by an ML-DSA-44
+    /// key.
+    #[serde(rename = "ML-DSA-44")]
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204), pure, empty context (RFC 9964), by an ML-DSA-65
+    /// key.
+    #[serde(rename = "ML-DSA-65")]
+    MlDsa65,
+}
+
+impl SignAlgorithm {
+    /// The algorithm a key of `key_type` signs with, if the VTA signs with
+    /// keys of that type. The key alone decides it (RFC 8725 §2.1).
+    ///
+    /// ML-DSA-87 has no arm: no pinned `keys/*` schema names it yet, so the VTA
+    /// neither mints such a key nor answers a signature as `ML-DSA-87`.
+    #[must_use]
+    pub fn for_key_type(key_type: &crate::keys::KeyType) -> Option<Self> {
+        use crate::keys::KeyType;
+        match key_type {
+            KeyType::Ed25519 => Some(Self::EdDSA),
+            KeyType::P256 => Some(Self::ES256),
+            KeyType::MlDsa44 => Some(Self::MlDsa44),
+            KeyType::MlDsa65 => Some(Self::MlDsa65),
+            _ => None,
+        }
+    }
+
+    /// The signing core's name for this algorithm.
+    #[must_use]
+    pub fn core(&self) -> vta_signing::Algorithm {
+        match self {
+            Self::EdDSA => vta_signing::Algorithm::EdDsa,
+            Self::ES256 => vta_signing::Algorithm::Es256,
+            Self::MlDsa44 => vta_signing::Algorithm::MlDsa44,
+            Self::MlDsa65 => vta_signing::Algorithm::MlDsa65,
+        }
+    }
 }
 
 // The framing a signature over bytes the VTA cannot inspect carries, and the
@@ -75,6 +113,60 @@ impl std::fmt::Display for SignAlgorithm {
         match self {
             SignAlgorithm::EdDSA => write!(f, "eddsa"),
             SignAlgorithm::ES256 => write!(f, "es256"),
+            SignAlgorithm::MlDsa44 => write!(f, "ml-dsa-44"),
+            SignAlgorithm::MlDsa65 => write!(f, "ml-dsa-65"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::KeyType;
+
+    /// Every algorithm serialises to a value the pinned `keys/sign` schemas
+    /// list (`keys/_shared` `sign-algorithm`), so the VTA never answers with
+    /// one its own response schema refuses.
+    #[test]
+    fn every_algorithm_is_in_the_pinned_sign_schema_enum() {
+        for bundle in [
+            include_str!("../../../../vti-specs-core/trust-tasks/keys/sign/0.1.bundle.json"),
+            include_str!("../../../../vti-specs-core/trust-tasks/keys/sign/0.2.bundle.json"),
+            include_str!("../../../../vti-specs-core/trust-tasks/keys/sign-jws/0.2.bundle.json"),
+        ] {
+            for algorithm in [
+                SignAlgorithm::EdDSA,
+                SignAlgorithm::ES256,
+                SignAlgorithm::MlDsa44,
+                SignAlgorithm::MlDsa65,
+            ] {
+                let wire = serde_json::to_string(&algorithm).unwrap();
+                assert!(bundle.contains(&wire), "{wire} is not in a pinned schema");
+                assert_eq!(
+                    serde_json::from_str::<SignAlgorithm>(&wire).unwrap(),
+                    algorithm
+                );
+                assert_eq!(algorithm.core().jose_name(), wire.trim_matches('"'));
+            }
+            // ML-DSA-87 is in no pinned `keys/*` schema, so it has no variant.
+            assert!(!bundle.contains("ML-DSA-87"));
+        }
+    }
+
+    #[test]
+    fn the_key_decides_the_algorithm() {
+        assert_eq!(
+            SignAlgorithm::for_key_type(&KeyType::MlDsa44),
+            Some(SignAlgorithm::MlDsa44)
+        );
+        assert_eq!(
+            SignAlgorithm::for_key_type(&KeyType::MlDsa65),
+            Some(SignAlgorithm::MlDsa65)
+        );
+        assert_eq!(
+            SignAlgorithm::for_key_type(&KeyType::P256),
+            Some(SignAlgorithm::ES256)
+        );
+        assert_eq!(SignAlgorithm::for_key_type(&KeyType::X25519), None);
     }
 }

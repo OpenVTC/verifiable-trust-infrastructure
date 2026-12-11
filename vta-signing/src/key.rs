@@ -3,6 +3,7 @@ use std::fmt;
 use ed25519_dalek::Signer as _;
 use zeroize::Zeroizing;
 
+use crate::ml_dsa::ParameterSet;
 use crate::{KeyParseError, SecretError, SignError, VerifyError};
 
 const ED25519_PUB_CODEC: [u8; 2] = [0xed, 0x01];
@@ -17,6 +18,12 @@ pub enum Algorithm {
     EdDsa,
     /// ECDSA over P-256 with SHA-256.
     Es256,
+    /// ML-DSA-44 (FIPS 204), pure, empty context (RFC 9964).
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204), pure, empty context (RFC 9964).
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204), pure, empty context (RFC 9964).
+    MlDsa87,
 }
 
 impl Algorithm {
@@ -25,6 +32,9 @@ impl Algorithm {
         match self {
             Self::EdDsa => "EdDSA",
             Self::Es256 => "ES256",
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
         }
     }
 
@@ -33,8 +43,16 @@ impl Algorithm {
         match name {
             "EdDSA" => Some(Self::EdDsa),
             "ES256" => Some(Self::Es256),
+            "ML-DSA-44" => Some(Self::MlDsa44),
+            "ML-DSA-65" => Some(Self::MlDsa65),
+            "ML-DSA-87" => Some(Self::MlDsa87),
             _ => None,
         }
+    }
+
+    /// Whether this is one of the ML-DSA parameter sets.
+    pub fn is_ml_dsa(self) -> bool {
+        ParameterSet::of(self).is_some()
     }
 }
 
@@ -46,14 +64,53 @@ pub enum PublicKey {
     Ed25519([u8; 32]),
     /// The 33-byte compressed SEC1 point of a P-256 public key.
     P256([u8; 33]),
+    /// An ML-DSA-44 public key, FIPS 204 encoded (1312 bytes).
+    MlDsa44(Box<[u8]>),
+    /// An ML-DSA-65 public key, FIPS 204 encoded (1952 bytes).
+    MlDsa65(Box<[u8]>),
+    /// An ML-DSA-87 public key, FIPS 204 encoded (2592 bytes).
+    MlDsa87(Box<[u8]>),
 }
 
 impl PublicKey {
+    /// An ML-DSA public key of the parameter set `algorithm` names, from its
+    /// FIPS 204 encoding. Refused unless `algorithm` is an ML-DSA one and the
+    /// key is that parameter set's length.
+    pub fn ml_dsa(algorithm: Algorithm, encoded: &[u8]) -> Result<Self, KeyParseError> {
+        let set = ParameterSet::of(algorithm).ok_or_else(|| {
+            KeyParseError::InvalidKey(format!(
+                "{} is not an ML-DSA algorithm",
+                algorithm.jose_name()
+            ))
+        })?;
+        Self::ml_dsa_of(set, encoded)
+    }
+
+    fn ml_dsa_of(set: ParameterSet, encoded: &[u8]) -> Result<Self, KeyParseError> {
+        if encoded.len() != set.public_key_len() {
+            return Err(KeyParseError::InvalidKey(format!(
+                "an {} public key is {} bytes, not {}",
+                set.algorithm().jose_name(),
+                set.public_key_len(),
+                encoded.len()
+            )));
+        }
+        let key = encoded.to_vec().into_boxed_slice();
+        Ok(match set {
+            ParameterSet::MlDsa44 => Self::MlDsa44(key),
+            ParameterSet::MlDsa65 => Self::MlDsa65(key),
+            ParameterSet::MlDsa87 => Self::MlDsa87(key),
+        })
+    }
+
     /// The algorithm this key verifies.
     pub fn algorithm(&self) -> Algorithm {
         match self {
             Self::Ed25519(_) => Algorithm::EdDsa,
             Self::P256(_) => Algorithm::Es256,
+            Self::MlDsa44(_) => Algorithm::MlDsa44,
+            Self::MlDsa65(_) => Algorithm::MlDsa65,
+            Self::MlDsa87(_) => Algorithm::MlDsa87,
         }
     }
 
@@ -62,6 +119,7 @@ impl PublicKey {
         match self {
             Self::Ed25519(key) => key,
             Self::P256(key) => key,
+            Self::MlDsa44(key) | Self::MlDsa65(key) | Self::MlDsa87(key) => key,
         }
     }
 
@@ -86,6 +144,11 @@ impl PublicKey {
                 key.verify(message, &signature)
                     .map_err(|_| VerifyError::Signature)
             }
+            Self::MlDsa44(key) | Self::MlDsa65(key) | Self::MlDsa87(key) => {
+                let set = ParameterSet::of(self.algorithm())
+                    .ok_or_else(|| VerifyError::Malformed("not an ML-DSA key".into()))?;
+                set.verify(key, message, signature)
+            }
         }
     }
 
@@ -95,18 +158,25 @@ impl PublicKey {
         let mut prefixed = match self {
             Self::Ed25519(_) => ED25519_PUB_CODEC.to_vec(),
             Self::P256(_) => P256_PUB_CODEC.to_vec(),
+            Self::MlDsa44(_) => ParameterSet::MlDsa44.public_codec().to_vec(),
+            Self::MlDsa65(_) => ParameterSet::MlDsa65.public_codec().to_vec(),
+            Self::MlDsa87(_) => ParameterSet::MlDsa87.public_codec().to_vec(),
         };
         prefixed.extend_from_slice(self.as_bytes());
         multibase::encode(multibase::Base::Base58Btc, prefixed)
     }
 
-    /// The `did:key` of this key (`z6Mk…` for Ed25519, `zDn…` for P-256).
+    /// The `did:key` of this key (`z6Mk…` for Ed25519, `zDn…` for P-256). An
+    /// ML-DSA `did:key` is kilobytes long, over the length many resolvers
+    /// accept; publish such a key as a `Multikey` method of a DID document
+    /// ([`Self::to_multibase`]) rather than as a `did:key`.
     pub fn to_did_key(&self) -> String {
         format!("did:key:{}", self.to_multibase())
     }
 
-    /// A public key from a `did:key` or from the multibase string alone. Only
-    /// the Ed25519 and P-256 multicodecs name a key this crate signs with.
+    /// A public key from a `did:key` or from the multibase string alone: an
+    /// Ed25519, P-256 or ML-DSA-44/65/87 multicodec, the key types this crate
+    /// signs with.
     pub fn from_did_key(did_or_multibase: &str) -> Result<Self, KeyParseError> {
         let multibase_text = did_or_multibase
             .strip_prefix("did:key:")
@@ -128,7 +198,11 @@ impl PublicKey {
                     .map_err(|e| KeyParseError::InvalidKey(e.to_string()))?;
                 Ok(Self::P256(key))
             }
-            _ => Err(KeyParseError::UnsupportedCodec),
+            Some(prefix) => match ParameterSet::from_public_codec(prefix) {
+                Some(set) => Self::ml_dsa_of(set, &raw[2..]),
+                None => Err(KeyParseError::UnsupportedCodec),
+            },
+            None => Err(KeyParseError::UnsupportedCodec),
         }
     }
 }
@@ -163,17 +237,20 @@ pub trait Signer {
     /// The public half.
     fn public_key(&self) -> PublicKey;
 
-    /// The signature of exactly `message`: 64 bytes for both algorithms (for
-    /// ES256, the fixed-width `r || s` a JWS carries).
+    /// The signature of exactly `message`: 64 bytes for Ed25519 and ES256 (for
+    /// ES256, the fixed-width `r || s` a JWS carries), the FIPS 204 encoding for
+    /// ML-DSA.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError>;
 }
 
 enum Key {
     Ed25519(Zeroizing<[u8; 32]>),
     P256(p256::ecdsa::SigningKey),
+    /// The 32-byte FIPS 204 seed `ξ`; the expanded key is built per signature.
+    MlDsa(ParameterSet, Zeroizing<[u8; 32]>),
 }
 
-/// An Ed25519 or P-256 signing key held in memory.
+/// An Ed25519, P-256 or ML-DSA signing key held in memory.
 ///
 /// The secret is zeroized when the value is dropped, and never appears in its
 /// `Debug` output.
@@ -226,10 +303,36 @@ impl SigningSecret {
         })
     }
 
+    /// An ML-DSA key of the parameter set `algorithm` names, from its 32-byte
+    /// FIPS 204 seed `ξ` (the private form RFC 9964's `AKP` key carries, and
+    /// the one the VTA derives). The seed is copied straight into zeroizing
+    /// memory. Refused unless `algorithm` is an ML-DSA one and the seed is 32
+    /// bytes.
+    pub fn ml_dsa_from_seed(algorithm: Algorithm, seed: &[u8]) -> Result<Self, SecretError> {
+        let set = ParameterSet::of(algorithm).ok_or_else(|| {
+            SecretError::Invalid(format!(
+                "{} is not an ML-DSA algorithm",
+                algorithm.jose_name()
+            ))
+        })?;
+        if seed.len() != 32 {
+            return Err(SecretError::Length {
+                expected: 32,
+                got: seed.len(),
+            });
+        }
+        let mut held = Zeroizing::new([0u8; 32]);
+        held.copy_from_slice(seed);
+        Ok(Self {
+            key: Key::MlDsa(set, held),
+        })
+    }
+
     /// The signature of exactly `message`. It cannot fail: use
     /// [`Signer::sign`] where the signer may be one that can.
     pub fn sign_message(&self, message: &[u8]) -> Vec<u8> {
         match &self.key {
+            Key::MlDsa(set, seed) => set.sign(seed, message),
             Key::Ed25519(seed) => ed25519_dalek::SigningKey::from_bytes(seed)
                 .sign(message)
                 .to_bytes()
@@ -248,11 +351,20 @@ impl Signer for SigningSecret {
         match self.key {
             Key::Ed25519(_) => Algorithm::EdDsa,
             Key::P256(_) => Algorithm::Es256,
+            Key::MlDsa(set, _) => set.algorithm(),
         }
     }
 
     fn public_key(&self) -> PublicKey {
         match &self.key {
+            Key::MlDsa(set, seed) => {
+                let encoded = set.public_key(seed).into_boxed_slice();
+                match set {
+                    ParameterSet::MlDsa44 => PublicKey::MlDsa44(encoded),
+                    ParameterSet::MlDsa65 => PublicKey::MlDsa65(encoded),
+                    ParameterSet::MlDsa87 => PublicKey::MlDsa87(encoded),
+                }
+            }
             Key::Ed25519(seed) => PublicKey::Ed25519(
                 ed25519_dalek::SigningKey::from_bytes(seed)
                     .verifying_key()
@@ -494,9 +606,103 @@ mod tests {
         assert_eq!(decode_ed25519_public_key_multibase(&text), Ok(bare));
     }
 
+    const ML_DSA: [Algorithm; 3] = [Algorithm::MlDsa44, Algorithm::MlDsa65, Algorithm::MlDsa87];
+
+    #[test]
+    fn an_ml_dsa_key_signs_what_its_public_half_verifies() {
+        for algorithm in ML_DSA {
+            let secret = SigningSecret::ml_dsa_from_seed(algorithm, &[8; 32]).unwrap();
+            let signature = secret.sign(b"message").unwrap();
+
+            let public = secret.public_key();
+            assert_eq!(secret.algorithm(), algorithm);
+            assert_eq!(public.algorithm(), algorithm);
+            assert_eq!(
+                public.verify(b"message", &signature),
+                Ok(()),
+                "{algorithm:?}"
+            );
+            assert_eq!(
+                public.verify(b"another", &signature),
+                Err(VerifyError::Signature),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_key_reads_back_from_its_multibase_and_did_key() {
+        for algorithm in ML_DSA {
+            let public = SigningSecret::ml_dsa_from_seed(algorithm, &[9; 32])
+                .unwrap()
+                .public_key();
+            assert_eq!(
+                PublicKey::from_did_key(&public.to_multibase()),
+                Ok(public.clone())
+            );
+            assert_eq!(
+                PublicKey::from_did_key(&public.to_did_key()),
+                Ok(public.clone())
+            );
+            assert_eq!(
+                PublicKey::ml_dsa(algorithm, public.as_bytes()),
+                Ok(public.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_key_of_the_wrong_length_or_algorithm_is_refused() {
+        let key65 = SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa65, &[1; 32])
+            .unwrap()
+            .public_key();
+        // A 65 key under the 44 codec: the codec fixes the length.
+        let mut relabelled = vec![0x90, 0x24];
+        relabelled.extend_from_slice(key65.as_bytes());
+        assert!(matches!(
+            PublicKey::from_did_key(&multibase::encode(multibase::Base::Base58Btc, relabelled)),
+            Err(KeyParseError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            PublicKey::ml_dsa(Algorithm::MlDsa44, key65.as_bytes()),
+            Err(KeyParseError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            PublicKey::ml_dsa(Algorithm::EdDsa, &[0; 32]),
+            Err(KeyParseError::InvalidKey(_))
+        ));
+        assert_eq!(
+            SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa87, &[0; 31]).unwrap_err(),
+            SecretError::Length {
+                expected: 32,
+                got: 31
+            }
+        );
+        assert!(matches!(
+            SigningSecret::ml_dsa_from_seed(Algorithm::Es256, &[0; 32]),
+            Err(SecretError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn an_ml_dsa_secret_debug_names_the_algorithm_only() {
+        let shown = format!(
+            "{:?}",
+            SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa87, &[0xAB; 32]).unwrap()
+        );
+        assert!(shown.contains("MlDsa87"), "{shown}");
+        assert!(!shown.contains("171"), "{shown}");
+    }
+
     #[test]
     fn a_jose_name_reads_back_to_its_algorithm_and_others_are_refused() {
-        for algorithm in [Algorithm::EdDsa, Algorithm::Es256] {
+        for algorithm in [
+            Algorithm::EdDsa,
+            Algorithm::Es256,
+            Algorithm::MlDsa44,
+            Algorithm::MlDsa65,
+            Algorithm::MlDsa87,
+        ] {
             assert_eq!(
                 Algorithm::from_jose_name(algorithm.jose_name()),
                 Some(algorithm)

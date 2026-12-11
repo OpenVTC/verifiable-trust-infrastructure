@@ -440,3 +440,145 @@ async fn vti_b084_a_0_1_request_reaches_a_pre_migration_key_of_another_owner_und
         "the caller's own key signed, not the legacy one"
     );
 }
+
+/// `keys/sign/0.2` and `keys/sign-jws/0.1` end to end with an ML-DSA-65 key
+/// minted over `keys/create/0.2`: each answer conforms to its pinned response
+/// schema (whose algorithm enums list `ML-DSA-65`), and its signature verifies
+/// under the key the VTA published for it.
+#[tokio::test]
+async fn an_ml_dsa_key_signs_over_keys_sign_and_keys_sign_jws() {
+    use base64::Engine as _;
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    let created = body(
+        &keys::handle_create(
+            &state,
+            &admin,
+            doc(
+                vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2,
+                json!({
+                    "keyId": "pq-key",
+                    "keyType": "mldsa65",
+                    "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                }),
+            ),
+        )
+        .await,
+    );
+    let public = created["payload"]["key"]["publicKey"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the created key's public key: {created}"));
+    let key = vta_sdk::jws::JwsKey::from_did_key(&format!("did:key:{public}")).unwrap();
+    assert!(matches!(key, vta_sdk::jws::JwsKey::MlDsa65(_)), "{key:?}");
+
+    let outcome = keys::handle_sign(
+        &state,
+        &admin,
+        doc(
+            vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_2,
+            json!({ "keyId": "pq-key", "payload": "aGVsbG8", "algorithm": "ML-DSA-65" }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::test_support::response_conformance::observe(outcome.status, &outcome.body)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        None,
+        "keys/sign conforms to its response schema"
+    );
+    let signed = body(&outcome);
+    assert_eq!(signed["payload"]["algorithm"], "ML-DSA-65", "{signed}");
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signed["payload"]["signature"].as_str().unwrap())
+        .unwrap();
+    key.verify_signature(
+        &vta_sdk::protocols::key_management::sign::opaque_signing_input(b"hello"),
+        &signature,
+    )
+    .expect("the keys/sign signature verifies");
+
+    let outcome = keys::handle_sign_jws(
+        &state,
+        &admin,
+        doc(
+            vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+            json!({ "keyId": "pq-key", "payload": { "aud": "wallet" } }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::test_support::response_conformance::observe(outcome.status, &outcome.body)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        None,
+        "keys/sign-jws conforms to its response schema"
+    );
+    let signed = body(&outcome);
+    assert_eq!(signed["payload"]["alg"], "ML-DSA-65", "{signed}");
+    let claims = key
+        .verify_compact(signed["payload"]["jws"].as_str().unwrap())
+        .expect("the JWS verifies under the key");
+    assert_eq!(claims["aud"], "wallet");
+}
+
+/// The key-type refusals ML-DSA support moved: an ML-DSA key now signs a JWS,
+/// so `keys/sign-jws:keyTypeUnsupported` is what a key-agreement key gets; and
+/// `keys/sign-csr`, whose pinned versions certify Ed25519 and P-256 only,
+/// still refuses an ML-DSA key with `keys/sign-csr:keyTypeUnsupported` rather
+/// than certifying it under a wrong `subjectPublicKeyInfo`.
+#[tokio::test]
+async fn sign_jws_and_sign_csr_answer_key_type_unsupported_for_a_key_they_cannot_use() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    for (name, key_type) in [("pq-csr", "mldsa44"), ("agreement", "x25519")] {
+        let created = body(
+            &keys::handle_create(
+                &state,
+                &admin,
+                doc(
+                    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2,
+                    json!({
+                        "keyId": name,
+                        "keyType": key_type,
+                        "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                    }),
+                ),
+            )
+            .await,
+        );
+        assert!(code(&created).is_none(), "{created}");
+    }
+
+    let csr = body(
+        &keys::handle_sign_csr(
+            &state,
+            &admin,
+            doc(
+                vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_1,
+                json!({ "keyId": "pq-csr", "subject": [{ "type": "CN", "value": "PQ" }] }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(&csr),
+        Some("keys/sign-csr:keyTypeUnsupported"),
+        "{csr}"
+    );
+
+    let jws = body(
+        &keys::handle_sign_jws(
+            &state,
+            &admin,
+            doc(
+                vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_1,
+                json!({ "keyId": "agreement", "payload": { "aud": "wallet" } }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(&jws),
+        Some("keys/sign-jws:keyTypeUnsupported"),
+        "{jws}"
+    );
+}

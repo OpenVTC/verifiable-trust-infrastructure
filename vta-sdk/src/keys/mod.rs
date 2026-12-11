@@ -13,15 +13,17 @@ pub enum KeyType {
     X25519,
     /// ECDSA P-256 key for ES256 signing.
     P256,
-    /// ML-DSA-44 (FIPS 204) post-quantum signing key.
-    ///
-    /// The parameter set W3C Quantum-Resistant Cryptosuites v1.0 defines for
-    /// Data Integrity (`mldsa44-jcs-2024`, `mldsa44-rdfc-2024`), so this is the
-    /// one a credential proof uses.
+    /// ML-DSA-44 (FIPS 204) post-quantum signing key: JWS `ML-DSA-44`
+    /// (RFC 9964), and the Data Integrity suites W3C Quantum-Resistant
+    /// Cryptosuites v1.0 defines for it (`mldsa44-jcs-2024`,
+    /// `mldsa44-rdfc-2024`).
     MlDsa44,
-    /// ML-DSA-65 (FIPS 204) post-quantum signing key.
+    /// ML-DSA-65 (FIPS 204) post-quantum signing key: JWS `ML-DSA-65`
+    /// (RFC 9964), and W3C's `mldsa65-*` Data Integrity suites.
     ///
-    /// The parameter set Trust Spanning Protocol Rev 3 §8.1 mandates.
+    /// The parameter set Trust Spanning Protocol Rev 3 §8.1 mandates. W3C
+    /// defines Data Integrity suites for ML-DSA-44 and ML-DSA-65 and none for
+    /// ML-DSA-87.
     ///
     /// Carried alongside [`KeyType::MlDsa44`] because two specifications
     /// require different sets — the parameter set is chosen by whatever

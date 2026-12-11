@@ -235,10 +235,7 @@ pub(super) async fn sign_payload_bytes(
         // call: `vta_keys::internal::sign` loads, signs, and zeroizes without
         // returning the secret to any caller.
         KeyOrigin::Internal => {
-            let expected = matches!(
-                (algorithm, &record.key_type),
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
-            );
+            let expected = signs_as(algorithm, &record.key_type);
             if !expected {
                 return Err(AppError::Validation(format!(
                     "algorithm {} incompatible with key type {}",
@@ -248,10 +245,7 @@ pub(super) async fn sign_payload_bytes(
             vta_keys::internal::sign(internal_ks, key_id, payload).await?
         }
         KeyOrigin::Imported => {
-            if !matches!(
-                (algorithm, &record.key_type),
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
-            ) {
+            if !signs_as(algorithm, &record.key_type) {
                 return Err(AppError::Validation(format!(
                     "algorithm {} incompatible with key type {}",
                     algorithm, record.key_type
@@ -266,10 +260,7 @@ pub(super) async fn sign_payload_bytes(
         // Through key custody: a record whose path lies outside its context's
         // base is refused before anything is signed (`vta_keys::custody` rule 6).
         KeyOrigin::Derived => {
-            if !matches!(
-                (algorithm, &record.key_type),
-                (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
-            ) {
+            if !signs_as(algorithm, &record.key_type) {
                 return Err(AppError::Validation(format!(
                     "algorithm {} incompatible with key type {}",
                     algorithm, record.key_type
@@ -439,6 +430,8 @@ pub async fn sign_sshsig(
             "key {key_id} is not active and cannot sign"
         )));
     }
+    // SSHSIG's pinned algorithms are EdDSA and ES256 only (the handler maps
+    // them from the generated enum), so an ML-DSA key never signs one.
     if !matches!(
         (algorithm, &record.key_type),
         (SignAlgorithm::EdDSA, KeyType::Ed25519) | (SignAlgorithm::ES256, KeyType::P256)
@@ -547,12 +540,10 @@ pub(super) async fn protocol_signing_key(
         )));
     }
     // The key alone decides the algorithm (RFC 8725 §2.1). The chokepoint signs
-    // Ed25519 and P-256; anything else this custodian does not implement.
-    let algorithm = match record.key_type {
-        KeyType::Ed25519 => SignAlgorithm::EdDSA,
-        KeyType::P256 => SignAlgorithm::ES256,
-        ref other => return Err(ProtocolSignRefusal::KeyTypeUnsupported(other.clone())),
-    };
+    // Ed25519, P-256, ML-DSA-44 and ML-DSA-65; anything else this custodian
+    // does not implement.
+    let algorithm = SignAlgorithm::for_key_type(&record.key_type)
+        .ok_or_else(|| ProtocolSignRefusal::KeyTypeUnsupported(record.key_type.clone()))?;
     let public = vta_sdk::jws::JwsKey::from_did_key(&format!("did:key:{}", record.public_key))
         .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
     Ok((record, algorithm, public))
@@ -594,7 +585,7 @@ pub async fn sign_jws(
     let (_, algorithm, public) = protocol_signing_key(keys_ks, auth, key_id).await?;
     // One name for the algorithm, used for the header, the audit row and the
     // answer alike, so none of them can describe a different signature.
-    let core = core_algorithm(&algorithm)?;
+    let core = algorithm.core();
     let input = vta_signing::jws::prepare_jws(
         core,
         header,
@@ -637,15 +628,10 @@ pub async fn sign_jws(
     ))
 }
 
-/// The signing core's name for the algorithm a key signs with.
-fn core_algorithm(algorithm: &SignAlgorithm) -> Result<vta_signing::Algorithm, AppError> {
-    match algorithm {
-        SignAlgorithm::EdDSA => Ok(vta_signing::Algorithm::EdDsa),
-        SignAlgorithm::ES256 => Ok(vta_signing::Algorithm::Es256),
-        other => Err(AppError::Internal(format!(
-            "no signing core algorithm for {other}"
-        ))),
-    }
+/// Whether a key of `key_type` signs as `algorithm`: the one algorithm the key
+/// fixes (RFC 8725 §2.1), never one the caller picks for it.
+fn signs_as(algorithm: &SignAlgorithm, key_type: &KeyType) -> bool {
+    SignAlgorithm::for_key_type(key_type).as_ref() == Some(algorithm)
 }
 
 /// `keys/sign-csr/0.1`: a PKCS#10 certificate signing request (PEM) for a key
@@ -3120,6 +3106,163 @@ mod tests {
         assert!(
             detail.starts_with("subject=CN=Verifier san= sha256="),
             "{detail}"
+        );
+    }
+
+    /// `keys/sign` through the audited chokepoint with an ML-DSA-44 and an
+    /// ML-DSA-65 key the VTA minted: the signature is over the framed opaque
+    /// input, verifies under the key the record publishes, and is answered as
+    /// the algorithm the pinned `keys/sign` schemas name.
+    #[tokio::test]
+    async fn keys_sign_signs_with_an_ml_dsa_key_it_minted() {
+        use vta_sdk::protocols::key_management::sign::opaque_signing_input;
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        for (key_id, key_type, algorithm, len) in [
+            ("pq-44", KeyType::MlDsa44, SignAlgorithm::MlDsa44, 2420),
+            ("pq-65", KeyType::MlDsa65, SignAlgorithm::MlDsa65, 3309),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let body = sign_payload(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                b"post-quantum payload",
+                &algorithm,
+                SigningDomain::Opaque,
+                "test",
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_id} signs: {e}"));
+            assert_eq!(body.algorithm, algorithm);
+            assert_eq!(
+                serde_json::to_value(&body.algorithm).unwrap(),
+                serde_json::json!(algorithm.core().jose_name())
+            );
+            let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&body.signature)
+                .unwrap();
+            assert_eq!(signature.len(), len, "{key_id}");
+            let key = record_key(&record);
+            key.verify_signature(&opaque_signing_input(b"post-quantum payload"), &signature)
+                .unwrap_or_else(|e| panic!("{key_id} verifies: {e}"));
+            assert!(
+                key.verify_signature(b"post-quantum payload", &signature)
+                    .is_err(),
+                "{key_id}: the signature is over the framed input, not the raw bytes"
+            );
+        }
+    }
+
+    /// RFC 8725 §2.1: the key fixes the algorithm. An ML-DSA key is not asked
+    /// to sign as EdDSA, ES256 or the other parameter set, and an Ed25519 key
+    /// is not asked to sign as ML-DSA; each is refused before anything is
+    /// signed.
+    #[tokio::test]
+    async fn keys_sign_refuses_an_algorithm_the_key_does_not_fix() {
+        let h = TestHarness::new().await;
+        let auth = h.super_admin_auth();
+        mint_of_type(&h, "pq-44", KeyType::MlDsa44).await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        mint_of_type(&h, "classic", KeyType::Ed25519).await;
+        for (key_id, algorithm) in [
+            ("pq-44", SignAlgorithm::MlDsa65),
+            ("pq-44", SignAlgorithm::EdDSA),
+            ("pq-65", SignAlgorithm::MlDsa44),
+            ("pq-65", SignAlgorithm::ES256),
+            ("classic", SignAlgorithm::MlDsa44),
+        ] {
+            let refused = sign_payload(
+                &h.keys_ks,
+                &h.imported_ks,
+                &h.internal_ks,
+                &h.contexts_ks,
+                &h.acl_ks,
+                &h.engine,
+                &h.audit,
+                &auth,
+                key_id,
+                b"payload",
+                &algorithm,
+                SigningDomain::Opaque,
+                "test",
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(AppError::Validation(ref m)) if m.contains("incompatible")),
+                "{key_id} as {algorithm}: {refused:?}"
+            );
+        }
+    }
+
+    /// `keys/sign-jws` with an ML-DSA key: `alg` is written from the key
+    /// (RFC 9964's `ML-DSA-44` / `ML-DSA-65`), the token verifies under the
+    /// key through `vta_sdk::jws`, and it is refused under the other set.
+    #[tokio::test]
+    async fn sign_jws_signs_an_ml_dsa_jws_with_alg_from_the_key() {
+        let h = TestHarness::new().await;
+        let auth = verifier(&h, vec![Capability::SignJws]).await;
+        let mut records = Vec::new();
+        for (key_id, key_type, want_alg) in [
+            ("pq-44", KeyType::MlDsa44, "ML-DSA-44"),
+            ("pq-65", KeyType::MlDsa65, "ML-DSA-65"),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let (token, alg) = jws(
+                &h,
+                &h.audit,
+                &auth,
+                key_id,
+                serde_json::json!({ "typ": "JWT" }),
+                serde_json::json!({ "sub": "pq" }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_id} signs a JWS: {e:?}"));
+            assert_eq!(alg, want_alg);
+            let claims = record_key(&record).verify_compact(&token).unwrap();
+            assert_eq!(claims["sub"], "pq");
+            records.push((record, token));
+        }
+        let (r44, t44) = &records[0];
+        let (r65, t65) = &records[1];
+        assert!(matches!(
+            record_key(r65).verify_compact(t44),
+            Err(vta_sdk::jws::JwsError::AlgMismatch { .. })
+        ));
+        assert!(matches!(
+            record_key(r44).verify_compact(t65),
+            Err(vta_sdk::jws::JwsError::AlgMismatch { .. })
+        ));
+    }
+
+    /// `keys/sign-csr` has no ML-DSA form in its pinned versions: an ML-DSA
+    /// key, which now passes the protocol-signing key check, is still refused
+    /// as `keyTypeUnsupported` rather than certified under a wrong SPKI.
+    #[tokio::test]
+    async fn sign_csr_refuses_an_ml_dsa_key() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        let auth = verifier(&h, vec![Capability::SignCsr]).await;
+        let refused = csr(
+            &h,
+            &h.audit,
+            &auth,
+            "pq-65",
+            serde_json::json!({ "subject": [{ "type": "CN", "value": "PQ" }] }),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProtocolSignRefusal::KeyTypeUnsupported(KeyType::MlDsa65))
+            ),
+            "{refused:?}"
         );
     }
 }
