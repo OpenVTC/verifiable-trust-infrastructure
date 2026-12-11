@@ -1689,6 +1689,16 @@ pub async fn run_with(
         #[cfg(feature = "webvh")]
         crate::hosting_account::spawn(app_state.clone(), shutdown_rx.clone());
 
+        // The DID of a DID-hosting node this VTA manages gets the services
+        // wallet sign-in needs when its document lacks them: shortly after
+        // start and about daily, unless `[dids] did_host_sign_in_services` is
+        // off (`operations::did_webvh::sign_in_services`).
+        #[cfg(feature = "webvh")]
+        crate::operations::did_webvh::sign_in_services::spawn(
+            app_state.clone(),
+            shutdown_rx.clone(),
+        );
+
         // A room's revocation list that a registration left `pending` at its host is
         // delivered again by one sweeper, its single retry owner (`rooms/owner/register/0.2`
         // item 4). Off the startup path, and ended with everything else at shutdown.

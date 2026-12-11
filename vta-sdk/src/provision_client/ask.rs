@@ -149,7 +149,9 @@ impl ProvisionAsk {
     /// Curated builder for the built-in `did-host-didcomm` template.
     /// Mints a witness/watcher/server DID that talks DIDComm through
     /// `mediator_did` and exposes no HTTP resolution endpoint. The DID
-    /// document carries only a `DIDCommMessaging` service.
+    /// document carries `TSPTransport` and `DIDCommMessaging` services; add a
+    /// `URL` var for a node with a console, and it also carries the wallet
+    /// sign-in entries (`TrustTaskHTTPS`, `SignInPortal`) on its origin.
     pub fn did_host_didcomm(context: impl Into<String>, mediator_did: impl Into<String>) -> Self {
         let mut vars = BTreeMap::new();
         vars.insert(

@@ -67,6 +67,38 @@ impl InternalAuthority {
     pub fn audit_actor(&self) -> String {
         format!("internal:{}", self.purpose)
     }
+
+    /// The claims for a step this VTA takes **on its own initiative** over
+    /// the records of one context, where no caller exists to authorise it —
+    /// a maintenance pass at start, say.
+    ///
+    /// Least privilege, not the super-admin claim this type replaced: admin of
+    /// `context_id` alone, so an operation that checks `require_context`
+    /// against any other context still refuses. The subject is
+    /// [`Self::audit_actor`] (`internal:<purpose>`), never a `did:`, so every
+    /// audit row the operation writes names this VTA's own maintenance as the
+    /// actor (VTI-AUD-002) and cannot be mistaken for a caller's. Consumes the
+    /// authority, like every other elevation.
+    ///
+    /// `None` for an empty `context_id`: an empty scope reads as unrestricted.
+    #[must_use]
+    pub fn context_admin_claims(self, context_id: &str) -> Option<crate::auth::AuthClaims> {
+        if context_id.is_empty() {
+            return None;
+        }
+        let actor = self.audit_actor();
+        Some(crate::auth::AuthClaims {
+            did: actor.clone(),
+            role: crate::acl::Role::Admin,
+            allowed_contexts: vec![context_id.to_string()],
+            // No session and no wire factor: the authority is this process.
+            session_id: actor,
+            access_expires_at: 0,
+            issued_at: 0,
+            amr: vec!["internal".to_string()],
+            acr: String::new(),
+        })
+    }
 }
 
 impl std::fmt::Debug for InternalAuthority {
@@ -74,5 +106,31 @@ impl std::fmt::Debug for InternalAuthority {
         f.debug_struct("InternalAuthority")
             .field("purpose", &self.purpose)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InternalAuthority;
+
+    #[test]
+    fn maintenance_claims_reach_one_context_and_name_the_vta_as_actor() {
+        let claims = InternalAuthority::new("did-host-sign-in")
+            .context_admin_claims("ops")
+            .unwrap();
+        assert_eq!(claims.did, "internal:did-host-sign-in");
+        assert!(claims.require_admin().is_ok());
+        assert!(claims.has_context_access("ops"));
+        assert!(!claims.has_context_access("payroll"));
+        assert!(!claims.is_super_admin());
+    }
+
+    #[test]
+    fn an_empty_context_is_never_widened_to_every_context() {
+        assert!(
+            InternalAuthority::new("did-host-sign-in")
+                .context_admin_claims("")
+                .is_none()
+        );
     }
 }

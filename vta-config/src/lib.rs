@@ -16,6 +16,7 @@ pub use vti_secrets::{SecretBackend, SecretsConfig};
 /// Typed, allowlisted tenant-config overlay for un-baked TEE (`BAKE_CONFIG=false`)
 /// deployments. See `docs/05-design-notes/tenant-config-allowlist.md`.
 pub mod builtin_oauth_clients;
+pub mod retired;
 pub use builtin_oauth_clients::{BuiltinClient, BuiltinClients};
 pub mod tenant_overlay;
 pub mod webauthn_attestation;
@@ -792,7 +793,7 @@ where
 }
 
 #[cfg(feature = "tee")]
-const RETIRED_EMBED_IN_DID: &str = "`tee.embed_in_did` has been retired. It added a `TeeAttestation` \
+pub(crate) const RETIRED_EMBED_IN_DID: &str = "`tee.embed_in_did` has been retired. It added a `TeeAttestation` \
      service to the VTA's DID document pointing at the REST route `/attestation/report`, which \
      no longer exists: attestation is the `vta/attestation/{status,report,config-report}` Trust \
      Tasks, reached over the transports the DID document already advertises, and a verifier \
@@ -807,17 +808,19 @@ fn refuse_retired_require_consent<'de, D>(_: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Err(serde::de::Error::custom(
-        "`[[policy.require_consent]]` has been retired. It was a third, separate \
-         way to say \"this task needs a human\", reconciled from the file on \
-         every boot — so it silently reverted anything changed at runtime. \
-         Declare the same requirements under `[policy.approvals]` (seeded once, \
-         then owned by `pnm approvals require <task-uri> --consent --set \
-         <approver-set>`), and delete this section. A VTA upgraded with the old \
-         section still present drops the rule it synthesized on first boot, so \
-         leaving it in place would enforce nothing regardless.",
-    ))
+    Err(serde::de::Error::custom(RETIRED_REQUIRE_CONSENT))
 }
+
+/// The refusal of `[[policy.require_consent]]` (registered in
+/// [`retired::RETIRED_SETTINGS`]).
+pub(crate) const RETIRED_REQUIRE_CONSENT: &str = "`[[policy.require_consent]]` has been retired. It was a third, separate \
+     way to say \"this task needs a human\", reconciled from the file on \
+     every boot — so it silently reverted anything changed at runtime. \
+     Declare the same requirements under `[policy.approvals]` (seeded once, \
+     then owned by `pnm approvals require <task-uri> --consent --set \
+     <approver-set>`), and delete this section. A VTA upgraded with the old \
+     section still present drops the rule it synthesized on first boot, so \
+     leaving it in place would enforce nothing regardless.";
 
 /// `[webauthn]`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -974,6 +977,14 @@ pub struct AppConfig {
     /// that boots fine today must keep booting (P0.9b).
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+    /// Retired settings present in the parsed `config.toml` that this VTA
+    /// ignores ([`retired::Disposition::Ignore`]). Collected by `load()` from
+    /// [`retired::RETIRED_SETTINGS`], already applied to this config (each
+    /// entry's normaliser has run), named in a warning by `validate()`, and
+    /// commented out of the file by the VTA at boot where it can write it.
+    /// A `Refuse` setting never gets here: `load()` fails instead.
+    #[serde(skip)]
+    pub retired: Vec<&'static retired::RetiredSetting>,
     /// SHA-384 of the **effective** config, captured once after any runtime
     /// tenant overlay is applied (un-baked/fleet mode). This is what the boot
     /// attestation anchor and `POST /attestation/config-report` commit to — so
@@ -1186,6 +1197,14 @@ pub struct DidsConfig {
     /// service DID already created.
     #[serde(default)]
     pub webs_service_dids: bool,
+    /// Whether this VTA adds the wallet sign-in services (`TrustTaskHTTPS`,
+    /// `SignInPortal`) to the DID of a DID-hosting node it manages when the
+    /// published document lacks them, at start and about daily. Default
+    /// `true`. Only adds missing entries, never replaces one; off stops it
+    /// (`docs/02-vta/did-templates.md`, "Wallet sign-in on a DID-hosting
+    /// node").
+    #[serde(default = "default_true")]
+    pub did_host_sign_in_services: bool,
 }
 
 impl Default for DidsConfig {
@@ -1195,6 +1214,7 @@ impl Default for DidsConfig {
             scid_also_known_as: true,
             webs_enabled: false,
             webs_service_dids: false,
+            did_host_sign_in_services: true,
         }
     }
 }
@@ -1333,10 +1353,11 @@ pub struct ServerConfig {
     /// [`ServerConfig::operation_unauthenticated_per_sec`]). Must be at least 1.
     #[serde(default)]
     pub operation_rate_limit_unauthenticated_per_sec: Option<u32>,
-    /// Retired: `trust_xff`. Present only to **refuse** a config that still
-    /// declares it — replaced by `trust_xff_cidrs`, an explicit trusted-proxy
-    /// CIDR allowlist. Absent (the only accepted state) deserializes to `()`
-    /// via `default`.
+    /// Retired: `trust_xff`, replaced by `trust_xff_cidrs`, an explicit
+    /// trusted-proxy CIDR allowlist. Present only to **refuse** `true` — a
+    /// config that trusted every `X-Forwarded-For`. `false` was the default and
+    /// still is, so it is accepted and ignored ([`retired::RETIRED_SETTINGS`]).
+    /// Absent deserializes to `()` via `default`.
     #[serde(
         default,
         deserialize_with = "refuse_retired_trust_xff",
@@ -1345,21 +1366,26 @@ pub struct ServerConfig {
     pub trust_xff: (),
 }
 
-/// Reject `trust_xff` with the migration the operator needs.
+/// Reject `trust_xff` with the migration the operator needs, except `false`,
+/// which meant what its absence means now.
 ///
 /// Only ever called when the key is present — `#[serde(default)]` covers its
-/// absence — so reaching this function *is* the error.
-fn refuse_retired_trust_xff<'de, D>(_: D) -> Result<(), D::Error>
+/// absence.
+fn refuse_retired_trust_xff<'de, D>(d: D) -> Result<(), D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Err(serde::de::Error::custom(
-        "`trust_xff` has been retired. Replace it with `trust_xff_cidrs = [\"<cidr>\", ...]` \
-         — the addresses of the reverse proxies actually in front of this VTA. A `true` \
-         config silently keying the rate limiter on the socket peer after this change \
-         collapses every client behind that proxy into one shared bucket.",
-    ))
+    match toml::Value::deserialize(d) {
+        Ok(toml::Value::Boolean(false)) => Ok(()),
+        _ => Err(serde::de::Error::custom(RETIRED_TRUST_XFF)),
+    }
 }
+
+/// The refusal of `trust_xff` (registered in [`retired::RETIRED_SETTINGS`]).
+pub(crate) const RETIRED_TRUST_XFF: &str = "`trust_xff` has been retired. Replace it with `trust_xff_cidrs = [\"<cidr>\", ...]` \
+     — the addresses of the reverse proxies actually in front of this VTA. A `true` \
+     config silently keying the rate limiter on the socket peer after this change \
+     collapses every client behind that proxy into one shared bucket.";
 
 fn default_host() -> String {
     "0.0.0.0".to_string()
@@ -1755,10 +1781,14 @@ pub struct HardenedConfig {
     ///   It is injected into memory only — `[auth] jwt_signing_key` in
     ///   `config.toml` is absent and ignored.
     ///
-    /// Default `true`, and **`false` is refused** (D8, post-quantum-vta
+    /// Default `true`, and always `true` once loaded (D8, post-quantum-vta
     /// design note §5.1): a VTA's store is always encrypted. The field stays
-    /// so a config that says `true` keeps parsing; one that says `false`
-    /// fails to load with an error naming the fix ([`HardenedConfig::check`]).
+    /// so a config that says `true` keeps parsing. `false` is a retired
+    /// setting ([`retired::RETIRED_SETTINGS`]): [`AppConfig::load`] warns,
+    /// sets this to `true`, and the VTA comments the line out of its
+    /// `config.toml` when it can write it. A value that bypasses `load` (a
+    /// setup inputs file, a hand-built config) is still refused by
+    /// [`HardenedConfig::check`].
     #[serde(default = "default_hardened_enabled")]
     pub enabled: bool,
 
@@ -1985,10 +2015,16 @@ impl AppConfig {
         Ok(reloaded)
     }
 
-    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
-        let path = config_path
+    /// The configuration file [`Self::load`] reads: `config_path`, else
+    /// `VTA_CONFIG_PATH`, else `config.toml` in the working directory.
+    pub fn resolve_path(config_path: Option<PathBuf>) -> PathBuf {
+        config_path
             .or_else(|| std::env::var("VTA_CONFIG_PATH").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("config.toml"));
+            .unwrap_or_else(|| PathBuf::from("config.toml"))
+    }
+
+    pub fn load(config_path: Option<PathBuf>) -> Result<Self, AppError> {
+        let path = Self::resolve_path(config_path);
 
         if !path.exists() {
             return Err(AppError::Config(format!(
@@ -1998,6 +2034,21 @@ impl AppConfig {
         }
 
         let contents = std::fs::read_to_string(&path).map_err(AppError::Io)?;
+
+        // Retired settings first, from the file as written: a `Refuse` one
+        // fails here with the registry's message, before any field's own
+        // deserializer sees it, and an `Ignore` one is recorded for
+        // `validate()` and for the boot that comments it out.
+        let table: toml::Table = contents
+            .parse()
+            .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
+        let retired_found = retired::find(&table);
+        if let Some(refusal) = retired::refusals(&retired_found) {
+            return Err(AppError::Config(format!(
+                "{} holds a retired setting this VTA will not ignore:\n{refusal}",
+                path.display()
+            )));
+        }
 
         // Deserialize through `serde_ignored` so we can *record* every key the
         // schema doesn't recognise (typo'd / legacy / mis-sectioned) instead of
@@ -2011,7 +2062,14 @@ impl AppConfig {
         .map_err(|e| AppError::Config(format!("failed to parse {}: {e}", path.display())))?;
 
         config.config_path = path.clone();
-        config.unknown_keys = unknown_keys;
+        // A retired key the schema no longer has is reported as retired, not
+        // as unknown.
+        config.unknown_keys = unknown_keys
+            .into_iter()
+            .filter(|k| !retired_found.iter().any(|r| r.path == k.as_str()))
+            .collect();
+        retired::normalize(&mut config, &retired_found);
+        config.retired = retired_found;
 
         // =====================================================================
         // SECURITY: When KMS bootstrap is configured (TEE mode), the config
@@ -2394,19 +2452,16 @@ impl AppConfig {
         // key means the operator's intended setting silently took its default —
         // worth flagging, but never a reason to refuse a config that otherwise
         // boots (P0.9b — softer than `deny_unknown_fields`).
+        for setting in &self.retired {
+            tracing::warn!(
+                "{} in {} is retired (since {}) and ignored: {}",
+                setting.display(),
+                self.config_path.display(),
+                setting.retired_in,
+                setting.guidance,
+            );
+        }
         for key in &self.unknown_keys {
-            if key == RETIRED_COLLECT_BY_DEFAULT_KEY {
-                tracing::warn!(
-                    "`[collection] collect_by_default` in {} is retired and ignored, whatever \
-                     its value (VTI-NTF-093 is withdrawn). Collection by default is now a \
-                     setting of each trust context, on unless a context administrator turns it \
-                     off (`pnm collection disable --context <id>`, VTI-NTF-094 – 095). To stop \
-                     collection on this whole VTA, set `[collection] suspend = true` \
-                     (VTI-NTF-098). Remove the key to silence this warning.",
-                    self.config_path.display()
-                );
-                continue;
-            }
             tracing::warn!(
                 "unknown configuration key `{key}` in {} — ignored. Check for a typo, \
                  a removed/renamed setting, or a key placed in the wrong [section].",
@@ -3205,10 +3260,15 @@ mod validate_tests {
             let (config, _dir) = load(&format!("[collection]\ncollect_by_default = {value}\n"));
             assert!(
                 config
-                    .unknown_keys
+                    .retired
                     .iter()
-                    .any(|k| k == RETIRED_COLLECT_BY_DEFAULT_KEY),
+                    .any(|r| r.path == RETIRED_COLLECT_BY_DEFAULT_KEY),
                 "{:?}",
+                config.retired
+            );
+            assert!(
+                config.unknown_keys.is_empty(),
+                "a retired key is not reported as unknown: {:?}",
                 config.unknown_keys
             );
             assert!(!config.collection.suspend, "the retired key never suspends");

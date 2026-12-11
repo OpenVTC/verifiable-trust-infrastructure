@@ -1450,6 +1450,7 @@ pub async fn apply_inputs(
         crypto: Default::default(),
         config_path: inputs.config_path.clone(),
         unknown_keys: Vec::new(),
+        retired: Vec::new(),
         effective_config_digest: None,
         effective_config_view: None,
     };
@@ -2119,6 +2120,7 @@ fn scratch_config_for_seed_store(
         crypto: Default::default(),
         config_path,
         unknown_keys: Vec::new(),
+        retired: Vec::new(),
         effective_config_digest: None,
         effective_config_view: None,
     }

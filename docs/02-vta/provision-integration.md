@@ -301,8 +301,11 @@ vta bootstrap provision-request \
 
 `URL` is required for any webvh-method template at provision time so
 the VTA knows where the DID's `did.jsonl` log will be published —
-even on `did-host-didcomm`, where `URL` does not appear in the rendered
-document. The TSP shapes are `did-host-http-tsp` (HTTP + `TSPTransport`,
+even on `did-host-didcomm`, which advertises no hosting endpoint; there `URL`
+only gives the node its wallet sign-in entries (`TrustTaskHTTPS` and
+`SignInPortal` on its origin, see
+[DID templates](did-templates.md#wallet-sign-in-on-a-did-hosting-node-signinportal)).
+The TSP shapes are `did-host-http-tsp` (HTTP + `TSPTransport`,
 `URL` and `MEDIATOR_DID`) and `did-host-tsp` (`TSPTransport` only,
 `MEDIATOR_DID`). Pass `--var WEBVH_SERVER=<id>` instead to route through a
 hosting server already registered with `vta did-mgmt servers add`.

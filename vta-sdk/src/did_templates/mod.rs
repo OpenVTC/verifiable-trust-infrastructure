@@ -58,8 +58,9 @@ use thiserror::Error;
 
 pub use builtin::{BUILTIN_NAMES, KEY_ROLE_BUILTIN_NAMES, load_embedded};
 pub use sign_in_portal::{
-    SIGN_IN_PORTAL_SERVICE_TYPE, SIGN_IN_PORTAL_SERVICE_VAR, sign_in_portal_endpoint,
-    sign_in_portal_service,
+    SIGN_IN_PORTAL_SERVICE_TYPE, SIGN_IN_PORTAL_SERVICE_VAR, TRUST_TASK_HTTPS_SERVICE_VAR,
+    sign_in_portal_endpoint, sign_in_portal_service, trust_task_https_endpoint,
+    trust_task_https_service,
 };
 pub use transports::{
     DIDCOMM_SERVICE_VAR, TSP_SERVICE_VAR, didcomm_service, tsp_service, tsp_transport_service,

@@ -2,13 +2,15 @@
   "schemaVersion": 1,
   "name": "did-host-didcomm",
   "kind": "did-host-didcomm",
-  "description": "DID-hosting node whose DID advertises a DIDComm endpoint (DIDCommMessaging via a shared mediator) only — no HTTP resolution endpoint. Use this for a witness, watcher, or any service whose role is consumed via DIDComm rather than an inbound URL. The DID document carries a single DIDCommMessaging service pointing at the mediator. URL or WEBVH_SERVER is still required at provision time so the VTA knows where to publish the did:webvh log itself, but neither appears in the rendered document. Nodes that advertise an HTTP endpoint should use 'did-host-http'; nodes that need both should use 'did-host-http-didcomm'.",
+  "description": "DID-hosting node whose DID advertises a DIDComm endpoint (DIDCommMessaging via a shared mediator) only — no HTTP resolution endpoint. Use this for a witness, watcher, or any service whose role is consumed via DIDComm rather than an inbound URL. The DID document carries a single DIDCommMessaging service pointing at the mediator. URL or WEBVH_SERVER is still required at provision time so the VTA knows where to publish the did:webvh log itself. Neither appears as a hosting endpoint, but when URL is supplied (a DID-hosting node minting its own DID always supplies its public URL) the document also advertises what wallet sign-in to the node's console needs (contract C4): `TrustTaskHTTPS` at `<origin of URL>/api` (id `#trust-tasks`, https or loopback http only) and `SignInPortal` at `<origin of URL>/login` (id `#sign-in-portal`, https only). The renderer derives them as SERVICE_TRUST_TASKS and SERVICE_SIGN_IN_PORTAL; supply either as null to omit it. A witness or watcher minted with WEBVH_SERVER and no URL gets neither. Nodes that advertise an HTTP endpoint should use 'did-host-http'; nodes that need both should use 'did-host-http-didcomm'.",
   "methods": ["webvh"],
   "requiredVars": ["MEDIATOR_DID"],
   "optionalVars": {
     "ACCEPT": ["didcomm/v2"],
     "URL": null,
-    "WEBVH_SERVER": null
+    "WEBVH_SERVER": null,
+    "SERVICE_TRUST_TASKS": null,
+    "SERVICE_SIGN_IN_PORTAL": null
   },
   "defaults": {
     "preRotationCount": 2,
@@ -49,7 +51,9 @@
         "serviceEndpoint": [
           { "accept": "{ACCEPT}", "uri": "{MEDIATOR_DID}" }
         ]
-      }
+      },
+      "{SERVICE_TRUST_TASKS}",
+      "{SERVICE_SIGN_IN_PORTAL}"
     ]
   }
 }

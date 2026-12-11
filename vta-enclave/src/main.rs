@@ -183,6 +183,12 @@ async fn main() {
     hardening.log("vta-enclave");
     print_banner();
 
+    // Before anything stamps or checks a time: an enclave's clock runs free.
+    if let Err(e) = tokio::task::block_in_place(tee::clock_sync::start) {
+        tracing::error!("FATAL: {e}. Refusing to boot.");
+        std::process::exit(1);
+    }
+
     // Are we on real Nitro hardware? Drives every un-baked-config security floor
     // and the attestation anchor below (all no-ops in simulated/dev, where the
     // config is trusted local input rather than parent-delivered).
@@ -675,6 +681,28 @@ fn print_banner() {
 mod tests {
     use super::config_floor_violation;
     use vta_service::config::TeeMode;
+
+    #[test]
+    fn clock_sync_runs_before_anything_that_reads_the_time() {
+        // Only `main`'s own body, so a mention elsewhere in the file (a doc
+        // comment, a helper above `main`) neither fails nor satisfies this.
+        let file = include_str!("main.rs");
+        let start = file.find("async fn main()").expect("main is in main.rs");
+        let len = file[start..].find("\n}\n").expect("main ends");
+        let main = &file[start..start + len];
+        let at = |call: &str| {
+            main.find(call)
+                .unwrap_or_else(|| panic!("{call} not in main"))
+        };
+        let clock = at("clock_sync::start");
+        for later in [
+            "fetch_and_apply_overlay",
+            "Store::open",
+            "bootstrap_secrets",
+        ] {
+            assert!(clock < at(later), "clock sync must run before {later}");
+        }
+    }
 
     #[test]
     fn no_enforcement_off_real_hardware() {

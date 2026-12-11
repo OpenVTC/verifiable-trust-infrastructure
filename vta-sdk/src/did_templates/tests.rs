@@ -1560,12 +1560,28 @@ fn a_caller_may_omit_or_override_the_sign_in_portal() {
     assert_eq!(sign_in_portal_entries(&doc), vec![&custom]);
 }
 
+/// The built-ins for a node with no hosting endpoint: both wallet sign-in
+/// entries come from `URL`, and only when one is supplied.
+const DID_HOST_MESSAGING_TEMPLATES: [&str; 2] = ["did-host-didcomm", "did-host-tsp"];
+
+fn services_of_type<'a>(doc: &'a Value, ty: &str) -> Vec<&'a Value> {
+    doc["service"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["type"] == ty)
+        .collect()
+}
+
 #[test]
 fn templates_without_a_login_page_get_no_sign_in_portal() {
-    // Witness / watcher / mediator nodes serve no `/login`; deriving the
-    // entry is opt-in by declaring the variable, which they do not.
+    // Mediator, agent and other non-hosting nodes serve no `/login`; deriving
+    // the entry is opt-in by declaring the variable, which they do not.
     for name in BUILTIN_NAMES {
-        if DID_HOST_HTTP_TEMPLATES.contains(name) || *name == "vtc-host" {
+        if DID_HOST_HTTP_TEMPLATES.contains(name)
+            || DID_HOST_MESSAGING_TEMPLATES.contains(name)
+            || *name == "vtc-host"
+        {
             continue;
         }
         let tpl = load_embedded(name).unwrap();
@@ -1573,14 +1589,154 @@ fn templates_without_a_login_page_get_no_sign_in_portal() {
             !tpl.optional_vars.contains_key(SIGN_IN_PORTAL_SERVICE_VAR),
             "`{name}` declares {SIGN_IN_PORTAL_SERVICE_VAR}"
         );
+        assert!(
+            !tpl.optional_vars.contains_key(TRUST_TASK_HTTPS_SERVICE_VAR),
+            "`{name}` declares {TRUST_TASK_HTTPS_SERVICE_VAR}"
+        );
     }
+}
+
+/// Every `did-host-*` built-in mints a DID a wallet can sign in to: given an
+/// https public URL, its document lists `TrustTaskHTTPS` at `<origin>/api` and
+/// `SignInPortal` at `<origin>/login`, exactly what DID hosting's own
+/// readiness check (`did-hosting-control`'s `sign_in_readiness`) expects —
+/// the `dids-orbis.ic3.dev` case, minted from `did-host-didcomm` without them.
+#[test]
+fn every_did_host_template_advertises_wallet_sign_in_for_an_https_url() {
+    for name in BUILTIN_NAMES.iter().filter(|n| n.starts_with("did-host-")) {
+        let tpl = load_embedded(name).unwrap();
+        let mut vars = did_host_http_tsp_fixture_vars();
+        vars.insert_string("URL", "https://dids-orbis.ic3.dev");
+        let doc = tpl.render(&vars).unwrap();
+        assert_eq!(
+            services_of_type(&doc, "TrustTaskHTTPS"),
+            vec![&json!({
+                "id": "did:webvh:QmTEST:example.com#trust-tasks",
+                "type": "TrustTaskHTTPS",
+                "serviceEndpoint": "https://dids-orbis.ic3.dev/api",
+            })],
+            "`{name}`: {doc}"
+        );
+        assert_eq!(
+            sign_in_portal_entries(&doc),
+            vec![&json!({
+                "id": "did:webvh:QmTEST:example.com#sign-in-portal",
+                "type": "SignInPortal",
+                "serviceEndpoint": "https://dids-orbis.ic3.dev/login",
+            })],
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+/// A node minted at a path serves its control plane at the origin root, so
+/// the Trust-Task base is `<origin>/api`, never `<URL>/api` — what DID
+/// hosting's readiness check expects, so the DID is right at mint time.
+#[test]
+fn every_did_host_template_puts_the_trust_task_base_on_the_url_origin() {
+    for name in BUILTIN_NAMES.iter().filter(|n| n.starts_with("did-host-")) {
+        let mut vars = did_host_http_tsp_fixture_vars();
+        vars.insert_string("URL", "https://host.example.com:8443/dids/node");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        let tt = services_of_type(&doc, "TrustTaskHTTPS");
+        assert_eq!(tt.len(), 1, "`{name}`: {doc}");
+        assert_eq!(
+            tt[0]["serviceEndpoint"], "https://host.example.com:8443/api",
+            "`{name}`"
+        );
+        assert_eq!(
+            sign_in_portal_entries(&doc)[0]["serviceEndpoint"],
+            "https://host.example.com:8443/login",
+            "`{name}`"
+        );
+        // WebVHHosting, where present, keeps the full URL.
+        for hosting in services_of_type(&doc, "WebVHHosting") {
+            assert_eq!(
+                hosting["serviceEndpoint"]["uri"],
+                "https://host.example.com:8443/dids/node"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_messaging_did_host_template_derives_from_the_url_origin_and_appends() {
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let mut vars = did_host_didcomm_fixture_vars();
+        // A node minted at a path still serves its console at the origin.
+        vars.insert_string("URL", "https://host.example.com:8443/dids/node");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        let services = doc["service"].as_array().unwrap();
+        let n = services.len();
+        // The transports keep their canonical order; the sign-in entries come
+        // after them, where the upgrade step appends them to an existing DID.
+        assert_eq!(services[0]["type"], "TSPTransport", "`{name}`");
+        assert_eq!(services[n - 2]["type"], "TrustTaskHTTPS", "`{name}`");
+        assert_eq!(
+            services[n - 2]["serviceEndpoint"],
+            "https://host.example.com:8443/api"
+        );
+        assert_eq!(services[n - 1]["type"], "SignInPortal", "`{name}`");
+        assert_eq!(
+            services[n - 1]["serviceEndpoint"],
+            "https://host.example.com:8443/login"
+        );
+    }
+}
+
+#[test]
+fn a_plain_http_url_gets_no_portal_on_a_messaging_did_host_template() {
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let tpl = load_embedded(name).unwrap();
+        // Loopback http: a local development node keeps its Trust-Task base.
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("URL", "http://localhost:8530");
+        let doc = tpl.render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert_eq!(
+            services_of_type(&doc, "TrustTaskHTTPS")[0]["serviceEndpoint"],
+            "http://localhost:8530/api",
+            "`{name}`"
+        );
+        // Plain http off loopback: neither.
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("URL", "http://host.example.com");
+        let doc = tpl.render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert!(
+            services_of_type(&doc, "TrustTaskHTTPS").is_empty(),
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+#[test]
+fn a_messaging_did_host_template_without_a_url_is_unchanged() {
+    // A witness or watcher minted against a hosting server (`WEBVH_SERVER`)
+    // with no `URL` serves no console and gets neither entry.
+    for name in DID_HOST_MESSAGING_TEMPLATES {
+        let mut vars = did_host_didcomm_fixture_vars();
+        vars.insert_string("WEBVH_SERVER", "prod");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        assert!(sign_in_portal_entries(&doc).is_empty(), "`{name}`: {doc}");
+        assert!(
+            services_of_type(&doc, "TrustTaskHTTPS").is_empty(),
+            "`{name}`: {doc}"
+        );
+    }
+}
+
+#[test]
+fn a_caller_may_omit_the_derived_entries_on_a_messaging_did_host_template() {
     let mut vars = did_host_didcomm_fixture_vars();
     vars.insert_string("URL", "https://host.example.com");
+    vars.insert(SIGN_IN_PORTAL_SERVICE_VAR, Value::Null);
+    vars.insert(TRUST_TASK_HTTPS_SERVICE_VAR, Value::Null);
     let doc = load_embedded("did-host-didcomm")
         .unwrap()
         .render(&vars)
         .unwrap();
-    assert!(sign_in_portal_entries(&doc).is_empty(), "{doc}");
+    assert_eq!(doc["service"].as_array().unwrap().len(), 2, "{doc}");
 }
 
 #[test]
