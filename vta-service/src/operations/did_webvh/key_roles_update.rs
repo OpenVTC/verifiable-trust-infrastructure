@@ -71,6 +71,7 @@ const CHANNEL: &str = "trust-task";
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
+const ASSURANCE_LEVEL_MISMATCH: &str = "vta/dids:assuranceLevelMismatch";
 
 /// What an update request came to.
 #[derive(Debug)]
@@ -241,12 +242,18 @@ async fn update(
     let level = identity.declared_level();
     if level != KeyAssuranceLevel::RoleSeparated {
         // A level-3 identity is not one this VTA can hold yet (its keys are
-        // generated under a KEK it does not have), so it holds none to update.
-        return Err(AppError::Internal(format!(
-            "{did} declares key assurance level {}, which this VTA does not hold",
-            level.number()
-        ))
-        .into());
+        // generated under a KEK it does not have, and its entries need the
+        // recovery commitment carried and a witness), so this VTA updates
+        // level 2 only: the change needs a level other than the identity's
+        // (CONVENTIONS §17, `assuranceLevelMismatch`).
+        return Err(refused(
+            ASSURANCE_LEVEL_MISMATCH,
+            format!(
+                "{did} declares key assurance level {}; this VTA updates only level-2 \
+                 identities",
+                level.number()
+            ),
+        ));
     }
 
     let request = read_request(raw, type_uri, did, profile)?;
@@ -307,40 +314,35 @@ fn read_request<'a>(
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let params = raw.get("methodParameters");
     profile.validate_update_parameters(params)?;
-    let params = params.cloned().unwrap_or_else(|| json!({}));
-    if params.get("witnesses").is_some_and(|w| !w.is_null()) {
-        return Err(KeyRoleRefusal::MethodParameterUnsupported {
-            reason: "`witnesses`: this VTA does not yet collect witness proofs for a key-role \
-                     identity's log entries, so it cannot publish a witnessed entry"
-                .into(),
-        }
-        .into());
+    // Every member of the webvh `UpdateParameters` is refused for now, each
+    // for its own reason. `witnesses`: this VTA does not yet collect witness
+    // proofs for a key-role identity's entries. `watchers` and `ttlSeconds`:
+    // the preview a step-up approves must show every change the entry makes
+    // (VTI-KEY-180), and `IdentityChangePreview` (vta/dids/_shared/0.3) has no
+    // member for a method-parameter change, so an approver would approve one
+    // it cannot see — disarming the watchers, say. Refused until the preview
+    // can carry them (design note, step 8b: the specification gap). A
+    // `ttlSeconds` beyond any `u32` is refused with them, never saturated.
+    if let Some(Value::Object(members)) = params
+        && let Some((name, _)) = members.iter().find(|(_, v)| !v.is_null())
+    {
+        let reason = match name.as_str() {
+            "witnesses" => "`witnesses`: this VTA does not yet collect witness proofs for a \
+                                key-role identity's log entries, so it cannot publish a \
+                                witnessed entry"
+                .to_string(),
+            "watchers" | "ttlSeconds" => format!(
+                "`{name}`: the preview a step-up approves cannot yet show a change of method \
+                     parameters (vta/dids/_shared/0.3 IdentityChangePreview has no member for \
+                     one), and this VTA applies no change the approver cannot see (VTI-KEY-180)"
+            ),
+            other => format!("`{other}`: not a parameter this VTA changes on update"),
+        };
+        return Err(KeyRoleRefusal::MethodParameterUnsupported { reason }.into());
     }
     let change = EntryChange {
         document: raw.get("document").cloned(),
-        watchers: params
-            .get("watchers")
-            .map(|w| serde_json::from_value::<Vec<String>>(w.clone()))
-            .transpose()
-            .map_err(|e| AppError::Validation(format!("methodParameters.watchers: {e}")))?,
-        ttl: params
-            .get("ttlSeconds")
-            .and_then(Value::as_u64)
-            .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
     };
-    if let Some(w) = &change.watchers {
-        for url in w {
-            let parsed = url::Url::parse(url).map_err(|e| {
-                AppError::Validation(format!("methodParameters.watchers: `{url}`: {e}"))
-            })?;
-            if parsed.scheme() != "https" {
-                return Err(AppError::Validation(format!(
-                    "methodParameters.watchers: `{url}` is not an https URL"
-                ))
-                .into());
-            }
-        }
-    }
     Ok(Request {
         raw,
         type_uri,
@@ -397,7 +399,7 @@ async fn preview(
     let plans = PlanStore::new(deps.plans_ks);
     // A claimed, unfinished change may already have revealed the key this one
     // would reveal (see `key_role_append`).
-    refuse_in_flight(&plans, did, None)
+    refuse_in_flight(&plans, did, &auth.did, None)
         .await
         .map_err(AppError::Conflict)?;
     // The key this entry reveals, found before anything is minted.

@@ -320,41 +320,90 @@ The shared step is `operations::did_webvh::key_role_append`; `update` is
   `KeyUse::HistoryEntry { did }` (a new parameter of the chokepoint; every
   `keys/sign*` door and a room's credentials pass `GeneralSigning` as before),
   so `key_custody::require_key_use` admits only an `update` key bound to that
-  identity and audits a refusal with `security_alert`; the bytes are signed by
+  identity and audits a refusal with `security_alert`. `sign_history_entry`
+  and the append go through `key_custody::require_bound_key_use` first, which
+  refuses an **unbound** key too (deny by default): `require_key_use` passes
+  unbound keys because level-1 doors (a `did:webs` key event, a collected
+  identifier's messaging) legitimately use them, and these doors serve
+  key-role identities only. The bytes are signed by
   custody's record key through `vta-signing` and recorded `keys.sign` (detail
   `historyEntry did=… base=… previewId=…`) before the signature leaves. The
-  operation also calls `require_key_use` itself before building anything.
+  operation also checks the key itself before building anything.
   `didwebvh-rs` builds the `eddsa-jcs-2022` proof around that signer; log
   proofs and update keys stay Ed25519. The whole log with the entry is verified
   before it leaves.
 - **Crash safety (R2.1), the plan as the anchor.** Claim (`Applying`, never
   reaped) → sign → hold the signed entry in the plan
   (`PlanStore::set_prepared`) **before** publishing → publish the full log →
-  commit locally (log, record, published marker, key handles — each
-  idempotent) → `activate_and_complete` (successor's key record with
-  `KeyPurpose::DidUpdate` and its `role_binding`, then the plan spent). A
-  resume (same request, after `APPLY_LEASE_SECS`, even past the plan's expiry)
-  republishes the *same* entry, never a second one. A refused publish is not
-  taken at its word: the host's head is read back (`did/info`); serving the
-  entry, the apply goes on; serving the base, the plan is released, approval
-  kept; unknown, the plan stays claimed for a resume. While any plan for the
-  identity is `Applying`, every other preview or apply of it is refused: the
-  claimed one may already have revealed the very key the other would, and two
-  entries at one version are a fork (CONVENTIONS §6.4).
+  commit locally (log, record, published marker — each idempotent; the base
+  version's webvh key handles superseded) → `activate_and_complete`
+  (successor's key record with `KeyPurpose::DidUpdate` and its
+  `role_binding`, then the plan spent). A resume (same request, after
+  `APPLY_LEASE_SECS`, even past the plan's expiry) republishes the *same*
+  entry, never a second one. A refused or timed-out publish is not taken at
+  its word, and neither is a read-back that does not confirm (R1.1: a failed
+  send may still land): the host's head is read back (`did/info`); serving the
+  entry, the apply goes on; serving anything else — the base, nothing, no
+  answer — the plan stays claimed and the caller is told to resend. A plan
+  that **holds a signed entry** (`Plan::holds_signed_entry`) is never
+  released, aborted or reaped, whatever its state, so the successor its entry
+  commits to is never destroyed. While any plan for the identity is in flight
+  (`Plan::is_in_flight`: `Applying`, or holding a signed entry), every other
+  preview or apply of it is refused: the claimed one may already have revealed
+  the very key the other would, and two entries at one version are a fork
+  (CONVENTIONS §6.4). The refusal names neither the other caller nor its
+  preview; only a caller's own earlier change is named, by `previewId`, so it
+  can resume it.
+- **No webvh key handles, and the single-key path refuses.** A key-role
+  identity gets no webvh key handles, at creation or update: handles are what
+  the single-key update path (`update::run_update`) signs with, and they would
+  be a second way to the update key around the `HistoryEntry` gate, the bound
+  step-up and the in-flight rule. `run_update` — the one choke point of
+  `webvh/dids/update`, `rotate-keys`, agent names, passkey-VM enrolment and
+  revocation, the room anchor and the service patchers — refuses a key-role
+  identity in the operation (`UpdateDidWebvhError::KeyRoleIdentity`,
+  `malformedRequest`; audited `did.update` denied, `code=keyRoleIdentity
+  path=single-key`, logged `security_alert`), failing closed when the head
+  cannot be read; `rotate_did_webvh_keys` refuses it before minting anything
+  too. The `webvh/*` transport's own refusal stays as the first answer.
+  `pre_rotation_count` is the single-key path's setting and is not set.
 - **`update` itself.** Context `admin` / super-admin (`notFound` alike for
   unreachable or absent, `permissionDenied` for a reader in the context);
   `notKeyRoleIdentity` for level 1; `versionConflict` on `expectedVersionId`;
-  `methodParameters` against the profile (`watchers`, `ttlSeconds`), with
-  `witnesses` refused `methodParameterUnsupported` (no witness collection for
-  key-role entries yet; level 2's VTI-KEY-129 is a SHOULD this VTA already
-  reports unmet with the `noWitnesses` warning, so this is not a new
-  divergence); a document changing `verificationMethod`, a relationship,
+  `methodParameters` validated against the profile, then **every member
+  refused** `methodParameterUnsupported`: `witnesses` because there is no
+  witness collection for key-role entries yet (level 2's VTI-KEY-129 is a
+  SHOULD this VTA already reports unmet with the `noWitnesses` warning, so
+  this is not a new divergence), `watchers` and `ttlSeconds` because of the
+  specification gap below; level 3 refused `assuranceLevelMismatch` (this VTA
+  updates level 2 only); a document changing `verificationMethod`, a relationship,
   `keyRoles`, `keyAssurance` or their `@context` terms refused
   `vta/dids/update:keyMembersManaged` (`vta_key_roles::update`); a request
   changing nothing but the update key refused `malformedRequest` (that is
   `keys/rotate`). `documentNotWritable` is unreachable under did:webvh and
   baselined. Every outcome is audited `did.update`, a stored preview
   `did.keys.preview`. `Keyed` in `retry_safety`.
+
+**Specification gap: a preview cannot show a method-parameter change.**
+`IdentityChangePreview` (`vta/dids/_shared/0.3`) has members for the document
+and for key movements, but none for a change of `watchers`, `ttl` or
+`witnesses`. A step-up approves the preview (VTI-KEY-180), so an approver
+would approve a change it cannot see — disarming the watchers, say. This VTA
+therefore refuses every `methodParameters` member of `update` with
+`methodParameterUnsupported` ("may not change after creation" is the closest
+declared meaning) and changes only the document. It is a refusal, not a
+silent behaviour, so no Appendix F row; the fix is upstream — a
+`methodParameters` member (before / after) of `IdentityChangePreview` — and
+then `EntryChange` regains the fields with their preview.
+
+**Follow-ups of 8b:** the in-flight check scans every plan
+(`PlanStore::in_flight_for`) — fine while the sweep keeps the keyspace to live
+previews, an index by subject if not; an entry whose post-publish schema check
+fails answers `internalError`, not a declared code; the revealed (spent)
+update key stays `KeyStatus::Active`, since the key status model has only
+`Active` / `Revoked` — `committed_update_key` never selects it again, because
+it is no longer in the head's `nextKeyHashes`, but a `retired` status would
+say so in the record.
 
 **Deferred to 8c:** `keys/add` and `upgrade` over the same append (each only
 decides its `EntryChange` and the keys it mints beside the successor); witness

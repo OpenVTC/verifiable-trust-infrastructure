@@ -54,7 +54,7 @@ use vta_sdk::specs::vta::dids::create::v1_3 as spec;
 use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
-use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint, webvh_keys};
+use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::dids::plans::{ClaimError, ClaimedPlan, PlanStore, PreviewError};
@@ -1193,50 +1193,10 @@ async fn commit(
             .await?;
     }
 
-    let update = pending_of(
-        &plan.pending_keys,
-        IdentityKeyRole::Update,
-        KeySlot::Current,
-    )?;
-    let successor = pending_of(
-        &plan.pending_keys,
-        IdentityKeyRole::Update,
-        KeySlot::Successor,
-    )?;
-    for (key, role, label) in [
-        (update, webvh_keys::WebvhKeyRole::UpdateKey, "update"),
-        (
-            successor,
-            webvh_keys::WebvhKeyRole::PreRotation,
-            "update successor",
-        ),
-    ] {
-        let PendingMaterial::Derived {
-            derivation_path,
-            seed_id,
-            ..
-        } = &key.material
-        else {
-            return Err(AppError::Internal("an update key held other than derived".into()).into());
-        };
-        let hash = Secret::base58_hash_string(&key.public_key_multibase)
-            .map_err(|e| AppError::Internal(format!("hash an update key: {e}")))?;
-        webvh_keys::install(
-            deps.keys_ks,
-            &webvh_keys::WebvhKeyHandle {
-                scid: prepared.scid.clone(),
-                version_id: prepared.version_id.clone(),
-                hash,
-                public_key: key.public_key_multibase.clone(),
-                derivation_path: derivation_path.clone(),
-                seed_id: Some(*seed_id),
-                role,
-                label: label.into(),
-                created_at: now,
-            },
-        )
-        .await?;
-    }
+    // No webvh key handles: they are what the single-key update path signs
+    // with, and a key-role identity's update key signs only through the
+    // chokepoint as `KeyUse::HistoryEntry`, in the key-role log append
+    // (`key_role_append`). Its custodian records are written below.
 
     let plans = PlanStore::new(plans_ks);
     match activate_and_complete(&plans, deps.keys_ks, claimed, &prepared.did).await {

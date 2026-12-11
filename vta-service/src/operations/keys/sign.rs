@@ -344,9 +344,11 @@ pub(super) async fn sign_payload_bytes(
 /// (the bytes are [`SigningDomain::ProtocolDefined`]: the operation built them,
 /// and the authority is its task's). The key is held to its role as
 /// [`KeyUse::HistoryEntry`](vta_key_roles::key_use::KeyUse::HistoryEntry) of
-/// `did`: only an `update` key bound to `did` passes, and every refusal is
-/// audited and alerted by `key_custody::require_key_use`. The success is
-/// recorded as `keys.sign` with `detail`, before the signature leaves.
+/// `did`: only an `update` key bound to `did` passes — an unbound key is
+/// refused too (`key_custody::require_bound_key_use`, deny by default), then
+/// the chokepoint checks the role again — and every refusal is audited and
+/// alerted. The success is recorded as `keys.sign` with `detail`, before the
+/// signature leaves.
 #[allow(clippy::too_many_arguments)]
 pub async fn sign_history_entry(
     keys_ks: &KeyspaceHandle,
@@ -363,6 +365,15 @@ pub async fn sign_history_entry(
     detail: &str,
     channel: &str,
 ) -> Result<Vec<u8>, AppError> {
+    crate::operations::key_custody::require_bound_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        key_id,
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did },
+        channel,
+    )
+    .await?;
     sign_payload_bytes(
         keys_ks,
         imported_ks,

@@ -56,28 +56,32 @@
 //! 3. **Sign**, then hold the signed entry in the plan ([`PlanStore::set_prepared`])
 //!    **before** publishing. Dies before it is held: nothing was published; a
 //!    resume signs again. After: a resume publishes this same entry, never a
-//!    second one.
+//!    second one. From here the plan [holds a signed
+//!    entry](vta_key_roles::plan::Plan::holds_signed_entry): it is never
+//!    released, aborted or reaped, so its successor survives.
 //! 4. **Publish** the log with the entry to the hosting service. A refusal is
-//!    not taken at its word: the host's head is read back (`did/info`). Serving
-//!    the entry, the apply goes on; serving the base version, nothing landed and
-//!    the plan is released (its approval kept); anything else — the host
-//!    unreachable — is ambiguous, and the plan stays `Applying` for the same
-//!    request to resume. Republishing is idempotent: the host accepts the same
-//!    full log again.
+//!    not taken at its word, and neither is any read-back that does not
+//!    confirm: a failed or timed-out send may still land (R1.1). The host's
+//!    head is read back (`did/info`): serving the entry, the apply goes on;
+//!    serving anything else — the base, nothing, or no answer — the plan stays
+//!    claimed for the same request to resume. Republishing is idempotent: the
+//!    host accepts the same full log again.
 //! 5. **Commit locally**: the log, the record, the published-version marker,
-//!    the key handles. Each is idempotent, and a resume finds the local head
-//!    already at the entry and goes on.
+//!    and the base version's webvh key handles superseded (no new handle is
+//!    installed: see [`commit_local`]). Each is idempotent, and a resume finds
+//!    the local head already at the entry and goes on.
 //! 6. **Activate and complete**: the successor's key record and custodian
 //!    record (`KeyPurpose::DidUpdate`) in one batch, then the plan is spent.
 //!    Dies between the two: the plan is still claimed and a resume recognises
 //!    its own records.
 //!
-//! Until a claimed plan is completed, every other change to the identity is
+//! Until a plan in flight is completed, every other change to the identity is
 //! refused — at preview and again at apply, under the identity's update lock —
 //! because the claimed plan may already have published an entry revealing the
 //! very key the other change would reveal: two entries at one version are a
 //! fork resolvers cannot reconcile (CONVENTIONS §6.4, "a pending plan holds the
-//! role").
+//! role"). The single-key update path, which would sign around all of this,
+//! refuses a key-role identity outright (`update::run_update`).
 //!
 //! A self-published identity (`selfPublish`) has no hosting service: the
 //! caller publishes the returned entry, and until it does resolvers see the
@@ -92,7 +96,7 @@ use didwebvh_rs::update::{UpdateDIDConfig, update_did};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vta_key_roles::plan::{Plan, PlanSubject};
-use vta_key_roles::role_keys::{KeySlot, PendingKey, PendingMaterial, RoleKeyRequest};
+use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType as SdkKeyType};
 use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
@@ -217,29 +221,23 @@ pub async fn read_head(
 
 /// What an entry changes besides the update authority, which every entry
 /// moves. `None` leaves a member as the head has it.
+///
+/// Only what a preview can show (VTI-KEY-180): the document. Method
+/// parameters (`watchers`, `ttl`, `witnesses`) carry over from the head
+/// unchanged until `IdentityChangePreview` can show a change of them; a field
+/// for one belongs here only together with its preview member.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EntryChange {
     /// The whole new document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<Value>,
-    /// The new `watchers`; empty removes every watcher.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub watchers: Option<Vec<String>>,
-    /// The new `ttl`, in seconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<u32>,
 }
 
 impl EntryChange {
     /// Whether the entry would change nothing but the update authority.
     pub fn is_noop(&self, head: &IdentityHead) -> bool {
         self.document.as_ref().is_none_or(|d| *d == head.document)
-            && self
-                .watchers
-                .as_ref()
-                .is_none_or(|w| Some(w) == head.watchers.as_ref())
-            && self.ttl.is_none_or(|t| Some(t) == head.ttl)
     }
 
     /// The document the entry would publish.
@@ -440,9 +438,9 @@ async fn sign_entry(
 ) -> Result<PreparedEntry, AppError> {
     let did = head.record.did.clone();
     // The gate, before anything is built: an update key of this identity, and
-    // nothing else, signs its history (VTI-KEY-113). The chokepoint checks it
-    // again as it signs.
-    crate::operations::key_custody::require_key_use(
+    // nothing else — an unbound key neither — signs its history (VTI-KEY-113).
+    // The chokepoint checks it again as it signs.
+    crate::operations::key_custody::require_bound_key_use(
         deps.keys_ks,
         deps.audit,
         &auth.did,
@@ -485,12 +483,6 @@ async fn sign_entry(
         .next_key_hashes(vec![Multibase::from(successor_commitment.clone())]);
     if let Some(doc) = &change.document {
         builder = builder.document(doc.clone());
-    }
-    if let Some(w) = &change.watchers {
-        builder = builder.watchers(w.clone());
-    }
-    if let Some(t) = change.ttl {
-        builder = builder.ttl(t);
     }
     let config = builder
         .build()
@@ -535,27 +527,49 @@ pub fn successor_of(plan: &Plan) -> Result<&PendingKey, AppError> {
         .ok_or_else(|| AppError::Internal("the plan holds no update successor".into()))
 }
 
-/// Refuse while another plan for `did` is claimed and unfinished, other than
-/// `own` (see the module docs).
+/// Refuse while another plan for `did` is in flight
+/// ([`Plan::is_in_flight`]), other than `own` (see the module docs).
+///
+/// The refusal names another caller's plan to `caller` by nothing: who else
+/// administers the identity, and what they are changing, is theirs. Only a
+/// plan of `caller`'s own is named, by its `previewId`, so it can be resumed.
+/// The operator's log names both.
 pub async fn refuse_in_flight(
     plans: &PlanStore<'_>,
     did: &str,
+    caller: &str,
     own: Option<&str>,
 ) -> Result<(), String> {
     let subject = PlanSubject::Identity {
         did: did.to_string(),
     };
-    match plans.applying_for(&subject).await {
+    match plans.in_flight_for(&subject).await {
         Ok(found) => match found
             .into_iter()
             .find(|p| Some(p.preview_id.as_str()) != own)
         {
-            Some(p) => Err(format!(
-                "another change to {did} (preview {}, by {}) is being applied and has not \
-                 finished; it must be resumed — by sending that same request again — before \
-                 {did} can change again",
-                p.preview_id, p.caller
-            )),
+            Some(p) => {
+                tracing::info!(
+                    did,
+                    in_flight = %p.preview_id,
+                    held_by = %p.caller,
+                    refused = caller,
+                    "a change to a key-role identity was refused: another is in flight"
+                );
+                Err(if p.caller == caller {
+                    format!(
+                        "your earlier change to {did} (preview {}) is being applied and has not \
+                         finished; send that same request again to resume it before {did} can \
+                         change again",
+                        p.preview_id
+                    )
+                } else {
+                    format!(
+                        "another change to {did} is being applied and has not finished; {did} \
+                         cannot change again until it is"
+                    )
+                })
+            }
             None => Ok(()),
         },
         Err(e) => Err(format!("read the plans of {did}: {e}")),
@@ -584,7 +598,7 @@ pub async fn apply(
     // level-1 update paths take the same lock.
     let _guard = DID_UPDATE_LOCKS.acquire(did).await;
 
-    if let Err(why) = refuse_in_flight(&plans, did, Some(&plan.preview_id)).await {
+    if let Err(why) = refuse_in_flight(&plans, did, &auth.did, Some(&plan.preview_id)).await {
         plans.release(claimed).await?;
         return Err(AppendError::OtherChangeInFlight(why));
     }
@@ -651,12 +665,12 @@ pub async fn apply(
                 }
             };
             let value = serde_json::to_value(&entry).map_err(AppError::from)?;
-            // Held before it is published (R2.1). A failure to hold it means
-            // nothing was published: release.
-            let claimed = match plans.set_prepared(claimed, value).await {
-                Ok(c) => c,
-                Err(e) => return Err(e.into()),
-            };
+            // Held before it is published (R2.1). If it cannot be held,
+            // nothing was published and the plan is left claimed as it is:
+            // the compare-and-set failing means the plan moved under this
+            // request, and only the request holding it may say what happened.
+            // The same request resumes it once the lease has passed.
+            let claimed = plans.set_prepared(claimed, value).await?;
             (claimed, entry)
         }
     };
@@ -672,15 +686,16 @@ pub async fn apply(
         if published.as_deref() != Some(entry.version_id.as_str()) {
             match publish(deps, &head.record, &full_log).await {
                 Ok(()) => {}
+                // A failed or timed-out send is no proof the publish was
+                // dropped (R1.1): it may land after any read-back. So the
+                // read-back only ever confirms. Serving the entry, the apply
+                // goes on; serving anything else — the base, nothing, or no
+                // answer — the plan, which now holds a signed entry, stays
+                // claimed: never released, never reaped, holding the identity
+                // against every other change, and resumed by the same request
+                // with this same entry.
                 Err(e) => match host_head(deps, &head.record).await {
                     Ok(Some(v)) if v == entry.version_id => {}
-                    Ok(served) if served.as_deref() == Some(base.as_str()) || served.is_none() => {
-                        if head.version_id == base {
-                            plans.release(claimed).await?;
-                            return Err(e.into());
-                        }
-                        return Err(AppendError::PublishUnconfirmed(e));
-                    }
                     _ => return Err(AppendError::PublishUnconfirmed(e)),
                 },
             }
@@ -689,13 +704,6 @@ pub async fn apply(
 
     // The entry is durable where it is published: commit it locally.
     commit_local(deps, &head, &entry, &full_log, hosted).await?;
-    install_successor_handle(
-        deps.keys_ks,
-        &head.record.scid,
-        &entry,
-        successor_of(claimed.plan())?,
-    )
-    .await?;
     match activate_and_complete(&plans, deps.keys_ks, claimed, did).await {
         Ok(_) => {}
         Err(ActivateError::Store(e)) => return Err(e.into()),
@@ -709,10 +717,15 @@ pub async fn apply(
 }
 
 /// The local half, each step idempotent: the log and the record (skipped when
-/// an earlier attempt wrote them), the published marker, and the key handles
-/// the level-1 machinery and `keys/list` read — the revealed key as the
-/// version's update key, the successor as its pre-rotation commitment, the
-/// base version's handles superseded.
+/// an earlier attempt wrote them) and the published marker.
+///
+/// No webvh key handles are installed. Handles are what the single-key update
+/// path (`update::run_update`) signs with, and that path refuses a key-role
+/// identity; a handle would only be a second way to the update key around the
+/// chokepoint. The base version's handles — which a creation made before this
+/// rule installed — are superseded, so no live handle names a key-role
+/// identity's update key once it has changed. `pre_rotation_count` is the
+/// single-key path's setting and is left as it is.
 async fn commit_local(
     deps: &AppendDeps<'_>,
     head: &IdentityHead,
@@ -729,85 +742,13 @@ async fn commit_local(
     let entries = u32::try_from(entries).unwrap_or(u32::MAX);
     if record.log_entry_count != entries {
         record.log_entry_count = entries;
-        record.pre_rotation_count = 1;
         record.updated_at = Utc::now();
         webvh_store::store_did(deps.webvh_ks, &record).await?;
     }
     if hosted {
         webvh_store::set_published_version(deps.webvh_ks, did, &entry.version_id).await?;
     }
-
-    // The handles, from the key records the reveal and the plan name.
-    let now = Utc::now();
-    let revealed = committed_record(deps.keys_ks, did, &entry.revealed_multibase).await?;
-    webvh_keys::install(
-        deps.keys_ks,
-        &webvh_keys::WebvhKeyHandle {
-            scid: record.scid.clone(),
-            version_id: entry.version_id.clone(),
-            hash: commitment_of(&revealed.public_key)?,
-            public_key: revealed.public_key.clone(),
-            derivation_path: revealed.derivation_path.clone(),
-            seed_id: revealed.seed_id,
-            role: webvh_keys::WebvhKeyRole::UpdateKey,
-            label: "update (revealed)".into(),
-            created_at: now,
-        },
-    )
-    .await?;
-    Ok(())
-}
-
-/// The key record of `did`'s `update` key `public_key`.
-async fn committed_record(
-    keys_ks: &KeyspaceHandle,
-    did: &str,
-    public_key: &str,
-) -> Result<KeyRecord, AppError> {
-    bindings_for(keys_ks, did)
-        .await?
-        .into_iter()
-        .filter_map(|(b, r)| r.filter(|_| b.role == IdentityKeyRole::Update.to_string()))
-        .find(|r| r.public_key == public_key)
-        .ok_or_else(|| {
-            AppError::Internal(format!("the revealed update key of {did} has no record"))
-        })
-}
-
-/// Install the plan's successor handle and supersede the base version's
-/// handles. Idempotent.
-async fn install_successor_handle(
-    keys_ks: &KeyspaceHandle,
-    scid: &str,
-    entry: &PreparedEntry,
-    successor: &PendingKey,
-) -> Result<(), AppError> {
-    let PendingMaterial::Derived {
-        derivation_path,
-        seed_id,
-        ..
-    } = &successor.material
-    else {
-        return Err(AppError::Internal(
-            "an update successor held other than derived".into(),
-        ));
-    };
-    webvh_keys::install(
-        keys_ks,
-        &webvh_keys::WebvhKeyHandle {
-            scid: scid.to_string(),
-            version_id: entry.version_id.clone(),
-            hash: entry.successor_commitment.clone(),
-            public_key: successor.public_key_multibase.clone(),
-            derivation_path: derivation_path.clone(),
-            seed_id: Some(*seed_id),
-            role: webvh_keys::WebvhKeyRole::PreRotation,
-            label: "update successor".into(),
-            created_at: Utc::now(),
-        },
-    )
-    .await?;
-    webvh_keys::supersede_keys_for_version(keys_ks, scid, &entry.base_version_id).await
+    webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id).await
 }
 
 async fn publish(

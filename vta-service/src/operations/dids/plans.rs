@@ -294,7 +294,9 @@ impl<'a> PlanStore<'a> {
     }
 
     /// The claimed plan was not applied — nothing was published — so hand it
-    /// back, with any approval it had.
+    /// back, with any approval it had. A plan the model will not hand back —
+    /// one [holding a signed entry](Plan::holds_signed_entry), which may be
+    /// published — is left claimed, for the same request to resume.
     pub async fn release(&self, claimed: ClaimedPlan) -> Result<(), AppError> {
         let ClaimedPlan { mut plan, raw } = claimed;
         if plan.release().is_err() {
@@ -376,17 +378,21 @@ impl<'a> PlanStore<'a> {
         Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
-    /// Every plan for `subject` that an apply has claimed and not finished
-    /// (`Applying`), whoever's, lapsed or not. Such a plan may already have
-    /// published its change: until it is resumed and completed, no other
-    /// change to the subject may be built on the version it started from
-    /// (CONVENTIONS §6.4, "a pending plan holds the role"; R2.1).
-    pub async fn applying_for(&self, subject: &PlanSubject) -> Result<Vec<Plan>, AppError> {
+    /// Every plan for `subject` that is in flight ([`Plan::is_in_flight`]:
+    /// claimed and not finished, or holding a signed entry), whoever's, lapsed
+    /// or not. Such a plan may already have published its change: until it is
+    /// resumed and completed, no other change to the subject may be built on
+    /// the version it started from (CONVENTIONS §6.4, "a pending plan holds the
+    /// role"; R2.1).
+    ///
+    /// A scan of every plan: the keyspace holds only live previews, which the
+    /// sweep keeps few. An index by subject is a follow-up if that changes.
+    pub async fn in_flight_for(&self, subject: &PlanSubject) -> Result<Vec<Plan>, AppError> {
         let mut out = Vec::new();
         for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
             if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
                 && &plan.subject == subject
-                && matches!(plan.state, PlanState::Applying { .. })
+                && plan.is_in_flight()
             {
                 out.push(plan);
             }
