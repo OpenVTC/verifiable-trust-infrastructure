@@ -2934,3 +2934,154 @@ async fn room_list_asks_for_labels_only_when_told() {
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked, vec![json!({}), json!({ "includePersonal": true })]);
 }
+
+// ── keys/sign-document 0.3, falling back to 0.2 ─────────────────────
+
+const SIGN_DOCUMENT_0_3: &str = "https://trusttasks.org/spec/keys/sign-document/0.3";
+const SIGN_DOCUMENT_0_2: &str = "https://trusttasks.org/spec/keys/sign-document/0.2";
+
+/// A `keys/sign-document` answer under `cryptosuite`, as the signer `did:webvh`.
+fn signed_document(key_id: &str, cryptosuite: &str) -> Value {
+    let signer = "did:webvh:QmScid:issuer.example";
+    json!({
+        "keyId": key_id,
+        "signerDid": signer,
+        "document": { "issuer": signer, "credentialSubject": { "id": "did:example:s" } },
+        "proof": {
+            "type": "DataIntegrityProof",
+            "cryptosuite": cryptosuite,
+            "created": "2026-01-01T00:00:00Z",
+            "verificationMethod": format!("{signer}#key-1"),
+            "proofPurpose": "assertionMethod",
+            "proofValue": "z3FXQjecWufY46yg5abdVZsXqLhxhueuSoZgNSARiKBk",
+        },
+    })
+}
+
+/// `sign_document` asks 0.3, so an `mldsa87` key's `mldsa87-jcs-2024` proof
+/// reads back, and 0.2 is never asked.
+#[tokio::test]
+async fn sign_document_asks_0_3_and_reads_an_ml_dsa_87_proof() {
+    let server = MockServer::start().await;
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(SIGN_DOCUMENT_0_3))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    &format!("{SIGN_DOCUMENT_0_3}#response"),
+                    signed_document("pq-key", "mldsa87-jcs-2024"),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(SIGN_DOCUMENT_0_2))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let signed = c
+        .sign_document(
+            "pq-key",
+            json!({ "issuer": "did:webvh:QmScid:issuer.example" }),
+            None,
+        )
+        .await
+        .expect("0.3 signs with an mldsa87 key");
+    let signed = serde_json::to_value(&signed).unwrap();
+    assert_eq!(signed["proof"]["cryptosuite"], "mldsa87-jcs-2024");
+    assert_eq!(signed["keyId"], "pq-key");
+}
+
+/// A VTA that does not serve 0.3 refuses it `unsupportedType` before doing
+/// anything, and the same request is asked at 0.2.
+#[tokio::test]
+async fn sign_document_falls_back_to_0_2_at_a_vta_without_0_3() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(&server, SIGN_DOCUMENT_0_3, 1).await;
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = asked.clone();
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(SIGN_DOCUMENT_0_2))
+        .and(move |req: &wiremock::Request| {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                seen.lock().unwrap().push(v["payload"].clone());
+            }
+            true
+        })
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    &format!("{SIGN_DOCUMENT_0_2}#response"),
+                    signed_document("ed-key", "eddsa-jcs-2022"),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let document = json!({ "issuer": "did:webvh:QmScid:issuer.example" });
+    let signed = c
+        .sign_document("ed-key", document.clone(), Some("assertionMethod"))
+        .await
+        .expect("0.2 signs");
+    assert_eq!(
+        serde_json::to_value(&signed).unwrap()["proof"]["cryptosuite"],
+        "eddsa-jcs-2022"
+    );
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["document"], document);
+    assert_eq!(asked[0]["proofPurpose"], "assertionMethod");
+}
+
+/// Any other refusal of 0.3 is returned as it came: 0.2 is not asked.
+#[tokio::test]
+async fn sign_document_does_not_fall_back_on_another_refusal() {
+    let server = MockServer::start().await;
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(SIGN_DOCUMENT_0_3))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(
+                signed_refusal(json!({
+                    "code": "keys/sign-document:keyTypeUnsupported",
+                    "message": "a x25519 key signs nothing this task produces",
+                    "retryable": false,
+                }))
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(SIGN_DOCUMENT_0_2))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let err = c
+        .sign_document(
+            "x-key",
+            json!({ "issuer": "did:webvh:QmScid:issuer.example" }),
+            None,
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        !matches!(err, VtaError::UnsupportedTaskType { .. }),
+        "{err:?}"
+    );
+}
