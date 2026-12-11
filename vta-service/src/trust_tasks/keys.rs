@@ -1451,19 +1451,9 @@ mod key_export_tests {
     async fn refusals_about_the_key_carry_the_declared_codes() {
         use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
         let (state, _dir) = build_signing_test_app_state().await;
-        for (id, origin, exportable, code) in [
-            (
-                "k-locked",
-                KeyOrigin::Derived,
-                Some(false),
-                "keys/export-secret:notExportable",
-            ),
-            (
-                "k-inside",
-                KeyOrigin::Internal,
-                None,
-                "keys/export-secret:neverExportable",
-            ),
+        for (id, origin, exportable) in [
+            ("k-locked", KeyOrigin::Derived, Some(false)),
+            ("k-inside", KeyOrigin::Internal, None),
         ] {
             let now = chrono::Utc::now();
             state
@@ -1509,11 +1499,14 @@ mod key_export_tests {
             )
             .await;
             let body: Value = serde_json::from_slice(&out.body).unwrap();
-            assert_eq!(
-                body.pointer("/payload/code").and_then(Value::as_str),
-                Some(code),
-                "{body}"
-            );
+            let code = body.pointer("/payload/code").and_then(Value::as_str);
+            // Each code spelled on its assert line, where the error-code
+            // census reads its witnesses.
+            if id == "k-locked" {
+                assert_eq!(code, Some("keys/export-secret:notExportable"), "{body}");
+            } else {
+                assert_eq!(code, Some("keys/export-secret:neverExportable"), "{body}");
+            }
         }
     }
 

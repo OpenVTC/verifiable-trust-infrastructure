@@ -340,6 +340,20 @@ pub const TASK_VTA_DIDS_CREATE_1_3: &str =
 pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str =
     <vti_specs::vta::dids::keys::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/update/1.1` — change a key-role identity's non-key members
+/// (services, `alsoKnownAs`, method parameters), under preview and a step-up
+/// bound to it; under did:webvh every change also moves the update key to its
+/// committed successor (`updateKeyRotates`). Keys, relationships, `keyRoles`
+/// and `keyAssurance` are refused (`vta/dids/update:keyMembersManaged`).
+/// Auth: context `admin` or `super-admin` (CONVENTIONS §7).
+#[allow(deprecated)] // superseded by 1.2, still served
+pub const TASK_VTA_DIDS_UPDATE_1_1: &str =
+    <vti_specs::vta::dids::update::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/update/1.2` — as 1.1 over `vta/dids/_shared/0.3`.
+pub const TASK_VTA_DIDS_UPDATE_1_2: &str =
+    <vti_specs::vta::dids::update::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
 pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
@@ -3782,6 +3796,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_KEYS_LIST_1_1,
+    TASK_VTA_DIDS_UPDATE_1_1,
+    TASK_VTA_DIDS_UPDATE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice

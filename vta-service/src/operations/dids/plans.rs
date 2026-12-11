@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 use vta_key_roles::plan::{
     AbortReason, ApplyRefusal, ApplyRequest, ApproverRefusal, Plan, PlanDraft, PlanState,
-    StaleReason, new_preview_id,
+    PlanSubject, StaleReason, new_preview_id,
 };
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
@@ -374,6 +374,48 @@ impl<'a> PlanStore<'a> {
         batch.remove(plan_key(&reapable.plan.preview_id));
         self.unindex(&reapable.plan, &mut batch).await?;
         Ok(self.ks.apply_batch(batch).await?.is_applied())
+    }
+
+    /// Every plan for `subject` that an apply has claimed and not finished
+    /// (`Applying`), whoever's, lapsed or not. Such a plan may already have
+    /// published its change: until it is resumed and completed, no other
+    /// change to the subject may be built on the version it started from
+    /// (CONVENTIONS §6.4, "a pending plan holds the role"; R2.1).
+    pub async fn applying_for(&self, subject: &PlanSubject) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && &plan.subject == subject
+                && matches!(plan.state, PlanState::Applying { .. })
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hold `prepared` — the artefact a claimed plan's apply is about to
+    /// publish — in the claimed plan, so an apply interrupted after it
+    /// publishes resumes with the same artefact rather than computing a second
+    /// one (R2.1). A compare-and-set on the plan as claimed: refused if the
+    /// plan changed under the claimant.
+    pub async fn set_prepared(
+        &self,
+        claimed: ClaimedPlan,
+        prepared: serde_json::Value,
+    ) -> Result<ClaimedPlan, AppError> {
+        let ClaimedPlan { mut plan, raw } = claimed;
+        plan.prepared = Some(prepared);
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw);
+        batch.insert(plan_key(&plan.preview_id), &plan)?;
+        if !self.ks.apply_batch(batch).await?.is_applied() {
+            return Err(AppError::Conflict(
+                "the claimed plan changed while it was being applied".into(),
+            ));
+        }
+        let raw = serde_json::to_vec(&plan).map_err(AppError::from)?;
+        Ok(ClaimedPlan { plan, raw })
     }
 
     /// Drop a row no build of this VTA can read as a plan.

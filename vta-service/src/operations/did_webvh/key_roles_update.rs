@@ -1,0 +1,639 @@
+//! `vta/dids/update/1.1` and `1.2` under the did:webvh profile (key-roles plan,
+//! step 8b; `vta/dids/update/1.2`, *Conformance*; CONVENTIONS §6, §7, §12).
+//!
+//! A key-role identity's non-key members change — services, `alsoKnownAs`,
+//! did:webvh `watchers` and `ttl` — by one log entry, appended through
+//! [`super::key_role_append`], which also moves the update authority to its
+//! committed successor and commits a fresh one (`updateKeyRotates: true`).
+//! Like a creation, it is two requests bound by a preview plan:
+//!
+//! 1. **The preview** (no `previewId`, or `dryRun`): the identity is found and
+//!    checked — reachable (`vta/dids:notFound` alike for one this VTA does not
+//!    hold), the caller a context `admin` or `super-admin` (CONVENTIONS §7),
+//!    an eligible method, a key-role identity (`vta/dids:notKeyRoleIdentity`),
+//!    at `expectedVersionId` (`vta/dids:versionConflict`) — and so is the
+//!    change: `methodParameters` against the profile's `UpdateParameters`
+//!    (`vta/dids:methodParameterUnsupported`), the document's key members
+//!    unchanged (`vta/dids/update:keyMembersManaged`), and something besides
+//!    the update authority changing (`malformedRequest`: rotating it alone is
+//!    `keys/rotate`). The successor update key is minted pending in the plan.
+//!    Nothing is signed.
+//! 2. **The apply** (the same request with the `previewId`), held for the
+//!    plan-bound step-up (§6.2; this VTA takes §6.5's SHOULD for an update,
+//!    and VTI-KEY-180 asks it of every movement of the update key): the plan
+//!    is claimed and [`key_role_append::apply`] signs, publishes, commits and
+//!    spends it (R2.1).
+//!
+//! `witnesses` is refused `vta/dids:methodParameterUnsupported`: this VTA does
+//! not yet collect witness proofs for a key-role entry, and an update that
+//! dropped the member would publish an identity other than the one approved.
+//! The level never changes here — `keyAssurance` is a key member — so
+//! `vta/dids:assuranceLevelMismatch` and `vta/dids:witnessRequired` (level 3
+//! only) are not reached, and `vta/dids/update:documentNotWritable` is not
+//! either: a did:webvh document is the controller's to write.
+//!
+//! Every outcome is audited `did.update` — applied, held, previewed, or
+//! refused with its code (CONVENTIONS §12) — and a stored preview
+//! `did.keys.preview`.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use vta_key_roles::KeyRoleRefusal;
+use vta_key_roles::plan::{
+    ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject,
+    StaleReason, new_preview_id, request_digest, requires_bound_step_up,
+};
+use vta_key_roles::update::check_non_key_change;
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+
+use super::key_role_append::{
+    self, AppendDeps, AppendError, EntryChange, IdentityHead, commitment_of, committed_update_key,
+    mint_successor, read_head, refuse_in_flight,
+};
+use super::key_roles::APPLY_LEASE_SECS;
+use crate::acl::Role;
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::operations::dids::plans::{ClaimError, PlanStore, PreviewError};
+use crate::operations::dids::role_keys::MintError;
+use crate::operations::dids::{self, DidStores};
+use crate::webvh_store;
+
+/// The audit action of an update (CONVENTIONS §12).
+pub const DID_UPDATE_ACTION: &str = "did.update";
+
+/// The audit action of a stored preview (CONVENTIONS §12).
+pub const DID_KEYS_PREVIEW_ACTION: &str = "did.keys.preview";
+
+const CHANNEL: &str = "trust-task";
+
+const NOT_FOUND: &str = "vta/dids:notFound";
+const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
+const PREVIEW_STALE: &str = "vta/dids:previewStale";
+
+/// What an update request came to.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleUpdate {
+    /// A preview, `outcome: "preview"`; `held` when the request asked to apply
+    /// and the plan needs its bound step-up first (*A step-up hold is a next
+    /// step*, item 2).
+    Previewed { response: Value, held: bool },
+    /// The plan named by `previewId` waits for its bound step-up (item 1).
+    AwaitingStepUp(Box<Plan>),
+    /// Applied, `outcome: "applied"`.
+    Applied(Value),
+}
+
+/// What an update request was refused with.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleUpdateError {
+    /// A code `vta/dids/update` declares.
+    Refused {
+        code: &'static str,
+        message: String,
+        details: Option<Value>,
+    },
+    /// `permissionDenied`: the caller reaches the context but not the cell, or
+    /// the plan's step-up was declined.
+    Denied(String),
+    /// Anything else, mapped as every operation's errors are.
+    App(AppError),
+}
+
+impl From<AppError> for KeyRoleUpdateError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl From<KeyRoleRefusal> for KeyRoleUpdateError {
+    fn from(r: KeyRoleRefusal) -> Self {
+        Self::Refused {
+            code: r.code(),
+            message: r.to_string(),
+            details: r.details(),
+        }
+    }
+}
+
+impl From<MintError> for KeyRoleUpdateError {
+    fn from(e: MintError) -> Self {
+        match e {
+            MintError::Refused(r) => refused(r.code(), r.to_string()),
+            MintError::Store(e) => Self::App(e),
+        }
+    }
+}
+
+fn refused(code: &'static str, message: impl Into<String>) -> KeyRoleUpdateError {
+    KeyRoleUpdateError::Refused {
+        code,
+        message: message.into(),
+        details: None,
+    }
+}
+
+fn not_found(did: &str) -> KeyRoleUpdateError {
+    refused(
+        NOT_FOUND,
+        format!("no identity {did} is held here that you may change"),
+    )
+}
+
+/// `vta/dids/update/1.1` or `1.2` for `auth`. `raw` has already been read
+/// against the task's schema.
+pub async fn update_key_role_identity(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    raw: &Value,
+) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
+    let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
+    let outcome = update(deps, stores, auth, type_uri, did, raw).await;
+    let (result, detail) = match &outcome {
+        Ok(KeyRoleUpdate::Applied(r)) => (
+            "success",
+            format!(
+                "previewId={} newVersionId={}",
+                raw.get("previewId").and_then(Value::as_str).unwrap_or(""),
+                r["newVersionId"].as_str().unwrap_or("")
+            ),
+        ),
+        Ok(KeyRoleUpdate::Previewed { held: true, .. } | KeyRoleUpdate::AwaitingStepUp(_)) => {
+            ("pending", "held for the plan-bound step-up".to_string())
+        }
+        // A dry run changes nothing; its plan is audited `did.keys.preview`.
+        Ok(_) => return outcome,
+        Err(KeyRoleUpdateError::Refused { code, .. }) => ("denied", format!("code={code}")),
+        Err(KeyRoleUpdateError::Denied(_)) => ("denied", "code=permissionDenied".to_string()),
+        Err(KeyRoleUpdateError::App(e)) => ("failure", format!("error={e}")),
+    };
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        DID_UPDATE_ACTION,
+        &auth.did,
+        Some(did),
+        result,
+        Some(CHANNEL),
+        None,
+        Some(&detail),
+    )
+    .await;
+    outcome
+}
+
+/// The request, read.
+struct Request<'a> {
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+    dry_run: bool,
+    preview_id: Option<&'a str>,
+    expected_version_id: Option<&'a str>,
+    change: EntryChange,
+}
+
+async fn update(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    did: &str,
+    raw: &Value,
+) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
+    // §7: held and reachable, or `notFound` — the two answered alike.
+    let Some(summary) = dids::get(stores, auth, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(context_id) = summary.context_id.clone() else {
+        return Err(not_found(did));
+    };
+    // §7: `update` is a context `admin`'s or a super-admin's, read through the
+    // act scope (`has_context_access`), never the context list.
+    if !(auth.role == Role::Admin && auth.has_context_access(&context_id)) {
+        return Err(KeyRoleUpdateError::Denied(format!(
+            "updating {did} needs the admin role in context `{context_id}`"
+        )));
+    }
+    // CONVENTIONS §3.2: no profile, or an ineligible one, carries no key
+    // roles to change.
+    let profile = vta_key_roles::require_eligible(summary.method)?;
+    if !matches!(summary.method, "webvh" | "scid:vh") {
+        return Err(KeyRoleRefusal::MethodNotEligible {
+            method: summary.method.to_string(),
+            missing: None,
+        }
+        .into());
+    }
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
+        return Err(not_found(did));
+    };
+    // CONVENTIONS §3.1: never guessed, never repaired.
+    let identity =
+        vta_key_roles::check_key_role_identity(&head.document).map_err(KeyRoleRefusal::from)?;
+    let level = identity.declared_level();
+    if level != KeyAssuranceLevel::RoleSeparated {
+        // A level-3 identity is not one this VTA can hold yet (its keys are
+        // generated under a KEK it does not have), so it holds none to update.
+        return Err(AppError::Internal(format!(
+            "{did} declares key assurance level {}, which this VTA does not hold",
+            level.number()
+        ))
+        .into());
+    }
+
+    let request = read_request(raw, type_uri, did, profile)?;
+    let applying = request.preview_id.filter(|_| !request.dry_run);
+    if let Some(preview_id) = applying {
+        // The checks below were made against the base version when the plan
+        // was previewed, and the plan binds this request to that version
+        // (§6.1 item 2): an apply is the plan's to judge. Judged again here,
+        // they would refuse the resume of an apply that already wrote its
+        // entry locally — its own change would read as no change.
+        return apply(deps, auth, &request, &head, preview_id, level).await;
+    }
+    if let Some(expected) = request.expected_version_id
+        && expected != head.version_id
+    {
+        return Err(refused(
+            VERSION_CONFLICT,
+            format!(
+                "{did} is at {}, not {expected}; read it again and preview the change again",
+                head.version_id
+            ),
+        ));
+    }
+    if let Some(doc) = &request.change.document {
+        check_document(doc, &head)?;
+    }
+    if request.change.is_noop(&head) {
+        return Err(AppError::Validation(format!(
+            "the request changes nothing of {did} but its update key; rotating the update key \
+             is vta/dids/keys/rotate"
+        ))
+        .into());
+    }
+
+    let response = preview(
+        deps,
+        auth,
+        &request,
+        &head,
+        &context_id,
+        summary.method,
+        level,
+    )
+    .await?;
+    Ok(KeyRoleUpdate::Previewed {
+        held: !request.dry_run && requires_bound_step_up(KeyChange::Update, level),
+        response,
+    })
+}
+
+/// Read the payload's members, and the change they ask for.
+fn read_request<'a>(
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+    profile: &vta_key_roles::MethodProfile,
+) -> Result<Request<'a>, KeyRoleUpdateError> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str);
+    let params = raw.get("methodParameters");
+    profile.validate_update_parameters(params)?;
+    let params = params.cloned().unwrap_or_else(|| json!({}));
+    if params.get("witnesses").is_some_and(|w| !w.is_null()) {
+        return Err(KeyRoleRefusal::MethodParameterUnsupported {
+            reason: "`witnesses`: this VTA does not yet collect witness proofs for a key-role \
+                     identity's log entries, so it cannot publish a witnessed entry"
+                .into(),
+        }
+        .into());
+    }
+    let change = EntryChange {
+        document: raw.get("document").cloned(),
+        watchers: params
+            .get("watchers")
+            .map(|w| serde_json::from_value::<Vec<String>>(w.clone()))
+            .transpose()
+            .map_err(|e| AppError::Validation(format!("methodParameters.watchers: {e}")))?,
+        ttl: params
+            .get("ttlSeconds")
+            .and_then(Value::as_u64)
+            .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
+    };
+    if let Some(w) = &change.watchers {
+        for url in w {
+            let parsed = url::Url::parse(url).map_err(|e| {
+                AppError::Validation(format!("methodParameters.watchers: `{url}`: {e}"))
+            })?;
+            if parsed.scheme() != "https" {
+                return Err(AppError::Validation(format!(
+                    "methodParameters.watchers: `{url}` is not an https URL"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(Request {
+        raw,
+        type_uri,
+        did,
+        dry_run: raw.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
+        preview_id: s("previewId"),
+        expected_version_id: s("expectedVersionId"),
+        change,
+    })
+}
+
+/// The proposed document: this identity's, and changing no key member
+/// (`vta/dids/update/1.2` item 2).
+fn check_document(doc: &Value, head: &IdentityHead) -> Result<(), KeyRoleUpdateError> {
+    let did = &head.record.did;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| AppError::Validation("document must be a JSON object".into()))?;
+    if obj.get("id").and_then(Value::as_str) != Some(did.as_str()) {
+        return Err(AppError::Validation(format!("document.id must be {did}")).into());
+    }
+    if obj.get("@context").is_none() {
+        return Err(AppError::Validation("document has no `@context`".into()).into());
+    }
+    check_non_key_change(&head.document, doc).map_err(|e| KeyRoleUpdateError::Refused {
+        code: e.code(),
+        message: e.to_string(),
+        details: Some(json!({ "members": e.changed })),
+    })
+}
+
+fn rfc3339(secs: i64) -> String {
+    DateTime::<Utc>::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn digest(request: &Request<'_>) -> Result<String, KeyRoleUpdateError> {
+    request_digest(request.type_uri, request.raw)
+        .map_err(|e| AppError::Internal(format!("request digest: {e}")).into())
+}
+
+/// Mint the successor, compute the preview and hold the plan.
+async fn preview(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    context_id: &str,
+    method: &str,
+    level: KeyAssuranceLevel,
+) -> Result<Value, KeyRoleUpdateError> {
+    let did = &head.record.did;
+    let plans = PlanStore::new(deps.plans_ks);
+    // A claimed, unfinished change may already have revealed the key this one
+    // would reveal (see `key_role_append`).
+    refuse_in_flight(&plans, did, None)
+        .await
+        .map_err(AppError::Conflict)?;
+    // The key this entry reveals, found before anything is minted.
+    let committed = committed_update_key(deps.keys_ks, head).await?;
+    let successor = mint_successor(deps, auth, context_id, level).await?;
+    let commitment = commitment_of(&successor.public_key_multibase)?;
+
+    let now = Utc::now().timestamp();
+    let preview_id = new_preview_id();
+    let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
+    let mut warnings = vec!["noWitnesses", "roleKeysInBackups"];
+    if head.record.server_id == "serverless" {
+        warnings.push("selfPublish");
+    }
+    let preview = json!({
+        "previewId": preview_id,
+        "method": method,
+        "expiresAt": rfc3339(expires_at),
+        "baseVersionId": head.version_id,
+        "assuranceLevel": level.number(),
+        "changes": [
+            {
+                "op": "rotateUpdateKey",
+                "role": IdentityKeyRole::Update,
+                "keyType": "ed25519",
+                "publicKeyMultibase": committed.public_key,
+            },
+            {
+                "op": "commitUpdateKey",
+                "role": IdentityKeyRole::Update,
+                "keyType": "ed25519",
+                "commitment": commitment,
+            },
+        ],
+        "document": request.change.resulting_document(head),
+        // Every did:webvh entry under pre-rotation moves the update key.
+        "updateKeyRotates": true,
+        "warnings": warnings,
+    });
+    let response = json!({
+        "did": request.did,
+        "outcome": "preview",
+        "preview": preview,
+    });
+
+    let mut identity_keys: Vec<String> =
+        crate::operations::dids::role_keys::bindings_for(deps.keys_ks, did)
+            .await?
+            .into_iter()
+            .filter_map(|(_, r)| r.map(|r| r.public_key))
+            .collect();
+    identity_keys.push(successor.public_key_multibase.clone());
+    let draft = PlanDraft {
+        type_uri: request.type_uri.to_string(),
+        subject: PlanSubject::Identity { did: did.clone() },
+        caller: auth.did.clone(),
+        // The update authority moves: the plan holds the `update` role.
+        roles: vec![IdentityKeyRole::Update],
+        assurance_level: level,
+        request_digest: digest(request)?,
+        base_version_id: Some(head.version_id.clone()),
+        identity_keys,
+        preview: response["preview"].clone(),
+        pending_keys: vec![successor],
+    };
+    match plans
+        .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
+        .await
+    {
+        Ok(_) => {}
+        Err(PreviewError::RotationInProgress) => {
+            return Err(AppError::Conflict(format!(
+                "an earlier change of yours to {did} is being applied; wait for it to finish"
+            ))
+            .into());
+        }
+        Err(PreviewError::Store(e)) => return Err(e.into()),
+    }
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        DID_KEYS_PREVIEW_ACTION,
+        &auth.did,
+        Some(did),
+        "success",
+        Some(CHANNEL),
+        Some(context_id),
+        Some(&format!(
+            "task={} previewId={preview_id} baseVersionId={} reveals={} commits={commitment}",
+            vta_key_roles::plan::bare(request.type_uri),
+            head.version_id,
+            committed.public_key
+        )),
+    )
+    .await;
+    Ok(response)
+}
+
+fn apply_refusal(r: ApplyRefusal) -> KeyRoleUpdateError {
+    match r {
+        ApplyRefusal::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
+        // *A step-up hold is a next step*, item 3: a declined step-up ends the
+        // hold.
+        ApplyRefusal::Declined => {
+            KeyRoleUpdateError::Denied("the step-up bound to this preview was declined".into())
+        }
+        other => refused(PREVIEW_STALE, format!("{other:?}")),
+    }
+}
+
+/// Apply the plan `preview_id` (CONVENTIONS §6.1 items 1 – 3).
+async fn apply(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    preview_id: &str,
+    level: KeyAssuranceLevel,
+) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let digest = digest(request)?;
+    let now = Utc::now().timestamp();
+    let apply_request = ApplyRequest {
+        type_uri: request.type_uri,
+        caller: &auth.did,
+        request_digest: &digest,
+        current_version_id: Some(&head.version_id),
+    };
+    let step_up = requires_bound_step_up(KeyChange::Update, level);
+
+    if step_up
+        && let Some(plan) = plans.get(preview_id).await?
+        && plan.approval.is_none()
+        && plan.check_apply(&apply_request, now).is_ok()
+    {
+        return Ok(KeyRoleUpdate::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let claimed = match plans.claim(preview_id, &apply_request, now).await {
+        Ok(c) => c,
+        // Perhaps claimed already: an interrupted apply of this same request,
+        // which the request resumes once the lease is past — whatever the
+        // local head now says, since the entry may be published, and however
+        // long ago the plan was previewed, since a claimed plan is never
+        // reaped and would otherwise hold the identity for ever.
+        Err(ClaimError::Refused(
+            first @ ApplyRefusal::Stale(
+                StaleReason::Applied | StaleReason::VersionMovedPast | StaleReason::Expired,
+            ),
+        )) => {
+            let resume_request = ApplyRequest {
+                current_version_id: None,
+                ..apply_request
+            };
+            match plans
+                .resume(preview_id, &resume_request, now, APPLY_LEASE_SECS)
+                .await
+            {
+                Ok(c) => c,
+                Err(ClaimError::Refused(_)) => {
+                    let applying = matches!(
+                        plans.get(preview_id).await?.map(|p| p.state),
+                        Some(vta_key_roles::plan::PlanState::Applying { .. })
+                    );
+                    return Err(if applying {
+                        AppError::Conflict(format!(
+                            "this change to {} is being applied; if that was interrupted, send \
+                             this same request again after {APPLY_LEASE_SECS} seconds",
+                            request.did
+                        ))
+                        .into()
+                    } else {
+                        apply_refusal(first)
+                    });
+                }
+                Err(ClaimError::Store(e)) => return Err(e.into()),
+            }
+        }
+        Err(ClaimError::Refused(r)) => return Err(apply_refusal(r)),
+        Err(ClaimError::Store(e)) => return Err(e.into()),
+    };
+    if step_up && claimed.plan().approval.is_none() {
+        let plan = claimed.plan().clone();
+        plans.release(claimed).await?;
+        return Ok(KeyRoleUpdate::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let appended = match key_role_append::apply(deps, auth, claimed, &request.change, CHANNEL).await
+    {
+        Ok(a) => a,
+        Err(AppendError::VersionMovedPast) => {
+            return Err(refused(
+                PREVIEW_STALE,
+                StaleReason::VersionMovedPast.message(),
+            ));
+        }
+        Err(AppendError::OtherChangeInFlight(why)) => return Err(AppError::Conflict(why).into()),
+        Err(AppendError::PublishUnconfirmed(e)) => {
+            tracing::warn!(
+                did = %request.did,
+                preview_id,
+                error = %e,
+                "a key-role entry's publish could not be confirmed; the plan stays claimed"
+            );
+            return Err(AppError::Conflict(format!(
+                "the hosting service did not confirm the new version of {}; nothing more is \
+                 changed until it does. Send this same request again after {APPLY_LEASE_SECS} \
+                 seconds to resume",
+                request.did
+            ))
+            .into());
+        }
+        Err(AppendError::App(e)) => return Err(e.into()),
+    };
+
+    tracing::info!(
+        did = %request.did,
+        version = %appended.entry.version_id,
+        "key-role did:webvh updated"
+    );
+    let publication = if appended.self_publish {
+        json!({
+            "selfPublish": true,
+            "artifacts": [{
+                "name": "did.jsonl",
+                "mediaType": "application/jsonl",
+                // The appended part of an append-only artefact.
+                "content": format!("{}\n", appended.entry.log_entry),
+            }],
+        })
+    } else {
+        json!({ "selfPublish": false })
+    };
+    Ok(KeyRoleUpdate::Applied(json!({
+        "did": request.did,
+        "outcome": "applied",
+        "newVersionId": appended.entry.version_id,
+        "publication": publication,
+    })))
+}

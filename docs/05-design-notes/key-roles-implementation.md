@@ -295,6 +295,74 @@ audited `did.keys.list`. `includeHistory` answers `rotations: []` and no
 `pending` key is listed: nothing served yet records a rotation or previews a
 change to an existing identity; 8b and 8c add both.
 
+**Step 8b, as built (the log append and `update`).** `vta/dids/update/1.1` and
+`1.2` are both served (1.2 differs only in the `KeyType` a preview may name).
+The shared step is `operations::did_webvh::key_role_append`; `update` is
+`operations::did_webvh::key_roles_update` over it.
+
+- **What every entry does.** It reveals the update key the head committed —
+  found among the identity's own `update` custodian records by hash in the
+  head's `nextKeyHashes`, never by a path or key id a caller names — is signed
+  by it, and commits a fresh routine successor (VTI-KEY-116, VTI-KEY-124). The
+  successor is minted at **preview** time through `mint_pending` /
+  `key_custody::mint_role_key` (`has_context_access`, refusals audited), held
+  pending in a plan whose subject is the identity (`PlanSubject::Identity`),
+  roles `[update]`, `base_version_id` the head; the sweep destroys it if the
+  plan lapses.
+- **Signing at apply, not preview.** Unlike a creation, whose DID derives from
+  its first entry, an update's entry is signed only once the plan's step-up is
+  approved and the plan claimed: nothing the identity's update authority signs
+  exists before a human approved it (VTI-KEY-180). The approval still binds
+  everything that matters — the document, the key revealed, the successor
+  committed; only `versionTime` (and so the `versionId`) is fixed at signing.
+  The signature goes through the signing chokepoint:
+  `keys::sign_history_entry` → `sign_payload_bytes` with
+  `KeyUse::HistoryEntry { did }` (a new parameter of the chokepoint; every
+  `keys/sign*` door and a room's credentials pass `GeneralSigning` as before),
+  so `key_custody::require_key_use` admits only an `update` key bound to that
+  identity and audits a refusal with `security_alert`; the bytes are signed by
+  custody's record key through `vta-signing` and recorded `keys.sign` (detail
+  `historyEntry did=… base=… previewId=…`) before the signature leaves. The
+  operation also calls `require_key_use` itself before building anything.
+  `didwebvh-rs` builds the `eddsa-jcs-2022` proof around that signer; log
+  proofs and update keys stay Ed25519. The whole log with the entry is verified
+  before it leaves.
+- **Crash safety (R2.1), the plan as the anchor.** Claim (`Applying`, never
+  reaped) → sign → hold the signed entry in the plan
+  (`PlanStore::set_prepared`) **before** publishing → publish the full log →
+  commit locally (log, record, published marker, key handles — each
+  idempotent) → `activate_and_complete` (successor's key record with
+  `KeyPurpose::DidUpdate` and its `role_binding`, then the plan spent). A
+  resume (same request, after `APPLY_LEASE_SECS`, even past the plan's expiry)
+  republishes the *same* entry, never a second one. A refused publish is not
+  taken at its word: the host's head is read back (`did/info`); serving the
+  entry, the apply goes on; serving the base, the plan is released, approval
+  kept; unknown, the plan stays claimed for a resume. While any plan for the
+  identity is `Applying`, every other preview or apply of it is refused: the
+  claimed one may already have revealed the very key the other would, and two
+  entries at one version are a fork (CONVENTIONS §6.4).
+- **`update` itself.** Context `admin` / super-admin (`notFound` alike for
+  unreachable or absent, `permissionDenied` for a reader in the context);
+  `notKeyRoleIdentity` for level 1; `versionConflict` on `expectedVersionId`;
+  `methodParameters` against the profile (`watchers`, `ttlSeconds`), with
+  `witnesses` refused `methodParameterUnsupported` (no witness collection for
+  key-role entries yet; level 2's VTI-KEY-129 is a SHOULD this VTA already
+  reports unmet with the `noWitnesses` warning, so this is not a new
+  divergence); a document changing `verificationMethod`, a relationship,
+  `keyRoles`, `keyAssurance` or their `@context` terms refused
+  `vta/dids/update:keyMembersManaged` (`vta_key_roles::update`); a request
+  changing nothing but the update key refused `malformedRequest` (that is
+  `keys/rotate`). `documentNotWritable` is unreachable under did:webvh and
+  baselined. Every outcome is audited `did.update`, a stored preview
+  `did.keys.preview`. `Keyed` in `retry_safety`.
+
+**Deferred to 8c:** `keys/add` and `upgrade` over the same append (each only
+decides its `EntryChange` and the keys it mints beside the successor); witness
+collection for key-role entries; resuming a stuck `Applying` plan at boot or
+from a sweeper rather than only by the caller resending; `keys/list` showing a
+pending plan's keys and `rotations` (an update records the movement of the
+update key in the log, which `includeHistory` can now read).
+
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
 it at once and it changes nothing for level 1. 4 and 5 are the two disciplines
