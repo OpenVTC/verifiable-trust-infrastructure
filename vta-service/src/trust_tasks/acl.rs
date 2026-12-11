@@ -341,6 +341,7 @@ pub(super) async fn handle_create(
         operations::acl_v0_3::rollover(
             &state.acl_ks,
             &state.audit_sink,
+            &state.keys_ks,
             &state.contexts_ks,
             auth,
             entry,
@@ -352,6 +353,7 @@ pub(super) async fn handle_create(
         operations::acl_v0_3::grant(
             &state.acl_ks,
             &state.audit_sink,
+            &state.keys_ks,
             &state.contexts_ks,
             auth,
             entry,
@@ -600,6 +602,7 @@ pub(super) async fn handle_swap_key(
     match operations::acl::swap_acl_to(
         &state.acl_ks,
         &state.audit_sink,
+        &state.keys_ks,
         auth,
         &link_proof,
         Some(&req.new_subject),

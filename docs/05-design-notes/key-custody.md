@@ -106,8 +106,8 @@ it** (`vta_sdk::keys::KeyPurpose`, rules in `vta_keys::purpose`):
 
 | Purpose | Written by |
 |---|---|
-| `didVerificationMethod` | every DID mint and update: `did:webvh` (setup, TEE autogen, `vta/webvh/dids/create`, templates, added slots, rotation), `did:webs` (create, role keys, the committed next key), the sealed-transfer key |
-| `didUpdate` | `did:webvh` pre-rotation keys, the `did:webs` next key |
+| `didVerificationMethod` | every DID mint and update: `did:webvh` (setup, TEE autogen, `vta/webvh/dids/create`, templates, added slots, rotation), `did:webs` (create, role keys, the committed next key), level-2 role keys other than `update`, the sealed-transfer key |
+| `didUpdate` | `did:webvh` pre-rotation keys, the `did:webs` next key, a level-2 `update` key and its committed successor |
 | `adminCredential` | provision-integration's admin mint, `vta create-did-key --admin` |
 | `didKeyIdentity` | provision-integration's integration `did:key`, `vta create-did-key` without `--admin` |
 | `freeStanding` | `keys/create`, `keys/import` |
@@ -126,6 +126,31 @@ was minted both as admin credentials and as integration identities, and
 neither makes it another DID's key). Until the backfill runs,
 `KeyRecord::effective_purpose` reads the same inference. The one case it cannot
 recover: a DID's key renamed to a free-standing name before the upgrade.
+
+### A DID's key is never an ACL subject
+
+The purpose is read where it matters most: no ACL entry is written for a
+`did:key` whose key is a `didVerificationMethod` or `didUpdate` key the VTA
+holds, in any status and whatever role is asked for
+(`operations::acl_subject::refuse_a_did_documents_key`). Every writer asks it
+first — `acl/grant` (and the v1 create it calls), the hand-off rollover, the
+`acl/swap-key` new subject, provision-integration's admin grant, and offline
+`vta acl create`, `vta import-did`, `vta bootstrap-admin`,
+`vta contexts create --admin-did`, `vta contexts reprovision --admin-key` and
+`vta setup --from`. A refusal is logged with `security_alert = true`, audited
+as `acl.subject_refused` (`denied`, the key id and purpose in `detail`), and
+answered with the fix: a key of the subject's own, minted locally or by a
+reprovision without `--admin-key`. The answer does not name the DID whose key
+it is. A `did:key` the VTA minted as an admin credential or an integration
+identity, a free-standing key, and every key the VTA does not hold are allowed.
+
+Exporting a DID's verification-method secret to a context admin stays
+allowed: `contexts create/bootstrap --did`, `fetch_context_secrets` and
+`pnm messaging` hand a DID's keys to the service that operates as that DID,
+under the `key-export` capability and audited (VTI-VTA-002/003); the
+non-export requirements (VTI-KEY-110/112/113) bind attestation and update keys
+only at assurance levels 2 and 3. What an export must not enable — the key
+becoming an administrator's credential — is refused here instead.
 
 ## Known edges, deliberately left
 

@@ -900,6 +900,7 @@ mod tests {
             crate::operations::acl_v0_3::rollover(
                 &state.acl_ks,
                 &state.audit_sink,
+                &state.keys_ks,
                 &state.contexts_ks,
                 &auth,
                 with_expiry,
@@ -915,6 +916,7 @@ mod tests {
         crate::operations::acl_v0_3::rollover(
             &state.acl_ks,
             &state.audit_sink,
+            &state.keys_ks,
             &state.contexts_ks,
             &auth,
             successor(&long_term),

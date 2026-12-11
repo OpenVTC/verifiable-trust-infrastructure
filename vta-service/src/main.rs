@@ -3001,6 +3001,9 @@ async fn run_bootstrap_admin(
         std::io::stdin().read_line(&mut buf)?;
     }
 
+    // Never a DID document's key as the super admin's credential (VTI-KEY-021).
+    cs.refuse_a_did_documents_key(&did).await?;
+
     // Create the super admin ACL entry
     // Empty contexts = super admin
     let entry =

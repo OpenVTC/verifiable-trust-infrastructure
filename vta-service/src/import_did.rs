@@ -26,6 +26,8 @@ pub async fn run_import_did(args: ImportDidArgs) -> Result<(), Box<dyn std::erro
     if !args.did.starts_with("did:") {
         return Err("invalid DID: must start with \"did:\"".into());
     }
+    // Never a DID document's key as the subject's credential (VTI-KEY-021).
+    cs.refuse_a_did_documents_key(&args.did).await?;
 
     // Determine role
     let role = match args.role {

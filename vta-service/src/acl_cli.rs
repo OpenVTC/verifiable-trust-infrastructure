@@ -78,6 +78,8 @@ pub async fn run_acl_create(
         )
         .into());
     }
+    // Never a DID document's key as the subject's credential (VTI-KEY-021).
+    cs.refuse_a_did_documents_key(&did).await?;
 
     let entry = AclEntry::new(&did, role, "vta-cli (break-glass)")
         .with_label(label)
@@ -510,5 +512,117 @@ mod tests {
     #[test]
     fn an_unknown_capability_is_refused() {
         assert!(parse_capabilities(&Role::Admin, &names(&["no-such-thing"])).is_err());
+    }
+
+    /// VTI-KEY-021 holds on the break-glass surface too: `vta acl create` for
+    /// the `did:key` of a DID's verification method is refused and audited,
+    /// and nothing is written; a key minted as an admin credential is not.
+    ///
+    /// Gated on `config-seed` (the store's seed comes from the config, no OS
+    /// keyring), as the other offline-CLI tests are; the crate's own
+    /// dev-dependency turns it on.
+    #[cfg(feature = "config-seed")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vti_key_021_break_glass_refuses_a_dids_key_as_a_subject() {
+        use vta_sdk::keys::{KeyOrigin, KeyPurpose, KeyRecord, KeyStatus, KeyType};
+
+        const VM: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        const ADMIN: &str = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let dir = tempfile::TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[store]\ndata_dir = \"{}\"\n\n[secrets]\nseed = \"{}\"\n",
+                data_dir.display(),
+                hex::encode([9u8; 64])
+            ),
+        )
+        .unwrap();
+
+        let config = AppConfig::load(Some(config_path.clone())).unwrap();
+        {
+            let cs = CliStore::open(&config).await.unwrap();
+            let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+            for (key_id, public_key, purpose) in [
+                (
+                    "did:webvh:QmS:registry.example#key-0",
+                    VM,
+                    KeyPurpose::DidVerificationMethod,
+                ),
+                ("admin-key", ADMIN, KeyPurpose::AdminCredential),
+            ] {
+                let now = chrono::Utc::now();
+                let record = KeyRecord {
+                    owner: None,
+                    owner_handle: None,
+                    key_id: key_id.into(),
+                    derivation_path: "m/26'/2'/1'/0'".into(),
+                    key_type: KeyType::Ed25519,
+                    status: KeyStatus::Active,
+                    public_key: public_key.into(),
+                    label: None,
+                    context_id: None,
+                    seed_id: None,
+                    exportable: None,
+                    origin: KeyOrigin::Derived,
+                    purpose: Some(purpose),
+                    created_at: now,
+                    updated_at: now,
+                };
+                keys_ks
+                    .insert(crate::keys::store_key(key_id), &record)
+                    .await
+                    .unwrap();
+            }
+            cs.persist().await.unwrap();
+        }
+
+        let create = |did: String| {
+            run_acl_create(
+                Some(config_path.clone()),
+                did,
+                "admin".into(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let refused = format!("did:key:{VM}");
+        let err = create(refused.clone())
+            .await
+            .expect_err("a DID's key is refused");
+        assert!(err.to_string().contains("VTI-KEY-021"), "{err}");
+        create(format!("did:key:{ADMIN}"))
+            .await
+            .expect("an admin credential is allowed");
+
+        let cs = CliStore::open(&config).await.unwrap();
+        let acl_ks = cs.keyspace(crate::keyspaces::ACL).unwrap();
+        assert!(get_acl_entry(&acl_ks, &refused).await.unwrap().is_none());
+        let audit_ks = cs.keyspace(crate::keyspaces::AUDIT).unwrap();
+        // The break-glass sink is the chained one: each row is an envelope
+        // whose `event.data` carries the action and outcome.
+        let denied: Vec<serde_json::Value> = audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
+            .filter(|row| {
+                row["event"]["data"]["action"]
+                    == crate::operations::acl_subject::SUBJECT_REFUSED_ACTION
+                    && row["event"]["data"]["outcome"] == "denied"
+            })
+            .collect();
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0]["target_did_plain"], refused.as_str());
     }
 }

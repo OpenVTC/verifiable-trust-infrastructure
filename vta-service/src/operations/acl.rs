@@ -690,9 +690,11 @@ static HANDOFF_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// expiry, and by the granter's authority recorded with the marker. It takes
 /// the granter's recorded expiry. The audit row is written before the commit,
 /// and a failure to write it aborts the rollover.
+#[allow(clippy::too_many_arguments)]
 pub async fn exercise_handoff(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     successor: HandOffSuccessor,
@@ -734,6 +736,15 @@ pub async fn exercise_handoff(
             "a hand-off's successor must be a different subject".into(),
         ));
     }
+    // Never a DID document's key as the successor's credential (VTI-KEY-021).
+    super::acl_subject::refuse_a_did_documents_key(
+        keys_ks,
+        audit,
+        &auth.did,
+        &successor.did,
+        channel,
+    )
+    .await?;
 
     // The granter, as it stood when it set the marker.
     let granter = AuthClaims {
@@ -1045,6 +1056,7 @@ pub struct CreateAclParams {
 pub async fn create_acl(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     params: CreateAclParams,
@@ -1105,6 +1117,9 @@ pub async fn create_acl(
             "ACL entry already exists for DID: {did}"
         )));
     }
+    // An entry's subject is a credential of its own, never a DID document's
+    // key the VTA holds (VTI-KEY-021). Audited when refused.
+    super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, did, channel).await?;
 
     let entry = AclEntry::new(did, role, auth.did.clone())
         .with_label(label)
@@ -1798,6 +1813,7 @@ pub async fn delete_acl(
 pub async fn swap_acl(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     presentation: &str,
     did_resolver: &DIDCacheClient,
@@ -1807,6 +1823,7 @@ pub async fn swap_acl(
     swap_acl_to(
         acl_ks,
         audit,
+        keys_ks,
         auth,
         presentation,
         None,
@@ -1826,6 +1843,7 @@ pub async fn swap_acl(
 pub async fn swap_acl_to(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     presentation: &str,
     expected_subject: Option<&str>,
@@ -1864,6 +1882,11 @@ pub async fn swap_acl_to(
             "new DID equals current DID; nothing to swap".into(),
         ));
     }
+    // The rotated-to key is a credential of its own, never a DID document's
+    // key the VTA holds (VTI-KEY-021), even though the caller proved it holds
+    // it — an exported verification method proves just as well.
+    super::acl_subject::refuse_a_did_documents_key(keys_ks, audit, &auth.did, &new_did, channel)
+        .await?;
 
     // The caller's own entry is what gets moved — and only while it is live.
     // An expired entry confers nothing (VTI-ACL-004), so it has nothing to
@@ -2125,6 +2148,12 @@ mod tests {
             vta_audit::shared_keyspace_sink(store.keyspace(crate::keyspaces::AUDIT).unwrap());
         let contexts_ks = store.keyspace(crate::keyspaces::CONTEXTS).unwrap();
         (store, acl_ks, audit, contexts_ks, dir)
+    }
+
+    /// The store's key records, for the VTI-KEY-021 subject check every
+    /// entry-writing operation runs.
+    fn keys_ks_of(store: &Store) -> KeyspaceHandle {
+        store.keyspace(crate::keyspaces::KEYS).unwrap()
     }
 
     /// Seed `ContextRecord`s for the given ids so `require_contexts_exist`
@@ -2618,6 +2647,7 @@ mod tests {
         let body = crate::operations::acl_v0_3::grant(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
@@ -2671,6 +2701,7 @@ mod tests {
         let err = crate::operations::acl_v0_3::grant(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
@@ -2719,6 +2750,7 @@ mod tests {
         let err = crate::operations::acl_v0_3::grant(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
@@ -3388,6 +3420,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &caller,
             CreateAclParams {
@@ -3421,6 +3454,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &seeded(&acl_ks, ctx_admin("did:key:zScoped", &["ctx-work"])).await,
             CreateAclParams {
@@ -3451,6 +3485,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &seeded(&acl_ks, super_admin("did:key:zSuper")).await,
             CreateAclParams {
@@ -3542,6 +3577,7 @@ mod tests {
         let body = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &caller,
             CreateAclParams {
@@ -3572,6 +3608,7 @@ mod tests {
         let body = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &caller,
             CreateAclParams {
@@ -3604,6 +3641,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &caller,
             CreateAclParams {
@@ -3632,6 +3670,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &caller,
             CreateAclParams {
@@ -3996,9 +4035,17 @@ mod tests {
         ];
         for (what, p) in refusals {
             let did = p.did.clone();
-            let err = create_acl(&acl_ks, &audit, &contexts_ks, &bridge, p, "test")
-                .await
-                .expect_err(what);
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks_of(&_store),
+                &contexts_ks,
+                &bridge,
+                p,
+                "test",
+            )
+            .await
+            .expect_err(what);
             assert!(
                 matches!(err, AppError::Forbidden(_)),
                 "{what}: expected Forbidden, got {err:?}"
@@ -4009,6 +4056,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &bridge,
             CreateAclParams {
@@ -4156,6 +4204,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &initiator,
             approver("did:key:zApprover1"),
@@ -4177,6 +4226,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &initiator,
             approver("did:key:zApprover2"),
@@ -4196,6 +4246,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &ghost,
             CreateAclParams {
@@ -4222,6 +4273,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &cli,
             CreateAclParams {
@@ -4254,6 +4306,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &impostor,
             CreateAclParams {
@@ -4304,9 +4357,18 @@ mod tests {
             .await
             .unwrap();
 
-        swap_acl(&acl_ks, &audit, &auth, &pres, &resolver, vta_did, "test")
-            .await
-            .expect("rotation");
+        swap_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks_of(&_store),
+            &auth,
+            &pres,
+            &resolver,
+            vta_did,
+            "test",
+        )
+        .await
+        .expect("rotation");
 
         assert!(get_acl_entry(&acl_ks, &old_did).await.unwrap().is_none());
         let moved = get_acl_entry(&acl_ks, &new_did).await.unwrap().unwrap();
@@ -4331,6 +4393,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn vti_b173_concurrent_creates_of_one_did_land_once() {
         let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
         seed_contexts(&contexts_ks, &["ctx-a"]).await;
         let granter = seeded(&acl_ks, super_admin("did:key:zGranterB173")).await;
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
@@ -4343,11 +4406,13 @@ mod tests {
                     granter.clone(),
                     barrier.clone(),
                 );
+                let keys_ks = keys_ks.clone();
                 tokio::spawn(async move {
                     barrier.wait().await;
                     create_acl(
                         &acl_ks,
                         &audit,
+                        &keys_ks,
                         &contexts_ks,
                         &granter,
                         CreateAclParams {
@@ -4419,6 +4484,7 @@ mod tests {
         let err = swap_acl_to(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &auth,
             &pres,
             Some("did:key:zSomebodyElse"),
@@ -4445,6 +4511,7 @@ mod tests {
     async fn vti_b098_concurrent_rotations_of_one_entry_move_it_once() {
         use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
         let (_store, acl_ks, audit, _contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
         let (old_did, _) = crate::test_support::did_for_seed(0xD3);
         store_acl_entry(
             &acl_ks,
@@ -4474,9 +4541,13 @@ mod tests {
                     pres.clone(),
                     barrier.clone(),
                 );
+                let keys_ks = keys_ks.clone();
                 tokio::spawn(async move {
                     barrier.wait().await;
-                    swap_acl(&acl_ks, &audit, &auth, &pres, &resolver, vta_did, "test").await
+                    swap_acl(
+                        &acl_ks, &audit, &keys_ks, &auth, &pres, &resolver, vta_did, "test",
+                    )
+                    .await
                 })
             })
             .collect();
@@ -4536,12 +4607,14 @@ mod tests {
     async fn marked_ephemeral(
         acl_ks: &KeyspaceHandle,
         audit: &vta_audit::SharedAuditSink,
+        keys_ks: &KeyspaceHandle,
         contexts_ks: &KeyspaceHandle,
     ) -> AuthClaims {
         let granter = seeded(acl_ks, super_admin(GRANTER)).await;
         create_acl(
             acl_ks,
             audit,
+            keys_ks,
             contexts_ks,
             &granter,
             CreateAclParams {
@@ -4566,7 +4639,7 @@ mod tests {
     async fn vti_acl_055_a_hand_off_succeeds_once() {
         let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
         let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
         assert_eq!(
             marked.handoff.as_ref().map(|h| h.granted_by.as_str()),
@@ -4576,6 +4649,7 @@ mod tests {
         let out = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&store),
             &contexts_ks,
             &eph,
             successor("did:key:zSuccessor1", &["ctx-h"]),
@@ -4612,6 +4686,7 @@ mod tests {
         let err = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&store),
             &contexts_ks,
             &eph,
             successor("did:key:zSuccessor2", &["ctx-h"]),
@@ -4636,7 +4711,7 @@ mod tests {
     async fn vti_acl_055_a_hand_off_from_a_capped_or_room_scoped_entry_is_refused() {
         let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
         let unscoped = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
         for (what, marked) in [
             (
@@ -4660,6 +4735,7 @@ mod tests {
             let err = exercise_handoff(
                 &acl_ks,
                 &audit,
+                &keys_ks_of(&_store),
                 &contexts_ks,
                 &eph,
                 successor("did:key:zWider", &["ctx-h"]),
@@ -4692,6 +4768,7 @@ mod tests {
             let err = create_acl(
                 &acl_ks,
                 &audit,
+                &keys_ks_of(&_store),
                 &contexts_ks,
                 &admin,
                 CreateAclParams {
@@ -4718,6 +4795,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &admin,
             CreateAclParams {
@@ -4759,7 +4837,7 @@ mod tests {
     async fn vti_acl_055_a_hand_off_after_expiry_is_refused() {
         let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
         let mut marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
         marked.expires_at = Some(now_epoch() - 1);
         store_acl_entry(&acl_ks, &marked).await.unwrap();
@@ -4767,6 +4845,7 @@ mod tests {
         let err = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &eph,
             successor("did:key:zLate", &["ctx-h"]),
@@ -4806,6 +4885,7 @@ mod tests {
         create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &granter,
             CreateAclParams {
@@ -4827,6 +4907,7 @@ mod tests {
         let err = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &eph,
             successor("did:key:zWide", &["ctx-h"]),
@@ -4846,6 +4927,7 @@ mod tests {
         let err = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &eph_wide,
             HandOffSuccessor {
@@ -4872,6 +4954,7 @@ mod tests {
         let out = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &eph_wide,
             HandOffSuccessor {
@@ -4892,12 +4975,13 @@ mod tests {
     async fn vti_acl_054_the_holder_cannot_set_the_marker() {
         let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks_of(&_store), &contexts_ks).await;
 
         // The marked holder re-setting it on a second DID it controls.
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &eph,
             CreateAclParams {
@@ -4919,6 +5003,7 @@ mod tests {
         let err = create_acl(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &granter,
             CreateAclParams {
@@ -4962,13 +5047,15 @@ mod tests {
     #[tokio::test]
     async fn vti_acl_056_a_concurrent_double_hand_off_yields_one_success() {
         let (_store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        let keys_ks = keys_ks_of(&_store);
         seed_contexts(&contexts_ks, &["ctx-h"]).await;
-        let eph = marked_ephemeral(&acl_ks, &audit, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
 
         let (a, b) = tokio::join!(
             exercise_handoff(
                 &acl_ks,
                 &audit,
+                &keys_ks,
                 &contexts_ks,
                 &eph,
                 successor("did:key:zRaceA", &["ctx-h"]),
@@ -4978,6 +5065,7 @@ mod tests {
             exercise_handoff(
                 &acl_ks,
                 &audit,
+                &keys_ks,
                 &contexts_ks,
                 &eph,
                 successor("did:key:zRaceB", &["ctx-h"]),
@@ -5013,6 +5101,7 @@ mod tests {
         let err = exercise_handoff(
             &acl_ks,
             &audit,
+            &keys_ks_of(&_store),
             &contexts_ks,
             &ctx_admin(EPHEMERAL, &["ctx-h"]),
             successor("did:key:zUnmarked", &["ctx-h"]),
@@ -5226,5 +5315,162 @@ mod tests {
             .expect_err("a revoked caller's delete must not land");
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
         assert!(get_acl_entry(&acl_ks, target).await.unwrap().is_some());
+    }
+
+    /// Hold a key record for `public_key` with `purpose`, as minting it would.
+    async fn hold_key(
+        keys_ks: &KeyspaceHandle,
+        key_id: &str,
+        public_key: &str,
+        purpose: vta_sdk::keys::KeyPurpose,
+    ) {
+        let now = chrono::Utc::now();
+        let record = crate::keys::KeyRecord {
+            owner: None,
+            owner_handle: None,
+            key_id: key_id.into(),
+            derivation_path: "m/26'/2'/1'/0'".into(),
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            status: vta_sdk::keys::KeyStatus::Active,
+            public_key: public_key.into(),
+            label: None,
+            context_id: Some("ctx-h".into()),
+            seed_id: None,
+            exportable: None,
+            origin: vta_sdk::keys::KeyOrigin::Derived,
+            purpose: Some(purpose),
+            created_at: now,
+            updated_at: now,
+        };
+        keys_ks
+            .insert(crate::keys::store_key(key_id), &record)
+            .await
+            .unwrap();
+    }
+
+    const VM_KEY: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    /// VTI-KEY-021 at `acl/grant` (#3198): an entry for the `did:key` of a
+    /// DID's verification method is refused before anything is written,
+    /// whatever role it asks for, with an audited refusal; the same request for
+    /// a key minted as an admin credential is granted.
+    #[tokio::test]
+    async fn vti_key_021_create_refuses_a_dids_verification_method_as_subject() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let keys_ks = keys_ks_of(&store);
+        hold_key(
+            &keys_ks,
+            "did:webvh:QmS:registry.example#key-0",
+            VM_KEY,
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+        )
+        .await;
+        let admin_mb = "z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        let admin_did = format!("did:key:{admin_mb}#{admin_mb}");
+        hold_key(
+            &keys_ks,
+            &admin_did,
+            admin_mb,
+            vta_sdk::keys::KeyPurpose::AdminCredential,
+        )
+        .await;
+        let granter = seeded(&acl_ks, super_admin("did:key:zRoot021")).await;
+
+        let subject = format!("did:key:{VM_KEY}");
+        for role in [Role::Admin, Role::Reader] {
+            let err = create_acl(
+                &acl_ks,
+                &audit,
+                &keys_ks,
+                &contexts_ks,
+                &granter,
+                CreateAclParams {
+                    did: subject.clone(),
+                    role,
+                    allowed_contexts: vec!["ctx-h".into()],
+                    ..Default::default()
+                },
+                "test",
+            )
+            .await
+            .expect_err("a DID's key is never a subject");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains("VTI-KEY-021")),
+                "{err:?}"
+            );
+        }
+        assert!(get_acl_entry(&acl_ks, &subject).await.unwrap().is_none());
+        let rows = store
+            .keyspace(crate::keyspaces::AUDIT)
+            .unwrap()
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap();
+        let denied = rows
+            .iter()
+            .filter_map(|(_, v)| {
+                serde_json::from_slice::<vta_sdk::protocols::audit_management::list::AuditLogEntry>(
+                    v,
+                )
+                .ok()
+            })
+            .filter(|r| {
+                r.action == crate::operations::acl_subject::SUBJECT_REFUSED_ACTION
+                    && r.outcome == "denied"
+                    && r.resource.as_deref() == Some(subject.as_str())
+            })
+            .count();
+        assert_eq!(denied, 2, "each refusal is audited");
+
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &granter,
+            CreateAclParams {
+                did: admin_did.clone(),
+                role: Role::Admin,
+                allowed_contexts: vec!["ctx-h".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect("a did:key minted as an admin credential is granted");
+    }
+
+    /// VTI-KEY-021 at the hand-off rollover: the successor cannot be a DID's
+    /// key either, and the marked entry is left as it was.
+    #[tokio::test]
+    async fn vti_key_021_a_hand_off_successor_is_never_a_dids_key() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let keys_ks = keys_ks_of(&store);
+        hold_key(
+            &keys_ks,
+            "did:webvh:QmS:registry.example#pre-rotation-0",
+            VM_KEY,
+            vta_sdk::keys::KeyPurpose::DidUpdate,
+        )
+        .await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+        let subject = format!("did:key:{VM_KEY}");
+        let err = exercise_handoff(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &eph,
+            successor(&subject, &["ctx-h"]),
+            "test",
+            None,
+        )
+        .await
+        .expect_err("a DID's update key is never a successor");
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        assert!(get_acl_entry(&acl_ks, &subject).await.unwrap().is_none());
+        assert!(get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().is_some());
     }
 }
