@@ -967,6 +967,13 @@ interleaved because D4 pulls them forward.
     (`vtc-host`), so "before any post-quantum key is minted" no longer holds.
 8. Key-roles plan, level-2 subset (key-roles-implementation.md), with the
    post-quantum sibling in each role from its first template (§6.1).
+   *Built:* the built-in key-role templates (`vtc-`, `vtn-`, `vta-key-roles`)
+   bind an ML-DSA-44 `attestation` key beside the Ed25519 one (VTI-KEY-223),
+   minted, published, held and gated like its sibling. "Each role" is
+   `attestation` only, by the specification: `messaging` is X25519 only until a
+   key-roles change admits a KEM key (the X-Wing method of §5.3 is not a role
+   key), `update` is what did:webvh accepts (Ed25519), and `operational` has no
+   SHOULD and no post-quantum proof VTI makes with it yet.
 9. Raise the VTA's own identity to level 2 with post-quantum keys; sign with
    both (§6.5); then the templates for VTCs and integrations.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).

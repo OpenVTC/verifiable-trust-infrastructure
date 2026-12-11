@@ -539,3 +539,124 @@ async fn create_1_2_an_unsupported_method_parameter_is_refused() {
     let (_, b) = h.send(p).await;
     assert_eq!(code(&b), "vta/dids:methodParameterUnsupported", "{b}");
 }
+
+/// VTI-KEY-223, CONVENTIONS §2.2 and §14 item 2: a built-in key-role template
+/// binds an ML-DSA-44 `attestation` key beside the Ed25519 one. Both are
+/// minted, published under `assertionMethod` and `keyRoles.attestation`, held
+/// as attestation keys (never exportable, a DID's verification method) and
+/// gated alike. The Ed25519 key stays first, because a node signs
+/// sealed-transfer assertions and its classical proofs with
+/// `keyRoles.attestation[0]` (`vta_sdk::node_keys`).
+#[tokio::test]
+async fn vti_key_223_a_builtin_template_binds_an_ml_dsa_44_attestation_key_beside_ed25519() {
+    use vta_key_roles::key_use::KeyUse;
+
+    let h = H::new(105).await;
+    let id = h.approved_preview().await;
+    let (status, b) = h.apply(&id).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    conforms(r);
+    let did = r["did"].as_str().unwrap();
+
+    // Minted and active: one attestation key of each algorithm, each with its
+    // verification method and attestation's custody.
+    let attestation: Vec<&Value> = r["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["role"] == "attestation")
+        .collect();
+    let types: Vec<&str> = attestation
+        .iter()
+        .map(|k| k["keyType"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["ed25519", "mldsa44"], "{r}");
+    for k in &attestation {
+        assert_eq!(k["state"], "active", "{k}");
+        assert_eq!(k["relationships"], json!(["assertionMethod"]), "{k}");
+        assert_eq!(k["custody"]["neverExportable"], true, "{k}");
+    }
+    let vm = |k: &Value| k["verificationMethod"].as_str().unwrap().to_string();
+    let (classical, pq) = (vm(attestation[0]), vm(attestation[1]));
+
+    // Published: the log's document lists both, Ed25519 first, and a node
+    // reading its own keys signs with the Ed25519 one.
+    let log = r["publication"]["artifacts"][0]["content"]
+        .as_str()
+        .unwrap();
+    let entry: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let doc = &entry["state"];
+    let fragment = |id: &str| format!("#{}", id.rsplit_once('#').unwrap().1);
+    let listed = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap_or_else(|| panic!("not a list: {v}"))
+            .iter()
+            .map(|e| fragment(e.as_str().unwrap()))
+            .collect()
+    };
+    let expected = vec![fragment(&classical), fragment(&pq)];
+    assert_eq!(listed(&doc["keyRoles"]["attestation"]), expected, "{doc}");
+    assert_eq!(listed(&doc["assertionMethod"]), expected, "{doc}");
+    let ids = vta_sdk::node_keys::NodeKeyIds::from_document(did, doc).unwrap();
+    assert_eq!(ids.signing, classical);
+    let method = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| fragment(m["id"].as_str().unwrap()) == fragment(&pq))
+        .unwrap_or_else(|| panic!("no method {pq}: {doc}"));
+    let (_, bytes) = multibase::decode(method["publicKeyMultibase"].as_str().unwrap()).unwrap();
+    assert!(
+        bytes.starts_with(vta_sdk::keys::KeyType::MlDsa44.multicodec_public()),
+        "an ML-DSA-44 Multikey"
+    );
+    // VTI-KEY-150: the fragment is derived from the key, and short enough for
+    // a DID URL (the key's own multibase is about 1 770 characters).
+    assert!(fragment(&pq).len() <= 65, "{pq}");
+
+    // Held as attestation keys, both alike.
+    for id in [&classical, &pq] {
+        let record: crate::keys::KeyRecord = h
+            .state
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no key record for {id}"));
+        assert_eq!(record.exportable, Some(false), "{id}");
+        assert_eq!(
+            record.purpose,
+            Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
+            "{id}"
+        );
+        let bound = crate::operations::dids::role_keys::binding(&h.state.keys_ks, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (bound.did.as_str(), bound.role.as_str()),
+            (did, "attestation")
+        );
+
+        // Gated alike (VTI-VTA-009): neither signs through a general door.
+        let refused = crate::operations::key_custody::require_key_use(
+            &h.state.keys_ks,
+            &h.state.audit_sink,
+            "did:key:z6MkGateCaller",
+            id,
+            KeyUse::GeneralSigning,
+            "test",
+        )
+        .await;
+        assert!(refused.is_err(), "{id} signed through a general door");
+    }
+    let pq_record: crate::keys::KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&pq))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pq_record.key_type, vta_sdk::keys::KeyType::MlDsa44);
+}

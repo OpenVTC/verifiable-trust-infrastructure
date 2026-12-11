@@ -525,6 +525,20 @@ Only `vta/did-templates/*/3.2` stores or returns one; 3.1 callers never see it.
 Built-ins: `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` and
 `persona-key-roles` (`vta_sdk::did_templates::KEY_ROLE_BUILTIN_NAMES`).
 
+Each built-in with an `attestation` role (all but `persona-key-roles`) lists
+`ed25519` then `mldsa44` for it, so the identity publishes an ML-DSA-44
+attestation key beside the Ed25519 one from its first version (VTI-KEY-223):
+its attestation artefacts carry a proof set of `eddsa-jcs-2022` and
+`mldsa44-jcs-2024`. ML-DSA-44 because its Data Integrity cryptosuites are the
+ones defined; ML-DSA-65 is added beside it once VTI accepts `mldsa65-jcs-2024`,
+and ML-DSA-87 has no cryptosuite at all. The Ed25519 key is listed first
+because a node signs with `keyRoles.attestation[0]` (`vta_sdk::node_keys`). No
+other role gains a post-quantum key: `messaging` keys are X25519 only and the
+`update` key is what the method accepts (did:webvh: Ed25519). An ML-DSA key's
+verification-method fragment is the SHA2-256 multihash of the key rather than
+its ~1 770-character multibase, which would make an unusable DID URL; it is
+still derived from the key alone (VTI-KEY-150).
+
 ## Tips
 
 - Prefer **one template per concern**. If you need "mediator with TLS" and

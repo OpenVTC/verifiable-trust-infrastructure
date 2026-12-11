@@ -2,7 +2,7 @@
   "schemaVersion": 3,
   "name": "vta-key-roles",
   "kind": "vta",
-  "description": "Verifiable Trust Agent (VTA) durable identity with separated key roles: an Ed25519 attestation key (assertionMethod: the VTA's own attestation artefacts, through its signing service only), an Ed25519 operational key (authentication: the VTA's own traffic), an X25519 messaging key (keyAgreement) and an Ed25519 update key (the did:webvh log's updateKeys, with a committed successor). A key-role template (schemaVersion 3; vta/dids/_shared/0.1 CONVENTIONS §4): its document carries no key member, and the VTA renders every key from the keyRoles layout and the role registry when vta/dids/create creates the identity, at key assurance level 2 or 3. Messaging transports: supply SERVICE_TSP and/or SERVICE_DIDCOMM (built by vta_sdk::did_templates::tsp_service / didcomm_service) to advertise them, and omit either to prune it; both name the same mediator DID. URL (no trailing slash) is the VTA's public REST base, advertised as VTARest.",
+  "description": "Verifiable Trust Agent (VTA) durable identity with separated key roles: Ed25519 and ML-DSA-44 attestation keys (assertionMethod: the VTA's own attestation artefacts, through its signing service only, as a proof set), an Ed25519 operational key (authentication: the VTA's own traffic), an X25519 messaging key (keyAgreement) and an Ed25519 update key (the did:webvh log's updateKeys, with a committed successor). A key-role template (schemaVersion 3; vta/dids/_shared/0.1 CONVENTIONS §4): its document carries no key member, and the VTA renders every key from the keyRoles layout and the role registry when vta/dids/create creates the identity, at key assurance level 2 or 3. Messaging transports: supply SERVICE_TSP and/or SERVICE_DIDCOMM (built by vta_sdk::did_templates::tsp_service / didcomm_service) to advertise them, and omit either to prune it; both name the same mediator DID. URL (no trailing slash) is the VTA's public REST base, advertised as VTARest.",
   "methods": [
     "webvh",
     "scid:vh"
@@ -18,7 +18,8 @@
     {
       "role": "attestation",
       "algorithms": [
-        "ed25519"
+        "ed25519",
+        "mldsa44"
       ]
     },
     {
