@@ -874,14 +874,15 @@ async fn conventions_5_5_keys_revoke_refuses_a_key_bound_to_an_identity() {
 }
 
 /// VTI-KEY-021: a key published in a role of an identity keeps its DID URL —
-/// `keys/rename` refuses it by the purpose activation recorded, so its custodian
-/// record, keyed by that id, is never orphaned.
+/// `keys/rename` refuses it, as `keys:invalidArgument` (`keys/rename/0.2`
+/// item 3a), by the purpose activation recorded, so its custodian record, keyed
+/// by that id, is never orphaned.
 #[tokio::test]
 async fn vti_key_021_keys_rename_refuses_a_key_bound_to_an_identity() {
     let h = H::new().await;
     let (_pending, ids) = published(&h).await;
     for id in &ids {
-        let err = crate::operations::keys::rename_key(
+        let err = crate::operations::keys::rename_key_typed(
             &h.keys_ks,
             &h.audit,
             &super_admin(),
@@ -892,7 +893,8 @@ async fn vti_key_021_keys_rename_refuses_a_key_bound_to_an_identity() {
         .await
         .unwrap_err();
         assert!(
-            matches!(&err, crate::error::AppError::Validation(m) if m.contains(id.as_str())),
+            matches!(&err, crate::operations::keys::KeyRenameError::InvalidArgument(m)
+                if m.contains(id.as_str())),
             "{id}: {err:?}"
         );
         assert!(
