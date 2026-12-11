@@ -46,9 +46,8 @@ const SERVICE_ID_FRAGMENT: &str = "#sign-in-portal";
 /// Path of the console login page off the public URL's origin.
 const LOGIN_PATH: &str = "/login";
 
-/// Template variable carrying the whole `TrustTaskHTTPS` entry, for the
-/// templates that do not write it out literally (`did-host-didcomm`,
-/// `did-host-tsp`).
+/// Template variable carrying the whole `TrustTaskHTTPS` entry, declared by
+/// every `did-host-*` built-in.
 ///
 /// Declared and derived exactly like [`SIGN_IN_PORTAL_SERVICE_VAR`]: a `null`
 /// default, a bare array member, and — when the caller does not supply it —

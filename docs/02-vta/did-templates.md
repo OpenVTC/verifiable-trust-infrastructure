@@ -221,8 +221,8 @@ Signing in to a DID-hosting console with a wallet uses a sign-in trigger link
 node's DID and needs two entries in its document:
 
 - `TrustTaskHTTPS` — the base it POSTs `<base>/trust-tasks` to. The
-  `did-host-http*` templates publish `{URL}/api`; `did-host-didcomm` and
-  `did-host-tsp` publish `<origin of URL>/api` (below).
+  `did-host-*` templates publish `<origin of URL>/api`: the control plane
+  serves its API at the origin root, whatever path `URL` carries.
 - `SignInPortal` — the page the sign-in link is activated from. The wallet
   compares the **origin** of this endpoint with the page's origin and refuses
   a mismatch, or a document without the entry. The user sees "This code can't
@@ -248,13 +248,15 @@ member. It is emitted only for an `https` `URL`; a plain-`http` development
 node gets no entry. A caller can supply `SERVICE_SIGN_IN_PORTAL` itself (for a
 console on another origin), or supply `null` to leave the entry out.
 
-`did-host-didcomm` and `did-host-tsp` advertise no hosting endpoint, so they
-write no literal `{URL}/api` entry. They declare both entries as variables
-instead — `SERVICE_TRUST_TASKS` and `SERVICE_SIGN_IN_PORTAL`, each with a
-`null` default — and the renderer derives them from `URL` when the caller
-supplies one: `TrustTaskHTTPS` at `<origin of URL>/api` (https, or plain http
-to a loopback host for a development node) and `SignInPortal` at
-`<origin of URL>/login` (https only), appended after the transports. A
+`TrustTaskHTTPS` is derived the same way: every `did-host-*` template declares
+`SERVICE_TRUST_TASKS` with a `null` default, and the renderer fills it with
+`<origin of URL>/api` for an https `URL` (or plain http to a loopback host, for
+a development node). A node minted at a path (`https://host/dids`) gets
+`https://host/api`, where its control plane is. Supply `null` to leave it out.
+
+`did-host-didcomm` and `did-host-tsp` advertise no hosting endpoint. They
+declare both variables too, and the renderer derives them when the caller
+supplies `URL`; there they come after the transports. A
 DID-hosting node minting its own DID always supplies its public URL (DID
 hosting's `build_webvh_provision_ask`), so its DID gets both. A witness or
 watcher minted against a hosting server with `WEBVH_SERVER` and no `URL` gets
@@ -266,7 +268,7 @@ exactly the entries DID hosting's own readiness check expects:
 
 | Template | `TrustTaskHTTPS` | `SignInPortal` |
 |---|---|---|
-| `did-host-http`, `did-host-http-tsp`, `did-host-http-didcomm` | `{URL}/api` (literal) | `<origin of URL>/login` |
+| `did-host-http`, `did-host-http-tsp`, `did-host-http-didcomm` | `<origin of URL>/api` | `<origin of URL>/login` |
 | `did-host-didcomm`, `did-host-tsp` | `<origin of URL>/api`, when `URL` is given | `<origin of URL>/login`, when `URL` is https |
 
 The other templates — `didcomm-mediator`, `ai-agent`, `dtg-witness` and the
@@ -442,7 +444,7 @@ template without explicit scope is **context → global → builtin**:
     a mediator. Use for nodes that publish DID logs over HTTP and accept
     DIDComm (admin RPC, witness coordination, control-plane traffic).
     Like every `did-host-http*` template it also advertises `TrustTaskHTTPS`
-    at `{URL}/api` and `SignInPortal` at `<origin of URL>/login` (see
+    at `<origin of URL>/api` and `SignInPortal` at `<origin of URL>/login` (see
     [Wallet sign-in on a DID-hosting node](#wallet-sign-in-on-a-did-hosting-node-signinportal)).
   - `did-host-http` — node whose DID exposes a `WebVHHosting` service and
     **no** DIDComm. Use for nodes whose only role is hosting DID logs. If

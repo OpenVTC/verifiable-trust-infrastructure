@@ -1040,16 +1040,23 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_entry_is_kept_and_only_the_other_is_added() {
         let fx = Fx::new().await;
-        // `did-host-http` publishes `TrustTaskHTTPS` at `{URL}/api`: with a
-        // path in `URL` that is not `<origin>/api`, which sign-in needs.
-        // The portal is left out, as a node minted before the template
-        // carried it.
+        // A node published with a `TrustTaskHTTPS` that is not
+        // `<origin>/api` (a by-hand edit, or a template from before the base
+        // moved to the origin) and no portal.
         let url = "https://node.example.com/dids";
         let record = fx
             .mint_with(
                 "did-host-http",
                 url,
-                &[("URL", json!(url)), ("SERVICE_SIGN_IN_PORTAL", Value::Null)],
+                &[
+                    ("URL", json!(url)),
+                    (
+                        "SERVICE_TRUST_TASKS",
+                        json!({ "id": "{DID}#trust-tasks", "type": "TrustTaskHTTPS",
+                                "serviceEndpoint": "https://node.example.com/dids/api" }),
+                    ),
+                    ("SERVICE_SIGN_IN_PORTAL", Value::Null),
+                ],
             )
             .await;
         let before = fx.document(&record.did).await;

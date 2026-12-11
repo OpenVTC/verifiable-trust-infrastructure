@@ -73,9 +73,9 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
     // publishes for itself — so the callers that only ever set `URL`
     // (`build_webvh_provision_ask`) mint a DID wallets can sign in to. Only for
     // an https `URL`; otherwise the declared `null` default prunes the entry.
-    // `SERVICE_TRUST_TASKS` (`did-host-didcomm`, `did-host-tsp`, which write no
-    // literal `{URL}/api` entry) is derived the same way, as `<origin>/api`,
-    // for an https or loopback-http `URL`. A caller-supplied value, `null`
+    // `SERVICE_TRUST_TASKS` (every `did-host-*` built-in) is derived the same
+    // way, as `<origin>/api` — the control plane's API is at the origin root
+    // whatever path `URL` carries — for an https or loopback-http `URL`. A caller-supplied value, `null`
     // included, always wins.
     let did = effective
         .get("DID")

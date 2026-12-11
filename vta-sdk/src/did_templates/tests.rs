@@ -1560,8 +1560,8 @@ fn a_caller_may_omit_or_override_the_sign_in_portal() {
     assert_eq!(sign_in_portal_entries(&doc), vec![&custom]);
 }
 
-/// The built-ins for a node with no hosting endpoint: they write no literal
-/// `{URL}/api` entry, so both wallet sign-in entries are derived from `URL`.
+/// The built-ins for a node with no hosting endpoint: both wallet sign-in
+/// entries come from `URL`, and only when one is supplied.
 const DID_HOST_MESSAGING_TEMPLATES: [&str; 2] = ["did-host-didcomm", "did-host-tsp"];
 
 fn services_of_type<'a>(doc: &'a Value, ty: &str) -> Vec<&'a Value> {
@@ -1626,6 +1626,36 @@ fn every_did_host_template_advertises_wallet_sign_in_for_an_https_url() {
             })],
             "`{name}`: {doc}"
         );
+    }
+}
+
+/// A node minted at a path serves its control plane at the origin root, so
+/// the Trust-Task base is `<origin>/api`, never `<URL>/api` — what DID
+/// hosting's readiness check expects, so the DID is right at mint time.
+#[test]
+fn every_did_host_template_puts_the_trust_task_base_on_the_url_origin() {
+    for name in BUILTIN_NAMES.iter().filter(|n| n.starts_with("did-host-")) {
+        let mut vars = did_host_http_tsp_fixture_vars();
+        vars.insert_string("URL", "https://host.example.com:8443/dids/node");
+        let doc = load_embedded(name).unwrap().render(&vars).unwrap();
+        let tt = services_of_type(&doc, "TrustTaskHTTPS");
+        assert_eq!(tt.len(), 1, "`{name}`: {doc}");
+        assert_eq!(
+            tt[0]["serviceEndpoint"], "https://host.example.com:8443/api",
+            "`{name}`"
+        );
+        assert_eq!(
+            sign_in_portal_entries(&doc)[0]["serviceEndpoint"],
+            "https://host.example.com:8443/login",
+            "`{name}`"
+        );
+        // WebVHHosting, where present, keeps the full URL.
+        for hosting in services_of_type(&doc, "WebVHHosting") {
+            assert_eq!(
+                hosting["serviceEndpoint"]["uri"],
+                "https://host.example.com:8443/dids/node"
+            );
+        }
     }
 }
 
