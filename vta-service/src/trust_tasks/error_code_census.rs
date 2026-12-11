@@ -141,8 +141,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::external::credentials::issue::v0_4::error_codes::PROVIDER_REFUSED,
         s::external::credentials::issue::v0_4::error_codes::PROVIDER_SETUP_REQUIRED,
         s::external::credentials::issue::v0_4::error_codes::PROVIDER_UNAVAILABLE,
-        s::keys::export_secret::v0_1::error_codes::NEVER_EXPORTABLE,
-        s::keys::export_secret::v0_1::error_codes::NOT_EXPORTABLE,
         s::keys::revoke::v0_1::error_codes::BOUND_TO_IDENTIFIER,
         s::keys::set_exportability::v0_1::error_codes::NOT_PERMITTED_FOR_THIS_KEY,
         s::keys::sign_csr::v0_1::error_codes::FAILED_PRECONDITION,
@@ -426,6 +424,13 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // Witnessed when level 3 (step 8) and witness policy land.
         s::vta::dids::create::v1_2::error_codes::RECOVERY_COMMITMENT_REQUIRED,
         s::vta::dids::create::v1_2::error_codes::WITNESS_REQUIRED,
+        // vta/dids/update/1.2 (key-roles step 8b) serves did:webvh only, whose
+        // document is the controller's to write: no method this VTA updates a
+        // key-role identity under has a document it cannot write. Witnessed
+        // when a profile without a writable document (did:webs) is served.
+        // Offset by `keys/export-secret`'s two codes, witnessed in the same
+        // change, so the ceiling still falls.
+        s::vta::dids::update::v1_2::error_codes::DOCUMENT_NOT_WRITABLE,
         // BASELINE-END
     ]
 }
@@ -433,7 +438,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// The ceiling [`unwitnessed`]'s length may never exceed — a ratchet, not a
 /// count. Only *growing* the baseline past it needs an edit, which always
 /// wants a human decision.
-const UNWITNESSED_CEILING: usize = 352;
+const UNWITNESSED_CEILING: usize = 351;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

@@ -604,6 +604,57 @@ fn read_host_head(chain: &[&str], host_head: Option<&str>, expected: &str) -> Ho
     }
 }
 
+/// Refuse, audited, to write a key-role identity's log on the single-key
+/// path (see step 2a of [`run_update`]).
+///
+/// Fails closed: an unreadable log, or a head whose document cannot be read,
+/// is refused too, since this path cannot show the identity is single-key.
+pub(super) async fn refuse_key_role_identity(
+    webvh_ks: &crate::store::KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    record: &vta_sdk::webvh::WebvhDidRecord,
+    channel: &str,
+) -> Result<(), UpdateDidWebvhError> {
+    let log = webvh_store::get_did_log(webvh_ks, &record.did)
+        .await
+        .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_did_log: {e}")))?;
+    let head = log.as_deref().and_then(|log| {
+        let last = log.lines().rev().find(|l| !l.trim().is_empty())?;
+        let entry: serde_json::Value = serde_json::from_str(last).ok()?;
+        entry.get("state").cloned()
+    });
+    if head
+        .as_ref()
+        .is_some_and(vta_key_roles::is_single_key_identity)
+    {
+        return Ok(());
+    }
+    tracing::warn!(
+        security_alert = true,
+        did = %record.did,
+        caller = %auth.did,
+        channel,
+        "refused a single-key update of a key-role identity"
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit,
+        "did.update",
+        &auth.did,
+        Some(&record.did),
+        "denied",
+        Some(channel),
+        Some(&record.context_id),
+        Some("code=keyRoleIdentity path=single-key"),
+    )
+    .await;
+    Err(UpdateDidWebvhError::KeyRoleIdentity(format!(
+        "{} is a key-role identity: its history changes only through the vta/dids/* tasks \
+         (vta/dids/_shared/0.3 CONVENTIONS §3.1), never through a single-key (level-1) update",
+        record.did
+    )))
+}
+
 async fn run_update(
     deps: &super::super::WebvhDeps<'_>,
     auth: &AuthClaims,
@@ -769,6 +820,17 @@ async fn run_update(
         }
         Mode::Execute => {}
     }
+
+    // 2a. Only a single-key (level-1) identity is this path's to change. A
+    //     key-role identity's history is written by the key-role log append
+    //     alone (`key_role_append`): its update key signs only through the
+    //     chokepoint as `KeyUse::HistoryEntry` (VTI-KEY-113), every movement
+    //     of it is approved by a step-up bound to a preview (VTI-KEY-180),
+    //     and a change in flight holds the identity (CONVENTIONS §6.4). Every
+    //     caller of this function — `webvh/dids/update`, `rotate-keys`, agent
+    //     names, passkey methods, the room anchor, service patchers — goes
+    //     through here, so the refusal is in the operation, not a transport.
+    refuse_key_role_identity(webvh_ks, audit, auth, &record, channel).await?;
 
     // 3. Validate caller-supplied inputs (cheap; do before key derivation).
     let mut new_doc = match opts.document {

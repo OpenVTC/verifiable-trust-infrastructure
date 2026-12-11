@@ -7026,6 +7026,85 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/update/1.1 and 1.2: a key-role identity's non-key
+    // members (step 8b) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_update` builds them; the
+    // `trust_tasks::dids_update` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "document": {
+                "@context": ["https://www.w3.org/ns/did/v1"],
+                "id": DID,
+                "service": [{
+                    "id": format!("{DID}#site"),
+                    "type": "LinkedDomains",
+                    "serviceEndpoint": "https://vtc.example/",
+                }],
+            },
+            "methodParameters": { "ttlSeconds": 300 },
+            "expectedVersionId": "1-QmEntry",
+            "reason": "add the community site",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups"],
+            },
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_1,
+            checked!(
+                specs::vta::dids::update::v1_1::Payload,
+                specs::vta::dids::update::v1_1::Response,
+                request.clone(),
+                preview.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_2,
+            checked!(
+                specs::vta::dids::update::v1_2::Payload,
+                specs::vta::dids::update::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────
     #[cfg(all(feature = "webvh", feature = "didcomm"))]
     {
