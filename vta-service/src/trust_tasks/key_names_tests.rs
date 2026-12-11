@@ -727,3 +727,94 @@ async fn an_ml_dsa_87_key_is_served_only_over_keys_shared_0_3() {
     .await;
     assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
 }
+
+/// `keys/create` before 0.3, `keys/import` before 0.4 and `keys/sign` before
+/// 0.3 cannot name `mldsa87` / `ML-DSA-87`: the dispatch spine refuses the
+/// request against its schema before any handler runs.
+#[test]
+#[allow(deprecated)] // the superseded versions, still served
+fn only_keys_shared_0_3_requests_name_an_ml_dsa_87_key() {
+    use trust_tasks_rs::validate::ValidatedPayload;
+    use vti_specs::keys as k;
+    let create = json!({ "keyType": "mldsa87" });
+    assert!(k::create::v0_2::Payload::validate_value(&create).is_err());
+    k::create::v0_3::Payload::validate_value(&create).expect("create/0.3 lists mldsa87");
+    let import =
+        json!({ "keyType": "mldsa87", "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----" });
+    assert!(k::import::v0_3::Payload::validate_value(&import).is_err());
+    k::import::v0_4::Payload::validate_value(&import).expect("import/0.4 lists mldsa87");
+    let sign = json!({ "keyId": "pq87", "payload": "aGVsbG8", "algorithm": "ML-DSA-87" });
+    assert!(k::sign::v0_2::Payload::validate_value(&sign).is_err());
+    k::sign::v0_3::Payload::validate_value(&sign).expect("sign/0.3 lists ML-DSA-87");
+}
+
+/// The `keys/_shared/0.3` versions of `keys/set-exportability` and
+/// `keys/export-secret` act on an ML-DSA-87 key and name its type, and
+/// `keys/sign-jws/0.1`, like 0.2, refuses it `keyTypeUnsupported`.
+#[tokio::test]
+#[allow(deprecated)] // keys/sign-jws/0.1 is still served
+async fn an_ml_dsa_87_key_is_exported_over_keys_shared_0_3() {
+    use crate::trust_tasks::transport::{TransportConfidentiality, with_confidentiality};
+    use vta_sdk::trust_tasks as t;
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    let created = body(
+        &keys::handle_create(
+            &state,
+            &admin,
+            doc(
+                t::TASK_KEYS_CREATE_0_3,
+                json!({
+                    "keyId": "pq87",
+                    "keyType": "mldsa87",
+                    "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(created["payload"]["key"]["keyType"], "mldsa87", "{created}");
+
+    let jws = body(
+        &keys::handle_sign_jws(
+            &state,
+            &admin,
+            doc(
+                t::TASK_KEYS_SIGN_JWS_0_1,
+                json!({ "keyId": "pq87", "payload": { "aud": "wallet" } }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(&jws),
+        Some("keys/sign-jws:keyTypeUnsupported"),
+        "{jws}"
+    );
+
+    let set = body(
+        &keys::handle_set_exportability(
+            &state,
+            &admin,
+            doc(
+                t::TASK_KEYS_SET_EXPORTABILITY_0_3,
+                json!({ "keyId": "pq87", "exportable": true }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(set["payload"]["key"]["keyType"], "mldsa87", "{set}");
+
+    let exported = body(
+        &with_confidentiality(
+            TransportConfidentiality::EndToEnd,
+            keys::handle_export_secret(
+                &state,
+                &admin,
+                doc(t::TASK_KEYS_EXPORT_SECRET_0_3, json!({ "keyId": "pq87" })),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(exported["payload"]["keyType"], "mldsa87", "{exported}");
+}

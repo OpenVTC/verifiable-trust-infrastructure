@@ -3167,8 +3167,8 @@ mod tests {
         );
     }
 
-    /// `keys/sign` through the audited chokepoint with an ML-DSA-44 and an
-    /// ML-DSA-65 key the VTA minted: the signature is over the framed opaque
+    /// `keys/sign` through the audited chokepoint with an ML-DSA-44, -65 and
+    /// -87 key the VTA minted: the signature is over the framed opaque
     /// input, verifies under the key the record publishes, and is answered as
     /// the algorithm the pinned `keys/sign` schemas name.
     #[tokio::test]
@@ -3179,6 +3179,7 @@ mod tests {
         for (key_id, key_type, algorithm, len) in [
             ("pq-44", KeyType::MlDsa44, SignAlgorithm::MlDsa44, 2420),
             ("pq-65", KeyType::MlDsa65, SignAlgorithm::MlDsa65, 3309),
+            ("pq-87", KeyType::MlDsa87, SignAlgorithm::MlDsa87, 4627),
         ] {
             let record = mint_of_type(&h, key_id, key_type).await;
             let body = sign_payload(
@@ -3260,7 +3261,7 @@ mod tests {
     }
 
     /// `keys/sign-jws` with an ML-DSA key: `alg` is written from the key
-    /// (RFC 9964's `ML-DSA-44` / `ML-DSA-65`), the token verifies under the
+    /// (RFC 9964's `ML-DSA-44` / `-65` / `-87`), the token verifies under the
     /// key through `vta_sdk::jws`, and it is refused under the other set.
     #[tokio::test]
     async fn sign_jws_signs_an_ml_dsa_jws_with_alg_from_the_key() {
@@ -3270,6 +3271,7 @@ mod tests {
         for (key_id, key_type, want_alg) in [
             ("pq-44", KeyType::MlDsa44, "ML-DSA-44"),
             ("pq-65", KeyType::MlDsa65, "ML-DSA-65"),
+            ("pq-87", KeyType::MlDsa87, "ML-DSA-87"),
         ] {
             let record = mint_of_type(&h, key_id, key_type).await;
             let (token, alg) = jws(
@@ -3305,22 +3307,27 @@ mod tests {
     #[tokio::test]
     async fn sign_csr_refuses_an_ml_dsa_key() {
         let h = TestHarness::new().await;
-        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        let keys = [("pq-65", KeyType::MlDsa65), ("pq-87", KeyType::MlDsa87)];
+        for (key_id, key_type) in &keys {
+            mint_of_type(&h, key_id, key_type.clone()).await;
+        }
         let auth = verifier(&h, vec![Capability::SignCsr]).await;
-        let refused = csr(
-            &h,
-            &h.audit,
-            &auth,
-            "pq-65",
-            serde_json::json!({ "subject": [{ "type": "CN", "value": "PQ" }] }),
-        )
-        .await;
-        assert!(
-            matches!(
-                refused,
-                Err(ProtocolSignRefusal::KeyTypeUnsupported(KeyType::MlDsa65))
-            ),
-            "{refused:?}"
-        );
+        for (key_id, key_type) in &keys {
+            let refused = csr(
+                &h,
+                &h.audit,
+                &auth,
+                key_id,
+                serde_json::json!({ "subject": [{ "type": "CN", "value": "PQ" }] }),
+            )
+            .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(ProtocolSignRefusal::KeyTypeUnsupported(ref t)) if t == key_type
+                ),
+                "{key_id}: {refused:?}"
+            );
+        }
     }
 }
