@@ -199,12 +199,27 @@ Decided in step 5:
   `nextKeyHashes`) names a key the VTA already holds a record for once applied.
 
 Left for later steps: level 3 (the `role_keys` keyspace, the role-key KEK,
-generated keys, `ProtectionClass`), and the use gates on a bound key —
-an `attestation` key signs only through the signing oracle for an attestation
-artefact of its identity (VTI-VTA-009), an `update` key only that identity's
-changes (VTI-KEY-113). Until step 7 serves activation no key is bound, but
-**step 7 must not land without those gates**: a bound key is an ordinary key
-record to `keys/sign*` today.
+generated keys, `ProtectionClass`).
+
+**The use gates on a bound key** landed before step 7
+(`vta_key_roles::key_use`, applied by `key_custody::require_key_use`): an
+`attestation` key signs only an attestation artefact of its own identity
+(VTI-VTA-009) — and since no operation yet parses one (Appendix F, the
+VTI-VTA-009 row), it signs nothing; an `update` key signs only its own
+identity's history (VTI-KEY-113); an `operational` key signs through the
+general doors and its identity's messaging, never a history entry; a
+`messaging` key serves only its identity's messaging. The signing oracle's
+chokepoint (every `keys/sign*` task and a room's credentials), the holder-key
+doors, the vault entry signer, the collection loader and the `did:webs` signer
+call it; a `keys/sign*` refusal is each task's `failedPrecondition`. Building a
+new `did:webvh` from caller-named keys refuses a bound key outright
+(`require_unbound`). Not gated, because no caller chooses the key: the VTA's own
+keys (`self_keys` — its issuer and provisioning signers, its boot-time
+DIDComm/TSP secrets) and `derive-and-sign*`, confined to `m/26'/9'`. The
+`did:webvh` key-role update of step 8 must call the gate with
+`KeyUse::HistoryEntry`, and a VTA raising its own identity must route its
+credential issuance through the attestation operation rather than the
+self-key signer.
 
 **Step 7, as built (level 2, creation).** The pinned versions are
 `vta/dids/create/1.2` and `vta/did-templates/*/3.2` (template `schemaVersion`

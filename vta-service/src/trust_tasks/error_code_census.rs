@@ -153,7 +153,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::keys::sign_jws::v0_1::error_codes::KEY_TYPE_UNSUPPORTED,
         s::keys::sign_jws::v0_1::error_codes::PAYLOAD_INVALID,
         s::keys::sign_sshsig::v0_1::error_codes::FAILED_PRECONDITION,
-        s::keys::sign::v0_1::error_codes::FAILED_PRECONDITION,
         s::persona::attribute::delete::v1_0::error_codes::REFERENCED,
         s::persona::attribute::delete::v1_0::error_codes::VERSION_CONFLICT,
         s::persona::attribute::list::v1_0::error_codes::CURSOR_INVALID,
@@ -436,7 +435,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// The ceiling [`unwitnessed`]'s length may never exceed — a ratchet, not a
 /// count. Only *growing* the baseline past it needs an edit, which always
 /// wants a human decision.
-const UNWITNESSED_CEILING: usize = 373;
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {

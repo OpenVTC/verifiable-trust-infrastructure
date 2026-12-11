@@ -1846,6 +1846,25 @@ pub async fn collection_secrets(
         if record.context_id.as_deref() != Some(cand.context_id.as_str()) {
             continue;
         }
+        // Loaded for the identifier's own messaging, which its `attestation`
+        // and `update` keys never serve (VTI-VTA-009, VTI-KEY-113): such a key
+        // is left out, as an unloadable one is.
+        if let Err(e) = crate::operations::key_custody::require_key_use(
+            &state.keys_ks,
+            &state.audit_sink,
+            "internal:collection",
+            &vm_id,
+            vta_key_roles::key_use::KeyUse::IdentityMessaging {
+                did: &cand.identifier,
+            },
+            "collection",
+        )
+        .await
+        {
+            tracing::warn!(identifier = %cand.identifier, key = %vm_id, error = %e,
+                "a key of a collected identifier is not used for its messaging; collecting without it");
+            continue;
+        }
         let secret = match super::keys::get_key_secret_internal(
             &state.keys_ks,
             &state.imported_ks,

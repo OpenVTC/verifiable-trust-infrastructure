@@ -159,6 +159,22 @@ pub(super) async fn sign_payload_bytes(
         ));
     }
 
+    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009): nothing that reaches this chokepoint parses
+    // its input as an attestation artefact or builds a history entry, so an
+    // `attestation`, `update` or `messaging` key is refused here whatever the
+    // caller's authority. After the scope check, so a caller learns this only
+    // of a key it could already reach.
+    crate::operations::key_custody::require_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        channel,
+    )
+    .await?;
+
     // The caller's row for gate 4: the one gate 0 read, or read now. Either
     // way it is read once per signature.
     let caller = match gate0_caller {
