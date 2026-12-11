@@ -525,8 +525,12 @@ impl Plan {
 
     /// Hand a claimed plan back unapplied — the apply failed before anything
     /// was published — keeping any approval it had.
+    ///
+    /// Refused for a plan that [`holds_signed_entry`](Self::holds_signed_entry):
+    /// that entry may be published whatever any answer said, so the plan stays
+    /// claimed until the request that holds it finishes it.
     pub fn release(&mut self) -> Result<(), TransitionRefusal> {
-        if !matches!(self.state, PlanState::Applying { .. }) {
+        if !matches!(self.state, PlanState::Applying { .. }) || self.holds_signed_entry() {
             return Err(TransitionRefusal::NotPending);
         }
         self.state = PlanState::Pending;
@@ -534,22 +538,47 @@ impl Plan {
     }
 
     /// Set the plan aside unapplied. A plan being applied cannot be: whether
-    /// its keys were published is the applying request's to say.
+    /// its keys were published is the applying request's to say. Nor can one
+    /// that [`holds_signed_entry`](Self::holds_signed_entry).
     pub fn abort(&mut self, reason: AbortReason, now: i64) -> Result<(), TransitionRefusal> {
         if matches!(
             self.state,
             PlanState::Applying { .. } | PlanState::Aborted { .. }
-        ) {
+        ) || self.holds_signed_entry()
+        {
             return Err(TransitionRefusal::NotPending);
         }
         self.state = PlanState::Aborted { at: now, reason };
         Ok(())
     }
 
+    /// Whether the plan holds a signed entry of an existing identity's
+    /// history ([`PlanSubject::Identity`] with [`prepared`](Self::prepared)):
+    /// signed by the identity's update key, revealing it, and committing the
+    /// plan's successor. Such an entry may be published — a failed or
+    /// timed-out send is no proof it was dropped — so until the plan is
+    /// completed it holds the identity against every other change, and its
+    /// pending successor, which the entry commits to, is never destroyed
+    /// (R2.1; CONVENTIONS §6.4). A creation's `prepared` entry is not this: no
+    /// identity exists until it is published.
+    pub fn holds_signed_entry(&self) -> bool {
+        matches!(self.subject, PlanSubject::Identity { .. }) && self.prepared.is_some()
+    }
+
+    /// Whether the plan holds its subject against every other change: it is
+    /// being applied, or it [`holds_signed_entry`](Self::holds_signed_entry).
+    pub fn is_in_flight(&self) -> bool {
+        matches!(self.state, PlanState::Applying { .. }) || self.holds_signed_entry()
+    }
+
     /// Whether the sweep may reap the plan at `now` — destroy its pending keys
     /// and drop it: once it has lapsed, or as soon as it was set aside. Never
-    /// while it is being applied: the keys may be published.
+    /// while it is in flight ([`is_in_flight`](Self::is_in_flight)): the keys
+    /// may be published.
     pub fn is_reapable(&self, now: i64) -> bool {
+        if self.is_in_flight() {
+            return false;
+        }
         match self.state {
             PlanState::Applying { .. } => false,
             PlanState::Aborted { .. } => true,

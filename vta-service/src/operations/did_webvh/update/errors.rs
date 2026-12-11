@@ -106,6 +106,12 @@ pub enum UpdateDidWebvhError {
     #[error("noChange: {0}")]
     NoChange(String),
 
+    /// The DID is a key-role identity, whose history only the key-role log
+    /// append writes (`vta/dids/*`; VTI-KEY-113, VTI-KEY-180). Refused on
+    /// every single-key update path, audited.
+    #[error("keyRoleIdentity: {0}")]
+    KeyRoleIdentity(String),
+
     /// Failed to publish the new log entry to the webvh hosting server.
     /// The local log was written successfully; the operator can retry
     /// publication independently.
@@ -170,7 +176,8 @@ impl From<UpdateDidWebvhError> for AppError {
             UpdateDidWebvhError::InvalidDocument(msg)
             | UpdateDidWebvhError::InvalidWitness(msg)
             | UpdateDidWebvhError::InvalidWatcher(msg)
-            | UpdateDidWebvhError::InvalidParameter(msg) => AppError::Validation(msg),
+            | UpdateDidWebvhError::InvalidParameter(msg)
+            | UpdateDidWebvhError::KeyRoleIdentity(msg) => AppError::Validation(msg),
             // Kept as the variant's own text: the declared code leads it, so an
             // operator on a path that cannot answer with the code (a 1.0
             // request, a consent dry-run) still reads which refusal it was.

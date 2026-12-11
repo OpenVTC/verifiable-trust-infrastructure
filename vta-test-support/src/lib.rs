@@ -52,6 +52,11 @@ pub struct StubWebvhHost {
     /// again — lets a test simulate a transient host outage and assert the VTA
     /// self-recovers. Shared with the handler.
     fail_puts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Number of upcoming `did/register` publishes to **accept** and then
+    /// answer with an error — a reply lost after the publish landed, so a test
+    /// can show the VTA reads the host's head back rather than trusting the
+    /// error. Shared with the handler.
+    lose_replies: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Number of `did/delete` requests the host has accepted, so a test can
     /// tell a deletion that reached the host from one that did not.
     deletes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -117,6 +122,7 @@ impl StubWebvhHost {
         use std::sync::atomic::AtomicUsize;
 
         let fail_puts = Arc::new(AtomicUsize::new(0));
+        let lose_replies = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(AtomicUsize::new(0));
         let heads = StubHeads::default();
         let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -125,17 +131,27 @@ impl StubWebvhHost {
             "/api/trust-tasks",
             post({
                 let fail_puts = fail_puts.clone();
+                let lose_replies = lose_replies.clone();
                 let deletes = deletes.clone();
                 let heads = heads.clone();
                 let forge_replies = forge_replies.clone();
                 move |axum::Json(doc): axum::Json<serde_json::Value>| {
                     let fail_puts = fail_puts.clone();
+                    let lose_replies = lose_replies.clone();
                     let deletes = deletes.clone();
                     let heads = heads.clone();
                     let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
                     async move {
                         axum::Json(
-                            stub_host_answer(&doc, &fail_puts, &deletes, &heads, forge).await,
+                            stub_host_answer(
+                                &doc,
+                                &fail_puts,
+                                &lose_replies,
+                                &deletes,
+                                &heads,
+                                forge,
+                            )
+                            .await,
                         )
                     }
                 }
@@ -164,6 +180,7 @@ impl StubWebvhHost {
         StubWebvhHost {
             base_url,
             fail_puts,
+            lose_replies,
             deletes,
             heads,
             forge_replies,
@@ -182,6 +199,14 @@ impl StubWebvhHost {
     /// then accept again — a transient outage a test can recover from.
     pub fn fail_next_publishes(&self, n: usize) {
         self.fail_puts.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Accept the next `n` publishes (`did/register`) — the host then serves
+    /// them — but answer each with `internalError`: a reply lost after the
+    /// publish landed.
+    pub fn lose_next_publish_replies(&self, n: usize) {
+        self.lose_replies
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The `versionId` the host serves for `slot`, as `did/info` reports it.
@@ -218,6 +243,7 @@ fn last_version_id(did_log: &str) -> Option<String> {
 async fn stub_host_answer(
     doc: &serde_json::Value,
     fail_puts: &std::sync::atomic::AtomicUsize,
+    lose_replies: &std::sync::atomic::AtomicUsize,
     deletes: &std::sync::atomic::AtomicUsize,
     heads: &StubHeads,
     forge: bool,
@@ -360,6 +386,14 @@ async fn stub_host_answer(
                 payload["didData"].as_str().and_then(last_version_id),
             ) {
                 heads.lock().unwrap().insert(path.to_string(), version);
+            }
+            #[allow(deprecated)] // as above
+            let lose_reply = lose_replies
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if lose_reply {
+                // The publish landed; the caller is told it did not.
+                return error("internalError", "the host is unavailable");
             }
             (
                 conforms::<dm::did::register::v0_1::Payload>(&payload),

@@ -102,6 +102,7 @@ pub(super) async fn sign_payload_recorded(
         domain,
         channel,
         row,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     Ok(SignResultBody {
@@ -130,6 +131,7 @@ pub(super) async fn sign_payload_bytes(
     domain: SigningDomain,
     channel: &str,
     row: SignAuditRow<'_>,
+    key_use: vta_key_roles::key_use::KeyUse<'_>,
 ) -> Result<Vec<u8>, AppError> {
     // Gate 0 — the generic oracle needs `Sign` (VTI-VTA-003, VTI-VTA-007).
     // Only for `Opaque`: those bytes came from a caller, which is the generic
@@ -160,18 +162,16 @@ pub(super) async fn sign_payload_bytes(
     }
 
     // A key bound to a role of an identity is held to its role (VTI-KEY-110,
-    // VTI-KEY-113, VTI-VTA-009): nothing that reaches this chokepoint parses
-    // its input as an attestation artefact or builds a history entry, so an
-    // `attestation`, `update` or `messaging` key is refused here whatever the
-    // caller's authority. After the scope check, so a caller learns this only
-    // of a key it could already reach.
+    // VTI-KEY-113, VTI-VTA-009). `key_use` is what the operation that built
+    // the bytes says they are: every `keys/sign*` door and a room's
+    // credentials say `GeneralSigning`, so an `attestation`, `update` or
+    // `messaging` key is refused there whatever the caller's authority; only
+    // the key-role log append ([`sign_history_entry`]) says `HistoryEntry`,
+    // which an `update` key of that one identity alone may serve. After the
+    // scope check, so a caller learns this only of a key it could already
+    // reach.
     crate::operations::key_custody::require_key_use(
-        keys_ks,
-        audit,
-        &auth.did,
-        key_id,
-        vta_key_roles::key_use::KeyUse::GeneralSigning,
-        channel,
+        keys_ks, audit, &auth.did, key_id, key_use, channel,
     )
     .await?;
 
@@ -332,6 +332,69 @@ pub(super) async fn sign_payload_bytes(
     .await?;
 
     Ok(signature_bytes)
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of an entry in `did`'s
+/// verifiable history, which the operation built — with the stored key
+/// `key_id`, through the signing chokepoint (VTI-KEY-113, VTI-KEY-115).
+///
+/// Every gate of [`sign_payload`] applies — the caller's scope over the key,
+/// the key's status, its context's signing policy and quota, key custody —
+/// except the generic oracle's `Sign` capability, which a history entry is not
+/// (the bytes are [`SigningDomain::ProtocolDefined`]: the operation built them,
+/// and the authority is its task's). The key is held to its role as
+/// [`KeyUse::HistoryEntry`](vta_key_roles::key_use::KeyUse::HistoryEntry) of
+/// `did`: only an `update` key bound to `did` passes — an unbound key is
+/// refused too (`key_custody::require_bound_key_use`, deny by default), then
+/// the chokepoint checks the role again — and every refusal is audited and
+/// alerted. The success is recorded as `keys.sign` with `detail`, before the
+/// signature leaves.
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_history_entry(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    did: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    crate::operations::key_custody::require_bound_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        key_id,
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did },
+        channel,
+    )
+    .await?;
+    sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        hash_data,
+        &SignAlgorithm::EdDSA,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "keys.sign",
+            detail: Some(detail),
+        },
+        vta_key_roles::key_use::KeyUse::HistoryEntry { did },
+    )
+    .await
 }
 
 /// Why [`sign_sshsig`] refused, where `keys/sign-sshsig/0.1` declares a code for
@@ -654,6 +717,7 @@ pub async fn sign_jws(
             action: "keys.sign-jws",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     Ok((
@@ -762,6 +826,7 @@ pub async fn sign_csr(
             action: "keys.sign-csr",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
     let pem = certification_request_pem(&info, &key, &signature).map_err(AppError::Internal)?;
@@ -1029,6 +1094,7 @@ pub async fn sign_document(
             action: "keys.sign-document",
             detail: Some(&detail),
         },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
     )
     .await?;
 

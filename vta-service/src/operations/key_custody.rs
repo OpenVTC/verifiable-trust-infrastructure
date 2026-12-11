@@ -789,6 +789,57 @@ pub async fn require_key_use(
     .await)
 }
 
+/// [`require_key_use`] for a door that serves key-role identities only: an
+/// **unbound** key is refused too, audited and alerted, rather than passed as
+/// a key outside the role model.
+///
+/// [`require_key_use`] passes an unbound key because single-key (level-1)
+/// identities hold unbound keys and their doors are legitimate — a level-1
+/// `did:webs` key event (`HistoryEntry`), a collected identifier's messaging
+/// (`IdentityMessaging`). A door that exists only for key-role identities —
+/// the key-role log append and its `keys::sign_history_entry` — has no such
+/// case, so it denies by default.
+pub async fn require_bound_key_use(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    requested: vta_key_roles::key_use::KeyUse<'_>,
+    channel: &str,
+) -> Result<(), AppError> {
+    if crate::operations::dids::role_keys::binding(keys_ks, key_id)
+        .await?
+        .is_none()
+    {
+        let reason = "the key is bound to no role of any identity, and this use serves a \
+                      key-role identity's role only";
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            channel,
+            reason,
+            "an unbound key was refused a use only a role's key may serve",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    require_key_use(keys_ks, audit_sink, actor, key_id, requested, channel).await
+}
+
 /// Require that `key_id` is bound to no role of any identity: for a door that
 /// would make the key serve an identity other than the one it is bound to —
 /// a new identifier built from keys a caller names. A key serves one role of

@@ -47,8 +47,9 @@ The method-neutral, pure part of the key-roles work
   `vta-service`'s `key_custody::require_key_use` the door. Any new door that
   signs with, or loads, a stored key by id calls it — the signing oracle's
   chokepoint, the holder-key doors, the vault entry signer, the collection
-  loader and `did:webs` already do; a `did:webvh` key-role update (step 8)
-  must call it with `KeyUse::HistoryEntry`. A door that would make a key serve
+  loader and `did:webs` already do; the `did:webvh` key-role log append
+  (`vta-service`'s `operations::did_webvh::key_role_append`) calls it with
+  `KeyUse::HistoryEntry`, through the chokepoint's `sign_history_entry`. A door that would make a key serve
   a new identity calls `require_unbound`. An unreadable binding and an
   unregistered role refuse every use (VTI-KEY-074).
 - **Listing** (`listing`): the public projection `vta/dids/keys/list` answers
@@ -57,5 +58,11 @@ The method-neutral, pure part of the key-roles work
   label — the custody projection is added by `vta-service`. Roles come from
   `keyRoles` only; a commitment's encoding is the method adapter's, never
   computed here.
+- **Update** (`update`): `check_non_key_change` is `vta/dids/update`'s rule
+  that a proposed document leaves every key member — `verificationMethod`,
+  each relationship, `keyRoles`, `keyAssurance` and their `@context` terms —
+  as it is (`vta/dids/update:keyMembersManaged`, naming every one changed).
+  Keys change only through the key-role tasks; never relax it for a member a
+  caller "only reordered".
 - **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
   document that claims roles and breaks §2 is refused naming every violation.

@@ -128,6 +128,17 @@ pub async fn rotate_did_webvh_keys(
             record.context_id
         ))
     })?;
+    // A key-role identity is refused here, before any key is minted, as well
+    // as in the update it would end in: its keys change only through the
+    // key-role tasks (VTI-KEY-113, VTI-KEY-180).
+    super::orchestrator::refuse_key_role_identity(
+        deps.webvh_ks,
+        deps.audit,
+        auth,
+        &record,
+        channel,
+    )
+    .await?;
 
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
         .await

@@ -45,6 +45,10 @@
 //! identity's keys that `vta/dids/keys/list` answers with, read from its
 //! verified history (CONVENTIONS §8, §11).
 //!
+//! **Update** (step 8b): [`update`] says what `vta/dids/update` may change of a
+//! key-role identity's document — everything but its key members
+//! (`vta/dids/update:keyMembersManaged`).
+//!
 //! Level-3 role keys and the recovery commitment follow in later steps
 //! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration, and
 //! the store plans are kept in, stay in `vta-service`; this crate does no I/O.
@@ -58,6 +62,7 @@ pub mod plan;
 pub mod registry;
 mod render;
 pub mod role_keys;
+pub mod update;
 
 pub use identity::{
     KeyRoleIdentity, NotKeyRoleIdentity, RoleViolation, check_key_role_identity,

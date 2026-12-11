@@ -114,6 +114,8 @@ mod dids_create;
 #[cfg(feature = "webvh")]
 mod dids_keys;
 mod dids_step_up;
+#[cfg(feature = "webvh")]
+mod dids_update;
 mod discovery;
 #[cfg(test)]
 mod error_code_census;
@@ -4219,6 +4221,16 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1 => dids_keys::handle_keys_list
         [ None Metadata false ],
+    // A key-role identity's non-key members (key-roles plan, step 8b): one
+    // did:webvh log entry, which also moves the update key to its committed
+    // successor — the specification's `destructive`, as the level-1 update
+    // above is. Held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_1 => dids_update::handle_update
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 => dids_update::handle_update
+        [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],

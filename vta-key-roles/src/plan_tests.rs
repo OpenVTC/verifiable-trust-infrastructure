@@ -252,6 +252,45 @@ fn a_released_plan_keeps_its_approval() {
     assert_eq!(p.check_apply(&apply(&d, None), NOW + 3), Ok(()));
 }
 
+/// R1.1, R2.1: a change to an identity whose plan holds its signed entry may
+/// already be published — a failed or timed-out publish can still land — so
+/// the plan is never handed back, set aside or reaped, and counts as in flight
+/// whatever its state: its successor key is committed in that entry. A
+/// creation's `prepared` is its preview's first entry, signed before any
+/// approval and publishing nothing by itself, so it does not count.
+#[test]
+fn a_plan_holding_a_signed_entry_is_never_released_aborted_or_reaped() {
+    let mut p = plan();
+    p.subject = PlanSubject::Identity {
+        did: "did:webvh:QmScid:vtc.example".into(),
+    };
+    p.approve(ALICE, NOW + 1).unwrap();
+    p.begin_apply(NOW + 2).unwrap();
+    assert!(p.is_in_flight() && !p.holds_signed_entry());
+    p.prepared = Some(json!({ "versionId": "2-QmEntry" }));
+    assert!(p.holds_signed_entry());
+    assert_eq!(p.release(), Err(TransitionRefusal::NotPending));
+    assert!(!p.is_reapable(NOW + 10 * DEFAULT_PLAN_TTL_SECS));
+    assert!(p.is_in_flight());
+    // Resuming is the only way on.
+    p.resume_apply(NOW + 3).unwrap();
+
+    // Even a stored plan that reads `Pending` with an entry held is in flight.
+    p.state = PlanState::Pending;
+    assert!(p.is_in_flight());
+    assert_eq!(
+        p.abort(AbortReason::Superseded, NOW + 4),
+        Err(TransitionRefusal::NotPending)
+    );
+    assert!(!p.is_reapable(NOW + 10 * DEFAULT_PLAN_TTL_SECS));
+
+    // A creation's prepared first entry is not a held change.
+    let mut c = plan();
+    c.prepared = Some(json!({ "versionId": "1-QmFirst" }));
+    assert!(!c.holds_signed_entry() && !c.is_in_flight());
+    assert!(c.is_reapable(NOW + DEFAULT_PLAN_TTL_SECS));
+}
+
 /// `vta/dids/create/1.2`, *A step-up hold is a next step*, item 3: a declined
 /// step-up ends the hold — the request is refused, not held again.
 #[test]
