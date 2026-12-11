@@ -407,6 +407,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // and replayed (the response carries public material only).
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_3, Keyed),
+    // A read of the identity's log and custodian records; changes nothing.
+    (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),

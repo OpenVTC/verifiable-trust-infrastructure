@@ -111,6 +111,8 @@ mod did_templates;
 mod dids;
 #[cfg(feature = "webvh")]
 mod dids_create;
+#[cfg(feature = "webvh")]
+mod dids_keys;
 mod dids_step_up;
 mod discovery;
 #[cfg(test)]
@@ -4210,6 +4212,13 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_3 => dids_create::handle_create
         [ Mutating None false ],
+    // A key-role identity's keys, role by role (key-roles plan, step 8): a
+    // read of its log and custodian records. The custody projection discloses
+    // the custody layout to the identity's administrators only (CONVENTIONS
+    // §11), hence Metadata.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1 => dids_keys::handle_keys_list
+        [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],

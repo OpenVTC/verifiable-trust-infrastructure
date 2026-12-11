@@ -268,6 +268,33 @@ new update key is constrained to the committed `nextKeyHashes`), and the use
 gates on bound keys above, built separately; this step must not merge before
 them.
 
+**Step 8, split.** Its tasks are not one change. `keys/list` reads; `update`,
+`keys/add` and `upgrade` each append a key-role log entry — under did:webvh
+every entry reveals the committed update key, signs with it (through
+`key_custody::require_key_use` with `KeyUse::HistoryEntry`) and commits a fresh
+successor minted pending in the entry's plan — so they share a foundation that
+`keys/list` does not need. Step 8 is therefore three PRs: **8a** `keys/list`;
+**8b** the key-role log append and `vta/dids/update`; **8c** `keys/add` and
+`upgrade` over it.
+
+**Step 8a, as built (`keys/list`).** Only `vta/dids/keys/list/1.1` is served:
+no client sent 1.0, and decision 8 takes the break (1.0's `KeyType` cannot name
+`mldsa87`). `vta_key_roles::listing` is the public projection, read from the
+verified log oldest first: each role's keys from `keyRoles` (never guessed; a
+level-1 head is `notKeyRoleIdentity`), `active` keys in document order, then —
+with `includeEnded` — `retired` ones, and a `revoked` method the document still
+lists always; the `update` role is the head's update keys in force (`active`)
+and its `nextKeyHashes` (`committed`, no public half), `recoveryCommitted` when
+the declared recovery commitment is among them. The level is
+`establish_levels`' over the log (VTI-KEY-199). `operations::did_webvh::key_roles_list`
+answers `notFound` alike for an absent and an unreachable identity, refuses the
+`monitor` role (`permissionDenied`, a narrowed cell), refuses an ineligible
+method `methodNotEligible`, and adds custody — from the key's `role_binding`
+and key record — only for a context `admin` or `super-admin`. Every refusal is
+audited `did.keys.list`. `includeHistory` answers `rotations: []` and no
+`pending` key is listed: nothing served yet records a rotation or previews a
+change to an existing identity; 8b and 8c add both.
+
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
 it at once and it changes nothing for level 1. 4 and 5 are the two disciplines

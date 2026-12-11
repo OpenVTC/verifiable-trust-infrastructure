@@ -6945,6 +6945,87 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/list/1.1: a key-role identity's keys (step 8) ─
+    //
+    // The custody projection, in the shape
+    // `operations::did_webvh::key_roles_list` builds it; the
+    // `trust_tasks::dids_keys` tests parse the live public and custody
+    // projections into the same generated type.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |key_id: &str, never: bool| {
+            json!({
+                "keyId": key_id,
+                "origin": "derived",
+                "exportable": false,
+                "neverExportable": never,
+                "inBackups": true,
+                "protection": "software",
+            })
+        };
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_LIST_1_1,
+            checked!(
+                specs::vta::dids::keys::list::v1_1::Payload,
+                specs::vta::dids::keys::list::v1_1::Response,
+                json!({ "did": DID, "roles": ["attestation", "update"], "includeHistory": true }),
+                json!({
+                    "did": DID,
+                    "method": "webvh",
+                    "versionId": "1-QmEntry",
+                    "projection": "custody",
+                    "assuranceLevel": 2,
+                    "roles": [
+                        {
+                            "role": "attestation",
+                            "relationships": ["assertionMethod"],
+                            "keys": [{
+                                "verificationMethod": format!("{DID}#z6MkAttestation"),
+                                "role": "attestation",
+                                "relationships": ["assertionMethod"],
+                                "keyType": "mldsa87",
+                                "publicKeyMultibase": "z6MkAttestation",
+                                "state": "active",
+                                "publishedInVersionId": "1-QmEntry",
+                                "label": "attestation",
+                                "custody": custody(&format!("{DID}#z6MkAttestation"), true),
+                            }],
+                        },
+                        {
+                            "role": "update",
+                            "relationships": [],
+                            "recoveryCommitted": false,
+                            "keys": [
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "publicKeyMultibase": "z6MkUpdate",
+                                    "state": "active",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkUpdate"), true),
+                                },
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "commitment": "QmSuccessorHash",
+                                    "state": "committed",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkSuccessor"), true),
+                                },
+                            ],
+                        },
+                    ],
+                    "rotations": [],
+                })
+            ),
+        ));
+    }
+
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────
     #[cfg(all(feature = "webvh", feature = "didcomm"))]
     {

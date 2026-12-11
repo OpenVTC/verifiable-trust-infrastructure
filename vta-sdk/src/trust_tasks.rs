@@ -330,6 +330,16 @@ pub const TASK_VTA_DIDS_CREATE_1_2: &str =
 pub const TASK_VTA_DIDS_CREATE_1_3: &str =
     <vti_specs::vta::dids::create::v1_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/keys/list/1.1` — a key-role identity's keys, role by role:
+/// each role's keys and states, the update authority and whether a recovery
+/// key is committed, the level a verifier would establish, and on request the
+/// rotation history — in the `public` projection for any ACL role reaching the
+/// identity's context, the `custody` projection for its administrators
+/// (CONVENTIONS §7, §11). `vta/dids:notKeyRoleIdentity` for a level-1
+/// identity.
+pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str =
+    <vti_specs::vta::dids::keys::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
 pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
@@ -3771,6 +3781,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_GET_0_1,
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
+    TASK_VTA_DIDS_KEYS_LIST_1_1,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice

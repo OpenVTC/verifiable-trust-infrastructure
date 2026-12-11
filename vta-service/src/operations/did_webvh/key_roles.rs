@@ -877,7 +877,7 @@ async fn update_secret(
 /// How a derived role key's private half is protected (CONVENTIONS §5.2),
 /// stated no stronger than this VTA can show: a level-2 key is re-derivable
 /// from the seed, so it is protected as the seed is.
-fn derived_protection(config: &crate::config::AppConfig) -> &'static str {
+pub(crate) fn derived_protection(config: &crate::config::AppConfig) -> &'static str {
     use vti_secrets::config::SecretBackend;
     #[cfg(feature = "tee")]
     if config.tee.mode == vta_config::TeeMode::Required {

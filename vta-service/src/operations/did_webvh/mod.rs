@@ -10,6 +10,7 @@ mod concurrency;
 pub(crate) mod document;
 pub(crate) mod host;
 pub mod key_roles;
+pub mod key_roles_list;
 mod lifecycle;
 pub(crate) mod log_authority;
 pub(crate) mod presentation;

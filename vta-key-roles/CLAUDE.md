@@ -51,5 +51,11 @@ The method-neutral, pure part of the key-roles work
   must call it with `KeyUse::HistoryEntry`. A door that would make a key serve
   a new identity calls `require_unbound`. An unreadable binding and an
   unregistered role refuse every use (VTI-KEY-074).
+- **Listing** (`listing`): the public projection `vta/dids/keys/list` answers
+  with, from a verified history. It states nothing a resolver could not
+  (CONVENTIONS §11): no `pending`, `staged` or `retiring` key, no custody, no
+  label — the custody projection is added by `vta-service`. Roles come from
+  `keyRoles` only; a commitment's encoding is the method adapter's, never
+  computed here.
 - **The identity check never repairs or guesses** (CONVENTIONS §3.1): a
   document that claims roles and breaks §2 is refused naming every violation.
