@@ -225,6 +225,11 @@ pub struct PendingKey {
     pub public_key_multibase: String,
     /// Where its private half is.
     pub material: PendingMaterial,
+    /// The operator-facing label the request gave it (`keys/add`'s `label`),
+    /// written to its key record when it is activated. Custody data: never
+    /// published, never in a preview (CONVENTIONS §11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl PendingKey {

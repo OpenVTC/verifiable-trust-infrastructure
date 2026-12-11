@@ -518,6 +518,7 @@ async fn conventions_6_1_a_lapsed_plans_pending_keys_are_destroyed_with_it() {
             derivation_path: "m/26'/2'/0'/0'".into(),
             seed_id: 0,
         },
+        label: None,
     }];
     let plan = plans.preview(draft, NOW, 3600).await.unwrap();
     let report = sweep(&ks, &keys, &no_audit(), NOW + 3600).await.unwrap();

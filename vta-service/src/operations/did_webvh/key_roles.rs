@@ -917,14 +917,14 @@ fn rfc3339(secs: i64) -> String {
 }
 
 /// One key as the response states it (`IdentityRoleKey`).
-fn role_key_view(
+pub(crate) fn role_key_view(
     did: &str,
     key: &PendingKey,
     level: KeyAssuranceLevel,
     applied: bool,
     successor_hash: &str,
     protection: &'static str,
-) -> Result<Value, KeyRoleCreateError> {
+) -> Result<Value, AppError> {
     let reg = registration_by_name(&key.role)
         .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", key.role)))?;
     let export = ExportPolicy::of(reg.role(), level);
@@ -935,7 +935,9 @@ fn role_key_view(
         "protection": protection,
         "origin": "derived",
     });
-    let fragment = key.fragment()?;
+    let fragment = key
+        .fragment()
+        .map_err(|e| AppError::Internal(format!("a pending key's fragment: {e}")))?;
     if applied {
         custody["keyId"] = json!(format!("{did}#{fragment}"));
     }

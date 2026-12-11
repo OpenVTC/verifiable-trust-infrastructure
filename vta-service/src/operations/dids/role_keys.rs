@@ -122,6 +122,7 @@ pub async fn mint_pending(
                 derivation_path: minted.derivation_path,
                 seed_id: minted.seed_id,
             },
+            label: None,
         });
     }
     Ok(pending)
@@ -314,9 +315,10 @@ fn records_for(
         key_type,
         status: KeyStatus::Active,
         public_key: key.public_key_multibase.clone(),
-        label: Some(match key.slot {
-            KeySlot::Successor => format!("{} successor", key.role),
-            _ => key.role.clone(),
+        label: Some(match (&key.label, key.slot) {
+            (Some(label), _) => label.clone(),
+            (None, KeySlot::Successor) => format!("{} successor", key.role),
+            (None, _) => key.role.clone(),
         }),
         context_id: Some(context_id.clone()),
         seed_id: Some(*seed_id),

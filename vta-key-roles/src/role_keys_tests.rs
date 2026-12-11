@@ -142,6 +142,7 @@ fn vti_key_150_a_pending_keys_fragment_is_the_keys() {
             derivation_path: "m/26'/2'/0'/5'".into(),
             seed_id: 0,
         },
+        label: None,
     };
     assert_eq!(key.raw_public_key().unwrap(), raw);
     assert_eq!(

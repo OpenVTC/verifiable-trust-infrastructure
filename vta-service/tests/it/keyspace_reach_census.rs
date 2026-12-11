@@ -198,6 +198,8 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
+            // `vta/dids/keys/list`: a plan's pending keys and change records.
+            "vta-service/src/trust_tasks/dids_keys.rs",
             "vta-service/src/trust_tasks/dids_step_up.rs",
         ],
     ),

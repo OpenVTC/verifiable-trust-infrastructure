@@ -293,3 +293,61 @@ fn the_public_projection_states_no_custody_conventions_11() {
         assert!(!text.contains(member), "{member} in {text}");
     }
 }
+
+/// CONVENTIONS §11: `includeHistory` states each change's kind, state and
+/// version identifiers — an addition, a revocation and every movement of the
+/// update authority — newest first.
+#[test]
+fn rotations_read_from_the_history_conventions_11() {
+    let created = level2(1, &[]);
+    // A second operational key joins (keys/add).
+    let mut keys = layout(1);
+    keys.push(key(IdentityKeyRole::Operational, KeyType::Ed25519, 5));
+    let added = render(&base(), &keys, &[], &Assurance::RoleSeparated).unwrap();
+    // The attestation key is replaced, and the old one revoked.
+    let revoked = RevokedKey {
+        key_type: KeyType::Ed25519,
+        public_key: vec![1; 32],
+        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+    };
+    keys[0] = key(IdentityKeyRole::Attestation, KeyType::Ed25519, 2);
+    let replaced = render(&base(), &keys, &[revoked], &Assurance::RoleSeparated).unwrap();
+    let (u1, u2, u3) = (ed_mb(9), ed_mb(10), ed_mb(11));
+    let h = [
+        version("1-Qa", &created, &u1, &["n1"]),
+        version("2-Qb", &added, &u2, &["n2"]),
+        version("3-Qc", &replaced, &u3, &["n3"]),
+    ];
+    let records = rotations(&h, &roles_asked(None));
+    let summary: Vec<(&str, IdentityKeyRole, ChangeKind)> = records
+        .iter()
+        .map(|r| (r.started_in_version_id.as_str(), r.role, r.kind))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("3-Qc", IdentityKeyRole::Update, ChangeKind::Planned),
+            ("3-Qc", IdentityKeyRole::Attestation, ChangeKind::Compromise),
+            ("2-Qb", IdentityKeyRole::Update, ChangeKind::Planned),
+            ("2-Qb", IdentityKeyRole::Operational, ChangeKind::Addition),
+        ]
+    );
+    let add = &records[3];
+    assert_eq!(add.successors, vec![vm(KeyType::Ed25519, 5)]);
+    assert!(add.predecessors.is_empty());
+    assert_eq!(add.state, ChangeState::Completed);
+    assert_eq!(add.rotation_id, "2-Qb/operational");
+    let update = &records[2];
+    assert_eq!(update.predecessors, vec![u1]);
+    assert_eq!(update.successors, vec![u2]);
+    let json = serde_json::to_value(&records[1]).unwrap();
+    assert_eq!(json["kind"], "compromise");
+    assert_eq!(json["state"], "completed");
+}
+
+#[test]
+fn a_history_of_one_version_has_no_rotation() {
+    let doc = level2(1, &[]);
+    let h = [version("1-Qa", &doc, &ed_mb(9), &["n"])];
+    assert!(rotations(&h, &roles_asked(None)).is_empty());
+}
