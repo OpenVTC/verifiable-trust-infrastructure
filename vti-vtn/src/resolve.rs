@@ -9,7 +9,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 
 use crate::error::{Result, VtnError};
-use crate::verify::{KeyFuture, KeyResolver};
+use crate::verify::{KeyFuture, KeyResolver, TypedKeyFuture};
 
 /// Resolves verification methods, checked for the proof's purpose.
 #[derive(Clone)]
@@ -56,6 +56,21 @@ impl KeyResolver for VmKeyResolver {
                 .resolve_vm_for_purpose(verification_method, purpose)
                 .await?;
             Ok(key.public_key_bytes)
+        })
+    }
+
+    fn resolve_typed<'a>(
+        &'a self,
+        verification_method: &'a str,
+        purpose: &'a str,
+    ) -> TypedKeyFuture<'a> {
+        Box::pin(async move {
+            let purpose = ProofPurpose::parse(purpose)?;
+            let key = self
+                .inner
+                .resolve_vm_for_purpose(verification_method, purpose)
+                .await?;
+            Ok(Some(key))
         })
     }
 }

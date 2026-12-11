@@ -121,3 +121,98 @@ async fn only_accepted_cryptosuites_verify() {
         assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
     }
 }
+
+/// A resolver that knows each key's algorithm, as the DID document declares it.
+struct TypedKeys(HashMap<String, affinidi_data_integrity::ResolvedKey>);
+
+impl KeyResolver for TypedKeys {
+    fn resolve<'a>(&'a self, vm: &'a str, _purpose: &'a str) -> KeyFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .get(vm)
+                .map(|k| k.public_key_bytes.clone())
+                .ok_or_else(|| VtnError::Rejected(format!("unknown key {vm}")))
+        })
+    }
+
+    fn resolve_typed<'a>(
+        &'a self,
+        vm: &'a str,
+        _purpose: &'a str,
+    ) -> vti_vtn::verify::TypedKeyFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .get(vm)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| VtnError::Rejected(format!("unknown key {vm}")))
+        })
+    }
+}
+
+fn typed(secret: &Secret) -> (String, affinidi_data_integrity::ResolvedKey) {
+    (
+        secret.id.clone(),
+        affinidi_data_integrity::ResolvedKey::new(
+            secret.get_key_type(),
+            secret.get_public_bytes().to_vec(),
+        ),
+    )
+}
+
+/// `mldsa65-jcs-2024` and `mldsa87-jcs-2024`: an Ed25519 + ML-DSA-65 + ML-DSA-87 proof set
+/// verifies, a tampered credential is refused, and a proof whose cryptosuite is not its key's
+/// is refused, whether the resolver names the key's algorithm or knows only its bytes.
+#[tokio::test]
+async fn mldsa65_and_mldsa87_proofs_verify_and_the_key_fixes_the_suite() {
+    let ed = Secret::generate_ed25519(Some(&format!("{DID}#key-0")), Some(&[5; 32]));
+    let pq65 = Secret::generate_ml_dsa_65(Some(&format!("{DID}#key-65")), Some(&[6; 32]));
+    let pq87 = Secret::generate_ml_dsa_87(Some(&format!("{DID}#key-87")), Some(&[7; 32]));
+    let typed_keys = TypedKeys(HashMap::from([typed(&ed), typed(&pq65), typed(&pq87)]));
+    let byte_keys = Keys(HashMap::from([
+        (ed.id.clone(), ed.get_public_bytes().to_vec()),
+        (pq65.id.clone(), pq65.get_public_bytes().to_vec()),
+        (pq87.id.clone(), pq87.get_public_bytes().to_vec()),
+    ]));
+
+    let all = signed_with(&[&ed, &pq65, &pq87], "assertionMethod").await;
+    assert_eq!(all["proof"][1]["cryptosuite"], "mldsa65-jcs-2024");
+    assert_eq!(all["proof"][2]["cryptosuite"], "mldsa87-jcs-2024");
+    let resolvers: [&dyn KeyResolver; 2] = [&typed_keys, &byte_keys];
+    for keys in resolvers {
+        verify_signed_by(&all, DID, keys, Utc::now()).await.unwrap();
+
+        let mut tampered = all.clone();
+        tampered["credentialSubject"]["id"] = serde_json::json!("did:example:mallory");
+        assert!(
+            verify_signed_by(&tampered, DID, keys, Utc::now())
+                .await
+                .is_err()
+        );
+
+        for (index, other) in [
+            (1, "mldsa87-jcs-2024"),
+            (1, "mldsa44-jcs-2024"),
+            (1, "eddsa-jcs-2022"),
+            (2, "mldsa65-jcs-2024"),
+            (0, "mldsa65-jcs-2024"),
+        ] {
+            let mut renamed = all.clone();
+            renamed["proof"][index]["cryptosuite"] = serde_json::json!(other);
+            assert!(
+                verify_signed_by(&renamed, DID, keys, Utc::now())
+                    .await
+                    .is_err(),
+                "proof {index} renamed {other}"
+            );
+        }
+    }
+
+    // With the algorithm known, the mismatch is refused by name.
+    let mut renamed = all.clone();
+    renamed["proof"][1]["cryptosuite"] = serde_json::json!("mldsa87-jcs-2024");
+    let err = verify_signed_by(&renamed, DID, &typed_keys, Utc::now())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not sign"), "{err}");
+}

@@ -9,7 +9,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite};
+use affinidi_data_integrity::{
+    DataIntegrityProof, ResolvedKey, VerifyOptions, crypto_suites::CryptoSuite,
+};
 use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredential, DTGCredentialType, digests_match};
 use serde_json::Value;
@@ -26,6 +28,8 @@ const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa65Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// The proof purpose a credential's proof must carry.
@@ -35,10 +39,30 @@ pub const AUTHENTICATION: &str = "authentication";
 
 pub type KeyFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>>;
 
+/// What [`KeyResolver::resolve_typed`] yields: the key with the algorithm its DID document
+/// declares, or `None` from a resolver that knows only the bytes.
+pub type TypedKeyFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<ResolvedKey>>> + Send + 'a>>;
+
 /// Resolves a verification method to its public key bytes, refusing a key the DID document
 /// does not authorise for `purpose`.
 pub trait KeyResolver: Send + Sync {
     fn resolve<'a>(&'a self, verification_method: &'a str, purpose: &'a str) -> KeyFuture<'a>;
+
+    /// The key with its algorithm, checked for `purpose` as [`resolve`](Self::resolve) checks
+    /// it. The algorithm fixes the cryptosuite a proof under the key may use, so a proof naming
+    /// another suite is refused before its signature is checked (VTI-KEY-012).
+    ///
+    /// `None` (the default, for a resolver written before this method) leaves the suite to be
+    /// checked by the signature alone: each accepted suite's keys have a length no other's
+    /// share, so a key of another algorithm fails it, but without saying why.
+    fn resolve_typed<'a>(
+        &'a self,
+        _verification_method: &'a str,
+        _purpose: &'a str,
+    ) -> TypedKeyFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// `did:key` only, no I/O. A `did:key`'s key is implicitly authorised for every signing
@@ -46,29 +70,69 @@ pub trait KeyResolver: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalDidKeyResolver;
 
+impl LocalDidKeyResolver {
+    fn resolve_local(verification_method: &str) -> Result<ResolvedKey> {
+        if !verification_method.starts_with("did:key:") {
+            return Err(VtnError::Rejected(format!(
+                "cannot resolve {verification_method}: only did:key resolves locally"
+            )));
+        }
+        Ok(affinidi_data_integrity::did_vm::resolve_did_key(
+            verification_method,
+        )?)
+    }
+}
+
 impl KeyResolver for LocalDidKeyResolver {
     fn resolve<'a>(&'a self, verification_method: &'a str, _purpose: &'a str) -> KeyFuture<'a> {
-        Box::pin(async move {
-            if !verification_method.starts_with("did:key:") {
-                return Err(VtnError::Rejected(format!(
-                    "cannot resolve {verification_method}: only did:key resolves locally"
-                )));
-            }
-            Ok(
-                affinidi_data_integrity::did_vm::resolve_did_key(verification_method)?
-                    .public_key_bytes,
-            )
-        })
+        Box::pin(async move { Ok(Self::resolve_local(verification_method)?.public_key_bytes) })
+    }
+
+    fn resolve_typed<'a>(
+        &'a self,
+        verification_method: &'a str,
+        _purpose: &'a str,
+    ) -> TypedKeyFuture<'a> {
+        Box::pin(async move { Self::resolve_local(verification_method).map(Some) })
     }
 }
 
 /// Check `proof` was made by a key of `expected_signer` for `purpose`, and resolve that key.
+///
+/// Where the resolver knows the key's algorithm, the proof's cryptosuite must be one that
+/// algorithm signs: the key fixes the suite, and a proof naming another is refused.
 async fn signer_key(
     proof: &DataIntegrityProof,
     expected_signer: &str,
     purpose: &str,
     resolver: &dyn KeyResolver,
 ) -> Result<Vec<u8>> {
+    let key = signer_key_typed(proof, expected_signer, purpose, resolver).await?;
+    match key {
+        Some(key) => {
+            if !proof
+                .cryptosuite
+                .compatible_key_types()
+                .contains(&key.key_type)
+            {
+                return Err(VtnError::Rejected(format!(
+                    "proof by {} names cryptosuite {}, which a {:?} key does not sign",
+                    proof.verification_method, proof.cryptosuite, key.key_type
+                )));
+            }
+            Ok(key.public_key_bytes)
+        }
+        None => resolver.resolve(&proof.verification_method, purpose).await,
+    }
+}
+
+/// The signer and purpose checks of [`signer_key`], then the typed key if the resolver has it.
+async fn signer_key_typed(
+    proof: &DataIntegrityProof,
+    expected_signer: &str,
+    purpose: &str,
+    resolver: &dyn KeyResolver,
+) -> Result<Option<ResolvedKey>> {
     if did_of_verification_method(&proof.verification_method) != expected_signer {
         return Err(VtnError::Rejected(format!(
             "proof by {} is not a key of {expected_signer}",
@@ -81,7 +145,9 @@ async fn signer_key(
             proof.proof_purpose
         )));
     }
-    resolver.resolve(&proof.verification_method, purpose).await
+    resolver
+        .resolve_typed(&proof.verification_method, purpose)
+        .await
 }
 
 /// Split a signed JSON document into its unsigned form and its proofs. `proof` may be one

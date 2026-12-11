@@ -412,7 +412,11 @@ async fn own_identity_secrets(
     let mut secrets = Vec::new();
     for r in rotated {
         let secret = match r.key_type {
-            KeyType::Ed25519 | KeyType::X25519 | KeyType::MlDsa44 | KeyType::MlDsa65 => {
+            KeyType::Ed25519
+            | KeyType::X25519
+            | KeyType::MlDsa44
+            | KeyType::MlDsa65
+            | KeyType::MlDsa87 => {
                 crate::keys::custody::derive_secret_in_base(
                     keys_ks,
                     engine,
@@ -833,4 +837,41 @@ async fn rotate_one(
         public_key,
         previous: Some(previous),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rotated signing key of the VTA's own DID reaches the live resolver
+    /// under its method id, ML-DSA-87 included: its `mldsa87-jcs-2024` proofs
+    /// verify, so a key of it must not wait for its next use to load.
+    #[tokio::test]
+    async fn own_identity_secrets_derives_every_rotated_signing_key() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let engine = &state.key_engine;
+        let seed_id = engine.active_seed_id(&state.keys_ks).await.expect("seed");
+        let base = "m/26'/2'/7'";
+        let rotated: Vec<Rotated> = [
+            KeyType::Ed25519,
+            KeyType::MlDsa44,
+            KeyType::MlDsa65,
+            KeyType::MlDsa87,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, key_type)| Rotated {
+            vm_id: format!("did:webvh:scid:vta.example#key-{i}"),
+            key_type,
+            path: format!("{base}/{i}'"),
+            public_key: String::new(),
+            previous: None,
+        })
+        .collect();
+
+        let secrets = own_identity_secrets(&state.keys_ks, engine, seed_id, base, &rotated).await;
+        let ids: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
+        let want: Vec<&str> = rotated.iter().map(|r| r.vm_id.as_str()).collect();
+        assert_eq!(ids, want);
+    }
 }

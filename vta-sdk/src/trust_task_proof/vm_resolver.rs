@@ -446,10 +446,16 @@ fn jwk_key_type(
         affinidi_crypto::KeyType::X25519 => Ok(KeyType::X25519),
         affinidi_crypto::KeyType::P256 => Ok(KeyType::P256),
         affinidi_crypto::KeyType::Secp256k1 => Ok(KeyType::Secp256k1),
+        // An RFC 9964 AKP key: `alg` names the parameter set, so it fixes the
+        // cryptosuite as a Multikey's prefix does. That `pub` has that set's
+        // length, and that the JWK carries no `priv`, is checked when the key
+        // is decoded.
+        affinidi_crypto::KeyType::MlDsa44 => Ok(KeyType::MlDsa44),
+        affinidi_crypto::KeyType::MlDsa65 => Ok(KeyType::MlDsa65),
+        affinidi_crypto::KeyType::MlDsa87 => Ok(KeyType::MlDsa87),
         _ => Err(DataIntegrityError::Resolver(
-            "the verificationMethod's publicKeyJwk is on a curve this build does not verify \
-             (Ed25519, X25519, P-256 and secp256k1 are); a PQC key must be published as a \
-             Multikey"
+            "the verificationMethod's publicKeyJwk is a key type this build does not verify \
+             (Ed25519, X25519, P-256, secp256k1 and AKP ML-DSA-44/65/87 are)"
                 .to_string(),
         )),
     }
@@ -672,6 +678,61 @@ mod tests {
             declared_key_type(&multikey, "").unwrap(),
             KeyType::Secp256k1
         );
+    }
+
+    /// RFC 9964: an ML-DSA key published as an AKP `publicKeyJwk` resolves
+    /// to its parameter set's key type, which fixes the suite it verifies;
+    /// a `pub` of the wrong length for its `alg`, or a JWK carrying `priv`,
+    /// does not resolve.
+    #[test]
+    fn an_akp_publickeyjwk_resolves_to_its_ml_dsa_parameter_set() {
+        use affinidi_crypto::ml_dsa::{ParameterSet, private_jwk, public_jwk};
+        let did = "did:web:issuer.example";
+        let vm = format!("{did}#pq");
+        let doc_with = |jwk: serde_json::Value| -> affinidi_did_common::Document {
+            serde_json::from_value(serde_json::json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": vm,
+                    "type": "JsonWebKey",
+                    "controller": did,
+                    "publicKeyJwk": jwk,
+                }],
+                "assertionMethod": [vm],
+            }))
+            .expect("a DID document")
+        };
+        for (set, key_type) in [
+            (ParameterSet::MlDsa44, KeyType::MlDsa44),
+            (ParameterSet::MlDsa65, KeyType::MlDsa65),
+            (ParameterSet::MlDsa87, KeyType::MlDsa87),
+        ] {
+            let kp = set.generate(Some(&[0x5a; 32]));
+            let jwk = serde_json::to_value(public_jwk(set, &kp.public_bytes).unwrap()).unwrap();
+            let resolved = key_of(
+                &doc_with(jwk.clone()),
+                did,
+                &vm,
+                ProofPurpose::AssertionMethod,
+            )
+            .unwrap_or_else(|e| panic!("{set}: {e}"));
+            assert_eq!(resolved.key_type, key_type, "{set}");
+            assert_eq!(resolved.public_key_bytes, kp.public_bytes, "{set}");
+
+            let mut short = jwk;
+            let encoded = short["pub"].as_str().unwrap().to_string();
+            short["pub"] = serde_json::json!(&encoded[..encoded.len() - 8]);
+            assert!(
+                key_of(&doc_with(short), did, &vm, ProofPurpose::AssertionMethod).is_err(),
+                "{set}: a key of the wrong length"
+            );
+
+            let private = serde_json::to_value(private_jwk(set, &[0x5a; 32])).unwrap();
+            assert!(
+                key_of(&doc_with(private), did, &vm, ProofPurpose::AssertionMethod).is_err(),
+                "{set}: a private JWK"
+            );
+        }
     }
 
     #[test]
