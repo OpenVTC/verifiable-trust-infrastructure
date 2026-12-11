@@ -427,7 +427,12 @@ retired_cryptosuites = ["ecdsa-jcs-2019"]
 ```
 
 From the next start no verifier on that node evaluates a proof in a retired
-suite: a document whose only proofs are in it is refused, and a proof set
+suite. That includes `vti_vtn::verify`, through which a VTC verifies a
+network's listings, acceptances and grants: it reads the proof block through
+the SDK's proof-set code and verifies against the same process-wide accepted
+set, so it applies the set-aside rule, retirement and VTI-KEY-222 as the VTA
+and the VTC's own verifiers do. A document whose only proofs are in a retired
+suite is refused, and a proof set
 stands or falls on its other proofs, which is what lets a retired algorithm
 leave a hybrid credential verifiable. A retired suite is also no longer one a
 proof set must carry under VTI-KEY-222. A name the build does not accept, or a

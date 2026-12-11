@@ -347,7 +347,7 @@ pub fn require_published_algorithms(
         if !carried {
             return Err(format!(
                 "the signer publishes a {algorithm:?} attestation key and this verifier \
-                 implements its cryptosuite, but the document carries no proof under it \
+                 accepts a cryptosuite for it, but the document carries no proof under it \
                  (VTI-KEY-222: a proof stripped from a hybrid set is refused)"
             ));
         }

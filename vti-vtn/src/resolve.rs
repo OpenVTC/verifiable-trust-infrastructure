@@ -9,7 +9,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 
 use crate::error::{Result, VtnError};
-use crate::verify::{KeyFuture, KeyResolver, TypedKeyFuture};
+use crate::verify::{KeyFuture, KeyResolver, PublishedKeysFuture, TypedKeyFuture};
 
 /// Resolves verification methods, checked for the proof's purpose.
 #[derive(Clone)]
@@ -73,6 +73,17 @@ impl KeyResolver for VmKeyResolver {
             Ok(Some(key))
         })
     }
+
+    fn published_key_types<'a>(
+        &'a self,
+        did: &'a str,
+        purpose: &'a str,
+    ) -> PublishedKeysFuture<'a> {
+        Box::pin(async move {
+            let purpose = ProofPurpose::parse(purpose)?;
+            Ok(self.inner.published_key_types(did, purpose).await?)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -98,5 +109,37 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The in-tree resolver answers both typed questions, so neither documented default of
+    /// [`KeyResolver`] is reached through it.
+    #[tokio::test]
+    async fn the_vm_resolver_answers_with_the_key_type() {
+        let me = Identity::generate();
+        let doc = me
+            .sign_document_for(json!({ "issuer": me.did() }), ASSERTION_METHOD)
+            .await
+            .unwrap();
+        let vm = doc["proof"]["verificationMethod"].as_str().unwrap();
+        let resolver = VmKeyResolver::offline();
+        let typed = resolver
+            .resolve_typed(vm, ASSERTION_METHOD)
+            .await
+            .unwrap()
+            .expect("typed");
+        assert_eq!(
+            typed.key_type,
+            affinidi_secrets_resolver::secrets::KeyType::Ed25519
+        );
+        // Answered, not the trait's fail-closed default. The SDK's resolver reports a did:key
+        // as publishing nothing to demand: one key is one algorithm, so no proof set follows.
+        let published = resolver
+            .published_key_types(me.did(), ASSERTION_METHOD)
+            .await
+            .unwrap();
+        assert!(published.len() <= 1, "{published:?}");
+        verify_document(&doc, me.did(), ASSERTION_METHOD, &resolver)
+            .await
+            .unwrap();
     }
 }

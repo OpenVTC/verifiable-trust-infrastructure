@@ -423,9 +423,10 @@ pub(crate) fn declared_key_type(
 /// The key type of a method published as a `publicKeyJwk` — the form swiyu
 /// and EUDI issuers' DID documents use for P-256 keys (#1988).
 ///
-/// A JWK names the classical curves only, so this recognises Ed25519, X25519,
-/// P-256 and secp256k1 and refuses the rest by name. ML-DSA has no JWK form
-/// here: a PQC key must be published as a Multikey.
+/// Recognises the classical curves — Ed25519, X25519, P-256 and secp256k1 —
+/// and an RFC 9964 `AKP` key, whose `alg` (`ML-DSA-44`, `-65`, `-87`) names
+/// its parameter set, so an ML-DSA key may be published as a JWK as well as a
+/// Multikey. Anything else is refused by name.
 fn jwk_key_type(
     entry: &affinidi_did_common::verification_method::VerificationMethod,
 ) -> Result<KeyType, DataIntegrityError> {
