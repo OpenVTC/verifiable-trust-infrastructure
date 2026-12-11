@@ -103,8 +103,7 @@ dependencies = [
 [[package]]
 name = "affinidi-bbs"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e80ac9ad101974ab5ee0d1150c8b763f1bdc8c419301ae0ea4074b49734549c"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
  "bls12_381_plus",
  "hash2curve",
@@ -127,9 +126,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ec5febd79585bc9723e158c44cdae404988cb1264cef6079efcd906021ef8bd"
+version = "0.5.2"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -156,9 +154,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-data-integrity"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217426960f1dd0abca6918a3ba7a1052aa8f7d0623b21eca3cbba3845ffb25da"
+version = "0.10.1"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -310,9 +307,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "508445ae5a01caf7b056abd40db7557b770b4277bb02ab82e443218e767775ba"
+version = "0.2.1"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
  "bs58",
  "serde",
@@ -772,11 +768,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-rdf-encoding"
-version = "0.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbcc5467f19e97fbe37821ff9075041775553be5c47d214f3f93797e7603064e"
+version = "0.1.13"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
- "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
@@ -798,9 +792,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fef9697f6d8ab62094ec98fc8c22436c8d88850bb310aa2111940e6fec029efb"
+version = "0.7.2"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=b7df6f95bf12989347f061f73a0bb461fd639b46#b7df6f95bf12989347f061f73a0bb461fd639b46"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -3425,7 +3418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4089,7 +4082,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8355,7 +8348,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9141,7 +9134,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9199,7 +9192,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9463,7 +9456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43fb82d550b07e6f929a58d7d0935182602f48ddead875f5ee313c41c8f07fe"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -10245,10 +10238,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13365,7 +13358,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

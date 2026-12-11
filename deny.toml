@@ -287,6 +287,8 @@ allow = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# dev branch only: remove when affinidi-data-integrity 0.10.1 is released
+allow-git = ["https://github.com/affinidi/affinidi-tdk-rs"]
 
 [bans]
 # A `*` requirement accepts any release, including one published tomorrow.
