@@ -31,8 +31,14 @@ const MIN_TIMESTAMP_MS: u64 = 1_767_225_600_000;
 /// Latest timestamp accepted (2100-01-01T00:00:00Z).
 const MAX_TIMESTAMP_MS: u64 = 4_102_444_800_000;
 
-/// A measurement bounded more loosely than this never adjusts the clock.
+/// After boot, a measurement bounded more loosely than this never adjusts the
+/// clock: the clock is already within a few milliseconds, so it would be noise.
 const MAX_UNCERTAINTY_NS: i64 = 10 * NS_PER_MS;
+/// At boot the clock may be up to half a second off, so stepping it on any
+/// measurement tighter than that is an improvement; later rounds tighten it.
+/// A cap at the steady-state bound would refuse to boot on a host whose NSM
+/// device is merely slow to sign.
+const BOOT_MAX_UNCERTAINTY_NS: i64 = 100 * NS_PER_MS;
 /// After boot, step only above the largest offset the kernel can slew at once.
 const STEP_NS: i64 = 500 * NS_PER_MS;
 /// Consecutive rounds such an offset must persist before the step.
@@ -44,7 +50,8 @@ pub const OFFSET_SECONDS: &str = "enclave_clock_offset_seconds";
 pub const ERROR_BOUND_SECONDS: &str = "enclave_clock_error_bound_seconds";
 /// The kernel's learned rate correction, in parts per million (gauge).
 pub const FREQUENCY_PPM: &str = "enclave_clock_frequency_ppm";
-/// Seconds since the clock was last measured (gauge).
+/// Seconds since the clock was last measured (gauge), set every round whether
+/// or not it measured anything, so it grows while measurement fails.
 pub const MEASUREMENT_AGE_SECONDS: &str = "enclave_clock_measurement_age_seconds";
 /// Times the clock was stepped (counter).
 pub const STEPS_TOTAL: &str = "enclave_clock_steps_total";
@@ -116,7 +123,12 @@ impl Sample {
 /// yet run long enough to be hurt. Later, slew; an offset too large to slew
 /// is an anomaly, and is stepped only once it has persisted.
 fn decide(state: State, m: Measurement) -> (Action, State) {
-    if m.uncertainty_ns > MAX_UNCERTAINTY_NS {
+    let cap = if state.synced {
+        MAX_UNCERTAINTY_NS
+    } else {
+        BOOT_MAX_UNCERTAINTY_NS
+    };
+    if m.uncertainty_ns > cap {
         return (Action::Hold, state);
     }
     // The part of the offset that its error bound cannot explain.
@@ -169,20 +181,34 @@ impl Outcome {
     }
 }
 
+/// The state a round leaves. A step the kernel refused leaves the clock where it
+/// was, so the round that asked for it is still owed: at boot the clock is
+/// still unverified, and later the persisting offset steps again next round
+/// rather than counting its confirmation rounds from zero.
+fn settle(state: State, next: State, action: Action, outcome: Outcome) -> State {
+    if outcome == Outcome::Refused && matches!(action, Action::Step(_)) {
+        state
+    } else {
+        next
+    }
+}
+
 /// The kernel reports its rate correction in parts per million scaled by 2^16.
 fn frequency_ppb(scaled_ppm: i64) -> i64 {
     scaled_ppm.saturating_mul(1_000) / 65_536
 }
 
 /// Report one round: the line the skew alarm is derived from, and the gauges.
-fn report(m: Measurement, frequency_ppb: i64, outcome: Outcome, boot: bool) {
+///
+/// `steps_total` is set, not incremented: the boot round runs before the
+/// service installs its metrics recorder, and the next round's report then
+/// still counts the boot step.
+fn report(m: Measurement, frequency_ppb: i64, outcome: Outcome, boot: bool, steps_total: u64) {
     metrics::gauge!(OFFSET_SECONDS).set(m.offset_ns as f64 / 1e9);
     metrics::gauge!(ERROR_BOUND_SECONDS).set(m.uncertainty_ns as f64 / 1e9);
     metrics::gauge!(FREQUENCY_PPM).set(frequency_ppb as f64 / 1e3);
     metrics::gauge!(MEASUREMENT_AGE_SECONDS).set(0.0);
-    if outcome == Outcome::Step {
-        metrics::counter!(STEPS_TOTAL).increment(1);
-    }
+    metrics::counter!(STEPS_TOTAL).absolute(steps_total);
     let (offset_us, uncertainty_us) = (m.offset_ns / 1_000, m.uncertainty_ns / 1_000);
     let action = outcome.as_str();
     if outcome == Outcome::Step && !boot {
@@ -250,21 +276,25 @@ pub fn start() -> Result<(), AppError> {
 #[cfg(target_os = "linux")]
 mod kernel {
     use std::io;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use tracing::warn;
 
     use super::{
         Action, MEASUREMENT_AGE_SECONDS, Measurement, Outcome, Sample, State, decide,
-        document_timestamp_ms, frequency_ppb, report,
+        document_timestamp_ms, frequency_ppb, report, settle,
     };
     use crate::nitro::request_nsm_attestation;
-    use vti_common::error::{AppError, tee_attestation_error};
+    use vti_common::error::AppError;
 
     const INTERVAL: Duration = Duration::from_secs(60);
     const BOOT_RETRY: Duration = Duration::from_secs(1);
     const BOOT_LIMIT: Duration = Duration::from_secs(30);
     const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(3600);
+    /// The longest one round's requests may take. The deadline and the age
+    /// gauge must not depend on the NSM ioctl returning.
+    const MEASURE_TIMEOUT: Duration = Duration::from_secs(5);
     /// Requests per round; the one with the tightest bound is used.
     const SAMPLES: usize = 3;
     /// Kernel loop time constant matching `INTERVAL` (2^6 s), as ntpd pairs them.
@@ -352,17 +382,93 @@ mod kernel {
         Ok(i64::from(tx.freq))
     }
 
+    /// Takes measurements on a thread of its own, so a wedged NSM ioctl costs
+    /// that one thread and never the caller: [`Meter::measure`] gives up after
+    /// a timeout, and asks again only once the stuck request has returned.
+    struct Meter {
+        requests: Sender<()>,
+        results: Receiver<Result<Measurement, AppError>>,
+        in_flight: bool,
+    }
+
+    impl Meter {
+        fn spawn() -> Result<Self, AppError> {
+            let (requests, rx) = mpsc::channel::<()>();
+            let (tx, results) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("clock-measure".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        if tx.send(best_sample()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| clock_error(format!("measurement thread: {e}")))?;
+            Ok(Self {
+                requests,
+                results,
+                in_flight: false,
+            })
+        }
+
+        fn measure(&mut self) -> Result<Measurement, AppError> {
+            if self.in_flight {
+                // A result that arrives after its round gave up is stale: the
+                // clock may have been adjusted since. Discard it and ask again.
+                match self.results.try_recv() {
+                    Ok(_stale) => self.in_flight = false,
+                    Err(TryRecvError::Empty) => {
+                        return Err(clock_error(
+                            "the previous attestation request has not returned",
+                        ));
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(clock_error("the measurement thread has stopped"));
+                    }
+                }
+            }
+            self.requests
+                .send(())
+                .map_err(|_| clock_error("the measurement thread has stopped"))?;
+            self.in_flight = true;
+            match self.results.recv_timeout(MEASURE_TIMEOUT) {
+                Ok(result) => {
+                    self.in_flight = false;
+                    result
+                }
+                Err(RecvTimeoutError::Timeout) => Err(clock_error(format!(
+                    "attestation request did not return within {MEASURE_TIMEOUT:?}"
+                ))),
+                Err(RecvTimeoutError::Disconnected) => {
+                    Err(clock_error("the measurement thread has stopped"))
+                }
+            }
+        }
+    }
+
+    fn clock_error(msg: impl std::fmt::Display) -> AppError {
+        AppError::Internal(format!("enclave clock sync: {msg}"))
+    }
+
     struct Sync {
+        meter: Meter,
         state: State,
         measured_at: Instant,
-        refusal_logged: bool,
+        steps_total: u64,
+        refusal_logged_at: Option<Instant>,
         failure_logged_at: Option<Instant>,
+    }
+
+    /// `true` when nothing was logged at `at` within the interval.
+    fn due(at: Option<Instant>) -> bool {
+        at.is_none_or(|at| at.elapsed() >= FAILURE_LOG_INTERVAL)
     }
 
     impl Sync {
         /// Measure, correct and report. `Err` when nothing could be measured.
         fn round(&mut self) -> Result<(), AppError> {
-            let m = best_sample()?;
+            let m = self.meter.measure()?;
             let boot = !self.state.synced;
             let (action, next) = decide(self.state, m);
             let (outcome, scaled_ppm) = match (adjust(action), action) {
@@ -370,30 +476,33 @@ mod kernel {
                 (Ok(scaled_ppm), Action::Slew(_)) => (Outcome::Slew, scaled_ppm),
                 (Ok(scaled_ppm), Action::Hold) => (Outcome::Hold, scaled_ppm),
                 (Err(e), _) => {
-                    if !self.refusal_logged {
+                    if due(self.refusal_logged_at) {
                         warn!(error = %e, "enclave clock sync: the kernel refused the adjustment; measuring only");
-                        self.refusal_logged = true;
+                        self.refusal_logged_at = Some(Instant::now());
                     }
                     (Outcome::Refused, adjust(Action::Hold).unwrap_or(0))
                 }
             };
-            // A refused boot step leaves the clock off: the boot round is still owed.
-            if !(boot && outcome == Outcome::Refused && matches!(action, Action::Step(_))) {
-                self.state = next;
+            self.state = settle(self.state, next, action, outcome);
+            if outcome == Outcome::Step {
+                self.steps_total += 1;
             }
             self.measured_at = Instant::now();
             self.failure_logged_at = None;
-            report(m, frequency_ppb(scaled_ppm), outcome, boot);
+            report(
+                m,
+                frequency_ppb(scaled_ppm),
+                outcome,
+                boot,
+                self.steps_total,
+            );
             Ok(())
         }
 
         /// The clock keeps its learned rate; say so once, then hourly.
         fn report_failure(&mut self, e: &AppError) {
             metrics::gauge!(MEASUREMENT_AGE_SECONDS).set(self.measured_at.elapsed().as_secs_f64());
-            if self
-                .failure_logged_at
-                .is_none_or(|at| at.elapsed() >= FAILURE_LOG_INTERVAL)
-            {
+            if due(self.failure_logged_at) {
                 warn!(error = %e, "enclave clock sync: no usable sample");
                 self.failure_logged_at = Some(Instant::now());
             }
@@ -402,9 +511,11 @@ mod kernel {
 
     pub(super) fn start() -> Result<(), AppError> {
         let mut sync = Sync {
+            meter: Meter::spawn()?,
             state: State::default(),
             measured_at: Instant::now(),
-            refusal_logged: false,
+            steps_total: 0,
+            refusal_logged_at: None,
             failure_logged_at: None,
         };
         let deadline = Instant::now() + BOOT_LIMIT;
@@ -415,8 +526,8 @@ mod kernel {
                 Err(e) => e.to_string(),
             };
             if Instant::now() >= deadline {
-                return Err(tee_attestation_error(format!(
-                    "enclave clock not verified against the hypervisor within {BOOT_LIMIT:?}: {failure}"
+                return Err(clock_error(format!(
+                    "the clock was not verified against the hypervisor within {BOOT_LIMIT:?}: {failure}"
                 )));
             }
             std::thread::sleep(BOOT_RETRY);
@@ -431,7 +542,7 @@ mod kernel {
                     }
                 }
             })
-            .map_err(|e| tee_attestation_error(format!("enclave clock sync thread: {e}")))?;
+            .map_err(|e| clock_error(format!("sync thread: {e}")))?;
         Ok(())
     }
 }
@@ -543,9 +654,16 @@ mod tests {
                 SYNCED,
             ),
             (
+                "boot, a slow NSM device: step on the looser boot bound",
+                BOOT,
+                measurement(-450, 40),
+                Action::Step(-450 * NS_PER_MS),
+                SYNCED,
+            ),
+            (
                 "boot, loosely measured: the boot round is still owed",
                 BOOT,
-                measurement(-450, 11),
+                measurement(-450, 101),
                 Action::Hold,
                 BOOT,
             ),
@@ -613,8 +731,26 @@ mod tests {
     }
 
     #[test]
+    fn test_settle_a_refused_step_leaves_its_round_owed() {
+        let waiting = State {
+            synced: true,
+            over_step: STEP_CONFIRM_ROUNDS - 1,
+        };
+        let step = Action::Step(600 * NS_PER_MS);
+        // At boot: still unsynced, so `start` keeps trying and then refuses.
+        assert_eq!(settle(BOOT, SYNCED, step, Outcome::Refused), BOOT);
+        // Later: the persisting offset steps again next round.
+        assert_eq!(settle(waiting, SYNCED, step, Outcome::Refused), waiting);
+        assert_eq!(decide(waiting, measurement(600, 2)).0, step);
+        // A refused slew changes nothing a later round depends on.
+        let slew = Action::Slew(NS_PER_MS);
+        assert_eq!(settle(BOOT, SYNCED, slew, Outcome::Refused), SYNCED);
+        assert_eq!(settle(BOOT, SYNCED, step, Outcome::Step), SYNCED);
+    }
+
+    #[test]
     fn test_report_sets_gauges_and_counts_steps() {
-        let values_after = |outcome: Outcome| {
+        let values_after = |outcome: Outcome, steps_total: u64| {
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             metrics::with_local_recorder(&recorder, || {
@@ -623,6 +759,7 @@ mod tests {
                     frequency_ppb(-9 * 65_536),
                     outcome,
                     false,
+                    steps_total,
                 );
             });
             let mut values: Vec<(String, DebugValue)> = snapshotter
@@ -634,7 +771,7 @@ mod tests {
             values.sort_by(|a, b| a.0.cmp(&b.0));
             values
         };
-        let gauges = vec![
+        let mut gauges = vec![
             (
                 ERROR_BOUND_SECONDS.to_string(),
                 DebugValue::Gauge(0.002.into()),
@@ -649,10 +786,13 @@ mod tests {
                 DebugValue::Gauge((-0.45).into()),
             ),
         ];
-        assert_eq!(values_after(Outcome::Slew), gauges);
-        let mut stepped = gauges;
-        stepped.push((STEPS_TOTAL.to_string(), DebugValue::Counter(1)));
-        assert_eq!(values_after(Outcome::Step), stepped);
+        gauges.push((STEPS_TOTAL.to_string(), DebugValue::Counter(0)));
+        assert_eq!(values_after(Outcome::Slew, 0), gauges);
+        // A step made before the recorder existed (the boot round) is still
+        // counted by the next round's report.
+        gauges.pop();
+        gauges.push((STEPS_TOTAL.to_string(), DebugValue::Counter(1)));
+        assert_eq!(values_after(Outcome::Slew, 1), gauges);
     }
 
     #[test]
