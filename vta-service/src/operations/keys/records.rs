@@ -745,6 +745,59 @@ pub(super) fn open_list_cursor(cursor: &str, filters: &str) -> Option<String> {
     String::from_utf8(raw).ok().filter(|s| !s.is_empty())
 }
 
+/// Refuse to rename a key of a DID document the VTA holds — a verification
+/// method or an update key (VTI-KEY-021) — audited once, here, so every
+/// transport and any offline caller share the refusal.
+///
+/// Such a key is named by its DID URL (`keys/_shared/0.2` CONVENTIONS §6.1),
+/// and the VTA finds a DID's keys by those ids: a `#key-0` renamed to a bare
+/// name is a key its own DID no longer finds, and a record whose id no longer
+/// says what it is for. The recorded purpose decides; a record written before
+/// purposes existed is read by its id ([`KeyRecord::effective_purpose`]): a DID
+/// URL other than a `did:key`'s own.
+async fn refuse_renaming_a_did_documents_key(
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    record: &KeyRecord,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(purpose) = record
+        .effective_purpose()
+        .filter(|p| p.is_bound_to_a_did_document())
+    else {
+        return Ok(());
+    };
+    let key_id = record.key_id.as_str();
+    let reason = format!(
+        "key {key_id} is a key of a DID document ({purpose}) and keeps the DID URL it is \
+         published under: the DID finds its own keys by those ids, so it is never renamed. \
+         Address it by that DID URL (`pnm keys list` shows it). If its record no longer \
+         carries its DID URL, `pnm did-mgmt dids realign-keys <did>` names it after the \
+         DID's published document again; to replace the key itself, rotate the DID's keys"
+    );
+    tracing::warn!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id,
+        %purpose,
+        channel,
+        "key rename refused: the key belongs to a DID document",
+    );
+    audit::record_with_detail_best_effort(
+        audit,
+        "key.rename",
+        &auth.did,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        record.context_id.as_deref(),
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Validation(reason))
+}
+
 pub async fn rename_key(
     keys_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -763,6 +816,9 @@ pub async fn rename_key(
     // in its own namespace (VTI-B084).
     let stored_id = record.key_id.clone();
     let key_id = stored_id.as_str();
+
+    refuse_renaming_a_did_documents_key(audit, auth, &record, channel).await?;
+
     let old_store_key = keys::store_key(key_id);
 
     // The new name is taken, and kept, in the key's own namespace
@@ -1173,8 +1229,8 @@ mod tests {
     }
 
     /// VTI-KEY-021: `keys/create` records a free-standing key, whatever the
-    /// caller asks; and a DID's key keeps the purpose the VTA recorded through
-    /// a rename that takes its DID URL away.
+    /// caller asks, and a free-standing key keeps that purpose — and stays
+    /// renamable — through a rename.
     #[tokio::test]
     async fn vti_key_021_purpose_is_set_at_creation_and_survives_a_rename() {
         use vta_sdk::keys::KeyPurpose;
@@ -1182,38 +1238,188 @@ mod tests {
         let created = mint_derived(&h, "plain-purpose").await;
         assert_eq!(created.purpose, Some(KeyPurpose::FreeStanding));
 
-        let vm_id = "did:webvh:QmScid:example.com#key-0";
-        vta_keys::save_key_record(
-            &h.keys_ks,
-            vm_id,
-            "m/26'/2'/0'/7'",
-            KeyType::Ed25519,
-            "z6MkRegistryKey",
-            vm_id,
-            Some("test-ctx"),
-            None,
-            KeyPurpose::DidVerificationMethod,
-        )
-        .await
-        .unwrap();
         rename_key(
             &h.keys_ks,
             &h.audit,
             &h.super_admin_auth(),
-            vm_id,
-            "looks-free-standing",
+            "plain-purpose",
+            "still-free-standing",
             "test",
         )
         .await
-        .expect("rename");
+        .expect("a free-standing key is renamed");
         let renamed: KeyRecord = h
             .keys_ks
-            .get(keys::store_key("looks-free-standing"))
+            .get(keys::store_key(&vta_keys::owner::storage_id(
+                vta_keys::owner::VTA_HANDLE,
+                "still-free-standing",
+            )))
             .await
             .unwrap()
             .expect("the renamed record");
-        assert_eq!(renamed.purpose, Some(KeyPurpose::DidVerificationMethod));
-        assert!(renamed.is_bound_to_a_did_document());
+        assert_eq!(renamed.purpose, Some(KeyPurpose::FreeStanding));
+        assert!(!renamed.is_bound_to_a_did_document());
+    }
+
+    /// Store a key record at `key_id` with `purpose` — `None` writes a record
+    /// as it was stored before purposes existed.
+    async fn plant_purposed(
+        h: &TestHarness,
+        key_id: &str,
+        purpose: Option<vta_sdk::keys::KeyPurpose>,
+    ) {
+        vta_keys::save_key_record(
+            &h.keys_ks,
+            key_id,
+            "m/26'/2'/0'/7'",
+            KeyType::Ed25519,
+            "z6MkPlantedKey",
+            key_id,
+            Some("test-ctx"),
+            None,
+            purpose.unwrap_or(vta_sdk::keys::KeyPurpose::FreeStanding),
+        )
+        .await
+        .unwrap();
+        if purpose.is_none() {
+            let mut legacy: KeyRecord = h
+                .keys_ks
+                .get(keys::store_key(key_id))
+                .await
+                .unwrap()
+                .expect("planted");
+            legacy.purpose = None;
+            h.keys_ks
+                .insert(keys::store_key(key_id), &legacy)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Rename `key_id` with an audit sink that keeps its rows, returning the
+    /// outcome and the rows.
+    async fn rename_recorded(
+        h: &TestHarness,
+        key_id: &str,
+        new_key_id: &str,
+    ) -> (
+        Result<RenameKeyResultBody, AppError>,
+        Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>,
+    ) {
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+        let out = rename_key(
+            &h.keys_ks,
+            &audit,
+            &h.super_admin_auth(),
+            key_id,
+            new_key_id,
+            "test",
+        )
+        .await;
+        let rows = sink.rows.lock().await.clone();
+        (out, rows)
+    }
+
+    /// The refusal of renaming `key_id`, a key of a DID document: refused in
+    /// the operation, with the fix in the message, one `denied` audit row, and
+    /// the record left where it was.
+    async fn assert_rename_refused(h: &TestHarness, key_id: &str) {
+        let (out, rows) = rename_recorded(h, key_id, "a-bare-name").await;
+        let err = out.expect_err("a DID document's key must not be renamed");
+        assert!(
+            matches!(&err, AppError::Validation(m)
+                if m.contains(key_id) && m.contains("realign-keys")),
+            "{key_id}: {err:?}"
+        );
+        assert_eq!(rows.len(), 1, "{key_id}: one audit row: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.action, "key.rename");
+        assert_eq!(row.outcome, "denied");
+        assert_eq!(row.resource.as_deref(), Some(key_id));
+        assert!(
+            row.detail.as_deref().is_some_and(|d| d.contains(key_id)),
+            "{row:?}"
+        );
+        assert!(
+            h.keys_ks
+                .get::<KeyRecord>(keys::store_key(key_id))
+                .await
+                .unwrap()
+                .is_some(),
+            "{key_id}: the record stays at its DID URL"
+        );
+        assert!(
+            h.keys_ks
+                .get::<KeyRecord>(keys::store_key("a-bare-name"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{key_id}: nothing lands at the new name"
+        );
+    }
+
+    /// VTI-KEY-021, CONVENTIONS §6.1: a DID's verification-method key is named
+    /// by its DID URL, and the DID finds it by that id — never renamed.
+    #[tokio::test]
+    async fn vti_key_021_a_did_verification_method_key_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let vm_id = "did:webvh:QmScid:example.com#key-0";
+        plant_purposed(
+            &h,
+            vm_id,
+            Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
+        )
+        .await;
+        assert_rename_refused(&h, vm_id).await;
+    }
+
+    /// VTI-KEY-021: a DID's update key (a `did:webvh` pre-rotation key) is
+    /// refused the same way.
+    #[tokio::test]
+    async fn vti_key_021_a_did_update_key_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let update_id = "did:webvh:QmScid:example.com#pre-rotation-0";
+        plant_purposed(&h, update_id, Some(vta_sdk::keys::KeyPurpose::DidUpdate)).await;
+        assert_rename_refused(&h, update_id).await;
+    }
+
+    /// A record written before purposes existed and not yet backfilled is
+    /// read by its id: a DID URL other than a `did:key`'s own is a key of that
+    /// DID, and is refused.
+    #[tokio::test]
+    async fn vti_key_021_a_legacy_unmarked_did_url_record_is_never_renamed() {
+        let h = TestHarness::new().await;
+        let vm_id = "did:webs:example.com:EAbc#EKeyZero";
+        plant_purposed(&h, vm_id, None).await;
+        assert_rename_refused(&h, vm_id).await;
+    }
+
+    /// An administrator's credential (a `did:key`'s own key), marked or from
+    /// before purposes, and a free-standing key are not a DID document's keys:
+    /// each is still renamed, and the rename is audited as a success.
+    #[tokio::test]
+    async fn vti_key_021_keys_of_no_did_document_are_still_renamed() {
+        let h = TestHarness::new().await;
+        let admin = "did:key:z6MkAdminCred#z6MkAdminCred";
+        let legacy_did_key = "did:key:z6MkLegacy#z6MkLegacy";
+        plant_purposed(&h, admin, Some(vta_sdk::keys::KeyPurpose::AdminCredential)).await;
+        plant_purposed(&h, legacy_did_key, None).await;
+        mint_derived(&h, "free-standing").await;
+
+        for (from, to) in [
+            (admin, "admin-credential"),
+            (legacy_did_key, "legacy-did-key"),
+            ("free-standing", "free-standing-2"),
+        ] {
+            let (out, rows) = rename_recorded(&h, from, to).await;
+            assert_eq!(out.expect("renamed").key_id, to, "{from}");
+            assert!(
+                rows.iter()
+                    .any(|r| r.action == "key.rename" && r.outcome == "success"),
+                "{from}: {rows:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -873,6 +873,48 @@ async fn conventions_5_5_keys_revoke_refuses_a_key_bound_to_an_identity() {
     );
 }
 
+/// VTI-KEY-021: a key published in a role of an identity keeps its DID URL —
+/// `keys/rename` refuses it by the purpose activation recorded, so its custodian
+/// record, keyed by that id, is never orphaned.
+#[tokio::test]
+async fn vti_key_021_keys_rename_refuses_a_key_bound_to_an_identity() {
+    let h = H::new().await;
+    let (_pending, ids) = published(&h).await;
+    for id in &ids {
+        let err = crate::operations::keys::rename_key(
+            &h.keys_ks,
+            &h.audit,
+            &super_admin(),
+            id,
+            "a-bare-name",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, crate::error::AppError::Validation(m) if m.contains(id.as_str())),
+            "{id}: {err:?}"
+        );
+        assert!(
+            h.keys_ks
+                .get::<KeyRecord>(crate::keys::store_key(id))
+                .await
+                .unwrap()
+                .is_some(),
+            "{id}: the record stays at its DID URL"
+        );
+        assert!(binding(&h.keys_ks, id).await.unwrap().is_some(), "{id}");
+    }
+    assert_eq!(
+        h.recording
+            .actions("key.rename")
+            .iter()
+            .filter(|e| e.outcome == "denied")
+            .count(),
+        ids.len()
+    );
+}
+
 /// Absence is most restrictive: a custodian record this build cannot read
 /// still seals its key.
 #[tokio::test]
