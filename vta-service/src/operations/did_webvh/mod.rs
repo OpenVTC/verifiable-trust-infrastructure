@@ -15,6 +15,7 @@ pub(crate) mod presentation;
 mod realign;
 mod register_server;
 mod servers;
+pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
 pub(crate) mod webvh_keys;

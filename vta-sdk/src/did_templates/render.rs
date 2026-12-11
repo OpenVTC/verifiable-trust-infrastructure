@@ -67,25 +67,38 @@ pub(super) fn render(tpl: &DidTemplate, vars: &TemplateVars) -> Result<Value, Te
         }
     }
 
-    // Convention: a template that declares `SERVICE_SIGN_IN_PORTAL` (the
-    // `did-host-http*` built-ins) gets its `SignInPortal` entry derived from
-    // `URL` — `<origin>/login`, what a DID-hosting control plane serves and
+    // Convention: a template that declares `SERVICE_SIGN_IN_PORTAL` (every
+    // `did-host-*` built-in) gets its `SignInPortal` entry derived from `URL`
+    // — `<origin>/login`, what a DID-hosting control plane serves and
     // publishes for itself — so the callers that only ever set `URL`
     // (`build_webvh_provision_ask`) mint a DID wallets can sign in to. Only for
     // an https `URL`; otherwise the declared `null` default prunes the entry.
-    // A caller-supplied value, `null` included, always wins.
-    if tpl
-        .optional_vars
-        .contains_key(super::SIGN_IN_PORTAL_SERVICE_VAR)
-        && !vars.contains(super::SIGN_IN_PORTAL_SERVICE_VAR)
-        && let Some(url) = effective.get("URL").and_then(Value::as_str)
-    {
-        let did = effective
-            .get("DID")
-            .and_then(Value::as_str)
-            .unwrap_or("{DID}");
-        if let Ok(entry) = super::sign_in_portal_service(did, url) {
-            effective.insert(super::SIGN_IN_PORTAL_SERVICE_VAR.into(), entry);
+    // `SERVICE_TRUST_TASKS` (`did-host-didcomm`, `did-host-tsp`, which write no
+    // literal `{URL}/api` entry) is derived the same way, as `<origin>/api`,
+    // for an https or loopback-http `URL`. A caller-supplied value, `null`
+    // included, always wins.
+    let did = effective
+        .get("DID")
+        .and_then(Value::as_str)
+        .unwrap_or("{DID}")
+        .to_string();
+    let derived: [(&str, fn(&str, &str) -> Result<Value, TemplateError>); 2] = [
+        (
+            super::SIGN_IN_PORTAL_SERVICE_VAR,
+            super::sign_in_portal_service,
+        ),
+        (
+            super::TRUST_TASK_HTTPS_SERVICE_VAR,
+            super::trust_task_https_service,
+        ),
+    ];
+    for (var, build) in derived {
+        if tpl.optional_vars.contains_key(var)
+            && !vars.contains(var)
+            && let Some(url) = effective.get("URL").and_then(Value::as_str)
+            && let Ok(entry) = build(&did, url)
+        {
+            effective.insert(var.into(), entry);
         }
     }
 

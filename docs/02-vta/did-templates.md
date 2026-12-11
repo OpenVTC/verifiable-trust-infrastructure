@@ -221,7 +221,8 @@ Signing in to a DID-hosting console with a wallet uses a sign-in trigger link
 node's DID and needs two entries in its document:
 
 - `TrustTaskHTTPS` — the base it POSTs `<base>/trust-tasks` to. The
-  `did-host-http*` templates publish `{URL}/api`.
+  `did-host-http*` templates publish `{URL}/api`; `did-host-didcomm` and
+  `did-host-tsp` publish `<origin of URL>/api` (below).
 - `SignInPortal` — the page the sign-in link is activated from. The wallet
   compares the **origin** of this endpoint with the page's origin and refuses
   a mismatch, or a document without the entry. The user sees "This code can't
@@ -247,36 +248,101 @@ member. It is emitted only for an `https` `URL`; a plain-`http` development
 node gets no entry. A caller can supply `SERVICE_SIGN_IN_PORTAL` itself (for a
 console on another origin), or supply `null` to leave the entry out.
 
-The templates for nodes that serve no login page — `did-host-didcomm`,
-`did-host-tsp` (witnesses, watchers) and `didcomm-mediator` — do not declare
-it. `vtc-host` publishes its own `SignInPortal`, at the member portal
-(`SIGN_IN_PORTAL_PATH`, default `/members/`).
+`did-host-didcomm` and `did-host-tsp` advertise no hosting endpoint, so they
+write no literal `{URL}/api` entry. They declare both entries as variables
+instead — `SERVICE_TRUST_TASKS` and `SERVICE_SIGN_IN_PORTAL`, each with a
+`null` default — and the renderer derives them from `URL` when the caller
+supplies one: `TrustTaskHTTPS` at `<origin of URL>/api` (https, or plain http
+to a loopback host for a development node) and `SignInPortal` at
+`<origin of URL>/login` (https only), appended after the transports. A
+DID-hosting node minting its own DID always supplies its public URL (DID
+hosting's `build_webvh_provision_ask`), so its DID gets both. A witness or
+watcher minted against a hosting server with `WEBVH_SERVER` and no `URL` gets
+neither: it serves no console. Supply either variable as `null` to leave it
+out.
 
-### Adding it to an existing DID
+So every `did-host-*` built-in, given an https public URL, mints a DID with
+exactly the entries DID hosting's own readiness check expects:
 
-Only DIDs minted from now on get the entry; an existing document is never
-changed for you. A node minted earlier from a `did-host-http*` template (the
-case that surfaced this was `webvh.storm.ws`) gets it with a document edit at
-the VTA that manages the DID:
+| Template | `TrustTaskHTTPS` | `SignInPortal` |
+|---|---|---|
+| `did-host-http`, `did-host-http-tsp`, `did-host-http-didcomm` | `{URL}/api` (literal) | `<origin of URL>/login` |
+| `did-host-didcomm`, `did-host-tsp` | `<origin of URL>/api`, when `URL` is given | `<origin of URL>/login`, when `URL` is https |
+
+The other templates — `didcomm-mediator`, `ai-agent`, `dtg-witness` and the
+rest — serve no login page and declare neither. `vtc-host` publishes its own
+`SignInPortal`, at the member portal (`SIGN_IN_PORTAL_PATH`, default
+`/members/`).
+
+### Existing DIDs: the VTA adds them
+
+A node minted earlier (the case that surfaced this was a `did-host-didcomm`
+node, `did:webvh:…:dids-orbis.ic3.dev`, minted without either entry) cannot fix
+its own document: the VTA holds the update keys and rotates them on every
+version. So the VTA does it. Shortly after it starts, and about daily while it
+runs, it checks the DID-hosting node DIDs it manages and publishes a new
+version for any that lacks either entry.
+
+**Which DIDs.** A DID record does not say which template it was rendered
+from, and the document cannot say either: `did-host-didcomm` renders exactly
+the shape of `ai-agent`. So the VTA goes by registration, not shape. A DID is
+a hosting node's own DID when it is the DID of a hosting server registered
+with this VTA (`vta webvh add-server --id <id> --did <node-did>`), and the VTA
+upgrades it only when it also publishes that DID **on that same server**. The
+node then serves its own DID, so the DID's host (with its port, if the DID
+encodes one) is the node's origin, which is where its console is. The VTA
+skips, with a warning naming the fix, a node DID that is serverless here (it
+does not publish it; attach it with
+`pnm did-mgmt dids register --did <did> --server <id>`), and one published on
+another server (its host is not the node's origin). Deactivated DIDs are
+skipped.
+
+**What it changes.** Only the missing entries are appended, with the shapes
+above. Keys, parameters and every other service are left as they are. An
+entry of the right type at the wrong endpoint, or the `#trust-tasks` /
+`#sign-in-portal` id used by another type, is never replaced: the VTA logs a
+warning and leaves it to you. The new version goes through the same update
+path as `pnm did-mgmt dids edit`, so the update keys rotate, pre-rotation
+commitments and witnesses are handled, and the new log entry is published to
+the host as for any update. Each publish is logged at INFO with what was
+added, and audited twice: `did.update:did-host-sign-in-services` (the update)
+and `did.sign-in-services.add` (what was added, or why it failed), both with
+the actor `internal:did-host-sign-in`. That actor is the VTA's own maintenance,
+authorised as admin of the DID's context alone; it needs no approval because
+no request is made.
+
+The update is pinned to the version it was built from, so a concurrent update
+(another replica, an operator's edit) makes it read the document again rather
+than overwrite anything. A DID that already has both entries is left alone, so
+restarts and replicas publish nothing further.
+
+**Turning it off.** It is on by default. To stop it:
+
+```toml
+[dids]
+did_host_sign_in_services = false
+```
+
+The setting is read before every pass, so it takes effect without a restart.
+
+### Adding it by hand
+
+For a node DID the VTA does not upgrade (above), or a console served on
+another origin, edit the document at the VTA that manages the DID:
 
 ```sh
 pnm did-mgmt dids edit --did <did>
 ```
 
-Add this to `service`, with the origin your console is served on, then save
+Add these to `service`, with the origin your console is served on, then save
 and confirm. The VTA publishes the new log entry to the host.
 
 ```json
-{
-  "id": "<did>#sign-in-portal",
-  "type": "SignInPortal",
-  "serviceEndpoint": "https://<console-host>/login"
-}
+{ "id": "<did>#trust-tasks", "type": "TrustTaskHTTPS", "serviceEndpoint": "https://<console-host>/api" },
+{ "id": "<did>#sign-in-portal", "type": "SignInPortal", "serviceEndpoint": "https://<console-host>/login" }
 ```
 
-If the document has no `TrustTaskHTTPS` entry either, add
-`{ "id": "<did>#trust-tasks", "type": "TrustTaskHTTPS", "serviceEndpoint": "https://<console-host>/api" }`
-in the same edit. For a scripted run pass the edited document with
+For a scripted run pass the edited document with
 `--document <file> --no-confirm`
 (see [did:webvh update](did-webvh-update.md)).
 
@@ -364,8 +430,9 @@ template without explicit scope is **context → global → builtin**:
     X25519 `keyAgreement` key (`#key-1`). Advertises `#tsp` (`TSPTransport`) and
     `#didcomm` (`DIDCommMessaging`), both naming `MEDIATOR_DID` (required), TSP
     first, and **no** `VTARest` or other HTTP endpoint: a witness has no HTTPS
-    door in v1. As with `did-host-didcomm`, `URL` or `WEBVH_SERVER` tells the VTA
-    where to publish the log but appears nowhere in the document. Not the
+    door in v1. `URL` or `WEBVH_SERVER` tells the VTA where to publish the log but
+    appears nowhere in the document (unlike `did-host-didcomm`, which derives
+    its wallet sign-in entries from `URL`). Not the
     did:webvh log witness the `did-host-*` descriptions mention (for which
     `pnm did-templates init witness` remains an alias of `did-host-didcomm`) —
     this is the witness of `witness/session/0.2`. Curated builder:
@@ -382,7 +449,10 @@ template without explicit scope is **context → global → builtin**:
     you also need DIDComm, use `did-host-http-didcomm`.
   - `did-host-didcomm` — node whose DID exposes a `DIDCommMessaging` service
     via a shared mediator and **no** HTTP resolution endpoint. Use for
-    witness, watcher, or any service consumed via DIDComm only.
+    witness, watcher, or any service consumed via DIDComm only. Given `URL`,
+    it also advertises `TrustTaskHTTPS` and `SignInPortal` on the URL's
+    origin (see
+    [Wallet sign-in on a DID-hosting node](#wallet-sign-in-on-a-did-hosting-node-signinportal)).
   - `did-host-http-tsp` — TSP-only sibling of `did-host-http-didcomm`:
     exposes a `WebVHHosting` service **and** a `TSPTransport` service via a
     mediator, but **no** DIDComm. Use for a TSP-only node that also
@@ -390,7 +460,8 @@ template without explicit scope is **context → global → builtin**:
   - `did-host-tsp` — TSP-only sibling of `did-host-didcomm`: exposes a single
     `TSPTransport` service via a shared mediator and **no** HTTP resolution
     endpoint or DIDComm. Use for a witness, watcher, or any service consumed
-    over TSP only.
+    over TSP only. Like `did-host-didcomm`, given `URL` it also advertises
+    the wallet sign-in entries.
 
   Legacy template names from two earlier generations — `webvh-control` /
   `webvh-daemon` / `webvh-server` and `did-hosting-control` /
