@@ -247,8 +247,8 @@ as `keys.sign-jws` (`alg`, `typ`, the SHA-256 of the signing input — never the
 payload) or `keys.sign-csr` (subject, alternative names, the SHA-256 of the
 signed request).
 
-An issuer whose key stays in the VTA uses `keys/sign-document/0.1`: an
-`eddsa-jcs-2022` Data Integrity proof over a JSON document — a credential, or a
+An issuer whose key stays in the VTA uses `keys/sign-document` (0.1, 0.2, 0.3): a
+Data Integrity proof over a JSON document — a credential, or a
 member's external directory card — made **only as the DID the document names**
 in `issuer` or `controller`. The VTA reads that DID's document itself (from the
 identifier for a `did:key` or `did:peer`, from its own log for a `did:webvh` it
@@ -256,7 +256,11 @@ minted, otherwise by resolving it — never from the request), refuses a key tha
 is not one of its verification methods (`issuerMismatch`) or not listed under the
 requested purpose (`purposeNotAuthorized`, `assertionMethod` by default), refuses
 a document that already carries a proof, and builds the proof configuration and
-hash data itself. A key that authorizes the log of a `did:webvh` this VTA holds
+hash data itself. The key decides the cryptosuite: an Ed25519 key makes
+`eddsa-jcs-2022` (SHA-256) at every version; an ML-DSA-87 key makes
+`mldsa87-jcs-2024` (SHA-512, `proofValue` base58btc) at 0.3 only, and 0.1 / 0.2
+refuse it as `keyTypeUnsupported`, as every version refuses any other key type.
+A key that authorizes the log of a `did:webvh` this VTA holds
 (an update key or a pre-rotation key) signs only as that `did:webvh`, never as
 its own `did:key`: a proof by `did:key:<update key>` is exactly a log entry's, so
 signing a caller's document that way would let any holder of `sign-document` in

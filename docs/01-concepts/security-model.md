@@ -410,7 +410,7 @@ Escalate privileges
 ### Retiring an algorithm
 
 The Data Integrity cryptosuites a node accepts are `eddsa-jcs-2022`,
-`ecdsa-jcs-2019` and `mldsa44-jcs-2024`
+`ecdsa-jcs-2019`, `mldsa44-jcs-2024` and `mldsa87-jcs-2024`
 (`vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`). An operator retires
 one without a software change (VTI-KEY-013), in the VTA's or the VTC's
 `config.toml`:
