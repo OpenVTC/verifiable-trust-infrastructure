@@ -187,6 +187,22 @@ export function segmentError(value: string, what = "owner"): string | null {
   return null;
 }
 
+/** The most segments a repository path has: 20 levels of subgroup and the project. */
+export const MAX_REPO_PATH_SEGMENTS = 21;
+
+/** A repository path under its owner: one segment, or `/`-joined subgroups and the project. */
+export function repoPathError(value: string): string | null {
+  if (!value) return "Name the repository.";
+  const segments = value.split("/");
+  if (segments.some((s) => !s)) return "No leading, trailing or doubled slashes.";
+  if (segments.length > MAX_REPO_PATH_SEGMENTS) return `At most ${MAX_REPO_PATH_SEGMENTS} names in the path.`;
+  for (const s of segments) {
+    const e = segmentError(s, "repository");
+    if (e) return e;
+  }
+  return null;
+}
+
 // DID Core §3.1: `did:` method-name `:` method-specific-id, where
 // method-name = 1*method-char (a-z, 0-9) and method-specific-id =
 // *( *idchar ":" ) 1*idchar, idchar = ALPHA / DIGIT / "." / "-" / "_" /

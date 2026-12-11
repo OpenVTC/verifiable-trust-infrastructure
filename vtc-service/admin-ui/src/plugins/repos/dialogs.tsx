@@ -44,6 +44,7 @@ import {
   MAX_REASON,
   ratifyTask,
   reasonError,
+  repoPathError,
   reseatTask,
   revokeTask,
   segmentError,
@@ -500,7 +501,7 @@ export function AdoptDialog({
   const waiver = useSingleAdminMode() && isSelfGrant(viewer, owner, "git.repo.own");
 
   const submit = () => {
-    const nameErr = fixed ? null : segmentError(name.trim(), "repository");
+    const nameErr = fixed ? null : repoPathError(name.trim());
     const resource = fixed ?? `${namespaceResource}/${name.trim()}`;
     const next = { name: nameErr, owner: didError(owner) };
     setErrors(next);
