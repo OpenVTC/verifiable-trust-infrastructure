@@ -41,6 +41,10 @@
 //! pending key is while its plan waits, and the custodian record and export
 //! policy a key gets when its plan is applied (CONVENTIONS §2.1 item 6, §5.5).
 //!
+//! **Listing** (step 8): [`listing`] is the public projection of an
+//! identity's keys that `vta/dids/keys/list` answers with, read from its
+//! verified history (CONVENTIONS §8, §11).
+//!
 //! Level-3 role keys and the recovery commitment follow in later steps
 //! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration, and
 //! the store plans are kept in, stay in `vta-service`; this crate does no I/O.
@@ -49,6 +53,7 @@ use serde_json::{Map, Value, json};
 
 mod identity;
 pub mod key_use;
+pub mod listing;
 pub mod plan;
 pub mod registry;
 mod render;

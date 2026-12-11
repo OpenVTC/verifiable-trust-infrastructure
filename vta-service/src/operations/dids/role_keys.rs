@@ -155,6 +155,33 @@ pub async fn binding(
     })))
 }
 
+/// Every custodian record bound to `did`, with the key record it binds, in
+/// key-id order (`vta/dids/keys/list`'s custody projection, CONVENTIONS §11).
+///
+/// A custodian record this build cannot read is skipped here rather than
+/// read as restrictive: a listing states what it can attribute, and an
+/// unreadable row names no identity.
+pub async fn bindings_for(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Vec<(RoleBinding, Option<KeyRecord>)>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            continue;
+        };
+        if b.did != did {
+            continue;
+        }
+        let record = keys_ks
+            .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+            .await?;
+        out.push((b, record));
+    }
+    out.sort_by(|a, b| a.0.key_id.cmp(&b.0.key_id));
+    Ok(out)
+}
+
 /// Whether any custodian record names `preview_id` as the plan that minted
 /// it: a plan with bound keys was applied, and is never reaped.
 pub async fn plan_has_bound_keys(

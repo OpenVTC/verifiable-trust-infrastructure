@@ -73,7 +73,10 @@ tsp = [
     # The shared durable relationship store (`vti_common::relationship_store`).
     "vti-common/tsp",
 ]
-webvh = ["dep:didwebvh-rs", "dep:urlencoding", "dep:vta-webvh", "vta-vault/webvh", "vta-keyspaces/webvh", "vta-backup/webvh"]
+# `vta-sdk/key-assurance-webvh`: `vta/dids/keys/list` states a key-role
+# identity's level as a verifier establishes it over its did:webvh log
+# (VTI-KEY-199).
+webvh = ["dep:didwebvh-rs", "dep:urlencoding", "dep:vta-webvh", "vta-vault/webvh", "vta-keyspaces/webvh", "vta-backup/webvh", "vta-sdk/key-assurance-webvh"]
 # The setup engine (`vta_service::setup`). Carries `vti-common/cli-synthesis`:
 # setup runs before any caller can authenticate, as the local operator.
 setup = ["webvh", "dep:tempfile", "vti-common/cli-synthesis"]
