@@ -1,18 +1,20 @@
 //! Compact-JWS verification over a resolved public key — the one place an
 //! SD-JWT-VC issuer signature or holder key-binding JWT is checked.
 //!
-//! Three signature algorithms, one per curve this workspace verifies on
-//! behalf of a credential:
+//! One signature algorithm per key type this workspace verifies:
 //!
 //! | Key | JWS `alg` |
 //! |---|---|
 //! | Ed25519 | `EdDSA` (or the fully-specified `Ed25519`, RFC 9864) |
 //! | P-256 | `ES256` |
 //! | secp256k1 | `ES256K` (RFC 8812) |
+//! | ML-DSA-44 / -65 / -87 | `ML-DSA-44` / `ML-DSA-65` / `ML-DSA-87` (RFC 9964) |
 //!
 //! P-256 is what the Swiss swiyu stack and the EU EUDI profiles issue with
 //! and bind holders to (#1988); secp256k1 is accepted alongside it so a
-//! wallet keyed on that curve is not refused for the curve alone.
+//! wallet keyed on that curve is not refused for the curve alone. ML-DSA is
+//! verified by `vta_signing` (pure ML-DSA, empty context, as RFC 9964
+//! specifies), all three parameter sets, whether or not the VTA mints that set.
 //!
 //! # The algorithm comes from the key, never from the token
 //!
@@ -41,6 +43,10 @@ use serde_json::Value;
 const ED25519_PUB: [u8; 2] = [0xed, 0x01];
 const P256_PUB: [u8; 2] = [0x80, 0x24];
 const SECP256K1_PUB: [u8; 2] = [0xe7, 0x01];
+/// `mldsa-44-pub` 0x1210, `mldsa-65-pub` 0x1211, `mldsa-87-pub` 0x1212.
+const MLDSA44_PUB: [u8; 2] = [0x90, 0x24];
+const MLDSA65_PUB: [u8; 2] = [0x91, 0x24];
+const MLDSA87_PUB: [u8; 2] = [0x92, 0x24];
 
 /// Why a JWS, or the key that should verify it, was refused.
 #[derive(Debug, thiserror::Error)]
@@ -86,13 +92,22 @@ pub enum JwsKey {
     P256(Vec<u8>),
     /// A secp256k1 public key as a compressed SEC1 point — `alg: ES256K`.
     Secp256k1(Vec<u8>),
+    /// An ML-DSA-44 public key, FIPS 204 encoded (1312 bytes) — `alg:
+    /// ML-DSA-44`.
+    MlDsa44(Vec<u8>),
+    /// An ML-DSA-65 public key, FIPS 204 encoded (1952 bytes) — `alg:
+    /// ML-DSA-65`.
+    MlDsa65(Vec<u8>),
+    /// An ML-DSA-87 public key, FIPS 204 encoded (2592 bytes) — `alg:
+    /// ML-DSA-87`.
+    MlDsa87(Vec<u8>),
 }
 
 impl JwsKey {
     /// The key a DID verification method resolved to.
     ///
-    /// Refuses any key type other than the three this module verifies with —
-    /// an X25519 key-agreement key or an ML-DSA key signs no JWS here.
+    /// Refuses any key type this module does not verify with — an X25519
+    /// key-agreement key signs no JWS.
     pub fn from_resolved(key: &ResolvedKey) -> Result<Self, JwsError> {
         let bytes = key.public_key_bytes.as_slice();
         match key.key_type {
@@ -104,20 +119,25 @@ impl JwsKey {
             }
             KeyType::P256 => Ok(Self::P256(compress_sec1(bytes, "P-256")?)),
             KeyType::Secp256k1 => Ok(Self::Secp256k1(compress_sec1(bytes, "secp256k1")?)),
+            KeyType::MlDsa44 => Self::ml_dsa(vta_signing::Algorithm::MlDsa44, bytes),
+            KeyType::MlDsa65 => Self::ml_dsa(vta_signing::Algorithm::MlDsa65, bytes),
+            KeyType::MlDsa87 => Self::ml_dsa(vta_signing::Algorithm::MlDsa87, bytes),
             other => Err(JwsError::Key(format!(
-                "a {other:?} key does not verify JWS signatures here (Ed25519, P-256 and \
-                 secp256k1 do)"
+                "a {other:?} key does not verify JWS signatures here (Ed25519, P-256, \
+                 secp256k1 and ML-DSA do)"
             ))),
         }
     }
 
     /// A public JWK — the `cnf.jwk` an issuer binds a holder to (RFC 7800).
     ///
-    /// Accepts OKP/Ed25519 (RFC 8037) and EC with `crv` `P-256` or `secp256k1`.
-    /// A JWK carrying a private component (`d`) is refused: a holder-binding
-    /// key that discloses its private half binds nobody.
+    /// Accepts OKP/Ed25519 (RFC 8037), EC with `crv` `P-256` or `secp256k1`,
+    /// and AKP with `alg` `ML-DSA-44`, `ML-DSA-65` or `ML-DSA-87` (RFC 9964).
+    /// A JWK carrying a private component (`d`, or an AKP's `priv`) is
+    /// refused: a holder-binding key that discloses its private half binds
+    /// nobody.
     pub fn from_jwk(jwk: &Value) -> Result<Self, JwsError> {
-        if jwk.get("d").is_some() {
+        if jwk.get("d").is_some() || jwk.get("priv").is_some() {
             return Err(JwsError::Key(
                 "the JWK carries a private key (`d`); a binding key must be public".into(),
             ));
@@ -132,6 +152,19 @@ impl JwsKey {
                 .map_err(|e| JwsError::Key(format!("the JWK `{name}` is not base64url: {e}")))
         };
         let kty = jwk.get("kty").and_then(Value::as_str);
+        if kty == Some("AKP") {
+            // RFC 9964 §5: an AKP key names its one algorithm in `alg`.
+            let alg = jwk.get("alg").and_then(Value::as_str).unwrap_or_default();
+            let algorithm = vta_signing::Algorithm::from_jose_name(alg)
+                .filter(|a| a.is_ml_dsa())
+                .ok_or_else(|| {
+                    JwsError::Key(format!(
+                        "an AKP JWK with alg {alg:?} is not supported (ML-DSA-44, ML-DSA-65 \
+                         and ML-DSA-87 are)"
+                    ))
+                })?;
+            return Self::ml_dsa(algorithm, &member("pub")?);
+        }
         let crv = jwk.get("crv").and_then(Value::as_str);
         match (kty, crv) {
             (Some("OKP"), Some("Ed25519")) => {
@@ -162,14 +195,16 @@ impl JwsKey {
                 })
             }
             _ => Err(JwsError::Key(format!(
-                "a JWK with kty {kty:?} and crv {crv:?} is not supported (OKP/Ed25519, EC/P-256 \
-                 and EC/secp256k1 are)"
+                "a JWK with kty {kty:?} and crv {crv:?} is not supported (OKP/Ed25519, EC/P-256, \
+                 EC/secp256k1 and AKP/ML-DSA are)"
             ))),
         }
     }
 
-    /// The key a `did:key` names: Ed25519 (`z6Mk…`), P-256 (`zDn…`) or
-    /// secp256k1 (`zQ3s…`). Any fragment is ignored — a `did:key` has one key.
+    /// The key a `did:key` (or a `Multikey`'s `publicKeyMultibase`, with the
+    /// `did:key:` in front) names: Ed25519 (`z6Mk…`), P-256 (`zDn…`),
+    /// secp256k1 (`zQ3s…`) or ML-DSA-44/65/87 (multicodec 0x1210 / 0x1211 /
+    /// 0x1212). Any fragment is ignored — a `did:key` has one key.
     pub fn from_did_key(did: &str) -> Result<Self, JwsError> {
         let id = did.split('#').next().unwrap_or(did);
         let mb = id
@@ -191,19 +226,48 @@ impl JwsKey {
             Some((p, key)) if p == SECP256K1_PUB => {
                 Ok(Self::Secp256k1(compress_sec1(key, "secp256k1")?))
             }
+            Some((p, key)) if p == MLDSA44_PUB => {
+                Self::ml_dsa(vta_signing::Algorithm::MlDsa44, key)
+            }
+            Some((p, key)) if p == MLDSA65_PUB => {
+                Self::ml_dsa(vta_signing::Algorithm::MlDsa65, key)
+            }
+            Some((p, key)) if p == MLDSA87_PUB => {
+                Self::ml_dsa(vta_signing::Algorithm::MlDsa87, key)
+            }
             _ => Err(JwsError::Key(format!(
-                "{id} is not an Ed25519, P-256 or secp256k1 did:key"
+                "{id} is not an Ed25519, P-256, secp256k1 or ML-DSA did:key"
             ))),
         }
     }
 
-    /// The curve's name, for messages.
+    /// An ML-DSA key of the parameter set `algorithm` names, its length
+    /// checked.
+    fn ml_dsa(algorithm: vta_signing::Algorithm, bytes: &[u8]) -> Result<Self, JwsError> {
+        let key = vta_signing::PublicKey::ml_dsa(algorithm, bytes)
+            .map_err(|e| JwsError::Key(e.to_string()))?;
+        let bytes = key.as_bytes().to_vec();
+        match key.algorithm() {
+            vta_signing::Algorithm::MlDsa44 => Ok(Self::MlDsa44(bytes)),
+            vta_signing::Algorithm::MlDsa65 => Ok(Self::MlDsa65(bytes)),
+            vta_signing::Algorithm::MlDsa87 => Ok(Self::MlDsa87(bytes)),
+            other => Err(JwsError::Key(format!(
+                "{} is not an ML-DSA algorithm",
+                other.jose_name()
+            ))),
+        }
+    }
+
+    /// The curve's (or, for ML-DSA, the parameter set's) name, for messages.
     #[must_use]
     pub fn curve(&self) -> &'static str {
         match self {
             Self::Ed25519(_) => "Ed25519",
             Self::P256(_) => "P-256",
             Self::Secp256k1(_) => "secp256k1",
+            Self::MlDsa44(_) => "ML-DSA-44",
+            Self::MlDsa65(_) => "ML-DSA-65",
+            Self::MlDsa87(_) => "ML-DSA-87",
         }
     }
 
@@ -214,6 +278,9 @@ impl JwsKey {
             Self::Ed25519(_) => "EdDSA",
             Self::P256(_) => "ES256",
             Self::Secp256k1(_) => "ES256K",
+            Self::MlDsa44(_) => "ML-DSA-44",
+            Self::MlDsa65(_) => "ML-DSA-65",
+            Self::MlDsa87(_) => "ML-DSA-87",
         }
     }
 
@@ -225,6 +292,9 @@ impl JwsKey {
             Self::Ed25519(_) => matches!(alg, "EdDSA" | "Ed25519"),
             Self::P256(_) => alg == "ES256",
             Self::Secp256k1(_) => alg == "ES256K",
+            // One name per parameter set, and never another set's: a key fixes
+            // its parameter set (RFC 9964).
+            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => alg == self.alg(),
         }
     }
 
@@ -235,6 +305,9 @@ impl JwsKey {
             Self::Ed25519(k) => (&ED25519_PUB, k),
             Self::P256(k) => (&P256_PUB, k),
             Self::Secp256k1(k) => (&SECP256K1_PUB, k),
+            Self::MlDsa44(k) => (&MLDSA44_PUB, k),
+            Self::MlDsa65(k) => (&MLDSA65_PUB, k),
+            Self::MlDsa87(k) => (&MLDSA87_PUB, k),
         };
         let mb = multibase::encode(multibase::Base::Base58Btc, [prefix, bytes].concat());
         format!("did:key:{mb}")
@@ -281,37 +354,60 @@ impl JwsKey {
         decode_json(payload_b64, "payload")
     }
 
-    /// Verify a raw signature over `data`: 64 bytes for every curve here
-    /// (Ed25519, or ECDSA `r || s` as JWS encodes it, RFC 7518 §3.4). ECDSA
-    /// hashes `data` with SHA-256 first, as ES256 / ES256K do; Ed25519 signs
-    /// it directly and verifies strictly.
+    /// Verify a raw signature over `data`: 64 bytes for every curve (Ed25519,
+    /// or ECDSA `r || s` as JWS encodes it, RFC 7518 §3.4), and the FIPS 204
+    /// encoding for ML-DSA (2420 / 3309 / 4627 bytes). ECDSA hashes `data`
+    /// with SHA-256 first, as ES256 / ES256K do; Ed25519 signs it directly and
+    /// verifies strictly; ML-DSA is pure, with an empty context (RFC 9964).
     ///
     /// For a signature that is not a JWS — a domain-tagged holder signature —
     /// the caller supplies the algorithm-free bytes; the key alone decides how
     /// they are checked.
     pub fn verify_signature(&self, data: &[u8], sig: &[u8]) -> Result<(), JwsError> {
-        let sig: [u8; 64] = sig.try_into().map_err(|_| {
-            JwsError::Malformed(format!(
-                "a {} signature is 64 bytes, this one is {}",
-                self.alg(),
-                sig.len()
-            ))
-        })?;
+        let fixed = || -> Result<[u8; 64], JwsError> {
+            sig.try_into().map_err(|_| {
+                JwsError::Malformed(format!(
+                    "a {} signature is 64 bytes, this one is {}",
+                    self.alg(),
+                    sig.len()
+                ))
+            })
+        };
         match self {
+            Self::MlDsa44(key) => verify_ml_dsa(vta_signing::Algorithm::MlDsa44, key, data, sig),
+            Self::MlDsa65(key) => verify_ml_dsa(vta_signing::Algorithm::MlDsa65, key, data, sig),
+            Self::MlDsa87(key) => verify_ml_dsa(vta_signing::Algorithm::MlDsa87, key, data, sig),
             Self::Ed25519(key) => {
+                let sig = fixed()?;
                 let vk = ed25519_dalek::VerifyingKey::from_bytes(key)
                     .map_err(|e| JwsError::Key(format!("invalid Ed25519 key: {e}")))?;
                 vk.verify_strict(data, &ed25519_dalek::Signature::from_bytes(&sig))
                     .map_err(|_| JwsError::BadSignature)
             }
-            Self::P256(point) => affinidi_crypto::jose::signing::verify_p256(data, &sig, point)
-                .map_err(|_| JwsError::BadSignature),
+            Self::P256(point) => {
+                affinidi_crypto::jose::signing::verify_p256(data, &fixed()?, point)
+                    .map_err(|_| JwsError::BadSignature)
+            }
             Self::Secp256k1(point) => {
-                affinidi_crypto::jose::signing::verify_secp256k1(data, &sig, point)
+                affinidi_crypto::jose::signing::verify_secp256k1(data, &fixed()?, point)
                     .map_err(|_| JwsError::BadSignature)
             }
         }
     }
+}
+
+/// Verify an ML-DSA signature through the signing core: pure ML-DSA with an
+/// empty context, the parameter set the key's variant fixes.
+fn verify_ml_dsa(
+    algorithm: vta_signing::Algorithm,
+    key: &[u8],
+    data: &[u8],
+    sig: &[u8],
+) -> Result<(), JwsError> {
+    vta_signing::PublicKey::ml_dsa(algorithm, key)
+        .map_err(|e| JwsError::Key(e.to_string()))?
+        .verify(data, sig)
+        .map_err(|_| JwsError::BadSignature)
 }
 
 /// The verification method an SD-JWT-VC issuer JWS was signed with, bound to
@@ -640,5 +736,185 @@ mod tests {
         );
         assert!(sd_jwt_issuer_method(&json!({"kid": "did:key:zOther#key-0"}), dk).is_err());
         assert!(sd_jwt_issuer_method(&json!({}), "https://issuer.example").is_err());
+    }
+
+    /// A TDK key pair of each ML-DSA parameter set from `seed`, as
+    /// `(did:key, sign)`: generated and signed by `affinidi-crypto`, not by
+    /// `vta-signing`, so these tests hold the two implementations to each
+    /// other.
+    fn tdk_ml_dsa(alg: &str, seed: [u8; 32]) -> (String, Box<dyn Fn(&[u8]) -> Vec<u8>>) {
+        use affinidi_crypto::ml_dsa;
+        let (pair, codec, sign): (_, [u8; 2], fn(&[u8], &[u8]) -> _) = match alg {
+            "ML-DSA-44" => (
+                ml_dsa::generate_ml_dsa_44(Some(&seed)),
+                MLDSA44_PUB,
+                ml_dsa::sign_ml_dsa_44,
+            ),
+            "ML-DSA-65" => (
+                ml_dsa::generate_ml_dsa_65(Some(&seed)),
+                MLDSA65_PUB,
+                ml_dsa::sign_ml_dsa_65,
+            ),
+            "ML-DSA-87" => (
+                ml_dsa::generate_ml_dsa_87(Some(&seed)),
+                MLDSA87_PUB,
+                ml_dsa::sign_ml_dsa_87,
+            ),
+            other => panic!("{other}"),
+        };
+        let did = format!(
+            "did:key:{}",
+            multibase::encode(
+                multibase::Base::Base58Btc,
+                [&codec[..], &pair.public_bytes].concat()
+            )
+        );
+        (
+            did,
+            Box::new(move |data| sign(&seed, data).expect("TDK ML-DSA signs")),
+        )
+    }
+
+    /// An ML-DSA-87 JWS signed by the TDK verifies by the key its `did:key`
+    /// names (multicodec 0x1212), and yields its payload; so do ML-DSA-44 and
+    /// ML-DSA-65 (0x1210, 0x1211). RFC 9964: pure ML-DSA, empty context.
+    #[test]
+    fn a_tdk_ml_dsa_jws_verifies_by_its_did_key_for_every_parameter_set() {
+        for (alg, len) in [
+            ("ML-DSA-44", 1312),
+            ("ML-DSA-65", 1952),
+            ("ML-DSA-87", 2592),
+        ] {
+            let (did, sign) = tdk_ml_dsa(alg, [0x87; 32]);
+            let key = JwsKey::from_did_key(&did).unwrap();
+            assert_eq!(key.alg(), alg);
+            assert_eq!(key.did_key(), did, "{alg}: the did:key reads back");
+            let (JwsKey::MlDsa44(bytes) | JwsKey::MlDsa65(bytes) | JwsKey::MlDsa87(bytes)) = &key
+            else {
+                panic!("{alg} is not an ML-DSA key");
+            };
+            assert_eq!(bytes.len(), len);
+
+            let jws = compact(
+                &json!({ "alg": alg, "typ": "JWT" }),
+                &json!({ "sub": "pq" }),
+                &sign,
+            );
+            assert_eq!(
+                key.verify_compact(&jws).unwrap(),
+                json!({ "sub": "pq" }),
+                "{alg}"
+            );
+
+            // The same key, as `vta-signing` derives it from the same seed.
+            let core = vta_signing::SigningSecret::ml_dsa_from_seed(
+                vta_signing::Algorithm::from_jose_name(alg).unwrap(),
+                &[0x87; 32],
+            )
+            .unwrap();
+            use vta_signing::Signer as _;
+            assert_eq!(
+                core.public_key().to_did_key(),
+                did,
+                "{alg}: one key from one seed"
+            );
+        }
+    }
+
+    /// RFC 8725 §2.1 / RFC 9964: an ML-DSA key verifies only a header naming
+    /// its own parameter set. Another set, another family, or `none` is
+    /// refused before any signature work, even over the key's own signature.
+    #[test]
+    fn an_ml_dsa_jws_whose_alg_disagrees_with_the_key_is_refused() {
+        for alg in ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] {
+            let (did, sign) = tdk_ml_dsa(alg, [3; 32]);
+            let key = JwsKey::from_did_key(&did).unwrap();
+            for named in [
+                "ML-DSA-44",
+                "ML-DSA-65",
+                "ML-DSA-87",
+                "EdDSA",
+                "ES256",
+                "none",
+            ] {
+                if named == alg {
+                    continue;
+                }
+                let jws = compact(&json!({ "alg": named }), &json!({}), &sign);
+                assert!(
+                    matches!(
+                        key.verify_compact(&jws),
+                        Err(JwsError::AlgMismatch { ref found, want, .. })
+                            if found == named && want == alg
+                    ),
+                    "{alg} key, header alg {named}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_ml_dsa_signature_from_another_key_or_tampered_does_not_verify() {
+        let (did, sign) = tdk_ml_dsa("ML-DSA-87", [4; 32]);
+        let key = JwsKey::from_did_key(&did).unwrap();
+        let (_, other) = tdk_ml_dsa("ML-DSA-87", [5; 32]);
+        let jws = compact(&json!({ "alg": "ML-DSA-87" }), &json!({}), &other);
+        assert!(matches!(
+            key.verify_compact(&jws),
+            Err(JwsError::BadSignature)
+        ));
+
+        let jws = compact(&json!({ "alg": "ML-DSA-87" }), &json!({ "a": 1 }), &sign);
+        let mut parts: Vec<&str> = jws.split('.').collect();
+        let changed = b64(&json!({ "a": 2 }));
+        parts[1] = &changed;
+        assert!(matches!(
+            key.verify_compact(&parts.join(".")),
+            Err(JwsError::BadSignature)
+        ));
+        assert!(matches!(
+            key.verify_signature(b"x", &[0; 64]),
+            Err(JwsError::BadSignature)
+        ));
+    }
+
+    /// RFC 9964 §5: an `AKP` JWK names its parameter set in `alg` and carries
+    /// the key in `pub`; one carrying `priv` is refused, as is an `alg` that
+    /// is not ML-DSA or a key of another set's length.
+    #[test]
+    fn an_akp_jwk_reads_as_its_ml_dsa_key() {
+        let (did, _) = tdk_ml_dsa("ML-DSA-65", [6; 32]);
+        let key = JwsKey::from_did_key(&did).unwrap();
+        let JwsKey::MlDsa65(bytes) = &key else {
+            panic!("not ML-DSA-65");
+        };
+        let public = URL_SAFE_NO_PAD.encode(bytes);
+        assert_eq!(
+            JwsKey::from_jwk(&json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": public })).unwrap(),
+            key
+        );
+        for refused in [
+            json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": public, "priv": "AAAA" }),
+            json!({ "kty": "AKP", "alg": "ML-DSA-44", "pub": public }),
+            json!({ "kty": "AKP", "alg": "EdDSA", "pub": public }),
+            json!({ "kty": "AKP", "pub": public }),
+        ] {
+            assert!(
+                matches!(JwsKey::from_jwk(&refused), Err(JwsError::Key(_))),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_ml_dsa_key_verifies_as_its_parameter_set() {
+        let (did, sign) = tdk_ml_dsa("ML-DSA-87", [7; 32]);
+        let JwsKey::MlDsa87(bytes) = JwsKey::from_did_key(&did).unwrap() else {
+            panic!("not ML-DSA-87");
+        };
+        let resolved = ResolvedKey::new(KeyType::MlDsa87, bytes);
+        let key = JwsKey::from_resolved(&resolved).unwrap();
+        let jws = compact(&json!({ "alg": "ML-DSA-87" }), &json!({ "n": 87 }), &sign);
+        assert_eq!(key.verify_compact(&jws).unwrap(), json!({ "n": 87 }));
     }
 }

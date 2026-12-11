@@ -948,10 +948,25 @@ impl RecordKey {
     }
 
     /// Sign `message` with the record's key, as its key type says: EdDSA for
-    /// Ed25519, ES256 for P-256. The secret is built in zeroizing memory and
-    /// dropped here; only the signature leaves. Any other key type is refused.
+    /// Ed25519, ES256 for P-256, ML-DSA-44 / ML-DSA-65 (pure, empty context)
+    /// for an ML-DSA key, from the same seed its public key was derived from.
+    /// The secret is built in zeroizing memory and dropped here; only the
+    /// signature leaves. Any other key type is refused.
     pub fn sign_message(&self, message: &[u8]) -> Result<Vec<u8>, AppError> {
+        let ml_dsa = |set, algorithm| -> Result<vta_signing::SigningSecret, AppError> {
+            let seed = crate::derivation::ml_dsa_seed(&self.root, &self.path_str, set)?;
+            vta_signing::SigningSecret::ml_dsa_from_seed(algorithm, seed.as_slice())
+                .map_err(|e| AppError::Internal(format!("invalid ML-DSA seed: {e}")))
+        };
         let secret = match self.key_type {
+            KeyType::MlDsa44 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa44,
+                vta_signing::Algorithm::MlDsa44,
+            )?,
+            KeyType::MlDsa65 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa65,
+                vta_signing::Algorithm::MlDsa65,
+            )?,
             KeyType::P256 => {
                 vta_signing::SigningSecret::from_p256_secret(&self.p256_secret()?.secret_key)
             }
@@ -1343,6 +1358,33 @@ mod tests {
         use p256::ecdsa::signature::Verifier as _;
         vk.verify(message, &p256::ecdsa::Signature::from_slice(&sig).unwrap())
             .expect("the ES256 signature verifies under the record's key");
+
+        // ML-DSA: the signature verifies under the public key the record's
+        // derivation publishes (`multibase_pair`, through `affinidi-crypto`),
+        // so the signing seed and the published key cannot disagree.
+        for (key_type, algorithm) in [
+            (KeyType::MlDsa44, vta_signing::Algorithm::MlDsa44),
+            (KeyType::MlDsa65, vta_signing::Algorithm::MlDsa65),
+        ] {
+            let mut pq = record(None, path);
+            pq.key_type = key_type.clone();
+            let key = authorize_record_derivation(&pq, None)
+                .unwrap()
+                .load(&keys, &engine)
+                .await
+                .unwrap();
+            let sig = key.sign_message(message).unwrap();
+            let (public, _) = key.multibase_pair().unwrap();
+            let public = vta_signing::PublicKey::from_did_key(&public).unwrap();
+            assert_eq!(public.algorithm(), algorithm);
+            public
+                .verify(message, &sig)
+                .unwrap_or_else(|e| panic!("the {key_type} signature verifies: {e}"));
+            assert_eq!(
+                public.verify(b"other bytes", &sig),
+                Err(vta_signing::VerifyError::Signature)
+            );
+        }
 
         let mut x = record(None, path);
         x.key_type = KeyType::X25519;

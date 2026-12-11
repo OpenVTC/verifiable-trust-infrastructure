@@ -1098,6 +1098,10 @@ ciborium = "0.2"
 # (vtc-service), the passphrase KEK (vti-secrets).
 argon2 = "0.6"
 bip39 = "3"
+# ML-DSA (FIPS 204), the VTA's post-quantum signatures in `vta-signing`. No
+# defaults: no RNG (the VTA signs with the deterministic variant, over a seed it
+# derives) and no PKCS#8. 0.1.1 is what the TDK already resolves.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
 p256 = "0.14"
 k256 = "0.14"
 chacha20poly1305 = "0.11"

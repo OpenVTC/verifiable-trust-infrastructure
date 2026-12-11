@@ -393,10 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn a_token_signs_and_verifies_for_both_key_types() {
+    fn a_token_signs_and_verifies_for_every_key_type() {
         for secret in [
             SigningSecret::ed25519([3; 32]),
             SigningSecret::p256_from_slice(&[5; 32]).unwrap(),
+            SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa44, &[6; 32]).unwrap(),
+            SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa65, &[6; 32]).unwrap(),
+            SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa87, &[6; 32]).unwrap(),
         ] {
             let header = object(json!({ "typ": "at+jwt", "kid": "key-1" }));
             let payload = object(json!({ "sub": "agent", "n": 1 }));
@@ -476,6 +479,57 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// RFC 9964 with RFC 8725 §2.1: an ML-DSA token verifies only under a key
+    /// of the parameter set its header names. A header naming another set, or
+    /// another family, is refused before any signature work, even when the
+    /// signature itself is the key's own over the token.
+    #[test]
+    fn an_ml_dsa_token_whose_alg_disagrees_with_the_key_is_refused() {
+        let sets = [Algorithm::MlDsa44, Algorithm::MlDsa65, Algorithm::MlDsa87];
+        for algorithm in sets {
+            let secret = SigningSecret::ml_dsa_from_seed(algorithm, &[7; 32]).unwrap();
+            for named in [
+                "ML-DSA-44",
+                "ML-DSA-65",
+                "ML-DSA-87",
+                "EdDSA",
+                "ES256",
+                "none",
+            ] {
+                if named == algorithm.jose_name() {
+                    continue;
+                }
+                // A token whose header names `named`, signed by the key itself.
+                let header_b64 = URL_SAFE_NO_PAD.encode(json!({ "alg": named }).to_string());
+                let input = format!("{header_b64}.QQ");
+                let signature = secret.sign_message(input.as_bytes());
+                let jws = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature));
+                assert!(
+                    matches!(
+                        verify_jws(&jws, &secret.public_key()),
+                        Err(VerifyError::Algorithm { .. })
+                    ),
+                    "{algorithm:?} key, alg {named}"
+                );
+            }
+        }
+        // And an ML-DSA-44 token does not verify under an ML-DSA-65 key.
+        let jws44 = sign_jws(
+            &SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa44, &[7; 32]).unwrap(),
+            &Map::new(),
+            JwsPayload::Base64Url("QQ"),
+            refuse_x5c,
+        )
+        .unwrap();
+        let key65 = SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa65, &[7; 32])
+            .unwrap()
+            .public_key();
+        assert!(matches!(
+            verify_jws(&jws44, &key65),
+            Err(VerifyError::Algorithm { .. })
+        ));
     }
 
     #[test]

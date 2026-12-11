@@ -370,7 +370,8 @@ pub struct SignParams {
     pub key_id: String,
     /// The UTF-8 text to sign. Its bytes are signed as-is.
     pub text: String,
-    /// Signature algorithm: `EdDSA` (default) or `ES256`.
+    /// Signature algorithm, the one the key's type fixes: `EdDSA` (default),
+    /// `ES256`, `ML-DSA-44` or `ML-DSA-65`.
     #[serde(default)]
     pub algorithm: Option<String>,
 }
@@ -1038,14 +1039,22 @@ impl VtaMcp {
         let algorithm = match p.algorithm.as_deref() {
             Some("ES256") | Some("es256") => SignAlgorithm::ES256,
             Some("EdDSA") | Some("eddsa") | None => SignAlgorithm::EdDSA,
+            Some("ML-DSA-44") => SignAlgorithm::MlDsa44,
+            Some("ML-DSA-65") => SignAlgorithm::MlDsa65,
             Some(other) => {
                 return call.refuse(
                     "error",
                     ToolError::new(
                         "invalidArguments",
-                        format!("unknown algorithm '{other}' (expected EdDSA or ES256)"),
+                        format!(
+                            "unknown algorithm '{other}' (expected EdDSA, ES256, ML-DSA-44 or \
+                             ML-DSA-65)"
+                        ),
                     )
-                    .with_next("pass algorithm EdDSA or ES256, or omit it for EdDSA."),
+                    .with_next(
+                        "pass the algorithm the key's type signs with (EdDSA, ES256, ML-DSA-44 \
+                         or ML-DSA-65), or omit it for EdDSA.",
+                    ),
                 );
             }
         };

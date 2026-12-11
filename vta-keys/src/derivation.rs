@@ -176,14 +176,45 @@ impl Bip32Extension for ExtendedSigningKey {
     }
 
     fn derive_ml_dsa_44(&self, path: &str) -> Result<Secret, AppError> {
-        let seed = self.domain_separated_seed(path, b"ml-dsa-44-key-derivation")?;
+        let seed = ml_dsa_seed(self, path, MlDsaSet::MlDsa44)?;
         Ok(Secret::generate_ml_dsa_44(None, Some(&seed)))
     }
 
     fn derive_ml_dsa_65(&self, path: &str) -> Result<Secret, AppError> {
-        let seed = self.domain_separated_seed(path, b"ml-dsa-65-key-derivation")?;
+        let seed = ml_dsa_seed(self, path, MlDsaSet::MlDsa65)?;
         Ok(Secret::generate_ml_dsa_65(None, Some(&seed)))
     }
+}
+
+/// The ML-DSA parameter sets the VTA derives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MlDsaSet {
+    MlDsa44,
+    MlDsa65,
+}
+
+impl MlDsaSet {
+    /// The HMAC label that separates this set's seeds from every other key's
+    /// at the same path. Changing it changes every derived key of the set.
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::MlDsa44 => b"ml-dsa-44-key-derivation",
+            Self::MlDsa65 => b"ml-dsa-65-key-derivation",
+        }
+    }
+}
+
+/// The 32-byte FIPS 204 seed `ξ` of the ML-DSA key of `set` at `path`: what
+/// both the public key a record carries ([`Bip32Extension::derive_ml_dsa_44`]
+/// and `_65`) and the signing key (`custody::RecordKey::sign_message`) are
+/// generated from, so the two cannot disagree. Held in zeroizing memory.
+pub(crate) fn ml_dsa_seed(
+    root: &ExtendedSigningKey,
+    path: &str,
+    set: MlDsaSet,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
+    root.domain_separated_seed(path, set.label())
+        .map(zeroize::Zeroizing::new)
 }
 
 /// The HMAC-SHA512 domain separation both post-quantum derivations use.

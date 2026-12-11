@@ -6,9 +6,11 @@ that signs with keys of its own.
 
 It holds everything that is the same wherever a key signs:
 
-- **Keys** — `SigningSecret` holds an Ed25519 seed or a P-256 scalar, zeroizes
-  it on drop and signs; `PublicKey` verifies and converts to and from a
-  `did:key`; the `Signer` trait is what a hardware or remote key implements.
+- **Keys** — `SigningSecret` holds an Ed25519 seed, a P-256 scalar or an
+  ML-DSA-44 / -65 / -87 seed (FIPS 204 `ξ`), zeroizes it on drop and signs (ML-DSA:
+  pure, empty context, deterministic, as RFC 9964 specifies for JOSE);
+  `PublicKey` verifies and converts to and from a `did:key` / `Multikey`
+  multibase; the `Signer` trait is what a hardware or remote key implements.
 - **Framing** — what a signature over bytes the signer did not build means
   (`SigningDomain`, the opaque-signing domain tag).
 - **JWS** (`keys/sign-jws/0.1`) — the header rules (`alg` is the custodian's;

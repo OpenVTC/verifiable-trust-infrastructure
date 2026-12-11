@@ -41,7 +41,9 @@ impl fmt::Display for KeyParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Multibase(reason) => write!(f, "not valid multibase: {reason}"),
-            Self::UnsupportedCodec => write!(f, "not an Ed25519 or P-256 public key"),
+            Self::UnsupportedCodec => {
+                write!(f, "not an Ed25519, P-256 or ML-DSA-44/65/87 public key")
+            }
             Self::InvalidKey(reason) => write!(f, "not a valid public key: {reason}"),
         }
     }
