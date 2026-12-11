@@ -290,29 +290,7 @@ async fn sign_document_refuses_what_its_specification_declares() {
         .await;
     assert_eq!(code(&created), "keys:invalidArgument");
 
-    crate::operations::keys::create_key(
-        &f.state.keys_ks,
-        &f.state.internal_ks,
-        &f.state.contexts_ks,
-        &f.state.key_engine,
-        &f.state.audit_sink,
-        &f.state.acl_ks,
-        &crate::test_support::super_admin_claims(),
-        crate::operations::keys::CreateKeyParams {
-            owner_handle: None,
-            key_type: vta_keys::KeyType::P256,
-            internal: true,
-            derivation_path: None,
-            key_id: Some("p256-key".into()),
-            mnemonic: None,
-            label: None,
-            context_id: Some(CTX.into()),
-        },
-        "test",
-    )
-    .await
-    .expect("mint a P-256 key");
-    crate::test_support::give_key_to(&f.state, "p256-key", &f.auth.did).await;
+    p256_key(&f, "p256-key").await;
     let p256 = f
         .sign(serde_json::json!({ "keyId": "p256-key", "document": f.credential() }))
         .await;
@@ -681,6 +659,34 @@ async fn vti_vta_009_an_attestation_key_is_refused_failed_precondition_on_the_wi
     assert_eq!(code(&out), "keys/sign:failedPrecondition", "{}", body(&out));
 }
 
+/// A P-256 key in `CTX`, the caller's: a type `keys/sign-document` defines no
+/// suite for.
+async fn p256_key(f: &Fixture, name: &str) {
+    crate::operations::keys::create_key(
+        &f.state.keys_ks,
+        &f.state.internal_ks,
+        &f.state.contexts_ks,
+        &f.state.key_engine,
+        &f.state.audit_sink,
+        &f.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        crate::operations::keys::CreateKeyParams {
+            owner_handle: None,
+            key_type: vta_keys::KeyType::P256,
+            internal: true,
+            derivation_path: None,
+            key_id: Some(name.into()),
+            mnemonic: None,
+            label: None,
+            context_id: Some(CTX.into()),
+        },
+        "test",
+    )
+    .await
+    .expect("mint a P-256 key");
+    crate::test_support::give_key_to(&f.state, name, &f.auth.did).await;
+}
+
 /// An ML-DSA-87 key in `CTX`, the caller's, minted over `keys/create/0.3`;
 /// its `publicKeyMultibase`.
 async fn ml_dsa_87_key(f: &Fixture, name: &str) -> String {
@@ -777,6 +783,36 @@ async fn an_ml_dsa_87_key_signs_mldsa87_jcs_2024_at_0_3_only() {
         .expect("the mldsa87-jcs-2024 proof verifies under the key");
 }
 
+/// `keys/sign-document/0.3` keeps 0.2's Ed25519 proof, and still refuses a key
+/// type it defines no suite for.
+#[tokio::test]
+async fn sign_document_0_3_keeps_eddsa_and_refuses_a_key_type_without_a_suite() {
+    let f = Fixture::new().await;
+    let task = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3;
+    let ed = sign_at(&f, task, &f.key_id, f.credential()).await;
+    let b = body(&ed);
+    assert!(ed.status.is_success(), "{b:#}");
+    assert_eq!(b["payload"]["proof"]["cryptosuite"], "eddsa-jcs-2022");
+    verifies(&b["payload"]["document"], ProofPurpose::AssertionMethod).await;
+
+    p256_key(&f, "p256-key").await;
+    let p256 = sign_at(&f, task, "p256-key", f.credential()).await;
+    assert_eq!(code(&p256), "keys/sign-document:keyTypeUnsupported");
+    assert_eq!(details(&p256)["keyType"], "p256");
+}
+
+/// The audit rows that record a `keys/sign-document` signature.
+async fn signed_rows(state: &AppState) -> usize {
+    state
+        .audit_ks
+        .prefix_iter_raw("log:")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, v)| String::from_utf8_lossy(v).contains("keys.sign-document"))
+        .count()
+}
+
 /// `keys/sign-document/0.3` item 6: a signer DID longer than the 2,048
 /// characters the response's `signerDid` admits — an ML-DSA-87 key's own
 /// `did:key` — is `failedPrecondition`, before anything is signed.
@@ -801,6 +837,18 @@ async fn a_signer_did_too_long_for_the_response_is_failed_precondition() {
         "{:#}",
         body(&out)
     );
+    assert_eq!(signed_rows(&f.state).await, 0, "nothing was signed");
+
+    // A signature is audited, so the count above saw none.
+    let ed = sign_at(
+        &f,
+        vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+        &f.key_id,
+        f.credential(),
+    )
+    .await;
+    assert!(ed.status.is_success(), "{:#}", body(&ed));
+    assert_eq!(signed_rows(&f.state).await, 1);
 }
 
 /// The 2,048-character bound is the pinned schema's: `keys/sign-document/0.3`'s
