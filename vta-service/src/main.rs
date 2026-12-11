@@ -1358,6 +1358,19 @@ enum ConfigCommands {
     /// mediator) plus the config/data paths. No network calls; the data
     /// store is not opened, so this works while the VTA is running.
     Show,
+    /// Comment retired settings out of a configuration file, and name the
+    /// ones that need a person.
+    ///
+    /// The edit the VTA makes to its own `config.toml` at start, for a file it
+    /// cannot write: run it on the source a ConfigMap or template is built
+    /// from (`--config <path>`). Prints a diff; keeps the original as
+    /// `<file>.bak-<date>`. Exits 1 while a setting still needs a manual edit.
+    /// Works offline on any file; the store is not opened.
+    Migrate {
+        /// Print the diff and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// `vta approvals …` — the offline break-glass over the declarative rules.
@@ -1908,6 +1921,9 @@ async fn main() {
         Some(Commands::Config { command }) => {
             let result = match command {
                 ConfigCommands::Show => run_config_show(cli.config),
+                ConfigCommands::Migrate { dry_run } => {
+                    vta_service::config_migrate::run_migrate(cli.config, dry_run)
+                }
             };
             if let Err(e) = result {
                 eprintln!("Error: {e}");
@@ -2608,11 +2624,18 @@ async fn main() {
                 }
             }
 
+            // Retired settings `load` ignored (`vta_config::retired`) come out
+            // of the file now, commented with the date and the reason, so the
+            // next start does not warn again. A file the VTA cannot write
+            // (a ConfigMap) is warned about line by line, never fatal.
+            vta_service::config_migrate::comment_out_at_boot(&config);
+
             let store = store::Store::open_with(&config.store, &config.fjall)
                 .expect("failed to open store")
                 .with_layouts(crate::keyspaces::layouts::LAYOUTS);
             let seed_store: Arc<dyn keys::seed_store::SeedStore> =
                 Arc::from(create_seed_store(&config).expect("failed to create seed store"));
+            vta_service::config_migrate::announce_store_conversion(&config, &store).await;
 
             // A committed backup restore is applied before anything reads the
             // store: under the storage key the (restored) seed now yields, and —
@@ -2651,7 +2674,9 @@ async fn main() {
             // signing key from the master seed so neither secret lives in
             // config.toml or on disk.  Mirrors what `vta-enclave` does inside a
             // Nitro enclave without requiring KMS.  See `hardened_bootstrap.rs`.
-            // A VTA's store is always encrypted (D8): `enabled = false` stops here.
+            // A VTA's store is always encrypted (D8). `enabled = false` in the
+            // file is retired and `load` already set this to true; the gate is
+            // for a config that reached here some other way.
             if let Err(e) = config.hardened.check() {
                 tracing::error!("{e}");
                 std::process::exit(1);

@@ -90,6 +90,14 @@ impl CliStore {
         let store = crate::store::Store::open(&config.store)
             .map_err(|e| format!("failed to open store: {e}"))?
             .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        // `[hardened] enabled = false` is retired and ignored, but only a VTA
+        // start converts the plaintext store it left; reading one through
+        // encrypted handles would fail on every row.
+        if let Some(refusal) =
+            crate::config_migrate::unconverted_store_refusal(config, &store).await
+        {
+            return Err(refusal.into());
+        }
         // Read the store in the form the server left it (hidden keys once it
         // has moved) and seal it under the key, as the daemon does.
         if let Some(key) = enc_key {

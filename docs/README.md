@@ -112,6 +112,10 @@ How to operate, deploy, and integrate against a VTA.
 - **[Hardened configuration](02-vta/non-interactive-setup.md#hardened-configuration)** —
   storage encryption and sealed JWT key management for self-hosted
   (non-TEE) deployments — always on.
+- **[Retired configuration settings](02-vta/retired-settings.md)** — what
+  an upgraded VTA does with a `config.toml` setting it no longer has (ignore
+  and comment it out, or refuse to start), the read-only ConfigMap case, and
+  `vta config migrate` for a source file.
 - **[Running under launchd (macOS)](02-vta/macos-launchd.md)** — run a
   VTA as a LaunchAgent that starts at login and restarts after a crash;
   why not a LaunchDaemon (Keychain), absolute paths, logs, upgrades.

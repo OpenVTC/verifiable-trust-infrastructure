@@ -47,6 +47,8 @@ pub use vta_backup::{backup_bundle_store, backup_bundle_sweeper};
 /// `vta-config/tee` in `Cargo.toml`.
 pub use vta_config as config;
 pub mod cli_store;
+/// Retired `config.toml` settings: commented out at boot and by `vta config migrate`.
+pub mod config_migrate;
 /// Shared mid-layer services (trust-context store, sealed-transfer seal
 /// helper, anti-replay nonce store), extracted to the `vta-support` crate and
 /// re-exported so every `crate::{contexts,seal,sealed_nonce_store}::…` path is
