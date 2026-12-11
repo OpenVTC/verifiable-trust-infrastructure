@@ -59,6 +59,7 @@ use serde_json::Value as JsonValue;
 use affinidi_data_integrity::{DataIntegrityProof, crypto_suites::CryptoSuite};
 
 use super::purpose::{ProofPurpose, PurposeBound, PurposeVmResolver};
+use crate::data_integrity_suites;
 
 /// The proofs on `proof_value` that this build can verify, whether it carries
 /// one or several.
@@ -308,9 +309,10 @@ pub async fn verify_proof_set(
 }
 
 /// VTI-KEY-222 over a verified set: where `published` names more than one
-/// algorithm, each one this build implements a cryptosuite for must be the
-/// algorithm of at least one proof in `proofs` (which [`accept_all`] has
-/// already required to verify).
+/// algorithm, each one a cryptosuite [`data_integrity_suites::accepted`] now
+/// covers must be the algorithm of at least one proof in `proofs` (which
+/// [`accept_all`] has already required to verify). A retired suite is not
+/// demanded: [`verify_one`] would refuse its proof.
 pub fn require_published_algorithms(
     proofs: &[DataIntegrityProof],
     published: &[affinidi_secrets_resolver::secrets::KeyType],
@@ -318,8 +320,13 @@ pub fn require_published_algorithms(
     if published.len() < 2 {
         return Ok(());
     }
+    let accepted = data_integrity_suites::accepted();
     for algorithm in published {
-        if CryptoSuite::default_for_key_type(*algorithm).is_none() {
+        // Not `default_for_key_type`: `mldsa87-jcs-2024` is accepted but no default.
+        if !accepted
+            .iter()
+            .any(|s| s.compatible_key_types().contains(algorithm))
+        {
             continue;
         }
         let carried = proofs
@@ -829,6 +836,9 @@ mod tests {
     #[test]
     fn vti_key_222_require_published_algorithms() {
         use affinidi_secrets_resolver::secrets::KeyType;
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let proof = |suite: &str| -> DataIntegrityProof {
             let mut p = a_proof("did:example:alice#k");
             p["cryptosuite"] = json!(suite);
@@ -846,6 +856,47 @@ mod tests {
         );
         assert!(
             require_published_algorithms(&[proof("eddsa-jcs-2022")], &[KeyType::Ed25519]).is_ok()
+        );
+        let with_87 = [KeyType::Ed25519, KeyType::MlDsa87];
+        assert!(require_published_algorithms(&[proof("eddsa-jcs-2022")], &with_87).is_err());
+        assert!(
+            require_published_algorithms(
+                &[proof("eddsa-jcs-2022"), proof("mldsa87-jcs-2024")],
+                &with_87
+            )
+            .is_ok()
+        );
+    }
+
+    /// VTI-KEY-013 with VTI-KEY-222: with `mldsa87-jcs-2024` retired, an
+    /// Ed25519 + ML-DSA-87 signer's `eddsa-jcs-2022` proof alone satisfies the
+    /// rule, since the retired proof could never verify.
+    #[test]
+    fn vti_key_222_a_retired_suite_is_not_demanded() {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        struct Unretire;
+        impl Drop for Unretire {
+            fn drop(&mut self) {
+                data_integrity_suites::retire(&[]).expect("restore the accepted suites");
+            }
+        }
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut p = a_proof("did:example:alice#k");
+        p["cryptosuite"] = json!("eddsa-jcs-2022");
+        let eddsa: DataIntegrityProof = serde_json::from_value(p).unwrap();
+        let with_87 = [KeyType::Ed25519, KeyType::MlDsa87];
+
+        data_integrity_suites::retire(&["mldsa87-jcs-2024".into()]).expect("retire");
+        let _restore = Unretire;
+        require_published_algorithms(std::slice::from_ref(&eddsa), &with_87)
+            .expect("a retired suite's proof is not demanded");
+
+        data_integrity_suites::retire(&[]).expect("unretire");
+        assert!(
+            require_published_algorithms(std::slice::from_ref(&eddsa), &with_87).is_err(),
+            "accepted again, the ML-DSA-87 proof is required"
         );
     }
 

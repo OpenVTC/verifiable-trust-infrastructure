@@ -26,6 +26,7 @@ const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// The proof purpose a credential's proof must carry.

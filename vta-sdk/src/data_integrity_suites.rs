@@ -32,6 +32,7 @@ pub const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// The suites this process has retired ([`retire`]). Empty until a node's
@@ -103,6 +104,11 @@ pub fn is_accepted(suite: &CryptoSuite) -> bool {
             .contains(suite)
 }
 
+/// Serialises this crate's unit tests that retire a suite or depend on none
+/// being retired: retirement is process-wide.
+#[cfg(test)]
+pub(crate) static TEST_SUITE_POLICY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,10 +123,11 @@ mod tests {
         }
     }
 
-    /// One test, because retirement is process-wide: it would race any other
-    /// test in this binary that read the set at the same moment.
+    /// One test, holding [`TEST_SUITE_POLICY`], because retirement is
+    /// process-wide.
     #[test]
     fn vti_key_013_a_suite_is_retired_by_configuration() {
+        let _policy = TEST_SUITE_POLICY.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(verify_options().allowed_suites, ACCEPTED_CRYPTOSUITES);
 
         retire(&["ecdsa-jcs-2019".into()]).unwrap();

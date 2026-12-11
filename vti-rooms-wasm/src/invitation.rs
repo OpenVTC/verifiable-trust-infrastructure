@@ -75,6 +75,7 @@ const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// What a verified invitation yields: the id to record as spent, and nothing else worth
