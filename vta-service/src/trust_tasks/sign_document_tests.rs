@@ -627,3 +627,56 @@ async fn documents_carrying_the_members_authority_are_refused() {
     let out = f.sign_document(other).await;
     assert!(out.status.is_success(), "{:#}", body(&out));
 }
+
+/// VTI-VTA-009 on the wire: a key bound to an identity's `attestation` role is
+/// refused by `keys/sign-document` and by the generic `keys/sign`, with each
+/// task's own `failedPrecondition` — the key exists and is the caller's to
+/// reach, and cannot sign there — never `keys:notFound`.
+#[tokio::test]
+async fn vti_vta_009_an_attestation_key_is_refused_failed_precondition_on_the_wire() {
+    use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
+    let f = Fixture::new().await;
+    let binding = RoleBinding {
+        key_id: f.key_id.clone(),
+        did: f.did.clone(),
+        role: "attestation".into(),
+        slot: KeySlot::Current,
+        assurance_level: 2,
+        export: ExportPolicy {
+            never_exportable: true,
+            in_backups: true,
+        },
+        preview_id: "p".into(),
+        bound_at: 0,
+    };
+    f.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}{}",
+                crate::operations::dids::role_keys::BINDING_PREFIX,
+                f.key_id
+            ),
+            &binding,
+        )
+        .await
+        .unwrap();
+
+    let out = f.sign_document(f.credential()).await;
+    assert_eq!(code(&out), "keys/sign-document:failedPrecondition");
+
+    let uri: TypeUri = "https://trusttasks.org/spec/keys/sign/0.1"
+        .parse()
+        .expect("task uri");
+    let doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uri,
+        serde_json::json!({
+            "keyId": f.key_id,
+            "payload": "aGVsbG8",
+            "algorithm": "EdDSA",
+        }),
+    );
+    let out = handle_sign(&f.state, &f.auth, doc).await;
+    assert_eq!(code(&out), "keys/sign:failedPrecondition", "{}", body(&out));
+}

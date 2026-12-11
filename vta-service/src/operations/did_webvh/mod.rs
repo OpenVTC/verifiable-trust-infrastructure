@@ -811,6 +811,13 @@ async fn load_key_as_secret(
         ));
     }
 
+    // A key bound to a role of an identity serves that identity alone
+    // (CONVENTIONS §2.1 item 3; VTI-KEY-113): it never becomes the update
+    // authority or a method of a new one. After the scope check, so a caller
+    // learns this only of a key it could already reach.
+    crate::operations::key_custody::require_unbound(keys_ks, audit, &auth.did, key_id, "did-webvh")
+        .await?;
+
     // Load private key material
     let private_key_multibase = match record.origin {
         // An internal key must never authorise a `did:webvh` log entry.

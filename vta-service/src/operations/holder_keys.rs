@@ -255,6 +255,19 @@ async fn keys_for_record(
         None => auth.require_super_admin()?,
     }
 
+    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009): a holder's presentation is general signing,
+    // which an `attestation`, `update` or `messaging` key never does.
+    crate::operations::key_custody::require_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        &record.key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        "holder-keys",
+    )
+    .await?;
+
     // Derive through key custody (same door as the signing oracle): the
     // record's path must lie in its context's base (`vta_keys::custody` rule 6).
     let key = crate::operations::key_custody::derive_record_key(
@@ -651,6 +664,19 @@ pub async fn resolve_mdoc_device_keys(
         Some(ctx) => auth.require_context(ctx)?,
         None => auth.require_super_admin()?,
     }
+
+    // A key bound to a role of an identity is held to its role (VTI-KEY-110,
+    // VTI-KEY-113, VTI-VTA-009): a holder's presentation is general signing,
+    // which an `attestation`, `update` or `messaging` key never does.
+    crate::operations::key_custody::require_key_use(
+        keys_ks,
+        audit,
+        &auth.did,
+        &record.key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        "holder-keys",
+    )
+    .await?;
 
     let key = crate::operations::key_custody::derive_record_key(
         contexts_ks,
