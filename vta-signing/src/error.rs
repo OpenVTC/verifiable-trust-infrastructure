@@ -61,6 +61,9 @@ pub enum SignError {
     Algorithm { expected: Algorithm, got: Algorithm },
     /// The signer could not make the signature (a remote or hardware signer).
     Signer(String),
+    /// No Data Integrity cryptosuite this crate implements signs with the key's
+    /// algorithm (`keys/sign-document`: only Ed25519 and ML-DSA-87 do).
+    NoCryptosuite(Algorithm),
 }
 
 impl fmt::Display for SignError {
@@ -74,6 +77,11 @@ impl fmt::Display for SignError {
                 got.jose_name()
             ),
             Self::Signer(reason) => write!(f, "the signer failed: {reason}"),
+            Self::NoCryptosuite(algorithm) => write!(
+                f,
+                "no Data Integrity cryptosuite signs with a {} key",
+                algorithm.jose_name()
+            ),
         }
     }
 }

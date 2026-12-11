@@ -14,8 +14,9 @@
 //! - [`framing`]: what a signature over bytes the signer did not build means.
 //! - [`jws`]: the header rules, the RFC 8785 signing input and the compact
 //!   serialisation of `keys/sign-jws/0.1`, and verification.
-//! - [`di`]: the `eddsa-jcs-2022` proof configuration, hash data, proof and
-//!   verification of `keys/sign-document/0.1`.
+//! - [`di`]: the `eddsa-jcs-2022` and `mldsa87-jcs-2024` proof
+//!   configuration, hash data, proof and verification of `keys/sign-document`,
+//!   the suite chosen by the key.
 //! - [`sshsig`]: the statement `keys/sign-sshsig/0.1` signs.
 //! - [`did_methods`]: which key may sign as which DID.
 //! - [`FormatRefusal`]: why a request cannot be turned into bytes to sign, each

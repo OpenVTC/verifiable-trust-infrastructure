@@ -52,7 +52,43 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_2,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
 ];
+
+/// The `keys/*` versions over `keys/_shared/0.3`, whose `KeyType` lists
+/// `mldsa87` and whose `SignAlgorithm` lists `ML-DSA-87`. Every other `keys/*`
+/// version leaves an `mldsa87` key out of what it answers, since its schema
+/// cannot carry one.
+const KEYS_SHARED_0_3: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+];
+
+/// The `keys/_shared` vocabulary `doc`'s version speaks: what key types and
+/// signing algorithms its schemas list.
+pub(super) fn vocabulary(doc: &TrustTask<Value>) -> operations::keys::KeysVocabulary {
+    let uri = doc.type_uri.to_string();
+    if KEYS_SHARED_0_3.contains(&uri.as_str()) {
+        operations::keys::KeysVocabulary::Shared0_3
+    } else {
+        operations::keys::KeysVocabulary::Before0_3
+    }
+}
 
 /// Whether `doc` is a `keys/*` version under owner namespaces: its records
 /// carry `owner`, it may name another owner with `keyOwner`, and a key out of

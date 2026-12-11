@@ -470,6 +470,7 @@ pub(super) async fn jws(
         key_id,
         header.as_object().unwrap(),
         crate::operations::sign_formats::JwsPayload::Json(payload.as_object().unwrap()),
+        KeysVocabulary::Shared0_3,
         "test",
     )
     .await

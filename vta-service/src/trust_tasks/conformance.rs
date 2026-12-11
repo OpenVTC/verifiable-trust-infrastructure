@@ -1914,6 +1914,203 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 )
             },
         ),
+        // ─── keys over keys/_shared/0.3: ML-DSA-87 (tt-tf #1531) ─────────
+        // `mldsa87` is a key type and `ML-DSA-87` a signing algorithm; the
+        // records, requests and signatures below name them where 0.2 cannot.
+        (
+            uris::TASK_KEYS_LIST_0_4,
+            checked!(
+                specs::keys::list::v0_4::Payload,
+                specs::keys::list::v0_4::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![
+                        owned_key_record(),
+                        KeyRecord {
+                            key_type: KeyType::MlDsa87,
+                            ..owned_key_record()
+                        },
+                    ],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_CREATE_0_3,
+            checked!(
+                specs::keys::create::v0_3::Payload,
+                specs::keys::create::v0_3::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("attestation-mldsa87".into()),
+                    internal: None,
+                    key_type: KeyType::MlDsa87,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("attestation key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_4,
+            checked!(
+                specs::keys::import::v0_4::Payload,
+                specs::keys::import::v0_4::Response,
+                serde_json::json!({
+                    "keyType": "mldsa87",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
+                    "label": "imported-attestation-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SHOW_0_3,
+            checked!(
+                specs::keys::show::v0_3::Payload,
+                specs::keys::show::v0_3::Response,
+                to_v(GetKeyBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(KeyRecord {
+                        key_type: KeyType::MlDsa87,
+                        ..owned_key_record()
+                    }),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_3,
+            checked!(
+                specs::keys::export_secret::v0_3::Payload,
+                specs::keys::export_secret::v0_3::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_type: vta_sdk::keys::KeyType::MlDsa87,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_3,
+            checked!(
+                specs::keys::set_exportability::v0_3::Payload,
+                specs::keys::set_exportability::v0_3::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        key_type: KeyType::MlDsa87,
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_0_3,
+            checked!(
+                specs::keys::sign::v0_3::Payload,
+                specs::keys::sign::v0_3::Response,
+                to_v(SignRequestBody {
+                    key_id: "attestation-mldsa87".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    payload: "aGVsbG8".into(),
+                    algorithm: SignAlgorithm::MlDsa87,
+                }),
+                to_v(SignResultBody {
+                    key_id: "attestation-mldsa87".into(),
+                    signature: "3q2-7w".into(),
+                    algorithm: SignAlgorithm::MlDsa87,
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_JWS_0_3,
+            checked!(
+                specs::keys::sign_jws::v0_3::Payload,
+                specs::keys::sign_jws::v0_3::Response,
+                serde_json::json!({
+                    "keyId": "attestation-mldsa87",
+                    "keyOwner": OWNER_DID,
+                    "header": { "typ": "JWT" },
+                    "payload": { "sub": "did:example:member" }
+                }),
+                serde_json::json!({
+                    "keyId": "attestation-mldsa87",
+                    "alg": "ML-DSA-87",
+                    "jws": "eyJhbGciOiJNTC1EU0EtODcifQ.eyJzdWIiOiJkaWQ6ZXhhbXBsZTptZW1iZXIifQ.3q2-7w"
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_3,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let mut proof = vta_signing::di::proof_config(
+                    vta_signing::di::Cryptosuite::MlDsa87Jcs2024,
+                    &document,
+                    "did:example:community#attestation",
+                    "assertionMethod",
+                    "2026-10-18T09:00:01Z",
+                    None,
+                    None,
+                );
+                proof["proofValue"] = "z3q2".into();
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_3::Payload,
+                    specs::keys::sign_document::v0_3::Response,
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa87",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa87",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
         (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
             checked!(
@@ -6539,6 +6736,69 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 ),
             ),
         ]);
+
+        // ── 3.3: `vta/_shared/0.11`, whose template algorithms list `mldsa87` ──
+        fn record_v3_pq() -> DidTemplateRecord {
+            let mut record = record_v3();
+            record.template.name = "vtc-pq-key-roles".into();
+            let layouts = record.template.key_roles.as_mut().unwrap();
+            layouts[0] =
+                serde_json::from_value(json!({ "role": "attestation", "algorithms": ["mldsa87"] }))
+                    .unwrap();
+            record
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_3,
+                checked!(
+                    specs::vta::did_templates::list::v3_3::Payload,
+                    specs::vta::did_templates::list::v3_3::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3(), record_v3_pq()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_3,
+                checked!(
+                    specs::vta::did_templates::create::v3_3::Payload,
+                    specs::vta::did_templates::create::v3_3::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3_pq().template,
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_3,
+                checked!(
+                    specs::vta::did_templates::get::v3_3::Payload,
+                    specs::vta::did_templates::get::v3_3::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-key-roles".into(),
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_3,
+                checked!(
+                    specs::vta::did_templates::update::v3_3::Payload,
+                    specs::vta::did_templates::update::v3_3::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-key-roles".into(),
+                        template: record_v3_pq().template,
+                    }),
+                    to_v(record_v3_pq())
+                ),
+            ),
+        ]);
     }
 
     // ─── vta/dids/create/1.2: a key-role identity (key-roles step 7) ─
@@ -6585,6 +6845,69 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         {
                             "role": "attestation",
                             "keyType": "ed25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
+        // 1.3 (`vta/dids/_shared/0.3`, CONVENTIONS §2.2): the attestation key
+        // may be ML-DSA-87.
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_3,
+            checked!(
+                specs::vta::dids::create::v1_3::Payload,
+                specs::vta::dids::create::v1_3::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-pq-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "mldsa87",
                             "state": "active",
                             "publicKeyMultibase": "z6MkAttestation",
                             "verificationMethod": format!("{DID}#z6MkAttestation"),

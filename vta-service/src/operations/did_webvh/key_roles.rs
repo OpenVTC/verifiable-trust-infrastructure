@@ -50,8 +50,8 @@ use vta_key_roles::role_keys::{
 use vta_key_roles::{Assurance, KeyRoleRefusal, RoleKey};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus};
-use vta_sdk::specs::vta::dids::create::v1_2 as spec;
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3 as spec;
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint, webvh_keys};
@@ -258,6 +258,7 @@ pub async fn create_key_role_identity(
     let template = resolve_key_role_template(deps, &request).await?;
     check_level_floor(&template.template, level)?;
     let requests = layout_requests(&template.template)?;
+    refuse_unlisted_key_types(&request.type_uri, &requests)?;
 
     let dry_run = request.payload.dry_run.unwrap_or(false);
     // A dry run never applies, whatever `previewId` it carries.
@@ -522,6 +523,26 @@ fn layout_requests(
         slot: KeySlot::Successor,
     });
     Ok(out)
+}
+
+/// `vta/dids/create/1.2` speaks `vta/dids/_shared/0.2`, whose `KeyType` has no
+/// `mldsa87`: its response could not name such a key. A layout asking for one
+/// is `vta/dids:unsupportedKeyType` there, before anything is minted; 1.3
+/// (`vta/dids/_shared/0.3`, CONVENTIONS §2.2) creates it.
+fn refuse_unlisted_key_types(
+    type_uri: &str,
+    requests: &[RoleKeyRequest],
+) -> Result<(), KeyRoleCreateError> {
+    #[allow(deprecated)] // superseded by 1.3, still served
+    let before_shared_0_3 = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_2;
+    match requests.iter().find(|r| r.key_type == KeyType::Mldsa87) {
+        Some(r) if before_shared_0_3 => Err(RoleKeyRefusal::UnsupportedKeyType {
+            role: r.role.to_string(),
+            key_type: r.key_type.to_string(),
+        }
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 /// One generated enum to another of the same wire shape.

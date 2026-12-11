@@ -100,9 +100,9 @@ pub const KEY_MEMBERS: &[&str] = &[
     "keyRoles",
 ];
 
-/// One role's keys in a key-role template, as `vta/did-templates/*` 3.2
+/// One role's keys in a key-role template, as `vta/did-templates/*` 3.3
 /// specifies it (the generated type).
-pub type RoleLayout = crate::specs::vta::did_templates::create::v3_2::RoleLayout;
+pub type RoleLayout = crate::specs::vta::did_templates::create::v3_3::RoleLayout;
 
 /// The `schemaVersion` at which the `keys` block became expressible.
 pub const SCHEMA_VERSION_KEYS_BLOCK: u32 = 2;
@@ -161,7 +161,7 @@ pub struct KeySlot {
     pub purpose: KeyPurpose,
     /// Acceptable algorithms, most preferred first. Names match
     /// `vta_sdk::keys::KeyType`'s serde spelling (`ed25519`, `x25519`, `p256`,
-    /// `mldsa44`, `mldsa65`).
+    /// `mldsa44`, `mldsa65`, `mldsa87`).
     pub algorithms: Vec<String>,
     /// Whether the document publishes this key. True unless the template says
     /// otherwise, and only the `signing` slot may say otherwise.

@@ -153,11 +153,14 @@ fn a_profile_without_parameters_refuses_any_member() {
 /// The codes this crate answers with are the ones the pinned specification
 /// declares, on the tasks that reach the gate.
 #[test]
+#[allow(deprecated)] // the superseded versions are still pinned
 fn the_refusal_codes_are_declared_by_the_pinned_tasks() {
     use trust_tasks_rs::Payload;
     for uri in [
         <vti_specs::vta::dids::create::v1_2::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::create::v1_3::Payload as Payload>::TYPE_URI,
         <vti_specs::vta::dids::update::v1_1::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::update::v1_2::Payload as Payload>::TYPE_URI,
     ] {
         let declared = vti_specs::schema_index::error_codes_for(uri).expect(uri);
         assert!(
@@ -167,9 +170,11 @@ fn the_refusal_codes_are_declared_by_the_pinned_tasks() {
             "{uri}"
         );
     }
-    let create = vti_specs::schema_index::error_codes_for(
+    for create in [
         <vti_specs::vta::dids::create::v1_2::Payload as Payload>::TYPE_URI,
-    )
-    .unwrap();
-    assert!(create.iter().any(|d| d.code == METHOD_NOT_ELIGIBLE));
+        <vti_specs::vta::dids::create::v1_3::Payload as Payload>::TYPE_URI,
+    ] {
+        let create = vti_specs::schema_index::error_codes_for(create).unwrap();
+        assert!(create.iter().any(|d| d.code == METHOD_NOT_ELIGIBLE));
+    }
 }

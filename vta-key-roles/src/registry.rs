@@ -7,7 +7,7 @@
 //! no default registration to fall back on.
 
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_2::{
+use vta_sdk::specs::vta::dids::create::v1_3::{
     DidVerificationRelationship, IdentityKeyRole, KeyType,
 };
 
@@ -119,12 +119,16 @@ impl RoleRegistration {
     }
 }
 
-/// The algorithms that sign (CONVENTIONS §2.2).
+/// The algorithms that sign (`vta/dids/_shared/0.3` CONVENTIONS §2.2), for
+/// every signing role. `mldsa87` signs JOSE and, under `mldsa87-jcs-2024`
+/// (`keys/sign-document/0.3`), Data Integrity proofs, so `attestation` takes it
+/// as the others do; TSP binds ML-DSA-65 only, so it signs no TSP message.
 const SIGNING: &[KeyType] = &[
     KeyType::Ed25519,
     KeyType::P256,
     KeyType::Mldsa44,
     KeyType::Mldsa65,
+    KeyType::Mldsa87,
 ];
 
 static ATTESTATION: RoleRegistration = RoleRegistration {

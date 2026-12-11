@@ -320,8 +320,15 @@ pub const TASK_VTA_DIDS_GET_0_1: &str =
 /// step-up is required, a `trust-task-next-step` carrying it), and the same
 /// request with the `previewId`, once its bound step-up is approved, applies
 /// it. Auth: context access and key minting (CONVENTIONS §4, §6, §7).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_CREATE_1_2: &str =
     <vti_specs::vta::dids::create::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/create/1.3` — as 1.2 over `vta/dids/_shared/0.3`: a signing
+/// role may hold an `mldsa87` key (CONVENTIONS §2.2), and the request's arrays
+/// are bounded.
+pub const TASK_VTA_DIDS_CREATE_1_3: &str =
+    <vti_specs::vta::dids::create::v1_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
@@ -344,14 +351,17 @@ pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
 // exist (CONVENTIONS §6).
 
 /// `keys/list/0.3` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_LIST_0_3: &str =
     <vti_specs::keys::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/create/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_CREATE_0_2: &str =
     <vti_specs::keys::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/show/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SHOW_0_2: &str =
     <vti_specs::keys::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -364,6 +374,7 @@ pub const TASK_KEYS_IMPORT_0_2: &str =
 /// sealed (`privateKeySealed`, v1 or the post-quantum v2) or not at all. 0.1
 /// and 0.2 are still served, and with them the JWE opener; it goes when they
 /// are unpinned.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_IMPORT_0_3: &str =
     <vti_specs::keys::import::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -376,14 +387,17 @@ pub const TASK_KEYS_REVOKE_0_2: &str =
     <vti_specs::keys::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/set-exportability/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SET_EXPORTABILITY_0_2: &str =
     <vti_specs::keys::set_exportability::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/export-secret/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_EXPORT_SECRET_0_2: &str =
     <vti_specs::keys::export_secret::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SIGN_0_2: &str =
     <vti_specs::keys::sign::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -392,6 +406,7 @@ pub const TASK_KEYS_SIGN_SSHSIG_0_2: &str =
     <vti_specs::keys::sign_sshsig::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign-jws/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SIGN_JWS_0_2: &str =
     <vti_specs::keys::sign_jws::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -400,8 +415,58 @@ pub const TASK_KEYS_SIGN_CSR_0_2: &str =
     <vti_specs::keys::sign_csr::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `keys/sign-document/0.2` — owner namespaces (CONVENTIONS §6).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str =
     <vti_specs::keys::sign_document::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+// ─── Keys over keys/_shared/0.3: ML-DSA-87 ─────────────────────────────────
+//
+// The versions that pin `keys/_shared/0.3`: `KeyType` gains `mldsa87` and
+// `SignAlgorithm` gains `ML-DSA-87`. Otherwise each is its predecessor, owner
+// namespaces included. A door at an earlier version never answers with an
+// `mldsa87` key or an `ML-DSA-87` signature, since its schema lists neither.
+
+/// `keys/list/0.4` — `keys/list/0.3` over `keys/_shared/0.3`.
+pub const TASK_KEYS_LIST_0_4: &str =
+    <vti_specs::keys::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/create/0.3` — `keys/create/0.2` over `keys/_shared/0.3`.
+pub const TASK_KEYS_CREATE_0_3: &str =
+    <vti_specs::keys::create::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/show/0.3` — `keys/show/0.2` over `keys/_shared/0.3`.
+pub const TASK_KEYS_SHOW_0_3: &str =
+    <vti_specs::keys::show::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/import/0.4` — `keys/import/0.3` over `keys/_shared/0.3`.
+pub const TASK_KEYS_IMPORT_0_4: &str =
+    <vti_specs::keys::import::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/set-exportability/0.3` — `keys/set-exportability/0.2` over
+/// `keys/_shared/0.3`.
+pub const TASK_KEYS_SET_EXPORTABILITY_0_3: &str =
+    <vti_specs::keys::set_exportability::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/export-secret/0.3` — `keys/export-secret/0.2` over `keys/_shared/0.3`.
+pub const TASK_KEYS_EXPORT_SECRET_0_3: &str =
+    <vti_specs::keys::export_secret::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign/0.3` — `keys/sign/0.2`, and an ML-DSA-87 key signs as
+/// `ML-DSA-87`.
+pub const TASK_KEYS_SIGN_0_3: &str =
+    <vti_specs::keys::sign::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-jws/0.3` — `keys/sign-jws/0.2`, and an ML-DSA-87 key signs with
+/// `alg` `ML-DSA-87` (RFC 9964).
+pub const TASK_KEYS_SIGN_JWS_0_3: &str =
+    <vti_specs::keys::sign_jws::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-document/0.3` — `keys/sign-document/0.2`, and an ML-DSA-87 key
+/// signs as `mldsa87-jcs-2024` (ML-DSA-87 over JCS hash data with SHA-512,
+/// `proofValue` base58btc). A signer DID over the 2,048 characters `signerDid`
+/// admits is refused `failedPrecondition` before signing.
+pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str =
+    <vti_specs::keys::sign_document::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
@@ -2249,23 +2314,45 @@ pub const TASK_DID_TEMPLATES_UPDATE_3_1: &str =
 
 /// `spec/vta/did-templates/list/3.2` — as 3.1, and a record may be a key-role
 /// template (`schemaVersion` 3, `keyRoles`; CONVENTIONS §4).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_LIST_3_2: &str =
     <vti_specs::vta::did_templates::list::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/did-templates/create/3.2` — as 3.1, and the template may be a
 /// key-role template (`schemaVersion` 3, `keyRoles`, no key members).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_CREATE_3_2: &str =
     <vti_specs::vta::did_templates::create::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/did-templates/get/3.2` — as 3.1, and the record may be a key-role
 /// template.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_GET_3_2: &str =
     <vti_specs::vta::did_templates::get::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/did-templates/update/3.2` — as 3.1, and the template may be a
 /// key-role template.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_UPDATE_3_2: &str =
     <vti_specs::vta::did_templates::update::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/list/3.3` — as 3.2 over `vta/_shared/0.11`: a
+/// template's `algorithms` may list `mldsa87`, and its arrays are bounded.
+pub const TASK_DID_TEMPLATES_LIST_3_3: &str =
+    <vti_specs::vta::did_templates::list::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/create/3.3` — as 3.2 over `vta/_shared/0.11`
+/// (`mldsa87` in `algorithms`; bounded arrays).
+pub const TASK_DID_TEMPLATES_CREATE_3_3: &str =
+    <vti_specs::vta::did_templates::create::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/get/3.3` — as 3.2 over `vta/_shared/0.11`.
+pub const TASK_DID_TEMPLATES_GET_3_3: &str =
+    <vti_specs::vta::did_templates::get::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/did-templates/update/3.3` — as 3.2 over `vta/_shared/0.11`.
+pub const TASK_DID_TEMPLATES_UPDATE_3_3: &str =
+    <vti_specs::vta::did_templates::update::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/did-templates/delete/2.0` — delete a template from one
 /// scope. Payload:
@@ -3683,6 +3770,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
     TASK_VTA_DIDS_CREATE_1_2,
+    TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice
@@ -3717,6 +3805,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_JWS_0_2,
     TASK_KEYS_SIGN_CSR_0_2,
     TASK_KEYS_SIGN_DOCUMENT_0_2,
+    TASK_KEYS_LIST_0_4,
+    TASK_KEYS_CREATE_0_3,
+    TASK_KEYS_SHOW_0_3,
+    TASK_KEYS_IMPORT_0_4,
+    TASK_KEYS_SET_EXPORTABILITY_0_3,
+    TASK_KEYS_EXPORT_SECRET_0_3,
+    TASK_KEYS_SIGN_0_3,
+    TASK_KEYS_SIGN_JWS_0_3,
+    TASK_KEYS_SIGN_DOCUMENT_0_3,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,
@@ -3827,6 +3924,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_DID_TEMPLATES_CREATE_3_2,
     TASK_DID_TEMPLATES_GET_3_2,
     TASK_DID_TEMPLATES_UPDATE_3_2,
+    TASK_DID_TEMPLATES_LIST_3_3,
+    TASK_DID_TEMPLATES_CREATE_3_3,
+    TASK_DID_TEMPLATES_GET_3_3,
+    TASK_DID_TEMPLATES_UPDATE_3_3,
     TASK_DID_TEMPLATES_DELETE_2_0,
     TASK_DID_TEMPLATES_RENDER_2_0,
     // 3.0: the four that carry a template shape, widened for the `keys`

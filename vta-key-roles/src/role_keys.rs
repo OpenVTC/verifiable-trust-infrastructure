@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 
 use crate::registry::{Origin, registration};
 use crate::render::{RenderError, fragment_for, sdk_key_type};

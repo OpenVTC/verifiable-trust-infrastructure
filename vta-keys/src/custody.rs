@@ -727,6 +727,7 @@ pub async fn derive_secret_in_base(
         KeyType::X25519 => root.derive_x25519(path),
         KeyType::MlDsa44 => root.derive_ml_dsa_44(path),
         KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
+        KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
         other => Err(AppError::Validation(format!(
             "a {other} key cannot be derived as a resolver secret"
         ))),
@@ -948,7 +949,7 @@ impl RecordKey {
     }
 
     /// Sign `message` with the record's key, as its key type says: EdDSA for
-    /// Ed25519, ES256 for P-256, ML-DSA-44 / ML-DSA-65 (pure, empty context)
+    /// Ed25519, ES256 for P-256, ML-DSA-44 / -65 / -87 (pure, empty context)
     /// for an ML-DSA key, from the same seed its public key was derived from.
     /// The secret is built in zeroizing memory and dropped here; only the
     /// signature leaves. Any other key type is refused.
@@ -966,6 +967,10 @@ impl RecordKey {
             KeyType::MlDsa65 => ml_dsa(
                 crate::derivation::MlDsaSet::MlDsa65,
                 vta_signing::Algorithm::MlDsa65,
+            )?,
+            KeyType::MlDsa87 => ml_dsa(
+                crate::derivation::MlDsaSet::MlDsa87,
+                vta_signing::Algorithm::MlDsa87,
             )?,
             KeyType::P256 => {
                 vta_signing::SigningSecret::from_p256_secret(&self.p256_secret()?.secret_key)
@@ -992,6 +997,7 @@ impl RecordKey {
             KeyType::X25519 => secret_pair(self.root.derive_x25519(&self.path_str)?)?,
             KeyType::MlDsa44 => secret_pair(self.root.derive_ml_dsa_44(&self.path_str)?)?,
             KeyType::MlDsa65 => secret_pair(self.root.derive_ml_dsa_65(&self.path_str)?)?,
+            KeyType::MlDsa87 => secret_pair(self.root.derive_ml_dsa_87(&self.path_str)?)?,
             KeyType::P256 => {
                 let p256 = self.root.derive_p256(&self.path_str)?;
                 let point = p256.secret_key.public_key().to_sec1_point(true);
@@ -1365,6 +1371,7 @@ mod tests {
         for (key_type, algorithm) in [
             (KeyType::MlDsa44, vta_signing::Algorithm::MlDsa44),
             (KeyType::MlDsa65, vta_signing::Algorithm::MlDsa65),
+            (KeyType::MlDsa87, vta_signing::Algorithm::MlDsa87),
         ] {
             let mut pq = record(None, path);
             pq.key_type = key_type.clone();

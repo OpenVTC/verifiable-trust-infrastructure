@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
 use vta_key_roles::{Assurance, RoleKey, render};
-use vta_sdk::specs::vta::dids::create::v1_2::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 use vta_sdk::trust_tasks as uris;
 
 use super::*;

@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_2::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
 
 /// `vta/dids:previewStale` (CONVENTIONS §6.1 item 2, §17).
 pub const PREVIEW_STALE: &str = "vta/dids:previewStale";

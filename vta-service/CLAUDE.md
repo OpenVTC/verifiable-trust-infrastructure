@@ -619,14 +619,17 @@ When adding a flow, add it here and a line to the root index.
   `sign-jws` / `sign-csr` **only**: `sign` is not accepted, because this VTA
   frames `keys/sign` payloads and the specs say such a custodian SHOULD NOT
   widen `sign` into either.
-- **Documents** (`keys/sign-document/0.1`: credentials, a member's external
-  directory card): an `eddsa-jcs-2022` proof made **only as the DID the
-  document names** (`issuer` / `controller`), with a key that DID's own document
+- **Documents** (`keys/sign-document/0.1` – `0.3`: credentials, a member's
+  external directory card): an `eddsa-jcs-2022` proof — or, at 0.3, an
+  `mldsa87-jcs-2024` one from an ML-DSA-87 key; the key decides the suite —
+  made **only as the DID the document names** (`issuer` / `controller`), with a key that DID's own document
   lists under the requested purpose. That document is never taken from the
   request — `did:key` / `did:peer` from the identifier, a `did:webvh` this VTA
   minted from its own log (`persona::own_document`), else resolved. The VTA
-  builds the proof configuration and the 64 bytes of hash data
-  (`sign_formats`), signed as `ProtocolDefined`. Gated on `sign-document`
+  builds the proof configuration and the hash data (`vta_signing::di`: 64
+  bytes, or 128 for `mldsa87-jcs-2024`), signed as `ProtocolDefined`. A signer
+  DID longer than the 2,048 characters the response admits (an ML-DSA
+  `did:key`) is `failedPrecondition` before anything is signed. Gated on `sign-document`
   **only**; never sign a document that names no signer or already has a proof,
   nor one that carries the member's authority — `auth/oob/{identify,grant}` or
   `auth/signing-key/authorize`, any version or host
@@ -635,6 +638,15 @@ When adding a flow, add it here and a line to the root index.
   `vault/sign-trust-task`, where `oob_sign_in::authorize` holds a grant and a
   key authorization to the device's UV decision and one signature per `id`.
   Never add another path that signs a persona's Trust Task without that gate.
+- **ML-DSA-87 and `keys/_shared/0.3`**: only the `keys/*` versions over
+  `keys/_shared/0.3` (`list/0.4`, `create/0.3`, `import/0.4`, `show/0.3`,
+  `set-exportability/0.3`, `export-secret/0.3`, `sign/0.3`, `sign-jws/0.3`,
+  `sign-document/0.3`; `trust_tasks::key_names::vocabulary`) name `mldsa87` or
+  `ML-DSA-87`. An earlier version leaves such a key out of a list, answers it
+  absent, refuses it `notFound` before exporting or changing it, and refuses to
+  sign with it (`keyTypeUnsupported`) — never answer with what its response
+  schema cannot carry. `vta/dids/create/1.2` and `vta/did-templates/*` before
+  3.3 hold the same line for `mldsa87` in a layout.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.

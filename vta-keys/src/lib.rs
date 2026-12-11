@@ -351,13 +351,20 @@ pub async fn derive_entity_keys_with_preference(
         match candidate {
             // Already minted by the call above.
             KeyType::Ed25519 => return Ok(derived),
-            KeyType::MlDsa44 | KeyType::MlDsa65 => {
+            KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
                 use crate::derivation::Bip32Extension;
                 let root = ExtendedSigningKey::from_seed(seed)
                     .map_err(|e| format!("Failed to create BIP-32 root key: {e}"))?;
+                let path = &derived.signing_path;
+                // One arm per parameter set: a catch-all would mint any other
+                // ML-DSA type as ML-DSA-65 under that type's label.
                 let secret = match candidate {
-                    KeyType::MlDsa44 => root.derive_ml_dsa_44(&derived.signing_path),
-                    _ => root.derive_ml_dsa_65(&derived.signing_path),
+                    KeyType::MlDsa44 => root.derive_ml_dsa_44(path),
+                    KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
+                    KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
+                    other => {
+                        return Err(format!("{other:?} is not an ML-DSA parameter set").into());
+                    }
                 }
                 .map_err(|e| format!("{candidate:?} derivation failed: {e}"))?;
 
@@ -489,6 +496,7 @@ pub async fn derive_additional_signing_key(
             KeyType::Ed25519 => root.derive_ed25519(&path),
             KeyType::MlDsa44 => root.derive_ml_dsa_44(&path),
             KeyType::MlDsa65 => root.derive_ml_dsa_65(&path),
+            KeyType::MlDsa87 => root.derive_ml_dsa_87(&path),
             // A foreign-protocol identity's key — an OpenID4VP verifier's JAR
             // key, which swiyu and EUDI wallets require to be ES256. Derived
             // with `derive_p256`'s domain separation, so it is independent of
@@ -711,6 +719,38 @@ mod tests {
              the type to prevent",
             bytes.len(),
         );
+    }
+
+    /// Each ML-DSA parameter set in a preference list mints that parameter set,
+    /// never another one under its label (VTI-KEY-012).
+    #[tokio::test]
+    async fn each_ml_dsa_preference_mints_its_own_parameter_set() {
+        let seed = test_seed();
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace(vta_keyspaces::KEYS).expect("keyspace");
+
+        for (i, key_type) in [KeyType::MlDsa44, KeyType::MlDsa65, KeyType::MlDsa87]
+            .into_iter()
+            .enumerate()
+        {
+            let derived = derive_entity_keys_with_preference(
+                &seed,
+                &format!("m/26'/1'/{}'", 10 + i),
+                "signing",
+                "ka",
+                &ks,
+                std::slice::from_ref(&key_type),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{key_type} mints: {e}"));
+
+            assert_eq!(derived.signing_key_type, key_type);
+            assert_eq!(
+                KeyType::from_public_multibase(&derived.signing_pub),
+                Some(key_type.clone()),
+                "the minted key's codec disagrees with its label"
+            );
+        }
     }
 
     /// A fallback is taken when the preferred algorithm cannot be minted — that

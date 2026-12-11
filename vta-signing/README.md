@@ -16,8 +16,10 @@ It holds everything that is the same wherever a key signs:
 - **JWS** (`keys/sign-jws/0.1`) — the header rules (`alg` is the custodian's;
   `crit`/`b64`/`jwk`/`jku`/`x5u` are never signed), the RFC 8785 signing input,
   the compact serialisation, and verification.
-- **Data Integrity** (`keys/sign-document/0.1`) — the `eddsa-jcs-2022` proof
-  configuration, hash data, proof and verification.
+- **Data Integrity** (`keys/sign-document`) — the proof configuration, hash
+  data, proof and verification of `eddsa-jcs-2022` (Ed25519, SHA-256) and
+  `mldsa87-jcs-2024` (ML-DSA-87, SHA-512, `keys/sign-document/0.3`), the suite
+  chosen by the key.
 - **SSHSIG** (`keys/sign-sshsig/0.1`) — the statement an SSH signature covers.
 - **Signer rules** — which key may sign as which DID, read from a DID document.
 

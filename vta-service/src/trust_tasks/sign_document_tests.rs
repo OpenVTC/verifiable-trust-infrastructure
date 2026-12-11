@@ -680,3 +680,142 @@ async fn vti_vta_009_an_attestation_key_is_refused_failed_precondition_on_the_wi
     let out = handle_sign(&f.state, &f.auth, doc).await;
     assert_eq!(code(&out), "keys/sign:failedPrecondition", "{}", body(&out));
 }
+
+/// An ML-DSA-87 key in `CTX`, the caller's, minted over `keys/create/0.3`;
+/// its `publicKeyMultibase`.
+async fn ml_dsa_87_key(f: &Fixture, name: &str) -> String {
+    let uri: TypeUri = vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3
+        .parse()
+        .expect("task uri");
+    let doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uri,
+        serde_json::json!({ "keyId": name, "keyType": "mldsa87", "contextId": CTX }),
+    );
+    let created = body(&crate::trust_tasks::keys::handle_create(&f.state, &f.auth, doc).await);
+    created["payload"]["key"]["publicKey"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the created key: {created:#}"))
+        .to_string()
+}
+
+/// `keys/sign-document/0.3`, `uri`, signing `document` with `key_id`.
+async fn sign_at(f: &Fixture, uri: &str, key_id: &str, document: Value) -> TrustTaskOutcome {
+    let uri: TypeUri = uri.parse().expect("task uri");
+    let doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uri,
+        serde_json::json!({ "keyId": key_id, "document": document }),
+    );
+    handle_sign_document(&f.state, &f.auth, doc).await
+}
+
+/// `keys/sign-document/0.3` (tt-tf #1531): an ML-DSA-87 key signs
+/// `mldsa87-jcs-2024` as a DID whose document lists it — the key decides the
+/// suite — and the proof verifies under that key. 0.2 defines no suite for it,
+/// so the same request there is `keyTypeUnsupported`.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn an_ml_dsa_87_key_signs_mldsa87_jcs_2024_at_0_3_only() {
+    const PQ_DID: &str = "did:webvh:QmMlDsa87Test:example.com";
+    let f = Fixture::new().await;
+    let public = ml_dsa_87_key(&f, "pq-attestation").await;
+    let log = serde_json::json!({
+        "versionId": "1-QmPq",
+        "versionTime": "2026-11-17T12:00:00Z",
+        "parameters": { "updateKeys": ["z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"] },
+        "state": {
+            "id": PQ_DID,
+            "verificationMethod": [{
+                "id": format!("{PQ_DID}#attestation"), "type": "Multikey",
+                "controller": PQ_DID, "publicKeyMultibase": public,
+            }],
+            "assertionMethod": [format!("{PQ_DID}#attestation")],
+        },
+    })
+    .to_string();
+    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, PQ_DID, &log)
+        .await
+        .unwrap();
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(PQ_DID);
+
+    #[allow(deprecated)] // superseded by 0.3, still served
+    let before = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2;
+    let out = sign_at(&f, before, "pq-attestation", credential.clone()).await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:keyTypeUnsupported",
+        "{:#}",
+        body(&out)
+    );
+
+    let out = sign_at(
+        &f,
+        vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+        "pq-attestation",
+        credential,
+    )
+    .await;
+    assert_eq!(
+        crate::test_support::response_conformance::observe(out.status, &out.body)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        None,
+        "keys/sign-document/0.3 conforms to its response schema"
+    );
+    let b = body(&out);
+    assert!(out.status.is_success(), "{b:#}");
+    let p = &b["payload"];
+    assert_eq!(p["signerDid"], PQ_DID);
+    assert_eq!(p["proof"]["cryptosuite"], "mldsa87-jcs-2024");
+    assert_eq!(
+        p["proof"]["verificationMethod"],
+        format!("{PQ_DID}#attestation")
+    );
+    let key = vta_signing::PublicKey::from_did_key(&public).unwrap();
+    vta_signing::di::verify_document(&p["document"], &key)
+        .expect("the mldsa87-jcs-2024 proof verifies under the key");
+}
+
+/// `keys/sign-document/0.3` item 6: a signer DID longer than the 2,048
+/// characters the response's `signerDid` admits — an ML-DSA-87 key's own
+/// `did:key` — is `failedPrecondition`, before anything is signed.
+#[tokio::test]
+async fn a_signer_did_too_long_for_the_response_is_failed_precondition() {
+    let f = Fixture::new().await;
+    let public = ml_dsa_87_key(&f, "pq-did-key").await;
+    let did = format!("did:key:{public}");
+    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(did);
+    let out = sign_at(
+        &f,
+        vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+        "pq-did-key",
+        credential,
+    )
+    .await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:failedPrecondition",
+        "{:#}",
+        body(&out)
+    );
+}
+
+/// The 2,048-character bound is the pinned schema's: `keys/sign-document/0.3`'s
+/// response caps `signerDid` at it.
+#[test]
+fn signer_did_bound_is_the_pinned_schemas() {
+    let bundle: Value = serde_json::from_str(include_str!(
+        "../../../vti-specs-core/trust-tasks/keys/sign-document/0.3.bundle.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        bundle
+            .pointer("/responseSchema/$defs/Did/maxLength")
+            .and_then(Value::as_u64),
+        Some(crate::operations::keys::SIGNER_DID_MAX_CHARS as u64),
+        "the 0.3 response schema bounds signerDid at SIGNER_DID_MAX_CHARS"
+    );
+}

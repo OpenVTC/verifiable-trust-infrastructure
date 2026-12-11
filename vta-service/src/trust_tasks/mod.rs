@@ -3093,10 +3093,16 @@ dispatch_table! {
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_3 => keys::handle_list
         [ None Metadata false ],
+    // Over `keys/_shared/0.3`: lists `mldsa87` keys, which 0.2 / 0.3 leave out.
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_4 => keys::handle_list
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_1 => keys::handle_create
         [ Mutating None false ],
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2 => keys::handle_create
+        [ Mutating None false ],
+    // Over `keys/_shared/0.3`: an `mldsa87` key may be created.
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3 => keys::handle_create
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_1 => keys::handle_import
         [ Mutating None false ],
@@ -3104,6 +3110,9 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_2 => keys::handle_import
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3 => keys::handle_import
+        [ Mutating None false ],
+    // 0.3 over `keys/_shared/0.3`.
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4 => keys::handle_import
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1 => keys::handle_import_wrapping_key
         [ None Metadata false ],
@@ -3113,6 +3122,9 @@ dispatch_table! {
         [ None Metadata false ],
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_2 => keys::handle_get
+        [ None Metadata false ],
+    // Over `keys/_shared/0.3`: shows an `mldsa87` key.
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_3 => keys::handle_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_1 => keys::handle_rename
         [ Mutating None false ],
@@ -3133,6 +3145,9 @@ dispatch_table! {
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2 => keys::handle_set_exportability
         [ Mutating Metadata false ],
+    // Over `keys/_shared/0.3`.
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3 => keys::handle_set_exportability
+        [ Mutating Metadata false ],
     // `None Secret false`: it reads existing material and changes nothing, and
     // what it discloses is a private key. Same classification as
     // `vta/contexts/secrets`, for the same reason — the act is disclosure.
@@ -3140,6 +3155,9 @@ dispatch_table! {
         [ None Secret false ],
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2 => keys::handle_export_secret
+        [ None Secret false ],
+    // Over `keys/_shared/0.3`.
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3 => keys::handle_export_secret
         [ None Secret false ],
     // ─── Health + restore slice ─────────────────────────────────
     // The public flags (any caller, `vta_sdk::trust_tasks::PUBLIC_URIS`) and
@@ -3183,6 +3201,9 @@ dispatch_table! {
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_2 => keys::handle_sign
         [ None None true ],
+    // Over `keys/_shared/0.3`: an ML-DSA-87 key signs as `ML-DSA-87`.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_3 => keys::handle_sign
+        [ None None true ],
     // Matches the spec's declarations (none / none / actsAsSubject), as
     // `keys/sign` beside it does.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_SSHSIG_0_1 => keys::handle_sign_sshsig
@@ -3196,6 +3217,9 @@ dispatch_table! {
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_2 => keys::handle_sign_jws
         [ None None true ],
+    // Over `keys/_shared/0.3`: an ML-DSA-87 key signs with `alg` `ML-DSA-87`.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_3 => keys::handle_sign_jws
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_1 => keys::handle_sign_csr
         [ None None true ],
     // The same task under owner namespaces (VTI-B084).
@@ -3207,6 +3231,9 @@ dispatch_table! {
         [ None None true ],
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2 => keys::handle_sign_document
+        [ None None true ],
+    // An ML-DSA-87 key signs as `mldsa87-jcs-2024` too.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3 => keys::handle_sign_document
         [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
@@ -4072,16 +4099,20 @@ dispatch_table! {
     // 3, CONVENTIONS §4); each handler holds a template to what its own URI's
     // version can say (`max_template_schema_version`).
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_1
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_2 => did_templates::handle_list
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_2
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_3 => did_templates::handle_list
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2 => did_templates::handle_create
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_3 => did_templates::handle_create
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_1
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_2 => did_templates::handle_get
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_2
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_3 => did_templates::handle_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_1
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2 => did_templates::handle_update
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_3 => did_templates::handle_update
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0 => did_templates::handle_delete
         [ Mutating None false ],
@@ -4174,6 +4205,10 @@ dispatch_table! {
     // DID. Held for a step-up bound to its preview at level 2.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_2 => dids_create::handle_create
+        [ Mutating None false ],
+    // 1.2 over `vta/dids/_shared/0.3`: a signing role may hold `mldsa87`.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_3 => dids_create::handle_create
         [ Mutating None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get

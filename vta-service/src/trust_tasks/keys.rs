@@ -67,8 +67,14 @@ pub(super) async fn handle_list(
     .await
     {
         Ok(mut body) => {
+            // A version before `keys/list/0.4` cannot carry an `mldsa87` key's
+            // type, so it leaves such a key out (`keys/_shared/0.3`).
+            let vocabulary = key_names::vocabulary(&doc);
             let mut keys = Vec::with_capacity(body.keys.len());
             for record in std::mem::take(&mut body.keys) {
+                if !vocabulary.lists(&record.key_type) {
+                    continue;
+                }
                 keys.push(key_names::wire_record(state, record, owner_aware).await);
             }
             body.keys = keys;
@@ -176,6 +182,12 @@ pub(super) async fn handle_get(
     match operations::keys::get_key(&state.keys_ks, auth, &named.storage, TRANSPORT_TRUST_TASK)
         .await
     {
+        // A version before `keys/show/0.3` cannot carry an `mldsa87` key's
+        // type: to it, such a key is absent (`keys/_shared/0.3`).
+        Ok(record) if !key_names::vocabulary(&doc).lists(&record.key_type) => success_response(
+            &doc,
+            vta_sdk::protocols::key_management::get::GetKeyResponseBody { key: None },
+        ),
         Ok(record) => success_response(
             &doc,
             vta_sdk::protocols::key_management::get::GetKeyResponseBody {
@@ -304,6 +316,9 @@ pub(super) async fn handle_set_exportability(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    if let Some(refused) = unlisted_key_refusal(state, auth, &doc, &named).await {
+        return refused;
+    }
     match operations::keys::set_key_exportability(
         &state.keys_ks,
         &state.sessions_ks,
@@ -326,6 +341,40 @@ pub(super) async fn handle_set_exportability(
         }
         Err(operations::keys::KeyOpError::Other(e)) => key_names::refusal(&doc, &named, e),
     }
+}
+
+/// At a `keys/*` version before `keys/_shared/0.3`, whose response would carry
+/// the key's type, an `mldsa87` key the caller may read is answered as absent
+/// (`keys:notFound` on an owner-aware door) **before** anything is changed or
+/// disclosed: that version's schema cannot name it. `None` lets the operation
+/// decide, as it does for every other key, a key the caller may not read
+/// included.
+async fn unlisted_key_refusal(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    named: &key_names::Named,
+) -> Option<TrustTaskOutcome> {
+    let vocabulary = key_names::vocabulary(doc);
+    if vocabulary == operations::keys::KeysVocabulary::Shared0_3 {
+        return None;
+    }
+    let record =
+        operations::keys::get_key(&state.keys_ks, auth, &named.storage, TRANSPORT_TRUST_TASK)
+            .await
+            .ok()?;
+    if vocabulary.lists(&record.key_type) {
+        return None;
+    }
+    // Worded as any absent key on an owner-aware door: this version's answer
+    // about such a key is that it has none.
+    if key_names::owner_aware(doc) {
+        return Some(key_names::not_found(doc, named));
+    }
+    Some(app_error_to_reject(
+        doc,
+        crate::error::AppError::NotFound(format!("key {} not found", named.wire)),
+    ))
 }
 
 /// Handler for `keys/export-secret/0.1`.
@@ -353,6 +402,9 @@ pub(super) async fn handle_export_secret(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    if let Some(refused) = unlisted_key_refusal(state, auth, &doc, &named).await {
+        return refused;
+    }
     match operations::keys::export_key_secret(
         &state.keys_ks,
         &state.imported_ks,
@@ -580,6 +632,7 @@ fn protocol_sign_refusal(
     use operations::sign_formats::FormatRefusal as F;
     match refusal {
         R::KeyNotActive(m) => reject_declared(doc, codes.failed_precondition, m),
+        R::SignerDidTooLong(m) => reject_declared(doc, codes.failed_precondition, m),
         R::KeyTypeUnsupported(key_type) => super::helpers::reject_with_code(
             doc,
             declared_code(codes.key_type_unsupported),
@@ -771,6 +824,7 @@ pub(super) async fn handle_sign_jws(
         &named.storage,
         header,
         payload,
+        key_names::vocabulary(&doc),
         TRANSPORT_TRUST_TASK,
     )
     .await;
@@ -936,6 +990,7 @@ pub(super) async fn handle_sign_document(
         text("created"),
         text("challenge"),
         text("domain"),
+        key_names::vocabulary(&doc),
         TRANSPORT_TRUST_TASK,
     )
     .await;
@@ -1162,7 +1217,11 @@ pub(super) async fn handle_import(
     // already; refused here too, so a 0.3 request can never reach the JWE
     // opener, which stays only while 0.1 and 0.2 are served.
     if req.private_key_jwe.is_some()
-        && doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
+        && [
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4,
+        ]
+        .contains(&doc.type_uri.to_string().as_str())
     {
         return reject_with(
             &doc,
@@ -1179,7 +1238,9 @@ pub(super) async fn handle_import(
     // JWE opener, and every use is logged so operators can see who still sends
     // them.
     let uri = doc.type_uri.to_string();
-    if uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3 {
+    if uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
+        && uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4
+    {
         tracing::warn!(
             caller = %auth.did,
             task = %uri,
