@@ -13,7 +13,7 @@
 //!   exclude the `monitor` role, which reads no business data
 //!   (`permissionDenied`).
 //! - **What is read**: the stored log, validated as a resolver validates it
-//!   ([`super::update::state_from_jsonl_pub`]), its key roles through
+//!   (`update::state_from_jsonl_pub`), its key roles through
 //!   [`vta_key_roles::listing`] — which never guesses a role (CONVENTIONS
 //!   §3.1, `vta/dids:notKeyRoleIdentity`) — and the level as a verifier would
 //!   establish it ([`vta_sdk::key_assurance::establish_levels`], VTI-KEY-199),
