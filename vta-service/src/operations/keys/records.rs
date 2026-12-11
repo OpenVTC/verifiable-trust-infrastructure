@@ -745,6 +745,36 @@ pub(super) fn open_list_cursor(cursor: &str, filters: &str) -> Option<String> {
     String::from_utf8(raw).ok().filter(|s| !s.is_empty())
 }
 
+/// The error of [`rename_key`]: a request `keys/rename/0.2` refuses with
+/// `keys:invalidArgument` (consumer item 3a), typed so the Trust-Task door
+/// names that code, or any other error.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRenameError {
+    /// `keys:invalidArgument`: the key belongs to a DID document the VTA
+    /// maintains, or `newKeyId` is a DID URL. The message says what to do
+    /// instead.
+    InvalidArgument(String),
+    Other(AppError),
+}
+
+impl From<AppError> for KeyRenameError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<KeyRenameError> for AppError {
+    /// For a door with no code to carry (`keys/rename/0.1`): a validation
+    /// error with the same message.
+    fn from(e: KeyRenameError) -> Self {
+        match e {
+            KeyRenameError::InvalidArgument(message) => AppError::Validation(message),
+            KeyRenameError::Other(e) => e,
+        }
+    }
+}
+
 /// Refuse to rename a key of a DID document the VTA holds — a verification
 /// method or an update key (VTI-KEY-021) — audited once, here, so every
 /// transport and any offline caller share the refusal.
@@ -760,7 +790,7 @@ async fn refuse_renaming_a_did_documents_key(
     auth: &AuthClaims,
     record: &KeyRecord,
     channel: &str,
-) -> Result<(), AppError> {
+) -> Result<(), KeyRenameError> {
     let Some(purpose) = record
         .effective_purpose()
         .filter(|p| p.is_bound_to_a_did_document())
@@ -795,9 +825,11 @@ async fn refuse_renaming_a_did_documents_key(
         Some(&reason),
     )
     .await;
-    Err(AppError::Validation(reason))
+    Err(KeyRenameError::InvalidArgument(reason))
 }
 
+/// Rename a key (`keys/rename`): [`rename_key_typed`], with a refusal
+/// `keys/rename/0.2` answers `keys:invalidArgument` as a validation error.
 pub async fn rename_key(
     keys_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -806,6 +838,35 @@ pub async fn rename_key(
     new_key_id: &str,
     channel: &str,
 ) -> Result<RenameKeyResultBody, AppError> {
+    rename_key_typed(keys_ks, audit, auth, key_id, new_key_id, channel)
+        .await
+        .map_err(AppError::from)
+}
+
+/// Rename a key, keeping the refusals `keys/rename/0.2` item 3a answers
+/// `keys:invalidArgument` typed — what the `keys/rename` handler calls. They
+/// come in the order that item needs: a `newKeyId` that is a DID URL before
+/// any lookup; a key out of the caller's scope answered as absent; and only
+/// then a DID document's key, so the code never tells a caller that a key it
+/// cannot reach exists.
+pub async fn rename_key_typed(
+    keys_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    new_key_id: &str,
+    channel: &str,
+) -> Result<RenameKeyResultBody, KeyRenameError> {
+    // A rename never gives a key a DID URL (CONVENTIONS §6.1): a free-standing
+    // key may not have one, and a DID document's key is never renamed.
+    if vta_keys::owner::is_did_url(new_key_id) {
+        return Err(KeyRenameError::InvalidArgument(format!(
+            "newKeyId {new_key_id} is a DID URL, and a rename never gives a key one: a \
+             free-standing key is not named by a DID URL, and a DID document's key keeps the \
+             one it is published under. Choose a name without the `did:` prefix and `#` \
+             fragment"
+        )));
+    }
     // Same identifier class as create_key's key_id: rename must not be
     // a back door into VM-shaped or namespace-colliding names.
     vti_common::identifier::validate_identifier("new_key_id", new_key_id)?;
@@ -825,7 +886,11 @@ pub async fn rename_key(
     // (`keys/rename/0.2`): a free-standing key moves to `<handle>/<new>` —
     // a key written before owner namespaces leaves its legacy bare slot — and
     // only a name taken in that namespace refuses the rename.
-    let taken_refusal = || AppError::Conflict(format!("key {new_key_id} already exists"));
+    let taken_refusal = || {
+        KeyRenameError::Other(AppError::Conflict(format!(
+            "key {new_key_id} already exists"
+        )))
+    };
     let new_storage_id = match vta_keys::owner::record_handle(&record) {
         Some(handle) => {
             let handle = handle.to_string();
@@ -1211,7 +1276,9 @@ mod tests {
         .await
         .expect("create succeeds");
 
-        let err = rename_key(
+        // `keys/rename/0.2` item 3a: a DID-URL `newKeyId` is the declared
+        // `keys:invalidArgument`, decided before the key is looked up.
+        let err = rename_key_typed(
             &h.keys_ks,
             &h.audit,
             &auth,
@@ -1221,7 +1288,32 @@ mod tests {
         )
         .await
         .expect_err("VM-shaped rename target must be rejected");
-        assert!(matches!(err, AppError::Validation(_)), "got {err:?}");
+        assert!(
+            matches!(&err, KeyRenameError::InvalidArgument(m) if m.contains("DID URL")),
+            "got {err:?}"
+        );
+        let err = rename_key_typed(
+            &h.keys_ks,
+            &h.audit,
+            &auth,
+            "no-such-key",
+            "did:web:example.com#key-0",
+            "test",
+        )
+        .await
+        .expect_err("a DID-URL target is refused whatever key it names");
+        assert!(
+            matches!(err, KeyRenameError::InvalidArgument(_)),
+            "got {err:?}"
+        );
+        // Any other unusable name is still the identifier gate's.
+        let err = rename_key_typed(&h.keys_ks, &h.audit, &auth, "plain-key", "a/b", "test")
+            .await
+            .expect_err("a separator-shaped name must be rejected");
+        assert!(
+            matches!(err, KeyRenameError::Other(AppError::Validation(_))),
+            "got {err:?}"
+        );
 
         let still_there: Option<KeyRecord> =
             h.keys_ks.get(keys::store_key("plain-key")).await.unwrap();
@@ -1303,12 +1395,12 @@ mod tests {
         key_id: &str,
         new_key_id: &str,
     ) -> (
-        Result<RenameKeyResultBody, AppError>,
+        Result<RenameKeyResultBody, KeyRenameError>,
         Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>,
     ) {
         let sink = recording_sink(false);
         let audit: vta_audit::SharedAuditSink = sink.clone();
-        let out = rename_key(
+        let out = rename_key_typed(
             &h.keys_ks,
             &audit,
             &h.super_admin_auth(),
@@ -1322,13 +1414,14 @@ mod tests {
     }
 
     /// The refusal of renaming `key_id`, a key of a DID document: refused in
-    /// the operation, with the fix in the message, one `denied` audit row, and
-    /// the record left where it was.
+    /// the operation as `keys:invalidArgument` (`keys/rename/0.2` item 3a),
+    /// with the fix in the message, one `denied` audit row, and the record
+    /// left where it was.
     async fn assert_rename_refused(h: &TestHarness, key_id: &str) {
         let (out, rows) = rename_recorded(h, key_id, "a-bare-name").await;
         let err = out.expect_err("a DID document's key must not be renamed");
         assert!(
-            matches!(&err, AppError::Validation(m)
+            matches!(&err, KeyRenameError::InvalidArgument(m)
                 if m.contains(key_id) && m.contains("realign-keys")),
             "{key_id}: {err:?}"
         );

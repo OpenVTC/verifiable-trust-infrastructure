@@ -3492,6 +3492,26 @@ mod tests {
         ));
     }
 
+    /// `keys:invalidArgument` (`keys/rename/0.2` item 3a: a DID document's key,
+    /// a DID-URL `newKeyId`) stays a typed [`VtaError::Rejected`] carrying the
+    /// code, so a caller matches on `rejection_code()` and the CLI prints the
+    /// refusal's fix — never a flat `Protocol` string, and not `Validation`,
+    /// which would drop the code.
+    #[test]
+    fn keys_invalid_argument_is_a_typed_rejection() {
+        let payload = serde_json::json!({
+            "code": "keys:invalidArgument",
+            "message": "key did:webvh:x:example.com#key-0 is a key of a DID document",
+        });
+        let err = VtaClient::trust_task_error(&payload).expect("an error");
+        assert!(
+            matches!(&err, VtaError::Rejected { code, message, .. }
+                if code == "keys:invalidArgument" && message.contains("#key-0")),
+            "{err:?}"
+        );
+        assert_eq!(err.rejection_code(), Some("keys:invalidArgument"));
+    }
+
     /// Every other failure stays a plain rejection — the consent variant must
     /// not swallow unrelated rejections that merely carry a `details` object,
     /// and that object reaches the caller as sent.

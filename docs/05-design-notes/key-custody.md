@@ -132,8 +132,23 @@ or `didUpdate`: such a key is named by its DID URL (`keys/_shared/0.2`
 CONVENTIONS §6.1), and the VTA finds a DID's keys by those ids. The refusal is
 in the operation (`operations::keys::rename_key`), so every transport shares it,
 with one `key.rename` / `denied` audit row and a `security_alert` log line.
-Renaming a key *to* a DID URL is refused too (the identifier gate), so a rename
-never moves a key into or out of a DID document.
+Renaming a key *to* a DID URL is refused too, so a rename never moves a key
+into or out of a DID document. A `did:key`'s own key (an admin credential, an
+integration identity) is not a DID document's key in this sense — no one
+maintains that document — and is still renamed.
+
+On the wire, `keys/rename/0.2` answers all three of its consumer item 3a
+refusals with the declared `keys:invalidArgument` (trust-tasks-tf #1528): a
+DID document's key, a DID-URL `newKeyId`, and a DID-URL `keyId` sent with
+`keyOwner`. The order keeps the code from saying anything about keys out of
+reach: `permissionDenied` (not an administrator) first; then the two request
+shapes, decided before any lookup; then a key the caller cannot reach,
+answered `keys:notFound` exactly as an absent one; and only then the
+DID-document check. The refusal's message carries the fix, and `pnm keys
+rename` prints it beside the code: address the key by its DID URL (`pnm keys
+list`), run `pnm did-mgmt dids realign-keys <did>` if its record lost that id,
+or rotate the DID's keys to replace it. `keys/rename/0.1` declares no such code,
+so there the same refusals stay `malformedRequest`.
 
 So the one case the backfill cannot recover — a DID's key renamed to a bare
 name **before the upgrade**, which it marks `freeStanding` — can no longer
