@@ -344,32 +344,51 @@ pub enum MarkResolution {
     /// The identity's document no longer lists the key: its record is
     /// retired.
     Retired,
-    /// The identity still lists the key: the mark is lifted.
+    /// The identity still lists the key, and its host publishes nothing past
+    /// the local head: the mark is lifted.
     Lifted,
+    /// The identity still lists the key locally, but its host publishes
+    /// something else, or could not be read: the entry that removes the key
+    /// may be out, so the mark stays, refusing the key, and is alerted. `vta
+    /// key-roles marks lift` is the operator's exit.
+    Kept,
 }
 
 /// Resolve every pending retirement (`role_keys::RETIRE_PENDING_PREFIX`)
 /// whose plan no longer exists — brought back by a restore without its plan
 /// (`keys` is backed up, `dids_plans` is not), or left by a crash between two
-/// writes. Under the identity's update lock, the mark and the plan read
-/// again: if the identity's document no longer lists the key (by id or by
-/// public key), or the identity is gone, its record is retired — the key was
-/// removed, and a removed key is used for nothing (VTI-KEY-125); otherwise
-/// the mark is lifted, the removal never having been committed. Each is
-/// audited [`MARK_RESOLVED_ACTION`] and logged with `security_alert`. A mark
-/// this build cannot read is left, refusing its key, and alerted: `vta
-/// key-roles marks lift` is the operator's exit.
+/// writes. Under the identity's update lock, the plan is read again, and:
+///
+/// - if the identity's document no longer lists the key, or the identity is
+///   gone, its record is retired — the key was removed, and a removed key is
+///   used for nothing (VTI-KEY-125);
+/// - if the document lists it, the mark is lifted only when the identity is
+///   self-published or its host is read publishing exactly the local log: a
+///   restore can bring back a head older than an entry the host already
+///   publishes, and that entry may be the one removing the key. Otherwise the
+///   mark is kept and alerted ([`MarkResolution::Kept`]). A hostile host can
+///   at most keep a key refused, never lift past what the local log shows.
+///
+/// "Lists" means a verification method with the key's own id, or one of the
+/// same material whose own record no role binding holds (a level-1 method
+/// beside its named record). After a `keep` raise the material is listed
+/// under the role's id, held by its binding: the named record is then a
+/// second record of the role's key, and is retired (VTI-KEY-071).
+///
+/// Each mark is spent compare-and-set against the plan it names, so a mark a
+/// later plan wrote meanwhile is never spent for this one. Each resolution
+/// is logged with `security_alert`, and a retirement or lift audited
+/// [`MARK_RESOLVED_ACTION`]. A mark this build cannot read is left, refusing
+/// its key, and alerted.
 pub async fn resolve_orphaned_marks(
-    plans_ks: &KeyspaceHandle,
-    keys_ks: &KeyspaceHandle,
-    webvh_ks: &KeyspaceHandle,
-    audit: &vta_audit::SharedAuditSink,
+    deps: &AppendDeps<'_>,
     actor: &str,
 ) -> Result<Vec<(String, MarkResolution)>, AppError> {
     use crate::operations::dids::role_keys::{
-        lift_pending_retirement, pending_retirements, retirement_pending,
+        binding, material, pending_retirements, resolve_mark,
     };
-    let plans = PlanStore::new(plans_ks);
+    let keys_ks = deps.keys_ks;
+    let plans = PlanStore::new(deps.plans_ks);
     let mut out = Vec::new();
     for (key_id, mark) in pending_retirements(keys_ks).await? {
         let Some(mark) = mark else {
@@ -382,45 +401,67 @@ pub async fn resolve_orphaned_marks(
             continue;
         }
         let _guard = DID_UPDATE_LOCKS.acquire(&mark.did).await;
-        // Read again under the lock: an apply that held it may have spent
-        // the mark with its plan.
-        if !retirement_pending(keys_ks, &key_id).await?
-            || plan_exists(&plans, &mark.preview_id).await?
-        {
+        // Read again under the lock: an apply that held it may have brought
+        // the plan back. The mark itself is checked by `resolve_mark`.
+        if plan_exists(&plans, &mark.preview_id).await? {
             continue;
         }
         let record: Option<vta_sdk::keys::KeyRecord> =
             keys_ks.get(crate::keys::store_key(&key_id)).await?;
-        let listed = match (read_head(webvh_ks, &mark.did).await?, &record) {
-            (Some(head), record) => head.document["verificationMethod"]
+        let own_material = record.as_ref().and_then(|r| material(&r.public_key));
+        let head = read_head(deps.webvh_ks, &mark.did).await?;
+        let mut listed = false;
+        if let Some(head) = &head {
+            for vm in head.document["verificationMethod"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|vm| {
-                    let id = vm["id"].as_str().unwrap_or_default();
-                    let full = if id.starts_with('#') {
-                        format!("{}{id}", mark.did)
-                    } else {
-                        id.to_string()
-                    };
-                    full == key_id
-                        || record.as_ref().is_some_and(|r| {
-                            vm["publicKeyMultibase"].as_str() == Some(r.public_key.as_str())
-                        })
-                }),
-            (None, _) => false,
-        };
-        let resolution = if listed {
-            lift_pending_retirement(keys_ks, &key_id).await?;
-            MarkResolution::Lifted
-        } else {
-            if let Some(mut r) = record.filter(|r| r.status == vta_sdk::keys::KeyStatus::Active) {
-                r.status = vta_sdk::keys::KeyStatus::Revoked;
-                r.updated_at = chrono::Utc::now();
-                keys_ks.insert(crate::keys::store_key(&key_id), &r).await?;
+            {
+                let id = vm["id"].as_str().unwrap_or_default();
+                let full = if id.starts_with('#') {
+                    format!("{}{id}", mark.did)
+                } else {
+                    id.to_string()
+                };
+                if full == key_id {
+                    listed = true;
+                    break;
+                }
+                let same_material = own_material.is_some()
+                    && vm["publicKeyMultibase"].as_str().and_then(material) == own_material;
+                if same_material && binding(keys_ks, &full).await?.is_none() {
+                    listed = true;
+                    break;
+                }
             }
-            lift_pending_retirement(keys_ks, &key_id).await?;
-            MarkResolution::Retired
+        }
+        let resolution = match (&head, listed) {
+            (Some(head), true) => {
+                if !host_released(deps, head).await {
+                    error!(
+                        security_alert = true,
+                        key_id = %key_id,
+                        did = %mark.did,
+                        preview_id = %mark.preview_id,
+                        "a pending retirement whose plan is gone is kept: the identity's host \
+                         publishes past its local head, or could not be read, so the entry \
+                         removing the key may be out; the key stays refused until the host \
+                         agrees or an operator lifts it (vta key-roles marks lift)"
+                    );
+                    out.push((key_id, MarkResolution::Kept));
+                    continue;
+                }
+                if !resolve_mark(keys_ks, &key_id, &mark.preview_id, false).await? {
+                    continue;
+                }
+                MarkResolution::Lifted
+            }
+            _ => {
+                if !resolve_mark(keys_ks, &key_id, &mark.preview_id, true).await? {
+                    continue;
+                }
+                MarkResolution::Retired
+            }
         };
         let detail = format!(
             "previewId={} did={} resolution={}",
@@ -428,13 +469,13 @@ pub async fn resolve_orphaned_marks(
             mark.did,
             match resolution {
                 MarkResolution::Retired => "retired (the document no longer lists the key)",
-                MarkResolution::Lifted => "lifted (the document still lists the key)",
+                _ => "lifted (the document lists the key and its host publishes no more)",
             }
         );
         warn!(security_alert = true, key_id = %key_id, detail = %detail,
             "a pending retirement whose plan is gone was resolved");
         vta_audit::record_with_detail_best_effort(
-            audit,
+            deps.audit,
             MARK_RESOLVED_ACTION,
             actor,
             Some(&key_id),
@@ -465,15 +506,7 @@ pub async fn reconcile_stalled(
 ) -> Result<Vec<(String, Reconciled)>, AppError> {
     let plans = PlanStore::new(deps.plans_ks);
     let mut out = Vec::new();
-    if let Err(e) = resolve_orphaned_marks(
-        deps.plans_ks,
-        deps.keys_ks,
-        deps.webvh_ks,
-        deps.audit,
-        ACTOR,
-    )
-    .await
-    {
+    if let Err(e) = resolve_orphaned_marks(deps, ACTOR).await {
         warn!(error = %e, "pending retirements without a plan could not be resolved this pass");
     }
     for plan in plans.quarantined().await? {

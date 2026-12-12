@@ -177,6 +177,43 @@ pub async fn pending_retirements(
         .collect())
 }
 
+/// Spend the pending retirement of `key_id` only while it still names
+/// `preview_id` — compare-and-set, so a mark a later plan wrote in the
+/// meantime is never spent for an earlier one (#3244 fourth review) — and,
+/// with `retire`, revoke the key's active record in the same write. `false`
+/// when the mark, or the record, changed: nothing is written.
+pub async fn resolve_mark(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    preview_id: &str,
+    retire: bool,
+) -> Result<bool, AppError> {
+    let mark_key = retire_pending_key(key_id);
+    let Some(raw) = keys_ks.get_raw(mark_key.clone()).await? else {
+        return Ok(false);
+    };
+    match serde_json::from_slice::<RetirementMark>(&raw) {
+        Ok(m) if m.preview_id == preview_id => {}
+        _ => return Ok(false),
+    }
+    let mut batch = Batch::new();
+    batch.require_unchanged(mark_key.clone(), raw.to_vec());
+    batch.remove(mark_key);
+    if retire {
+        let record_key = crate::keys::store_key(key_id);
+        if let Some(raw) = keys_ks.get_raw(record_key.clone()).await?
+            && let Ok(mut record) = serde_json::from_slice::<KeyRecord>(&raw)
+            && record.status == KeyStatus::Active
+        {
+            batch.require_unchanged(record_key.clone(), raw.to_vec());
+            record.status = KeyStatus::Revoked;
+            record.updated_at = Utc::now();
+            batch.insert(record_key, &record)?;
+        }
+    }
+    Ok(keys_ks.apply_batch(batch).await?.is_applied())
+}
+
 /// Lift the pending retirement of `key_id`, whatever it names.
 pub async fn lift_pending_retirement(
     keys_ks: &KeyspaceHandle,
@@ -676,6 +713,25 @@ pub struct RemovalScope {
     pub foreign: Vec<KeyRecord>,
 }
 
+/// The key material a `publicKeyMultibase` names: its decoded bytes (the
+/// multicodec prefix and the key), whatever multibase base spells it. Two
+/// spellings of one key — `z6Mk…` and a `u7QH…` re-encoding — are one
+/// material (#3244 fourth review).
+pub(crate) fn material(multibase_key: &str) -> Option<Vec<u8>> {
+    multibase::decode(multibase_key)
+        .ok()
+        .map(|(_, bytes)| bytes)
+        .filter(|b| !b.is_empty())
+}
+
+/// One key the identity holds: its derivation path, seed generation and
+/// material.
+struct OwnKey {
+    path: String,
+    seed_id: Option<u32>,
+    material: Option<Vec<u8>>,
+}
+
 /// Which stored records hold the key material a change to `did` takes out
 /// (`removed`: each `(verificationMethod, publicKeyMultibase)`) or binds to a
 /// role (`pending`, `keep`'s kept key among them), and of those which are the
@@ -684,19 +740,31 @@ pub struct RemovalScope {
 /// "When a key has been retired, it can't be used" (VTI-KEY-125), and a key
 /// serves one role of one identity (VTI-KEY-071): every active record of the
 /// material must go with the change, or the private key stays reachable under
-/// it. A record is the identity's own when it is named under `did`, derived
-/// and of the identity's context, or when it is a second record of the same
-/// key — derived, same context, same seed generation and derivation path,
-/// such as the record `vta/webvh/dids/create` was given with `signing_key_id`
-/// beside the `{did}#key-0` it wrote (#3244 re-review). Nobody can plant one:
-/// the path is under the context's base, and the VTA allocates it.
+/// it.
 ///
-/// Every other active record of the material is `foreign`: retiring it would
-/// reach a key the identity does not hold (public keys are public, so a
-/// document can name anyone's), and leaving it would leave the key usable.
-/// Such a change is refused at preview and at apply, never published.
-/// Records bound to this identity's roles (the key `keep` binds, a
-/// re-attempt's own records) are neither.
+/// - **Material** is compared as decoded bytes, never as the string a
+///   document spells it with; and the stored public key of every record the
+///   change names by id joins it, so a re-encoded method cannot hide the
+///   named record of the same key (#3244 fourth review).
+/// - A record is the identity's own when it is named under `did`, derived and
+///   of the identity's context; or when it is **another record of the same
+///   secret**: derived, of the same context, at the same derivation path as
+///   one of the identity's keys, and either of equal material or of the same
+///   seed generation. That covers the named record `vta/webvh/dids/create`
+///   leaves beside the `{did}#key-0` it writes (`signing_key_id`), and an
+///   X25519 record at an Ed25519 key's path, whose secret is converted from
+///   it (`vta-keys` `derive_x25519`). Nobody outside a super-admin can plant
+///   one: the path is under the context's base, the VTA allocates it, and
+///   `keys/create` refuses a path a retired record holds.
+/// - Every other active record of the material is `foreign`: retiring it
+///   would reach a key the identity does not hold (public keys are public, so
+///   a document can name anyone's), and leaving it would leave the key
+///   usable. Such a change is refused at preview, at apply and before its
+///   entry is held, never published.
+/// - Records bound to this identity's roles (the key `keep` binds, a
+///   re-attempt's own records) are neither, even when named by id: step 10's
+///   `keys/retire` / `keys/revoke`, which retire a bound key, must retire it
+///   themselves.
 pub async fn removal_scope(
     keys_ks: &KeyspaceHandle,
     did: &str,
@@ -705,36 +773,40 @@ pub async fn removal_scope(
     pending: &[PendingKey],
 ) -> Result<RemovalScope, AppError> {
     use std::collections::HashSet;
+    let mut scope = RemovalScope::default();
+    if removed.is_empty() && pending.is_empty() {
+        return Ok(scope);
+    }
+    let in_context = |r: &KeyRecord| context.is_none_or(|c| r.context_id.as_deref() == Some(c));
     let bound_ids: HashSet<String> = pending
         .iter()
         .filter_map(|k| k.fragment().ok().map(|f| format!("{did}#{f}")))
         .collect();
-    let mut own: HashSet<(Option<u32>, String, String)> = pending
+    let mut own: Vec<OwnKey> = pending
         .iter()
         .filter_map(|k| match &k.material {
             PendingMaterial::Derived {
                 context_id,
                 derivation_path,
                 seed_id,
-            } if context.is_none_or(|c| c == context_id) => Some((
-                Some(*seed_id),
-                derivation_path.clone(),
-                k.public_key_multibase.clone(),
-            )),
+            } if context.is_none_or(|c| c == context_id) => Some(OwnKey {
+                path: derivation_path.clone(),
+                seed_id: Some(*seed_id),
+                material: material(&k.public_key_multibase),
+            }),
             _ => None,
         })
         .collect();
-    let materials: HashSet<&str> = removed
+    let mut materials: HashSet<Vec<u8>> = removed
         .iter()
         .map(|(_, pk)| pk.as_str())
         .chain(pending.iter().map(|k| k.public_key_multibase.as_str()))
-        .filter(|pk| !pk.is_empty())
+        .filter_map(material)
         .collect();
-    let mut scope = RemovalScope::default();
-    if materials.is_empty() && removed.is_empty() {
-        return Ok(scope);
-    }
-    let mut undecided = Vec::new();
+
+    // Every active record, read once; the ones the change names by id add
+    // their stored material.
+    let mut records = Vec::new();
     for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
             continue;
@@ -743,7 +815,20 @@ pub async fn removal_scope(
             continue;
         }
         let by_id = removed.iter().any(|(vm, _)| *vm == record.key_id);
-        if !by_id && !materials.contains(record.public_key.as_str()) {
+        let mat = material(&record.public_key);
+        if by_id && let Some(m) = &mat {
+            materials.insert(m.clone());
+        }
+        records.push((raw_key.to_vec(), value.to_vec(), record, mat, by_id));
+    }
+
+    // The records the change names, by id or material: bound ones aside,
+    // the identity's own are retired and their keys join `own`.
+    let mut rest = Vec::new();
+    for (raw_key, value, record, mat, by_id) in records {
+        let named = by_id || mat.as_ref().is_some_and(|m| materials.contains(m));
+        if !named {
+            rest.push((raw_key, value, record, mat, false));
             continue;
         }
         if let Some(b) = binding(keys_ks, &record.key_id).await? {
@@ -753,29 +838,34 @@ pub async fn removal_scope(
             continue;
         }
         if named_for(&record, did, context) {
-            own.insert((
-                record.seed_id,
-                record.derivation_path.clone(),
-                record.public_key.clone(),
-            ));
-            scope
-                .retire
-                .push((raw_key.to_vec(), value.to_vec(), record));
-        } else {
-            undecided.push((raw_key.to_vec(), value.to_vec(), record));
-        }
-    }
-    for (raw_key, value, record) in undecided {
-        let same_key = record.origin == KeyOrigin::Derived
-            && context.is_none_or(|c| record.context_id.as_deref() == Some(c))
-            && own.contains(&(
-                record.seed_id,
-                record.derivation_path.clone(),
-                record.public_key.clone(),
-            ));
-        if same_key {
+            own.push(OwnKey {
+                path: record.derivation_path.clone(),
+                seed_id: record.seed_id,
+                material: mat,
+            });
             scope.retire.push((raw_key, value, record));
         } else {
+            rest.push((raw_key, value, record, mat, true));
+        }
+    }
+
+    // Every other record: another record of one of the identity's secrets
+    // is retired; one the change named that is not is foreign.
+    for (raw_key, value, record, mat, named) in rest {
+        let same_secret = record.origin == KeyOrigin::Derived
+            && in_context(&record)
+            && !record.derivation_path.is_empty()
+            && own.iter().any(|k| {
+                k.path == record.derivation_path
+                    && ((k.material.is_some() && k.material == mat) || k.seed_id == record.seed_id)
+            });
+        if same_secret {
+            match binding(keys_ks, &record.key_id).await? {
+                Some(b) if b.did == did => {}
+                Some(_) => scope.foreign.push(record),
+                None => scope.retire.push((raw_key, value, record)),
+            }
+        } else if named {
             scope.foreign.push(record);
         }
     }
@@ -826,13 +916,12 @@ pub fn refuse_foreign(did: &str, foreign: &[KeyRecord]) -> AppError {
         alert_foreign(record, did, "refused before it was published");
     }
     AppError::Conflict(format!(
-        "{did}'s change takes out or binds key material that {} other key record(s) this VTA \
-         holds also hold (another context's, an imported key, this VTA's own or another \
+        "{did}'s change takes out or binds key material another key record this VTA holds also holds \
+         (another context's, an imported key, this VTA's own or another \
          identity's). Retiring it with the change would reach a key {did} does not hold, and \
          leaving it would leave the key usable, so the change is refused and nothing is \
          published. Remove the method naming that key from {did}'s document, or revoke the \
          other record, and preview again",
-        foreign.len()
     ))
 }
 

@@ -1403,6 +1403,10 @@ pub async fn create_did_webvh(
         )));
     }
 
+    // The seed generation of a caller-named key-agreement key, which its
+    // `{did}#key-1` record carries (not the signing key's): a record names
+    // the generation its own key was derived under.
+    let mut named_ka_seed_id: Option<Option<u32>> = None;
     // Load or derive entity keys
     let (derived, active_seed_id) = if let Some(mut pre) = params.pre_derived.take() {
         // ── Caller-derived keys ─────────────────────────────────────
@@ -1455,6 +1459,7 @@ pub async fn create_did_webvh(
                     auth,
                 )
                 .await?;
+                named_ka_seed_id = Some(ka_record.seed_id);
                 (
                     ka_secret,
                     ka_pub,
@@ -1969,7 +1974,7 @@ pub async fn create_did_webvh(
                 &derived.ka_pub,
                 &derived.ka_label,
                 Some(&params.context_id),
-                active_seed_id,
+                named_ka_seed_id.unwrap_or(active_seed_id),
                 vta_sdk::keys::KeyPurpose::DidVerificationMethod,
             )
             .await

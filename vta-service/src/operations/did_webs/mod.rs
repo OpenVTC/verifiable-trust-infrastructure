@@ -75,12 +75,42 @@ pub struct WebsDeps<'a> {
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
-    /// The live secrets this VTA signs and decrypts as itself with (DIDComm,
-    /// TSP, reply proofs, audit checkpoints), loaded at boot. A rotation of
-    /// its own role keys takes the retired key out of it, so nothing signs
-    /// with that key until the restart loads the new ones (VTI-KEY-125).
+    /// Every live holder of the secrets this VTA signs, encrypts and
+    /// decrypts as itself with, read when it is needed: a rotation of its own
+    /// role keys takes each replaced key out of all of them, so nothing uses
+    /// it until the restart loads the new ones (VTI-KEY-122, VTI-KEY-125).
     /// `None` where there is no running service (setup, offline).
-    pub identity_secrets: Option<&'a affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+    pub identity_secrets: Option<&'a dyn OwnSecretHolders>,
+}
+
+/// Where a running VTA holds its own identity's secrets.
+pub trait OwnSecretHolders: Send + Sync {
+    /// Every resolver holding them now: the shared one (reply proofs, the
+    /// bridge's document signer, the audit checkpoint) and the live
+    /// messaging session's own copy, which `connect_once` loads from it
+    /// (DIDComm, TSP). Read at the moment of use, so a session that
+    /// reconnected since the request began is the one reached.
+    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>;
+}
+
+impl OwnSecretHolders for crate::server::AppState {
+    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        let mut out = Vec::new();
+        if let Some(shared) = &self.secrets_resolver {
+            out.push((**shared).clone());
+        }
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        if let Some(atm) = self.didcomm_bridge.atm() {
+            out.push(atm.get_tdk().secrets_resolver().clone());
+        }
+        out
+    }
+}
+
+impl OwnSecretHolders for Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        self.clone()
+    }
 }
 
 impl<'a> WebsDeps<'a> {
@@ -101,7 +131,7 @@ impl<'a> WebsDeps<'a> {
             key_engine: &s.key_engine,
             config,
             did_resolver,
-            identity_secrets: s.secrets_resolver.as_deref(),
+            identity_secrets: Some(s),
         }
     }
 }

@@ -1199,6 +1199,63 @@ pub async fn require_key_in_force(
     )))
 }
 
+/// Refuse a new record at an explicit derivation `path` a retired, revoked or
+/// retiring record holds (#3244 fourth review): a key is a function of the
+/// seed and the path, and an X25519 key is converted from the Ed25519 key at
+/// its path (`vta-keys` `derive_x25519`), so a new record there — of either
+/// type — would bring the retired secret back into use (VTI-KEY-125). Audited
+/// as a custody refusal and logged with `security_alert`.
+pub async fn refuse_retired_path(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    path: &str,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if record.derivation_path != path {
+            continue;
+        }
+        if key_out_of_force(keys_ks, &record.key_id).await.is_none() {
+            continue;
+        }
+        let reason = format!(
+            "derivation path `{path}` belongs to key `{}`, which has been retired or revoked \
+             (or is being retired); no new key is made from it",
+            record.key_id
+        );
+        error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            key_id = %record.key_id,
+            context_id = context_id.unwrap_or("-"),
+            channel,
+            reason = %reason,
+            "key custody violation refused",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            CUSTODY_VIOLATION_ACTION,
+            &auth.did,
+            Some(&record.key_id),
+            "denied",
+            Some(channel),
+            context_id,
+            Some(&reason),
+        )
+        .await;
+        return Err(AppError::Conflict(format!(
+            "{reason}. Omit `derivationPath` and the VTA allocates a fresh one"
+        )));
+    }
+    Ok(())
+}
+
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
 pub(crate) async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
     match keys_ks

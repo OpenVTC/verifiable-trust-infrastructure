@@ -90,8 +90,7 @@ struct Fixture {
     key_engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
     /// The live secrets of this VTA's own identity, where a test has some.
-    identity_secrets:
-        Option<std::sync::Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+    identity_secrets: Option<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
 }
 
 impl Fixture {
@@ -134,7 +133,10 @@ impl Fixture {
             key_engine: &self.key_engine,
             config: &self.config,
             did_resolver: &self.resolver,
-            identity_secrets: self.identity_secrets.as_deref(),
+            identity_secrets: self
+                .identity_secrets
+                .as_ref()
+                .map(|v| v as &dyn super::OwnSecretHolders),
         }
     }
 
@@ -622,47 +624,73 @@ async fn rotating_a_role_key_replaces_it_alone() {
 #[tokio::test]
 async fn rotating_this_vtas_own_role_keys_asks_for_a_restart() {
     use affinidi_did_webs::key_roles::KeyRole;
-    let mut f = Fixture::new().await;
-    let host = RecordingHost::default();
-    let created = key_role(&f, &host).await;
-    f.config.vta_did = Some(created.did.clone());
-    // The VTA's live secrets, as boot loaded them: the attestation and
-    // operational keys under their ids.
     use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let before = record(&f, &created.did).await;
-    let old_attestation = before.attestation_key_id.clone().unwrap();
-    let old_operational = before.operational_key_id.clone().unwrap();
-    let (live, _task) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
-    for id in [&old_attestation, &old_operational] {
-        live.insert(affinidi_secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None))
-            .await;
+    for role in [
+        KeyRole::Attestation,
+        KeyRole::Operational,
+        KeyRole::Messaging,
+    ] {
+        let mut f = Fixture::new().await;
+        let host = RecordingHost::default();
+        let created = key_role(&f, &host).await;
+        f.config.vta_did = Some(created.did.clone());
+        // The VTA's live secrets as boot loaded them, in both holders: the
+        // shared resolver and the messaging session's own copy
+        // (`connect_once`).
+        let before = record(&f, &created.did).await;
+        let old_attestation = before.attestation_key_id.clone().unwrap();
+        let old_operational = before.operational_key_id.clone().unwrap();
+        let old_messaging = before.key_agreement_key_id.clone();
+        let mut holders = Vec::new();
+        for _ in 0..2 {
+            let (live, _task) =
+                affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+            for id in [&old_attestation, &old_operational, &old_messaging] {
+                live.insert(
+                    affinidi_secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None),
+                )
+                .await;
+            }
+            holders.push(live);
+        }
+        f.identity_secrets = Some(holders);
+        let rotated = rotate_did_webs_role_keys(
+            &f.deps(),
+            &crate::test_support::super_admin_claims(),
+            &created.did,
+            &[role],
+            None,
+            &host,
+            "test",
+        )
+        .await
+        .expect("rotated");
+        assert!(rotated.own_identity);
+        // #3244 reviews, VTI-KEY-122 / VTI-KEY-125: the replaced key is out
+        // of every live holder before the rotation returns — the session
+        // neither signs nor encrypts with it — and the others stay.
+        let replaced = match role {
+            KeyRole::Attestation => &old_attestation,
+            KeyRole::Operational => &old_operational,
+            _ => &old_messaging,
+        };
+        for live in f.identity_secrets.as_ref().unwrap() {
+            for id in [&old_attestation, &old_operational, &old_messaging] {
+                assert_eq!(
+                    live.get_secret(id).await.is_some(),
+                    id != replaced,
+                    "{}: {id}",
+                    role.name()
+                );
+            }
+        }
+        if role != KeyRole::Messaging {
+            assert_eq!(
+                key(&f, replaced).await.status,
+                vta_sdk::keys::KeyStatus::Revoked
+            );
+        }
     }
-    f.identity_secrets = Some(std::sync::Arc::new(live));
-    let rotated = rotate_did_webs_role_keys(
-        &f.deps(),
-        &crate::test_support::super_admin_claims(),
-        &created.did,
-        &[KeyRole::Attestation],
-        None,
-        &host,
-        "test",
-    )
-    .await
-    .expect("rotated");
-    assert!(rotated.own_identity);
-    // #3244 re-review, VTI-KEY-125: the retired key is out of the live
-    // secrets at once, so no own signer uses it before the restart; the key
-    // not rotated stays.
-    let live = f.identity_secrets.as_ref().unwrap();
-    assert!(
-        live.get_secret(&old_attestation).await.is_none(),
-        "the retired attestation key is not used"
-    );
-    assert!(live.get_secret(&old_operational).await.is_some());
-    assert_eq!(
-        key(&f, &old_attestation).await.status,
-        vta_sdk::keys::KeyStatus::Revoked
-    );
 }
 
 /// A did:webs without key roles has no role keys to rotate.

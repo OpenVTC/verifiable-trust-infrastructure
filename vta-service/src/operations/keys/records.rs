@@ -233,6 +233,15 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            crate::operations::key_custody::refuse_retired_path(
+                keys_ks,
+                auth,
+                &path,
+                context_id.as_deref(),
+                audit,
+                channel,
+            )
+            .await?;
             path
         }
         _ => {

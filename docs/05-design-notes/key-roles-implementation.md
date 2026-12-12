@@ -1036,15 +1036,28 @@ in `retry_safety`.
   under another record. A record is the identity's own when it is `Derived`,
   named under the identity's DID and of the identity's context (the context
   the plan mints in), or when it is a second record of the same key: derived,
-  same context, same seed generation and derivation path — the named record
-  `vta/webvh/dids/create` leaves beside the `{did}#key-0` it writes when given
-  `signing_key_id` / `ka_key_id`. Nobody can plant one: the path is under the
-  context's base, and the VTA allocates it. Those are retired. Any other
+  same context, same seed generation and derivation path — another record of the same secret: derived, same context, at the derivation
+  path of one of the identity's keys, and of equal material or the same seed
+  generation. That covers the named record `vta/webvh/dids/create` leaves
+  beside the `{did}#key-0` it writes when given `signing_key_id` / `ka_key_id`
+  (whose `{did}#key-*` records now carry each named key's own seed
+  generation), and an X25519 record at an Ed25519 key's path, whose secret is
+  converted from it. Material is compared as decoded multicodec bytes, never
+  as the multibase string a document spells it with, and the stored key of
+  every record the change names by id joins it, so a method re-encoded in
+  another base (`u…`) hides no record
+  (`a_reencoded_key_still_reaches_every_record_of_its_material`,
+  `every_record_of_the_same_secret_is_retired`). Nobody outside a super-admin
+  can plant one: the path is under the context's base and the VTA allocates
+  it, and `keys/create` refuses an explicit path a retired, revoked or
+  retiring record holds, for either key type, audited as a custody refusal
+  with `security_alert` (`a_new_key_is_never_made_at_a_retired_keys_path`).
+  Those are retired. Any other
   active record of the material — another context's, an imported key, the
   VTA's own, another identity's bound key — is **foreign**: a document names
   keys by their public halves, which are public, so retiring it would reach a
   key the identity does not hold, and leaving it would leave the key usable.
-  The change is refused (`taskFailed`, `security_alert`, naming no record) at
+  The change is refused (`taskFailed`, `security_alert`, naming no record, nor how many) at
   preview, before anything is minted, again at apply before anything is
   signed, and again before the entry is held; one met only after publication
   is alerted and left
@@ -1053,7 +1066,11 @@ in `retry_safety`.
   `a_change_never_retires_a_key_that_is_not_the_identitys_own`). A concurrent
   label edit or rename fails the batch's compare-and-set; the batch is
   rebuilt from fresh reads, up to three attempts, rather than stalling the
-  plan with its keys still `active`.
+  plan with its keys still `active`. **For step 10:** `removal_scope` skips a
+  record bound to the identity even when the change names it by id — right
+  for the upgrade, whose bound keys are its own pending ones — so `keys/retire`
+  and `keys/revoke`, which retire a bound key, must retire it themselves
+  rather than route through it, or they would retire nothing.
 - **No crash window between publishing and retiring** (R2.1). Before the
   entry is held, the records it will retire are marked
   `retire_pending:<key id>` → `{previewId, did}` in the `keys` keyspace, and
@@ -1070,13 +1087,25 @@ in `retry_safety`.
   two writes can leave one too. The reconciler, shortly after boot and every
   pass, resolves every mark whose plan is gone, under the identity's lock: if
   the identity's document no longer lists the key, or the identity is gone,
-  the record is retired; otherwise the mark is lifted; audited
-  `did.keys.retirementResolved` with `security_alert`
-  (`orphaned_pending_retirements_are_resolved`,
+  the record is retired. If it lists it, the mark is lifted only when the
+  identity is self-published or its host is read publishing exactly the local
+  log: a restored head can predate an entry the host already publishes,
+  which may be the one removing the key, so otherwise (or when the host
+  cannot be read) the mark is kept, the key stays refused, and it is alerted
+  for the operator; a hostile host can keep a key refused, never lift one.
+  "Lists" is by the key's own id, or by its material under a method whose
+  record no role binding holds; after a `keep` raise the material is listed
+  under the role's id, so the named record is a second record of the role's
+  key and is retired (VTI-KEY-071). Each mark is spent compare-and-set
+  against the plan it names, so a mark a later plan wrote meanwhile is never
+  spent for an earlier one. Audited `did.keys.retirementResolved` with
+  `security_alert` (`orphaned_pending_retirements_are_resolved`,
+  `an_orphaned_mark_is_kept_while_the_host_publishes_past_the_local_head`,
+  `an_orphaned_mark_is_spent_only_for_its_plan_and_by_its_own_listing`,
   `a_released_or_reaped_plan_lifts_its_pending_retirements`). Offline, `vta
   key-roles marks list` shows every mark and `vta key-roles marks lift
   <keyId> --reason …` lifts one whose plan is gone (refused while the plan
-  exists), audited the same way.
+  exists), audited first: a lift that cannot be audited does not happen.
 - **Messaging keys follow the same phases.** VTI-KEY-122: a retiring
   `messaging` key "MUST NOT be used to encrypt". The identity's messaging
   session (the collector's ATM, and `send_as`) holds one secret set that it
@@ -1127,18 +1156,27 @@ in `retry_safety`.
   `vta/dids/upgrade` of the VTA's own identity (any `previousKeys`: `keep`
   too retires the unbound level-1 record of the material it binds) and
   `keys/revoke` of a record `self_keys` names (`taskFailed`, audited
-  `ownIdentity`). The VTA's own signers (Trust Task reply proofs, the audit
-  checkpoint signer, its DIDComm / TSP identity, the bridge's document
-  signer) all read their secret from the one live secrets resolver at each
-  use, under the id boot loaded. The one door that still retires an own key
-  while the VTA runs, `did:webs`'s `rotate_did_webs_role_keys` (which answers
-  `own_identity` so the caller restarts; no network door reaches it today),
-  now takes each retired key out of that resolver as it revokes the record
-  (`WebsDeps::identity_secrets`), logged `security_alert`, "restart
-  required": until the restart loads the new keys, the VTA signs nothing as
-  itself with the retired key — a reply it cannot sign names itself as such,
-  a checkpoint is skipped, a DIDComm send fails — rather than sign with it
-  (`rotating_this_vtas_own_role_keys_asks_for_a_restart`). A hot swap, as
+  `ownIdentity`). The VTA's own secrets live in two holders, under the ids boot loaded: the
+  shared secrets resolver, which Trust Task reply proofs, the audit
+  checkpoint signer and the bridge's document signer read at each use; and
+  the live messaging session's own copy (`connect_once` loads it into the
+  session's `TDKSharedState`), which DIDComm authcrypt and TSP sealing and
+  signing use. The one door that still replaces an own key while the VTA
+  runs, `did:webs`'s `rotate_did_webs_role_keys` (which answers
+  `own_identity`, compared on the stored record's canonical DID, so the
+  caller restarts; no network door reaches it today), takes each replaced
+  key — the retired `attestation` or `operational` key, and the replaced
+  `messaging` key, which VTI-KEY-122 forbids encrypting with — out of both
+  holders before it returns (`WebsDeps::identity_secrets`, an
+  `OwnSecretHolders` read at that moment, so a session that reconnected
+  meanwhile is the one reached), logged `security_alert`, "restart
+  required". Until the restart loads the new keys, the VTA signs, encrypts
+  and decrypts nothing as itself with them: a reply it cannot sign names
+  itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
+  closed — rather than use a retired key
+  (`rotating_this_vtas_own_role_keys_asks_for_a_restart`, for each role).
+  `ka_vm_id` still names the old messaging id, which now resolves to no
+  secret in either holder, so authcrypt is refused until the restart. A hot swap, as
   the legacy webvh rotation does, would need the new ids carried into
   `signing_vm_id` and the bridge's signer, which a restart does.
   **Before any of these refusals is lifted**, `self_keys` must pick the key the schedule makes active, and the
