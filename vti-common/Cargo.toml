@@ -220,7 +220,7 @@ reqwest = { workspace = true, features = ["stream"] }
 metrics-util = { version = "0.20", features = ["debugging"] }
 # Mints an ML-DSA-87 `did:key` for the DID-length tests. Already in the build
 # through `vta-sdk`.
-vta-signing = { path = "../vta-signing", version = "0.2" }
+vta-signing = { path = "../vta-signing" }
 
 [target.'cfg(unix)'.dependencies]
 # `setrlimit(RLIMIT_CORE)` and, on Linux, `prctl(PR_SET_DUMPABLE)` in
