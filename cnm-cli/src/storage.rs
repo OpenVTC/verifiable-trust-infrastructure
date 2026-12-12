@@ -24,7 +24,7 @@ use vta_sdk::session::TransportChoice;
 use vtc_client::git_ns::task_error;
 use vtc_client::{HolderKey, VtcClient, VtcError};
 use vti_specs::vtc::storage::configs::{get::v0_2 as get, list::v0_2 as list};
-use vti_specs::vtc::storage::credentials::recipient::v0_2 as recipient;
+use vti_specs::vtc::storage::credentials::recipient::{v0_2 as recipient_v0_2, v0_3 as recipient};
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
 use crate::git::{send_change, signing_key, terminal_safe};
@@ -36,6 +36,10 @@ const LIST: &str = <list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const GET: &str = <get::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const SET: &str = <set::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const RECIPIENT: &str = <recipient::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// Asked of a community that does not serve 0.3 yet: the same answer, with
+/// `verificationMethod` bounded at 1,200 characters.
+#[allow(deprecated)] // 0.2, superseded by 0.3; asked only where 0.3 is not served
+const RECIPIENT_0_2: &str = <recipient_v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `cnm storage …`
 #[derive(Subcommand)]
@@ -184,7 +188,8 @@ async fn community_signing_key(did: &str) -> CliResult<[u8; 32]> {
 
 /// Whom to seal a credential to: the community's X-Wing `kemKey` under the
 /// post-quantum sealed transfer v2 when it publishes one
-/// (`vtc/storage/credentials/recipient/0.2`), otherwise its X25519 key under v1.
+/// (`vtc/storage/credentials/recipient/0.3`, else `0.2`), otherwise its X25519
+/// key under v1.
 ///
 /// The `kemKey` is believed exactly as far as the `recipientKey` beside it: the
 /// answer must be the community's own (authenticated transport, or a proof that
@@ -197,11 +202,7 @@ async fn community_recipient(
     key: &HolderKey,
 ) -> CliResult<Recipient> {
     let published = community_signing_key(did).await?;
-    let doc = client.git_ns_sign(RECIPIENT, &json!({}), key).await?;
-    let answer: Value = match client
-        .git_ns_send_signed_authenticated(RECIPIENT, &doc)
-        .await
-    {
+    let answer: Value = match ask_recipient(client, key).await {
         Ok(v) => v,
         Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {
             eprintln!(
@@ -232,6 +233,24 @@ async fn community_recipient(
         None => Ok(Recipient::X25519(
             vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&published)?,
         )),
+    }
+}
+
+/// `vtc/storage/credentials/recipient/0.3`, or `0.2` from a community that
+/// does not serve 0.3 (`unsupportedType`); the two answer alike.
+async fn ask_recipient(client: &VtcClient, key: &HolderKey) -> Result<Value, VtcError> {
+    let doc = client.git_ns_sign(RECIPIENT, &json!({}), key).await?;
+    match client
+        .git_ns_send_signed_authenticated(RECIPIENT, &doc)
+        .await
+    {
+        Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {
+            let doc = client.git_ns_sign(RECIPIENT_0_2, &json!({}), key).await?;
+            client
+                .git_ns_send_signed_authenticated(RECIPIENT_0_2, &doc)
+                .await
+        }
+        other => other,
     }
 }
 

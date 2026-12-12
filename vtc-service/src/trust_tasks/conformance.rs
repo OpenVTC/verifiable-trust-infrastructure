@@ -1908,6 +1908,19 @@ fn table() -> Vec<Conformance> {
             })
         ),
         checked!(
+            s::storage::credentials::recipient::v0_3::Payload,
+            s::storage::credentials::recipient::v0_3::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                // Past 0.2's 1,200 characters: 0.3 carries a DID URL up to
+                // 8,192 (trust-tasks-tf #1541).
+                "verificationMethod": format!("did:webs:vtc.example.com:EAbcAid#{}", "D".repeat(2_000)),
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+            })
+        ),
+        checked!(
             s::storage::configs::retire::v0_3::Payload,
             s::storage::configs::retire::v0_3::Response,
             json!({ "configId": "local", "reason": "moving to object storage" }),
