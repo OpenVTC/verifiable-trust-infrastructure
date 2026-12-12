@@ -30,8 +30,8 @@ vta-service = { path = "../vta-service", version = "0.101", default-features = f
     "didcomm",
 ] }
 vta-sdk = { path = "../vta-sdk", version = "0.108" }
-vti-common = { path = "../vti-common", version = "0.83" }
-vti-specs = { path = "../vti-specs", version = "0.27" }
+vti-common = { path = "../vti-common", version = "0.84" }
+vti-specs = { path = "../vti-specs", version = "0.28" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }

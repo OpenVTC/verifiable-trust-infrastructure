@@ -2,7 +2,7 @@
 name = "vta-hcp-client"
 description = "The Human Context Protocol Context Client: asks a person's VTA for a grant, holds its access token out of every log and model context, and reads and writes under it"
 readme = "README.md"
-version = "0.2.1"
+version = "0.3.0"
 edition.workspace = true
 # Published: the client is shared by `vta-mcp` (in this workspace) and by
 # consumers outside it — the `vta-agent-memory` Claude Code plugin depends on

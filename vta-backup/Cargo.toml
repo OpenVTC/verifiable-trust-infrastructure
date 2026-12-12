@@ -27,7 +27,7 @@ webvh = ["vta-keyspaces/webvh"]
 tee = ["vta-config/tee"]
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.83" }
+vti-common = { path = "../vti-common", version = "0.84" }
 # Nonce and bundle-id generation. Was reached through `aes_gcm::aead::OsRng`,
 # a re-export aes-gcm 0.11 dropped; this crate always needed a CSPRNG of its
 # own and was borrowing one from its cipher.
@@ -36,7 +36,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.108" }
 vta-keyspaces = { path = "../vta-keyspaces", version = "0.58" }
 vta-keys = { path = "../vta-keys", version = "0.62" }
 vta-config = { path = "../vta-config", version = "0.61", features = ["tee"] }
-vta-support = { path = "../vta-support", version = "0.58" }
+vta-support = { path = "../vta-support", version = "0.59" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

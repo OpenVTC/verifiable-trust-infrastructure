@@ -38,8 +38,8 @@ tpm = ["vti-secrets/tpm"]
 [dependencies]
 vta-config = { path = "../vta-config", version = "0.61" }
 vta-signing = { path = "../vta-signing", version = "0.2" }
-vti-common = { path = "../vti-common", version = "0.83" }
-vti-secrets = { path = "../vti-secrets", version = "0.56" }
+vti-common = { path = "../vti-common", version = "0.84" }
+vti-secrets = { path = "../vti-secrets", version = "0.57" }
 vta-sdk = { path = "../vta-sdk", version = "0.108", features = ["sealed-transfer"] }
 affinidi-tdk = { workspace = true }
 affinidi-crypto = { workspace = true }

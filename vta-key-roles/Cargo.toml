@@ -21,7 +21,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.108", default-features = false }
 # `task_consent::domain_digest`: the one digest construction a plan's
 # request digest and its step-up binding are computed with, each under a
 # domain tag of its own (`plan`).
-vti-common = { path = "../vti-common", version = "0.83" }
+vti-common = { path = "../vti-common", version = "0.84" }
 multibase = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
