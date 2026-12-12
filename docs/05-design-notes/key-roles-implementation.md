@@ -547,6 +547,32 @@ plan carries and is the only entry either will publish.
   built on whichever head it settles to, which the reconciler bounds in time,
   and the operator escape ends when the host does not take it, without
   stranding the identity if it does after all.
+- **A claimed plan the identity moved past is superseded (#3237).**
+  A quarantined plan holds nothing, so a change B can be built on the same
+  base. If the quarantined entry then lands late and is adopted, B's base is
+  behind the local head, and the host can never serve B: hosted entries are
+  committed locally only once the host confirmed them. Left `Diverged`, B
+  would hold the identity against every change for ever, including a
+  compromise revocation (VTI-KEY-182). So `settle` treats a claimed plan whose
+  local head has moved past its base onto a different entry as superseded. It
+  moves the plan to quarantine in one compare-and-set, destroys its pending
+  keys through `key_custody`, drops the row and alerts with `security_alert`.
+  - "Moved past" means the base is an entry of the head's own verified log
+    with a later entry after it, and the plan's own entry is not in the log.
+    A head behind the base, a log that does not contain the base, or a line
+    that cannot be read stays `Diverged`, for an operator.
+  - `settle_quarantined` judges a quarantined plan by the same rule.
+- **An unreadable held entry is kept, not destroyed.** A quarantined plan
+  holding an entry this build cannot read is not "nothing signed": the entry
+  may still land. So it is kept with its keys, and an alert is raised;
+  `prepared: None` alone counts as nothing signed.
+- **"Destroyed" pending keys stay derivable.** The `did.keys.discard` row
+  records each pending key's `context/path@seed`, deliberately, so that a
+  quarantined successor can be recovered. Destroying a superseded pending key
+  therefore drops its handle from the plan, but anyone holding the seed and
+  the audit log can derive it again. This is acceptable for pending keys that
+  were never published or activated. Do not rely on it where key destruction
+  is a requirement (compare VTI-KEY-125).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

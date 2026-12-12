@@ -156,7 +156,8 @@ pub enum Reconciled {
     /// A quarantined plan whose entry its host serves after all: adopted and
     /// completed.
     Adopted { version_id: String },
-    /// A quarantined plan the identity has moved past: its keys destroyed.
+    /// A quarantined plan the identity has moved past, or a claimed one whose
+    /// identity moved past its base onto another entry: its keys destroyed.
     Superseded,
 }
 
@@ -363,6 +364,9 @@ async fn settle(
         return complete(deps, plans, claimed, &head, &entry, &log).await;
     }
     if head.version_id != entry.base_version_id {
+        if moved_past(&head, &entry) {
+            return supersede_claimed(deps, plans, claimed, &head, &entry).await;
+        }
         return Ok(Reconciled::Diverged {
             head: head.version_id,
         });
@@ -450,6 +454,69 @@ async fn complete(
     })
 }
 
+/// Whether the identity's local head has moved past `entry`'s base onto a
+/// different entry: the base is an entry of the head's own verified log, a
+/// later entry follows it, and `entry` is not among them. Hosted entries are
+/// committed locally only once the host confirmed them, so the host can then
+/// never serve `entry` (#3237). Anything else — the base absent from the log,
+/// the head behind it, a line that cannot be read, or `entry` itself in the
+/// log — is not "moved past", and the plan is left as it was.
+fn moved_past(head: &IdentityHead, entry: &PreparedEntry) -> bool {
+    let mut ids = Vec::new();
+    for line in head.log.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        let Some(id) = v.get("versionId").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        ids.push(id.to_string());
+    }
+    if ids.contains(&entry.version_id) {
+        return false;
+    }
+    ids.iter()
+        .position(|id| *id == entry.base_version_id)
+        .is_some_and(|i| i + 1 < ids.len())
+}
+
+/// A claimed plan the identity has moved past ([`moved_past`]): provably
+/// dead, so it is superseded as a quarantined one would be — moved to
+/// quarantine in one compare-and-set, its pending keys destroyed through
+/// `key_custody`, the quarantine row dropped — and alerted. Without this it
+/// would be `Diverged` for ever, holding the identity against every change,
+/// a compromise revocation included (VTI-KEY-182; #3237).
+async fn supersede_claimed(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    claimed: ClaimedPlan,
+    head: &IdentityHead,
+    entry: &PreparedEntry,
+) -> Result<Reconciled, AppError> {
+    let plan = claimed.plan().clone();
+    if !plans.quarantine(&plan).await? {
+        // Changed under us: the next pass judges it again.
+        return Ok(Reconciled::Diverged {
+            head: head.version_id.clone(),
+        });
+    }
+    error!(
+        security_alert = true,
+        did = %head.record.did,
+        preview_id = %plan.preview_id,
+        base = %entry.base_version_id,
+        entry = %entry.version_id,
+        head = %head.version_id,
+        "a key-role change was superseded: its identity moved past its base onto another \
+         entry, so its own entry can never be served; its pending keys are destroyed"
+    );
+    crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, &plan)
+        .await?;
+    plans.drop_quarantined(&plan).await?;
+    plans.forget_observation(&plan.preview_id).await?;
+    Ok(Reconciled::Superseded)
+}
+
 /// Judge one quarantined plan (see the module docs). `None` when it is kept.
 async fn settle_quarantined(
     deps: &AppendDeps<'_>,
@@ -462,10 +529,25 @@ async fn settle_quarantined(
     };
     let did = did.clone();
     let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
-    let entry: Option<PreparedEntry> = plan
-        .prepared
-        .clone()
-        .and_then(|p| serde_json::from_value(p).ok());
+    // Nothing signed is not the same as a held entry this build cannot read:
+    // that one may still land, so its keys are kept and an operator told.
+    let entry: Option<PreparedEntry> = match plan.prepared.clone() {
+        None => None,
+        Some(p) => match serde_json::from_value(p) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                error!(
+                    security_alert = true,
+                    did = %did,
+                    preview_id = %plan.preview_id,
+                    error = %e,
+                    "a quarantined key-role change holds an entry this build cannot read; it is \
+                     kept with its keys, since the entry may still land"
+                );
+                return Ok(None);
+            }
+        },
+    };
     let head = read_head(deps.webvh_ks, &did).await?;
     let superseded = match (&head, &entry) {
         // Nothing to fork, or nothing signed.
@@ -474,8 +556,9 @@ async fn settle_quarantined(
             if head.version_id == entry.version_id {
                 false
             } else if head.version_id != entry.base_version_id {
-                // A different entry is committed at or past that version.
-                true
+                // A different entry is committed past the base: the host can
+                // never serve this one. Behind the base, or off it, is kept.
+                moved_past(head, entry)
             } else if head.record.server_id == "serverless" {
                 false
             } else {

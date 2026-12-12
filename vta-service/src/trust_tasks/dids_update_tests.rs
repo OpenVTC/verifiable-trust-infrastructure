@@ -1311,3 +1311,161 @@ async fn a_published_or_committed_entry_is_never_discarded() {
         Ok(())
     );
 }
+
+/// #3237, VTI-KEY-182: a change built on the same base while a discarded
+/// entry sat in quarantine is superseded once that entry lands late and is
+/// adopted — the host can never serve it — rather than left `Diverged` for
+/// ever, holding the identity against every change. Its keys are destroyed,
+/// and the identity changes again.
+#[tokio::test]
+async fn a_change_built_beside_an_adopted_entry_is_superseded_3237() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (_, q) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let q_version = h.plans().get(&q).await.unwrap().unwrap().prepared.unwrap()["versionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let skew = Skew::default();
+    spend_attempts(&h, &q, &at, &skew).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(200);
+    reconcile::discard(
+        &stores(&h),
+        &q,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // A quarantined plan holds nothing: change B is built on the same base,
+    // and its publish is refused.
+    let (_, b) = stalled_with_entry(&h, &did, 1).await;
+    let b_plan = h.plans().get(&b).await.unwrap().unwrap();
+    assert_eq!(b_plan.base_version_id.as_deref(), Some(at.as_str()));
+    let b_successor = b_plan
+        .pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone();
+
+    // Q lands late, and is adopted.
+    h.host().serve_version_late(&record.mnemonic, &q_version);
+    let mut outcomes = Vec::new();
+    for _ in 0..3 {
+        skew.advance(600);
+        outcomes.extend(reconcile::reconcile_stalled(&deps, &clock).await.unwrap());
+    }
+    assert!(
+        outcomes.contains(&(
+            q.clone(),
+            reconcile::Reconciled::Adopted {
+                version_id: q_version.clone()
+            }
+        )),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.contains(&(b.clone(), reconcile::Reconciled::Superseded)),
+        "{outcomes:?}"
+    );
+    assert_eq!(h.head(&did).await.version_id, q_version);
+    assert!(h.plans().get(&b).await.unwrap().is_none());
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    assert!(
+        h.audit_text()
+            .await
+            .contains(&format!("publicKeyMultibase={b_successor}")),
+        "B's successor is destroyed through key custody"
+    );
+    // Nothing holds the identity: it changes again.
+    let mut payload = h.change(&did, 2).await;
+    payload["expectedVersionId"] = json!(q_version);
+    h.update(UPDATE, payload).await;
+}
+
+/// #3237 (low): a quarantined plan whose held entry this build cannot read
+/// is not "nothing signed" — the entry may still land — so it is kept with
+/// its keys even once the identity has moved on.
+#[tokio::test]
+async fn an_unreadable_quarantined_entry_keeps_its_keys_3237() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let (_, preview_id) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let successor = h
+        .plans()
+        .get(&preview_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone();
+    let skew = Skew::default();
+    spend_attempts(&h, &preview_id, &at, &skew).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(200);
+    reconcile::discard(
+        &stores(&h),
+        &preview_id,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // A later build cannot read the held entry.
+    let key = format!("quarantine:{preview_id}");
+    let raw = h
+        .state
+        .dids_plans_ks
+        .get_raw(key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut plan: Value = serde_json::from_slice(&raw).unwrap();
+    plan["prepared"] = json!({ "unreadable": true });
+    h.state
+        .dids_plans_ks
+        .insert_raw(key, serde_json::to_vec(&plan).unwrap())
+        .await
+        .unwrap();
+
+    // The identity moves on, which would supersede a readable one.
+    let mut payload = h.change(&did, 2).await;
+    payload["expectedVersionId"] = json!(at);
+    h.update(UPDATE, payload).await;
+    skew.advance(60);
+    assert!(
+        reconcile::reconcile_stalled(&deps, &clock)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+    assert!(
+        !h.audit_text()
+            .await
+            .contains(&format!("publicKeyMultibase={successor}")),
+        "the successor is kept"
+    );
+}
