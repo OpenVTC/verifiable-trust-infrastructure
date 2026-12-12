@@ -10,10 +10,11 @@
 //! repeated values a policy may act on are not signed.
 //!
 //! The post-quantum suites are those of W3C Quantum-Resistant Cryptosuites
-//! v1.0 (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, SHA-384 hash data) and
-//! `mldsa87-jcs-2024` (ML-DSA-87 over SHA-512 hash data, base58btc
-//! `proofValue`), which `affinidi-data-integrity` 0.10.1 defines and a VTA
-//! makes for `keys/sign-document/0.3`. Each signs with one parameter set, and the
+//! v1.0 (`mldsa44-jcs-2024`, SHA-256 hash data, and `mldsa65-jcs-2024`,
+//! SHA-384; both base64url `proofValue`, which a VTA makes for
+//! `keys/sign-document/0.4`) and `mldsa87-jcs-2024` (ML-DSA-87 over SHA-512
+//! hash data, base58btc `proofValue`), which `affinidi-data-integrity` 0.10.1
+//! defines and a VTA makes for `keys/sign-document/0.3`. Each signs with one parameter set, and the
 //! verifier refuses a proof whose resolved key is of another
 //! (`affinidi_data_integrity`'s key-type check), so the key fixes the suite.
 //!

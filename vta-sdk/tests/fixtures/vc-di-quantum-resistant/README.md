@@ -15,8 +15,13 @@ specification's own values.
 |---|---|---|
 | `KeysMLDSA.json` | `inputs/KeysMLDSA.json` | `e22fd0f5bd9f9753aa665d9a7214ddc60a3bbc959c1242640b86a4dc509b360c` |
 | `hashing-combined.json` | `commonAlgs/hashing-combined.json` | `6d51a673b1429653dd34e0df9561cf68c45050efdd01fbf832ceb049463e921a` |
+| `signed-mldsa44-jcs-2024.json` | `mldsa44-jcs-2024/signed-mldsa44-jcs-2024.json` | `359bc3bac35e10753e2f18616b35d15c77186828b6b1f04f945c34b79b753d15` |
 | `signed-mldsa65-jcs-2024.json` | `mldsa65-jcs-2024/signed-mldsa65-jcs-2024.json` | `d3693f371f7f943b30aed59de941ea8e9311e2ba9ade8d16e44280d4af5c4387` |
 | `signed-mldsa65-rdfc-2024.json` | `mldsa65-rdfc-2024/signed-mldsa65-rdfc-2024.json` | `d955de51cad73275dc268d02cb0b51620fbdac898794c23c0bc1a810a368b15a` |
+
+`signed-mldsa44-jcs-2024.json` was copied straight from
+`w3c/vc-di-quantum-resistant` at the same commit, not by way of
+`affinidi-data-integrity`.
 
 `../mldsa87-jcs-2024.json` is not a W3C vector: W3C defines no ML-DSA-87
 suite. It is `affinidi-data-integrity` 0.10.1's reference vector for
