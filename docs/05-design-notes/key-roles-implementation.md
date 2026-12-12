@@ -942,6 +942,127 @@ request.
   Otherwise it is neither held nor published, and the refusal is audited as
   `code=previewMismatch` with `security_alert`.
 
+**Step 9, as built (`keys/rotate` at level 2).** `vta/dids/keys/rotate/1.1`
+and `1.2` are served by one handler (`trust_tasks::dids_keys_rotate`) over
+`operations::did_webvh::key_roles_rotate`, through the shared append
+(`key_role_append::claim_and_append`). 1.2 differs only in the `KeyType` it can
+name: a 1.1 request whose successor would be `mldsa87` — named, or kept from
+an `mldsa87` predecessor — is `vta/dids:unsupportedKeyType`. Both are `Keyed`
+in `retry_safety`.
+
+- **Who.** CONVENTIONS §7: `operational` and `messaging` for a context
+  `admin` or a super-admin; `attestation` and `update` for a super-admin only.
+  Unreachable is `notFound`, a reachable caller without the cell
+  `permissionDenied`. `authenticator` is `notApplicableToRole`, and so are the
+  members that are not for the role asked (`replace`, `keyType`,
+  `activatesAt`, `overlapUntil`, `autoRetire` for `update`; a recovery
+  commitment for any other role). The plan-bound step-up is taken for every
+  role (MUST for `attestation` and `update`, SHOULD for the others, §6.5).
+- **`update` (VTI-KEY-124).** One entry that changes nothing but the update
+  authority: it reveals the committed routine successor, is signed by it and
+  commits a fresh one, minted pending at preview. No overlap (§10.3). The
+  preview lists `rotateUpdateKey` and `commitUpdateKey`; the response's
+  `rotation` is `planned`, `completed`, its predecessors the update keys in
+  force at the base and its successor the revealed key. This is the entry
+  `vta/dids/update` refuses as "a change of nothing but the update key".
+- **`attestation`, `operational`, `messaging` (VTI-KEY-120, VTI-KEY-122).**
+  Phase 1 of §10.2. `replace` names the predecessors (absent: every key of the
+  role in use; a key not in use or not of the role is `keyNotFound`). One
+  successor per predecessor is minted at preview, at the predecessor's
+  algorithm unless `keyType` names another (VTI-KEY-184: never substituted;
+  one the role does not take is `unsupportedKeyType`), and the document is
+  re-rendered with each successor after its role's last key
+  (`vta_key_roles::rotate::stage_successors`, over `add::add_key`): the
+  predecessors stay. The preview lists one `addKey` per successor, then the
+  update authority's two movements.
+- **The switch is a schedule, not a log entry.** Each successor's
+  `PendingKey` carries a `Switch` (the predecessor it replaces, the requested
+  `activatesAt` / `overlapUntil`, the horizon, `autoRetire`), so whichever path
+  activates the plan — the apply, or the reconciler completing an interrupted
+  one — writes the same rows. At activation, after the entry is durable
+  (R2.1), `role_keys::activate_and_complete` writes in its one batch a
+  `KeySchedule` for both keys (`role_schedule:<key id>` in the `keys`
+  keyspace, beside the custodian record, so in the VTA's own backup with the
+  key it governs). The switch is fixed then, at `activatesAt` but never before
+  the publishing change's cache horizon: publication time plus the longer of
+  the document's `ttl` and the 24-hour verifier cache cap of VTI-KEY-134
+  (`VERIFIER_CACHE_CAP_SECS`). An apply that is late defers the switch; it
+  never brings it inside the horizon. A requested `activatesAt` inside the
+  horizon as computed at preview, or an `overlapUntil` not after the switch, is
+  `vta/dids/keys/rotate:overlapTooShort`. With no `overlapUntil`, the overlap
+  is one cache cap.
+- **The use gate holds both keys to it.** `key_custody::require_key_use`,
+  after the role's own rule, reads the key's schedule
+  (`vta_key_roles::rotate::check_schedule`): a `staged` successor is used for
+  nothing before the switch, and from the switch the `retiring` predecessor
+  signs nothing again (VTI-KEY-122), audited `key.role_use_refused` with
+  `security_alert`. A `messaging` key decrypts in every phase (§10.3). A
+  schedule row that cannot be read refuses (VTI-KEY-074). The switch needs no
+  scheduled action, so `did.keys.activate` is not written.
+- **One rotation of a role at a time.** While any schedule of the role holds it
+  (until its `overlapUntil`), a second rotation of that role is
+  `rotationInProgress` (§6.4). Other roles, and the update authority, are not
+  held by it.
+- **VTI-KEY-182.** A rotation is a routine change (`ChangePurpose::Routine`).
+  Before it is published it is a plan like any other: a revocation for
+  compromise previews past it and sets it aside when applied (8c-iv), and a
+  resend of the rotation is `previewStale`. Once published it holds no plan,
+  so it blocks nothing. **For step 10:** a revocation of a key on either side
+  of a schedule must end the schedule (the superseded rotation is recorded
+  `aborted`, §6.4) in the same batch that activates the revocation, or a
+  revoked successor's schedule would outlive it.
+- **Level 3 and the recovery paths are refused, never accepted on one
+  approval.** A recovery commitment (`recoveryCommitment` or
+  `thresholdRecoveryCommitment`) below level 3 is `assuranceLevelMismatch`,
+  which is what the task declares for it. A level-3 identity — which this VTA
+  cannot create, and holds only if one is restored here — is refused for every
+  rotation with `unsupportedKeyType` ("cannot be minted for the role's
+  custody"): with no role-key KEK it cannot mint that level's routine
+  successor. That covers both ways to replace a recovery commitment: authorized
+  by the current recovery key (`useRecoveryKey: true`, answered
+  `awaitingRecoveryProof` with a `RecoverySigningRequest`, then
+  `recoveryProof`: needs step 6) and, with the recovery key lost, by the
+  quorum of §6.5 (step 12). `useRecoveryKey` or `recoveryProof` without a
+  commitment, `recoveryProof` without `useRecoveryKey: true`, and both
+  commitments at once are `malformedRequest`. `recoveryCommitmentRequired` and
+  `recoveryProofInvalid` are therefore unreachable here, and baselined in the
+  error-code census with that reason.
+- **Audit.** Every outcome is `did.keys.rotate` (role, `previewId`,
+  `rotationId`, `newVersionId`, predecessors, successors, `activatesAt`; a
+  refusal its code, with `security_alert` for `attestation` and `update`), a
+  stored preview `did.keys.preview`. No response, plan, schedule or audit row
+  carries key material; a test derives the successor's private half and
+  searches all four for it.
+- **Not yet (phase 4, VTI-KEY-125).** Retiring the predecessor at
+  `overlapUntil` (`autoRetire`, `did.keys.autoRetire`), and destroying a
+  retired attestation key, is a second log entry the VTA makes on the
+  initiator's authority. It lands with `keys/retire` (step 10), which ends an
+  overlap by request and builds the same entry. Until then a retiring
+  predecessor stays published, in its relationship, and signs nothing; its
+  schedule records `autoRetire` and `overlapUntil` for step 10 to act on. This
+  is an open gap against CONVENTIONS §10.2 phase 4, not a silent behaviour: the
+  response states the schedule, and `keys/list`'s custody projection reads
+  the key `retiring` (with `retireAfter`) and its successor `staged` (with
+  `activatesAt`) from the schedules; the public projection lists both as
+  `active`, which is what a resolver sees (§11). The history still records
+  the phase-1 entry as an addition, not as a rotation's change record.
+- **Tests** (`trust_tasks::dids_keys_rotate`):
+  `vti_key_124_update_rotates_to_its_committed_successor_at_level_2`,
+  `vti_key_122_an_operational_key_is_staged_then_switched_at_level_2`
+  (preview equals apply, the gate before and after the switch),
+  `a_role_with_a_rotation_staged_or_overlapping_is_rotation_in_progress`,
+  `vti_key_184_attestation_is_a_super_admins_and_keeps_the_algorithm`,
+  `a_level_1_identity_rotates_once_raised_to_level_2` (`notKeyRoleIdentity`
+  at level 1, then the raise, then both shapes),
+  `a_stale_preview_is_preview_stale_and_publishes_nothing`,
+  `schedules_and_members_out_of_place_are_refused`,
+  `vti_key_181_a_recovery_commitment_below_level_3_is_refused`,
+  `level_3_rotations_and_the_recovery_and_quorum_paths_are_refused`,
+  `vti_key_182_a_pending_rotation_never_blocks_a_compromise_revocation`
+  (awaiting approval, being applied, staged),
+  `no_key_material_in_responses_plans_schedules_or_audit`; and the pure rules
+  in `vta_key_roles::rotate`'s tests.
+
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
 it at once and it changes nothing for level 1. 4 and 5 are the two disciplines

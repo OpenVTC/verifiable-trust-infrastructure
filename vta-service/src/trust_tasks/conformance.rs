@@ -7271,6 +7271,115 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/rotate/1.1 and 1.2: a role rotated (step 9) ─
+    //
+    // The applied responses — the `update` authority moved (1.1) and an
+    // `operational` successor staged (1.2) — in the shapes
+    // `operations::did_webvh::key_roles_rotate` builds them; the
+    // `trust_tasks::dids_keys_rotate` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "role": "operational",
+            "replace": [format!("{DID}#z6MkOld")],
+            "activatesAt": "2026-12-14T12:00:00Z",
+            "overlapUntil": "2026-12-15T12:00:00Z",
+            "label": "operational, December",
+            "expectedVersionId": "2-QmEntry",
+            "reason": "routine rotation",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": false,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+            "keyId": format!("{DID}#z6MkNew"),
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "3-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "staged",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["authentication"],
+                "publishedInVersionId": "3-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": custody,
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "operational",
+                "kind": "planned",
+                "state": "staged",
+                "startedInVersionId": "3-QmEntry",
+                "cacheHorizonAt": "2026-12-13T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": true,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkNew")],
+                "initiatedBy": "did:key:z6MkAdmin",
+                "reason": "routine rotation",
+            },
+        });
+        let update_request =
+            json!({ "did": DID, "role": "update", "expectedVersionId": "2-QmEntry" });
+        let update_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "3-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "active",
+                "updateKeyClass": "routine",
+                "publicKeyMultibase": "z6MkCommitted",
+                "publishedInVersionId": "3-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "update",
+                "kind": "planned",
+                "state": "completed",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "3-QmEntry",
+                "predecessors": ["z6MkPrevious"],
+                "successors": ["z6MkCommitted"],
+                "initiatedBy": "did:key:z6MkAdmin",
+            },
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_1,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_1::Payload,
+                specs::vta::dids::keys::rotate::v1_1::Response,
+                update_request,
+                update_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_2,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_2::Payload,
+                specs::vta::dids::keys::rotate::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── vta/dids/upgrade/1.1 and 1.2: a raise from level 1 (step 8c-iii) ─
     //
     // The preview and the applied response, in the shapes

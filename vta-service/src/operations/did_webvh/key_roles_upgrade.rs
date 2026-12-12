@@ -674,6 +674,7 @@ async fn kept_key(
             seed_id,
         },
         label: record.label.clone(),
+        switch: None,
     })
 }
 

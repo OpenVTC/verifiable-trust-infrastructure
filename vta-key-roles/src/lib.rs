@@ -49,6 +49,11 @@
 //! key-role identity's document — everything but its key members
 //! (`vta/dids/update:keyMembersManaged`).
 //!
+//! **Rotation** (step 9): [`rotate`] plans a rotation of one role — the
+//! `update` authority moved in one change, every other role in the phases of
+//! CONVENTIONS §10.2 — and the schedule that keeps a `staged` key and a
+//! `retiring` one from use (VTI-KEY-122).
+//!
 //! Level-3 role keys and the recovery commitment follow in later steps
 //! (`docs/05-design-notes/key-roles-implementation.md` §3). Orchestration, and
 //! the store plans are kept in, stay in `vta-service`; this crate does no I/O.
@@ -63,6 +68,7 @@ pub mod plan;
 pub mod registry;
 mod render;
 pub mod role_keys;
+pub mod rotate;
 pub mod update;
 
 pub use identity::{

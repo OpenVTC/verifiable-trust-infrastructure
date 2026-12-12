@@ -38,6 +38,7 @@ use vta_key_roles::role_keys::{
     ExportPolicy, KeySlot, PendingKey, PendingMaterial, RoleBinding, RoleKeyRefusal,
     RoleKeyRequest, plan_mint,
 };
+use vta_key_roles::rotate::{KeySchedule, ScheduleSide};
 use vta_key_roles::sdk_key_type;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyPurpose;
@@ -57,6 +58,58 @@ pub const BINDING_PREFIX: &str = "role_binding:";
 
 fn binding_key(key_id: &str) -> String {
     format!("{BINDING_PREFIX}{key_id}")
+}
+
+/// The prefix of a key's place in a planned rotation in the `keys` keyspace:
+/// `role_schedule:<key id>` ([`KeySchedule`], CONVENTIONS §10.2). Beside the
+/// custodian record, so it is in the VTA's own backup with the key it
+/// governs: a restore that brought the keys back without their schedule would
+/// let a staged key sign early.
+pub const SCHEDULE_PREFIX: &str = "role_schedule:";
+
+fn schedule_key(key_id: &str) -> String {
+    format!("{SCHEDULE_PREFIX}{key_id}")
+}
+
+/// What a planned rotation's schedule says of `key_id`, if it is on either
+/// side of one.
+///
+/// A row this build cannot read is an error, never "no schedule": the key it
+/// governs may be a staged key that must not sign yet, so the use gate fails
+/// closed (VTI-KEY-074).
+pub async fn schedule(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<KeySchedule>, AppError> {
+    let Some(raw) = keys_ks.get_raw(schedule_key(key_id)).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&raw).map(Some).map_err(|_| {
+        AppError::Internal(format!(
+            "the rotation schedule of {key_id} cannot be read; the key is not used while it stands"
+        ))
+    })
+}
+
+/// Every schedule naming a key of `did`'s `role`. A row this build cannot
+/// read is an error: no rotation is planned past what cannot be read.
+pub async fn schedules_for(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+    role: &str,
+) -> Result<Vec<KeySchedule>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in keys_ks.prefix_iter_raw(SCHEDULE_PREFIX).await? {
+        let s: KeySchedule = serde_json::from_slice(&raw).map_err(|_| {
+            AppError::Internal(
+                "a rotation schedule cannot be read; no rotation is planned while it stands".into(),
+            )
+        })?;
+        if s.did == did && s.role == role {
+            out.push(s);
+        }
+    }
+    Ok(out)
 }
 
 /// What [`mint_pending`] could not do.
@@ -123,6 +176,7 @@ pub async fn mint_pending(
                 seed_id: minted.seed_id,
             },
             label: None,
+            switch: None,
         });
     }
     Ok(pending)
@@ -290,6 +344,19 @@ pub async fn activate_and_complete(
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
                 retire_other_records(keys_ks, &record, now, &mut batch).await?;
+                if let Some(switch) = &key.switch {
+                    schedule_switch(
+                        keys_ks,
+                        &plan,
+                        key,
+                        &record.key_id,
+                        switch,
+                        did,
+                        now,
+                        &mut batch,
+                    )
+                    .await?;
+                }
             }
             // This plan's own, from an attempt that wrote them and then failed
             // to complete the plan.
@@ -308,6 +375,78 @@ pub async fn activate_and_complete(
     }
     plans.complete(claimed).await?;
     Ok(key_ids)
+}
+
+/// Write, in `batch`, both sides of a planned rotation's switch (CONVENTIONS
+/// §10.2): the successor `successor_id` is staged until the switch, and the
+/// predecessor it replaces is retiring from it. The switch is fixed now, at
+/// activation — after the change is published (R2.1) — and never before the
+/// publishing change's cache horizon
+/// ([`vta_key_roles::rotate::Switch::effective_activation`]).
+///
+/// The predecessor must be a key of the same identity and role. Its row is
+/// written compare-and-set against what was read: a predecessor that was
+/// itself the successor of an earlier, finished rotation has its row replaced.
+#[allow(clippy::too_many_arguments)]
+async fn schedule_switch(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    key: &PendingKey,
+    successor_id: &str,
+    switch: &vta_key_roles::rotate::Switch,
+    did: &str,
+    now: chrono::DateTime<Utc>,
+    batch: &mut Batch,
+) -> Result<(), ActivateError> {
+    let role = key.role.clone();
+    match binding(keys_ks, &switch.replaces).await? {
+        Some(b) if b.did == did && b.role == role => {}
+        _ => {
+            return Err(ActivateError::Unrecordable(format!(
+                "the key {} this rotation replaces is not a `{role}` key of {did}",
+                switch.replaces
+            )));
+        }
+    }
+    let version = plan
+        .prepared
+        .as_ref()
+        .and_then(|p| p.get("versionId"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            ActivateError::Unrecordable("a rotation activated with no published entry".into())
+        })?;
+    let published_at = now.timestamp();
+    let switch_at = switch.effective_activation(published_at);
+    let side = |key_id: &str, side: ScheduleSide, counterpart: &str| KeySchedule {
+        key_id: key_id.to_string(),
+        did: did.to_string(),
+        role: role.clone(),
+        rotation_id: plan.preview_id.clone(),
+        side,
+        counterpart: counterpart.to_string(),
+        started_in_version_id: version.to_string(),
+        cache_horizon_at: published_at.saturating_add(switch.horizon_secs),
+        switch_at,
+        overlap_until: switch.effective_overlap_until(switch_at),
+        auto_retire: switch.auto_retire,
+    };
+    let successor_row = schedule_key(successor_id);
+    batch.require_absent(successor_row.clone());
+    batch.insert(
+        successor_row,
+        &side(successor_id, ScheduleSide::Successor, &switch.replaces),
+    )?;
+    let predecessor_row = schedule_key(&switch.replaces);
+    match keys_ks.get_raw(predecessor_row.clone()).await? {
+        Some(raw) => batch.require_unchanged(predecessor_row.clone(), raw),
+        None => batch.require_absent(predecessor_row.clone()),
+    };
+    batch.insert(
+        predecessor_row,
+        &side(&switch.replaces, ScheduleSide::Predecessor, successor_id),
+    )?;
+    Ok(())
 }
 
 /// Retire, in `batch`, every other active record of `record`'s key material

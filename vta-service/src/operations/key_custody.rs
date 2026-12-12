@@ -756,6 +756,10 @@ const KEY_ROLE_REFUSAL_PREFIX: &str = "key role: ";
 /// `update` key only its own identity's history, a `messaging` key nothing.
 /// A custodian record this VTA cannot read refuses every use, and so does a
 /// failure to read one: the store's error is returned, never "unbound".
+/// A key on either side of a planned rotation is also held to its schedule
+/// ([`vta_key_roles::rotate::check_schedule`]): a `staged` successor is used
+/// for nothing before its switch, and a `retiring` predecessor signs nothing
+/// from it (VTI-KEY-122), though a `messaging` key decrypts throughout.
 ///
 /// Called in the **operation**, before any key material is loaded, by every
 /// door that signs with a stored key — the signing oracle's chokepoint
@@ -803,18 +807,26 @@ pub async fn require_key_use(
     let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
         return Ok(());
     };
-    let Err(refusal) = vta_key_roles::key_use::check_use(&binding, requested) else {
-        return Ok(());
+    let refusal = match vta_key_roles::key_use::check_use(&binding, requested) {
+        Err(refusal) => refusal.to_string(),
+        // The role permits the use; a planned rotation may still hold the key
+        // from it: a `staged` successor before its switch, a `retiring`
+        // predecessor after it (VTI-KEY-122; CONVENTIONS §10.2). A schedule
+        // that cannot be read refuses, never passes (VTI-KEY-074).
+        Ok(()) => match crate::operations::dids::role_keys::schedule(keys_ks, key_id).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(schedule)) => match vta_key_roles::rotate::check_schedule(
+                &schedule,
+                requested,
+                chrono::Utc::now().timestamp(),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(refusal) => refusal.to_string(),
+            },
+            Err(e) => e.to_string(),
+        },
     };
-    Err(refuse_key_use(
-        audit_sink,
-        actor,
-        key_id,
-        &binding,
-        &refusal.to_string(),
-        channel,
-    )
-    .await)
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &refusal, channel).await)
 }
 
 /// [`require_key_use`] for a door that serves key-role identities only: an
