@@ -1188,6 +1188,19 @@ pub(super) async fn host_head(
         .await
 }
 
+/// The log the identity's host serves publicly
+/// (`WebvhHostClient::served_log`): what a resolver reads, not the host's word
+/// for its head.
+pub(super) async fn served_log(
+    deps: &AppendDeps<'_>,
+    record: &WebvhDidRecord,
+) -> Result<Option<String>, AppError> {
+    host_client(deps, record)
+        .await?
+        .served_log(&record.mnemonic, None)
+        .await
+}
+
 async fn host_client<'a>(
     deps: &AppendDeps<'a>,
     record: &WebvhDidRecord,

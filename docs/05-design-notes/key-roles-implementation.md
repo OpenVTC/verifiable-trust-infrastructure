@@ -547,6 +547,49 @@ plan carries and is the only entry either will publish.
   built on whichever head it settles to, which the reconciler bounds in time,
   and the operator escape ends when the host does not take it, without
   stranding the identity if it does after all.
+- **A claimed plan the identity moved past is superseded (#3237).**
+  A quarantined plan holds nothing, so a change B can be built on the same
+  base. If the quarantined entry then lands late and is adopted, B's base is
+  behind the local head, and the host can never serve B: hosted entries are
+  committed locally only once the host confirmed them. Left `Diverged`, B
+  would hold the identity against every change for ever, including a
+  compromise revocation (VTI-KEY-182). So `settle` treats a claimed plan whose
+  local head has moved past its base onto a different entry as superseded. It
+  moves the plan to quarantine in one compare-and-set, destroys its pending
+  keys through `key_custody`, drops the row and alerts with `security_alert`.
+  - "Moved past" means the base is an entry of the head's own verified log
+    with a later entry after it, and the plan's own entry is not in the log.
+    A head behind the base, a log that does not contain the base, or a line
+    that cannot be read stays `Diverged`, for an operator.
+  - `settle_quarantined` judges a quarantined plan by the same rule.
+- **An unreadable held entry is kept, not destroyed.** A quarantined plan
+  holding an entry this build cannot read is not "nothing signed": the entry
+  may still land. So it is kept with its keys, and an alert is raised;
+  `prepared: None` alone counts as nothing signed.
+- **A host's word for its head is not enough (#3239 review).** Adopting a
+  quarantined entry, or completing a claimed one because the host names it as
+  its head, can end in another plan's keys being destroyed. So before either,
+  the reconciler reads the log the host serves at its record's `didUrl`, where
+  resolvers read it (`WebvhHostClient::served_log`). The URL is vetted as a
+  peer endpoint and read through the hardened foreign-fetch client, capped at
+  4 MiB. The reconciler acts only if that log is exactly the local log with
+  the entry on top. A host that names an entry it does not serve gets nothing
+  adopted or completed, and nothing is destroyed.
+- **Audit.** A superseded plan's `did.keys.reconcile` row records
+  `base=`, `entry=` and `head=`, whether it was quarantined or claimed. The
+  `security_alert` is raised after its keys are destroyed. An unreadable
+  quarantined entry is alerted and audited (`outcome=kept
+  reason=unreadableEntry`) once, then at most every `REALERT_SECS`.
+- **Which destroyed pending keys stay derivable.** A *discarded* plan's
+  `did.keys.discard` row records each pending key's `context/path@seed`. This
+  is deliberate, so that a quarantined successor can be recovered. Once such a
+  plan is superseded, its keys are "destroyed" only in that their handles are
+  dropped from the plan: anyone holding the seed and the audit log can derive
+  them again. A *claimed* plan superseded directly (`supersede_claimed`) was
+  never discarded, so no row records its paths, and `did.keys.pendingDestroyed`
+  records only public keys. Either way the keys were never published or
+  activated, which is why this is acceptable. Do not rely on this kind of
+  destruction where key destruction is a requirement (compare VTI-KEY-125).
 
 **Step 8c-iii, as built (`upgrade`: a raise from level 1 to level 2).**
 `vta/dids/upgrade/1.1` and `1.2` are served by one handler

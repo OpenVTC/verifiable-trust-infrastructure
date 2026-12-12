@@ -41,6 +41,12 @@ const DID_LIST_PAGE: u64 = 1000;
 /// answers a full page forever, is refused rather than followed.
 const DID_LIST_MAX_PAGES: u64 = 100;
 
+/// The most of a served log [`WebvhHostClient::served_log`] reads.
+pub const SERVED_LOG_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long [`WebvhHostClient::served_log`] waits for the log.
+const SERVED_LOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// A reserved or registered slot: where the log goes, and its identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestUriResponse {
@@ -534,6 +540,77 @@ impl<'a> WebvhHostClient<'a> {
         Ok(response
             .log_summary
             .and_then(|summary| summary.latest_version_id))
+    }
+
+    /// The log the host serves publicly for a slot: fetched from the `didUrl`
+    /// its `did/info/0.1` record names, where resolvers fetch it, rather than
+    /// taken from the host's bare word for its head
+    /// ([`Self::latest_version_id`]). `None` when the record names no URL or
+    /// nothing is served there.
+    ///
+    /// The URL comes from the host, so it is fetched as an
+    /// attacker-influenceable one: checked with
+    /// [`vta_sdk::http::guard_peer_endpoint`] (https, or plain http to an exact
+    /// loopback host only with the private-endpoint opt-in, as for the host's
+    /// own Trust Task endpoint) and fetched through the hardened
+    /// foreign-fetch client under the process's endpoint policy (no
+    /// redirects, no proxy, finite timeouts), and read only up to
+    /// [`SERVED_LOG_MAX_BYTES`].
+    pub async fn served_log(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        let Some(url) = response.record.did_url else {
+            return Ok(None);
+        };
+        let policy = vta_sdk::http::EndpointPolicy::process_default();
+        vta_sdk::http::guard_peer_endpoint(&url, policy).map_err(|e| {
+            bad_gateway_error(format!(
+                "the hosting service names a log URL this VTA will not fetch: {e}"
+            ))
+        })?;
+        let mut answer = vta_sdk::http::foreign_fetch_client_for(policy)
+            .get(&url)
+            .timeout(SERVED_LOG_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| {
+                bad_gateway_error(format!(
+                    "the hosting service's log at {url} did not answer: {}",
+                    vta_sdk::http::describe_send_failure(&e)
+                ))
+            })?;
+        if answer.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !answer.status().is_success() {
+            return Err(bad_gateway_error(format!(
+                "the hosting service's log at {url} answered {}",
+                answer.status()
+            )));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = answer.chunk().await.map_err(|e| {
+            bad_gateway_error(format!("reading the hosting service's log at {url}: {e}"))
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > SERVED_LOG_MAX_BYTES {
+                return Err(bad_gateway_error(format!(
+                    "the hosting service's log at {url} is larger than {SERVED_LOG_MAX_BYTES} \
+                     bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map(Some).map_err(|_| {
+            bad_gateway_error(format!("the hosting service's log at {url} is not UTF-8"))
+        })
     }
 
     /// Delete a slot (`did/delete/0.1`).
