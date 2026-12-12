@@ -21,6 +21,7 @@ import {
   grantTask,
   nextUrlOf,
   reasonError,
+  repoPathError,
   reseatTask,
   revokeTask,
   segmentError,
@@ -302,6 +303,26 @@ describe("validation, as the specs state it", () => {
     expect(segmentError("Acme")).toMatch(/lowercase/);
     expect(segmentError("acme/widgets")).toMatch(/without slashes/);
     expect(segmentError(".github")).toMatch(/dot/);
+    expect(segmentError("a".repeat(255))).toBeNull();
+    expect(segmentError("a".repeat(256))).toMatch(/At most 255/);
+  });
+
+  it.each([
+    ["widgets", null],
+    ["experiments/widgets", null],
+    [Array(21).fill("g").join("/"), null],
+    [Array(22).fill("g").join("/"), /At most 21/],
+    ["/widgets", /slashes/],
+    ["experiments/", /slashes/],
+    ["experiments//widgets", /slashes/],
+    ["experiments/.git", /dot/],
+    ["experiments/Widgets", /lowercase/],
+    [`experiments/${"w".repeat(256)}`, /At most 255/],
+    ["", /Name the repository/],
+  ])("takes a repository path %j, each name a segment", (path, refusal) => {
+    const e = repoPathError(path);
+    if (refusal) expect(e).toMatch(refusal);
+    else expect(e).toBeNull();
   });
 
   it("wants a DID", () => {

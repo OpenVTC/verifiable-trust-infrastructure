@@ -177,13 +177,33 @@ export function forgeHostError(value: string): string | null {
   return null;
 }
 
+/** The longest segment (`git-ns/_shared/0.6`'s `Segment`; 100 before it). */
+export const MAX_SEGMENT = 255;
+
 /** An owner or repository segment: lowercase, one segment, no leading dot. */
 export function segmentError(value: string, what = "owner"): string | null {
   if (!value) return `Name the ${what}.`;
+  if (value.length > MAX_SEGMENT) return `At most ${MAX_SEGMENT} characters in a name.`;
   if (/[A-Z]/.test(value)) return "Forges compare names case-insensitively, so they are sent lowercase.";
   if (value.includes("/")) return `One ${what} name, without slashes.`;
   if (value.startsWith(".")) return "A name cannot start with a dot.";
   if (!/^[a-z0-9._-]+$/.test(value)) return "Letters, digits, dots, dashes and underscores only.";
+  return null;
+}
+
+/** The most segments a repository path has: 20 levels of subgroup and the project. */
+export const MAX_REPO_PATH_SEGMENTS = 21;
+
+/** A repository path under its owner: one segment, or `/`-joined subgroups and the project. */
+export function repoPathError(value: string): string | null {
+  if (!value) return "Name the repository.";
+  const segments = value.split("/");
+  if (segments.some((s) => !s)) return "No leading, trailing or doubled slashes.";
+  if (segments.length > MAX_REPO_PATH_SEGMENTS) return `At most ${MAX_REPO_PATH_SEGMENTS} names in the path.`;
+  for (const s of segments) {
+    const e = segmentError(s, "repository");
+    if (e) return e;
+  }
   return null;
 }
 
