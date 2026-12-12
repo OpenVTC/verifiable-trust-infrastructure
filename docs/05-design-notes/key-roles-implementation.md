@@ -413,10 +413,24 @@ pending plan's keys and `rotations` (an update records the movement of the
 update key in the log, which `includeHistory` can now read).
 
 **Step 8c-i, as built (`keys/add`, `keys/list`'s pending keys and changes).**
-`vta/dids/keys/add/1.1` and `1.2` are served
-(`operations::did_webvh::key_roles_add`); both differ only in `KeyType`, so a
-1.1 request naming `mldsa87` is refused `vta/dids:unsupportedKeyType` rather
-than answered with a type its response cannot name.
+`vta/dids/keys/add/1.1`, `1.2` and `1.3` are served
+(`operations::did_webvh::key_roles_add`); 1.1 and 1.2 differ only in
+`KeyType`, so a 1.1 request naming `mldsa87` is refused
+`vta/dids:unsupportedKeyType` rather than answered with a type its response
+cannot name.
+
+- **Declared codes (CONVENTIONS §17).** The task reaches two family codes
+  that 1.1 and 1.2 do not declare: `methodNotEligible` (a held identity under
+  a method with no key-role profile, such as did:key) and
+  `assuranceLevelMismatch` (a level-3 identity, to which this VTA, with no
+  role-key KEK, could add only a derived key — a lower level). 1.3 declares
+  both (tt-tf #1538) and is sent them. A 1.1 or 1.2 caller is sent the code
+  its version declares for the same refusal (`key_roles_add::as_declared`):
+  `notKeyRoleIdentity` (such an identity was not, and cannot be, created with
+  key roles) and `unsupportedKeyType` ("cannot be minted for the role's
+  custody", which is this VTA's position at level 3, and the code `create`
+  sends for a level-3 request). No version emits an undeclared code, so no
+  Appendix F row is needed. The audit row records the code that was sent.
 
 - **The apply is shared.** `key_role_append::claim_and_append` is the step-up
   hold check, claim, resume past the lease, the release of a plan whose change
@@ -450,13 +464,18 @@ than answered with a type its response cannot name.
   `retry_safety`.
 - **`keys/list`.** The custody projection lists each live plan's keys
   (`pending`, `rotationId` = the plan's `previewId`, no `publishedInVersionId`)
-  in their roles, and, with `includeHistory`, `rotations` is the plans not yet
-  published (`pendingApproval`, with `initiatedBy`) followed by every change
+  in their roles, and, with `includeHistory`, `rotations` is the plans awaiting
+  their approval (`pendingApproval`, with `initiatedBy`) followed by every change
   the verified history records, role by role, newest first
   (`vta_key_roles::listing::rotations`: the update role's movement each
   entry — `recovery` when a recovery commitment was spent — and an added,
   replaced or revoked method of the other roles, `addition` / `planned` /
   `compromise`). The public projection states neither pending keys nor plans.
+  Only a `Pending` plan whose bound step-up is unanswered is `pendingApproval`.
+  An approved plan, or one being applied, is in none of `KeyChangeState`'s
+  states: it is not awaiting approval, and nothing of it is published, so it
+  is not `staged`. It is left out of `rotations` until the history lists its
+  published entry, and its keys stay listed `pending` under its `rotationId`.
 
 **Step 8c-ii, as built (a stalled change: the reconciler and the operator
 escape).** A plan left `Applying` held the identity until its own request was
