@@ -310,9 +310,16 @@ pub const TASK_VTA_DIDS_LIST_0_1: &str =
     <vti_specs::vta::dids::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/get/0.1` — one identity's `DidSummary`; `notFound` for one
-/// the VTA holds no record of or the caller cannot reach.
+/// the VTA holds no record of or the caller cannot reach. Its `did` admits
+/// 2,048 characters, so an ML-DSA-65 or -87 `did:key` is asked for at 0.2.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_VTA_DIDS_GET_0_1: &str =
     <vti_specs::vta::dids::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/get/0.2` — 0.1 with a `did` of up to 4,096 characters
+/// (trust-tasks-tf #1552), which every `did:key` fits, ML-DSA-87's included.
+pub const TASK_VTA_DIDS_GET_0_2: &str =
+    <vti_specs::vta::dids::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
 /// level 2 or 3 from a key-role template (`schemaVersion` 3), under preview and
@@ -411,8 +418,17 @@ pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
 /// Resolution result back. For a client that cannot vet the address it
 /// connects to (a browser extension), so a DID whose host rebinds to a private
 /// address never turns it into a request forger. Auth: any authenticated.
+/// Its `did` admits 2,048 characters, so an ML-DSA-65 or -87 `did:key` is
+/// resolved at 0.2.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
     <vti_specs::vta::dids::resolve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/resolve/0.2` — 0.1 with a `did` of up to 4,096 characters
+/// and a request of up to 32,768 bytes (trust-tasks-tf #1552), so an
+/// ML-DSA-87 `did:key` is resolved and a request signed by one fits.
+pub const TASK_VTA_DIDS_RESOLVE_0_2: &str =
+    <vti_specs::vta::dids::resolve::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
 //
@@ -3861,6 +3877,7 @@ pub const ALL_URIS: &[&str] = &[
     // Method-neutral DIDs (spec/vta/dids/*)
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
+    TASK_VTA_DIDS_GET_0_2,
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_KEYS_LIST_1_1,
@@ -3875,6 +3892,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
+    TASK_VTA_DIDS_RESOLVE_0_2,
     // Keys slice
     TASK_KEYS_LIST_0_2,
     TASK_KEYS_CREATE_0_1,

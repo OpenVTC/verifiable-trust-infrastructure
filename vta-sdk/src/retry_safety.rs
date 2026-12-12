@@ -401,6 +401,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // ── WebVH DIDs ──────────────────────────────────────────────────────
     (trust_tasks::TASK_VTA_DIDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_GET_0_2, ReadOnly),
     // A preview (no `previewId`) writes only a plan, and a repeat supersedes it
     // — the sweep destroys the first plan's keys. An apply spends its plan, so a
     // repeat cannot create a second identity: it is refused `previewStale`. But
@@ -441,6 +442,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2, ReadOnly),
     // The finding that opened all of this. Production callers use
     // `WebvhPathMode::AutoAssign`, so a retried create is assigned a *different*
     // path: the first DID stays published in the log with no local reference.
