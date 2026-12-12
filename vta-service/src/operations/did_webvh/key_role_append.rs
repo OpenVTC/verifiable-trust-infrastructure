@@ -711,6 +711,42 @@ async fn sign_entry(
     })
 }
 
+/// Whether a signed raise is the change `plan` previewed (VTI-KEY-180): its
+/// document is the previewed document, it commits exactly the plan's
+/// successor, and its update keys are what the raise intends — the revealed
+/// committed key under pre-rotation, none restated without it.
+pub(crate) fn raise_matches_preview(
+    plan: &Plan,
+    head: &IdentityHead,
+    entry: &PreparedEntry,
+) -> Result<(), String> {
+    let signed: Value = serde_json::from_str(&entry.log_entry)
+        .map_err(|e| format!("the entry cannot be read: {e}"))?;
+    let previewed = plan
+        .preview
+        .get("document")
+        .ok_or("the plan holds no previewed document")?;
+    if signed.get("state") != Some(previewed) {
+        return Err("its document is not the previewed document".into());
+    }
+    let successor = successor_of(plan).map_err(|e| e.to_string())?;
+    let commitment = commitment_of(&successor.public_key_multibase).map_err(|e| e.to_string())?;
+    let params = signed.get("parameters").cloned().unwrap_or(Value::Null);
+    if params.get("nextKeyHashes") != Some(&serde_json::json!([commitment])) {
+        return Err("it does not commit exactly the plan's successor".into());
+    }
+    let update_keys = params.get("updateKeys");
+    let intended = if head.next_key_hashes.is_empty() {
+        update_keys.is_none() || update_keys == Some(&Value::Null)
+    } else {
+        update_keys == Some(&serde_json::json!([entry.revealed_multibase]))
+    };
+    if !intended {
+        return Err("its updateKeys are not the ones the raise intends".into());
+    }
+    Ok(())
+}
+
 pub(super) fn with_newline(log: &str) -> String {
     let mut s = log.trim_end().to_string();
     s.push('\n');
@@ -870,6 +906,42 @@ pub async fn apply(
                     return Err(e.into());
                 }
             };
+            // A raise publishes exactly the change its approver saw, or
+            // nothing (VTI-KEY-180): checked against the plan before the
+            // entry is held, so a mismatch never reaches the host.
+            if matches!(authority, EntryAuthority::RaiseFromLevelOne)
+                && let Err(why) = raise_matches_preview(&plan, &head, &entry)
+            {
+                tracing::error!(
+                    security_alert = true,
+                    did = %entry.did,
+                    preview_id = %plan.preview_id,
+                    reason = %why,
+                    channel,
+                    "a signed raise does not match its preview; not held, not published"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    deps.audit,
+                    "did.upgrade",
+                    &auth.did,
+                    Some(&entry.did),
+                    "denied",
+                    Some(channel),
+                    Some(&head.record.context_id),
+                    Some(&format!(
+                        "code=previewMismatch previewId={} base={}: {why}",
+                        plan.preview_id, entry.base_version_id
+                    )),
+                )
+                .await;
+                plans.release(claimed).await?;
+                return Err(AppError::Internal(format!(
+                    "the signed raise of {} does not match its preview ({why}); nothing was \
+                     published",
+                    entry.did
+                ))
+                .into());
+            }
             let value = serde_json::to_value(&entry).map_err(AppError::from)?;
             // Held before it is published (R2.1). If it cannot be held,
             // nothing was published and the plan is left claimed as it is:

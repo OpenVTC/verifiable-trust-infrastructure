@@ -1144,3 +1144,260 @@ async fn keep_is_refused_when_the_single_key_stays_the_update_key() {
     assert!(message.contains("retire"), "{message}");
     assert!(message.contains("vta/webvh/dids/rotate-keys"), "{message}");
 }
+
+// ---- Single-key create makes no key-role identity (#3238 re-review) ----
+
+/// A single-key create, as `caller`, with `edit` applied to the parameters
+/// `H::level_one` uses.
+async fn single_key_create(
+    h: &H,
+    caller: &Caller,
+    edit: impl FnOnce(&mut crate::operations::did_webvh::CreateDidWebvhParams),
+) -> Result<
+    vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody,
+    crate::error::AppError,
+> {
+    use crate::operations::did_webvh::{
+        CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
+    };
+    let config = h.state.config.read().await;
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = CreateDidWebvhDeps::from_app_state(&h.state, &config, resolver);
+    let mut params = CreateDidWebvhParams {
+        context_id: CONTEXT.into(),
+        server_id: None,
+        url: Some("https://legacy.example/".into()),
+        path_mode: Default::default(),
+        domain: None,
+        label: Some("single".into()),
+        portable: false,
+        add_mediator_service: false,
+        add_tsp_service: Some(false),
+        additional_services: None,
+        pre_rotation_count: 0,
+        did_document: None,
+        did_log: None,
+        set_primary: false,
+        pre_derived: None,
+        signing_key_id: None,
+        ka_key_id: None,
+        template: None,
+        template_context: None,
+        template_vars: std::collections::HashMap::new(),
+        is_vta_identity: false,
+        did_method: None,
+        scid_also_known_as: Some(false),
+    };
+    edit(&mut params);
+    create_did_webvh(&deps, &caller.auth, params, "test").await
+}
+
+fn refused_as_key_role(r: Result<impl std::fmt::Debug, crate::error::AppError>, what: &str) {
+    match r {
+        Err(crate::error::AppError::Validation(m)) if m.contains("vta/dids/create") => {}
+        other => panic!("{what}: not refused as a key-role document: {other:?}"),
+    }
+}
+
+/// A context admin with `KeyMint` cannot publish, through the single-key
+/// create, a document that declares `keyRoles` or a key assurance level
+/// above 1 — supplied as `didDocument`, rendered from a stored context
+/// template, or carried in a pre-signed `didLog`. Each is refused, audited;
+/// a key-role identity comes only from `vta/dids/create` (VTI-KEY-195,
+/// VTI-KEY-197).
+#[tokio::test]
+async fn single_key_create_refuses_a_key_role_document_from_every_entry() {
+    let h = H::new().await;
+    let admin = Caller::context_admin();
+
+    // didDocument: both shapes.
+    for (what, doc) in [
+        (
+            "didDocument keyAssurance",
+            json!({ "id": "{DID}", "keyAssurance": { "level": 2 } }),
+        ),
+        (
+            "didDocument keyRoles",
+            json!({ "id": "{DID}", "keyRoles": { "operational": ["{DID}#key-0"] } }),
+        ),
+    ] {
+        refused_as_key_role(
+            single_key_create(&h, &admin, |p| p.did_document = Some(doc)).await,
+            what,
+        );
+    }
+
+    // A stored context template whose document declares key roles — stored
+    // before upload refused it — is refused before its keys are minted.
+    let mut tpl = vta_sdk::did_templates::load_embedded("vta-admin").unwrap();
+    tpl.name = "declares-roles".into();
+    tpl.document["keyAssurance"] = json!({ "level": 2 });
+    crate::did_templates::store_context_template(
+        &h.state.did_templates_ks,
+        CONTEXT,
+        &vta_sdk::did_templates::DidTemplateRecord {
+            template: tpl,
+            scope: vta_sdk::did_templates::Scope::Context {
+                context_id: CONTEXT.into(),
+            },
+            created_at: 0,
+            updated_at: 0,
+            created_by: "test".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let keys_before = h.state.keys_ks.prefix_keys("key:").await.unwrap().len();
+    refused_as_key_role(
+        single_key_create(&h, &admin, |p| {
+            p.template = Some("declares-roles".into());
+            p.template_context = Some(CONTEXT.into());
+        })
+        .await,
+        "template",
+    );
+    assert_eq!(
+        h.state.keys_ks.prefix_keys("key:").await.unwrap().len(),
+        keys_before,
+        "nothing minted for a refused template"
+    );
+
+    // didLog: the genesis of a level-2 identity, imported as a pre-signed log.
+    let level_two = h.level_two(&Caller::super_admin()).await;
+    let genesis = read_head(&h.state.webvh_ks, &level_two)
+        .await
+        .unwrap()
+        .unwrap()
+        .log
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    refused_as_key_role(
+        single_key_create(&h, &admin, |p| p.did_log = Some(genesis)).await,
+        "didLog",
+    );
+
+    let audit = h.audit_text().await;
+    for source in ["didDocument", "template", "didLog"] {
+        assert!(
+            audit.contains(&format!(
+                "code=keyRoleIdentity path=single-key source={source}"
+            )),
+            "{source}: {audit}"
+        );
+    }
+}
+
+/// Upload refuses a single-key template whose document declares `keyRoles`
+/// or `keyAssurance`, for a context admin as for anyone: the validator runs
+/// on every upload path.
+#[tokio::test]
+async fn a_single_key_template_declaring_key_roles_is_refused_at_upload() {
+    let h = H::new().await;
+    let admin = Caller::context_admin();
+    for (member, value) in [
+        ("keyAssurance", json!({ "level": 2 })),
+        ("keyRoles", json!({ "operational": ["{DID}#key-0"] })),
+    ] {
+        let mut tpl = vta_sdk::did_templates::load_embedded("vta-admin").unwrap();
+        tpl.name = format!("with-{}", member.to_lowercase());
+        tpl.document[member] = value;
+        let err = crate::operations::did_templates::create_context(
+            &h.state.did_templates_ks,
+            &h.state.contexts_ks,
+            &h.state.audit_sink,
+            &admin.auth,
+            CONTEXT,
+            tpl,
+            "test",
+        )
+        .await
+        .expect_err(member);
+        assert!(
+            matches!(&err, crate::error::AppError::Validation(m) if m.contains(member)),
+            "{member}: {err}"
+        );
+    }
+}
+
+/// A raise publishes exactly what its approver saw (VTI-KEY-180): before a
+/// signed raise is held in its plan, its document must be the previewed
+/// document, its `nextKeyHashes` exactly the plan's successor, and its
+/// `updateKeys` the revealed committed key (under pre-rotation). Any other
+/// entry is refused.
+#[tokio::test]
+async fn a_raise_must_match_its_preview() {
+    use crate::operations::did_webvh::key_role_append::{
+        PreparedEntry, commitment_of, raise_matches_preview, successor_of,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let b = h
+        .call(
+            &sa,
+            UPGRADE,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plan = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
+        .get(&preview_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let head = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    let revealed = level_one_key(&h, &did).await;
+    let commitment = commitment_of(&successor_of(&plan).unwrap().public_key_multibase).unwrap();
+    let entry = |state: Value, next: Value, update: Value| PreparedEntry {
+        did: did.clone(),
+        base_version_id: head.version_id.clone(),
+        version_id: "2-x".into(),
+        log_entry: json!({
+            "state": state,
+            "parameters": { "nextKeyHashes": next, "updateKeys": update },
+        })
+        .to_string(),
+        revealed_multibase: revealed.clone(),
+        successor_commitment: commitment.clone(),
+    };
+    let document = plan.preview["document"].clone();
+    raise_matches_preview(
+        &plan,
+        &head,
+        &entry(document.clone(), json!([commitment]), json!([revealed])),
+    )
+    .expect("the previewed change");
+
+    let mut other = document.clone();
+    other["alsoKnownAs"] = json!(["https://elsewhere.example/"]);
+    let cases = [
+        (
+            "another document",
+            entry(other, json!([commitment]), json!([revealed])),
+        ),
+        (
+            "another commitment",
+            entry(document.clone(), json!(["QmOther"]), json!([revealed])),
+        ),
+        (
+            "two commitments",
+            entry(
+                document.clone(),
+                json!([commitment, "QmOther"]),
+                json!([revealed]),
+            ),
+        ),
+        (
+            "another update key",
+            entry(document.clone(), json!([commitment]), json!(["z6MkOther"])),
+        ),
+    ];
+    for (what, e) in cases {
+        assert!(raise_matches_preview(&plan, &head, &e).is_err(), "{what}");
+    }
+}
