@@ -118,6 +118,8 @@ mod dids_keys_add;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
 mod dids_update;
+#[cfg(feature = "webvh")]
+mod dids_upgrade;
 mod discovery;
 #[cfg(test)]
 mod error_code_census;
@@ -4241,6 +4243,15 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    // An identity's key assurance level raised (key-roles plan, step 8c-iii):
+    // one did:webvh log entry that replaces its keys and moves its update
+    // authority. Super-admin only; held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1 => dids_upgrade::handle_upgrade
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2 => dids_upgrade::handle_upgrade
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get

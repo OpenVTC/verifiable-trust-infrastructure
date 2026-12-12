@@ -162,6 +162,35 @@ pub async fn find_handle_by_hash(
     Ok(None)
 }
 
+/// Move every active handle of `scid` naming `public_key` to the
+/// `superseded:` prefix, whatever version installed it. Used once a
+/// single-key identity is raised to a key-role identity
+/// (`vta/dids/upgrade`): its level-1 update key must stay reachable by no live
+/// handle. Idempotent.
+pub async fn supersede_handles_of_key(
+    keys_ks: &KeyspaceHandle,
+    scid: &str,
+    public_key: &str,
+) -> Result<(), AppError> {
+    let prefix = format!("{ACTIVE_PREFIX}{scid}:");
+    for raw in keys_ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+        let Ok(key) = std::str::from_utf8(&raw).map(str::to_string) else {
+            continue;
+        };
+        let Some(handle) = keys_ks.get::<WebvhKeyHandle>(raw.clone()).await? else {
+            continue;
+        };
+        if handle.public_key != public_key {
+            continue;
+        }
+        keys_ks
+            .insert(supersede_key_for(&key).into_bytes(), &handle)
+            .await?;
+        keys_ks.remove(raw).await?;
+    }
+    Ok(())
+}
+
 /// Move every handle for `(scid, version_id)` from the active prefix
 /// to the `superseded:` prefix. Idempotent — re-running on an
 /// already-superseded version is a no-op.

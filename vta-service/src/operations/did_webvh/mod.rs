@@ -15,6 +15,7 @@ pub mod key_roles;
 pub mod key_roles_add;
 pub mod key_roles_list;
 pub mod key_roles_update;
+pub mod key_roles_upgrade;
 mod lifecycle;
 pub(crate) mod log_authority;
 pub(crate) mod presentation;

@@ -7219,6 +7219,135 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/upgrade/1.1 and 1.2: a raise from level 1 (step 8c-iii) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_upgrade` builds them; the
+    // `trust_tasks::dids_upgrade` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:legacy.example";
+        let request = json!({
+            "did": DID,
+            "toLevel": 2,
+            "previousKeys": "retire",
+            "expectedVersionId": "1-QmEntry",
+            "reason": "split the single key into roles",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": true,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "fromLevel": 1,
+            "assuranceLevel": 2,
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "retireKey",
+                        "role": "operational",
+                        "verificationMethod": format!("{DID}#key-0"),
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkSingle",
+                    },
+                    {
+                        "op": "addKey",
+                        "role": "attestation",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkSeal",
+                        "verificationMethod": format!("{DID}#z6MkSeal"),
+                        "relationships": ["assertionMethod"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkLevelOne",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                    {
+                        "op": "declareAssuranceLevel",
+                        "role": "update",
+                        "assuranceLevel": 2,
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["roleKeysInBackups", "noWitnesses", "singleKeyRole"],
+            },
+            "keys": [
+                {
+                    "role": "attestation",
+                    "keyType": "ed25519",
+                    "state": "pending",
+                    "publicKeyMultibase": "z6MkSeal",
+                    "verificationMethod": format!("{DID}#z6MkSeal"),
+                    "relationships": ["assertionMethod"],
+                    "custody": custody.clone(),
+                },
+                {
+                    "role": "update",
+                    "keyType": "ed25519",
+                    "state": "committed",
+                    "commitment": "QmSuccessorHash",
+                    "updateKeyClass": "routine",
+                    "custody": custody,
+                },
+            ],
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "fromLevel": 1,
+            "assuranceLevel": 2,
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkSeal",
+                "verificationMethod": format!("{DID}#z6MkSeal"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "2-QmEntry",
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_1,
+            checked!(
+                specs::vta::dids::upgrade::v1_1::Payload,
+                specs::vta::dids::upgrade::v1_1::Response,
+                request.clone(),
+                preview
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_2,
+            checked!(
+                specs::vta::dids::upgrade::v1_2::Payload,
+                specs::vta::dids::upgrade::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────
     #[cfg(all(feature = "webvh", feature = "didcomm"))]
     {

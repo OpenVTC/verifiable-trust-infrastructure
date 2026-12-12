@@ -1,0 +1,137 @@
+//! `vta/dids/upgrade/1.1` and `1.2` — raise a single-key identity to a
+//! key-role identity at level 2 under the did:webvh profile (key-roles plan,
+//! step 8c-iii). The operation is `operations::did_webvh::key_roles_upgrade`,
+//! over the shared log append (`operations::did_webvh::key_role_append`); this
+//! module is its wire: the dry run's `#response`, the two holds of *A step-up
+//! hold is a next step* ([`super::dids_step_up`]), the applied `#response`, and
+//! the family's codes.
+//!
+//! Both versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! `KeyType` adds `mldsa87`; 1.1, whose schema cannot name it, refuses a
+//! layout naming one as a malformed request.
+
+use serde_json::Value;
+use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
+
+use super::dids_step_up::{hold_for_step_up, hold_with_preview};
+use super::helpers::{app_error_to_reject, reject_with, reject_with_code, success_response};
+use super::{AppState, TrustTaskOutcome};
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::operations::did_webvh::key_role_append::AppendDeps;
+use crate::operations::did_webvh::key_roles_upgrade::{
+    KeyRoleUpgrade, KeyRoleUpgradeError, upgrade_identity,
+};
+use crate::operations::dids::DidStores;
+
+fn is_1_2(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+}
+
+/// Read `doc`'s payload against its version's generated type.
+fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
+    if is_1_2(doc) {
+        return super::helpers::parse_payload::<vti_specs::vta::dids::upgrade::v1_2::Payload>(doc)
+            .map(|_| ());
+    }
+    // 1.1's `KeyType` has no `mldsa87`: its schema refuses a layout naming
+    // one as a malformed request, before anything is read.
+    #[allow(deprecated)]
+    super::helpers::parse_payload::<vti_specs::vta::dids::upgrade::v1_1::Payload>(doc).map(|_| ())
+}
+
+/// `response` through `doc`'s version's generated response type, which checks
+/// it against the schema on the way out.
+fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
+    let checked = if is_1_2(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_2::Response>(response)
+            .and_then(serde_json::to_value)
+    } else {
+        #[allow(deprecated)]
+        serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_1::Response>(response)
+            .and_then(serde_json::to_value)
+    };
+    checked.map_err(|e| {
+        reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("{} response does not match its schema: {e}", doc.type_uri),
+            },
+        )
+    })
+}
+
+/// `vta/dids/upgrade/1.1` and `1.2`.
+pub(super) async fn handle_upgrade(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(r) = check_payload(&doc) {
+        return r;
+    }
+    let config = state.config.read().await;
+    let Some(did_resolver) = state.did_resolver.as_ref() else {
+        return app_error_to_reject(
+            &doc,
+            AppError::Internal("DID resolver not available".into()),
+        );
+    };
+    let deps = AppendDeps::from_app_state(state, &config, did_resolver);
+    let type_uri = doc.type_uri.to_string();
+    let outcome = upgrade_identity(
+        &deps,
+        DidStores::from_state(state),
+        auth,
+        &type_uri,
+        doc.issued_at,
+        &doc.payload,
+    )
+    .await;
+    drop(config);
+    match outcome {
+        Ok(KeyRoleUpgrade::Previewed { response, held }) => match conform(&doc, response) {
+            Ok(r) if held => hold_with_preview(&doc, r),
+            Ok(r) => success_response(&doc, r),
+            Err(r) => r,
+        },
+        Ok(KeyRoleUpgrade::AwaitingStepUp(plan)) => {
+            let did = doc.payload["did"].as_str().unwrap_or("the identity");
+            let reason = format!(
+                "Raise {did} to key assurance level 2: new keys for every role, the single key \
+                 settled as asked, and the update authority moved to a level-2 key, from the \
+                 version published after {}. A level is never lowered",
+                plan.base_version_id.as_deref().unwrap_or("?")
+            );
+            hold_for_step_up(state, &doc, &plan, &reason).await
+        }
+        Ok(KeyRoleUpgrade::Applied(response)) => match conform(&doc, response) {
+            Ok(r) => success_response(&doc, r),
+            Err(r) => r,
+        },
+        Err(KeyRoleUpgradeError::Refused {
+            code,
+            message,
+            details,
+        }) => {
+            let (slug, local) = code.split_once(':').unwrap_or((code, ""));
+            reject_with_code(
+                &doc,
+                TrustTaskCode::Extended {
+                    slug: slug.to_string(),
+                    local: local.to_string(),
+                },
+                message,
+                details,
+            )
+        }
+        Err(KeyRoleUpgradeError::Denied(reason)) => {
+            reject_with(&doc, RejectReason::PermissionDenied { reason })
+        }
+        Err(KeyRoleUpgradeError::App(e)) => app_error_to_reject(&doc, e),
+    }
+}
+
+#[cfg(test)]
+#[path = "dids_upgrade_tests.rs"]
+mod tests;

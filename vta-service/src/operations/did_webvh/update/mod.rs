@@ -32,7 +32,7 @@
 //!   under a `RecordSnapshot` CAS guard).
 
 mod errors;
-mod keys;
+pub(in crate::operations::did_webvh) mod keys;
 mod legacy;
 mod options;
 mod orchestrator;

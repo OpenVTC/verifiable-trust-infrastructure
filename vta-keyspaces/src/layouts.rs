@@ -1477,6 +1477,13 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"quarantine:",
             segments: &[Segment::hidden_rest()],
         },
+        // `raised:<did>\0<public key>`: a level-1 update key admitted, once,
+        // to sign its identity's raise (`vta/dids/upgrade`).
+        Family {
+            name: "raised",
+            head: b"raised:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

@@ -162,6 +162,37 @@ pub async fn binding(
 /// A custodian record this build cannot read is skipped here rather than
 /// read as restrictive: a listing states what it can attribute, and an
 /// unreadable row names no identity.
+/// The custodian record of the key whose `publicKeyMultibase` is
+/// `public_key`, with that key's record, if any key holding it is bound to a
+/// role of any identity. For a door admitting only a key bound to none
+/// (`key_custody::require_raise_key_use`), which knows the key by its public
+/// half, not a record id.
+pub async fn binding_for_public_key(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<Option<(RoleBinding, KeyRecord)>, AppError> {
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        // Unreadable: bound to something this build cannot name, which is
+        // not "unbound" — fail closed (VTI-KEY-074).
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            return Err(AppError::Internal(
+                "a custodian record cannot be read; no unbound key is admitted while it stands"
+                    .into(),
+            ));
+        };
+        let Some(record) = keys_ks
+            .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+            .await?
+        else {
+            continue;
+        };
+        if record.public_key == public_key {
+            return Ok(Some((b, record)));
+        }
+    }
+    Ok(None)
+}
+
 pub async fn bindings_for(
     keys_ks: &KeyspaceHandle,
     did: &str,

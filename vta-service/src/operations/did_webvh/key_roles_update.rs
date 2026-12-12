@@ -515,6 +515,7 @@ async fn apply(
         request_digest: &digest,
         head_version_id: &head.version_id,
         step_up: requires_bound_step_up(KeyChange::Update, level),
+        authority: key_role_append::EntryAuthority::RoleKey,
     };
     // The plan binds this request, whose document is the change.
     let change = request.change.clone();

@@ -61,6 +61,18 @@ pub enum KeyUse<'a> {
         /// The identity the artefact is issued as.
         did: &'a str,
     },
+    /// The one entry that raises `did` from key assurance level 1 to level 2
+    /// (`vta/dids/upgrade`, CONVENTIONS §3.5), signed by the level-1 head's
+    /// own update key — a key no role holds. **No role serves it**: every
+    /// bound key is refused it here, and `vta-service`'s general gates
+    /// (`key_custody::require_key_use`, `require_bound_key_use`) refuse it to
+    /// an unbound key too. Only `key_custody::require_raise_key_use` admits a
+    /// key to it — unbound, the head at level 1, the head's own authority,
+    /// once — and only the raise's signing door calls that.
+    RaiseEntry {
+        /// The identity being raised.
+        did: &'a str,
+    },
 }
 
 impl fmt::Display for KeyUse<'_> {
@@ -71,6 +83,9 @@ impl fmt::Display for KeyUse<'_> {
             Self::IdentityMessaging { did } => write!(f, "{did}'s own messaging"),
             Self::AttestationArtefact { did } => {
                 write!(f, "an attestation artefact of {did}")
+            }
+            Self::RaiseEntry { did } => {
+                write!(f, "the entry raising {did} from key assurance level 1")
             }
         }
     }
@@ -139,6 +154,9 @@ pub fn check_use(binding: &RoleBinding, requested: KeyUse<'_>) -> Result<(), Key
         (IdentityKeyRole::Attestation, KeyUse::AttestationArtefact { did }) => own(did),
         (IdentityKeyRole::Update, KeyUse::HistoryEntry { did }) => own(did),
         (IdentityKeyRole::Operational, KeyUse::GeneralSigning) => Ok(()),
+        // A raise is signed by the level-1 key, which no role holds: no bound
+        // key serves it, its own identity's `update` key included.
+        (_, KeyUse::RaiseEntry { .. }) => Err(wrong_role()),
         (
             IdentityKeyRole::Operational | IdentityKeyRole::Messaging,
             KeyUse::IdentityMessaging { did },

@@ -266,7 +266,7 @@ self-key signer.
 **Not yet:** `vta/dids/upgrade/1.1` (a raise needs the webvh update path, whose
 new update key is constrained to the committed `nextKeyHashes`), and the use
 gates on bound keys above, built separately; this step must not merge before
-them.
+them. (The raise was built in step 8c-iii, below.)
 
 **Step 8, split.** Its tasks are not one change. `keys/list` reads; `update`,
 `keys/add` and `upgrade` each append a key-role log entry — under did:webvh
@@ -528,6 +528,102 @@ plan carries and is the only entry either will publish.
   built on whichever head it settles to, which the reconciler bounds in time,
   and the operator escape ends when the host does not take it, without
   stranding the identity if it does after all.
+
+**Step 8c-iii, as built (`upgrade`: a raise from level 1 to level 2).**
+`vta/dids/upgrade/1.1` and `1.2` are served by one handler
+(`trust_tasks::dids_upgrade`) over `operations::did_webvh::key_roles_upgrade`.
+A 1.1 layout cannot name `mldsa87`: its schema refuses one as a malformed
+request.
+- **Who and what.** The caller must be a super-admin (CONVENTIONS §7). An
+  identity not held here is `notFound` before anything else. The identity must
+  be held under a method with a key-role profile (`methodNotEligible`, served
+  under did:webvh only) and be a single-key identity, raised to level 2. Other
+  requests are refused:
+  - a level 3 target is `unsupportedKeyType`: this VTA has no role-key KEK, so
+    nothing at level 3 can be minted;
+  - a target not above the identity's level is `assuranceLevelMismatch`;
+  - a recovery commitment at level 2 is `assuranceLevelMismatch`;
+  - `methodParameters` are `methodParameterUnsupported`;
+  - a layout naming `update` or `authenticator`, or omitting `operational` or
+    `messaging`, is `notApplicableToRole`;
+  - an algorithm the role does not take is `unsupportedKeyType`, never
+    substituted;
+  - a stale `expectedVersionId` is `versionConflict`;
+  - a `compromisedSince` after the request is
+    `vta/dids/upgrade:compromiseTimeInFuture`.
+  Every refusal is audited as `did.upgrade`, with `security_alert` on a denial.
+- **The change.**
+  - Every role in the layout is minted fresh at preview time as a pending key
+    of the plan, with a routine Ed25519 successor that the entry commits.
+  - `previousKeys` settles every method of the level-1 document:
+    - `retire` removes it;
+    - `revoke` keeps it with `revoked: compromisedSince` (CONVENTIONS §9.1);
+    - `keep` keeps the single `authentication` key as the `operational` key and
+      binds it to the role at activation. The key must be one this VTA derived
+      in the identity's context (else `unsupportedKeyType`), and no other
+      `operational` key of its algorithm is minted.
+  - The preview lists `retireKey`/`revokeKey`, `addKey`, `rotateUpdateKey`,
+    `commitUpdateKey` and `declareAssuranceLevel` (VTI-KEY-180). Its warnings
+    are `roleKeysInBackups`, `noWitnesses`, `singleKeyRole`, `selfPublish` and,
+    on revoke, `attestationReissuanceRequired`.
+  - The apply is held for a step-up bound to the preview (`KeyChange::Upgrade`)
+    and goes through the shared append (`key_role_append::claim_and_append`),
+    with the same crash-safety steps as every key-role entry.
+- **Who signs the raise: `KeyUse::RaiseEntry`.** A level-1 identity's update
+  authority is its single key's. That key is held by a webvh handle, and no
+  role holds it, so `require_bound_key_use` refuses it everywhere. The raise
+  is the one entry it may still sign, through a door of its own rather than a
+  bypass of the gate:
+  - **Asking for it.** The append's caller asks for it by
+    `EntryAuthority::RaiseFromLevelOne`; it is never inferred from the head.
+  - **Finding the key.** `level_one_authority` finds the key by the head's own
+    commitments: `nextKeyHashes` under pre-rotation, otherwise the update keys
+    in force. It resolves the key under the identity's context base.
+  - **Signing.** `operations::keys::sign_raise_entry`, the signing chokepoint,
+    signs through key custody (`derive_record_key` over a transient record,
+    never stored). It refuses a handle whose path derives another key, and
+    records `keys.sign`.
+  - **Admission.** First, the chokepoint calls
+    `key_custody::require_raise_key_use`, which admits the key only if all of
+    these hold:
+    1. it is bound to no role (`role_keys::binding_for_public_key`; an
+       unreadable custodian record refuses);
+    2. the head declares level 1;
+    3. it is the head's own authority;
+    4. it has never been admitted before. This is a compare-and-set marker,
+       `raised:<did>\0<public key>` in `dids_plans`, written before the key is
+       derived.
+  - **No other door.** `check_use` refuses `RaiseEntry` to every role, and
+    `require_key_use` / `require_bound_key_use` refuse it to every key, so no
+    door but this one admits it.
+  - **Audit.** Every refusal is audited as `key.role_use_refused` and logged
+    with `security_alert`. The admission is audited as `key.raise_use` and also
+    logged with `security_alert`.
+  - **After the entry.** Once it is committed, every active handle of that key
+    is superseded, whichever version installed it
+    (`webvh_keys::supersede_handles_of_key`). The head is now level 2, so the
+    key passes no gate again.
+  - **Without pre-rotation.** The raise is the entry that switches pre-rotation
+    on: it commits the successor and restates no update keys.
+- **A crash between the admission and the held entry.** The marker is written
+  before the signature. A process that dies after the marker and before
+  `set_prepared` leaves a key that will not be admitted again, and a plan that
+  cannot sign. Recovery is a level-1 rotation (`vta/webvh/dids/rotate-keys`),
+  which moves the authority to a fresh key, followed by a new raise. The marker
+  is per key, so the new key is admitted. This trades a recoverable stall for
+  the guarantee that the key signs once.
+- **Divergence candidates, not yet in Appendix F:**
+  - `followUp` (`statusListsToResign`, `artefactsToReissue`) is not reported:
+    the signing record cannot count the status lists and artefacts the retired
+    key signed.
+  - `retire` is applied without an overlap period: the level-1 key leaves the
+    document in the raising entry.
+- **Known limitation.** The level-1 update path (`update::run_update`,
+  `rotate-keys`) does not consult key-role plans. A level-1 change made while a
+  raise is held for publish forks the log at the base; the raise's apply
+  is then refused at its base check. That path's deps carry no
+  `dids_plans` handle. Teaching it to refuse while a raise is in flight is a
+  follow-up.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
