@@ -46,9 +46,12 @@ use vti_specs::vtc::storage::configs::{
     create::v0_3 as create, get::v0_2 as get, list::v0_2 as list, probe::v0_1 as probe,
     retire::v0_3 as retire, update::v0_3 as update,
 };
-// 0.2 is 0.1 plus `kemKey` in the answer; both are served (`recipient_v0_1`).
+// 0.2 is 0.1 plus `kemKey` in the answer; 0.3 is 0.2 with `verificationMethod`
+// bounded at 8,192 characters rather than 1,200 (trust-tasks-tf #1541). All
+// three are served (`recipient_v0_1`, `recipient_v0_2`).
 use vti_specs::vtc::storage::credentials::recipient::v0_1 as recipient_v0_1;
-use vti_specs::vtc::storage::credentials::recipient::v0_2 as recipient;
+use vti_specs::vtc::storage::credentials::recipient::v0_2 as recipient_v0_2;
+use vti_specs::vtc::storage::credentials::recipient::v0_3 as recipient;
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
 use super::helpers::{
@@ -81,8 +84,14 @@ pub(crate) const CREDENTIALS_SET_TYPE: &str = <set::Payload as Payload>::TYPE_UR
 #[cfg(test)]
 #[allow(deprecated)] // 0.1, superseded by 0.2, still served
 pub(crate) const CREDENTIALS_RECIPIENT_TYPE: &str = <recipient_v0_1::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // 0.2, superseded by 0.3, still served
+pub(crate) const CREDENTIALS_RECIPIENT_0_2_TYPE: &str =
+    <recipient_v0_2::Payload as Payload>::TYPE_URI;
 #[cfg(test)]
-pub(crate) const CREDENTIALS_RECIPIENT_0_2_TYPE: &str = <recipient::Payload as Payload>::TYPE_URI;
+pub(crate) const CREDENTIALS_RECIPIENT_0_3_TYPE: &str = <recipient::Payload as Payload>::TYPE_URI;
+/// The longest `verificationMethod` `credentials/recipient` 0.1 and 0.2 can
+/// carry; 0.3 carries up to 8,192 characters.
+const RECIPIENT_METHOD_MAX_THROUGH_0_2: usize = 1_200;
 /// How long `credentials/recipient` waits on its own DID's resolution before
 /// answering from its own record (item 3).
 const OWN_DID_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -106,6 +115,10 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, set::Payload => |state, ctx, doc| handle_credentials_set(state, ctx, doc));
     #[allow(deprecated)] // 0.1, superseded by 0.2, still served
     let routes = on!(routes, recipient_v0_1::Payload => |state, ctx, doc| {
+        handle_credentials_recipient(state, ctx, doc)
+    });
+    #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+    let routes = on!(routes, recipient_v0_2::Payload => |state, ctx, doc| {
         handle_credentials_recipient(state, ctx, doc)
     });
     let routes = on!(routes, recipient::Payload => |state, ctx, doc| {
@@ -764,7 +777,7 @@ fn open_sealed(
         })
 }
 
-/// `vtc/storage/credentials/recipient/0.1` and `0.2`: the key a `credentials/set` block is sealed
+/// `vtc/storage/credentials/recipient/0.1`, `0.2` and `0.3`: the key a `credentials/set` block is sealed
 /// to — the Ed25519 key whose X25519 derivation [`crate::rooms::storage_credentials`]
 /// opens with, as its `did:key`, and the verification method publishing it (item 2).
 /// A client that cannot resolve and verify this community's DID — the console in a
@@ -843,12 +856,35 @@ async fn handle_credentials_recipient(
         "verificationMethod": method,
         "recipientKey": format!("did:key:{}", vta_sdk::did_key::ed25519_multibase_pubkey(&key)),
     });
-    // 0.2: the X-Wing key a producer seals the post-quantum v2 to, derived from
-    // the same signing key, so it is published under the same check (item 3).
-    // 0.1's answer is closed, so it is left out there.
-    if doc.type_uri.to_string() == <recipient::Payload as Payload>::TYPE_URI {
+    // 0.2 and 0.3: the X-Wing key a producer seals the post-quantum v2 to,
+    // derived from the same signing key, so it is published under the same
+    // check (item 3). 0.1's answer is closed, so it is left out there.
+    let asked = doc.type_uri.to_string();
+    if asked == <recipient::Payload as Payload>::TYPE_URI {
         body["kemKey"] = json!(sealed.kem_key().to_wire());
         return respond::<recipient::Response>(&doc, body);
+    }
+    // 0.1 and 0.2 bound `verificationMethod` at 1,200 characters. A method
+    // longer than that is not answered there (an answer outside the version's
+    // own schema) but refused, naming the version that carries it.
+    if method.len() > RECIPIENT_METHOD_MAX_THROUGH_0_2 {
+        return reject_with(
+            &doc,
+            RejectReason::TaskFailed {
+                reason: format!(
+                    "this community's verification method is {} characters, longer than \
+                     {asked} carries; ask {}",
+                    method.len(),
+                    <recipient::Payload as Payload>::TYPE_URI
+                ),
+                details: None,
+            },
+        );
+    }
+    if asked == CREDENTIALS_RECIPIENT_0_2_TYPE {
+        body["kemKey"] = json!(sealed.kem_key().to_wire());
+        #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+        return respond::<recipient_v0_2::Response>(&doc, body);
     }
     #[allow(deprecated)] // 0.1, superseded by 0.2, still served
     respond::<recipient_v0_1::Response>(&doc, body)
@@ -1691,5 +1727,42 @@ mod tests {
     fn a_probe_error_is_truncated() {
         let long = "x ".repeat(5_000);
         assert!(scrub(&long).chars().count() <= PROBE_ERROR_MAX);
+    }
+
+    /// An answer naming a verification method of `len` characters under a
+    /// community DID, checked against `uri`'s pinned response schema.
+    fn answer_with_method_of(uri: &str, len: usize) -> Result<(), String> {
+        let did = "did:webs:vtc.example.com:EAbcAid";
+        let fragment = "D".repeat(len - did.len() - 1);
+        let mut body = json!({
+            "communityDid": did,
+            "verificationMethod": format!("{did}#{fragment}"),
+            "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        });
+        if uri != CREDENTIALS_RECIPIENT_TYPE {
+            body["kemKey"] = json!(
+                vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32])
+                    .1
+                    .to_wire()
+            );
+        }
+        let schema = vti_specs::schema_index::schema_for(&format!("{uri}#response"))
+            .ok_or_else(|| format!("{uri} is not pinned"))?;
+        vta_sdk::schema_cache::check(schema, &body).map_err(|e| e.to_string())
+    }
+
+    /// trust-tasks-tf #1541: 0.3 carries a verification method up to the
+    /// DID URL bound, 8,192 characters; 0.1 and 0.2 stop at 1,200, which is
+    /// the bound the handler refuses past at those versions.
+    #[test]
+    fn the_recipient_method_bounds_are_the_pinned_schemas() {
+        answer_with_method_of(CREDENTIALS_RECIPIENT_0_3_TYPE, 8_192).expect("8,192 at 0.3");
+        answer_with_method_of(CREDENTIALS_RECIPIENT_0_3_TYPE, 8_193).expect_err("8,193 at 0.3");
+        for uri in [CREDENTIALS_RECIPIENT_TYPE, CREDENTIALS_RECIPIENT_0_2_TYPE] {
+            answer_with_method_of(uri, RECIPIENT_METHOD_MAX_THROUGH_0_2)
+                .unwrap_or_else(|e| panic!("1,200 at {uri}: {e}"));
+            answer_with_method_of(uri, RECIPIENT_METHOD_MAX_THROUGH_0_2 + 1)
+                .expect_err("1,201 is past 0.1 and 0.2");
+        }
     }
 }
