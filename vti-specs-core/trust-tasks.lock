@@ -96,7 +96,13 @@ digest = "sha256:782704134b987d5a77e6e5cad2ff1e530e598b88e88e8bc75632bf7b7b1970a
 slug = "auth/authenticate"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/authenticate/0.3"
-digest = "sha256:9c7ed14b7271b786f7e4fcd9296710d5684c79ad868830bba3482c1440a6a667"
+digest = "sha256:98bc93f224f38b7312b664209fab979cc59d7dafa40fd97632e0ad9e57f01da6"
+
+[[task]]
+slug = "auth/authenticate"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/authenticate/0.4"
+digest = "sha256:46c3605a7f0ba0824168c5a523471fae496eeb03cb002b69fe3926aeffef8b37"
 
 [[task]]
 slug = "auth/challenge"
@@ -150,25 +156,37 @@ digest = "sha256:3e44cfcb3d9d65a26a974cfc3b5c3f74e569bcd7453b154932a701ced866eba
 slug = "auth/oob/prove"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.3"
-digest = "sha256:6ae6fe2f93c27639bbc6c71bb44f0cb2589b2c9f9705f31c8e227bade8df6e36"
+digest = "sha256:a6b71e130e6e21f9c0c2f9d55f5529fd018e3ebffdd39be98a7de4a0c9af80c4"
 
 [[task]]
 slug = "auth/oob/prove"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.4"
-digest = "sha256:db946f5d3b7284ca0e8fb9729d97c71d363173f80cdb84ce7a6e65031b720c07"
+digest = "sha256:e0c662bc72b64248ca8c25ad55b021bc3ce2e9fef60b16b7f96954e9384d5002"
+
+[[task]]
+slug = "auth/oob/prove"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.5"
+digest = "sha256:2319d38ddaa0d2a176997132c794f4317a4b73d3f9aa89305fc182b23caa20ca"
 
 [[task]]
 slug = "auth/oob/redeem"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.2"
-digest = "sha256:1fbcde29f5cd8a25727dcc318c6c7ecf7f368e5949e8e071a36ad29bc4d1a38d"
+digest = "sha256:6c4d29e9203e71da3b6f5650c46b157c2c7380ce35bc68f576ab030ff970c050"
 
 [[task]]
 slug = "auth/oob/redeem"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.3"
-digest = "sha256:5da463c94b765b55fc341f629b04364d0ebd6ee1a65c487e1b52a524e82e3945"
+digest = "sha256:684f739210d55bec5e6fcd9290134be25ef06348c05fe520d61a8ababea178a5"
+
+[[task]]
+slug = "auth/oob/redeem"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.4"
+digest = "sha256:fa46ac984ffd56f8526827b03f0707607f97bc7e7bd0fd2b4beace77ea10e6ec"
 
 [[task]]
 slug = "auth/oob/request"
@@ -264,13 +282,19 @@ digest = "sha256:c9f6ec9169dcda56ebb36a5654b382ccd2f4b6115fb352d03303b8900b3fbba
 slug = "auth/refresh"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/refresh/0.2"
-digest = "sha256:c59ee32c9569bae2e6e4069ee79e6bcf984def22587e7b626db8d2ba67eb93d8"
+digest = "sha256:eed9dc0142dcadafe56e256db4532c946a6e3c7f032c97832b619db1f2954340"
 
 [[task]]
 slug = "auth/revoke-session"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.2"
-digest = "sha256:75f81da85bf6160b4d377a28f69afd51e3efed6f1d6f42aaf7574c5ce0f1a677"
+digest = "sha256:7875818a79abf7131188e90bb40864e4dc0d3fc6c0f6b7e7b6d0c70cf097098c"
+
+[[task]]
+slug = "auth/revoke-session"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.3"
+digest = "sha256:2f534a41ca967f0d20d1e1cec6fe0b040a8d86326b4472081ef253350d3053e8"
 
 [[task]]
 slug = "auth/sessions/list"
@@ -282,19 +306,37 @@ digest = "sha256:96f197d5ede1e9dc7776ce316a8b5b53798f0649132a9b50af97944a931bff4
 slug = "auth/signing-key/authorize"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/authorize/0.1"
-digest = "sha256:f89c4eab80f1f2e7127838ddc07e998f767918006d9a001188612b81e8e0e73b"
+digest = "sha256:521c2ab9e0ed8360ee25f92702e03f0c42720f42afa8f08ff6a95b780f63c2de"
+
+[[task]]
+slug = "auth/signing-key/authorize"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/authorize/0.2"
+digest = "sha256:be68ea57d22dcfe85126a8fab4cbefb45f84861ce3d56c21228931b1435317a2"
 
 [[task]]
 slug = "auth/signing-key/enroll"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/enroll/0.2"
-digest = "sha256:a709b53bfedb3a1541a9745b67b6497db38ef1c7c22b33edb0fa5f11994222e7"
+digest = "sha256:228e60420298de05a9d9eb9f26bb9e17fef9c92c7b98ef5284fc19290b01b0a3"
+
+[[task]]
+slug = "auth/signing-key/enroll"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/enroll/0.3"
+digest = "sha256:b8a9c1a285720e558af325c22e9657c1ac17e275faeed947350d0d80adde6bba"
 
 [[task]]
 slug = "auth/signing-key/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/list/0.1"
-digest = "sha256:f5dee6be1fd011611ce259a817935b15fd5ee9195892c80ab5a5c9ce1c4c499b"
+digest = "sha256:6b9ce157f81e938e97a0395cf9471da3df3c47d79bf398a22188bb358fae0dd4"
+
+[[task]]
+slug = "auth/signing-key/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/list/0.2"
+digest = "sha256:8cb145c77a028dda06b1f9429894a75aad2668d983e692ca9d75d631a6bce845"
 
 [[task]]
 slug = "auth/signing-key/revoke"
@@ -324,43 +366,85 @@ digest = "sha256:943b7d993ef1599ded1e939169efaa9d8c212f7f4547f6d61f64dca9cc10eff
 slug = "auth/step-up/approver/attest"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.1"
-digest = "sha256:9ad1dde405b9db723c790a741cb797af997fff412e62f4617bea8919a706ca9e"
+digest = "sha256:a5cab2891b9cdfdcb44cdd7135e5f8ea6f20ed1871bc4f9744ff676cde68ea1b"
+
+[[task]]
+slug = "auth/step-up/approver/attest"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.2"
+digest = "sha256:ec98f6003e788d224b4cb0bab55a74b108f07dc4b5793b13b80c9ab9d65f090a"
 
 [[task]]
 slug = "auth/step-up/approver/enroll"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/enroll/0.1"
-digest = "sha256:adc1bb1291ed58d12accd2595c30bb18ac420bfe3ab6f1b196435ff09139a676"
+digest = "sha256:4976296a94cf0bcffb7affa28b3eef76421eb46e484396487fa1d484710fbbf9"
+
+[[task]]
+slug = "auth/step-up/approver/enroll"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/enroll/0.2"
+digest = "sha256:101a9a38f1bff532f2d0ff8367f71ffb6cfa19c3483bcde36fa2a942737fed25"
 
 [[task]]
 slug = "auth/step-up/approver/invite"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.2"
-digest = "sha256:a02f2de4b39c4852eff58de2cc91dcb3203cd5c958ac9902c5bc578f7d2687d3"
+digest = "sha256:18b7e2410d338d58d4845863f6828475704d268619027783bc1691d026a4d131"
+
+[[task]]
+slug = "auth/step-up/approver/invite"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.3"
+digest = "sha256:f7d369231e0a9292626ea51f8d78ebaaa9cabf2e60d95cba2a8d689ff9505dbd"
 
 [[task]]
 slug = "auth/step-up/approver/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/list/0.1"
-digest = "sha256:eeaa64be3ce9fae4e5f989203b03aaa4729c5236081fe3dec476033b45904d71"
+digest = "sha256:c9b35d7180e43b54f9f550f94a63831c1f9dec76f3cfbb18f0cf856a117a9c84"
+
+[[task]]
+slug = "auth/step-up/approver/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/list/0.2"
+digest = "sha256:a94f7b722de587b70ff825335a519f225e4dae005cc17b92f4f8b53ca3cbf08a"
 
 [[task]]
 slug = "auth/step-up/approver/redeem/finish"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/finish/0.1"
-digest = "sha256:6f7f8b24aa63bf16e73426f2e37bed1b790e5183fe4a67bc11b23208088140e1"
+digest = "sha256:91f947c73b4a12e767e33732c7c52c29d80bfb5cac54d148d7f78eaa726ec52c"
+
+[[task]]
+slug = "auth/step-up/approver/redeem/finish"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/finish/0.2"
+digest = "sha256:7799fbc88360afc682710c0f7dcb52ac0799b4b748032d389e7142ef59327e59"
 
 [[task]]
 slug = "auth/step-up/approver/redeem/start"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/start/0.1"
-digest = "sha256:c2f9484c2a5c8a15861ffb6e3add98cb5679a8788f40fb5a226bebf9f6904ed4"
+digest = "sha256:3fe76385dc37492b54c95c6c398f2d26cd4fb53f3c25294580080e583cbd1cf9"
+
+[[task]]
+slug = "auth/step-up/approver/redeem/start"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/start/0.2"
+digest = "sha256:6e5d7d89b2f09b6dd70f1d8ed59f1b04932806a597c96af5dd883bc54ca640ae"
 
 [[task]]
 slug = "auth/step-up/approver/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/revoke/0.1"
-digest = "sha256:c4b7fb21f40230fbcdae05be6a793c90b3d9cde4847efdf08b96c2ae63a8601f"
+digest = "sha256:11c4c15b946ece5df576deb2978b7c10f1cc6e5a6fac8022d7e3e7a0217bdf0f"
+
+[[task]]
+slug = "auth/step-up/approver/revoke"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/revoke/0.2"
+digest = "sha256:415a135ea54838d04fd23b100dec54f4b41f74231c51fa0407d7857daab96beb"
 
 [[task]]
 slug = "auth/step-up/requests/show"

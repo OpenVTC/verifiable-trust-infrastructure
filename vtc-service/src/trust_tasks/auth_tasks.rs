@@ -65,8 +65,12 @@ use serde_json::Value;
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use vti_common::auth::{AudienceBinding, AuthenticateInput, ChallengeInput, RefreshInput};
 use vti_specs::auth::{
-    authenticate::v0_3 as authenticate_v0_3, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
+    authenticate::v0_4 as authenticate_v0_4, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
 };
+// authenticate/0.3 is superseded by 0.4 and still served, under its own bounds
+// (a `principal` of at most 2,048 characters, a `sessionKey` of 512).
+#[allow(deprecated)]
+use vti_specs::auth::authenticate::v0_3 as authenticate_v0_3;
 
 use super::helpers::{
     TrustTaskOutcome, app_error_to_reject, extended_code, reject_with, reject_with_code,
@@ -78,7 +82,9 @@ use crate::server::AppState;
 #[cfg(test)]
 pub(crate) const CHALLENGE_TYPE: &str = <challenge::Payload as Payload>::TYPE_URI;
 
+#[allow(deprecated)] // 0.3 is superseded by 0.4 and still served.
 pub(crate) const AUTHENTICATE_V0_3_TYPE: &str = <authenticate_v0_3::Payload as Payload>::TYPE_URI;
+pub(crate) const AUTHENTICATE_V0_4_TYPE: &str = <authenticate_v0_4::Payload as Payload>::TYPE_URI;
 pub(crate) const REFRESH_V0_2_TYPE: &str = <refresh::Payload as Payload>::TYPE_URI;
 
 /// Tasks whose response carries a session's access and refresh tokens. The
@@ -87,17 +93,24 @@ pub(crate) const REFRESH_V0_2_TYPE: &str = <refresh::Payload as Payload>::TYPE_U
 /// a `refresh` must run `handle_refresh` (reuse detection, rotation, the audit
 /// row) every time it issues a successor, so neither result may be handed out
 /// again from the record.
-pub(crate) const SECRET_RESPONSES: &[&str] = &[AUTHENTICATE_V0_3_TYPE, REFRESH_V0_2_TYPE];
+pub(crate) const SECRET_RESPONSES: &[&str] = &[
+    AUTHENTICATE_V0_3_TYPE,
+    AUTHENTICATE_V0_4_TYPE,
+    REFRESH_V0_2_TYPE,
+];
 
+// The slug's codes: the same strings at 0.3 and 0.4.
 pub(crate) const AUTHENTICATE_ERR_SESSION_KEY_UNSUPPORTED: &str =
-    authenticate_v0_3::error_codes::SESSION_KEY_UNSUPPORTED.code;
+    authenticate_v0_4::error_codes::SESSION_KEY_UNSUPPORTED.code;
 pub(crate) const AUTHENTICATE_V0_3_ERR_DELEGATION_NOT_RECOGNIZED: &str =
-    authenticate_v0_3::error_codes::DELEGATION_NOT_RECOGNIZED.code;
+    authenticate_v0_4::error_codes::DELEGATION_NOT_RECOGNIZED.code;
 
 /// Register every task this family serves (#2579).
+#[allow(deprecated)] // authenticate/0.3 is registered on purpose.
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, challenge::Payload => |state, _, doc| handle_challenge(state, doc));
-    let routes = on!(routes, authenticate_v0_3::Payload => |state, ctx, doc| handle_authenticate_v0_3(state, ctx, doc));
+    let routes = on!(routes, authenticate_v0_3::Payload => |state, ctx, doc| handle_authenticate(state, ctx, doc));
+    let routes = on!(routes, authenticate_v0_4::Payload => |state, ctx, doc| handle_authenticate(state, ctx, doc));
     on!(routes, refresh::Payload => |state, ctx, doc| handle_refresh_v0_2(state, ctx, doc))
 }
 
@@ -189,7 +202,44 @@ fn resolve_session_key<P>(
     }
 }
 
-async fn handle_authenticate_v0_3(
+/// The members of an `auth/authenticate` payload this service reads, from the
+/// version the document names, each under its own schema: 0.3's `principal`
+/// of at most 2,048 characters and `sessionKey` of 512, 0.4's of 4,096 each
+/// (trust-tasks-tf #1552), so a post-quantum `did:key` principal is read only
+/// at 0.4.
+pub(crate) struct AuthenticateRequest {
+    pub(crate) principal: Option<String>,
+    pub(crate) session_key: Option<String>,
+    pub(crate) session_id: String,
+    pub(crate) challenge: String,
+}
+
+impl AuthenticateRequest {
+    /// Read `doc`'s payload at its own version.
+    pub(crate) fn read(doc: &TrustTask<Value>) -> Result<Self, TrustTaskOutcome> {
+        if doc.type_uri.to_string() == AUTHENTICATE_V0_4_TYPE {
+            let p: authenticate_v0_4::Payload = parse_spec_payload(doc)?;
+            return Ok(Self {
+                principal: p.principal.map(|d| d.to_string()),
+                session_key: p.session_key.map(|k| k.to_string()),
+                session_id: p.session_id.to_string(),
+                challenge: p.challenge.to_string(),
+            });
+        }
+        #[allow(deprecated)] // 0.3 is read under its own bounds.
+        let p: authenticate_v0_3::Payload = parse_spec_payload(doc)?;
+        #[allow(deprecated)]
+        Ok(Self {
+            principal: p.principal.map(|d| d.to_string()),
+            session_key: p.session_key.map(|k| k.to_string()),
+            session_id: p.session_id.to_string(),
+            challenge: p.challenge.to_string(),
+        })
+    }
+}
+
+/// `auth/authenticate/0.3` and `0.4`, answered alike.
+async fn handle_authenticate(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
@@ -197,7 +247,7 @@ async fn handle_authenticate_v0_3(
     let Some(signer_did) = ctx.verified_signer.clone() else {
         return reject_with(&doc, RejectReason::ProofRequired);
     };
-    let payload: authenticate_v0_3::Payload = match parse_spec_payload(&doc) {
+    let payload = match AuthenticateRequest::read(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
@@ -207,10 +257,10 @@ async fn handle_authenticate_v0_3(
     // than accepting an unverified claim of standing for another VID. See
     // the module doc.
     if let Some(principal) = payload.principal.as_ref()
-        && principal.as_str() != signer_did
+        && *principal != signer_did
     {
         tracing::warn!(
-            principal = %principal.as_str(),
+            principal = %principal,
             delegate = %signer_did,
             "proxied authenticate refused: this build verifies no delegation evidence"
         );
@@ -225,7 +275,7 @@ async fn handle_authenticate_v0_3(
 
     let session_key = match resolve_session_key(
         &doc,
-        payload.session_key.as_ref().map(|k| k.as_str()),
+        payload.session_key.as_deref(),
         AUTHENTICATE_ERR_SESSION_KEY_UNSUPPORTED,
     ) {
         Ok(k) => k,
@@ -238,8 +288,8 @@ async fn handle_authenticate_v0_3(
     let resp = match vti_common::auth::handlers::handle_authenticate(
         &backend,
         AuthenticateInput {
-            session_id: payload.session_id.to_string(),
-            challenge: payload.challenge.to_string(),
+            session_id: payload.session_id,
+            challenge: payload.challenge,
             // Never proxied here (refused above), so the acting party is
             // always the verified signer itself.
             signer_did,

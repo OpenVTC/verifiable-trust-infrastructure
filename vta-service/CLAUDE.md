@@ -310,7 +310,11 @@ When adding a flow, add it here and a line to the root index.
 - **Wire** (`POST /auth/` content-negotiates on the body shape; all paths
   converge on `vti_common::auth::handlers::handle_authenticate`):
   - **DI-signed Trust Task (canonical REST)** — a plain JSON
-    `auth/authenticate/0.3` document whose holder `eddsa-jcs-2022`
+    `auth/authenticate/0.4` document (or `0.3`, still served under its own
+    2,048-character `principal` bound; 0.4 admits 4,096, a post-quantum
+    `did:key` — trust-tasks-tf #1552; each version is parsed by its own
+    generated type, `trust_tasks::auth::AuthenticateRequest`; the SDK sends
+    0.4 and falls back to 0.3 on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
     Data-Integrity proof *is* the authentication. No DIDComm packing /
     mediator needed, so a REST-only VTA (no `atm`) can authenticate. The
     proof's `verificationMethod` DID is the proven signer; `did:key`

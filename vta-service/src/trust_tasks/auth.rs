@@ -35,9 +35,16 @@ use super::helpers::TrustTaskOutcome;
 use serde_json::{Value, json};
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vta_sdk::protocols::auth::epoch_to_rfc3339;
+// authenticate 0.3 and revoke-session 0.2 are superseded by 0.4 and 0.3 and
+// still served: each version is parsed by its own type, so it keeps its own
+// (narrower) DID bounds.
+#[allow(deprecated)]
 use vti_specs::auth::authenticate::v0_3 as authenticate_v3;
+use vti_specs::auth::authenticate::v0_4 as authenticate_v4;
 use vti_specs::auth::refresh::v0_2 as refresh_v2;
-use vti_specs::auth::revoke_session::v0_2 as revoke_session_spec;
+#[allow(deprecated)]
+use vti_specs::auth::revoke_session::v0_2 as revoke_session_v2;
+use vti_specs::auth::revoke_session::v0_3 as revoke_session_v3;
 
 use crate::acl::{check_acl_entry, effective_capabilities};
 use crate::audit::audit;
@@ -56,6 +63,7 @@ use super::helpers::{
 pub(crate) fn owns(type_uri: &str) -> bool {
     type_uri == vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1
         || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3
+        || type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4
         || type_uri == vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2
 }
 
@@ -95,8 +103,10 @@ pub(crate) async fn dispatch_pre_session(state: &AppState, body: &[u8]) -> Trust
         t if t == vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1 => {
             dispatch_challenge(state, doc).await
         }
-        t if t == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3 => {
-            dispatch_authenticate_v3(state, &received, doc).await
+        t if t == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3
+            || t == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4 =>
+        {
+            dispatch_authenticate(state, &received, doc).await
         }
         t if t == vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2 => {
             dispatch_refresh_v2(state, doc).await
@@ -156,16 +166,55 @@ async fn dispatch_challenge(state: &AppState, doc: TrustTask<Value>) -> TrustTas
     )
 }
 
-/// Handler for `spec/auth/authenticate/0.3`. The holder's Data-Integrity
-/// proof IS the authentication; `sessionKey` is not yet honoured. The proxied
-/// (`principal` + `delegationEvidence`) shape is refused, since this VTA
-/// recognizes no delegation-evidence kind; the ordinary case (no `principal`,
-/// or one equal to the document's own signer) is self-authentication. 0.2 is
-/// no longer served.
+/// The members of an `auth/authenticate` payload this VTA reads, from the
+/// version the document names. Each version is parsed by its own generated
+/// type, so each keeps its own bounds: 0.3's `principal` of at most 2,048
+/// characters and `sessionKey` of 512, 0.4's of 4,096 each (trust-tasks-tf
+/// #1552) — a post-quantum `did:key` principal is refused at 0.3 and read at
+/// 0.4.
+struct AuthenticateRequest {
+    principal: Option<String>,
+    session_key: bool,
+    session_id: String,
+    challenge: String,
+}
+
+impl AuthenticateRequest {
+    fn parse(type_uri: &str, payload: &Value) -> Result<Self, String> {
+        if type_uri == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4 {
+            let p: authenticate_v4::Payload =
+                serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+            return Ok(Self {
+                principal: p.principal.map(|d| d.to_string()),
+                session_key: p.session_key.is_some(),
+                session_id: p.session_id.to_string(),
+                challenge: p.challenge.to_string(),
+            });
+        }
+        #[allow(deprecated)] // 0.3 is read under its own bounds.
+        let p: authenticate_v3::Payload =
+            serde_json::from_value(payload.clone()).map_err(|e| e.to_string())?;
+        #[allow(deprecated)]
+        Ok(Self {
+            principal: p.principal.map(|d| d.to_string()),
+            session_key: p.session_key.is_some(),
+            session_id: p.session_id.to_string(),
+            challenge: p.challenge.to_string(),
+        })
+    }
+}
+
+/// Handler for `spec/auth/authenticate/0.3` and `0.4`. The holder's
+/// Data-Integrity proof IS the authentication; `sessionKey` is not yet
+/// honoured. The proxied (`principal` + `delegationEvidence`) shape is
+/// refused, since this VTA recognizes no delegation-evidence kind; the
+/// ordinary case (no `principal`, or one equal to the document's own signer)
+/// is self-authentication. The versions are answered alike and differ only in
+/// their bounds ([`AuthenticateRequest`]). 0.2 is no longer served.
 ///
 /// `received` is the document's JSON as it arrived, of which `doc` is the
 /// parse; the proof is verified over it (VTI-45).
-async fn dispatch_authenticate_v3(
+async fn dispatch_authenticate(
     state: &AppState,
     received: &Value,
     doc: TrustTask<Value>,
@@ -186,7 +235,7 @@ async fn dispatch_authenticate_v3(
             );
         }
     };
-    let payload: authenticate_v3::Payload = match serde_json::from_value(doc.payload.clone()) {
+    let payload = match AuthenticateRequest::parse(&doc.type_uri.to_string(), &doc.payload) {
         Ok(p) => p,
         Err(e) => {
             return reject_with(
@@ -197,19 +246,20 @@ async fn dispatch_authenticate_v3(
             );
         }
     };
-    if payload.session_key.is_some() {
+    // The codes are the slug's: the same strings at 0.3 and 0.4.
+    if payload.session_key {
         return reject_declared(
             &doc,
-            authenticate_v3::error_codes::SESSION_KEY_UNSUPPORTED,
+            authenticate_v4::error_codes::SESSION_KEY_UNSUPPORTED,
             "this VTA does not yet bind a session key from an authenticate document",
         );
     }
-    if let Some(principal) = payload.principal.as_ref().map(|p| p.to_string())
-        && principal != signer_did
+    if let Some(principal) = payload.principal.as_ref()
+        && *principal != signer_did
     {
         return reject_declared(
             &doc,
-            authenticate_v3::error_codes::DELEGATION_NOT_RECOGNIZED,
+            authenticate_v4::error_codes::DELEGATION_NOT_RECOGNIZED,
             "this VTA recognizes no delegationEvidence kind; authenticate as the principal \
              directly",
         );
@@ -218,8 +268,8 @@ async fn dispatch_authenticate_v3(
         state,
         &doc,
         signer_did,
-        payload.session_id.to_string(),
-        payload.challenge.to_string(),
+        payload.session_id,
+        payload.challenge,
     )
     .await
 }
@@ -343,9 +393,23 @@ enum RevokeTarget {
 /// `Err` is the `malformedRequest` reason: a payload the schema refuses, two
 /// forms or none, or `all: false`, which 0.2 keeps schema-valid only because
 /// 0.1 admitted it and which targets nothing.
-fn revoke_target(payload: &Value, caller: &str) -> Result<(RevokeTarget, Option<String>), String> {
-    vta_sdk::schema_cache::check_payload::<revoke_session_spec::Payload>(payload)
-        .map_err(|e| format!("revoke-session payload: {e}"))?;
+///
+/// Each version is checked against its own schema: a `subject` of up to 2,048
+/// characters at 0.2, of up to 4,096 at 0.3 (trust-tasks-tf #1552), so the
+/// sessions of a subject whose DID is a post-quantum `did:key` are reached
+/// only at 0.3.
+fn revoke_target(
+    type_uri: &str,
+    payload: &Value,
+    caller: &str,
+) -> Result<(RevokeTarget, Option<String>), String> {
+    if type_uri == vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 {
+        vta_sdk::schema_cache::check_payload::<revoke_session_v3::Payload>(payload)
+    } else {
+        #[allow(deprecated)] // 0.2 is checked against its own schema.
+        vta_sdk::schema_cache::check_payload::<revoke_session_v2::Payload>(payload)
+    }
+    .map_err(|e| format!("revoke-session payload: {e}"))?;
     let obj = payload
         .as_object()
         .ok_or_else(|| "revoke-session payload must be an object".to_string())?;
@@ -416,20 +480,28 @@ fn revoke_target(payload: &Value, caller: &str) -> Result<(RevokeTarget, Option<
 /// caller's to read.
 ///
 /// 0.1 is not served: every 0.1 payload is a valid 0.2 payload, and 0.1 had no
-/// way to name another subject.
+/// way to name another subject. 0.2 and 0.3 are both served and answered
+/// alike; 0.3 only admits a longer `subject`.
 pub(super) async fn handle_revoke_session(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let (target, reason) = match revoke_target(&doc.payload, &auth.did) {
+    let type_uri = doc.type_uri.to_string();
+    let (target, reason) = match revoke_target(&type_uri, &doc.payload, &auth.did) {
         Ok(t) => t,
         Err(reason) => {
             return reject_with(&doc, RejectReason::MalformedRequest { reason });
         }
     };
     // And through the generated type, so the payload is one it admits.
-    if let Err(resp) = parse_payload::<revoke_session_spec::Payload>(&doc) {
+    let parsed = if type_uri == vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 {
+        parse_payload::<revoke_session_v3::Payload>(&doc).map(|_| ())
+    } else {
+        #[allow(deprecated)] // 0.2 is read under its own bounds.
+        parse_payload::<revoke_session_v2::Payload>(&doc).map(|_| ())
+    };
+    if let Err(resp) = parsed {
         return resp;
     }
     match target {
@@ -861,5 +933,141 @@ mod revoke_form_tests {
                 "{payload}: {body}"
             );
         }
+    }
+}
+
+/// A post-quantum `did:key` is read where trust-tasks-tf #1552 widened the
+/// bound to 4,096 characters, and refused where the earlier version stops at
+/// 2,048: each version is parsed by its own generated type.
+#[cfg(test)]
+mod pq_did_bounds_tests {
+    use serde_json::{Value, json};
+    use trust_tasks_rs::TrustTask;
+    use vta_sdk::trust_tasks::{
+        TASK_AUTH_AUTHENTICATE_0_3, TASK_AUTH_AUTHENTICATE_0_4, TASK_AUTH_REVOKE_SESSION_0_2,
+        TASK_AUTH_REVOKE_SESSION_0_3,
+    };
+    use vta_signing::Signer as _;
+
+    /// An ML-DSA-87 `did:key` (about 3,550 characters).
+    fn ml_dsa_87_did_key() -> String {
+        let key = vta_signing::SigningSecret::ml_dsa_from_seed(
+            vta_signing::Algorithm::MlDsa87,
+            &[0x87; 32],
+        )
+        .unwrap()
+        .public_key();
+        let did = format!("did:key:{}", key.to_multibase());
+        assert!(
+            (2049..=4096).contains(&did.chars().count()),
+            "{} characters",
+            did.chars().count()
+        );
+        did
+    }
+
+    /// An Ed25519 `did:key` and its multibase private key.
+    fn ed25519_did_key(seed: u8) -> (String, String) {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let did = format!(
+            "did:key:{}",
+            vta_sdk::did_key::ed25519_multibase_pubkey(&sk.verifying_key().to_bytes())
+        );
+        let mut secret = vec![0x80, 0x26];
+        secret.extend_from_slice(&[seed; 32]);
+        (did, multibase::encode(multibase::Base::Base58Btc, &secret))
+    }
+
+    fn code(body: &[u8]) -> String {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        v["payload"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn an_ml_dsa_87_principal_is_read_at_authenticate_0_4_and_refused_at_0_3() {
+        let principal = ml_dsa_87_did_key();
+        let payload = json!({
+            "challenge": "a3f1c09b7e2d4856a3f1c09b7e2d4856",
+            "sessionId": "sess-1",
+            "principal": principal,
+        });
+        let read = super::AuthenticateRequest::parse(TASK_AUTH_AUTHENTICATE_0_4, &payload)
+            .expect("0.4 admits a 4,096-character principal");
+        assert_eq!(read.principal.as_deref(), Some(principal.as_str()));
+        assert!(
+            super::AuthenticateRequest::parse(TASK_AUTH_AUTHENTICATE_0_3, &payload).is_err(),
+            "0.3 stops at 2,048 characters"
+        );
+    }
+
+    /// End to end through the pre-session door: a signed document naming an
+    /// ML-DSA-87 principal gets past the payload at 0.4 — to the delegation
+    /// refusal, since its signer is another key — and is `malformedRequest`
+    /// at 0.3.
+    #[tokio::test]
+    async fn the_pre_session_door_reads_each_authenticate_version_under_its_own_bounds() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (signer, secret) = ed25519_did_key(0x41);
+        let payload = json!({
+            "challenge": "a3f1c09b7e2d4856a3f1c09b7e2d4856",
+            "sessionId": "sess-1",
+            "principal": ml_dsa_87_did_key(),
+        });
+        let send = |type_uri: &'static str| {
+            let (state, signer, secret, payload) = (
+                state.clone(),
+                signer.clone(),
+                secret.clone(),
+                payload.clone(),
+            );
+            async move {
+                let body = vta_sdk::trust_task_sign::build_signed(
+                    type_uri,
+                    payload,
+                    &signer,
+                    &secret,
+                    "did:key:z6MkVta",
+                )
+                .await
+                .unwrap();
+                code(
+                    &super::dispatch_pre_session(&state, body.as_bytes())
+                        .await
+                        .body,
+                )
+            }
+        };
+        assert_eq!(
+            send(TASK_AUTH_AUTHENTICATE_0_4).await,
+            super::authenticate_v4::error_codes::DELEGATION_NOT_RECOGNIZED.code
+        );
+        assert_eq!(send(TASK_AUTH_AUTHENTICATE_0_3).await, "malformedRequest");
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_subject_is_revoked_at_0_3_and_refused_at_0_2() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let claims = crate::test_support::super_admin_claims();
+        let subject = ml_dsa_87_did_key();
+        let send = |type_uri: &'static str| {
+            let (state, claims, subject) = (state.clone(), claims.clone(), subject.clone());
+            async move {
+                let doc: TrustTask<Value> = serde_json::from_value(json!({
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": type_uri,
+                    "payload": { "subject": subject },
+                }))
+                .unwrap();
+                let out = super::handle_revoke_session(&state, &claims, doc).await;
+                serde_json::from_slice::<Value>(&out.body).unwrap()
+            }
+        };
+        let at_0_3 = send(TASK_AUTH_REVOKE_SESSION_0_3).await;
+        assert_eq!(at_0_3["payload"]["revokedCount"], 0, "{at_0_3}");
+        let at_0_2 = send(TASK_AUTH_REVOKE_SESSION_0_2).await;
+        assert_eq!(at_0_2["payload"]["code"], "malformedRequest", "{at_0_2}");
     }
 }

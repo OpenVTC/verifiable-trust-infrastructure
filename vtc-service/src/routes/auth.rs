@@ -325,9 +325,10 @@ async fn authenticate_and_mint(
     .await
 }
 
-/// The canonical `auth/authenticate/0.3` Type URI, shared by all three request
-/// shapes — the DIDComm envelope's `msg.typ`, the SIOP envelope's `type`, and
-/// the REST Trust Task's `type`. 0.1 and 0.2 are no longer served.
+/// The `auth/authenticate/0.3` Type URI, shared by all three request shapes —
+/// the DIDComm envelope's `msg.typ`, the SIOP envelope's `type`, and the REST
+/// Trust Task's `type`, which may also be 0.4. 0.1 and 0.2 are no longer
+/// served.
 const AUTHENTICATE_TASK_URI: &str = crate::trust_tasks::auth_tasks::AUTHENTICATE_V0_3_TYPE;
 
 /// Try to authenticate from a DI-signed `auth/authenticate/0.3` Trust Task —
@@ -360,13 +361,14 @@ async fn authenticate_trust_task(
     state: &AppState,
     body: &str,
 ) -> Result<Option<AuthenticateResponse>, AppError> {
-    use vti_specs::auth::authenticate::v0_3 as authenticate;
-
     let doc: TrustTask<serde_json::Value> = match serde_json::from_str(body) {
         Ok(doc) => doc,
         Err(_) => return Ok(None), // not a Trust Task document
     };
-    if doc.type_uri.to_string() != AUTHENTICATE_TASK_URI || doc.proof.is_none() {
+    let type_uri = doc.type_uri.to_string();
+    let is_authenticate = type_uri == AUTHENTICATE_TASK_URI
+        || type_uri == crate::trust_tasks::auth_tasks::AUTHENTICATE_V0_4_TYPE;
+    if !is_authenticate || doc.proof.is_none() {
         return Ok(None);
     }
 
@@ -381,12 +383,14 @@ async fn authenticate_trust_task(
         vti_common::auth::verify_trust_task_proof_value(&received, &state.trust_task_vm_resolver())
             .await
             .map_err(|e| AppError::Authentication(e.to_string()))?;
-    let payload: authenticate::Payload = serde_json::from_value(doc.payload.clone())
-        .map_err(|e| AppError::Authentication(format!("invalid authenticate payload: {e}")))?;
+    // Each version under its own bounds (0.4 admits a 4,096-character
+    // `principal`, 0.3 one of 2,048).
+    let payload = crate::trust_tasks::auth_tasks::AuthenticateRequest::read(&doc)
+        .map_err(|_| AppError::Authentication("invalid authenticate payload".into()))?;
     // A proxied login (`principal` unequal to the signer) is refused: this
     // service verifies no delegation evidence (see `trust_tasks::auth_tasks`).
     if let Some(principal) = payload.principal.as_ref()
-        && principal.as_str() != signer_did
+        && *principal != signer_did
     {
         return Err(AppError::Authentication(format!(
             "{}: this service does not verify delegation evidence; authenticate with the \
@@ -407,8 +411,8 @@ async fn authenticate_trust_task(
     let resp = vti_common::auth::handlers::handle_authenticate(
         &backend,
         vti_common::auth::AuthenticateInput {
-            session_id: payload.session_id.to_string(),
-            challenge: payload.challenge.to_string(),
+            session_id: payload.session_id,
+            challenge: payload.challenge,
             // Proven by the DI proof, not claimed by a header.
             signer_did,
             // No DIDComm `created_time`; the single-use, TTL'd challenge bound

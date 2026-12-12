@@ -33,7 +33,11 @@ use super::routing::{Routes, on};
 use serde_json::Value;
 use trust_tasks_rs::{Payload, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vti_specs::audit::{list::v0_2 as audit_list, verify::v0_1 as audit_verify};
-use vti_specs::auth::revoke_session::v0_2 as revoke_session;
+use vti_specs::auth::revoke_session::v0_3 as revoke_session;
+// revoke-session/0.2 is superseded by 0.3 (a `subject` of up to 4,096
+// characters, trust-tasks-tf #1552) and still served, under its own bounds.
+#[allow(deprecated)]
+use vti_specs::auth::revoke_session::v0_2 as revoke_session_v2;
 use vti_specs::auth::sessions::list::v0_1 as sessions_list;
 use vti_specs::config::{
     patch::v0_1 as config_patch, reload::v0_1 as config_reload, restart::v0_1 as config_restart,
@@ -86,6 +90,7 @@ pub(crate) const INVITES_CREATE_TYPE: &str = <invite_create::Payload as Payload>
 pub(crate) const SECRET_RESPONSES: &[&str] = &[INVITES_CREATE_TYPE];
 
 /// Register every task this family serves (#2579).
+#[allow(deprecated)] // revoke-session/0.2 is registered on purpose.
 pub(super) fn register(routes: Routes) -> Routes {
     let routes =
         on!(routes, diagnostics::Payload => |state, ctx, doc| handle_diagnostics(state, ctx, doc));
@@ -107,7 +112,8 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, invite_create::Payload => |state, ctx, doc| handle_invites_create(state, ctx, doc));
     let routes = on!(routes, invite_revoke::Payload => |state, ctx, doc| handle_invites_revoke(state, ctx, doc));
     let routes = on!(routes, sessions_list::Payload => |state, ctx, doc| handle_sessions_list(state, ctx, doc));
-    on!(routes, revoke_session::Payload => |state, ctx, doc| handle_revoke_session(state, ctx, doc))
+    let routes = on!(routes, revoke_session::Payload => |state, ctx, doc| handle_revoke_session(state, ctx, doc));
+    on!(routes, revoke_session_v2::Payload => |state, ctx, doc| handle_revoke_session(state, ctx, doc))
 }
 
 /// The signer, holding `cap` (`vtc-admin-roles.md` §4 "Gates"), and its
@@ -598,9 +604,32 @@ async fn handle_revoke_session(
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    let payload: revoke_session::Payload = match parse_spec_payload(&doc) {
-        Ok(p) => p,
-        Err(reject) => return reject,
+    // Read under the schema of the version received (0.3 extends 0.2, so a
+    // 0.2 payload is then read as a 0.3 one).
+    let payload: revoke_session::Payload = if doc.type_uri.to_string()
+        == <revoke_session::Payload as trust_tasks_rs::Payload>::TYPE_URI
+    {
+        match parse_spec_payload(&doc) {
+            Ok(p) => p,
+            Err(reject) => return reject,
+        }
+    } else {
+        #[allow(deprecated)] // 0.2 is read under its own bounds.
+        let v2: revoke_session_v2::Payload = match parse_spec_payload(&doc) {
+            Ok(p) => p,
+            Err(reject) => return reject,
+        };
+        match serde_json::to_value(&v2).and_then(serde_json::from_value) {
+            Ok(p) => p,
+            Err(e) => {
+                return reject_with(
+                    &doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!("payload: {e}"),
+                    },
+                );
+            }
+        }
     };
     let malformed = |reason: &str| {
         reject_with(

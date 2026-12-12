@@ -101,6 +101,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Consumes the challenge, mints a session. A repeat fails deterministically
     // (challenge spent) or leaves a spare expiring session.
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_3, RetrySafe),
+    (trust_tasks::TASK_AUTH_AUTHENTICATE_0_4, RetrySafe),
     // Refresh-token *rotation*: the old token is consumed as the new one is
     // issued, so a lost reply leaves the caller holding a spent token and no
     // replacement — locked out until re-auth. The one auth task that genuinely
@@ -109,6 +110,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Converges: a repeat finds the sessions already gone and answers
     // `revokedCount: 0`, which the spec makes a success.
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2, RetrySafe),
+    (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3, RetrySafe),
     (trust_tasks::TASK_AUTH_WHOAMI_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2, RetrySafe),

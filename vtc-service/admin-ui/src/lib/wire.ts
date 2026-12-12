@@ -519,7 +519,7 @@ export interface components {
         };
         /**
          * @description Server responds from `POST /auth/`. Conforms to
-         *     `spec/auth/authenticate/0.3#response`: `{ session, tokens }`.
+         *     `spec/auth/authenticate/0.4#response` (and 0.3's): `{ session, tokens }`.
          */
         AuthenticateResponse: {
             session: components["schemas"]["Session"];

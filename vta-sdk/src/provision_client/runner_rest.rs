@@ -544,7 +544,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -728,7 +728,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -965,7 +965,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
