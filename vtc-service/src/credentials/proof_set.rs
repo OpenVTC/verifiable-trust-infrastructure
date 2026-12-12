@@ -7,39 +7,74 @@
 //! the vetting client share one reading of a proof set (VTI-44). This module
 //! re-exports what the VTC's verifiers call, and keeps the tests that pin the
 //! VTC's own [`DidVmResolver`](super::vm_resolver::DidVmResolver) to it.
+//!
+//! **One chokepoint for `assertionMethod`.** Every VTC verifier of an issued
+//! document — a credential, a status list, a relationship credential, a
+//! member's VMC — goes through [`verify_issued_set`] (or [`verify_issued`]),
+//! which ends with VTI-KEY-222: a proof under every algorithm the issuer
+//! publishes for attestation that this node accepts, so a proof stripped from
+//! a hybrid issuer's set is refused. [`verify_one`] stays exported for the
+//! holder (`authentication`) proofs only; the census test below fails on any
+//! other call of it that does not name `ProofPurpose::Authentication`.
 
+use vta_sdk::trust_task_proof::proof_set::require_published_algorithms;
 pub(crate) use vta_sdk::trust_task_proof::proof_set::{
-    accept_all, proof_set, proof_signer_did, require_published_algorithms, verify_one,
+    accept_all, proof_set, proof_signer_did, verify_one,
 };
 
 use serde_json::Value as JsonValue;
 use vti_common::auth::{ProofPurpose, PurposeVmResolver};
+use vti_common::error::AppError;
+
+/// Why [`verify_issued_set`] refused a document, so each caller can keep its
+/// own refusal codes. [`Display`](std::fmt::Display) gives the reason.
+#[derive(Debug)]
+pub(crate) enum IssuedRefusal {
+    /// No `proof`, a proof block that does not parse, no proof in an accepted
+    /// suite, or a document that is not a JSON object.
+    Unreadable(String),
+    /// A proof's verification method is not a key of the issuer.
+    WrongIssuer(AppError),
+    /// A proof did not verify, the proofs name two signers, the issuer's
+    /// published attestation keys could not be read, or one of them has no
+    /// proof (VTI-KEY-222).
+    NotVerified(String),
+}
+
+impl std::fmt::Display for IssuedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) | Self::NotVerified(e) => f.write_str(e),
+            Self::WrongIssuer(e) => write!(f, "{e}"),
+        }
+    }
+}
 
 /// Verify the issuer's proof set on a credential `doc`: every proof bound to
 /// `issuer_did` — checked before any signature, so a proof naming someone else
 /// is refused as the wrong author rather than reached by happening to verify —
 /// and every checkable proof valid under `assertionMethod` over the
 /// proof-stripped document, with a proof under each algorithm the issuer
-/// publishes for attestation (VTI-KEY-222).
-///
-/// The reading the invitation, recognition, join-criterion, directory,
-/// election and presented-credential paths share.
-/// Errors are the reason, for the caller to wrap in its own refusal.
-pub(crate) async fn verify_issued(
+/// publishes for attestation (VTI-KEY-222). Fails closed when the issuer's
+/// published keys cannot be read.
+pub(crate) async fn verify_issued_set(
     doc: &JsonValue,
     issuer_did: &str,
     resolver: &dyn PurposeVmResolver,
-) -> Result<(), String> {
-    let proof_value = doc.get("proof").ok_or("no proof")?;
-    let proofs = proof_set(proof_value).map_err(|e| format!("proof did not parse: {e}"))?;
+) -> Result<(), IssuedRefusal> {
+    let proof_value = doc
+        .get("proof")
+        .ok_or_else(|| IssuedRefusal::Unreadable("no proof".into()))?;
+    let proofs = proof_set(proof_value)
+        .map_err(|e| IssuedRefusal::Unreadable(format!("proof did not parse: {e}")))?;
     for proof in &proofs {
         super::vm_resolver::check_issuer_binding(&proof.verification_method, issuer_did)
-            .map_err(|e| e.to_string())?;
+            .map_err(IssuedRefusal::WrongIssuer)?;
     }
     let mut unsigned = doc.clone();
     unsigned
         .as_object_mut()
-        .ok_or("not a JSON object")?
+        .ok_or_else(|| IssuedRefusal::Unreadable("not a JSON object".into()))?
         .remove("proof");
     let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
     for proof in &proofs {
@@ -47,7 +82,8 @@ pub(crate) async fn verify_issued(
         let r = verify_one(proof, &unsigned, resolver, ProofPurpose::AssertionMethod).await;
         outcomes.push((did, r));
     }
-    let signer = accept_all(&outcomes).map_err(|e| format!("signature did not verify: {e}"))?;
+    let signer = accept_all(&outcomes)
+        .map_err(|e| IssuedRefusal::NotVerified(format!("signature did not verify: {e}")))?;
 
     // VTI-KEY-222: a credential carries a verifying proof under every
     // algorithm its issuer publishes for attestation that this node accepts,
@@ -56,8 +92,24 @@ pub(crate) async fn verify_issued(
     let published = resolver
         .published_key_types(&signer, ProofPurpose::AssertionMethod)
         .await
-        .map_err(|e| format!("the issuer's published attestation keys could not be read: {e}"))?;
-    require_published_algorithms(&proofs, &published)
+        .map_err(|e| {
+            IssuedRefusal::NotVerified(format!(
+                "the issuer's published attestation keys could not be read: {e}"
+            ))
+        })?;
+    require_published_algorithms(&proofs, &published).map_err(IssuedRefusal::NotVerified)
+}
+
+/// [`verify_issued_set`] with the refusal as its reason, for a caller that
+/// wraps every refusal alike.
+pub(crate) async fn verify_issued(
+    doc: &JsonValue,
+    issuer_did: &str,
+    resolver: &dyn PurposeVmResolver,
+) -> Result<(), String> {
+    verify_issued_set(doc, issuer_did, resolver)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -215,5 +267,78 @@ mod tests {
         assert!(outcomes[0].1.is_ok(), "{:?}", outcomes[0].1);
         let err = accept_all(&outcomes).expect_err("one invalid proof refuses the set");
         assert!(err.contains("1 of 2 proofs"), "{err}");
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("source dir is readable") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The argument list of the call whose `(` is at `open` in `text`.
+    fn call_args(text: &str, open: usize) -> &str {
+        let mut depth = 0usize;
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[open..open + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        &text[open..]
+    }
+
+    /// **VTI-KEY-222 census.** An `assertionMethod` proof set is verified only
+    /// through [`verify_issued_set`], which ends with the published-algorithm
+    /// step. Anywhere else in `vtc-service/src`, a `verify_one(` call must name
+    /// `ProofPurpose::Authentication` (a holder proof, outside VTI-KEY-222) —
+    /// so a new hand-rolled `proof_set` → `verify_one` → `accept_all` loop over
+    /// an issued document, or one taking its purpose from a variable, fails
+    /// here instead of silently skipping VTI-KEY-222.
+    #[test]
+    fn vti_key_222_census_assertion_proofs_go_through_the_chokepoint() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let this = root.join("credentials").join("proof_set.rs");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let mut offenders = Vec::new();
+        let mut holder_calls = 0;
+        for file in files.iter().filter(|f| **f != this) {
+            let text = std::fs::read_to_string(file).expect("source is readable");
+            for (at, _) in text.match_indices("verify_one(") {
+                let args = call_args(&text, at + "verify_one".len());
+                if args.contains("ProofPurpose::Authentication") {
+                    holder_calls += 1;
+                } else {
+                    let line = text[..at].lines().count();
+                    offenders.push(format!(
+                        "{}:{line}",
+                        file.strip_prefix(&root).unwrap_or(file).display()
+                    ));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "verify_one called for a purpose other than `authentication` outside \
+             credentials::proof_set — route an issued document through \
+             verify_issued_set so VTI-KEY-222 applies: {offenders:?}"
+        );
+        // The census is reading the tree: the holder-proof sites it knows of exist.
+        assert!(
+            holder_calls >= 3,
+            "found {holder_calls} holder verify_one calls"
+        );
     }
 }
