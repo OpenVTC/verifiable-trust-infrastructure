@@ -772,6 +772,34 @@ pub async fn require_key_use(
     requested: vta_key_roles::key_use::KeyUse<'_>,
     channel: &str,
 ) -> Result<(), AppError> {
+    if let vta_key_roles::key_use::KeyUse::RaiseEntry { .. } = requested {
+        // The raise's own door is the only one: no general gate admits it,
+        // to a bound key or an unbound one.
+        let reason = "a raise from key assurance level 1 is signed only through its own door";
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            channel,
+            reason,
+            "a key was refused the raise of a level-1 identity through a general gate",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
     let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
         return Ok(());
     };
@@ -865,6 +893,210 @@ pub async fn require_unbound(
         )
     };
     Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
+}
+
+/// Audit action for the one admission of a level-1 identity's update key to
+/// sign the entry raising it to level 2 ([`require_raise_key_use`]).
+pub const KEY_RAISE_USE_ACTION: &str = "key.raise_use";
+
+/// What a raise is signed against: the level-1 head, as the operation read it
+/// under the identity's update lock.
+#[derive(Debug, Clone, Copy)]
+pub struct RaiseHead<'a> {
+    /// The identity.
+    pub did: &'a str,
+    /// The head's version.
+    pub version_id: &'a str,
+    /// The head's document.
+    pub document: &'a serde_json::Value,
+    /// The head's `nextKeyHashes` in force; empty without pre-rotation.
+    pub next_key_hashes: &'a [String],
+    /// The head's update keys in force (`active_update_keys`).
+    pub active_update_keys: &'a [String],
+}
+
+/// The marker that the level-1 update key `public_key` of `did` has signed
+/// its raise: `raised:<did>\0<public key>` in `dids_plans`.
+fn raise_marker(did: &str, public_key: &str) -> Vec<u8> {
+    format!("{RAISE_MARKER_PREFIX}{did}\0{public_key}").into_bytes()
+}
+
+/// The `dids_plans` family of [`raise_marker`]s.
+pub const RAISE_MARKER_PREFIX: &str = "raised:";
+
+/// A recorded admission ([`require_raise_key_use`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RaiseMarker {
+    /// The level-1 head the raise was signed against.
+    pub base_version_id: String,
+    /// The preview the raise belongs to.
+    pub preview_id: String,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// Admit `public_key` — a key held by a webvh handle, bound to no role — to
+/// sign the one entry raising `head.did` from key assurance level 1 to level 2
+/// (`vta/dids/upgrade`, CONVENTIONS §3.5; [`KeyUse::RaiseEntry`]).
+///
+/// A level-1 identity's update authority is its single key's: no role holds
+/// it, so [`require_bound_key_use`] — deny by default — refuses it everywhere,
+/// and the raise is the one entry it may still sign. This is the narrow door
+/// for that entry, never a bypass of the role gate:
+///
+/// 1. the key is bound to no role of any identity — a bound key is held to
+///    its role by [`require_key_use`], whose rule refuses
+///    [`KeyUse::RaiseEntry`] to every role;
+/// 2. the head declares level 1, so once the raise is committed no head this
+///    key can sign against passes again, and level 2 is the most it raises to
+///    (level 3 is refused by the operation before anything is minted);
+/// 3. the key is the head's own update authority: under pre-rotation its hash
+///    is in the head's `nextKeyHashes`, otherwise it is among the update keys
+///    in force;
+/// 4. it has not been admitted before — the [`raise_marker`], which this
+///    function writes, compare-and-set, before it returns. A key is admitted
+///    once whatever becomes of the signature.
+///
+/// Every refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`; the admission is audited as [`KEY_RAISE_USE_ACTION`]
+/// and logged with `security_alert = true` too, because it is the one use of an
+/// unbound key a key-role door makes. Called by the signing chokepoint
+/// (`operations::keys::sign_raise_entry`) and by nothing else.
+#[allow(clippy::too_many_arguments)]
+pub async fn require_raise_key_use(
+    keys_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    head: RaiseHead<'_>,
+    public_key: &str,
+    preview_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    use vta_key_roles::key_use::KeyUse;
+    let did = head.did;
+    let requested = KeyUse::RaiseEntry { did };
+    let refuse = |reason: String| async move {
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            did,
+            public_key,
+            channel,
+            reason = %reason,
+            "a key was refused the raise of a level-1 identity",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(did),
+            "denied",
+            Some(channel),
+            None,
+            Some(&format!("raiseEntry publicKey={public_key}: {reason}")),
+        )
+        .await;
+        AppError::Forbidden(format!("{KEY_ROLE_REFUSAL_PREFIX}{reason}"))
+    };
+
+    // 1. Bound to no role: a bound key answers to its role, which never
+    //    serves a raise.
+    if let Some((binding, _)) =
+        crate::operations::dids::role_keys::binding_for_public_key(keys_ks, public_key).await?
+    {
+        let reason = match vta_key_roles::key_use::check_use(&binding, requested) {
+            Err(r) => r.to_string(),
+            Ok(()) => format!(
+                "the key serves the `{}` role of {}; a raise is signed by the level-1 key no \
+                 role holds",
+                binding.role, binding.did
+            ),
+        };
+        return Err(refuse(reason).await);
+    }
+    // 2. A level-1 head.
+    match vta_sdk::key_assurance::read_declaration(head.document) {
+        Ok(d) if d.level == vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey => {}
+        Ok(d) => {
+            return Err(refuse(format!(
+                "{did} declares key assurance level {} at {}; only a level-1 head is raised by \
+                 its single key",
+                d.level.number(),
+                head.version_id
+            ))
+            .await);
+        }
+        Err(e) => {
+            return Err(refuse(format!(
+                "{did}'s key assurance declaration at {} cannot be read: {e}",
+                head.version_id
+            ))
+            .await);
+        }
+    }
+    // 3. The head's own update authority.
+    let authority = if head.next_key_hashes.is_empty() {
+        head.active_update_keys.iter().any(|k| k == public_key)
+    } else {
+        let hash = affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(public_key)
+            .map_err(|e| AppError::Internal(format!("hash an update key: {e}")))?;
+        head.next_key_hashes.contains(&hash)
+    };
+    if !authority {
+        return Err(refuse(format!(
+            "the key is not the update authority {did}'s head {} names",
+            head.version_id
+        ))
+        .await);
+    }
+    // 4. Once.
+    let marker = RaiseMarker {
+        base_version_id: head.version_id.to_string(),
+        preview_id: preview_id.to_string(),
+        at: chrono::Utc::now().timestamp(),
+    };
+    if !plans_ks
+        .insert_if_absent(raise_marker(did, public_key), &marker)
+        .await?
+    {
+        return Err(refuse(format!(
+            "the key has already been admitted to raise {did}; it is admitted once. If that \
+             raise never signed (the process stopped before its entry was held), discard its \
+             plan (`vta key-roles plans discard <previewId>`), rotate {did}'s level-1 update \
+             key with vta/webvh/dids/rotate-keys, then preview the upgrade again"
+        ))
+        .await);
+    }
+    tracing::warn!(
+        audit = true,
+        security_alert = true,
+        actor,
+        did,
+        public_key,
+        base = head.version_id,
+        preview_id,
+        channel,
+        "a level-1 update key was admitted, once, to sign the entry raising its identity to \
+         level 2",
+    );
+    audit::record_with_detail_or_withhold(
+        audit_sink,
+        KEY_RAISE_USE_ACTION,
+        actor,
+        Some(did),
+        "success",
+        Some(channel),
+        None,
+        Some(&format!(
+            "raiseEntry publicKey={public_key} base={} previewId={preview_id}",
+            head.version_id
+        )),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Audit and alert a refused use of a bound key, and build the refusal.

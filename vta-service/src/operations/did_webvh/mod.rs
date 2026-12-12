@@ -15,6 +15,7 @@ pub mod key_roles;
 pub mod key_roles_add;
 pub mod key_roles_list;
 pub mod key_roles_update;
+pub mod key_roles_upgrade;
 mod lifecycle;
 pub(crate) mod log_authority;
 pub(crate) mod presentation;
@@ -126,6 +127,11 @@ pub struct WebvhDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
+    /// The key-role plans (`dids_plans`): a single-key update or rotation is
+    /// refused while a key-role change to the identity — a raise held for
+    /// publish — is in flight, since signing beside it would fork the log
+    /// (CONVENTIONS §6.4).
+    pub plans_ks: &'a KeyspaceHandle,
     /// The did:webs records, for what must see every slot this VTA holds on a
     /// server — reconcile and retire-orphan, where a did:webs slot read as
     /// missing from this VTA would be offered up for removal. `None` only on
@@ -178,6 +184,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
@@ -208,6 +215,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
@@ -1013,6 +1021,57 @@ pub(crate) async fn ensure_may_mint(
     }
 }
 
+/// Refuse, audited, a single-key create whose document declares key roles.
+///
+/// The single-key create path mints one signing key (and a key-agreement
+/// key), in operational custody, with no role bindings, no preview and no
+/// step-up. A document it publishes that declares `keyRoles`, or a key
+/// assurance level above 1, would hand verifiers a claim this VTA's custody
+/// does not back (VTI-KEY-195, VTI-KEY-197), and would leave an identity that
+/// neither write path can change. A key-role identity is created by
+/// `vta/dids/create` (#3238 review). Fails closed: an unreadable
+/// `keyAssurance` is refused too. `source` names where the document came
+/// from: `didDocument`, `template` or `didLog`.
+async fn refuse_key_role_document(
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    context_id: &str,
+    document: &serde_json::Value,
+    source: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    if vta_key_roles::is_single_key_identity(document) {
+        return Ok(());
+    }
+    let did = document.get("id").and_then(serde_json::Value::as_str);
+    tracing::warn!(
+        security_alert = true,
+        did = did.unwrap_or("-"),
+        caller = %auth.did,
+        context = context_id,
+        source,
+        channel,
+        "refused a single-key create whose document declares key roles"
+    );
+    vta_audit::record_with_detail_best_effort(
+        audit,
+        "did.create",
+        &auth.did,
+        did,
+        "denied",
+        Some(channel),
+        Some(context_id),
+        Some(&format!(
+            "code=keyRoleIdentity path=single-key source={source}"
+        )),
+    )
+    .await;
+    Err(AppError::Validation(format!(
+        "the {source} declares `keyRoles` or a key assurance level above 1; this single-key \
+         create cannot make a key-role identity — create it with vta/dids/create"
+    )))
+}
+
 pub async fn create_did_webvh(
     deps: &CreateDidWebvhDeps<'_>,
     auth: &AuthClaims,
@@ -1091,6 +1150,12 @@ pub async fn create_did_webvh(
         ));
     }
 
+    // A caller-supplied document is checked before anything is minted for it.
+    if let Some(doc) = &params.did_document {
+        refuse_key_role_document(audit, auth, &params.context_id, doc, "didDocument", channel)
+            .await?;
+    }
+
     // Validate ka_key_id requires signing_key_id
     if params.ka_key_id.is_some() && params.signing_key_id.is_none() {
         return Err(AppError::Validation(
@@ -1146,6 +1211,17 @@ pub async fn create_did_webvh(
         let final_did_document = log_entry.get_did_document().map_err(|e| {
             AppError::Validation(format!("failed to extract DID document from log: {e}"))
         })?;
+        // A pre-signed log is imported as it is: there is no import of a
+        // foreign key-role log, so one that declares key roles is refused.
+        refuse_key_role_document(
+            audit,
+            auth,
+            &params.context_id,
+            &final_did_document,
+            "didLog",
+            channel,
+        )
+        .await?;
         let final_did = final_did_document["id"]
             .as_str()
             .ok_or_else(|| AppError::Validation("DID document missing 'id' field".into()))?
@@ -1252,6 +1328,26 @@ pub async fn create_did_webvh(
         ),
         None => None,
     };
+    // A template stored before upload refused it may still declare key roles
+    // in its document; refused before its keys are minted. The rendered
+    // document is checked again below, once it is final.
+    if let Some(record) = &template_record {
+        if record.template.is_key_role() {
+            return Err(AppError::Validation(format!(
+                "template '{}' is a key-role template; create its identity with vta/dids/create",
+                record.template.name
+            )));
+        }
+        refuse_key_role_document(
+            audit,
+            auth,
+            &params.context_id,
+            &record.template.document,
+            "template",
+            channel,
+        )
+        .await?;
+    }
 
     // A template that says `defaults.portable: false` is binding, not a hint:
     // a profile that requires a non-portable DID (the Swiss Profile Anchor
@@ -1653,6 +1749,21 @@ pub async fn create_did_webvh(
             &additional_services,
         ),
     };
+
+    // The document is final here, whichever branch built it.
+    refuse_key_role_document(
+        audit,
+        auth,
+        &params.context_id,
+        &did_document,
+        if params.template.is_some() {
+            "template"
+        } else {
+            "didDocument"
+        },
+        channel,
+    )
+    .await?;
 
     // Validate DIDComm services require a KA key
     if !has_ka && (params.add_mediator_service || document_has_didcomm_service(&did_document)) {

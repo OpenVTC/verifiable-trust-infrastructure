@@ -40,6 +40,23 @@ fn check_key_roles(tpl: &DidTemplate) -> Result<(), TemplateError> {
                 tpl.schema_version
             )));
         }
+        // A single-key template renders a single-key identity: its document
+        // declares no key roles and no assurance level. Either would claim a
+        // custody the single-key create path does not give; a key-role
+        // identity is created by `vta/dids/create` from a schemaVersion 3
+        // template (VTI-KEY-195, VTI-KEY-197).
+        if let Value::Object(members) = &tpl.document
+            && let Some(member) = ["keyRoles", "keyAssurance"]
+                .iter()
+                .find(|m| members.contains_key(**m))
+        {
+            return Err(TemplateError::Invalid(format!(
+                "a schemaVersion {} template's document declares no `{member}`: a key-role \
+                 identity comes from a schemaVersion {} template through vta/dids/create",
+                tpl.schema_version,
+                super::SCHEMA_VERSION_KEY_ROLES
+            )));
+        }
         return Ok(());
     }
     if tpl.keys.is_some() {

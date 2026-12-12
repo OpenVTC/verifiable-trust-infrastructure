@@ -32,7 +32,7 @@
 //!   under a `RecordSnapshot` CAS guard).
 
 mod errors;
-mod keys;
+pub(in crate::operations::did_webvh) mod keys;
 mod legacy;
 mod options;
 mod orchestrator;
@@ -795,6 +795,7 @@ mod pre_rotation_e2e_tests {
             imported_ks: &ts.imported_ks,
             contexts_ks: &ts.contexts_ks,
             webvh_ks: &ts.webvh_ks,
+            plans_ks: &ts.dids_plans_ks,
             webs_ks: None,
             audit: &ts.audit,
             key_engine,

@@ -3394,3 +3394,179 @@ mod tests {
         );
     }
 }
+
+/// What [`sign_raise_entry`] signs with: a level-1 identity's update key,
+/// held by its webvh handle rather than a key record.
+#[derive(Debug, Clone)]
+pub struct RaiseKey<'a> {
+    /// The identity's context, whose base path the key's derivation must lie
+    /// under (key custody rule 6).
+    pub context_id: &'a str,
+    /// The key's `publicKeyMultibase`.
+    pub public_key: &'a str,
+    /// Its derivation path, from the handle.
+    pub derivation_path: &'a str,
+    /// The seed generation it was derived from, from the handle.
+    pub seed_id: Option<u32>,
+}
+
+/// Sign `hash_data` — the `eddsa-jcs-2022` proof input of the one entry that
+/// raises `head.did` from key assurance level 1 to level 2, which the
+/// operation built — with the level-1 head's own update key (`vta/dids/upgrade`,
+/// CONVENTIONS §3.5).
+///
+/// The key is admitted by `key_custody::require_raise_key_use` as
+/// [`KeyUse::RaiseEntry`](vta_key_roles::key_use::KeyUse::RaiseEntry): bound to
+/// no role, the head at level 1, the head's own update authority, and never
+/// before — the admission is recorded once, so a second call for the same key
+/// is refused whatever became of the first signature. Only a super-admin
+/// raises an identity, and only through the raise's operation, which holds the
+/// identity's update lock. The key is derived through key custody, under the
+/// identity's context base, from a transient record that is never stored;
+/// the signature is made inside the derived key, and recorded as `keys.sign`
+/// with `detail` before it leaves (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_raise_entry(
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    head: crate::operations::key_custody::RaiseHead<'_>,
+    key: &RaiseKey<'_>,
+    preview_id: &str,
+    hash_data: &[u8],
+    detail: &str,
+    channel: &str,
+) -> Result<Vec<u8>, AppError> {
+    if !auth.is_super_admin() {
+        return Err(AppError::Forbidden(
+            "only a super-admin raises an identity's key assurance level".into(),
+        ));
+    }
+    // The admission serves one entry: the raise of a claimed
+    // `vta/dids/upgrade` plan of this identity, on this head, that has not
+    // signed yet. Anything else asking for the level-1 key is refused before
+    // the key is admitted (#3238 review).
+    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
+        .get(preview_id)
+        .await?;
+    let upgrade = |uri: &str| {
+        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+    };
+    let fits = plan.as_ref().is_some_and(|p| {
+        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
+            && upgrade(&p.type_uri)
+            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
+            && p.base_version_id.as_deref() == Some(head.version_id)
+            && p.prepared.is_none()
+    });
+    if !fits {
+        let reason = format!(
+            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
+            head.did, head.version_id
+        );
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            preview_id,
+            channel,
+            reason = %reason,
+            "a level-1 update key was asked to sign outside a raise",
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            &auth.did,
+            Some(head.did),
+            "denied",
+            Some(channel),
+            Some(key.context_id),
+            Some(&format!(
+                "raiseEntry publicKey={}: {reason}",
+                key.public_key
+            )),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!("key role: {reason}")));
+    }
+    crate::operations::key_custody::require_raise_key_use(
+        keys_ks,
+        plans_ks,
+        audit,
+        &auth.did,
+        head,
+        key.public_key,
+        preview_id,
+        channel,
+    )
+    .await?;
+    let key_id = format!("{}#raise-{}", head.did, key.public_key);
+    let now = chrono::Utc::now();
+    // Transient: names the handle's path for key custody, never stored.
+    let record = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: key_id.clone(),
+        derivation_path: key.derivation_path.to_string(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: key.public_key.to_string(),
+        label: None,
+        context_id: Some(key.context_id.to_string()),
+        seed_id: key.seed_id,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let derived = crate::operations::key_custody::derive_record_key(
+        contexts_ks,
+        keys_ks,
+        engine,
+        audit,
+        &auth.did,
+        &record,
+        channel,
+    )
+    .await?;
+    // The derived key must be the handle's key: a handle whose path derives
+    // another key would sign as something the head never named.
+    let derived_public = derived
+        .ed25519_secret()?
+        .get_public_keymultibase()
+        .map_err(|e| AppError::Internal(format!("read a derived key: {e}")))?;
+    if derived_public != key.public_key {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            public_key = key.public_key,
+            channel,
+            "a level-1 update key's handle derives another key; the raise is not signed",
+        );
+        return Err(AppError::Forbidden(format!(
+            "key role: the handle of {}'s update key derives another key",
+            head.did
+        )));
+    }
+    let signature = derived.sign_message(hash_data)?;
+    audit::record_with_detail_or_withhold(
+        audit,
+        "keys.sign",
+        &auth.did,
+        Some(&key_id),
+        "success",
+        Some(channel),
+        Some(key.context_id),
+        Some(detail),
+    )
+    .await?;
+    Ok(signature)
+}

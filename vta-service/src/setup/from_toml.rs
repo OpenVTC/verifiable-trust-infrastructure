@@ -1367,6 +1367,7 @@ pub async fn apply_inputs(
             .await?;
             if let Some(h) = hosting {
                 let service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
+                let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
                 register_vta_did_on_host(
                     &did,
                     url,
@@ -1375,6 +1376,7 @@ pub async fn apply_inputs(
                     &imported_ks,
                     &contexts_ks,
                     &webvh_ks,
+                    &plans_ks,
                     &service_state_ks,
                     &audit,
                     &wizard_engine,
@@ -2331,6 +2333,7 @@ async fn register_vta_did_on_host(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     webvh_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
     service_state_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     key_engine: &crate::keys::engine::KeyEngine,
@@ -2378,6 +2381,7 @@ async fn register_vta_did_on_host(
         imported_ks,
         contexts_ks,
         webvh_ks,
+        plans_ks,
         webs_ks: None,
         audit,
         key_engine,

@@ -1201,6 +1201,7 @@ pub async fn run_context_delete(
 
         let sessions_ks = cs.keyspace(crate::keyspaces::SESSIONS)?;
         let issued_credentials_ks = cs.keyspace(crate::keyspaces::ISSUED_CREDENTIALS)?;
+        let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
         let audit_sink: vta_audit::SharedAuditSink =
             vta_audit::shared_keyspace_sink(audit_ks.clone());
         let seed_store: Arc<dyn crate::keys::seed_store::SeedStore> =
@@ -1218,6 +1219,7 @@ pub async fn run_context_delete(
             imported_ks: &imported_ks,
             contexts_ks: &contexts_ks,
             webvh_ks: &webvh_ks,
+            plans_ks: &plans_ks,
             webs_ks: Some(&webs_ks),
             audit: &audit_sink,
             key_engine: &crate::keys::engine::KeyEngine::new(seed_store.clone()),

@@ -862,6 +862,7 @@ mod tests {
                 imported_ks: &self.ts.imported_ks,
                 contexts_ks: &self.ts.contexts_ks,
                 webvh_ks: &self.ts.webvh_ks,
+                plans_ks: &self.ts.dids_plans_ks,
                 webs_ks: None,
                 delete_cascade: None,
                 audit: &self.ts.audit,

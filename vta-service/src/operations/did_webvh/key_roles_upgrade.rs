@@ -1,0 +1,1051 @@
+//! `vta/dids/upgrade/1.1` and `1.2` under the did:webvh profile (key-roles
+//! plan, step 8c; `vta/dids/upgrade/1.2`, *Conformance*; CONVENTIONS §3.5,
+//! §4, §6, §7, §9.1, §12).
+//!
+//! A level-1 identity — one key in `authentication` and `assertionMethod`,
+//! as every DID created before key roles has — is raised to level 2 in place,
+//! by one log entry, without its identifier changing. Two requests bound by a
+//! preview plan, as every change is:
+//!
+//! 1. **The preview** (no `previewId`, or `dryRun`): a super-admin's only
+//!    (§7). The identity's level is established as a verifier would
+//!    (VTI-KEY-199) and `toLevel` must be higher
+//!    (`vta/dids:assuranceLevelMismatch`); the method must be eligible
+//!    (`vta/dids:methodNotEligible`). The layout — or the default: one
+//!    `attestation` key and one `operational` key of the level-1 key's
+//!    algorithm and one `x25519` `messaging` key — is **minted** then, at
+//!    level 2's origins (derived), with the routine update successor, through
+//!    `mint_pending` and `key_custody::mint_role_key`; the document is
+//!    **rendered** from them with `keyAssurance: {level: 2}`, every member
+//!    other than the keys kept. The single key is settled as `previousKeys`
+//!    says: retired (removed), revoked (kept with `revoked` set to
+//!    `compromisedSince`), or kept as the `operational` key and nothing else.
+//!    Nothing is signed.
+//! 2. **The apply** (the same request with the `previewId`), held for the
+//!    plan-bound step-up (§6.5: MUST for a raise): the plan is claimed and its
+//!    own document is published by an entry signed by the **level-1 head's
+//!    own update key**, the one key no role holds. That key is admitted by
+//!    `key_custody::require_raise_key_use` as `KeyUse::RaiseEntry`, once,
+//!    only while the head is level 1 (`key_role_append::EntryAuthority`); the
+//!    entry commits the routine successor, so the change authority moves to a
+//!    level-2 key in the same entry, and the level-1 key's webvh handles are
+//!    superseded once it is committed.
+//!
+//! **Level 3 is refused.** Its `attestation` and update keys are generated
+//! under a role-key KEK this build does not hold, so a raise to it is
+//! `vta/dids:unsupportedKeyType`, as a level-3 creation is — after the checks
+//! that hold whatever the custody (`toLevel` higher, a recovery commitment
+//! only at level 3). A level-2 identity can therefore not be raised at all
+//! yet: its only higher level is 3.
+//!
+//! **Method parameters** are refused as `vta/dids/update` refuses them
+//! (`vta/dids:methodParameterUnsupported`): a preview cannot show their
+//! change (design note, step 8b).
+//!
+//! **What the node re-signs** (`followUp`, VTI-KEY-149) is not reported: this
+//! VTA's signing record holds which key signed and for whom, not what the
+//! signed bytes were, so it cannot count the status lists or artefacts the
+//! replaced key signed (design note, step 8c-iii).
+//!
+//! Every outcome is audited `did.upgrade` — applied, held, or refused with its
+//! code (CONVENTIONS §12), every refusal alerted — and a stored preview
+//! `did.keys.preview`.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use vta_key_roles::KeyRoleRefusal;
+use vta_key_roles::plan::{
+    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
+    requires_bound_step_up,
+};
+use vta_key_roles::role_keys::{KeySlot, PendingKey, PendingMaterial, RoleKeyRequest};
+use vta_key_roles::{Assurance, render};
+use vta_key_roles::{RevokedKey, RoleKey, key_type_of_multikey};
+use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
+use vta_sdk::keys::KeyOrigin;
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+
+use super::key_role_append::{
+    self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryAuthority, EntryChange,
+    IdentityHead, commitment_of, read_head, refuse_in_flight,
+};
+use super::key_roles::{APPLY_LEASE_SECS, derived_protection, role_key_view};
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::operations::dids::plans::{PlanStore, PreviewError};
+use crate::operations::dids::role_keys::mint_pending;
+use crate::operations::dids::{self, DidStores};
+use crate::webvh_store;
+
+/// The audit action of a raise (CONVENTIONS §12).
+pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
+
+const CHANNEL: &str = "trust-task";
+
+const NOT_FOUND: &str = "vta/dids:notFound";
+const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
+const PREVIEW_STALE: &str = "vta/dids:previewStale";
+const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
+const ASSURANCE_LEVEL_MISMATCH: &str = "vta/dids:assuranceLevelMismatch";
+const NOT_APPLICABLE_TO_ROLE: &str = "vta/dids:notApplicableToRole";
+const COMPROMISE_TIME_IN_FUTURE: &str = "vta/dids/upgrade:compromiseTimeInFuture";
+
+/// What a raise request came to.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleUpgrade {
+    /// A preview, `outcome: "preview"`; `held` when the request asked to apply
+    /// and the plan needs its bound step-up first.
+    Previewed { response: Value, held: bool },
+    /// The plan named by `previewId` waits for its bound step-up.
+    AwaitingStepUp(Box<Plan>),
+    /// Applied, `outcome: "applied"`.
+    Applied(Value),
+}
+
+/// What a raise request was refused with.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRoleUpgradeError {
+    /// A code `vta/dids/upgrade` declares, in every served version.
+    Refused {
+        code: &'static str,
+        message: String,
+        details: Option<Value>,
+    },
+    /// `permissionDenied`: not a super-admin, or the plan's step-up was
+    /// declined.
+    Denied(String),
+    /// Anything else, mapped as every operation's errors are.
+    App(AppError),
+}
+
+impl From<AppError> for KeyRoleUpgradeError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl From<KeyRoleRefusal> for KeyRoleUpgradeError {
+    fn from(r: KeyRoleRefusal) -> Self {
+        Self::Refused {
+            code: r.code(),
+            message: r.to_string(),
+            details: r.details(),
+        }
+    }
+}
+
+impl From<vta_key_roles::role_keys::RoleKeyRefusal> for KeyRoleUpgradeError {
+    fn from(r: vta_key_roles::role_keys::RoleKeyRefusal) -> Self {
+        refused(r.code(), r.to_string())
+    }
+}
+
+impl From<crate::operations::dids::role_keys::MintError> for KeyRoleUpgradeError {
+    fn from(e: crate::operations::dids::role_keys::MintError) -> Self {
+        use crate::operations::dids::role_keys::MintError;
+        match e {
+            MintError::Refused(r) => r.into(),
+            MintError::Store(e) => Self::App(e),
+        }
+    }
+}
+
+impl From<vta_key_roles::RenderError> for KeyRoleUpgradeError {
+    fn from(e: vta_key_roles::RenderError) -> Self {
+        match e.code() {
+            Some(code) => refused(code, e.to_string()),
+            None => Self::App(AppError::Internal(e.to_string())),
+        }
+    }
+}
+
+fn refused(code: &'static str, message: impl Into<String>) -> KeyRoleUpgradeError {
+    KeyRoleUpgradeError::Refused {
+        code,
+        message: message.into(),
+        details: None,
+    }
+}
+
+fn not_found(did: &str) -> KeyRoleUpgradeError {
+    refused(
+        NOT_FOUND,
+        format!("no identity {did} is held here that you may change"),
+    )
+}
+
+/// `vta/dids/upgrade/1.1` or `1.2` for `auth`. `raw` has already been read
+/// against the task's schema; `issued_at` is the request's, against which
+/// `compromisedSince` is judged.
+pub async fn upgrade_identity(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    issued_at: Option<DateTime<Utc>>,
+    raw: &Value,
+) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
+    let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
+    let outcome = upgrade(deps, stores, auth, type_uri, issued_at, did, raw).await;
+    let to_level = raw.get("toLevel").and_then(Value::as_u64).unwrap_or(0);
+    let previous = raw
+        .get("previousKeys")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let (result, detail) = match &outcome {
+        Ok(KeyRoleUpgrade::Applied(r)) => (
+            "success",
+            format!(
+                "toLevel={to_level} previousKeys={previous} previewId={} newVersionId={}",
+                raw.get("previewId").and_then(Value::as_str).unwrap_or(""),
+                r["newVersionId"].as_str().unwrap_or(""),
+            ),
+        ),
+        Ok(KeyRoleUpgrade::Previewed { held: true, .. } | KeyRoleUpgrade::AwaitingStepUp(_)) => (
+            "pending",
+            format!("toLevel={to_level} previousKeys={previous} held for the plan-bound step-up"),
+        ),
+        // A dry run changes nothing; its plan is audited `did.keys.preview`.
+        Ok(_) => return outcome,
+        Err(KeyRoleUpgradeError::Refused { code, .. }) => (
+            "denied",
+            format!("toLevel={to_level} previousKeys={previous} code={code}"),
+        ),
+        Err(KeyRoleUpgradeError::Denied(_)) => (
+            "denied",
+            format!("toLevel={to_level} previousKeys={previous} code=permissionDenied"),
+        ),
+        Err(KeyRoleUpgradeError::App(e)) => ("failure", format!("toLevel={to_level} error={e}")),
+    };
+    // A raise replaces the keys that sign the identity's credentials and moves
+    // its change authority: a refused one is a row an incident review reads
+    // first (CONVENTIONS §12).
+    if result == "denied" {
+        tracing::warn!(
+            security_alert = true,
+            actor = %auth.did,
+            did,
+            detail = %detail,
+            "a key assurance raise was refused"
+        );
+    }
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        DID_UPGRADE_ACTION,
+        &auth.did,
+        Some(did),
+        result,
+        Some(CHANNEL),
+        None,
+        Some(&detail),
+    )
+    .await;
+    outcome
+}
+
+/// What becomes of the keys the raise replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousKeys {
+    Retire,
+    Revoke(DateTime<Utc>),
+    Keep,
+}
+
+/// The request, read.
+struct Request<'a> {
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+    to_level: KeyAssuranceLevel,
+    previous: PreviousKeys,
+    layout: Option<Vec<(IdentityKeyRole, Vec<KeyType>)>>,
+    dry_run: bool,
+    preview_id: Option<&'a str>,
+    expected_version_id: Option<&'a str>,
+}
+
+fn read_request<'a>(
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+    issued_at: Option<DateTime<Utc>>,
+) -> Result<Request<'a>, KeyRoleUpgradeError> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str);
+    let to_level = raw
+        .get("toLevel")
+        .and_then(Value::as_u64)
+        .and_then(KeyAssuranceLevel::from_number)
+        .ok_or_else(|| AppError::Validation("toLevel: 2 or 3".into()))?;
+    let compromised = match s("compromisedSince") {
+        None => None,
+        Some(t) => Some(
+            DateTime::parse_from_rfc3339(t)
+                .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?
+                .with_timezone(&Utc),
+        ),
+    };
+    let previous = match (s("previousKeys"), compromised) {
+        (Some("retire"), None) => PreviousKeys::Retire,
+        (Some("keep"), None) => PreviousKeys::Keep,
+        (Some("revoke"), Some(at)) => {
+            // VTI-KEY-121: never later than the request.
+            let now = issued_at.unwrap_or_else(Utc::now);
+            if at > now {
+                return Err(refused(
+                    COMPROMISE_TIME_IN_FUTURE,
+                    format!(
+                        "compromisedSince {} is later than the request ({})",
+                        at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                        now.to_rfc3339_opts(SecondsFormat::Secs, true)
+                    ),
+                ));
+            }
+            PreviousKeys::Revoke(at)
+        }
+        (Some("revoke"), None) => {
+            return Err(AppError::Validation(
+                "compromisedSince is required when previousKeys is `revoke`".into(),
+            )
+            .into());
+        }
+        (Some(_), Some(_)) => {
+            return Err(AppError::Validation(
+                "compromisedSince is given only when previousKeys is `revoke`".into(),
+            )
+            .into());
+        }
+        _ => {
+            return Err(AppError::Validation("previousKeys: retire, revoke or keep".into()).into());
+        }
+    };
+    let layout = match raw.get("layout") {
+        None => None,
+        Some(v) => {
+            let entries: Vec<Value> = serde_json::from_value(v.clone())
+                .map_err(|e| AppError::Validation(format!("layout: {e}")))?;
+            let mut out = Vec::with_capacity(entries.len());
+            for e in entries {
+                let role: IdentityKeyRole = serde_json::from_value(e["role"].clone())
+                    .map_err(|e| AppError::Validation(format!("layout role: {e}")))?;
+                let algorithms: Vec<KeyType> = serde_json::from_value(e["algorithms"].clone())
+                    .map_err(|e| AppError::Validation(format!("layout algorithms: {e}")))?;
+                out.push((role, algorithms));
+            }
+            Some(out)
+        }
+    };
+    Ok(Request {
+        raw,
+        type_uri,
+        did,
+        to_level,
+        previous,
+        layout,
+        dry_run: raw.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
+        preview_id: s("previewId"),
+        expected_version_id: s("expectedVersionId"),
+    })
+}
+
+/// `methodParameters` as `vta/dids/update` takes them: validated against the
+/// profile's `UpdateParameters`, then every member refused, because a preview
+/// cannot show a change of them (VTI-KEY-180; design note, step 8b).
+fn refuse_method_parameters(
+    raw: &Value,
+    profile: &vta_key_roles::MethodProfile,
+) -> Result<(), KeyRoleUpgradeError> {
+    let params = raw.get("methodParameters");
+    profile.validate_update_parameters(params)?;
+    if let Some(Value::Object(members)) = params
+        && let Some((name, _)) = members.iter().find(|(_, v)| !v.is_null())
+    {
+        return Err(KeyRoleRefusal::MethodParameterUnsupported {
+            reason: format!(
+                "`{name}`: the preview a step-up approves cannot yet show a change of method \
+                 parameters, and this VTA applies no change the approver cannot see \
+                 (VTI-KEY-180)"
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// The identity's level as a verifier establishes it over the whole log
+/// (VTI-KEY-199).
+fn established_level(head: &IdentityHead, did: &str) -> Result<KeyAssuranceLevel, AppError> {
+    let state = super::update::state_from_jsonl_pub(&head.log)
+        .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
+    let history = vta_sdk::key_assurance::webvh::history(&state)
+        .map_err(|e| AppError::Internal(format!("read the history of {did}: {e}")))?;
+    Ok(establish_levels(&history)
+        .last()
+        .map(|l| l.level())
+        .unwrap_or(KeyAssuranceLevel::SingleKey))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upgrade(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    issued_at: Option<DateTime<Utc>>,
+    did: &str,
+    raw: &Value,
+) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
+    // §7: held and reachable, or `notFound` — the two answered alike.
+    let Some(summary) = dids::get(stores, auth, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(context_id) = summary.context_id.clone() else {
+        return Err(not_found(did));
+    };
+    // §7: a raise mints `attestation` keys and moves the update authority —
+    // a super-admin's cells.
+    if !auth.is_super_admin() {
+        return Err(KeyRoleUpgradeError::Denied(format!(
+            "raising the key assurance level of {did} needs the super-admin role"
+        )));
+    }
+    let profile = vta_key_roles::require_eligible(summary.method)?;
+    if !matches!(summary.method, "webvh" | "scid:vh") {
+        return Err(KeyRoleRefusal::MethodNotEligible {
+            method: summary.method.to_string(),
+            missing: None,
+        }
+        .into());
+    }
+    let request = read_request(raw, type_uri, did, issued_at)?;
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
+        return Err(not_found(did));
+    };
+
+    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
+        // The plan binds this request to the version it was computed against
+        // (§6.1 item 2) and to the document it computed.
+        return apply(deps, auth, &request, &head, preview_id).await;
+    }
+
+    // Item 1: the level as a verifier establishes it; never lowered, never
+    // restated.
+    let from = established_level(&head, did)?;
+    if request.to_level <= from {
+        return Err(refused(
+            ASSURANCE_LEVEL_MISMATCH,
+            format!(
+                "{did} is at key assurance level {}; a raise is to a higher level, and a level \
+                 is never lowered",
+                from.number()
+            ),
+        ));
+    }
+    if raw.get("recoveryCommitment").is_some() && request.to_level != KeyAssuranceLevel::Recoverable
+    {
+        return Err(refused(
+            ASSURANCE_LEVEL_MISMATCH,
+            "a recovery commitment is given only for a raise to level 3",
+        ));
+    }
+    if request.to_level == KeyAssuranceLevel::Recoverable {
+        // Level 3's keys are generated under a role-key KEK this build does
+        // not hold: it cannot mint for the role's custody at that level.
+        return Err(refused(
+            vta_key_roles::UNSUPPORTED_KEY_TYPE,
+            format!(
+                "this VTA cannot yet hold level-3 keys (generated, under a role-key KEK), so it \
+                 cannot raise {did} to level 3"
+            ),
+        ));
+    }
+    // From here the raise is 1 → 2. The head must be the single-key form,
+    // which is what the level-1 key's one admission signs against.
+    if !vta_key_roles::is_single_key_identity(&head.document) {
+        return Err(refused(
+            ASSURANCE_LEVEL_MISMATCH,
+            format!("{did} is not a single-key identity, so it is not raised from level 1"),
+        ));
+    }
+    refuse_method_parameters(raw, profile)?;
+    if let Some(expected) = request.expected_version_id
+        && expected != head.version_id
+    {
+        return Err(refused(
+            VERSION_CONFLICT,
+            format!(
+                "{did} is at {}, not {expected}; read it again and preview the raise again",
+                head.version_id
+            ),
+        ));
+    }
+    let response = preview(deps, auth, &request, &head, &context_id, summary.method).await?;
+    Ok(KeyRoleUpgrade::Previewed {
+        held: !request.dry_run && requires_bound_step_up(KeyChange::Upgrade, request.to_level),
+        response,
+    })
+}
+
+fn rfc3339(secs: i64) -> String {
+    DateTime::<Utc>::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn digest(request: &Request<'_>) -> Result<String, KeyRoleUpgradeError> {
+    request_digest(request.type_uri, request.raw)
+        .map_err(|e| AppError::Internal(format!("request digest: {e}")).into())
+}
+
+fn in_progress(why: impl Into<String>) -> KeyRoleUpgradeError {
+    refused(ROTATION_IN_PROGRESS, why)
+}
+
+/// A method the level-1 document defines, every one of which the raise
+/// replaces: its single key — the one in `authentication` — and any other
+/// it lists (a `keyAgreement` key, say).
+struct PreviousKey {
+    id: String,
+    public_key_multibase: String,
+    key_type: KeyType,
+    /// Listed in `authentication`: the single key `keep` keeps.
+    authenticates: bool,
+}
+
+fn previous_keys(document: &Value, did: &str) -> Result<Vec<PreviousKey>, KeyRoleUpgradeError> {
+    let mut out = Vec::new();
+    for vm in document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+        let id = if id.starts_with('#') {
+            format!("{did}{id}")
+        } else {
+            id.to_string()
+        };
+        let Some(pkmb) = vm.get("publicKeyMultibase").and_then(Value::as_str) else {
+            return Err(AppError::Validation(format!(
+                "{id} carries no publicKeyMultibase; this VTA settles only Multikey methods"
+            ))
+            .into());
+        };
+        let key_type = key_type_of_multikey(pkmb).ok_or_else(|| {
+            AppError::Validation(format!(
+                "{id}: a key of an algorithm this VTA does not hold"
+            ))
+        })?;
+        let authenticates = document
+            .get("authentication")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().or_else(|| e.get("id").and_then(Value::as_str)))
+            .any(|r| r == id || (r.starts_with('#') && format!("{did}{r}") == id));
+        out.push(PreviousKey {
+            id,
+            public_key_multibase: pkmb.to_string(),
+            key_type,
+            authenticates,
+        });
+    }
+    if out.is_empty() {
+        return Err(AppError::Validation(format!("{did} defines no verification method")).into());
+    }
+    Ok(out)
+}
+
+/// The roles and algorithms to mint (item 2): the layout, or the default —
+/// one `attestation` key and one `operational` key of the level-1 key's
+/// algorithm, and one `x25519` `messaging` key. `keep` mints no other
+/// `operational` key of the kept key's algorithm.
+fn layout_to_mint(
+    request: &Request<'_>,
+    level_one: KeyType,
+) -> Result<Vec<RoleKeyRequest>, KeyRoleUpgradeError> {
+    let layout = request.layout.clone().unwrap_or_else(|| {
+        vec![
+            (IdentityKeyRole::Attestation, vec![level_one]),
+            (IdentityKeyRole::Operational, vec![level_one]),
+            (IdentityKeyRole::Messaging, vec![KeyType::X25519]),
+        ]
+    });
+    let has = |role| layout.iter().any(|(r, a)| *r == role && !a.is_empty());
+    if let Some((role, _)) = layout
+        .iter()
+        .find(|(r, _)| matches!(r, IdentityKeyRole::Update | IdentityKeyRole::Authenticator))
+    {
+        return Err(refused(
+            NOT_APPLICABLE_TO_ROLE,
+            format!("a raise's layout does not name `{role}` keys"),
+        ));
+    }
+    if !has(IdentityKeyRole::Operational) || !has(IdentityKeyRole::Messaging) {
+        return Err(refused(
+            NOT_APPLICABLE_TO_ROLE,
+            "a raise's layout names `operational` and `messaging` keys",
+        ));
+    }
+    let mut requests = Vec::new();
+    for (role, algorithms) in layout {
+        for key_type in algorithms {
+            if request.previous == PreviousKeys::Keep
+                && role == IdentityKeyRole::Operational
+                && key_type == level_one
+            {
+                continue;
+            }
+            requests.push(RoleKeyRequest {
+                role,
+                key_type,
+                slot: KeySlot::Current,
+            });
+        }
+    }
+    requests.push(RoleKeyRequest {
+        role: IdentityKeyRole::Update,
+        // did:webvh's update authority signs eddsa-jcs-2022 log proofs.
+        key_type: KeyType::Ed25519,
+        slot: KeySlot::Successor,
+    });
+    Ok(requests)
+}
+
+/// The level-1 key kept as the `operational` key: its own record, as this VTA
+/// derived it, carried into the plan so activation binds it to the role.
+async fn kept_key(
+    deps: &AppendDeps<'_>,
+    context_id: &str,
+    previous: &PreviousKey,
+) -> Result<PendingKey, KeyRoleUpgradeError> {
+    let cannot = || {
+        refused(
+            vta_key_roles::UNSUPPORTED_KEY_TYPE,
+            format!(
+                "{} is not held here as a derived key in context `{context_id}`, so it cannot be \
+                 kept in the `operational` role's custody; retire or revoke it",
+                previous.id
+            ),
+        )
+    };
+    // Scoped to the identity's context and active: a key of another context
+    // with the same public half is never reached.
+    let Some(record) = crate::operations::keys::find_key_by_public_multibase_in_context(
+        deps.keys_ks,
+        &previous.public_key_multibase,
+        context_id,
+    )
+    .await?
+    .filter(|r| r.origin == KeyOrigin::Derived) else {
+        return Err(cannot());
+    };
+    // The seed generation it was derived from: a record naming none cannot be
+    // re-derived by a pending key, which always names one.
+    let Some(seed_id) = record.seed_id else {
+        return Err(cannot());
+    };
+    Ok(PendingKey {
+        role: IdentityKeyRole::Operational.to_string(),
+        slot: KeySlot::Current,
+        key_type: previous.key_type,
+        public_key_multibase: previous.public_key_multibase.clone(),
+        material: PendingMaterial::Derived {
+            context_id: context_id.to_string(),
+            derivation_path: record.derivation_path.clone(),
+            seed_id,
+        },
+        label: record.label.clone(),
+    })
+}
+
+/// Mint the layout and the successor, render the document, and hold the plan.
+async fn preview(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    context_id: &str,
+    method: &str,
+) -> Result<Value, KeyRoleUpgradeError> {
+    let did = &head.record.did;
+    let to = request.to_level;
+    let plans = PlanStore::new(deps.plans_ks);
+    refuse_in_flight(&plans, did, &auth.did, None)
+        .await
+        .map_err(in_progress)?;
+    let previous = previous_keys(&head.document, did)?;
+    let signing: Vec<&PreviousKey> = previous.iter().filter(|p| p.authenticates).collect();
+    let [single] = signing.as_slice() else {
+        return Err(AppError::Validation(format!(
+            "{did} lists {} keys in `authentication`; a single-key identity lists one",
+            signing.len()
+        ))
+        .into());
+    };
+    let level_one = single.key_type;
+    let kept = match request.previous {
+        PreviousKeys::Keep => Some(kept_key(deps, context_id, single).await?),
+        _ => None,
+    };
+    // The level-1 update authority this entry reveals, resolved now so the
+    // preview names it and an identity this VTA cannot sign for is refused
+    // before anything is minted.
+    let authority = key_role_append::level_one_authority(deps, head).await?;
+    // `keep` must not leave one key in two roles. A level-1 identity's
+    // single key is usually also its update key in force. With pre-rotation
+    // the raise reveals a committed key and the single key stops being one;
+    // without it the raise restates no update keys, so the key kept as
+    // `operational` would stay the update key of the published version —
+    // reused across roles (VTI-KEY-071), the single key become an update key
+    // (VTI-KEY-147). Refused then (#3238 review).
+    if let Some(k) = &kept
+        && head.next_key_hashes.is_empty()
+        && (k.public_key_multibase == authority.public_key
+            || head.active_update_keys.contains(&k.public_key_multibase))
+    {
+        return Err(refused(
+            NOT_APPLICABLE_TO_ROLE,
+            format!(
+                "{did}'s single key is also its update key in force, so `keep` would leave one \
+                 key as both its `operational` and its update key (VTI-KEY-071, VTI-KEY-147); \
+                 send `previousKeys: retire` (or `revoke`), or rotate its update key first \
+                 with vta/webvh/dids/rotate-keys and preview again"
+            ),
+        ));
+    }
+
+    let requests = layout_to_mint(request, level_one)?;
+    let mut minted = mint_pending(
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        auth,
+        context_id,
+        to,
+        &requests,
+    )
+    .await?;
+    let successor = minted
+        .iter()
+        .find(|k| k.slot == KeySlot::Successor)
+        .cloned()
+        .ok_or_else(|| AppError::Internal("no successor was minted".into()))?;
+    if let Some(kept) = &kept {
+        // The kept key leads its role, as it led the document.
+        let at = minted
+            .iter()
+            .position(|k| k.role == IdentityKeyRole::Operational.to_string())
+            .unwrap_or(minted.len());
+        minted.insert(at, kept.clone());
+    }
+
+    // The document: every member but the keys kept; the keys rendered from
+    // the roles, in registry order.
+    let mut role_keys = Vec::new();
+    for k in minted.iter().filter(|k| k.slot != KeySlot::Successor) {
+        let role = vta_key_roles::registry::registration_by_name(&k.role)
+            .map(|r| r.role())
+            .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", k.role)))?;
+        role_keys.push(RoleKey {
+            role,
+            key_type: k.key_type,
+            public_key: k.raw_public_key()?,
+        });
+    }
+    role_keys.sort_by_key(|k| {
+        vta_key_roles::registry::ROLES
+            .iter()
+            .position(|r| *r == k.role)
+            .unwrap_or(usize::MAX)
+    });
+    let revoked: Vec<RevokedKey> = match request.previous {
+        PreviousKeys::Revoke(at) => previous
+            .iter()
+            .map(|p| {
+                Ok(RevokedKey {
+                    key_type: p.key_type,
+                    public_key: vta_key_roles::role_keys::raw_public_key(
+                        p.key_type,
+                        &p.public_key_multibase,
+                    )?,
+                    compromised_since: at,
+                })
+            })
+            .collect::<Result<_, vta_key_roles::RenderError>>()?,
+        _ => Vec::new(),
+    };
+    let document = render(
+        &head.document,
+        &role_keys,
+        &revoked,
+        &Assurance::RoleSeparated,
+    )?;
+    let commitment = commitment_of(&successor.public_key_multibase)?;
+
+    let now = Utc::now().timestamp();
+    let preview_id = new_preview_id();
+    let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
+    let protection = derived_protection(deps.config);
+
+    // Every change the entry makes (VTI-KEY-180). The level-1 key was bound to
+    // no role; it is named under `operational`, the role of the
+    // `authentication` relationship it held (upgrade/1.2, *Response*).
+    let mut changes = Vec::new();
+    for p in &previous {
+        let kept_here = kept
+            .as_ref()
+            .is_some_and(|k| k.public_key_multibase == p.public_key_multibase);
+        let renamed = kept_here
+            && kept
+                .as_ref()
+                .and_then(|k| k.fragment().ok())
+                .is_some_and(|f| format!("{did}#{f}") != p.id);
+        if kept_here && !renamed {
+            continue;
+        }
+        match request.previous {
+            PreviousKeys::Revoke(_) => changes.push(json!({
+                "op": "revokeKey",
+                "role": IdentityKeyRole::Operational,
+                "verificationMethod": p.id,
+                "keyType": p.key_type,
+                "publicKeyMultibase": p.public_key_multibase,
+            })),
+            _ => changes.push(json!({
+                "op": "retireKey",
+                "role": IdentityKeyRole::Operational,
+                "verificationMethod": p.id,
+                "keyType": p.key_type,
+                "publicKeyMultibase": p.public_key_multibase,
+            })),
+        }
+    }
+    for k in minted.iter().filter(|k| k.slot != KeySlot::Successor) {
+        let relationship = vta_key_roles::registry::registration_by_name(&k.role)
+            .and_then(|r| r.relationship_name())
+            .ok_or_else(|| AppError::Internal(format!("role `{}` has no relationship", k.role)))?;
+        changes.push(json!({
+            "op": "addKey",
+            "role": k.role,
+            "keyType": k.key_type,
+            "publicKeyMultibase": k.public_key_multibase,
+            "verificationMethod": format!("{did}#{}", k.fragment()?),
+            "relationships": [relationship],
+        }));
+    }
+    changes.push(json!({
+        "op": "rotateUpdateKey",
+        "role": IdentityKeyRole::Update,
+        "keyType": "ed25519",
+        "publicKeyMultibase": authority.public_key,
+    }));
+    changes.push(json!({
+        "op": "commitUpdateKey",
+        "role": IdentityKeyRole::Update,
+        "keyType": "ed25519",
+        "commitment": commitment,
+    }));
+    changes.push(json!({
+        "op": "declareAssuranceLevel",
+        "role": IdentityKeyRole::Update,
+        "assuranceLevel": to.number(),
+    }));
+
+    let mut warnings = vec!["roleKeysInBackups", "noWitnesses"];
+    let single_role =
+        |role: IdentityKeyRole| role_keys.iter().filter(|k| k.role == role).count() == 1;
+    if [
+        IdentityKeyRole::Attestation,
+        IdentityKeyRole::Operational,
+        IdentityKeyRole::Messaging,
+    ]
+    .into_iter()
+    .any(single_role)
+    {
+        warnings.push("singleKeyRole");
+    }
+    if matches!(request.previous, PreviousKeys::Revoke(_)) {
+        warnings.push("attestationReissuanceRequired");
+    }
+    if head.record.server_id == "serverless" {
+        warnings.push("selfPublish");
+    }
+
+    let mut keys = Vec::new();
+    for k in &minted {
+        keys.push(role_key_view(did, k, to, false, &commitment, protection)?);
+    }
+    let response = json!({
+        "did": request.did,
+        "outcome": "preview",
+        "fromLevel": KeyAssuranceLevel::SingleKey.number(),
+        "assuranceLevel": to.number(),
+        "preview": {
+            "previewId": preview_id,
+            "method": method,
+            "expiresAt": rfc3339(expires_at),
+            "baseVersionId": head.version_id,
+            "assuranceLevel": to.number(),
+            "changes": changes,
+            "document": document,
+            "updateKeyRotates": true,
+            "warnings": warnings,
+        },
+        "keys": keys,
+    });
+
+    let mut identity_keys: Vec<String> = previous
+        .iter()
+        .map(|p| p.public_key_multibase.clone())
+        .collect();
+    identity_keys.push(authority.public_key.clone());
+    identity_keys.extend(minted.iter().map(|k| k.public_key_multibase.clone()));
+    identity_keys.sort();
+    identity_keys.dedup();
+    let draft = PlanDraft {
+        type_uri: request.type_uri.to_string(),
+        subject: PlanSubject::Identity { did: did.clone() },
+        caller: auth.did.clone(),
+        roles: vec![
+            IdentityKeyRole::Attestation,
+            IdentityKeyRole::Operational,
+            IdentityKeyRole::Messaging,
+            IdentityKeyRole::Update,
+        ],
+        assurance_level: to,
+        request_digest: digest(request)?,
+        base_version_id: Some(head.version_id.clone()),
+        identity_keys,
+        preview: response["preview"].clone(),
+        pending_keys: minted,
+    };
+    match plans
+        .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
+        .await
+    {
+        Ok(_) => {}
+        Err(PreviewError::RotationInProgress) => {
+            return Err(in_progress(format!(
+                "an earlier change of yours to {did} is being applied; wait for it to finish"
+            )));
+        }
+        Err(PreviewError::Store(e)) => return Err(e.into()),
+    }
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        super::key_roles_update::DID_KEYS_PREVIEW_ACTION,
+        &auth.did,
+        Some(did),
+        "success",
+        Some(CHANNEL),
+        Some(context_id),
+        Some(&format!(
+            "task={} previewId={preview_id} baseVersionId={} toLevel={} previousKeys={} \
+             reveals={} commits={commitment}",
+            vta_key_roles::plan::bare(request.type_uri),
+            head.version_id,
+            to.number(),
+            request.raw["previousKeys"].as_str().unwrap_or(""),
+            authority.public_key
+        )),
+    )
+    .await;
+    Ok(response)
+}
+
+/// Apply the plan `preview_id`: the entry publishes the plan's own document,
+/// the one the approver was shown (CONVENTIONS §6.1 item 1), signed by the
+/// level-1 head's own update key ([`EntryAuthority::RaiseFromLevelOne`]).
+async fn apply(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    preview_id: &str,
+) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
+    let digest = digest(request)?;
+    let args = ApplyArgs {
+        type_uri: request.type_uri,
+        did: request.did,
+        preview_id,
+        request_digest: &digest,
+        head_version_id: &head.version_id,
+        step_up: requires_bound_step_up(KeyChange::Upgrade, request.to_level),
+        authority: EntryAuthority::RaiseFromLevelOne,
+    };
+    let change = |plan: &Plan| match plan.preview.get("document") {
+        Some(doc) if doc.is_object() => Ok(EntryChange {
+            document: Some(doc.clone()),
+        }),
+        _ => Err(AppError::Internal(
+            "the plan holds no document to publish".into(),
+        )),
+    };
+    let (plan, appended) =
+        match key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await {
+            Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
+                return Ok(KeyRoleUpgrade::AwaitingStepUp(plan));
+            }
+            Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
+            Err(e) => return Err(apply_error(e, request.did)),
+        };
+    let did = &appended.entry.did;
+    let level = KeyAssuranceLevel::from_number(u64::from(plan.assurance_level))
+        .unwrap_or(KeyAssuranceLevel::RoleSeparated);
+    let protection = derived_protection(deps.config);
+    let commitment = appended.entry.successor_commitment.clone();
+    let mut keys = plan
+        .pending_keys
+        .iter()
+        .map(|k| role_key_view(did, k, level, true, &commitment, protection))
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in &mut keys {
+        if key["state"] == "active" {
+            key["publishedInVersionId"] = json!(appended.entry.version_id);
+        }
+    }
+    tracing::info!(
+        did = %request.did,
+        version = %appended.entry.version_id,
+        level = level.number(),
+        "a single-key identity was raised to a key-role identity"
+    );
+    Ok(KeyRoleUpgrade::Applied(json!({
+        "did": request.did,
+        "outcome": "applied",
+        "fromLevel": KeyAssuranceLevel::SingleKey.number(),
+        "assuranceLevel": level.number(),
+        "newVersionId": appended.entry.version_id,
+        "publication": key_role_append::publication(&appended),
+        "keys": keys,
+    })))
+}
+
+/// An apply that applied nothing, as `vta/dids/upgrade` answers it.
+fn apply_error(e: ApplyError, did: &str) -> KeyRoleUpgradeError {
+    match e {
+        ApplyError::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
+        ApplyError::Declined => {
+            KeyRoleUpgradeError::Denied("the step-up bound to this preview was declined".into())
+        }
+        ApplyError::BeingApplied => in_progress(format!(
+            "this raise of {did} is being applied; if that was interrupted, send this same \
+             request again after {APPLY_LEASE_SECS} seconds"
+        )),
+        ApplyError::InFlight(why) => in_progress(why),
+        ApplyError::Unconfirmed(_) => AppError::Conflict(format!(
+            "the hosting service did not confirm the new version of {did}; nothing more is \
+             changed until it does. Send this same request again after {APPLY_LEASE_SECS} \
+             seconds to resume"
+        ))
+        .into(),
+        ApplyError::App(e) => e.into(),
+    }
+}

@@ -32,6 +32,16 @@
 //! `eddsa-jcs-2022` proof around it: a did:webvh log proof and its update keys
 //! stay Ed25519 (method profile §2).
 //!
+//! **One exception: the raise.** `vta/dids/upgrade` raises a single-key
+//! (level-1) identity, whose update authority is a key no role holds — held
+//! by its webvh handle, not a key record. That entry alone is signed by it,
+//! through `operations::keys::sign_raise_entry`, which admits the key as
+//! `KeyUse::RaiseEntry` (`key_custody::require_raise_key_use`): unbound, the
+//! head at level 1, the head's own authority, and once. The caller asks for
+//! it by [`EntryAuthority::RaiseFromLevelOne`]; it is never inferred from the
+//! head. After the entry the head is a key-role identity, so the key passes
+//! no gate again, and its handle is superseded when the entry is committed.
+//!
 //! The entry is signed at **apply** time, once the plan's bound step-up is
 //! approved — never at preview, unlike a creation's first entry, whose DID is
 //! derived from it. Nothing signed by the identity's update authority exists
@@ -183,6 +193,10 @@ pub struct IdentityHead {
     pub watchers: Option<Vec<String>>,
     /// The head's `ttl` in force.
     pub ttl: Option<u32>,
+    /// The update keys in force at the head (`active_update_keys`: declared
+    /// there or inherited), which sign the next entry when no `nextKeyHashes`
+    /// are committed.
+    pub active_update_keys: Vec<String>,
 }
 
 /// Read `log_did`'s record and verified log. `None` when this VTA holds no
@@ -214,6 +228,11 @@ pub async fn read_head(
             .unwrap_or_default(),
         watchers: params.watchers.as_deref().cloned(),
         ttl: params.ttl,
+        active_update_keys: params
+            .active_update_keys
+            .iter()
+            .map(|k| k.as_str().to_string())
+            .collect(),
         record,
         log,
     }))
@@ -281,6 +300,68 @@ pub async fn committed_update_key(
          to it may have been interrupted — resend that change to finish it",
         head.version_id
     )))
+}
+
+/// Which key signs an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EntryAuthority {
+    /// The update key the head committed, bound to the identity's `update`
+    /// role ([`committed_update_key`]): every change to a key-role identity.
+    RoleKey,
+    /// The single-key head's own update key, which no role holds
+    /// ([`level_one_authority`]): only the entry of `vta/dids/upgrade` that
+    /// raises a level-1 identity to level 2, admitted once
+    /// (`KeyUse::RaiseEntry`).
+    RaiseFromLevelOne,
+}
+
+/// The level-1 update authority of `head`: the key that signs its next entry,
+/// held by a webvh handle — under pre-rotation the key whose hash the head
+/// committed, otherwise one of the update keys in force. Found by the head's
+/// own commitments, never by a path a caller named, and re-derivable only
+/// under the identity's context base (key custody rule 6).
+pub async fn level_one_authority(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+) -> Result<webvh_keys::WebvhKeyHandle, AppError> {
+    let context = crate::contexts::get_context(deps.contexts_ks, &head.record.context_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!("the context of {} is missing", head.record.did))
+        })?;
+    let base = context.base_path;
+    let scid = &head.record.scid;
+    let found = if head.next_key_hashes.is_empty() {
+        let keys: Vec<Multibase> = head
+            .active_update_keys
+            .iter()
+            .map(|k| Multibase::from(k.clone()))
+            .collect();
+        super::update::keys::load_active_update_key(
+            deps.keys_ks,
+            deps.key_engine,
+            &base,
+            scid,
+            &keys,
+        )
+        .await
+    } else {
+        super::update::keys::load_pre_rotation_signing_key(
+            deps.keys_ks,
+            deps.key_engine,
+            &base,
+            scid,
+            &head.next_key_hashes,
+        )
+        .await
+    };
+    found.map_err(|e| {
+        AppError::Conflict(format!(
+            "this VTA holds no update key of {} it can sign with: {e}",
+            head.record.did
+        ))
+    })
 }
 
 /// Mint the routine successor the entry commits (VTI-KEY-116): an Ed25519
@@ -424,31 +505,104 @@ impl affinidi_data_integrity::signer::Signer for HistoryEntrySigner<'_> {
     }
 }
 
-/// Sign the entry `change` makes on `head`, revealing `committed` and
+/// The raise's signer: the single-key head's own update key, through the
+/// signing chokepoint's one admission of it (`sign_raise_entry`).
+struct RaiseEntrySigner<'a> {
+    deps: &'a AppendDeps<'a>,
+    auth: &'a AuthClaims,
+    head: &'a IdentityHead,
+    handle: webvh_keys::WebvhKeyHandle,
+    preview_id: String,
+    verification_method: String,
+    detail: String,
+    channel: &'a str,
+}
+
+#[async_trait::async_trait]
+impl affinidi_data_integrity::signer::Signer for RaiseEntrySigner<'_> {
+    fn key_type(&self) -> affinidi_secrets_resolver::secrets::KeyType {
+        affinidi_secrets_resolver::secrets::KeyType::Ed25519
+    }
+
+    fn verification_method(&self) -> &str {
+        &self.verification_method
+    }
+
+    async fn sign(
+        &self,
+        data: &[u8],
+    ) -> Result<Vec<u8>, affinidi_data_integrity::DataIntegrityError> {
+        crate::operations::keys::sign_raise_entry(
+            self.deps.keys_ks,
+            self.deps.contexts_ks,
+            self.deps.plans_ks,
+            self.deps.key_engine,
+            self.deps.audit,
+            self.auth,
+            raise_head(self.head),
+            &crate::operations::keys::RaiseKey {
+                context_id: &self.head.record.context_id,
+                public_key: &self.handle.public_key,
+                derivation_path: &self.handle.derivation_path,
+                seed_id: self.handle.seed_id,
+            },
+            &self.preview_id,
+            data,
+            &self.detail,
+            self.channel,
+        )
+        .await
+        .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+    }
+}
+
+/// `head` as `key_custody::require_raise_key_use` judges it.
+fn raise_head(head: &IdentityHead) -> crate::operations::key_custody::RaiseHead<'_> {
+    crate::operations::key_custody::RaiseHead {
+        did: &head.record.did,
+        version_id: &head.version_id,
+        document: &head.document,
+        next_key_hashes: &head.next_key_hashes,
+        active_update_keys: &head.active_update_keys,
+    }
+}
+
+/// The key an entry is signed with, as [`sign_entry`] takes it.
+enum Signing {
+    /// A bound `update` key's record.
+    RoleKey(KeyRecord),
+    /// The single-key head's own update key, by its handle.
+    Raise(webvh_keys::WebvhKeyHandle),
+}
+
+/// Sign the entry `change` makes on `head`, revealing `signing`'s key and
 /// committing `successor`, as `auth`.
+#[allow(clippy::too_many_arguments)]
 async fn sign_entry(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     head: &IdentityHead,
     change: &EntryChange,
-    committed: &KeyRecord,
+    signing: Signing,
     successor: &PendingKey,
     preview_id: &str,
     channel: &str,
 ) -> Result<PreparedEntry, AppError> {
     let did = head.record.did.clone();
-    // The gate, before anything is built: an update key of this identity, and
-    // nothing else — an unbound key neither — signs its history (VTI-KEY-113).
-    // The chokepoint checks it again as it signs.
-    crate::operations::key_custody::require_bound_key_use(
-        deps.keys_ks,
-        deps.audit,
-        &auth.did,
-        &committed.key_id,
-        vta_key_roles::key_use::KeyUse::HistoryEntry { did: &did },
-        channel,
-    )
-    .await?;
+    if let Signing::RoleKey(committed) = &signing {
+        // The gate, before anything is built: an update key of this identity,
+        // and nothing else — an unbound key neither — signs its history
+        // (VTI-KEY-113). The chokepoint checks it again as it signs.
+        crate::operations::key_custody::require_bound_key_use(
+            deps.keys_ks,
+            deps.audit,
+            &auth.did,
+            &committed.key_id,
+            vta_key_roles::key_use::KeyUse::HistoryEntry { did: &did },
+            channel,
+        )
+        .await?;
+    }
 
     let state = state_from_jsonl_pub(&head.log)
         .map_err(|e| AppError::Internal(format!("read the log of {did}: {e}")))?;
@@ -458,37 +612,81 @@ async fn sign_entry(
         .map(|e| e.log_entry.get_version_time())
         .ok_or_else(|| AppError::Internal(format!("the log of {did} has no entry")))?;
     let successor_commitment = commitment_of(&successor.public_key_multibase)?;
-    let revealed = committed.public_key.clone();
-    let signer = HistoryEntrySigner {
-        deps,
-        auth,
-        key_id: committed.key_id.clone(),
-        did: did.clone(),
-        verification_method: format!("did:key:{revealed}#{revealed}"),
-        detail: format!(
-            "historyEntry did={did} base={} previewId={preview_id}",
-            head.version_id
-        ),
-        channel,
+    let version_time = next_version_time(Some(prior_time)).await;
+    let detail = format!(
+        "historyEntry did={did} base={} previewId={preview_id}",
+        head.version_id
+    );
+    let revealed = match &signing {
+        Signing::RoleKey(committed) => committed.public_key.clone(),
+        Signing::Raise(handle) => handle.public_key.clone(),
     };
-    let mut builder = UpdateDIDConfig::<HistoryEntrySigner<'_>, Secret>::builder_generic()
-        .state(state)
-        .signing_key(signer)
-        // Strictly after the head (`next_version_time`): an entry no later
-        // than its predecessor is one no resolver accepts.
-        .version_time(next_version_time(Some(prior_time)).await)
-        // The reveal: under pre-rotation the entry's own update keys must
-        // hash into the head's commitment, and it is signed by them.
-        .update_keys(vec![Multibase::from(revealed.clone())])
-        .next_key_hashes(vec![Multibase::from(successor_commitment.clone())]);
-    if let Some(doc) = &change.document {
-        builder = builder.document(doc.clone());
-    }
-    let config = builder
-        .build()
-        .map_err(|e| AppError::Internal(format!("build the log entry: {e}")))?;
-    let result = update_did(config)
-        .await
+    let result = match signing {
+        Signing::RoleKey(committed) => {
+            let signer = HistoryEntrySigner {
+                deps,
+                auth,
+                key_id: committed.key_id.clone(),
+                did: did.clone(),
+                verification_method: format!("did:key:{revealed}#{revealed}"),
+                detail,
+                channel,
+            };
+            let mut builder = UpdateDIDConfig::<HistoryEntrySigner<'_>, Secret>::builder_generic()
+                .state(state)
+                .signing_key(signer)
+                // Strictly after the head (`next_version_time`): an entry
+                // no later than its predecessor is one no resolver accepts.
+                .version_time(version_time)
+                // The reveal: under pre-rotation the entry's own update
+                // keys must hash into the head's commitment, and it is
+                // signed by them.
+                .update_keys(vec![Multibase::from(revealed.clone())])
+                .next_key_hashes(vec![Multibase::from(successor_commitment.clone())]);
+            if let Some(doc) = &change.document {
+                builder = builder.document(doc.clone());
+            }
+            let config = builder
+                .build()
+                .map_err(|e| AppError::Internal(format!("build the log entry: {e}")))?;
+            update_did(config).await
+        }
+        Signing::Raise(handle) => {
+            let pre_rotation = !head.next_key_hashes.is_empty();
+            let signer = RaiseEntrySigner {
+                deps,
+                auth,
+                head,
+                handle,
+                preview_id: preview_id.to_string(),
+                verification_method: format!("did:key:{revealed}#{revealed}"),
+                detail: format!("raiseEntry {detail}"),
+                channel,
+            };
+            let mut builder = UpdateDIDConfig::<RaiseEntrySigner<'_>, Secret>::builder_generic()
+                .state(state)
+                .signing_key(signer)
+                .version_time(version_time)
+                .next_key_hashes(vec![Multibase::from(successor_commitment.clone())]);
+            // Under pre-rotation the entry reveals the committed key, as every
+            // entry does. Without it, this entry is the one that switches
+            // pre-rotation on, and restates no update keys: the commitment
+            // binds the next entry, and an entry that inherits its update
+            // keys resolves alike under both readings of did:webvh's
+            // authorized-keys rule.
+            if pre_rotation {
+                builder = builder.update_keys(vec![Multibase::from(revealed.clone())]);
+            }
+            if let Some(doc) = &change.document {
+                builder = builder.document(doc.clone());
+            }
+            let config = builder
+                .build()
+                .map_err(|e| AppError::Internal(format!("build the log entry: {e}")))?;
+            update_did(config).await
+        }
+    };
+    let result = result
         .map_err(|e| AppError::Validation(format!("did:webvh refused the entry for {did}: {e}")))?;
     let entry = result.log_entry();
     let version_id = entry
@@ -511,6 +709,42 @@ async fn sign_entry(
         revealed_multibase: revealed,
         successor_commitment,
     })
+}
+
+/// Whether a signed raise is the change `plan` previewed (VTI-KEY-180): its
+/// document is the previewed document, it commits exactly the plan's
+/// successor, and its update keys are what the raise intends — the revealed
+/// committed key under pre-rotation, none restated without it.
+pub(crate) fn raise_matches_preview(
+    plan: &Plan,
+    head: &IdentityHead,
+    entry: &PreparedEntry,
+) -> Result<(), String> {
+    let signed: Value = serde_json::from_str(&entry.log_entry)
+        .map_err(|e| format!("the entry cannot be read: {e}"))?;
+    let previewed = plan
+        .preview
+        .get("document")
+        .ok_or("the plan holds no previewed document")?;
+    if signed.get("state") != Some(previewed) {
+        return Err("its document is not the previewed document".into());
+    }
+    let successor = successor_of(plan).map_err(|e| e.to_string())?;
+    let commitment = commitment_of(&successor.public_key_multibase).map_err(|e| e.to_string())?;
+    let params = signed.get("parameters").cloned().unwrap_or(Value::Null);
+    if params.get("nextKeyHashes") != Some(&serde_json::json!([commitment])) {
+        return Err("it does not commit exactly the plan's successor".into());
+    }
+    let update_keys = params.get("updateKeys");
+    let intended = if head.next_key_hashes.is_empty() {
+        update_keys.is_none() || update_keys == Some(&Value::Null)
+    } else {
+        update_keys == Some(&serde_json::json!([entry.revealed_multibase]))
+    };
+    if !intended {
+        return Err("its updateKeys are not the ones the raise intends".into());
+    }
+    Ok(())
 }
 
 pub(super) fn with_newline(log: &str) -> String {
@@ -584,6 +818,7 @@ pub async fn apply(
     auth: &AuthClaims,
     claimed: ClaimedPlan,
     change: &EntryChange,
+    authority: EntryAuthority,
     channel: &str,
 ) -> Result<Appended, AppendError> {
     let plans = PlanStore::new(deps.plans_ks);
@@ -642,14 +877,21 @@ pub async fn apply(
                 return Err(AppendError::VersionMovedPast);
             }
             let signed = async {
-                let committed = committed_update_key(deps.keys_ks, &head).await?;
                 let successor = successor_of(&plan)?;
+                let signing = match authority {
+                    EntryAuthority::RoleKey => {
+                        Signing::RoleKey(committed_update_key(deps.keys_ks, &head).await?)
+                    }
+                    EntryAuthority::RaiseFromLevelOne => {
+                        Signing::Raise(level_one_authority(deps, &head).await?)
+                    }
+                };
                 sign_entry(
                     deps,
                     auth,
                     &head,
                     change,
-                    &committed,
+                    signing,
                     successor,
                     &plan.preview_id,
                     channel,
@@ -664,6 +906,42 @@ pub async fn apply(
                     return Err(e.into());
                 }
             };
+            // A raise publishes exactly the change its approver saw, or
+            // nothing (VTI-KEY-180): checked against the plan before the
+            // entry is held, so a mismatch never reaches the host.
+            if matches!(authority, EntryAuthority::RaiseFromLevelOne)
+                && let Err(why) = raise_matches_preview(&plan, &head, &entry)
+            {
+                tracing::error!(
+                    security_alert = true,
+                    did = %entry.did,
+                    preview_id = %plan.preview_id,
+                    reason = %why,
+                    channel,
+                    "a signed raise does not match its preview; not held, not published"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    deps.audit,
+                    "did.upgrade",
+                    &auth.did,
+                    Some(&entry.did),
+                    "denied",
+                    Some(channel),
+                    Some(&head.record.context_id),
+                    Some(&format!(
+                        "code=previewMismatch previewId={} base={}: {why}",
+                        plan.preview_id, entry.base_version_id
+                    )),
+                )
+                .await;
+                plans.release(claimed).await?;
+                return Err(AppError::Internal(format!(
+                    "the signed raise of {} does not match its preview ({why}); nothing was \
+                     published",
+                    entry.did
+                ))
+                .into());
+            }
             let value = serde_json::to_value(&entry).map_err(AppError::from)?;
             // Held before it is published (R2.1). If it cannot be held,
             // nothing was published and the plan is left claimed as it is:
@@ -743,6 +1021,8 @@ pub struct ApplyArgs<'a> {
     pub head_version_id: &'a str,
     /// Whether this VTA holds the change for a step-up bound to the plan.
     pub step_up: bool,
+    /// Which key signs the entry.
+    pub authority: EntryAuthority,
 }
 
 /// What an apply request came to.
@@ -878,7 +1158,7 @@ where
             return Err(e.into());
         }
     };
-    match apply(deps, auth, claimed, &change, channel).await {
+    match apply(deps, auth, claimed, &change, args.authority, channel).await {
         Ok(appended) => Ok(ApplyOutcome::Applied {
             plan: Box::new(plan),
             appended,
@@ -916,7 +1196,8 @@ pub fn publication(appended: &Appended) -> Value {
 }
 
 /// The local half, each step idempotent: the log and the record (skipped when
-/// an earlier attempt wrote them) and the published marker.
+/// an earlier attempt wrote them), the published marker, and the webvh key
+/// handles superseded.
 ///
 /// No webvh key handles are installed. Handles are what the single-key update
 /// path (`update::run_update`) signs with, and that path refuses a key-role
@@ -947,7 +1228,15 @@ pub(super) async fn commit_local(
     if hosted {
         webvh_store::set_published_version(deps.webvh_ks, did, &entry.version_id).await?;
     }
-    webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id).await
+    webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id)
+        .await?;
+    // And every handle of the key the entry revealed, whichever version
+    // installed it: a raise reveals the level-1 key, whose handle may be older
+    // than the base when the head inherited its update keys. Here rather than
+    // in the apply, so the reconciler's completion of a held raise supersedes
+    // it too.
+    webvh_keys::supersede_handles_of_key(deps.keys_ks, &record.scid, &entry.revealed_multibase)
+        .await
 }
 
 pub(super) async fn publish(

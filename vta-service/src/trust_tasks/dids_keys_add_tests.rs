@@ -805,6 +805,7 @@ async fn declare_level_3(h: &H, sa: &Caller, did: &str) {
         &EntryChange {
             document: Some(document),
         },
+        crate::operations::did_webvh::key_role_append::EntryAuthority::RoleKey,
         "test",
     )
     .await

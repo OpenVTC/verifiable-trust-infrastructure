@@ -95,6 +95,7 @@ struct OfflineDeps {
     imported_ks: KeyspaceHandle,
     contexts_ks: KeyspaceHandle,
     webvh_ks: KeyspaceHandle,
+    plans_ks: KeyspaceHandle,
     webs_ks: KeyspaceHandle,
     audit_sink: vta_audit::SharedAuditSink,
     drains_ks: KeyspaceHandle,
@@ -123,6 +124,7 @@ impl OfflineDeps {
             imported_ks: &self.imported_ks,
             contexts_ks: &self.contexts_ks,
             webvh_ks: &self.webvh_ks,
+            plans_ks: &self.plans_ks,
             webs_ks: &self.webs_ks,
             webs_host: None,
             audit: &self.audit_sink,
@@ -168,6 +170,7 @@ async fn build_offline_deps(
     let audit_sink: vta_audit::SharedAuditSink =
         vta_audit::shared_keyspace_sink(cs.keyspace(crate::keyspaces::AUDIT)?);
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let webs_ks = cs.keyspace(crate::keyspaces::WEBS)?;
     let drains_ks = cs.keyspace(crate::keyspaces::DRAINS)?;
     let snapshot_ks = cs.keyspace(snapshot::KEYSPACE_NAME)?;
@@ -219,6 +222,7 @@ async fn build_offline_deps(
         imported_ks,
         contexts_ks,
         webvh_ks,
+        plans_ks,
         webs_ks,
         audit_sink,
         drains_ks,

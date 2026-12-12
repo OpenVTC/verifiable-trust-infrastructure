@@ -20,7 +20,7 @@ fn bound(role: &str) -> RoleBinding {
     }
 }
 
-const ALL_USES: [KeyUse<'static>; 7] = [
+const ALL_USES: [KeyUse<'static>; 9] = [
     KeyUse::GeneralSigning,
     KeyUse::IdentityMessaging { did: DID },
     KeyUse::IdentityMessaging { did: OTHER },
@@ -28,7 +28,29 @@ const ALL_USES: [KeyUse<'static>; 7] = [
     KeyUse::HistoryEntry { did: OTHER },
     KeyUse::AttestationArtefact { did: DID },
     KeyUse::AttestationArtefact { did: OTHER },
+    KeyUse::RaiseEntry { did: DID },
+    KeyUse::RaiseEntry { did: OTHER },
 ];
+
+/// CONVENTIONS §3.5: a raise is signed by the level-1 key no role holds, so
+/// no bound key serves it — its own identity's `update` key neither.
+#[test]
+fn no_role_serves_a_raise() {
+    for role in [
+        "attestation",
+        "update",
+        "operational",
+        "messaging",
+        "authenticator",
+    ] {
+        for did in [DID, OTHER] {
+            assert!(
+                check_use(&bound(role), KeyUse::RaiseEntry { did }).is_err(),
+                "{role} served a raise of {did}"
+            );
+        }
+    }
+}
 
 #[test]
 fn vti_vta_009_an_attestation_key_signs_only_its_own_identitys_artefacts() {

@@ -292,6 +292,7 @@ mod tests {
             imported_ks: &fx.keyspace(crate::keyspaces::IMPORTED_SECRETS),
             contexts_ks: &fx.keyspace(crate::keyspaces::CONTEXTS),
             webvh_ks: &fx.keyspace(crate::keyspaces::WEBVH),
+            plans_ks: &fx.keyspace(crate::keyspaces::DIDS_PLANS),
             // Never compares a host's listing.
             webs_ks: None,
             delete_cascade: None,

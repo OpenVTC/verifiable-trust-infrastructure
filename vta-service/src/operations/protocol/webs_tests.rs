@@ -212,6 +212,7 @@ impl Env {
             imported_ks: &self.ts.imported_ks,
             contexts_ks: &self.ts.contexts_ks,
             webvh_ks: &self.ts.webvh_ks,
+            plans_ks: &self.ts.dids_plans_ks,
             webs_ks: &self.ts.webs_ks,
             webs_host: Some(&self.host),
             audit: &self.ts.audit,

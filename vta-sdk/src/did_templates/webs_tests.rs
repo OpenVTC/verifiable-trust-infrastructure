@@ -265,9 +265,11 @@ fn each_rule_refuses_with_its_reason_and_members() {
         ),
         (
             "a member the derivation does not render",
-            |t| t["document"]["keyAssurance"] = json!(2),
+            // Not `keyAssurance`: a single-key template's document may not
+            // declare it at all (`validate::check_key_roles`).
+            |t| t["document"]["profile"] = json!("x"),
             NotRepresentableReason::DocumentMember,
-            &["/document/keyAssurance"],
+            &["/document/profile"],
         ),
     ];
     for (what, edit, reason, members) in cases {
