@@ -334,14 +334,148 @@ pub fn spawn(
     })
 }
 
-/// One pass: settle every quarantined plan, then every identity plan claimed
-/// longer ago than the apply lease.
+/// The audit action of a pending retirement resolved without its plan.
+pub const MARK_RESOLVED_ACTION: &str = "did.keys.retirementResolved";
+
+/// What became of a pending retirement whose plan is gone
+/// ([`resolve_orphaned_marks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkResolution {
+    /// The identity's document no longer lists the key: its record is
+    /// retired.
+    Retired,
+    /// The identity still lists the key: the mark is lifted.
+    Lifted,
+}
+
+/// Resolve every pending retirement (`role_keys::RETIRE_PENDING_PREFIX`)
+/// whose plan no longer exists — brought back by a restore without its plan
+/// (`keys` is backed up, `dids_plans` is not), or left by a crash between two
+/// writes. Under the identity's update lock, the mark and the plan read
+/// again: if the identity's document no longer lists the key (by id or by
+/// public key), or the identity is gone, its record is retired — the key was
+/// removed, and a removed key is used for nothing (VTI-KEY-125); otherwise
+/// the mark is lifted, the removal never having been committed. Each is
+/// audited [`MARK_RESOLVED_ACTION`] and logged with `security_alert`. A mark
+/// this build cannot read is left, refusing its key, and alerted: `vta
+/// key-roles marks lift` is the operator's exit.
+pub async fn resolve_orphaned_marks(
+    plans_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+) -> Result<Vec<(String, MarkResolution)>, AppError> {
+    use crate::operations::dids::role_keys::{
+        lift_pending_retirement, pending_retirements, retirement_pending,
+    };
+    let plans = PlanStore::new(plans_ks);
+    let mut out = Vec::new();
+    for (key_id, mark) in pending_retirements(keys_ks).await? {
+        let Some(mark) = mark else {
+            error!(security_alert = true, key_id = %key_id,
+                "a pending retirement cannot be read; its key stays refused until an operator \
+                 lifts it (vta key-roles marks lift)");
+            continue;
+        };
+        if plan_exists(&plans, &mark.preview_id).await? {
+            continue;
+        }
+        let _guard = DID_UPDATE_LOCKS.acquire(&mark.did).await;
+        // Read again under the lock: an apply that held it may have spent
+        // the mark with its plan.
+        if !retirement_pending(keys_ks, &key_id).await?
+            || plan_exists(&plans, &mark.preview_id).await?
+        {
+            continue;
+        }
+        let record: Option<vta_sdk::keys::KeyRecord> =
+            keys_ks.get(crate::keys::store_key(&key_id)).await?;
+        let listed = match (read_head(webvh_ks, &mark.did).await?, &record) {
+            (Some(head), record) => head.document["verificationMethod"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|vm| {
+                    let id = vm["id"].as_str().unwrap_or_default();
+                    let full = if id.starts_with('#') {
+                        format!("{}{id}", mark.did)
+                    } else {
+                        id.to_string()
+                    };
+                    full == key_id
+                        || record.as_ref().is_some_and(|r| {
+                            vm["publicKeyMultibase"].as_str() == Some(r.public_key.as_str())
+                        })
+                }),
+            (None, _) => false,
+        };
+        let resolution = if listed {
+            lift_pending_retirement(keys_ks, &key_id).await?;
+            MarkResolution::Lifted
+        } else {
+            if let Some(mut r) = record.filter(|r| r.status == vta_sdk::keys::KeyStatus::Active) {
+                r.status = vta_sdk::keys::KeyStatus::Revoked;
+                r.updated_at = chrono::Utc::now();
+                keys_ks.insert(crate::keys::store_key(&key_id), &r).await?;
+            }
+            lift_pending_retirement(keys_ks, &key_id).await?;
+            MarkResolution::Retired
+        };
+        let detail = format!(
+            "previewId={} did={} resolution={}",
+            mark.preview_id,
+            mark.did,
+            match resolution {
+                MarkResolution::Retired => "retired (the document no longer lists the key)",
+                MarkResolution::Lifted => "lifted (the document still lists the key)",
+            }
+        );
+        warn!(security_alert = true, key_id = %key_id, detail = %detail,
+            "a pending retirement whose plan is gone was resolved");
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            MARK_RESOLVED_ACTION,
+            actor,
+            Some(&key_id),
+            "success",
+            None,
+            None,
+            Some(&detail),
+        )
+        .await;
+        out.push((key_id, resolution));
+    }
+    Ok(out)
+}
+
+async fn plan_exists(plans: &PlanStore<'_>, preview_id: &str) -> Result<bool, AppError> {
+    Ok(
+        plans.get(preview_id).await?.is_some()
+            || plans.get_quarantined(preview_id).await?.is_some(),
+    )
+}
+
+/// One pass: resolve the pending retirements whose plans are gone, settle
+/// every quarantined plan, then every identity plan claimed longer ago than
+/// the apply lease.
 pub async fn reconcile_stalled(
     deps: &AppendDeps<'_>,
     clock: Clock<'_>,
 ) -> Result<Vec<(String, Reconciled)>, AppError> {
     let plans = PlanStore::new(deps.plans_ks);
     let mut out = Vec::new();
+    if let Err(e) = resolve_orphaned_marks(
+        deps.plans_ks,
+        deps.keys_ks,
+        deps.webvh_ks,
+        deps.audit,
+        ACTOR,
+    )
+    .await
+    {
+        warn!(error = %e, "pending retirements without a plan could not be resolved this pass");
+    }
     for plan in plans.quarantined().await? {
         match settle_quarantined(deps, &plan, clock).await {
             Ok(Some(r)) => out.push((plan.preview_id.clone(), r)),
@@ -456,6 +590,12 @@ async fn settle(
     let Some(prepared) = claimed.plan().prepared.clone() else {
         // Nothing was signed, so nothing was published: hand it back. A
         // release the store refuses leaves it claimed for the next pass.
+        // Its pending retirements (an apply that marked and then stopped
+        // before holding its entry) are lifted first: the keys are still the
+        // identity's. A crash between the two leaves the plan claimed, and
+        // the next pass lifts them again.
+        crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &preview_id)
+            .await?;
         plans.release(claimed).await?;
         return Ok(Reconciled::Released);
     };

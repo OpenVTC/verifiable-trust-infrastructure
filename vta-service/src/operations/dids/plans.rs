@@ -889,6 +889,18 @@ pub async fn sweep(
             report.kept.push(id);
             continue;
         }
+        // A reapable plan holds no signed entry, so nothing it would remove
+        // was published: its pending retirements are lifted before it goes,
+        // so none outlives it (a crash between the two leaves the plan, and
+        // the next sweep lifts them again).
+        if let Err(e) =
+            super::role_keys::clear_pending_retirements(keys_ks, &reapable.plan.preview_id).await
+        {
+            tracing::warn!(preview_id = %id, error = %e,
+                "a reapable plan's pending retirements could not be lifted; it is kept");
+            report.kept.push(id);
+            continue;
+        }
         let lapsed = !matches!(reapable.plan.state, PlanState::Aborted { .. });
         if store.reap(reapable).await? {
             report.reaped.push((id, lapsed));

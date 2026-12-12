@@ -2628,6 +2628,7 @@ async fn create_vta_did_webs(
         key_engine,
         config,
         did_resolver: &did_resolver,
+        identity_secrets: None,
     };
     // The same create a TEE VTA's first boot runs (`tee_webs`).
     let mut spec = OwnWebsIdentity::new(server_did, domain, "cli:setup");

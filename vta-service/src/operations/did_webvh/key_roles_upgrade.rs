@@ -733,6 +733,35 @@ async fn preview(
         PreviousKeys::Keep => Some(kept_key(deps, context_id, single).await?),
         _ => None,
     };
+    // Every record of the material the raise takes out or keeps must go with
+    // it, or the key stays usable under another record (VTI-KEY-125,
+    // VTI-KEY-071). One the identity does not hold — another context's, an
+    // imported key, the VTA's own, another identity's — is never retired by
+    // this identity's change: the raise is refused before anything is
+    // minted (#3244 re-review).
+    let removed: Vec<(String, String)> = previous
+        .iter()
+        .filter(|p| {
+            kept.as_ref().is_none_or(|k| {
+                k.public_key_multibase != p.public_key_multibase
+                    || k.fragment()
+                        .ok()
+                        .is_some_and(|f| format!("{did}#{f}") != p.id)
+            })
+        })
+        .map(|p| (p.id.clone(), p.public_key_multibase.clone()))
+        .collect();
+    let scope = crate::operations::dids::role_keys::removal_scope(
+        deps.keys_ks,
+        did,
+        Some(context_id),
+        &removed,
+        kept.as_slice(),
+    )
+    .await?;
+    if !scope.foreign.is_empty() {
+        return Err(crate::operations::dids::role_keys::refuse_foreign(did, &scope.foreign).into());
+    }
     // The level-1 update authority this entry reveals, resolved now so the
     // preview names it and an identity this VTA cannot sign for is refused
     // before anything is minted.
@@ -1018,6 +1047,24 @@ async fn apply(
     preview_id: &str,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let digest = digest(request)?;
+    // Again at apply, before anything is signed: a record of the material
+    // the plan removes or keeps that the identity does not hold refuses the
+    // raise (see `preview`).
+    if let Some(plan) = PlanStore::new(deps.plans_ks).get(preview_id).await? {
+        let scope = crate::operations::dids::role_keys::plan_removal_scope(
+            deps.keys_ks,
+            &plan,
+            &head.record.did,
+        )
+        .await?;
+        if !scope.foreign.is_empty() {
+            return Err(crate::operations::dids::role_keys::refuse_foreign(
+                &head.record.did,
+                &scope.foreign,
+            )
+            .into());
+        }
+    }
     let args = ApplyArgs {
         type_uri: request.type_uri,
         did: request.did,

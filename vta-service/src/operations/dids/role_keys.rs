@@ -113,65 +113,133 @@ pub async fn schedules_for(
 }
 
 /// The prefix of a pending retirement in the `keys` keyspace:
-/// `retire_pending:<key id>` → the `previewId` of the plan whose signed entry
-/// removes the key. Written before that entry is published and removed, as
-/// the key's record is retired, when the plan is activated
-/// ([`activate_and_complete`]). Between the two the key is out of force
-/// (`key_custody::require_key_in_force`): a crash after the entry is
-/// published and before its keys are retired leaves the key refused, never
-/// usable (R2.1, fail-safe). The marks are lifted
-/// ([`clear_pending_retirements`]) only where the entry is known never to be
-/// committed: not held, released by the host, superseded, or its identity
-/// gone. A plan whose fate is unknown (stalled, quarantined) keeps them, and
-/// its keys stay refused until it is adopted or discarded: availability is
-/// given up, never the rule.
+/// `retire_pending:<key id>` → a [`RetirementMark`] naming the plan whose
+/// signed entry removes the key and the identity it removes it from. Written
+/// before that entry is held, and spent, as the key's record is retired, when
+/// the plan is activated ([`activate_and_complete`]). Between the two the key
+/// is out of force (`key_custody::require_key_in_force`): a crash after the
+/// entry is published and before its keys are retired leaves the key refused,
+/// never usable (R2.1, fail-safe).
+///
+/// Lifted ([`clear_pending_retirements`]) only where the plan's entry is known
+/// never to be committed: the apply did not hold it (and the plan, read again,
+/// holds no signed entry from another attempt), the reconciler hands back a
+/// plan that signed nothing, the sweep reaps a plan, the host never took it,
+/// it was superseded, or its identity is gone. A plan whose fate is unknown
+/// (stalled, quarantined) keeps them: its keys stay refused until it is
+/// adopted or discarded — availability is given up, never the rule.
+///
+/// A mark whose plan no longer exists — the `keys` keyspace is backed up and
+/// `dids_plans` is not, so a restore brings marks without their plans; or a
+/// crash between two writes — is **resolved** by the reconciler, every pass
+/// and shortly after boot (`key_role_reconcile::resolve_orphaned_marks`): if
+/// the identity's document no longer lists the key, its record is retired;
+/// otherwise the mark is lifted. Offline, `vta key-roles marks list` shows
+/// every mark and `vta key-roles marks lift <keyId>` lifts one whose plan is
+/// gone, audited with `security_alert`.
 pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
+
+/// What a [`RETIRE_PENDING_PREFIX`] row holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetirementMark {
+    /// The plan whose entry removes the key.
+    pub preview_id: String,
+    /// The identity (its log DID) the entry removes it from.
+    pub did: String,
+}
 
 fn retire_pending_key(key_id: &str) -> String {
     format!("{RETIRE_PENDING_PREFIX}{key_id}")
 }
 
 /// Whether a pending retirement holds `key_id` (see [`RETIRE_PENDING_PREFIX`]).
+/// Any row does, readable or not: an unreadable one refuses, as every other
+/// unreadable row the gate reads does.
 pub async fn retirement_pending(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<bool, AppError> {
     Ok(keys_ks.get_raw(retire_pending_key(key_id)).await?.is_some())
 }
 
-/// Mark, before its entry is published, every record `plan` will retire when
-/// it is activated (see [`RETIRE_PENDING_PREFIX`]). The same scope as the
-/// retirement itself ([`records_removed_by`]).
+/// Every pending retirement: the key id, and its mark (`None` if this build
+/// cannot read it).
+pub async fn pending_retirements(
+    keys_ks: &KeyspaceHandle,
+) -> Result<Vec<(String, Option<RetirementMark>)>, AppError> {
+    Ok(keys_ks
+        .prefix_iter_raw(RETIRE_PENDING_PREFIX)
+        .await?
+        .into_iter()
+        .map(|(raw_key, value)| {
+            let key_id =
+                String::from_utf8_lossy(&raw_key[RETIRE_PENDING_PREFIX.len()..]).into_owned();
+            (key_id, serde_json::from_slice(&value).ok())
+        })
+        .collect())
+}
+
+/// Lift the pending retirement of `key_id`, whatever it names.
+pub async fn lift_pending_retirement(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<(), AppError> {
+    keys_ks.remove(retire_pending_key(key_id)).await?;
+    Ok(())
+}
+
+/// Mark, before its entry is held, every record `plan` will retire when it is
+/// activated (see [`RETIRE_PENDING_PREFIX`]). The same scope as the
+/// retirement itself ([`plan_removal_scope`]); a change whose material a
+/// foreign record holds is refused here, before it is published, as it was
+/// at preview.
 pub async fn mark_pending_retirements(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
     did: &str,
 ) -> Result<(), AppError> {
-    let removed = records_removed_by(keys_ks, plan, did, &Default::default()).await?;
-    if removed.is_empty() {
+    let scope = plan_removal_scope(keys_ks, plan, did).await?;
+    if !scope.foreign.is_empty() {
+        return Err(refuse_foreign(did, &scope.foreign));
+    }
+    if scope.retire.is_empty() {
         return Ok(());
     }
+    let mark = RetirementMark {
+        preview_id: plan.preview_id.clone(),
+        did: did.to_string(),
+    };
     let mut batch = Batch::new();
-    for (_, _, record) in &removed {
-        batch.insert(
-            retire_pending_key(&record.key_id),
-            &serde_json::json!(plan.preview_id),
-        )?;
+    for (_, _, record) in &scope.retire {
+        batch.insert(retire_pending_key(&record.key_id), &mark)?;
     }
     keys_ks.apply_batch(batch).await?;
     Ok(())
 }
 
+/// The rows of the pending retirements `preview_id` holds, for a batch to
+/// remove.
+async fn marks_of(keys_ks: &KeyspaceHandle, preview_id: &str) -> Result<Vec<Vec<u8>>, AppError> {
+    Ok(keys_ks
+        .prefix_iter_raw(RETIRE_PENDING_PREFIX)
+        .await?
+        .into_iter()
+        .filter(|(_, value)| {
+            serde_json::from_slice::<RetirementMark>(value)
+                .is_ok_and(|m| m.preview_id == preview_id)
+        })
+        .map(|(raw_key, _)| raw_key.to_vec())
+        .collect())
+}
+
 /// Lift the pending retirements of the plan `preview_id`, whose entry is
-/// known never to be committed (it was not held, the host never took it, it
-/// was superseded, or its identity is gone): the keys it would have removed
-/// are still the identity's, and in force again.
+/// known never to be committed (see [`RETIRE_PENDING_PREFIX`]): the keys it
+/// would have removed are still the identity's, and in force again.
 pub async fn clear_pending_retirements(
     keys_ks: &KeyspaceHandle,
     preview_id: &str,
 ) -> Result<(), AppError> {
     let mut batch = Batch::new();
-    for (raw_key, value) in keys_ks.prefix_iter_raw(RETIRE_PENDING_PREFIX).await? {
-        if serde_json::from_slice::<String>(&value).ok().as_deref() == Some(preview_id) {
-            batch.remove(raw_key);
-        }
+    for raw_key in marks_of(keys_ks, preview_id).await? {
+        batch.remove(raw_key);
     }
     if !batch.is_empty() {
         keys_ks.apply_batch(batch).await?;
@@ -428,8 +496,6 @@ async fn activation_batch(
     let now = Utc::now();
     let mut batch = Batch::new();
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
-    // The records this batch already retires, so none is written twice.
-    let mut retired_ids = std::collections::HashSet::new();
     for key in &plan.pending_keys {
         let (record, bound) = records_for(&plan, key, did, level, now)?;
         let record_key = crate::keys::store_key(&record.key_id);
@@ -443,8 +509,6 @@ async fn activation_batch(
                 batch.require_absent(binding_row.clone());
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
-                retire_other_records(keys_ks, &record, did, now, &mut batch, &mut retired_ids)
-                    .await?;
                 if let Some(switch) = &key.switch {
                     schedule_switch(
                         keys_ks,
@@ -469,7 +533,14 @@ async fn activation_batch(
         }
         key_ids.push(record.key_id);
     }
-    for (raw_key, value, record) in records_removed_by(keys_ks, &plan, did, &retired_ids).await? {
+    // Every record of the material the change took out, or binds, goes with
+    // it. A foreign holder was refused before the entry was published; one
+    // met now (it appeared since) is alerted and left: the change is durable.
+    let scope = plan_removal_scope(keys_ks, &plan, did).await?;
+    for record in &scope.foreign {
+        alert_foreign(record, did, "met after the change was published");
+    }
+    for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
         retired.updated_at = now;
@@ -478,10 +549,8 @@ async fn activation_batch(
     }
     // The plan's pending retirements are spent with it: the records they
     // held are retired in this batch (or were, by an earlier attempt).
-    for (raw_key, value) in keys_ks.prefix_iter_raw(RETIRE_PENDING_PREFIX).await? {
-        if serde_json::from_slice::<String>(&value).ok().as_deref() == Some(&plan.preview_id) {
-            batch.remove(raw_key);
-        }
+    for raw_key in marks_of(keys_ks, &plan.preview_id).await? {
+        batch.remove(raw_key);
     }
     Ok((batch, key_ids))
 }
@@ -558,50 +627,6 @@ async fn schedule_switch(
     Ok(())
 }
 
-/// Retire, in `batch`, every other active record of `record`'s key material
-/// that no role holds — `keep`'s level-1 record of the key it binds as
-/// `operational`. A key serves one role of one identity (VTI-KEY-071), and an
-/// unbound record passes `require_key_use` for any use, so the old key id
-/// must not stay usable beside the bound one (#3238 review). Each is
-/// compare-and-set against the record read.
-///
-/// Scoped as [`records_removed_by`] is: only a derived record of the same
-/// context, named under `did`. A record of the same material anywhere else is
-/// never touched, and the match is alerted.
-async fn retire_other_records(
-    keys_ks: &KeyspaceHandle,
-    record: &KeyRecord,
-    did: &str,
-    now: chrono::DateTime<Utc>,
-    batch: &mut Batch,
-    retired_ids: &mut std::collections::HashSet<String>,
-) -> Result<(), ActivateError> {
-    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
-        let Ok(other) = serde_json::from_slice::<KeyRecord>(&value) else {
-            continue;
-        };
-        if other.key_id == record.key_id
-            || other.public_key != record.public_key
-            || other.status != vta_sdk::keys::KeyStatus::Active
-            || retired_ids.contains(&other.key_id)
-            || binding(keys_ks, &other.key_id).await?.is_some()
-        {
-            continue;
-        }
-        if !retirable_for(&other, did, record.context_id.as_deref()) {
-            alert_out_of_scope(&other, did, "the same key material as a key it binds");
-            continue;
-        }
-        retired_ids.insert(other.key_id.clone());
-        let mut retired = other;
-        retired.status = vta_sdk::keys::KeyStatus::Revoked;
-        retired.updated_at = now;
-        batch.require_unchanged(raw_key.clone(), value);
-        batch.insert(raw_key, &retired)?;
-    }
-    Ok(())
-}
-
 /// The context the plan mints its keys in: the identity's own.
 fn plan_context(plan: &Plan) -> Option<&str> {
     plan.pending_keys.iter().find_map(|k| match &k.material {
@@ -611,14 +636,10 @@ fn plan_context(plan: &Plan) -> Option<&str> {
     })
 }
 
-/// Whether `record` is one a change to `did` may retire: a key this VTA
-/// derived for that identity — named under `did`, derived, and in the
-/// identity's context when it is known. Never a key of another context, of
-/// the VTA's own identity, or one the VTA did not mint for this identity. A
-/// document names keys by their public halves, and those are public: a
-/// caller who lists another tenant's, or the VTA's own, public key in its
-/// document must not be able to retire that key (#3244 review).
-fn retirable_for(record: &KeyRecord, did: &str, context: Option<&str>) -> bool {
+/// Whether `record` is named as a key this VTA derived for the identity
+/// `did`: under `did`, derived, and in the identity's context when it is
+/// known.
+fn named_for(record: &KeyRecord, did: &str, context: Option<&str>) -> bool {
     record.origin == KeyOrigin::Derived
         && record
             .key_id
@@ -627,10 +648,9 @@ fn retirable_for(record: &KeyRecord, did: &str, context: Option<&str>) -> bool {
         && context.is_none_or(|c| record.context_id.as_deref() == Some(c))
 }
 
-/// A record a change would have retired by its key material, left alone
-/// because it is not the identity's own: alerted, since only a document
-/// naming another party's public key produces one.
-fn alert_out_of_scope(record: &KeyRecord, did: &str, why: &str) {
+/// A record of a key a change takes out of an identity, or binds, that the
+/// identity does not hold: alerted wherever it is met.
+fn alert_foreign(record: &KeyRecord, did: &str, why: &str) {
     tracing::error!(
         audit = true,
         security_alert = true,
@@ -638,69 +658,182 @@ fn alert_out_of_scope(record: &KeyRecord, did: &str, why: &str) {
         key_id = %record.key_id,
         context = record.context_id.as_deref().unwrap_or("-"),
         why,
-        "a change to an identity matched a key that is not its own; the key was not retired"
+        "a change to an identity names key material another record holds"
     );
 }
 
-/// The records `plan`'s published change takes out of the identity `did` —
-/// each `retireKey` or `revokeKey` of its previewed changes (an upgrade's
-/// `previousKeys: retire | revoke`, and step 10's `keys/retire` /
-/// `keys/revoke`) — with each one's raw key and stored value, for a
-/// compare-and-set. "When a key has been retired, it can't be used"
-/// (VTI-KEY-125): a record left `active` would pass every door that reads
-/// the record, and an unbound one every use `require_key_use` admits.
+/// What a change does to the stored records of the keys it takes out of an
+/// identity (its `retireKey` / `revokeKey` changes) and of the material it
+/// binds to a role (`keep`): see [`removal_scope`].
+#[derive(Debug, Default)]
+pub struct RemovalScope {
+    /// The identity's own records of that material, retired with the change,
+    /// each with its raw key and stored value for a compare-and-set.
+    pub retire: Vec<(Vec<u8>, Vec<u8>, KeyRecord)>,
+    /// Active records of that material the identity does not hold: another
+    /// context's, an imported one, the VTA's own, another identity's. A
+    /// change with any is refused before it is published.
+    pub foreign: Vec<KeyRecord>,
+}
+
+/// Which stored records hold the key material a change to `did` takes out
+/// (`removed`: each `(verificationMethod, publicKeyMultibase)`) or binds to a
+/// role (`pending`, `keep`'s kept key among them), and of those which are the
+/// identity's own.
 ///
-/// Matched by key id (the method id), or by public key among records no
-/// role holds — the level-1 record of the same material — and only within
-/// [`retirable_for`]'s scope. Never a bound record by material: `keep` binds
-/// the single key's material as `operational`, and that record stays.
-async fn records_removed_by(
+/// "When a key has been retired, it can't be used" (VTI-KEY-125), and a key
+/// serves one role of one identity (VTI-KEY-071): every active record of the
+/// material must go with the change, or the private key stays reachable under
+/// it. A record is the identity's own when it is named under `did`, derived
+/// and of the identity's context, or when it is a second record of the same
+/// key — derived, same context, same seed generation and derivation path,
+/// such as the record `vta/webvh/dids/create` was given with `signing_key_id`
+/// beside the `{did}#key-0` it wrote (#3244 re-review). Nobody can plant one:
+/// the path is under the context's base, and the VTA allocates it.
+///
+/// Every other active record of the material is `foreign`: retiring it would
+/// reach a key the identity does not hold (public keys are public, so a
+/// document can name anyone's), and leaving it would leave the key usable.
+/// Such a change is refused at preview and at apply, never published.
+/// Records bound to this identity's roles (the key `keep` binds, a
+/// re-attempt's own records) are neither.
+pub async fn removal_scope(
     keys_ks: &KeyspaceHandle,
-    plan: &Plan,
     did: &str,
-    retired_ids: &std::collections::HashSet<String>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>, KeyRecord)>, AppError> {
-    let context = plan_context(plan);
-    let removed: Vec<(&str, &str)> = plan.preview["changes"]
+    context: Option<&str>,
+    removed: &[(String, String)],
+    pending: &[PendingKey],
+) -> Result<RemovalScope, AppError> {
+    use std::collections::HashSet;
+    let bound_ids: HashSet<String> = pending
+        .iter()
+        .filter_map(|k| k.fragment().ok().map(|f| format!("{did}#{f}")))
+        .collect();
+    let mut own: HashSet<(Option<u32>, String, String)> = pending
+        .iter()
+        .filter_map(|k| match &k.material {
+            PendingMaterial::Derived {
+                context_id,
+                derivation_path,
+                seed_id,
+            } if context.is_none_or(|c| c == context_id) => Some((
+                Some(*seed_id),
+                derivation_path.clone(),
+                k.public_key_multibase.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let materials: HashSet<&str> = removed
+        .iter()
+        .map(|(_, pk)| pk.as_str())
+        .chain(pending.iter().map(|k| k.public_key_multibase.as_str()))
+        .filter(|pk| !pk.is_empty())
+        .collect();
+    let mut scope = RemovalScope::default();
+    if materials.is_empty() && removed.is_empty() {
+        return Ok(scope);
+    }
+    let mut undecided = Vec::new();
+    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if record.status != KeyStatus::Active || bound_ids.contains(&record.key_id) {
+            continue;
+        }
+        let by_id = removed.iter().any(|(vm, _)| *vm == record.key_id);
+        if !by_id && !materials.contains(record.public_key.as_str()) {
+            continue;
+        }
+        if let Some(b) = binding(keys_ks, &record.key_id).await? {
+            if b.did != did {
+                scope.foreign.push(record);
+            }
+            continue;
+        }
+        if named_for(&record, did, context) {
+            own.insert((
+                record.seed_id,
+                record.derivation_path.clone(),
+                record.public_key.clone(),
+            ));
+            scope
+                .retire
+                .push((raw_key.to_vec(), value.to_vec(), record));
+        } else {
+            undecided.push((raw_key.to_vec(), value.to_vec(), record));
+        }
+    }
+    for (raw_key, value, record) in undecided {
+        let same_key = record.origin == KeyOrigin::Derived
+            && context.is_none_or(|c| record.context_id.as_deref() == Some(c))
+            && own.contains(&(
+                record.seed_id,
+                record.derivation_path.clone(),
+                record.public_key.clone(),
+            ));
+        if same_key {
+            scope.retire.push((raw_key, value, record));
+        } else {
+            scope.foreign.push(record);
+        }
+    }
+    Ok(scope)
+}
+
+/// The `(verificationMethod, publicKeyMultibase)` of each `retireKey` and
+/// `revokeKey` of `plan`'s previewed changes.
+fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
+    plan.preview["changes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| matches!(c["op"].as_str(), Some("retireKey" | "revokeKey")))
         .filter_map(|c| {
             Some((
-                c["verificationMethod"].as_str()?,
-                c["publicKeyMultibase"].as_str().unwrap_or_default(),
+                c["verificationMethod"].as_str()?.to_string(),
+                c["publicKeyMultibase"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             ))
         })
-        .collect();
-    let mut out = Vec::new();
-    if removed.is_empty() {
-        return Ok(out);
+        .collect()
+}
+
+/// [`removal_scope`] of the change `plan` holds for `did`.
+pub async fn plan_removal_scope(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+) -> Result<RemovalScope, AppError> {
+    removal_scope(
+        keys_ks,
+        did,
+        plan_context(plan),
+        &plan_removals(plan),
+        &plan.pending_keys,
+    )
+    .await
+}
+
+/// The refusal of a change whose key material another record holds
+/// ([`RemovalScope::foreign`]), alerted. Names no record: they may be
+/// another tenant's.
+pub fn refuse_foreign(did: &str, foreign: &[KeyRecord]) -> AppError {
+    for record in foreign {
+        alert_foreign(record, did, "refused before it was published");
     }
-    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
-        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
-            continue;
-        };
-        if record.status != vta_sdk::keys::KeyStatus::Active || retired_ids.contains(&record.key_id)
-        {
-            continue;
-        }
-        let by_id = removed.iter().any(|(vm, _)| *vm == record.key_id);
-        let by_material = !by_id
-            && removed
-                .iter()
-                .any(|(_, pk)| !pk.is_empty() && *pk == record.public_key)
-            && binding(keys_ks, &record.key_id).await?.is_none();
-        if !(by_id || by_material) {
-            continue;
-        }
-        if !retirable_for(&record, did, context) {
-            alert_out_of_scope(&record, did, "a key the change retires or revokes");
-            continue;
-        }
-        out.push((raw_key.to_vec(), value.to_vec(), record));
-    }
-    Ok(out)
+    AppError::Conflict(format!(
+        "{did}'s change takes out or binds key material that {} other key record(s) this VTA \
+         holds also hold (another context's, an imported key, this VTA's own or another \
+         identity's). Retiring it with the change would reach a key {did} does not hold, and \
+         leaving it would leave the key usable, so the change is refused and nothing is \
+         published. Remove the method naming that key from {did}'s document, or revoke the \
+         other record, and preview again",
+        foreign.len()
+    ))
 }
 
 /// The key record and custodian record of one pending key, as `did`'s.

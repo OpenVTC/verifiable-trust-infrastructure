@@ -331,6 +331,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
         service,
         #[cfg(feature = "tsp")]
         tsp,
+        cancel: cancel.clone(),
     });
     tokio::spawn(inbound_loop(Arc::clone(&ctx), cancel.clone()));
     tokio::spawn(watch_key_force(
@@ -338,6 +339,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
         cand.clone(),
         fingerprint.clone(),
         cancel.clone(),
+        Some(Arc::clone(&atm)),
     ));
     tokio::spawn(watch_for_conflict(
         state.clone(),
@@ -443,6 +445,23 @@ struct SessionCtx {
     service: Arc<MessagingService>,
     #[cfg(feature = "tsp")]
     tsp: Option<crate::messaging::tsp_transport::TspTransport>,
+    /// The session's token: cancelled when one of its keys leaves force.
+    cancel: CancellationToken,
+}
+
+impl SessionCtx {
+    /// Whether the session was stopped — a key it holds left force
+    /// ([`watch_key_force`]). Checked by a handler already running before it
+    /// signs or encrypts its answer, so nothing in flight answers with a
+    /// retiring key after the switch (VTI-KEY-122).
+    fn stopped(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            debug!(identifier = %self.me.identifier,
+                "a collected session stopped while an answer was being built — not sent");
+            return true;
+        }
+        false
+    }
 }
 
 async fn inbound_loop(ctx: Arc<SessionCtx>, cancel: CancellationToken) {
@@ -511,6 +530,9 @@ async fn handle_didcomm(ctx: &SessionCtx, inbound: Inbound) {
             "a collected DIDComm message that carries no operation — dropped");
         return;
     };
+    if ctx.stopped() {
+        return;
+    }
     let me = ctx.me.identifier.as_str();
     let reply = Message::build(format!("urn:uuid:{}", uuid::Uuid::new_v4()), typ, body)
         .from(me.to_string())
@@ -553,6 +575,9 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     {
         // The transport's own exchange, answered as its specification
         // requires of a recipient — as the persona.
+        if ctx.stopped() {
+            return;
+        }
         let tsp = ctx.atm.tsp();
         let result = match decide_control(*request, *reply_expected) {
             ControlDecision::Accept => tsp
@@ -580,6 +605,9 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     let Some(reply) = answer_collected(&ctx.state, &ctx.me, &sender, &document).await else {
         return;
     };
+    if ctx.stopped() {
+        return;
+    }
     let Some(tsp) = ctx.tsp.as_ref() else {
         return;
     };
@@ -617,6 +645,7 @@ pub(crate) async fn watch_key_force(
     cand: Candidate,
     fingerprint: String,
     cancel: CancellationToken,
+    atm: Option<Arc<ATM>>,
 ) {
     loop {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -637,6 +666,13 @@ pub(crate) async fn watch_key_force(
                 identifier = %cand.identifier,
                 "a key of a collected identifier left force; its session is stopped and reopened"
             );
+            // Close the socket here too, not only at the collector's next
+            // pass: until it is closed the profile still holds the retiring
+            // keys for the messaging layer's own sends (pickup
+            // acknowledgements).
+            if let Some(atm) = atm {
+                atm.graceful_shutdown().await;
+            }
             state.collection.kick();
             return;
         }

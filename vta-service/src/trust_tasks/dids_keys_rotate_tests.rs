@@ -1797,6 +1797,7 @@ async fn vti_key_122_a_session_stops_signing_with_the_predecessor_at_the_switch(
         cand.clone(),
         fingerprint,
         cancel.clone(),
+        None,
     ));
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert!(!cancel.is_cancelled(), "before the switch the session runs");
@@ -1855,4 +1856,385 @@ async fn the_vtas_own_identity_is_not_raised_nor_its_keys_revoked() {
         vta_sdk::keys::KeyStatus::Active,
         "the VTA's own key stays"
     );
+}
+
+// ---- #3244 third review ----
+
+/// A key minted in `CONTEXT` under `name`; its record id.
+async fn named_key(h: &H, name: &str, key_type: vta_keys::KeyType) -> String {
+    crate::operations::keys::create_key(
+        &h.state.keys_ks,
+        &h.state.internal_ks,
+        &h.state.contexts_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+        &h.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        crate::operations::keys::CreateKeyParams {
+            owner_handle: None,
+            key_type,
+            internal: false,
+            derivation_path: None,
+            key_id: Some(name.into()),
+            mnemonic: None,
+            label: None,
+            context_id: Some(CONTEXT.into()),
+        },
+        "test",
+    )
+    .await
+    .unwrap()
+    .key_id
+}
+
+/// A level-1 did:webvh created with `signing_key_id` and `ka_key_id`: each
+/// of its keys has two records, the named one and the one the creation wrote
+/// under the DID. Its DID and the named records' ids.
+async fn level_one_from_named_keys(h: &H) -> (String, [String; 2]) {
+    use crate::operations::did_webvh::{
+        CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
+    };
+    let signing = named_key(h, "mykey", vta_keys::KeyType::Ed25519).await;
+    let ka = named_key(h, "mykaid", vta_keys::KeyType::X25519).await;
+    let config = h.state.config.read().await;
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = CreateDidWebvhDeps::from_app_state(&h.state, &config, resolver);
+    let did = create_did_webvh(
+        &deps,
+        &Caller::super_admin().auth,
+        CreateDidWebvhParams {
+            context_id: CONTEXT.into(),
+            server_id: None,
+            url: Some("https://named.example/".into()),
+            path_mode: Default::default(),
+            domain: None,
+            label: Some("named".into()),
+            portable: false,
+            add_mediator_service: false,
+            add_tsp_service: Some(false),
+            additional_services: None,
+            pre_rotation_count: 1,
+            did_document: None,
+            did_log: None,
+            set_primary: false,
+            pre_derived: None,
+            signing_key_id: Some(signing.clone()),
+            ka_key_id: Some(ka.clone()),
+            template: None,
+            template_context: None,
+            template_vars: std::collections::HashMap::new(),
+            is_vta_identity: false,
+            did_method: None,
+            scid_also_known_as: Some(false),
+        },
+        "test",
+    )
+    .await
+    .expect("a level-1 identity from named keys")
+    .did;
+    (did, [signing, ka])
+}
+
+/// Raise `did` to level 2 with `previous` (`compromisedSince` with
+/// `revoke`), applied.
+async fn raise_with(h: &H, sa: &Caller, did: &str, previous: &str) -> Value {
+    let mut payload = json!({ "did": did, "toLevel": 2, "previousKeys": previous });
+    if previous == "revoke" {
+        payload["compromisedSince"] = json!("2026-01-01T00:00:00Z");
+    }
+    h.through(sa, payload, |p| async move {
+        body(
+            &super::super::dids_upgrade::handle_upgrade(
+                &h.state,
+                &sa.auth,
+                doc_with(&sa.auth.did, UPGRADE, p),
+            )
+            .await,
+        )
+    })
+    .await
+    .1
+}
+
+/// #3244 third review, must-fix: `vta/webvh/dids/create` with
+/// `signing_key_id` / `ka_key_id` leaves the named record (`mykey`) active
+/// beside the `{did}#key-0` it writes — the same key, same context, seed
+/// generation and path. A raise takes every record of the level-1 material
+/// with it, whatever `previousKeys` says: `retire` and `revoke` retire both
+/// records of both keys; `keep` binds the signing key's material as
+/// `operational` and leaves no other record of it usable. "A retired key is
+/// used for nothing" (VTI-KEY-125), and one key serves one role (VTI-KEY-071).
+#[tokio::test]
+async fn vti_key_125_a_raise_retires_every_record_of_the_level_one_keys() {
+    for previous in ["retire", "revoke", "keep"] {
+        let h = H::new().await;
+        let sa = Caller::super_admin();
+        let (did, [mykey, mykaid]) = level_one_from_named_keys(&h).await;
+        let level_one: Vec<String> = h.head(&did).await.document["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|vm| vm["id"].as_str().map(str::to_string))
+            .collect();
+        assert!(h.may(&mykey, KeyUse::GeneralSigning).await, "{previous}");
+        raise_with(&h, &sa, &did, previous).await;
+        for id in level_one.iter().chain([&mykey, &mykaid]) {
+            let Some(r): Option<vta_sdk::keys::KeyRecord> = h
+                .state
+                .keys_ks
+                .get(crate::keys::store_key(id))
+                .await
+                .unwrap()
+            else {
+                continue;
+            };
+            let bound = crate::operations::dids::role_keys::binding(&h.state.keys_ks, id)
+                .await
+                .unwrap()
+                .is_some();
+            assert!(
+                r.status == vta_sdk::keys::KeyStatus::Revoked || bound,
+                "{previous}: {id} is left active and unbound"
+            );
+        }
+        assert!(
+            !h.may(&mykey, KeyUse::GeneralSigning).await,
+            "{previous}: the named record of the level-1 key signs nothing"
+        );
+        every_door_refuses(&h, &sa, &did, &mykey).await;
+    }
+}
+
+/// #3244 third review, must-fix: a record of the level-1 material the
+/// identity does not hold refuses the raise at preview, and again at apply,
+/// rather than publishing it and leaving the key usable. Here a record under
+/// the identity's own DID but of another context — so the context check is
+/// what refuses, not the name.
+#[tokio::test]
+async fn a_raise_is_refused_while_another_context_holds_the_level_one_key() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let (_own_id, own) = first_key(&h, &did).await;
+    let planted = format!("{did}#planted");
+    plant_record(&h, &own, &planted, Some("context-b"), &own.public_key).await;
+    let version = h.head(&did).await.version_id;
+    let b = body(
+        &super::super::dids_upgrade::handle_upgrade(
+            &h.state,
+            &sa.auth,
+            doc_with(
+                &sa.auth.did,
+                UPGRADE,
+                json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("refused"), "{b}");
+    assert!(
+        !b.to_string().contains("context-b"),
+        "the refusal names no other record"
+    );
+    assert_eq!(h.head(&did).await.version_id, version, "nothing published");
+    assert_eq!(
+        record(&h, &planted).await.status,
+        vta_sdk::keys::KeyStatus::Active
+    );
+
+    // At apply: the record appears after the preview.
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (_own_id, own) = first_key(&h, &did).await;
+    let call = |p: Value| {
+        let h = &h;
+        let sa = &sa;
+        async move {
+            body(
+                &super::super::dids_upgrade::handle_upgrade(
+                    &h.state,
+                    &sa.auth,
+                    doc_with(&sa.auth.did, UPGRADE, p),
+                )
+                .await,
+            )
+        }
+    };
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+    let b = call(payload.clone()).await;
+    let preview = b["payload"]["expects"][0]["hint"].clone();
+    assert_eq!(preview["outcome"], "preview", "{b}");
+    let mut apply = payload;
+    apply["previewId"] = preview["preview"]["previewId"].clone();
+    let held = call(apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let planted = format!("{did}#planted");
+    plant_record(&h, &own, &planted, Some("context-b"), &own.public_key).await;
+    let version = h.head(&did).await.version_id;
+    let b = call(apply).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert_eq!(h.head(&did).await.version_id, version, "nothing published");
+}
+
+/// #3244 third review, should-fix 1: a pending retirement left by a crash
+/// between marking and holding (the plan claimed, nothing signed) is lifted
+/// when the reconciler hands the plan back; one whose plan is gone — reaped,
+/// or a restore that brought the `keys` keyspace without `dids_plans` — is
+/// resolved: lifted while the identity still lists the key, its record
+/// retired once it does not.
+#[tokio::test]
+async fn orphaned_pending_retirements_are_resolved() {
+    use crate::operations::did_webvh::key_role_reconcile::{
+        MarkResolution, resolve_orphaned_marks,
+    };
+    use crate::operations::dids::role_keys::{
+        RetirementMark, mark_pending_retirements, pending_retirements,
+    };
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (own_id, own) = first_key(&h, &did).await;
+
+    // The crash: marked, plan claimed, nothing signed; then the plan is gone
+    // (the sweep reaped it, or a restore dropped it).
+    let claimed = claimed_removal(
+        &h,
+        &did,
+        "retireKey",
+        &[(own_id.clone(), own.public_key.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+        .await
+        .unwrap();
+    assert!(!h.may(&own_id, KeyUse::GeneralSigning).await);
+    let preview_id = claimed.plan().preview_id.clone();
+    h.state
+        .dids_plans_ks
+        .remove(format!("plan:{preview_id}"))
+        .await
+        .unwrap();
+    let resolved = resolve_orphaned_marks(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        &h.state.audit_sink,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Lifted)]);
+    assert!(
+        h.may(&own_id, KeyUse::GeneralSigning).await,
+        "the identity still lists it: in force again"
+    );
+
+    // A mark whose key the identity no longer lists (a restore of a backup
+    // taken while its entry was being published): the record is retired.
+    let unlisted = format!("{did}#gone");
+    plant_record(&h, &own, &unlisted, Some(CONTEXT), "z6MkUnlistedKey").await;
+    h.state
+        .keys_ks
+        .insert(
+            format!("retire_pending:{unlisted}"),
+            &RetirementMark {
+                preview_id: "pv_restored".into(),
+                did: did.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let resolved = resolve_orphaned_marks(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        &h.state.audit_sink,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, vec![(unlisted.clone(), MarkResolution::Retired)]);
+    assert_eq!(
+        record(&h, &unlisted).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.audit_text().await.contains("did.keys.retirementResolved"));
+}
+
+/// #3244 third review, should-fix 1: the reconciler handing back a plan that
+/// marked and signed nothing, and the sweep reaping a lapsed one, lift its
+/// marks.
+#[tokio::test]
+async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
+    use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
+    // Released by the reconciler past the lease.
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (own_id, own) = first_key(&h, &did).await;
+    let claimed = claimed_removal(
+        &h,
+        &did,
+        "retireKey",
+        &[(own_id.clone(), own.public_key.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+        .await
+        .unwrap();
+    let preview_id = claimed.plan().preview_id.clone();
+    drop(claimed);
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+    crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
+        .await
+        .unwrap();
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
+
+    // Reaped by the sweep once lapsed.
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (own_id, own) = first_key(&h, &did).await;
+    let claimed = claimed_removal(
+        &h,
+        &did,
+        "retireKey",
+        &[(own_id.clone(), own.public_key.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+        .await
+        .unwrap();
+    h.plans().release(claimed).await.unwrap();
+    crate::operations::dids::plans::sweep(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.audit_sink,
+        chrono::Utc::now().timestamp() + 86_400,
+    )
+    .await
+    .unwrap();
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
 }

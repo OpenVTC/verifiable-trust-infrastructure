@@ -1029,26 +1029,54 @@ in `retry_safety`.
   records the change, every record named by a `retireKey` / `revokeKey` of the
   plan's changes (by key id, and by material among records no role holds),
   compare-and-set — the path step 10's `keys/retire` and `keys/revoke` will
-  take. **Only the identity's own keys** (#3244 re-review): a document names
-  keys by public halves, which are public, so a caller could list the VTA's
-  own key or another context's in its identity and then retire it with a
-  raise. A record is retired only if it is `Derived`, named under the
-  identity's DID, and of the identity's context (the context the plan mints
-  in); a match outside that is left `active` and logged with
-  `security_alert` (`a_change_never_retires_a_key_that_is_not_the_identitys_own`).
-  The same scope holds `keep`'s retirement of the unbound record of the
-  material it binds. A concurrent label edit or rename fails the batch's
-  compare-and-set; the batch is rebuilt from fresh reads, up to three
-  attempts, rather than stalling the plan with its keys still `active`.
+  take. **Every record of the material, and only the identity's**
+  (`role_keys::removal_scope`; #3244 re-reviews). Every active record of the
+  key material a change takes out (`retireKey` / `revokeKey`) or binds to a
+  role (`keep`'s kept key) must go with it, or the private key stays usable
+  under another record. A record is the identity's own when it is `Derived`,
+  named under the identity's DID and of the identity's context (the context
+  the plan mints in), or when it is a second record of the same key: derived,
+  same context, same seed generation and derivation path — the named record
+  `vta/webvh/dids/create` leaves beside the `{did}#key-0` it writes when given
+  `signing_key_id` / `ka_key_id`. Nobody can plant one: the path is under the
+  context's base, and the VTA allocates it. Those are retired. Any other
+  active record of the material — another context's, an imported key, the
+  VTA's own, another identity's bound key — is **foreign**: a document names
+  keys by their public halves, which are public, so retiring it would reach a
+  key the identity does not hold, and leaving it would leave the key usable.
+  The change is refused (`taskFailed`, `security_alert`, naming no record) at
+  preview, before anything is minted, again at apply before anything is
+  signed, and again before the entry is held; one met only after publication
+  is alerted and left
+  (`vti_key_125_a_raise_retires_every_record_of_the_level_one_keys`,
+  `a_raise_is_refused_while_another_context_holds_the_level_one_key`,
+  `a_change_never_retires_a_key_that_is_not_the_identitys_own`). A concurrent
+  label edit or rename fails the batch's compare-and-set; the batch is
+  rebuilt from fresh reads, up to three attempts, rather than stalling the
+  plan with its keys still `active`.
 - **No crash window between publishing and retiring** (R2.1). Before the
   entry is held, the records it will retire are marked
-  `retire_pending:<key id>` → the plan's `previewId` in the `keys` keyspace,
-  and `require_key_in_force` refuses a marked key. Activation spends the marks
-  in its batch. A crash after the publish therefore leaves the removed keys
-  refused, never usable. The marks are lifted only where the entry is known
-  never to be committed (not held, released by the host, superseded, identity
-  gone); a stalled or quarantined plan keeps them, so its keys stay refused
-  until it is adopted or discarded: availability is given up, never the rule.
+  `retire_pending:<key id>` → `{previewId, did}` in the `keys` keyspace, and
+  `require_key_in_force` refuses a marked key. Activation spends the marks in
+  its batch, so a crash after the publish leaves the removed keys refused,
+  never usable. The marks are lifted only where the plan's entry is known
+  never to be committed: the apply did not hold it (and the plan, read again,
+  holds no entry another attempt held — a stalled attempt never lifts a live
+  one's marks), the reconciler hands back a plan that signed nothing, the
+  sweep reaps a plan, the host never took it, it was superseded, or the
+  identity is gone. A stalled or quarantined plan keeps them: availability is
+  given up, never the rule. **Backup**: `keys` is backed up and `dids_plans`
+  is not, so a restore brings marks without their plans; and a crash between
+  two writes can leave one too. The reconciler, shortly after boot and every
+  pass, resolves every mark whose plan is gone, under the identity's lock: if
+  the identity's document no longer lists the key, or the identity is gone,
+  the record is retired; otherwise the mark is lifted; audited
+  `did.keys.retirementResolved` with `security_alert`
+  (`orphaned_pending_retirements_are_resolved`,
+  `a_released_or_reaped_plan_lifts_its_pending_retirements`). Offline, `vta
+  key-roles marks list` shows every mark and `vta key-roles marks lift
+  <keyId> --reason …` lifts one whose plan is gone (refused while the plan
+  exists), audited the same way.
 - **Messaging keys follow the same phases.** VTI-KEY-122: a retiring
   `messaging` key "MUST NOT be used to encrypt". The identity's messaging
   session (the collector's ATM, and `send_as`) holds one secret set that it
@@ -1075,7 +1103,12 @@ in `retry_safety`.
   (`KEY_FORCE_POLL`) at most, recomputes the fingerprint and, if it moved,
   cancels the session (its inbound loop stops answering, so it signs and
   encrypts nothing more) and kicks the collector to close and reopen it with
-  the keys in force. A switch is met within a second, not within the
+  the keys in force. The watcher also closes the session's socket itself, so
+  the messaging layer's own sends (pickup acknowledgements) stop with it, and
+  a handler already running checks the session before it encrypts or sends
+  its answer, so nothing in flight answers after the switch (the Trust Task
+  answer itself is signed through `get_key_signer_internal`, which checks
+  force at that moment). A switch is met within a second, not within the
   collector's 30 s pass; a retirement off the clock within the poll, and at
   once where the operation kicks the collector (`vta/dids/keys/rotate` and
   `vta/dids/upgrade` on apply, `keys/revoke`). The fingerprint is taken before
@@ -1095,9 +1128,19 @@ in `retry_safety`.
   too retires the unbound level-1 record of the material it binds) and
   `keys/revoke` of a record `self_keys` names (`taskFailed`, audited
   `ownIdentity`). The VTA's own signers (Trust Task reply proofs, the audit
-  checkpoint signer, its DIDComm / TSP identity) do not check force at each
-  use: they hold secrets loaded at boot, and with every door that could
-  retire those records refused, nothing retires them while the VTA runs.
+  checkpoint signer, its DIDComm / TSP identity, the bridge's document
+  signer) all read their secret from the one live secrets resolver at each
+  use, under the id boot loaded. The one door that still retires an own key
+  while the VTA runs, `did:webs`'s `rotate_did_webs_role_keys` (which answers
+  `own_identity` so the caller restarts; no network door reaches it today),
+  now takes each retired key out of that resolver as it revokes the record
+  (`WebsDeps::identity_secrets`), logged `security_alert`, "restart
+  required": until the restart loads the new keys, the VTA signs nothing as
+  itself with the retired key — a reply it cannot sign names itself as such,
+  a checkpoint is skipped, a DIDComm send fails — rather than sign with it
+  (`rotating_this_vtas_own_role_keys_asks_for_a_restart`). A hot swap, as
+  the legacy webvh rotation does, would need the new ids carried into
+  `signing_vm_id` and the bridge's signer, which a restart does.
   **Before any of these refusals is lifted**, `self_keys` must pick the key the schedule makes active, and the
   internal signer doors must call the schedule half of the use gate (they
   now do: `require_key_in_force`), and the VTA's own DIDComm / TSP identity,

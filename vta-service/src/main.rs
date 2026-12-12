@@ -1397,6 +1397,30 @@ enum KeyRolesCommands {
         #[command(subcommand)]
         command: KeyRolePlansCommands,
     },
+    /// Pending retirements: keys a change being published removes, refused
+    /// until its plan retires them.
+    Marks {
+        #[command(subcommand)]
+        command: KeyRoleMarksCommands,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRoleMarksCommands {
+    /// Every pending retirement, with whether its plan still exists.
+    List,
+    /// Lift the pending retirement of a key whose plan no longer exists — the
+    /// key is usable again (audited). Refused while the plan exists. Read the
+    /// identity's document first: a key it no longer lists should stay
+    /// refused (the running VTA retires its record).
+    Lift {
+        /// The key id (`vta key-roles marks list`).
+        key_id: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[cfg(feature = "webvh")]
@@ -2013,6 +2037,21 @@ async fn main() {
                 } => {
                     key_roles_cli::run_discard(cli.config, preview_id, reason, identity_missing)
                         .await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::KeyRoles {
+            command: KeyRolesCommands::Marks { command },
+        }) => {
+            let result = match command {
+                KeyRoleMarksCommands::List => key_roles_cli::run_marks_list(cli.config).await,
+                KeyRoleMarksCommands::Lift { key_id, reason } => {
+                    key_roles_cli::run_marks_lift(cli.config, key_id, reason).await
                 }
             };
             if let Err(e) = result {
@@ -3463,6 +3502,20 @@ mod removal_verb_tests {
         ));
         assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "discard", "pv_abc"]).is_err());
         assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "list"]).is_ok());
+        assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "vta",
+                "key-roles",
+                "marks",
+                "lift",
+                "did:x#k",
+                "--reason",
+                "r"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["vta", "key-roles", "marks", "lift", "did:x#k"]).is_err());
     }
 
     /// `delete-all` is the name; `disable` stays reachable (hidden) and

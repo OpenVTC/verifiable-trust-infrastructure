@@ -140,6 +140,7 @@ async fn mint(
                 key_engine: &key_engine,
                 config,
                 did_resolver: &did_resolver,
+                identity_secrets: None,
             };
             let created = create_own_identity(&deps, own, "tee")
                 .await
