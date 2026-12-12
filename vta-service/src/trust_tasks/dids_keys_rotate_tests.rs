@@ -2085,9 +2085,7 @@ async fn a_raise_is_refused_while_another_context_holds_the_level_one_key() {
 /// retired once it does not.
 #[tokio::test]
 async fn orphaned_pending_retirements_are_resolved() {
-    use crate::operations::did_webvh::key_role_reconcile::{
-        MarkResolution, resolve_orphaned_marks,
-    };
+    use crate::operations::did_webvh::key_role_reconcile::MarkResolution;
     use crate::operations::dids::role_keys::{
         RetirementMark, mark_pending_retirements, pending_retirements,
     };
@@ -2114,15 +2112,7 @@ async fn orphaned_pending_retirements_are_resolved() {
         .remove(format!("plan:{preview_id}"))
         .await
         .unwrap();
-    let resolved = resolve_orphaned_marks(
-        &h.state.dids_plans_ks,
-        &h.state.keys_ks,
-        &h.state.webvh_ks,
-        &h.state.audit_sink,
-        "test",
-    )
-    .await
-    .unwrap();
+    let resolved = orphans(&h).await;
     assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Lifted)]);
     assert!(
         h.may(&own_id, KeyUse::GeneralSigning).await,
@@ -2144,15 +2134,7 @@ async fn orphaned_pending_retirements_are_resolved() {
         )
         .await
         .unwrap();
-    let resolved = resolve_orphaned_marks(
-        &h.state.dids_plans_ks,
-        &h.state.keys_ks,
-        &h.state.webvh_ks,
-        &h.state.audit_sink,
-        "test",
-    )
-    .await
-    .unwrap();
+    let resolved = orphans(&h).await;
     assert_eq!(resolved, vec![(unlisted.clone(), MarkResolution::Retired)]);
     assert_eq!(
         record(&h, &unlisted).await.status,
@@ -2237,4 +2219,271 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
             .is_empty()
     );
     assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
+}
+
+/// Resolve the orphaned pending retirements as the reconciler does.
+async fn orphans(
+    h: &H,
+) -> Vec<(
+    String,
+    crate::operations::did_webvh::key_role_reconcile::MarkResolution,
+)> {
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    crate::operations::did_webvh::key_role_reconcile::resolve_orphaned_marks(&deps, "test")
+        .await
+        .unwrap()
+}
+
+/// `public_key` spelled in base64url multibase (`u…`) rather than base58btc.
+fn reencoded(public_key: &str) -> String {
+    let (_, bytes) = multibase::decode(public_key).unwrap();
+    multibase::encode(multibase::Base::Base64Url, bytes)
+}
+
+/// #3244 fourth review, should-fix 2: a change naming the level-1 key in
+/// another multibase spelling (`u…`) still reaches every record of it — the
+/// named `mykey` beside `{did}#key-0` — and still meets a foreign holder.
+/// Material is compared as decoded bytes, and the stored key of the record
+/// named by id joins it.
+#[tokio::test]
+async fn a_reencoded_key_still_reaches_every_record_of_its_material() {
+    use crate::operations::dids::role_keys::removal_scope;
+    let h = H::new().await;
+    let (did, [mykey, _]) = level_one_from_named_keys(&h).await;
+    let (key0, key0_record) = first_key(&h, &did).await;
+    let spelled = reencoded(&key0_record.public_key);
+    assert_ne!(spelled, key0_record.public_key);
+    let retired = |scope: &crate::operations::dids::role_keys::RemovalScope| {
+        scope
+            .retire
+            .iter()
+            .map(|(_, _, r)| r.key_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Named by id, re-encoded.
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(key0.clone(), spelled.clone())],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(scope.foreign.is_empty(), "{:?}", scope.foreign);
+    let ids = retired(&scope);
+    assert!(ids.contains(&key0) && ids.contains(&mykey), "{ids:?}");
+
+    // Named by material alone, re-encoded.
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(format!("{did}#elsewhere"), spelled.clone())],
+        &[],
+    )
+    .await
+    .unwrap();
+    let ids = retired(&scope);
+    assert!(ids.contains(&key0) && ids.contains(&mykey), "{ids:?}");
+
+    // A foreign holder of the same key is met through the re-encoding.
+    let planted = format!("{did}#planted");
+    plant_record(
+        &h,
+        &key0_record,
+        &planted,
+        Some("context-b"),
+        &key0_record.public_key,
+    )
+    .await;
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(key0.clone(), spelled)],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        scope.foreign.iter().any(|r| r.key_id == planted),
+        "{:?}",
+        scope.foreign
+    );
+}
+
+/// #3244 fourth review, low 4 / 5: another record of one of the identity's
+/// secrets is retired with it — the same key under another seed generation
+/// stamp, and an X25519 record at an Ed25519 key's path, whose secret is
+/// converted from it.
+#[tokio::test]
+async fn every_record_of_the_same_secret_is_retired() {
+    use crate::operations::dids::role_keys::removal_scope;
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, key0_record) = first_key(&h, &did).await;
+    // The same key, stamped with another seed generation.
+    let restamped = format!("{did}#restamped");
+    plant_record(
+        &h,
+        &key0_record,
+        &restamped,
+        Some(CONTEXT),
+        &key0_record.public_key,
+    )
+    .await;
+    let mut r = record(&h, &restamped).await;
+    r.seed_id = Some(r.seed_id.unwrap_or(0) + 7);
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&restamped), &r)
+        .await
+        .unwrap();
+    // An X25519 record at the same path, of the same seed generation.
+    let converted = "converted-x25519".to_string();
+    let x_pub = multibase::encode(
+        multibase::Base::Base58Btc,
+        [&[0xec, 0x01][..], &[7u8; 32][..]].concat(),
+    );
+    plant_record(&h, &key0_record, &converted, Some(CONTEXT), &x_pub).await;
+    let mut r = record(&h, &converted).await;
+    r.key_type = vta_sdk::keys::KeyType::X25519;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&converted), &r)
+        .await
+        .unwrap();
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(key0.clone(), key0_record.public_key.clone())],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(scope.foreign.is_empty(), "{:?}", scope.foreign);
+    let ids: Vec<String> = scope
+        .retire
+        .iter()
+        .map(|(_, _, r)| r.key_id.clone())
+        .collect();
+    for id in [&key0, &restamped, &converted] {
+        assert!(ids.contains(id), "{id} not retired: {ids:?}");
+    }
+}
+
+/// #3244 fourth review, should-fix 3 (b) and (c): a mark is spent only for
+/// the plan it names — one a later plan wrote is left — and after a `keep`
+/// raise, the named record's mark resolves to retire: its material is listed
+/// under the role's id, which the role binding holds, not under its own.
+#[tokio::test]
+async fn an_orphaned_mark_is_spent_only_for_its_plan_and_by_its_own_listing() {
+    use crate::operations::did_webvh::key_role_reconcile::MarkResolution;
+    use crate::operations::dids::role_keys::{RetirementMark, resolve_mark};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, [mykey, _]) = level_one_from_named_keys(&h).await;
+
+    // (b) A mark rewritten by a later plan is not spent for the earlier one.
+    let mark = |preview_id: &str| RetirementMark {
+        preview_id: preview_id.into(),
+        did: did.clone(),
+    };
+    h.state
+        .keys_ks
+        .insert(format!("retire_pending:{mykey}"), &mark("pv_later"))
+        .await
+        .unwrap();
+    assert!(
+        !resolve_mark(&h.state.keys_ks, &mykey, "pv_earlier", false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !h.may(&mykey, KeyUse::GeneralSigning).await,
+        "still refused"
+    );
+    assert!(
+        resolve_mark(&h.state.keys_ks, &mykey, "pv_later", false)
+            .await
+            .unwrap()
+    );
+
+    // (c) After a `keep` raise, `mykey` brought back active with an orphaned
+    // mark (a restore of `keys` taken mid-change) is retired, not lifted.
+    raise_with(&h, &sa, &did, "keep").await;
+    let mut r = record(&h, &mykey).await;
+    r.status = vta_sdk::keys::KeyStatus::Active;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&mykey), &r)
+        .await
+        .unwrap();
+    h.state
+        .keys_ks
+        .insert(format!("retire_pending:{mykey}"), &mark("pv_restored"))
+        .await
+        .unwrap();
+    assert_eq!(
+        orphans(&h).await,
+        vec![(mykey.clone(), MarkResolution::Retired)]
+    );
+    assert_eq!(
+        record(&h, &mykey).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// #3244 fourth review, low 5: a super-admin's `keys/create` at the explicit
+/// derivation path of a retired key is refused, for Ed25519 and for X25519
+/// (converted from the Ed25519 key at that path): either would bring the
+/// retired secret back into use.
+#[tokio::test]
+async fn a_new_key_is_never_made_at_a_retired_keys_path() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, [mykey, _]) = level_one_from_named_keys(&h).await;
+    raise_with(&h, &sa, &did, "retire").await;
+    let retired = record(&h, &mykey).await;
+    assert_eq!(retired.status, vta_sdk::keys::KeyStatus::Revoked);
+    for (n, key_type) in [vta_keys::KeyType::Ed25519, vta_keys::KeyType::X25519]
+        .into_iter()
+        .enumerate()
+    {
+        let out = crate::operations::keys::create_key(
+            &h.state.keys_ks,
+            &h.state.internal_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &h.state.acl_ks,
+            &crate::test_support::super_admin_claims(),
+            crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
+                key_type,
+                internal: false,
+                derivation_path: Some(retired.derivation_path.clone()),
+                key_id: Some(format!("revived-{n}")),
+                mnemonic: None,
+                label: None,
+                context_id: Some(CONTEXT.into()),
+            },
+            "test",
+        )
+        .await;
+        assert!(
+            matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+            "{n}: {:?}",
+            out.map(|r| r.key_id)
+        );
+    }
+    assert!(h.audit_text().await.contains("retired or revoked"));
 }

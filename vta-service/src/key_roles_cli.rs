@@ -228,14 +228,13 @@ pub async fn run_marks_lift(
         )
         .into());
     }
-    lift_pending_retirement(&keys_ks, &key_id).await?;
     let detail = format!(
         "lifted offline: {reason}; previewId={} did={}",
         mark.as_ref().map_or("?", |m| m.preview_id.as_str()),
         mark.as_ref().map_or("?", |m| m.did.as_str()),
     );
-    tracing::warn!(security_alert = true, key_id = %key_id, detail = %detail,
-        "a pending retirement was lifted offline");
+    // Audited first: a lift that cannot be audited does not happen (#3244
+    // fourth review).
     vta_audit::record_with_detail(
         &cs.audit_sink()?,
         crate::operations::did_webvh::key_role_reconcile::MARK_RESOLVED_ACTION,
@@ -247,6 +246,9 @@ pub async fn run_marks_lift(
         Some(&detail),
     )
     .await?;
+    lift_pending_retirement(&keys_ks, &key_id).await?;
+    tracing::warn!(security_alert = true, key_id = %key_id, detail = %detail,
+        "a pending retirement was lifted offline");
     cs.persist().await?;
     println!("Lifted the pending retirement of {key_id}: the key is usable again.");
     Ok(())
