@@ -355,8 +355,30 @@ async fn raises_to_level_2(pre_rotation: u32) {
     assert_eq!(ops.iter().filter(|o| *o == "addKey").count(), 3, "{ops:?}");
     assert_eq!(p["preview"]["document"]["keyAssurance"]["level"], 2);
 
+    let level_one = level_one_key(&h, &did).await;
+    let scid = read_head(&h.state.webvh_ks, &did)
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .scid;
     let applied = h.raise(&sa, payload).await;
     assert_eq!(applied["fromLevel"], 1);
+    // No live handle names the level-1 key any more.
+    for raw in h
+        .state
+        .keys_ks
+        .prefix_keys(format!("webvh:{scid}:").into_bytes())
+        .await
+        .unwrap()
+    {
+        let handle: crate::operations::did_webvh::webvh_keys::WebvhKeyHandle =
+            h.state.keys_ks.get(raw).await.unwrap().unwrap();
+        assert_ne!(
+            handle.public_key, level_one,
+            "a live handle of the level-1 key"
+        );
+    }
     assert_eq!(applied["assuranceLevel"], 2);
     let after = h.document(&did).await;
     let identity = vta_key_roles::check_key_role_identity(&after).expect("a key-role identity");
@@ -838,4 +860,70 @@ async fn the_raise_use_is_admitted_by_no_other_gate() {
             "{err}"
         );
     }
+}
+
+/// Through the signing chokepoint itself: the level-1 key signs once, and a
+/// second signature is refused, whatever became of the first. A caller who
+/// is not a super-admin is refused before the key is admitted.
+#[tokio::test]
+async fn the_raise_signs_once_through_the_chokepoint() {
+    let h = H::new().await;
+    let did = h.level_one(1).await;
+    let handle = {
+        let config = h.state.config.read().await;
+        let resolver = h.state.did_resolver.as_ref().unwrap();
+        let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
+        let head = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+        level_one_authority(&deps, &head).await.unwrap()
+    };
+    let head = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    let key = crate::operations::keys::RaiseKey {
+        context_id: CONTEXT,
+        public_key: &handle.public_key,
+        derivation_path: &handle.derivation_path,
+        seed_id: handle.seed_id,
+    };
+    let sign = |auth: AuthClaims| {
+        let head = &head;
+        let key = &key;
+        let state = &h.state;
+        async move {
+            crate::operations::keys::sign_raise_entry(
+                &state.keys_ks,
+                &state.contexts_ks,
+                &state.dids_plans_ks,
+                &state.key_engine,
+                &state.audit_sink,
+                &auth,
+                RaiseHead {
+                    did: &head.record.did,
+                    version_id: &head.version_id,
+                    document: &head.document,
+                    next_key_hashes: &head.next_key_hashes,
+                    active_update_keys: &head.active_update_keys,
+                },
+                key,
+                "pv_test_chokepoint_00000",
+                b"the raising entry",
+                "test",
+                "test",
+            )
+            .await
+        }
+    };
+    let err = sign(Caller::context_admin().auth)
+        .await
+        .expect_err("not a super-admin");
+    assert!(matches!(err, crate::error::AppError::Forbidden(_)), "{err}");
+    let signature = sign(Caller::super_admin().auth)
+        .await
+        .expect("the one signature");
+    assert_eq!(signature.len(), 64);
+    let err = sign(Caller::super_admin().auth)
+        .await
+        .expect_err("a second signature");
+    assert!(
+        crate::operations::key_custody::is_key_role_refusal(&err),
+        "{err}"
+    );
 }

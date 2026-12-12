@@ -916,18 +916,6 @@ pub async fn apply(
 
     // The entry is durable where it is published: commit it locally.
     commit_local(deps, &head, &entry, &full_log, hosted).await?;
-    if authority == EntryAuthority::RaiseFromLevelOne {
-        // The level-1 key's handles are superseded, whichever version
-        // installed them — older than the base when the head inherited its
-        // update keys: the identity is a key-role identity now, and no live
-        // handle names its level-1 authority.
-        webvh_keys::supersede_handles_of_key(
-            deps.keys_ks,
-            &head.record.scid,
-            &entry.revealed_multibase,
-        )
-        .await?;
-    }
     match activate_and_complete(&plans, deps.keys_ks, claimed, did).await {
         Ok(_) => {}
         Err(ActivateError::Store(e)) => return Err(e.into()),
@@ -1136,7 +1124,8 @@ pub fn publication(appended: &Appended) -> Value {
 }
 
 /// The local half, each step idempotent: the log and the record (skipped when
-/// an earlier attempt wrote them) and the published marker.
+/// an earlier attempt wrote them), the published marker, and the webvh key
+/// handles superseded.
 ///
 /// No webvh key handles are installed. Handles are what the single-key update
 /// path (`update::run_update`) signs with, and that path refuses a key-role
@@ -1167,7 +1156,15 @@ pub(super) async fn commit_local(
     if hosted {
         webvh_store::set_published_version(deps.webvh_ks, did, &entry.version_id).await?;
     }
-    webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id).await
+    webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id)
+        .await?;
+    // And every handle of the key the entry revealed, whichever version
+    // installed it: a raise reveals the level-1 key, whose handle may be older
+    // than the base when the head inherited its update keys. Here rather than
+    // in the apply, so the reconciler's completion of a held raise supersedes
+    // it too.
+    webvh_keys::supersede_handles_of_key(deps.keys_ks, &record.scid, &entry.revealed_multibase)
+        .await
 }
 
 pub(super) async fn publish(
