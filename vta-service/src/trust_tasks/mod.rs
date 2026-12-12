@@ -113,6 +113,8 @@ mod dids;
 mod dids_create;
 #[cfg(feature = "webvh")]
 mod dids_keys;
+#[cfg(feature = "webvh")]
+mod dids_keys_add;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
 mod dids_update;
@@ -4230,6 +4232,15 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 => dids_update::handle_update
+        [ Destructive None false ],
+    // A key joins a role of a key-role identity (key-roles plan, step 8c):
+    // one did:webvh log entry, which also moves the update key — the
+    // specification's `destructive`. Held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2 => dids_keys_add::handle_keys_add
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get

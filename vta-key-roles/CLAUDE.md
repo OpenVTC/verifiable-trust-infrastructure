@@ -57,7 +57,14 @@ The method-neutral, pure part of the key-roles work
   (CONVENTIONS §11): no `pending`, `staged` or `retiring` key, no custody, no
   label — the custody projection is added by `vta-service`. Roles come from
   `keyRoles` only; a commitment's encoding is the method adapter's, never
-  computed here.
+  computed here. `rotations` reads the change records from the same history
+  (CONVENTIONS §11); a change not yet published (`pendingApproval`) is a plan,
+  which only `vta-service`'s custody projection states.
+- **Addition** (`add`): `add_key` is `vta/dids/keys/add`'s document — the
+  head re-rendered with one more key in a role it takes. It refuses rather
+  than repairs: level 2 only, a head that does not round-trip through the
+  renderer, `update` / `authenticator` (`notApplicableToRole`), an algorithm
+  the role does not take (`unsupportedKeyType`, never substituted).
 - **Update** (`update`): `check_non_key_change` is `vta/dids/update`'s rule
   that a proposed document leaves every key member — `verificationMethod`,
   each relationship, `keyRoles`, `keyAssurance` and their `@context` terms —

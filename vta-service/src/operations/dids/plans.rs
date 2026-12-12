@@ -400,6 +400,21 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
+    /// Every readable plan of `subject`, in any state (`vta/dids/keys/list`'s
+    /// pending keys and change records read this). A scan, as
+    /// [`Self::in_flight_for`].
+    pub async fn for_subject(&self, subject: &PlanSubject) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && &plan.subject == subject
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
     /// Hold `prepared` — the artefact a claimed plan's apply is about to
     /// publish — in the claimed plan, so an apply interrupted after it
     /// publishes resumes with the same artefact rather than computing a second

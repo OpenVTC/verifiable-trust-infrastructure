@@ -40,22 +40,22 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
-    ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject,
-    StaleReason, new_preview_id, request_digest, requires_bound_step_up,
+    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
+    requires_bound_step_up,
 };
 use vta_key_roles::update::check_non_key_change;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
 
 use super::key_role_append::{
-    self, AppendDeps, AppendError, EntryChange, IdentityHead, commitment_of, committed_update_key,
-    mint_successor, read_head, refuse_in_flight,
+    self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
+    commitment_of, committed_update_key, mint_successor, read_head, refuse_in_flight,
 };
 use super::key_roles::APPLY_LEASE_SECS;
 use crate::acl::Role;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
-use crate::operations::dids::plans::{ClaimError, PlanStore, PreviewError};
+use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::MintError;
 use crate::operations::dids::{self, DidStores};
 use crate::webvh_store;
@@ -497,19 +497,8 @@ async fn preview(
     Ok(response)
 }
 
-fn apply_refusal(r: ApplyRefusal) -> KeyRoleUpdateError {
-    match r {
-        ApplyRefusal::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
-        // *A step-up hold is a next step*, item 3: a declined step-up ends the
-        // hold.
-        ApplyRefusal::Declined => {
-            KeyRoleUpdateError::Denied("the step-up bound to this preview was declined".into())
-        }
-        other => refused(PREVIEW_STALE, format!("{other:?}")),
-    }
-}
-
-/// Apply the plan `preview_id` (CONVENTIONS §6.1 items 1 – 3).
+/// Apply the plan `preview_id` (CONVENTIONS §6.1 items 1 – 3), through the
+/// shared claim and append ([`key_role_append::claim_and_append`]).
 async fn apply(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
@@ -518,100 +507,23 @@ async fn apply(
     preview_id: &str,
     level: KeyAssuranceLevel,
 ) -> Result<KeyRoleUpdate, KeyRoleUpdateError> {
-    let plans = PlanStore::new(deps.plans_ks);
     let digest = digest(request)?;
-    let now = Utc::now().timestamp();
-    let apply_request = ApplyRequest {
+    let args = ApplyArgs {
         type_uri: request.type_uri,
-        caller: &auth.did,
+        did: request.did,
+        preview_id,
         request_digest: &digest,
-        current_version_id: Some(&head.version_id),
+        head_version_id: &head.version_id,
+        step_up: requires_bound_step_up(KeyChange::Update, level),
     };
-    let step_up = requires_bound_step_up(KeyChange::Update, level);
-
-    if step_up
-        && let Some(plan) = plans.get(preview_id).await?
-        && plan.approval.is_none()
-        && plan.check_apply(&apply_request, now).is_ok()
-    {
-        return Ok(KeyRoleUpdate::AwaitingStepUp(Box::new(plan)));
-    }
-
-    let claimed = match plans.claim(preview_id, &apply_request, now).await {
-        Ok(c) => c,
-        // Perhaps claimed already: an interrupted apply of this same request,
-        // which the request resumes once the lease is past — whatever the
-        // local head now says, since the entry may be published, and however
-        // long ago the plan was previewed, since a claimed plan is never
-        // reaped and would otherwise hold the identity for ever.
-        Err(ClaimError::Refused(
-            first @ ApplyRefusal::Stale(
-                StaleReason::Applied | StaleReason::VersionMovedPast | StaleReason::Expired,
-            ),
-        )) => {
-            let resume_request = ApplyRequest {
-                current_version_id: None,
-                ..apply_request
-            };
-            match plans
-                .resume(preview_id, &resume_request, now, APPLY_LEASE_SECS)
-                .await
-            {
-                Ok(c) => c,
-                Err(ClaimError::Refused(_)) => {
-                    let applying = matches!(
-                        plans.get(preview_id).await?.map(|p| p.state),
-                        Some(vta_key_roles::plan::PlanState::Applying { .. })
-                    );
-                    return Err(if applying {
-                        AppError::Conflict(format!(
-                            "this change to {} is being applied; if that was interrupted, send \
-                             this same request again after {APPLY_LEASE_SECS} seconds",
-                            request.did
-                        ))
-                        .into()
-                    } else {
-                        apply_refusal(first)
-                    });
-                }
-                Err(ClaimError::Store(e)) => return Err(e.into()),
-            }
-        }
-        Err(ClaimError::Refused(r)) => return Err(apply_refusal(r)),
-        Err(ClaimError::Store(e)) => return Err(e.into()),
-    };
-    if step_up && claimed.plan().approval.is_none() {
-        let plan = claimed.plan().clone();
-        plans.release(claimed).await?;
-        return Ok(KeyRoleUpdate::AwaitingStepUp(Box::new(plan)));
-    }
-
-    let appended = match key_role_append::apply(deps, auth, claimed, &request.change, CHANNEL).await
-    {
-        Ok(a) => a,
-        Err(AppendError::VersionMovedPast) => {
-            return Err(refused(
-                PREVIEW_STALE,
-                StaleReason::VersionMovedPast.message(),
-            ));
-        }
-        Err(AppendError::OtherChangeInFlight(why)) => return Err(AppError::Conflict(why).into()),
-        Err(AppendError::PublishUnconfirmed(e)) => {
-            tracing::warn!(
-                did = %request.did,
-                preview_id,
-                error = %e,
-                "a key-role entry's publish could not be confirmed; the plan stays claimed"
-            );
-            return Err(AppError::Conflict(format!(
-                "the hosting service did not confirm the new version of {}; nothing more is \
-                 changed until it does. Send this same request again after {APPLY_LEASE_SECS} \
-                 seconds to resume",
-                request.did
-            ))
-            .into());
-        }
-        Err(AppendError::App(e)) => return Err(e.into()),
+    // The plan binds this request, whose document is the change.
+    let change = request.change.clone();
+    let outcome =
+        key_role_append::claim_and_append(deps, auth, args, |_| Ok(change), CHANNEL).await;
+    let appended = match outcome {
+        Ok(ApplyOutcome::AwaitingStepUp(plan)) => return Ok(KeyRoleUpdate::AwaitingStepUp(plan)),
+        Ok(ApplyOutcome::Applied { appended, .. }) => appended,
+        Err(e) => return Err(apply_error(e, request.did)),
     };
 
     tracing::info!(
@@ -619,23 +531,35 @@ async fn apply(
         version = %appended.entry.version_id,
         "key-role did:webvh updated"
     );
-    let publication = if appended.self_publish {
-        json!({
-            "selfPublish": true,
-            "artifacts": [{
-                "name": "did.jsonl",
-                "mediaType": "application/jsonl",
-                // The appended part of an append-only artefact.
-                "content": format!("{}\n", appended.entry.log_entry),
-            }],
-        })
-    } else {
-        json!({ "selfPublish": false })
-    };
     Ok(KeyRoleUpdate::Applied(json!({
         "did": request.did,
         "outcome": "applied",
         "newVersionId": appended.entry.version_id,
-        "publication": publication,
+        "publication": key_role_append::publication(&appended),
     })))
+}
+
+/// An apply that applied nothing, as `vta/dids/update` answers it.
+fn apply_error(e: ApplyError, did: &str) -> KeyRoleUpdateError {
+    match e {
+        ApplyError::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
+        // *A step-up hold is a next step*, item 3: a declined step-up ends the
+        // hold.
+        ApplyError::Declined => {
+            KeyRoleUpdateError::Denied("the step-up bound to this preview was declined".into())
+        }
+        ApplyError::BeingApplied => AppError::Conflict(format!(
+            "this change to {did} is being applied; if that was interrupted, send this same \
+             request again after {APPLY_LEASE_SECS} seconds"
+        ))
+        .into(),
+        ApplyError::InFlight(why) => AppError::Conflict(why).into(),
+        ApplyError::Unconfirmed(_) => AppError::Conflict(format!(
+            "the hosting service did not confirm the new version of {did}; nothing more is \
+             changed until it does. Send this same request again after {APPLY_LEASE_SECS} \
+             seconds to resume"
+        ))
+        .into(),
+        ApplyError::App(e) => e.into(),
+    }
 }

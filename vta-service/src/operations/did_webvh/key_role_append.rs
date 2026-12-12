@@ -95,7 +95,7 @@ use didwebvh_rs::log_entry::LogEntryMethods;
 use didwebvh_rs::update::{UpdateDIDConfig, update_did};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vta_key_roles::plan::{Plan, PlanSubject};
+use vta_key_roles::plan::{Plan, PlanSubject, StaleReason};
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType as SdkKeyType};
@@ -714,6 +714,194 @@ pub async fn apply(
         entry,
         self_publish: !hosted,
     })
+}
+
+/// An apply request — one carrying the `previewId` of a plan computed against
+/// an existing identity — as [`claim_and_append`] takes it.
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyArgs<'a> {
+    /// The task's Type URI.
+    pub type_uri: &'a str,
+    /// The identity, as the request named it (for messages).
+    pub did: &'a str,
+    /// The plan named.
+    pub preview_id: &'a str,
+    /// [`vta_key_roles::plan::request_digest`] of the request.
+    pub request_digest: &'a str,
+    /// The identity's head as the request found it.
+    pub head_version_id: &'a str,
+    /// Whether this VTA holds the change for a step-up bound to the plan.
+    pub step_up: bool,
+}
+
+/// What an apply request came to.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ApplyOutcome {
+    /// The plan waits for its bound step-up (*A step-up hold is a next step*,
+    /// item 1); nothing was claimed.
+    AwaitingStepUp(Box<Plan>),
+    /// Applied: the plan as it was claimed, and the entry.
+    Applied { plan: Box<Plan>, appended: Appended },
+}
+
+/// Why an apply request applied nothing. Each task maps these to its own
+/// declared codes.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ApplyError {
+    /// `vta/dids:previewStale`.
+    Stale(StaleReason),
+    /// The bound step-up was declined (`permissionDenied`).
+    Declined,
+    /// The plan is claimed by an apply still within its lease.
+    BeingApplied,
+    /// Another change to the identity is in flight.
+    InFlight(String),
+    /// The publish was not confirmed; the plan stays claimed, holding its
+    /// entry, for the same request to resume.
+    Unconfirmed(AppError),
+    /// Anything else.
+    App(AppError),
+}
+
+impl From<AppError> for ApplyError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+/// Apply the plan an apply request names (CONVENTIONS §6.1 items 1 – 3): hold
+/// it for its step-up, or claim it — or resume an interrupted claim of this
+/// same request once [`super::key_roles::APPLY_LEASE_SECS`] have passed — and
+/// [`apply`] the entry `change` computes from the claimed plan.
+///
+/// A resume is taken whatever the local head now says and however long ago the
+/// plan was previewed: the entry may already be published, and a claimed plan
+/// is never reaped, so refusing the resume would hold the identity for ever.
+pub async fn claim_and_append<F>(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    args: ApplyArgs<'_>,
+    change: F,
+    channel: &str,
+) -> Result<ApplyOutcome, ApplyError>
+where
+    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
+{
+    use vta_key_roles::plan::{ApplyRefusal, ApplyRequest, PlanState};
+
+    use crate::operations::dids::plans::ClaimError;
+
+    let plans = PlanStore::new(deps.plans_ks);
+    let now = Utc::now().timestamp();
+    let apply_request = ApplyRequest {
+        type_uri: args.type_uri,
+        caller: &auth.did,
+        request_digest: args.request_digest,
+        current_version_id: Some(args.head_version_id),
+    };
+    let refusal = |r: ApplyRefusal| match r {
+        ApplyRefusal::Stale(reason) => ApplyError::Stale(reason),
+        ApplyRefusal::Declined => ApplyError::Declined,
+        _ => ApplyError::Stale(StaleReason::Unknown),
+    };
+
+    if args.step_up
+        && let Some(plan) = plans.get(args.preview_id).await?
+        && plan.approval.is_none()
+        && plan.check_apply(&apply_request, now).is_ok()
+    {
+        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let claimed = match plans.claim(args.preview_id, &apply_request, now).await {
+        Ok(c) => c,
+        Err(ClaimError::Refused(
+            first @ ApplyRefusal::Stale(
+                StaleReason::Applied | StaleReason::VersionMovedPast | StaleReason::Expired,
+            ),
+        )) => {
+            let resume_request = ApplyRequest {
+                current_version_id: None,
+                ..apply_request
+            };
+            match plans
+                .resume(
+                    args.preview_id,
+                    &resume_request,
+                    now,
+                    super::key_roles::APPLY_LEASE_SECS,
+                )
+                .await
+            {
+                Ok(c) => c,
+                Err(ClaimError::Refused(_)) => {
+                    let applying = matches!(
+                        plans.get(args.preview_id).await?.map(|p| p.state),
+                        Some(PlanState::Applying { .. })
+                    );
+                    return Err(if applying {
+                        ApplyError::BeingApplied
+                    } else {
+                        refusal(first)
+                    });
+                }
+                Err(ClaimError::Store(e)) => return Err(e.into()),
+            }
+        }
+        Err(ClaimError::Refused(r)) => return Err(refusal(r)),
+        Err(ClaimError::Store(e)) => return Err(e.into()),
+    };
+    if args.step_up && claimed.plan().approval.is_none() {
+        let plan = claimed.plan().clone();
+        plans.release(claimed).await?;
+        return Ok(ApplyOutcome::AwaitingStepUp(Box::new(plan)));
+    }
+
+    let plan = claimed.plan().clone();
+    let change = match change(&plan) {
+        Ok(c) => c,
+        Err(e) => {
+            plans.release(claimed).await?;
+            return Err(e.into());
+        }
+    };
+    match apply(deps, auth, claimed, &change, channel).await {
+        Ok(appended) => Ok(ApplyOutcome::Applied {
+            plan: Box::new(plan),
+            appended,
+        }),
+        Err(AppendError::VersionMovedPast) => Err(ApplyError::Stale(StaleReason::VersionMovedPast)),
+        Err(AppendError::OtherChangeInFlight(why)) => Err(ApplyError::InFlight(why)),
+        Err(AppendError::PublishUnconfirmed(e)) => {
+            tracing::warn!(
+                did = %args.did,
+                preview_id = %args.preview_id,
+                error = %e,
+                "a key-role entry's publish could not be confirmed; the plan stays claimed"
+            );
+            Err(ApplyError::Unconfirmed(e))
+        }
+        Err(AppendError::App(e)) => Err(ApplyError::App(e)),
+    }
+}
+
+/// The `publication` member of an applied response.
+pub fn publication(appended: &Appended) -> Value {
+    if appended.self_publish {
+        serde_json::json!({
+            "selfPublish": true,
+            "artifacts": [{
+                "name": "did.jsonl",
+                "mediaType": "application/jsonl",
+                // The appended part of an append-only artefact.
+                "content": format!("{}\n", appended.entry.log_entry),
+            }],
+        })
+    } else {
+        serde_json::json!({ "selfPublish": false })
+    }
 }
 
 /// The local half, each step idempotent: the log and the record (skipped when

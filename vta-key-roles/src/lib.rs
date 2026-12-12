@@ -55,6 +55,7 @@
 
 use serde_json::{Map, Value, json};
 
+pub mod add;
 mod identity;
 pub mod key_use;
 pub mod listing;

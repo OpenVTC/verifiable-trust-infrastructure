@@ -1,0 +1,654 @@
+//! `vta/dids/keys/add/1.1` and `1.2` end to end through the handler, over an
+//! identity `vta/dids/create/1.3` created (key-roles plan, step 8c;
+//! `vta/dids/keys/add/1.2`, *Conformance*; CONVENTIONS §2, §6, §7, §12, §14).
+
+use affinidi_data_integrity::crypto_suites::CryptoSuite;
+use affinidi_data_integrity::{DataIntegrityProof, prepare_sign_input};
+use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+use ed25519_dalek::{Signer, SigningKey};
+use multibase::Base;
+use serde_json::{Value, json};
+use trust_tasks_rs::Proof;
+use vta_sdk::keys::{KeyPurpose, KeyRecord};
+
+use super::*;
+use crate::acl::Role;
+use crate::operations::did_webvh::key_role_append::read_head;
+
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
+const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.2";
+const ADD_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.1";
+const UPDATE: &str = "https://trusttasks.org/spec/vta/dids/update/1.2";
+const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
+const CONTEXT: &str = "vtc-example";
+const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
+
+fn did_key(sk: &SigningKey) -> (String, String) {
+    let mut mc = vec![0xed, 0x01];
+    mc.extend_from_slice(sk.verifying_key().as_bytes());
+    let mb = multibase::encode(Base::Base58Btc, mc);
+    (format!("did:key:{mb}"), mb)
+}
+
+fn auth_as(did: &str, role: Role, contexts: &[&str]) -> AuthClaims {
+    AuthClaims {
+        did: did.to_string(),
+        role,
+        allowed_contexts: contexts.iter().map(|c| c.to_string()).collect(),
+        session_id: "sess".into(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: vec![],
+        acr: String::new(),
+    }
+}
+
+fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": type_uri,
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuer": caller,
+        "recipient": "did:web:vta.example",
+        "payload": payload,
+    }))
+    .unwrap()
+}
+
+fn body(out: &TrustTaskOutcome) -> Value {
+    serde_json::from_slice(&out.body).unwrap()
+}
+
+fn code(b: &Value) -> String {
+    b.pointer("/payload/code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A did-signed approve-response by `sk`, for a step-up with no session.
+fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
+    let (issuer, mb) = did_key(sk);
+    let mut doc = doc_with(&issuer, APPROVE_RESPONSE, payload);
+    let mut di = DataIntegrityProof::new(
+        CryptoSuite::EddsaJcs2022,
+        format!("{issuer}#{mb}"),
+        "assertionMethod".to_string(),
+        None,
+        Some("2026-05-31T00:00:00Z".to_string()),
+        None,
+    );
+    let input = prepare_sign_input(&doc, &di, CryptoSuite::EddsaJcs2022).unwrap();
+    di.proof_value = Some(multibase::encode(
+        Base::Base58Btc,
+        sk.sign(&input).to_bytes(),
+    ));
+    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc
+}
+
+/// One caller: its key (to answer its own step-ups) and its ACL claims.
+struct Caller {
+    sk: SigningKey,
+    auth: AuthClaims,
+}
+
+impl Caller {
+    /// A super-admin: an admin unrestricted in context.
+    fn super_admin() -> Self {
+        let sk = SigningKey::from_bytes(&[0x72; 32]);
+        let did = did_key(&sk).0;
+        Self {
+            auth: auth_as(&did, Role::Admin, &[]),
+            sk,
+        }
+    }
+
+    /// An admin of [`CONTEXT`] only.
+    fn context_admin() -> Self {
+        let sk = SigningKey::from_bytes(&[0x73; 32]);
+        let did = did_key(&sk).0;
+        Self {
+            auth: auth_as(&did, Role::Admin, &[CONTEXT]),
+            sk,
+        }
+    }
+}
+
+struct H {
+    state: AppState,
+    _dir: tempfile::TempDir,
+}
+
+impl H {
+    async fn new() -> Self {
+        let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap(),
+        );
+        crate::contexts::create_context(&state.contexts_ks, CONTEXT, "VTC")
+            .await
+            .unwrap();
+        Self { state, _dir: dir }
+    }
+
+    async fn approve(&self, caller: &Caller, held: &Value) {
+        let hint = held["payload"]["expects"][0]["hint"].clone();
+        assert!(hint["challenge"].is_string(), "not a step-up hold: {held}");
+        let out = super::super::step_up::handle_approve_response(
+            &self.state,
+            &caller.auth,
+            answer_doc(
+                &caller.sk,
+                json!({
+                    "subject": caller.auth.did,
+                    "challenge": hint["challenge"],
+                    "decision": "approved",
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(body(&out)["payload"]["status"], "recorded");
+    }
+
+    /// A level-2 key-role identity, self-published; its DID and version.
+    async fn create(&self, caller: &Caller) -> (String, String) {
+        let call = |payload: Value| async {
+            body(
+                &super::super::dids_create::handle_create(
+                    &self.state,
+                    &caller.auth,
+                    doc_with(&caller.auth.did, CREATE, payload),
+                )
+                .await,
+            )
+        };
+        let payload = json!({
+            "contextId": CONTEXT,
+            "method": "webvh",
+            "template": "vtc-key-roles",
+            "templateVars": { "URL": "https://vtc.example" },
+            "assuranceLevel": 2,
+            "methodParameters": { "url": "https://vtc.example/" },
+        });
+        let mut dry = payload.clone();
+        dry["dryRun"] = json!(true);
+        let b = call(dry).await;
+        let mut apply = payload;
+        apply["previewId"] = b["payload"]["preview"]["previewId"].clone();
+        let held = call(apply.clone()).await;
+        self.approve(caller, &held).await;
+        let b = call(apply).await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        (
+            b["payload"]["did"].as_str().unwrap().to_string(),
+            b["payload"]["newVersionId"].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn call(&self, caller: &Caller, type_uri: &str, payload: Value) -> Value {
+        body(
+            &handle_keys_add(
+                &self.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, type_uri, payload),
+            )
+            .await,
+        )
+    }
+
+    /// Preview, hold, approve and apply `payload`; the applied response.
+    async fn add(&self, caller: &Caller, type_uri: &str, payload: Value) -> Value {
+        let b = self.call(caller, type_uri, payload.clone()).await;
+        assert_eq!(
+            b["payload"]["expects"][0]["hint"]["outcome"], "preview",
+            "{b}"
+        );
+        let mut apply = payload;
+        apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+        let held = self.call(caller, type_uri, apply.clone()).await;
+        self.approve(caller, &held).await;
+        let b = self.call(caller, type_uri, apply).await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        b["payload"].clone()
+    }
+
+    async fn document(&self, did: &str) -> Value {
+        read_head(&self.state.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap()
+            .document
+    }
+
+    async fn list(&self, caller: &Caller, payload: Value) -> Value {
+        let out = super::super::dids_keys::handle_keys_list(
+            &self.state,
+            &caller.auth,
+            doc_with(&caller.auth.did, LIST, payload),
+        )
+        .await;
+        body(&out)["payload"].clone()
+    }
+
+    async fn audit_text(&self) -> String {
+        self.state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, raw)| String::from_utf8_lossy(raw).into_owned())
+            .collect()
+    }
+}
+
+/// `doc` with a service added, so an update has something to change.
+fn with_site(mut doc: Value) -> Value {
+    let did = doc["id"].as_str().unwrap().to_string();
+    doc["service"] = json!([{
+        "id": format!("{did}#site"),
+        "type": "LinkedDomains",
+        "serviceEndpoint": "https://vtc.example/",
+    }]);
+    doc
+}
+
+fn role_keys<'a>(listing: &'a Value, role: &str) -> &'a Vec<Value> {
+    listing["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == role)
+        .unwrap()["keys"]
+        .as_array()
+        .unwrap()
+}
+
+/// VTI-KEY-103, CONVENTIONS §14: a post-quantum attestation key joins beside
+/// the classical one, by one entry that also moves the update key; the preview
+/// names every change (VTI-KEY-180); the key is minted at preview, published
+/// in exactly its role, and recorded with its custodian record and purpose on
+/// activation.
+#[tokio::test]
+async fn an_ml_dsa_attestation_key_joins_beside_the_classical_one_vti_key_103() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, at) = h.create(&sa).await;
+    let payload = json!({
+        "did": did,
+        "role": "attestation",
+        "keyType": "mldsa44",
+        "label": "post-quantum seal",
+        "expectedVersionId": at,
+    });
+
+    let mut dry = payload.clone();
+    dry["dryRun"] = json!(true);
+    let b = h.call(&sa, ADD, dry).await;
+    let preview = &b["payload"]["preview"];
+    let ops: Vec<&str> = preview["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["addKey", "rotateUpdateKey", "commitUpdateKey"], "{b}");
+    assert_eq!(preview["updateKeyRotates"], true);
+    let added_vm = preview["changes"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        preview["document"]["assertionMethod"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(added_vm))
+    );
+    assert_eq!(b["payload"]["keys"][0]["state"], "pending");
+    assert_eq!(b["payload"]["keys"][1]["state"], "committed");
+    // The label is custody data: never in the preview.
+    assert!(!b.to_string().contains("post-quantum seal"));
+
+    let applied = h.add(&sa, ADD, payload).await;
+    assert!(
+        applied["newVersionId"].as_str().unwrap().starts_with("2-"),
+        "{applied}"
+    );
+    assert_eq!(applied["keys"][0]["state"], "active");
+    // Minted afresh by the apply's own preview (the dry run's plan was
+    // superseded, and its key is destroyed with it).
+    let added_vm = applied["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Published in its role, beside the Ed25519 key.
+    let doc = h.document(&did).await;
+    assert_eq!(
+        doc["keyRoles"]["attestation"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap(),
+        added_vm.as_str()
+    );
+    let listing = h
+        .list(&sa, json!({ "did": did, "roles": ["attestation"] }))
+        .await;
+    let keys = role_keys(&listing, "attestation");
+    let last = keys.last().unwrap();
+    assert_eq!(last["verificationMethod"], added_vm.as_str(), "{listing:#}");
+    assert_eq!(last["keyType"], "mldsa44");
+    assert_eq!(last["label"], "post-quantum seal");
+    assert_eq!(last["custody"]["neverExportable"], true);
+
+    // Its key record: the identity's verification method, its role bound.
+    let record: KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&added_vm))
+        .await
+        .unwrap()
+        .expect("the added key is recorded");
+    assert_eq!(record.purpose, Some(KeyPurpose::DidVerificationMethod));
+    let binding = crate::operations::dids::role_keys::binding(&h.state.keys_ks, &added_vm)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.role, "attestation");
+
+    // The successor was recorded too: the identity changes again.
+    let again = h
+        .add(
+            &sa,
+            ADD,
+            json!({ "did": did, "role": "operational", "keyType": "ed25519" }),
+        )
+        .await;
+    assert!(again["newVersionId"].as_str().unwrap().starts_with("3-"));
+
+    let text = h.audit_text().await;
+    assert!(text.contains("did.keys.preview"));
+    assert!(text.contains("did.keys.add"));
+    assert!(text.contains("historyEntry did="));
+}
+
+/// CONVENTIONS §2.2 (0.3): ML-DSA-87 is a signing algorithm 1.2 can name and
+/// 1.1 cannot, so 1.1 is refused one rather than answered with a type its
+/// response could not carry.
+#[tokio::test]
+async fn ml_dsa_87_is_added_by_1_2_and_refused_by_1_1() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let payload =
+        json!({ "did": did, "role": "operational", "keyType": "mldsa87", "dryRun": true });
+    let b = h.call(&sa, ADD_1_1, payload.clone()).await;
+    assert!(
+        matches!(
+            code(&b).as_str(),
+            "vta/dids:unsupportedKeyType" | "malformedRequest"
+        ),
+        "{b}"
+    );
+    let b = h.call(&sa, ADD, payload).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(b["payload"]["keys"][0]["keyType"], "mldsa87");
+}
+
+#[tokio::test]
+async fn version_1_1_adds_alike() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let applied = h
+        .add(
+            &sa,
+            ADD_1_1,
+            json!({ "did": did, "role": "operational", "keyType": "mldsa65" }),
+        )
+        .await;
+    assert!(applied["newVersionId"].as_str().unwrap().starts_with("2-"));
+}
+
+/// CONVENTIONS §7: a context administrator adds `operational` and `messaging`
+/// keys; `attestation` is a super-admin's.
+#[tokio::test]
+async fn an_attestation_key_is_a_super_admins_conventions_7() {
+    let h = H::new().await;
+    let ca = Caller::context_admin();
+    let (did, _) = h.create(&ca).await;
+    let b = h
+        .call(
+            &ca,
+            ADD,
+            json!({ "did": did, "role": "attestation", "keyType": "ed25519", "dryRun": true }),
+        )
+        .await;
+    assert_eq!(code(&b), "permissionDenied", "{b}");
+    let applied = h
+        .add(
+            &ca,
+            ADD,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+        )
+        .await;
+    assert_eq!(applied["keys"][0]["relationships"], json!(["keyAgreement"]));
+    let outsider = Caller {
+        sk: SigningKey::from_bytes(&[0x74; 32]),
+        auth: auth_as("did:key:z6MkOutsider", Role::Admin, &["other"]),
+    };
+    let b = h
+        .call(
+            &outsider,
+            ADD,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:notFound", "{b}");
+    assert!(h.audit_text().await.contains("code=permissionDenied"));
+}
+
+#[tokio::test]
+async fn update_and_authenticator_keys_are_not_added_not_applicable_to_role() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    for role in ["update", "authenticator"] {
+        let b = h
+            .call(
+                &sa,
+                ADD,
+                json!({ "did": did, "role": role, "keyType": "ed25519", "dryRun": true }),
+            )
+            .await;
+        assert_eq!(code(&b), "vta/dids:notApplicableToRole", "{role}: {b}");
+    }
+}
+
+/// CONVENTIONS §2.2, VTI-KEY-184: an algorithm the role does not take is
+/// refused, never substituted, and nothing is minted or planned.
+#[tokio::test]
+async fn an_algorithm_the_role_does_not_take_is_unsupported_key_type() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    for (role, key_type) in [
+        ("messaging", "ed25519"),
+        ("messaging", "mldsa44"),
+        ("operational", "x25519"),
+    ] {
+        let b = h
+            .call(
+                &sa,
+                ADD,
+                json!({ "did": did, "role": role, "keyType": key_type, "dryRun": true }),
+            )
+            .await;
+        assert_eq!(
+            code(&b),
+            "vta/dids:unsupportedKeyType",
+            "{role} {key_type}: {b}"
+        );
+    }
+    assert!(
+        h.state
+            .dids_plans_ks
+            .prefix_iter_raw("plan:")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_stale_expected_version_is_a_version_conflict() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let b = h
+        .call(
+            &sa,
+            ADD,
+            json!({ "did": did, "role": "operational", "keyType": "ed25519", "expectedVersionId": "1-QmNotTheHead" }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:versionConflict", "{b}");
+}
+
+/// CONVENTIONS §6.4: while a change to the identity is being applied, another
+/// is `rotationInProgress` — the claimed one may have revealed the key this
+/// one would.
+#[tokio::test]
+async fn a_change_in_flight_is_rotation_in_progress_conventions_6_4() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, at) = h.create(&sa).await;
+    let payload = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+    let b = h.call(&sa, ADD, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = h.call(&sa, ADD, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    // Claimed and not finished.
+    let digest = vta_key_roles::plan::request_digest(ADD, &apply).unwrap();
+    crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
+        .claim(
+            apply["previewId"].as_str().unwrap(),
+            &vta_key_roles::plan::ApplyRequest {
+                type_uri: ADD,
+                caller: &sa.auth.did,
+                request_digest: &digest,
+                current_version_id: Some(&at),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    let b = h
+        .call(
+            &sa,
+            ADD,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519", "dryRun": true }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:rotationInProgress", "{b}");
+    // And an update of the same identity is refused too.
+    let update = body(
+        &super::super::dids_update::handle_update(
+            &h.state,
+            &sa.auth,
+            doc_with(
+                &sa.auth.did,
+                UPDATE,
+                json!({ "did": did, "document": with_site(h.document(&did).await), "dryRun": true }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        update["payload"]["details"]["reason"], "conflict",
+        "{update}"
+    );
+}
+
+/// CONVENTIONS §11: a previewed key is `pending`, in the custody projection
+/// only, naming its plan; the change records read from the history (newest
+/// first) follow the plans not yet published, and the public projection
+/// states neither initiator nor pending key.
+#[tokio::test]
+async fn keys_list_shows_pending_keys_and_the_changes_conventions_11() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let applied = h
+        .add(
+            &sa,
+            ADD,
+            json!({ "did": did, "role": "operational", "keyType": "mldsa65" }),
+        )
+        .await;
+    let added = applied["keys"][0]["verificationMethod"].as_str().unwrap();
+    let held = h
+        .call(
+            &sa,
+            ADD,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519", "label": "second inbox" }),
+        )
+        .await;
+    let preview_id = held["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listing = h
+        .list(&sa, json!({ "did": did, "includeHistory": true }))
+        .await;
+    assert_eq!(listing["projection"], "custody", "{listing:#}");
+    let pending: Vec<&Value> = role_keys(&listing, "messaging")
+        .iter()
+        .filter(|k| k["state"] == "pending")
+        .collect();
+    assert_eq!(pending.len(), 1, "{listing:#}");
+    assert_eq!(pending[0]["rotationId"], preview_id.as_str());
+    assert_eq!(pending[0]["label"], "second inbox");
+    assert!(pending[0].get("publishedInVersionId").is_none());
+
+    let rotations = listing["rotations"].as_array().unwrap();
+    assert_eq!(rotations[0]["state"], "pendingApproval", "{listing:#}");
+    assert_eq!(rotations[0]["kind"], "addition");
+    assert_eq!(rotations[0]["role"], "messaging");
+    assert_eq!(rotations[0]["initiatedBy"], sa.auth.did.as_str());
+    let addition = rotations
+        .iter()
+        .find(|r| r["role"] == "operational" && r["state"] == "completed")
+        .expect("the published addition is recorded");
+    assert_eq!(addition["kind"], "addition");
+    assert_eq!(addition["successors"], json!([added]));
+    assert_eq!(
+        addition["endedInVersionId"],
+        applied["newVersionId"].as_str().unwrap()
+    );
+    assert!(
+        rotations
+            .iter()
+            .any(|r| r["role"] == "update" && r["kind"] == "planned"),
+        "{listing:#}"
+    );
+
+    // A context reader sees the public projection: no plan, no initiator.
+    let reader = Caller {
+        sk: SigningKey::from_bytes(&[0x75; 32]),
+        auth: auth_as("did:key:z6MkReader", Role::Reader, &[CONTEXT]),
+    };
+    let public = h
+        .list(&reader, json!({ "did": did, "includeHistory": true }))
+        .await;
+    assert_eq!(public["projection"], "public", "{public:#}");
+    assert!(!public.to_string().contains("pendingApproval"));
+    assert!(!public.to_string().contains(&preview_id));
+    assert!(!public.to_string().contains("initiatedBy"));
+}

@@ -31,6 +31,7 @@ pub(super) async fn handle_keys_list(
     let config = state.config.read().await;
     let deps = KeysListDeps {
         stores: DidStores::from_state(state),
+        plans_ks: &state.dids_plans_ks,
         audit: &state.audit_sink,
         config: &config,
     };

@@ -354,6 +354,20 @@ pub const TASK_VTA_DIDS_UPDATE_1_1: &str =
 pub const TASK_VTA_DIDS_UPDATE_1_2: &str =
     <vti_specs::vta::dids::update::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/keys/add/1.1` — add a newly minted key to the
+/// `attestation`, `operational` or `messaging` role of a key-role identity,
+/// under preview and a step-up bound to it; under did:webvh the change also
+/// moves the update key to its committed successor. Auth: context `admin` or
+/// `super-admin`; `super-admin` for `attestation` (CONVENTIONS §7).
+#[allow(deprecated)] // superseded by 1.2, still served
+pub const TASK_VTA_DIDS_KEYS_ADD_1_1: &str =
+    <vti_specs::vta::dids::keys::add::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/keys/add/1.2` — as 1.1 over `vta/dids/_shared/0.3`, whose
+/// `KeyType` adds `mldsa87`.
+pub const TASK_VTA_DIDS_KEYS_ADD_1_2: &str =
+    <vti_specs::vta::dids::keys::add::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
 pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
@@ -3798,6 +3812,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_LIST_1_1,
     TASK_VTA_DIDS_UPDATE_1_1,
     TASK_VTA_DIDS_UPDATE_1_2,
+    TASK_VTA_DIDS_KEYS_ADD_1_1,
+    TASK_VTA_DIDS_KEYS_ADD_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     // Keys slice
