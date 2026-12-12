@@ -1228,6 +1228,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         RetrySafety::Keyed,
     ),
     (
+        trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+        RetrySafety::Keyed,
+    ),
+    (
         trust_tasks::TASK_PERSONA_PROFILE_PUT_1_1,
         RetrySafety::Keyed,
     ),
@@ -1257,7 +1261,15 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         RetrySafety::Keyed,
     ),
     (
+        trust_tasks::TASK_PERSONA_BINDING_SET_1_1,
+        RetrySafety::Keyed,
+    ),
+    (
         trust_tasks::TASK_PERSONA_BINDING_GET_1_0,
+        RetrySafety::ReadOnly,
+    ),
+    (
+        trust_tasks::TASK_PERSONA_BINDING_GET_1_1,
         RetrySafety::ReadOnly,
     ),
     (
@@ -1270,6 +1282,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     ),
     (
         trust_tasks::TASK_PERSONA_CONTACT_PUT_1_2,
+        RetrySafety::Keyed,
+    ),
+    (
+        trust_tasks::TASK_PERSONA_CONTACT_PUT_1_3,
         RetrySafety::Keyed,
     ),
     (
@@ -1301,11 +1317,19 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         RetrySafety::Keyed,
     ),
     (
+        trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+        RetrySafety::Keyed,
+    ),
+    (
         trust_tasks::TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
         RetrySafety::Keyed,
     ),
     (
         trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
+        RetrySafety::ReadOnly,
+    ),
+    (
+        trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
         RetrySafety::ReadOnly,
     ),
     (
@@ -1340,6 +1364,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     ),
     (
         trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+        RetrySafety::Keyed,
+    ),
+    (
+        trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
         RetrySafety::Keyed,
     ),
     // ── The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature) ───

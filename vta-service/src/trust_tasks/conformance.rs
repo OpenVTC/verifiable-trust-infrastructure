@@ -9214,6 +9214,7 @@ type RespParts = (Value, ParseFn);
 /// so a fixture here is the last place a specimen phone number or address
 /// belongs — anything an implementer might copy is shaped to be obviously
 /// fictional.
+#[allow(deprecated)] // the predecessors of #1552's widened persona tasks: superseded, still served
 fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use vta_sdk::trust_tasks as u;
 
@@ -9350,6 +9351,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "correlation": { "severity": "high", "sharedAttributeCount": 1 }
                 }),
                 parses::<specs::persona::profile::compose::v1_1::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+            (
+                // One claim of each form, so the witness exercises the
+                // untagged discrimination between a typed and a held claim.
+                json!({
+                    "contextId": CTX,
+                    "name": "Co-op",
+                    "claims": [
+                        { "type": "name.display", "valueType": "string", "value": "Fixture",
+                          "slot": "displayName" },
+                        { "type": "email.personal", "valueType": "string",
+                          "value": "fixture@example.test", "share": "pool" },
+                        { "attributeId": ATTR }
+                    ],
+                    "personaDid": PERSONA_DID,
+                    "label": "Fixture at the co-op"
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Payload>,
+                validates::<specs::persona::profile::compose::v1_2::Payload>,
+            ),
+            (
+                json!({
+                    "profileId": PROFILE, "scope": "pool", "version": 3,
+                    "pooled": [{ "attributeId": ATTR, "wasCreated": false }],
+                    "binding": { "personaDid": PERSONA_DID, "version": 4, "alsoBoundPersonaCount": 0 },
+                    "correlation": { "severity": "high", "sharedAttributeCount": 1 }
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Response>,
             ),
         ),
         (
@@ -9581,6 +9613,22 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::binding::set::v1_1::Payload>,
+                validates::<specs::persona::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE,
+                    "version": 3, "materialisedClaimCount": 1, "boundAt": NOW,
+                    "correlation": { "severity": "none", "alsoBoundPersonaCount": 0 }
+                }),
+                parses::<specs::persona::binding::set::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_BINDING_GET_1_0,
             (
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
@@ -9595,6 +9643,23 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
                 }),
                 parses::<specs::persona::binding::get::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_BINDING_GET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
+                parses::<specs::persona::binding::get::v1_1::Payload>,
+                validates::<specs::persona::binding::get::v1_1::Payload>,
+            ),
+            (
+                // Thin by construction: bound, a label, a count. There is
+                // nowhere in this shape to put a claim value.
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "bound": true,
+                    "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
+                }),
+                parses::<specs::persona::binding::get::v1_1::Response>,
             ),
         ),
         (
@@ -9639,6 +9704,21 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
                         "annotationsChanged": true }),
                 parses::<specs::persona::contact::put::v1_2::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_CONTACT_PUT_1_3,
+            (
+                // The annotating form: a star and a list, no revision.
+                json!({ "contextId": CTX, "contactId": CONTACT, "starred": true,
+                        "lists": [LIST_ID] }),
+                parses::<specs::persona::contact::put::v1_3::Payload>,
+                validates::<specs::persona::contact::put::v1_3::Payload>,
+            ),
+            (
+                json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
+                        "annotationsChanged": true }),
+                parses::<specs::persona::contact::put::v1_3::Response>,
             ),
         ),
         (
@@ -9764,6 +9844,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "verifierDid": VERIFIER,
+                        "purpose": "age check at entry" }),
+                parses::<specs::persona::disclosure::preview::v1_1::Payload>,
+                validates::<specs::persona::disclosure::preview::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "previewId": PREVIEW,
+                    // Pairwise, not the persona DID: the account is not the face.
+                    "subject": SUBJECT,
+                    "claims": [
+                        { "type": "name.display", "value": "Fixture Name",
+                          "provenance": "selfAsserted", "rung": "whole",
+                          "newToThisVerifier": true },
+                        // A predicate claim carries NO value. That absence is
+                        // the point, and the witness shows it.
+                        { "type": "person.birthDate",
+                          "predicate": { "op": "gte", "arg": 18 },
+                          "provenance": "credentialBacked", "rung": "predicate",
+                          "newToThisVerifier": true }
+                    ],
+                    "renderer": { "id": "rcard", "drops": [] },
+                    "correlation": { "severity": "low" },
+                    "expiresAt": "2026-01-01T00:05:00Z"
+                }),
+                parses::<specs::persona::disclosure::preview::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
             (
                 json!({ "contextId": CTX, "previewId": PREVIEW, "challenge": "fixture-nonce" }),
@@ -9792,6 +9903,24 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "rungs": ["whole"], "disclosedAt": NOW
                 }]}),
                 parses::<specs::persona::disclosure::history::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
+            (
+                // The question the agent-scoped pool owes the holder: where has
+                // this fact reached.
+                json!({ "attributeType": "address.postal" }),
+                parses::<specs::persona::disclosure::history::v1_1::Payload>,
+                validates::<specs::persona::disclosure::history::v1_1::Payload>,
+            ),
+            (
+                json!({ "disclosures": [{
+                    "disclosureId": DISCLOSURE, "contextId": CTX, "verifierDid": VERIFIER,
+                    "personaDid": PERSONA_DID, "claimTypes": ["address.postal"],
+                    "rungs": ["whole"], "disclosedAt": NOW
+                }]}),
+                parses::<specs::persona::disclosure::history::v1_1::Response>,
             ),
         ),
         (
@@ -9935,6 +10064,19 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID,
                         "profileId": PROFILE, "version": 5 }),
                 parses::<specs::persona::local::binding::set::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::local::binding::set::v1_1::Payload>,
+                validates::<specs::persona::local::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID,
+                        "profileId": PROFILE, "version": 5 }),
+                parses::<specs::persona::local::binding::set::v1_1::Response>,
             ),
         ),
     ]

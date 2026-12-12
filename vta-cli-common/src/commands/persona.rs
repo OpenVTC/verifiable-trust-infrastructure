@@ -269,7 +269,7 @@ pub async fn cmd_profile_compose(
     }
     // Read into the generated payload here, so a malformed claim is reported
     // against the published shape before anything is sent.
-    let payload: vti_specs::persona::profile::compose::v1_1::Payload =
+    let payload: vti_specs::persona::profile::compose::v1_2::Payload =
         serde_json::from_value(body).map_err(|e| format!("not a valid compose: {e}"))?;
     let out = client.persona_profile_compose(&payload).await?;
     let result = serde_json::to_value(&out)?;

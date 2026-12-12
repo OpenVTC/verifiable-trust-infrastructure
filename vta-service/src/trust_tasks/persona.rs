@@ -61,6 +61,26 @@ fn ext(slug: &str, local: &str) -> TrustTaskCode {
     TrustTaskCode::new_extended(slug, local).expect("persona extended code is grammar-valid")
 }
 
+/// Whether `doc` was asked at `uri`. For the persona tasks trust-tasks-tf
+/// #1552 widened: each newer version admits a DID of up to 4,096 characters,
+/// not 2,048, so an ML-DSA `did:key` fits, and is otherwise the same shape.
+/// A request asked at the older version is first parsed with that version's
+/// generated type; the handler then works on the newer one. The responses did
+/// not change.
+fn asked_at(doc: &TrustTask<Value>, uri: &str) -> bool {
+    doc.type_uri.to_string() == uri
+}
+
+/// The version a widened task was asked at, for the authorisation check: the
+/// task the caller named, never a version it did not.
+fn asked(doc: &TrustTask<Value>, old_uri: &'static str, new_uri: &'static str) -> &'static str {
+    if asked_at(doc, old_uri) {
+        old_uri
+    } else {
+        new_uri
+    }
+}
+
 /// Which side of the boundary a task sits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
@@ -112,6 +132,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // compose whose every claim is local. The context-callable way to make a
     // local face is `local/profile/put`, which cannot reach the pool at all.
     (uris::TASK_PERSONA_PROFILE_COMPOSE_1_1, Reach::Holder),
+    (uris::TASK_PERSONA_PROFILE_COMPOSE_1_2, Reach::Holder),
     // Take a face off every context, or make one wearable again — the holder's
     // decision about their own identity, including for a context-local face.
     (uris::TASK_PERSONA_PROFILE_RETIRE_1_0, Reach::Holder),
@@ -137,8 +158,10 @@ pub const REACH: &[(&str, Reach)] = &[
     // disclosure it requests of itself. Every other read leaks; this one is
     // directly exploitable.
     (uris::TASK_PERSONA_BINDING_SET_1_0, Reach::Holder),
+    (uris::TASK_PERSONA_BINDING_SET_1_1, Reach::Holder),
     // Reads across every context, so it cannot be context-callable.
     (uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0, Reach::Holder),
+    (uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_1, Reach::Holder),
     // Returns the linkage map between the holder's identities — the artifact
     // the whole family exists to keep from being assembled by anyone else.
     (uris::TASK_PERSONA_CORRELATION_ANALYZE_1_2, Reach::Holder),
@@ -146,9 +169,11 @@ pub const REACH: &[(&str, Reach)] = &[
     // Thin by construction: whether a profile is bound, its label, a claim
     // count. Never contents.
     (uris::TASK_PERSONA_BINDING_GET_1_0, Reach::Context),
+    (uris::TASK_PERSONA_BINDING_GET_1_1, Reach::Context),
     (uris::TASK_PERSONA_BINDING_LIST_1_0, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_DELETE_1_0, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_PUT_1_2, Reach::Context),
+    (uris::TASK_PERSONA_CONTACT_PUT_1_3, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_GET_1_1, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_LIST_1_1, Reach::Context),
     (uris::TASK_PERSONA_CONTACT_LISTS_PUT_1_1, Reach::Context),
@@ -160,6 +185,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // identity data: an application is a verifier, taking the same path as a
     // stranger's web page.
     (uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0, Reach::Context),
+    (uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1, Reach::Context),
     (uris::TASK_PERSONA_DISCLOSURE_PRESENT_1_0, Reach::Context),
     // ── Neither side: the agent's own advertised capabilities ─────────────
     (uris::TASK_PERSONA_RENDERERS_LIST_1_0, Reach::Any),
@@ -173,6 +199,7 @@ pub const REACH: &[(&str, Reach)] = &[
     // names live below the boundary. Its one load-bearing obligation is at the
     // handler: a `profileId` naming a POOL profile must be refused.
     (uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0, Reach::Context),
+    (uris::TASK_PERSONA_LOCAL_BINDING_SET_1_1, Reach::Context),
 ];
 
 /// The reach of a task, or `None` if this build does not know the URI.
@@ -1292,20 +1319,39 @@ pub(super) async fn handle_profile_put(
 /// `persona/profile/compose` — a face made where it is asked for, local by
 /// default, and optionally worn in the same act. Design note
 /// `persona-context-first.md` §5.3.
+#[allow(deprecated)] // 1.1 is superseded by 1.2 and still served: its type judges a 1.1 request
 pub(super) async fn handle_profile_compose(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::profile::compose::v1_1::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_PROFILE_COMPOSE_1_1)
+        && let Err(resp) = parse_payload::<spec::profile::compose::v1_1::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::profile::compose::v1_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_PROFILE_COMPOSE_1_1, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_PROFILE_COMPOSE_1_1,
+            uris::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
-    use spec::profile::compose::v1_1 as wire;
+    use spec::profile::compose::v1_2 as wire;
     let mut claims = Vec::with_capacity(req.claims.len());
     for claim in &req.claims {
         claims.push(match claim {
@@ -1968,19 +2014,38 @@ pub(super) async fn handle_profile_delete(
 
 // ─── Bindings ────────────────────────────────────────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_binding_set(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::binding::set::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_BINDING_SET_1_0)
+        && let Err(resp) = parse_payload::<spec::binding::set::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::binding::set::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     // Holder-only, and the critical gate: an application able to call this
     // could bind any profile to a persona it controls and read the result back
     // through a disclosure it requests of itself.
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_BINDING_SET_1_0, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_BINDING_SET_1_0,
+            uris::TASK_PERSONA_BINDING_SET_1_1,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
@@ -2148,17 +2213,36 @@ async fn refuse_binding(
     }
 }
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_binding_get(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::binding::get::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_BINDING_GET_1_0)
+        && let Err(resp) = parse_payload::<spec::binding::get::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::binding::get::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let ctx = req.context_id.to_string();
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_BINDING_GET_1_0, Some(&ctx)).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_BINDING_GET_1_0,
+            uris::TASK_PERSONA_BINDING_GET_1_1,
+        ),
+        Some(&ctx),
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
@@ -2299,18 +2383,37 @@ pub(super) async fn handle_contact_delete(
 
 // ─── Disclosure history, correlation, renderers ──────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_disclosure_history(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::disclosure::history::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0)
+        && let Err(resp) = parse_payload::<spec::disclosure::history::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::disclosure::history::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     // Holder-only: omitting contextId queries across every context, which only
     // the holder may do and is the reason this sits above the boundary.
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0, None).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
+            uris::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
+        ),
+        None,
+    )
+    .await
+    {
         return reject(&doc, e);
     }
 
@@ -2971,12 +3074,20 @@ pub(super) async fn handle_local_profile_delete(
     success_response(&doc, json!({ "profileId": id, "existed": existed }))
 }
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_local_binding_set(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::local::binding::set::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0)
+        && let Err(resp) = parse_payload::<spec::local::binding::set::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::local::binding::set::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -2986,7 +3097,11 @@ pub(super) async fn handle_local_binding_set(
     if let Err(e) = authorize(
         state,
         auth,
-        uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+            uris::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
+        ),
         Some(&ctx),
     )
     .await
@@ -3066,12 +3181,20 @@ pub(super) async fn handle_local_binding_set(
 
 // ─── Disclosure: preview, then present ───────────────────────────────────
 
+#[allow(deprecated)] // 1.0 is superseded by 1.1 and still served: its type judges a 1.0 request
 pub(super) async fn handle_disclosure_preview(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::disclosure::preview::v1_0::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0)
+        && let Err(resp) = parse_payload::<spec::disclosure::preview::v1_0::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::disclosure::preview::v1_1::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -3079,7 +3202,11 @@ pub(super) async fn handle_disclosure_preview(
     if let Err(e) = authorize(
         state,
         auth,
-        uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+            uris::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+        ),
         Some(&ctx),
     )
     .await
@@ -3513,17 +3640,36 @@ async fn held_lists(
         .collect())
 }
 
+#[allow(deprecated)] // 1.2 is superseded by 1.3 and still served: its type judges a 1.2 request
 pub(super) async fn handle_contact_put(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let req: spec::contact::put::v1_2::Payload = match parse_payload(&doc) {
+    // Asked at the predecessor, its own type judges the request first, so
+    // it keeps refusing a DID its schema cannot carry (#1552).
+    if asked_at(&doc, uris::TASK_PERSONA_CONTACT_PUT_1_2)
+        && let Err(resp) = parse_payload::<spec::contact::put::v1_2::Payload>(&doc)
+    {
+        return resp;
+    }
+    let req: spec::contact::put::v1_3::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     let ctx = req.context_id.to_string();
-    if let Err(e) = authorize(state, auth, uris::TASK_PERSONA_CONTACT_PUT_1_2, Some(&ctx)).await {
+    if let Err(e) = authorize(
+        state,
+        auth,
+        asked(
+            &doc,
+            uris::TASK_PERSONA_CONTACT_PUT_1_2,
+            uris::TASK_PERSONA_CONTACT_PUT_1_3,
+        ),
+        Some(&ctx),
+    )
+    .await
+    {
         return reject(&doc, e);
     }
     let change = annotation_change(&doc.payload);
