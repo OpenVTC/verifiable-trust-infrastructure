@@ -201,7 +201,7 @@ affinidi-tdk = "0.53"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
-affinidi-crypto = "0.5"
+affinidi-crypto = "0.5.2"
 # W3C VC Data Model 2.0 + Data Integrity proofs. Used by the
 # provision-integration flow (VP-framed bootstrap request, VC-issued
 # admin authorization). See CLAUDE.md "Authorization claims" principle.
@@ -215,7 +215,7 @@ affinidi-vc = "0.3.4"
 # 0.8 carries `affinidi-bbs` 0.4 in its public API, so the two move together
 # (the `=0.7.13` pin that held 0.7.14's patch-level bbs bump off is gone).
 # 0.8.7: its public `KeyType` is affinidi-crypto 0.3's.
-affinidi-data-integrity = { version = "0.10", features = ["ml-dsa"] }
+affinidi-data-integrity = { version = "0.10.1", features = ["ml-dsa"] }
 affinidi-status-list = "0.3"
 
 # Credential formats for the credential-centric VTI architecture
@@ -269,7 +269,7 @@ time = "0.3"
 # production tree.
 x509-parser = { version = "0.18", features = ["verify-aws"] }
 affinidi-openid4vci = "0.3"
-affinidi-secrets-resolver = { version = "0.7", features = ["ml-dsa"] }
+affinidi-secrets-resolver = { version = "0.7.2", features = ["ml-dsa"] }
 # Reliable messaging delivery layer (durable outbox + drain + §5a confirmation)
 # over the MessageTransport contract — the D1 delivery layer the VTI cut-over
 # (D2) wires in. `VtiOutboxStore` (vti-common) backs its OutboxStore with fjall.
@@ -365,7 +365,7 @@ affinidi-messaging-core = "0.1.12"
 # 0.51 is on `trust-tasks-rs` 0.41, the workspace's copy (affinidi-tdk-rs #1189).
 # 0.53 is on `trust-tasks-rs` 0.44 (affinidi-tdk-rs #1197).
 # 0.54 is the TDK 0.53 generation (affinidi-tdk-rs #1204).
-affinidi-messaging-sdk = { version = "0.54", default-features = false }
+affinidi-messaging-sdk = { version = "0.54.5", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -1050,7 +1050,10 @@ agent-names = "0.3"
 # needed where we hand a resolved document to `extract_agent_names`.
 # 0.4.4: the `scid` module, and lookups that match a did:scid key reference
 # by DID and fragment (VTI-KEY-163).
-affinidi-did-common = "0.6"
+# 0.6.2 + `ml-dsa`: a verification method's RFC 9964 AKP `publicKeyJwk`
+# decodes to its ML-DSA key (length-checked, `priv` refused), so an ML-DSA
+# key published as a JWK resolves for Data Integrity as a Multikey does.
+affinidi-did-common = { version = "0.6.2", features = ["ml-dsa"] }
 
 # WebAuthn / passkey infrastructure: the relying party is our own
 # (`vti_webauthn::rp`, aws-lc-rs + ciborium), used through `vti-passkey` by the
@@ -1118,7 +1121,7 @@ aws-config = { version = "1", default-features = false, features = ["behavior-ve
 affinidi-rate-limit = "0.1.4"
 # Pinned to the patch every DIDComm decrypt path in the workspace was built
 # against (ECDH-ES+A256KW + A256CBC-HS512 JWEs from `vta-sdk`'s light client).
-affinidi-messaging-didcomm = "0.17"
+affinidi-messaging-didcomm = "0.17.2"
 # The in-process mediator for end-to-end tests; always with its TSP arm.
 # 0.60 is the first release on the TDK 0.53 generation.
 affinidi-messaging-test-mediator = { version = "0.60", features = ["tsp"] }

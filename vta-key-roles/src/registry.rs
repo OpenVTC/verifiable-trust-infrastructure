@@ -120,9 +120,12 @@ impl RoleRegistration {
 }
 
 /// The algorithms that sign (`vta/dids/_shared/0.3` CONVENTIONS §2.2), for
-/// every signing role. `mldsa87` signs JOSE and, under `mldsa87-jcs-2024`
-/// (`keys/sign-document/0.3`), Data Integrity proofs, so `attestation` takes it
-/// as the others do; TSP binds ML-DSA-65 only, so it signs no TSP message.
+/// every signing role. Each ML-DSA set has a Data Integrity suite VTI accepts
+/// (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, `mldsa87-jcs-2024`, in
+/// `vta_sdk::data_integrity_suites`), so `attestation` takes all three
+/// (VTI-KEY-223: no key whose suite the node cannot use); `mldsa87` also signs
+/// `keys/sign-document/0.3`. TSP binds ML-DSA-65 only, so an `mldsa87` key
+/// signs no TSP message.
 const SIGNING: &[KeyType] = &[
     KeyType::Ed25519,
     KeyType::P256,

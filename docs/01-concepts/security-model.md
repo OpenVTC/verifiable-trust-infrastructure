@@ -410,8 +410,14 @@ Escalate privileges
 ### Retiring an algorithm
 
 The Data Integrity cryptosuites a node accepts are `eddsa-jcs-2022`,
-`ecdsa-jcs-2019` and `mldsa44-jcs-2024`
-(`vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`). An operator retires
+`ecdsa-jcs-2019`, `mldsa44-jcs-2024`, `mldsa65-jcs-2024` and
+`mldsa87-jcs-2024`
+(`vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`), each fixed by the
+resolved key's algorithm: a proof naming a suite its key does not sign is
+refused. The RDFC suites are not accepted, because their signature covers the
+RDF form of a document rather than the JSON a policy reads. A proof in a suite
+outside the accepted set is not evaluated (VTI-KEY-102): it neither verifies
+an artefact nor refuses one. An operator retires
 one without a software change (VTI-KEY-013), in the VTA's or the VTC's
 `config.toml`:
 
@@ -420,9 +426,18 @@ one without a software change (VTI-KEY-013), in the VTA's or the VTC's
 retired_cryptosuites = ["ecdsa-jcs-2019"]
 ```
 
-From the next start every verifier on that node refuses a proof in a retired
-suite. A name the build does not accept, or a list retiring every suite, stops
-the node from starting rather than being ignored.
+From the next start no verifier on that node evaluates a proof in a retired
+suite. That includes `vti_vtn::verify`, through which a VTC verifies a
+network's listings, acceptances and grants: it reads the proof block through
+the SDK's proof-set code and verifies against the same process-wide accepted
+set, so it applies the set-aside rule, retirement and VTI-KEY-222 as the VTA
+and the VTC's own verifiers do. A document whose only proofs are in a retired
+suite is refused, and a proof set
+stands or falls on its other proofs, which is what lets a retired algorithm
+leave a hybrid credential verifiable. A retired suite is also no longer one a
+proof set must carry under VTI-KEY-222. A name the build does not accept, or a
+list retiring every suite, stops the node from starting rather than being
+ignored.
 
 ## Deployment Security Checklist
 
