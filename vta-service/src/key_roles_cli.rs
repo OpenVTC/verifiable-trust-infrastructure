@@ -9,13 +9,18 @@
 //!
 //! - `list` shows every change to an existing identity that is being applied,
 //!   with what the reconciler recorded of its host.
-//! - `discard <previewId>` sets one aside and destroys its pending keys — the
-//!   committed update successor included — only on the evidence
+//! - `discard <previewId>` sets one aside — only on the evidence
 //!   `operations::did_webvh::key_role_reconcile::discardable` requires: the
-//!   identity's local head is the change's base, and (hosted) the host was
-//!   recorded serving that base long enough after the last publish attempt.
-//!   Never one whose entry the identity's history holds. Audited
-//!   `did.keys.discard`, logged `security_alert`.
+//!   identity's local head is the change's base, and (hosted) a publish
+//!   attempt is recorded and the host was read serving that base long enough
+//!   after it. Never one whose entry the identity's history holds. The plan is
+//!   **quarantined**, not destroyed: its entry and keys — the committed update
+//!   successor included — are kept, unusable, so the running VTA adopts the
+//!   entry if it lands late after all, and destroys the keys only once the
+//!   identity has moved past that version. Audited `did.keys.discard` with the
+//!   keys' derivation paths (never their material), logged `security_alert`.
+//!   `--identity-missing` discards one whose identity is no longer held, and
+//!   destroys its keys at once: there is no identity to fork.
 //!
 //! There is no command that completes a change: starting the VTA does, the
 //! reconciler publishing the change's own signed entry (nothing is signed
@@ -29,7 +34,7 @@ use vta_key_roles::plan::{PlanState, PlanSubject};
 
 use crate::cli_store::{BREAK_GLASS_ACTOR, CliStore};
 use crate::config::AppConfig;
-use crate::operations::did_webvh::key_role_reconcile::{DiscardStores, discard};
+use crate::operations::did_webvh::key_role_reconcile::{DiscardStores, Discarded, discard};
 use crate::operations::dids::plans::PlanStore;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
@@ -73,6 +78,17 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     if !any {
         println!("No change to a key-role identity is being applied.");
     }
+    for plan in plans.quarantined().await? {
+        let PlanSubject::Identity { did } = &plan.subject else {
+            continue;
+        };
+        println!(
+            "{} (quarantined: discarded, keys kept until the identity moves on)\n  \
+             identity:   {did}\n  base:       {}",
+            plan.preview_id,
+            plan.base_version_id.as_deref().unwrap_or("?"),
+        );
+    }
     Ok(())
 }
 
@@ -81,6 +97,7 @@ pub async fn run_discard(
     config_path: Option<PathBuf>,
     preview_id: String,
     reason: String,
+    identity_missing: bool,
 ) -> CliResult {
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
@@ -100,14 +117,23 @@ pub async fn run_discard(
         BREAK_GLASS_ACTOR,
         &reason,
         chrono::Utc::now().timestamp(),
+        identity_missing,
     )
     .await;
     cs.persist().await?;
-    let plan = result?;
-    println!(
-        "Discarded {preview_id}: its {} pending key(s) are destroyed and the identity can \
-         change again.",
-        plan.pending_keys.len()
-    );
+    match result? {
+        Discarded::Destroyed(plan) => println!(
+            "Discarded {preview_id}: its identity is gone, and its {} pending key(s) are \
+             destroyed.",
+            plan.pending_keys.len()
+        ),
+        Discarded::Quarantined(plan) => println!(
+            "Discarded {preview_id}: the identity can change again. Its {} pending key(s) are \
+             quarantined, unusable: if its entry is served after all, the VTA adopts it; once \
+             the identity has moved past that version, they are destroyed.",
+            plan.pending_keys.len()
+        ),
+        _ => {}
+    }
     Ok(())
 }

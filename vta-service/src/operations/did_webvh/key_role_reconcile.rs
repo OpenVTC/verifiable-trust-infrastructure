@@ -27,43 +27,65 @@
 //! | yes | the entry | — | commit (idempotent) and activate: the apply died after committing |
 //! | yes | the base | — (self-published) | commit and activate: nothing left the VTA, and the change was approved |
 //! | yes | the base | the entry | commit and activate |
-//! | yes | the base | the base, or another | republish the same full log, at most [`REPUBLISH_ATTEMPTS`] times in all; confirmed → commit and activate |
+//! | yes | the base | the base | publish the same full log again while fewer than [`REPUBLISH_ATTEMPTS`] attempts are recorded; confirmed → commit and activate |
 //! | yes | the base | no answer | wait; nothing known |
-//! | yes | neither | — | refuse, `security_alert`: an operator reconciles the log |
+//! | yes | neither | — | left, `security_alert`: an operator reconciles the log |
 //!
 //! Each host read and each publish attempt is recorded beside the plan
-//! ([`Observation`], `obs:<previewId>` in `dids_plans`) **before** the publish
-//! is sent, so a crash after the send still counts it.
+//! ([`Observation`], `obs:<previewId>` in `dids_plans`), the attempt
+//! **before** it is sent, so a crash after the send still counts it. Every
+//! time is read from the clock when it is stamped, never once per pass: a
+//! pass may wait on several hosts. The cap bounds only the reconciler's own
+//! sends: the caller's resend publishes too, and records its attempt, which
+//! moves the evidence window on. A plan stuck past its attempts, or diverged,
+//! alerts and is audited once, then at most every [`REALERT_SECS`].
 //!
 //! ## The operator escape (offline, `vta key-roles plans discard`)
 //!
 //! When the reconciler cannot finish a change — the host keeps serving the
-//! base version and refusing the entry, so the attempts are spent — the plan is
-//! set aside only by an operator, with the VTA stopped, through
-//! [`discard`] (`key_roles_cli`). It never discards a plan whose entry the
-//! identity's history holds. For a plan holding a signed entry it requires, in
-//! [`discardable`]:
+//! base version and refusing the entry — an operator, with the VTA stopped,
+//! may set the plan aside through [`discard`] (`key_roles_cli`). It never
+//! discards a plan whose entry the identity's history holds. For a plan
+//! holding a signed entry, [`discardable`] requires:
 //!
 //! - the local head is the plan's base (the entry is not committed here);
 //! - self-published: nothing more — a self-published entry leaves the VTA only
 //!   in the reply to the request that committed it;
-//! - hosted: a recorded read of the host serving the **base**, taken at least
-//!   [`DISCARD_QUIESCENCE_SECS`] after the last publish attempt. A send that
-//!   failed may still land later (R1.1); the quiescence window is how long this
-//!   VTA waits for one to, and the residual risk — a publish delivered later
-//!   still — is that of any hosted did:webvh entry and is recorded in the
-//!   design note.
+//! - hosted: a recorded publish attempt, and a recorded read of the host
+//!   serving the **base** taken at least [`DISCARD_QUIESCENCE_SECS`] after it.
+//!   An entry signed before attempts were recorded has none, and is refused.
 //!
-//! The discard sets the plan aside (`Aborted`, `discarded`, its entry
-//! forgotten) in one compare-and-set, audits it `did.keys.discard` with a
-//! `security_alert`, then destroys the pending keys — the successor the entry
-//! committed included — and drops the plan, through the same steps as the
-//! sweep, so a crash between them leaves an aborted plan the sweep finishes.
+//! A plan whose identity this VTA no longer holds is discarded only with an
+//! explicit `--identity-missing`, audited: there is no identity to fork.
+//!
+//! ## Quarantine, not destruction (R1.1)
+//!
+//! A send that failed may still land later. So a discard does not destroy the
+//! plan's keys: it moves the plan, entry and keys intact, to `quarantine:`
+//! ([`PlanStore::quarantine`]) in one compare-and-set, audits it
+//! `did.keys.discard` with each pending key's derivation path (never key
+//! material), and raises a `security_alert`. A quarantined plan holds the
+//! identity against nothing — the identity can change again — and its keys are
+//! never signed with or activated while quarantined. Each pass then judges
+//! every quarantined plan ([`settle_quarantined`]):
+//!
+//! - the host serves its entry after all — it landed late — and the local head
+//!   is still the base: **adopted**, back to a claimed plan holding its entry,
+//!   which the same pass commits and activates. The identity is never left
+//!   committed to a successor nobody holds;
+//! - the identity's local head moved past the base to a different entry —
+//!   which, hosted, is committed only once the host confirmed it, so the host
+//!   took another entry at that version and the quarantined one can never be
+//!   served: **superseded**, its keys destroyed through `key_custody` and the
+//!   row dropped;
+//! - the identity is no longer held: its keys destroyed;
+//! - otherwise: kept.
 
 use std::time::Duration;
 
 use tracing::{error, info, warn};
 use vta_key_roles::plan::{Plan, PlanState, PlanSubject};
+use vta_key_roles::role_keys::PendingMaterial;
 
 use super::concurrency::DID_UPDATE_LOCKS;
 use super::key_role_append::{
@@ -84,13 +106,17 @@ const FIRST_PASS_DELAY: Duration = Duration::from_secs(30);
 /// How often the reconciler looks for stalled changes.
 pub const PASS_EVERY: Duration = Duration::from_secs(60);
 
-/// How many times, in all — the applying request's own attempts included —
-/// a held entry is sent to its host before only an operator can move it on.
+/// How many publish attempts may be recorded — the applying request's
+/// included — before the reconciler stops sending a held entry. A caller's
+/// resend still publishes (and records its attempt).
 pub const REPUBLISH_ATTEMPTS: u32 = 5;
 
 /// How long after the last publish attempt a read of the host serving the
 /// base version counts as evidence the entry did not land (R1.1).
 pub const DISCARD_QUIESCENCE_SECS: i64 = 600;
+
+/// How long a stuck or diverged plan stays quiet after an alert.
+pub const REALERT_SECS: i64 = 86_400;
 
 /// The audit action of a reconciled change.
 pub const RECONCILE_ACTION: &str = "did.keys.reconcile";
@@ -100,7 +126,14 @@ pub const DISCARD_ACTION: &str = "did.keys.discard";
 
 const ACTOR: &str = "system:dids-plan-reconciler";
 
-/// What the reconciler did with one stalled plan.
+/// The clock every stamp is read from: Unix seconds.
+pub type Clock<'a> = &'a (dyn Fn() -> i64 + Send + Sync);
+
+fn system_clock() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// What the reconciler did with one stalled or quarantined plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Reconciled {
@@ -120,12 +153,19 @@ pub enum Reconciled {
     /// The identity's local or hosted head is neither the plan's base nor its
     /// entry: left for an operator, with a `security_alert`.
     Diverged { head: String },
+    /// A quarantined plan whose entry its host serves after all: adopted and
+    /// completed.
+    Adopted { version_id: String },
+    /// A quarantined plan the identity has moved past: its keys destroyed.
+    Superseded,
 }
 
 impl Reconciled {
     fn audit_result(&self) -> &'static str {
         match self {
-            Self::Released | Self::Completed { .. } => "success",
+            Self::Released | Self::Completed { .. } | Self::Adopted { .. } | Self::Superseded => {
+                "success"
+            }
             Self::Waiting { .. } => "pending",
             Self::Diverged { .. } => "failure",
         }
@@ -143,6 +183,17 @@ impl Reconciled {
                 host_version_id.as_deref().unwrap_or("unknown")
             ),
             Self::Diverged { head } => format!("outcome=diverged head={head}"),
+            Self::Adopted { version_id } => format!("outcome=adopted versionId={version_id}"),
+            Self::Superseded => "outcome=superseded".into(),
+        }
+    }
+
+    /// Whether the plan is stuck where only an operator moves it on.
+    fn is_stuck(&self) -> bool {
+        match self {
+            Self::Diverged { .. } => true,
+            Self::Waiting { attempts, .. } => *attempts >= REPUBLISH_ATTEMPTS,
+            _ => false,
         }
     }
 }
@@ -168,23 +219,34 @@ pub fn spawn(
             // configuration lock is not held across that.
             let config = state.config.read().await.clone();
             let deps = AppendDeps::from_app_state(&state, &config, resolver);
-            if let Err(e) = reconcile_stalled(&deps, chrono::Utc::now().timestamp()).await {
+            if let Err(e) = reconcile_stalled(&deps, &system_clock).await {
                 warn!(error = %e, "the key-role change reconciler could not read the plans");
             }
         }
     })
 }
 
-/// One pass: settle every identity plan claimed longer ago than the apply
-/// lease.
+/// One pass: settle every quarantined plan, then every identity plan claimed
+/// longer ago than the apply lease.
 pub async fn reconcile_stalled(
     deps: &AppendDeps<'_>,
-    now: i64,
+    clock: Clock<'_>,
 ) -> Result<Vec<(String, Reconciled)>, AppError> {
     let plans = PlanStore::new(deps.plans_ks);
     let mut out = Vec::new();
-    for plan in plans.stalled(now, APPLY_LEASE_SECS).await? {
-        match reconcile_one(deps, &plan.preview_id, now).await {
+    for plan in plans.quarantined().await? {
+        match settle_quarantined(deps, &plan, clock).await {
+            Ok(Some(r)) => out.push((plan.preview_id.clone(), r)),
+            Ok(None) => {}
+            Err(e) => warn!(
+                preview_id = %plan.preview_id,
+                error = %e,
+                "a quarantined key-role change could not be judged this pass"
+            ),
+        }
+    }
+    for plan in plans.stalled(clock(), APPLY_LEASE_SECS).await? {
+        match reconcile_one(deps, &plan.preview_id, clock).await {
             Ok(Some(r)) => out.push((plan.preview_id, r)),
             Ok(None) => {}
             Err(e) => warn!(
@@ -202,7 +264,7 @@ pub async fn reconcile_stalled(
 pub async fn reconcile_one(
     deps: &AppendDeps<'_>,
     preview_id: &str,
-    now: i64,
+    clock: Clock<'_>,
 ) -> Result<Option<Reconciled>, AppError> {
     let plans = PlanStore::new(deps.plans_ks);
     let Some(plan) = plans.get(preview_id).await? else {
@@ -215,44 +277,62 @@ pub async fn reconcile_one(
     // The lock every append of this identity holds through publish and
     // commit: a live apply finishes before this reads anything.
     let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
-    let Some(claimed) = plans.take_over(preview_id, now, APPLY_LEASE_SECS).await? else {
+    let Some(claimed) = plans
+        .take_over(preview_id, clock(), APPLY_LEASE_SECS)
+        .await?
+    else {
         return Ok(None);
     };
-    let outcome = settle(deps, &plans, claimed, &did, now).await?;
-    if let Reconciled::Diverged { head } = &outcome {
+    let outcome = settle(deps, &plans, claimed, &did, clock).await?;
+    report(deps, &plans, preview_id, &did, &outcome, clock).await;
+    Ok(Some(outcome))
+}
+
+/// Log, alert and audit one outcome; a stuck plan once, then at most every
+/// [`REALERT_SECS`].
+async fn report(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+    did: &str,
+    outcome: &Reconciled,
+    clock: Clock<'_>,
+) {
+    if outcome.is_stuck() {
+        let now = clock();
+        let mut obs = plans.observation(preview_id).await.unwrap_or_default();
+        if obs
+            .alerted_at
+            .is_some_and(|at| now.saturating_sub(at) < REALERT_SECS)
+        {
+            return;
+        }
+        obs.alerted_at = Some(now);
+        if let Err(e) = plans.observe(preview_id, &obs).await {
+            warn!(preview_id, error = %e, "a stuck plan's alert time was not recorded");
+        }
         error!(
             security_alert = true,
-            did = %did,
+            did,
             preview_id,
-            head = %head,
-            "a stalled key-role change's identity is at neither its base nor its entry; \
-             it is left for an operator"
-        );
-    }
-    if let Reconciled::Waiting { attempts, .. } = &outcome
-        && *attempts >= REPUBLISH_ATTEMPTS
-    {
-        error!(
-            security_alert = true,
-            did = %did,
-            preview_id,
-            "a key-role change's entry was not taken by its host after every attempt; it \
-             holds the identity until an operator discards it (`vta key-roles plans discard`)"
+            outcome = %outcome.detail(),
+            "a key-role change is stuck: its identity is at neither its base nor its entry, \
+             or its host did not take its entry after every attempt; it holds the identity \
+             until an operator discards it (`vta key-roles plans discard`)"
         );
     }
     vta_audit::record_with_detail_best_effort(
         deps.audit,
         RECONCILE_ACTION,
         ACTOR,
-        Some(&did),
+        Some(did),
         outcome.audit_result(),
         None,
         None,
         Some(&format!("previewId={preview_id} {}", outcome.detail())),
     )
     .await;
-    info!(did = %did, preview_id, outcome = %outcome.detail(), "a stalled key-role change");
-    Ok(Some(outcome))
+    info!(did, preview_id, outcome = %outcome.detail(), "a key-role change was reconciled");
 }
 
 async fn settle(
@@ -260,7 +340,7 @@ async fn settle(
     plans: &PlanStore<'_>,
     claimed: ClaimedPlan,
     did: &str,
-    now: i64,
+    clock: Clock<'_>,
 ) -> Result<Reconciled, AppError> {
     let preview_id = claimed.plan().preview_id.clone();
     let Some(prepared) = claimed.plan().prepared.clone() else {
@@ -300,8 +380,9 @@ async fn settle(
             return complete(deps, plans, claimed, &head, &entry, &full_log).await;
         }
         Ok(Some(v)) => {
+            // Stamped when it answered, not when the pass began.
             obs.host_version_id = Some(v.clone());
-            obs.host_read_at = Some(now);
+            obs.host_read_at = Some(clock());
             plans.observe(&preview_id, &obs).await?;
             if v != entry.base_version_id {
                 return Ok(Reconciled::Diverged {
@@ -323,8 +404,9 @@ async fn settle(
             attempts: obs.publish_attempts,
         });
     }
-    // Counted before it is sent: a crash after the send still counts it.
-    let obs = plans.record_publish_attempt(&preview_id, now).await?;
+    // Counted, and stamped, immediately before it is sent: a crash after the
+    // send still counts it.
+    let obs = plans.record_publish_attempt(&preview_id, clock()).await?;
     let landed = match publish(deps, &head.record, &full_log).await {
         Ok(()) => true,
         // A failed send is no proof the entry was dropped (R1.1): only a
@@ -368,6 +450,115 @@ async fn complete(
     })
 }
 
+/// Judge one quarantined plan (see the module docs). `None` when it is kept.
+async fn settle_quarantined(
+    deps: &AppendDeps<'_>,
+    plan: &Plan,
+    clock: Clock<'_>,
+) -> Result<Option<Reconciled>, AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let PlanSubject::Identity { did } = &plan.subject else {
+        return Ok(None);
+    };
+    let did = did.clone();
+    let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
+    let entry: Option<PreparedEntry> = plan
+        .prepared
+        .clone()
+        .and_then(|p| serde_json::from_value(p).ok());
+    let head = read_head(deps.webvh_ks, &did).await?;
+    let superseded = match (&head, &entry) {
+        // Nothing to fork, or nothing signed.
+        (None, _) | (_, None) => true,
+        (Some(head), Some(entry)) => {
+            if head.version_id == entry.version_id {
+                false
+            } else if head.version_id != entry.base_version_id {
+                // A different entry is committed at or past that version.
+                true
+            } else if head.record.server_id == "serverless" {
+                false
+            } else {
+                // Landed late? Adopt it rather than leave the identity
+                // committed to a successor nobody holds.
+                if let Ok(Some(served)) = host_head(deps, &head.record).await
+                    && served == entry.version_id
+                {
+                    return adopt(deps, &plans, plan, &did, clock).await;
+                }
+                false
+            }
+        }
+    };
+    if head
+        .as_ref()
+        .zip(entry.as_ref())
+        .is_some_and(|(h, e)| h.version_id == e.version_id)
+    {
+        // Committed here after all: adopt it so its keys are activated.
+        return adopt(deps, &plans, plan, &did, clock).await;
+    }
+    if !superseded {
+        return Ok(None);
+    }
+    crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, plan)
+        .await?;
+    if !plans.drop_quarantined(plan).await? {
+        return Ok(None);
+    }
+    let outcome = Reconciled::Superseded;
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        RECONCILE_ACTION,
+        ACTOR,
+        Some(&did),
+        outcome.audit_result(),
+        None,
+        None,
+        Some(&format!(
+            "previewId={} {} head={}",
+            plan.preview_id,
+            outcome.detail(),
+            head.map(|h| h.version_id)
+                .unwrap_or_else(|| "absent".into())
+        )),
+    )
+    .await;
+    Ok(Some(outcome))
+}
+
+/// Bring a quarantined plan back and complete it: its entry is served.
+async fn adopt(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    plan: &Plan,
+    did: &str,
+    clock: Clock<'_>,
+) -> Result<Option<Reconciled>, AppError> {
+    error!(
+        security_alert = true,
+        did,
+        preview_id = %plan.preview_id,
+        "a discarded key-role change's entry is served after all; it is adopted"
+    );
+    // Claimed as of long ago, so `take_over` takes it at once.
+    if !plans.adopt(plan, 0).await? {
+        return Ok(None);
+    }
+    let Some(claimed) = plans
+        .take_over(&plan.preview_id, clock(), APPLY_LEASE_SECS)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let outcome = match settle(deps, plans, claimed, did, clock).await? {
+        Reconciled::Completed { version_id } => Reconciled::Adopted { version_id },
+        other => other,
+    };
+    report(deps, plans, &plan.preview_id, did, &outcome, clock).await;
+    Ok(Some(outcome))
+}
+
 /// Why a plan may not be discarded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -394,7 +585,7 @@ pub enum DiscardRefusal {
          before anything else"
     )]
     Diverged(String),
-    #[error("the identity is no longer held here")]
+    #[error("the identity is no longer held here; if that is so, discard with --identity-missing")]
     IdentityMissing,
     #[error(
         "there is no evidence the host does not serve the entry: {0}. Start the VTA and let \
@@ -405,12 +596,15 @@ pub enum DiscardRefusal {
 }
 
 /// Whether `plan` may be discarded at `now`, given the identity's local head
-/// and what the reconciler recorded of its host (see the module docs). Pure.
+/// and what was recorded of its host (see the module docs). Pure.
+/// `identity_missing` is the operator's statement that the identity is gone;
+/// it is honoured only when it is.
 pub fn discardable(
     plan: &Plan,
     head: Option<&IdentityHead>,
     obs: &Observation,
     now: i64,
+    identity_missing: bool,
 ) -> Result<(), DiscardRefusal> {
     let id = plan.preview_id.clone();
     let PlanState::Applying { since } = plan.state else {
@@ -430,7 +624,13 @@ pub fn discardable(
     let entry: PreparedEntry = serde_json::from_value(prepared.clone()).map_err(|e| {
         DiscardRefusal::NoHostEvidence(format!("the held entry is unreadable: {e}"))
     })?;
-    let head = head.ok_or(DiscardRefusal::IdentityMissing)?;
+    let Some(head) = head else {
+        return if identity_missing {
+            Ok(())
+        } else {
+            Err(DiscardRefusal::IdentityMissing)
+        };
+    };
     if head.version_id == entry.version_id {
         return Err(DiscardRefusal::EntryCommitted(entry.version_id));
     }
@@ -451,7 +651,13 @@ pub fn discardable(
     if served != &entry.base_version_id {
         return Err(DiscardRefusal::Diverged(format!("host:{served}")));
     }
-    let after = obs.last_publish_at.unwrap_or(i64::MIN);
+    // An entry signed before attempts were recorded may have been sent at any
+    // time: no window can be measured from an attempt nobody recorded.
+    let Some(after) = obs.last_publish_at else {
+        return Err(DiscardRefusal::NoHostEvidence(
+            "no publish attempt of the held entry is recorded".into(),
+        ));
+    };
     if read_at < after.saturating_add(DISCARD_QUIESCENCE_SECS) {
         return Err(DiscardRefusal::NoHostEvidence(format!(
             "the last read of the host serving the base version was {}s after the last \
@@ -480,16 +686,26 @@ pub struct DiscardStores<'a> {
     pub audit: &'a vta_audit::SharedAuditSink,
 }
 
+/// What [`discard`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Discarded {
+    /// Quarantined with its keys, until the identity moves on.
+    Quarantined(Box<Plan>),
+    /// The identity is gone: its keys destroyed and the plan dropped.
+    Destroyed(Box<Plan>),
+}
+
 /// Discard the stalled plan `preview_id` — the operator escape (see the
-/// module docs). `actor` and `reason` are recorded. Returns the plan as
-/// discarded.
+/// module docs). `actor` and `reason` are recorded.
 pub async fn discard(
     stores: &DiscardStores<'_>,
     preview_id: &str,
     actor: &str,
     reason: &str,
     now: i64,
-) -> Result<Plan, DiscardError> {
+    identity_missing: bool,
+) -> Result<Discarded, DiscardError> {
     let plans = PlanStore::new(stores.plans_ks);
     let plan = plans
         .get(preview_id)
@@ -501,7 +717,7 @@ pub async fn discard(
     let did = did.clone();
     let head = read_head(stores.webvh_ks, &did).await?;
     let obs = plans.observation(preview_id).await?;
-    if let Err(refusal) = discardable(&plan, head.as_ref(), &obs, now) {
+    if let Err(refusal) = discardable(&plan, head.as_ref(), &obs, now, identity_missing) {
         vta_audit::record_with_detail_best_effort(
             stores.audit,
             DISCARD_ACTION,
@@ -522,12 +738,29 @@ pub async fn discard(
         .and_then(|v| v.as_str())
         .unwrap_or("none")
         .to_string();
-    // One compare-and-set: aborted, its entry forgotten. From here it is an
-    // ordinary set-aside plan, which the sweep reaps if this stops.
-    let (discarded, before) = plans
-        .discard(&plan, now)
-        .await?
-        .ok_or_else(|| DiscardRefusal::NotStalled(preview_id.to_string()))?;
+    // Each pending key's handle — its path, never its material — so the
+    // record says what would derive it again.
+    let paths = plan
+        .pending_keys
+        .iter()
+        .map(|k| match &k.material {
+            PendingMaterial::Derived {
+                context_id,
+                derivation_path,
+                seed_id,
+            } => format!(
+                "{}:{}={context_id}/{derivation_path}@seed{seed_id}",
+                k.role, k.public_key_multibase
+            ),
+            other => format!("{}:{}={other:?}", k.role, k.public_key_multibase),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // One compare-and-set: the plan, its entry and its keys move to
+    // quarantine. From here it holds the identity against nothing.
+    if !plans.quarantine(&plan).await? {
+        return Err(DiscardRefusal::NotStalled(preview_id.to_string()).into());
+    }
     if let Err(e) = vta_audit::record_with_detail(
         stores.audit,
         DISCARD_ACTION,
@@ -538,17 +771,19 @@ pub async fn discard(
         None,
         Some(&format!(
             "previewId={preview_id} entry={entry_version} base={} caller={} \
-             publishAttempts={} hostVersionId={} reason={reason}",
+             publishAttempts={} hostVersionId={} identityMissing={} pendingKeys=[{paths}] \
+             reason={reason}",
             plan.base_version_id.as_deref().unwrap_or(""),
             plan.caller,
             obs.publish_attempts,
             obs.host_version_id.as_deref().unwrap_or("none"),
+            head.is_none(),
         )),
     )
     .await
     {
         // Unaudited, it does not happen: put the plan back as it was.
-        plans.restore(&discarded, &before).await?;
+        plans.unquarantine(&plan).await?;
         return Err(AppError::Internal(format!(
             "the discard of {preview_id} was undone: its audit row could not be written ({e})"
         ))
@@ -560,15 +795,20 @@ pub async fn discard(
         preview_id,
         entry = %entry_version,
         actor,
-        "a stalled key-role change was discarded by an operator"
+        "a stalled key-role change was discarded by an operator and quarantined"
     );
-    crate::operations::key_custody::destroy_pending_role_keys(
-        stores.keys_ks,
-        stores.audit,
-        &discarded,
-    )
-    .await?;
-    plans.reap_aborted(preview_id).await?;
+    if head.is_none() {
+        // No identity to fork: nothing can ever adopt the entry.
+        crate::operations::key_custody::destroy_pending_role_keys(
+            stores.keys_ks,
+            stores.audit,
+            &plan,
+        )
+        .await?;
+        plans.drop_quarantined(&plan).await?;
+        plans.forget_observation(preview_id).await?;
+        return Ok(Discarded::Destroyed(Box::new(plan)));
+    }
     plans.forget_observation(preview_id).await?;
-    Ok(discarded)
+    Ok(Discarded::Quarantined(Box::new(plan)))
 }

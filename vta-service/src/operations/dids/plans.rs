@@ -2,7 +2,7 @@
 //! — the `dids_plans` keyspace, over the pure model in
 //! [`vta_key_roles::plan`].
 //!
-//! Three record families:
+//! Four record families:
 //!
 //! - `plan:<previewId>` — one [`Plan`];
 //! - `open:<subject>\0<caller>\0<role>` — the `previewId` of the one
@@ -11,6 +11,9 @@
 //! - `obs:<previewId>` — an [`Observation`] of a claimed identity plan's
 //!   publication, for the reconciler and the operator escape
 //!   (`operations::did_webvh::key_role_reconcile`).
+//! - `quarantine:<previewId>` — a stalled plan an operator discarded, kept
+//!   with its entry and keys until its identity has provably moved on
+//!   ([`PlanStore::quarantine`]).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is
@@ -44,6 +47,11 @@ const OPEN_PREFIX: &str = "open:";
 const ATTEMPTS: usize = 4;
 
 const OBS_PREFIX: &str = "obs:";
+const QUARANTINE_PREFIX: &str = "quarantine:";
+
+fn quarantine_key(preview_id: &str) -> String {
+    format!("{QUARANTINE_PREFIX}{preview_id}")
+}
 
 fn obs_key(preview_id: &str) -> String {
     format!("{OBS_PREFIX}{preview_id}")
@@ -65,6 +73,10 @@ pub struct Observation {
     pub host_version_id: Option<String>,
     /// Unix seconds of that read.
     pub host_read_at: Option<i64>,
+    /// Unix seconds of the last alert raised for the plan being stuck, so a
+    /// stuck plan alerts once and then rarely, not on every pass.
+    #[serde(default)]
+    pub alerted_at: Option<i64>,
 }
 
 fn plan_key(preview_id: &str) -> String {
@@ -475,64 +487,83 @@ impl<'a> PlanStore<'a> {
         Ok(Some(ClaimedPlan { plan, raw }))
     }
 
-    /// Set aside `plan`, as read, unapplied and its held entry forgotten
-    /// ([`Plan::discard`]) — the operator escape's one write. `None` when the
-    /// plan changed since it was read. Returns the plan as discarded and the
-    /// bytes it replaced, for [`Self::restore`].
-    pub async fn discard(
-        &self,
-        plan: &Plan,
-        now: i64,
-    ) -> Result<Option<(Plan, Vec<u8>)>, AppError> {
+    /// Quarantine `plan`, as read: move it from `plan:` to `quarantine:` with
+    /// its held entry and pending keys intact, and drop its outstanding-plan
+    /// rows — the operator escape's one write. A quarantined plan holds the
+    /// identity against nothing and is never signed with, published or
+    /// activated, but its keys — the successor its entry commits to included —
+    /// are kept until the identity has provably moved on
+    /// ([`Self::quarantined`]; `key_role_reconcile`), so an entry that lands
+    /// late can still be adopted (R1.1). `false` when the plan changed since
+    /// it was read.
+    pub async fn quarantine(&self, plan: &Plan) -> Result<bool, AppError> {
         let Some((current, raw)) = self.get_raw(&plan.preview_id).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         if &current != plan {
-            return Ok(None);
-        }
-        let mut discarded = current;
-        if discarded.discard(now).is_err() {
-            return Ok(None);
+            return Ok(false);
         }
         let mut batch = Batch::new();
         batch.require_unchanged(plan_key(&plan.preview_id), raw.clone());
-        batch.insert(plan_key(&plan.preview_id), &discarded)?;
-        if !self.ks.apply_batch(batch).await?.is_applied() {
-            return Ok(None);
-        }
-        Ok(Some((discarded, raw)))
+        batch.remove(plan_key(&plan.preview_id));
+        batch.require_absent(quarantine_key(&plan.preview_id));
+        batch.insert_raw(quarantine_key(&plan.preview_id), raw);
+        self.unindex(plan, &mut batch).await?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
-    /// Put back a plan [`Self::discard`] set aside, if nothing changed it
-    /// since: a discard whose audit row could not be written does not happen.
-    pub async fn restore(&self, discarded: &Plan, before: &[u8]) -> Result<(), AppError> {
-        let key = plan_key(&discarded.preview_id);
+    /// Undo [`Self::quarantine`] when nothing changed since: a discard whose
+    /// audit row could not be written does not happen.
+    pub async fn unquarantine(&self, plan: &Plan) -> Result<(), AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
         let mut batch = Batch::new();
-        batch.require_unchanged(
-            key.clone(),
-            serde_json::to_vec(discarded).map_err(AppError::from)?,
-        );
-        batch.insert_raw(key, before.to_vec());
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw.clone());
+        batch.remove(quarantine_key(&plan.preview_id));
+        batch.require_absent(plan_key(&plan.preview_id));
+        batch.insert_raw(plan_key(&plan.preview_id), raw);
         if self.ks.apply_batch(batch).await?.is_applied() {
             Ok(())
         } else {
             Err(AppError::Conflict(
-                "the discarded plan changed before it could be put back".into(),
+                "the quarantined plan changed before it could be put back".into(),
             ))
         }
     }
 
-    /// Drop the plan `preview_id` if it is set aside, once its pending keys
-    /// are destroyed, with the outstanding-plan rows still naming it. `false`
-    /// when it is gone or not set aside.
-    pub async fn reap_aborted(&self, preview_id: &str) -> Result<bool, AppError> {
-        let Some((plan, raw)) = self.get_raw(preview_id).await? else {
-            return Ok(false);
-        };
-        if !matches!(plan.state, PlanState::Aborted { .. }) {
-            return Ok(false);
+    /// Every quarantined plan.
+    pub async fn quarantined(&self) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(QUARANTINE_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw) {
+                out.push(plan);
+            }
         }
-        self.reap(Reapable { plan, raw }).await
+        Ok(out)
+    }
+
+    /// Adopt a quarantined plan whose entry its host serves after all: back
+    /// to `plan:`, claimed as of `since`, holding its entry, for the
+    /// reconciler to commit and activate. `false` when it changed.
+    pub async fn adopt(&self, plan: &Plan, since: i64) -> Result<bool, AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
+        let mut adopted = plan.clone();
+        adopted.state = PlanState::Applying { since };
+        let mut batch = Batch::new();
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw);
+        batch.remove(quarantine_key(&plan.preview_id));
+        batch.require_absent(plan_key(&plan.preview_id));
+        batch.insert(plan_key(&plan.preview_id), &adopted)?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
+    }
+
+    /// Drop a quarantined plan once its keys are destroyed. `false` when it
+    /// changed.
+    pub async fn drop_quarantined(&self, plan: &Plan) -> Result<bool, AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
+        let mut batch = Batch::new();
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw);
+        batch.remove(quarantine_key(&plan.preview_id));
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
     /// What the reconciler recorded of `preview_id`'s publication; empty when

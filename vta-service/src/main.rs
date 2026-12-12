@@ -177,7 +177,8 @@ enum Commands {
     /// A change whose entry its host never took holds the identity against
     /// every other change. The running VTA republishes it; once its attempts
     /// are spent, only an operator sets it aside, and only on recorded
-    /// evidence that the host still serves the version it was built on.
+    /// evidence that the host still serves the version it was built on. Its
+    /// keys are quarantined, not destroyed, until the identity moves on.
     /// Daemon must be stopped; not available in TEE.
     #[cfg(feature = "webvh")]
     KeyRoles {
@@ -1404,14 +1405,21 @@ enum KeyRolePlansCommands {
     /// Every change to an existing identity that is being applied, with what
     /// was recorded of its host.
     List,
-    /// Set aside one stalled change and destroy its pending keys — refused
-    /// unless the evidence shows its entry was never taken (audited).
+    /// Set aside one stalled change — refused unless the evidence shows its
+    /// entry was not taken (audited). Its keys are quarantined, not destroyed:
+    /// if its entry is served after all, the running VTA adopts it; once the
+    /// identity has moved past that version, the keys are destroyed.
     Discard {
         /// The change's `previewId` (`vta key-roles plans list`).
         preview_id: String,
         /// Why, for the audit row.
         #[arg(long)]
         reason: String,
+        /// The identity is no longer held here: discard anyway and destroy
+        /// the keys at once (there is no identity to fork). Refused if the
+        /// identity is held.
+        #[arg(long)]
+        identity_missing: bool,
     },
 }
 
@@ -1998,8 +2006,13 @@ async fn main() {
         }) => {
             let result = match command {
                 KeyRolePlansCommands::List => key_roles_cli::run_list(cli.config).await,
-                KeyRolePlansCommands::Discard { preview_id, reason } => {
-                    key_roles_cli::run_discard(cli.config, preview_id, reason).await
+                KeyRolePlansCommands::Discard {
+                    preview_id,
+                    reason,
+                    identity_missing,
+                } => {
+                    key_roles_cli::run_discard(cli.config, preview_id, reason, identity_missing)
+                        .await
                 }
             };
             if let Err(e) = result {
