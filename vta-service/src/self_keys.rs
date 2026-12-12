@@ -169,6 +169,27 @@ pub async fn self_keys(
     SelfKeys::from_ids(vta_did, &key_record_did, &ids)
 }
 
+/// Whether `record_id` is one of the records the running VTA loaded at boot
+/// for its own identity ([`self_keys`]). Those secrets are held for the
+/// process's life, so retiring such a record while it runs would leave the
+/// VTA signing with a retired key until restart (VTI-KEY-125): the doors that
+/// retire or revoke a record refuse it instead.
+pub async fn is_own_record(state: &crate::server::AppState, record_id: &str) -> bool {
+    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
+        return false;
+    };
+    let own = self_keys_from_state(state, &vta_did).await;
+    [
+        Some(&own.signing),
+        Some(&own.authentication),
+        own.key_agreement.as_ref(),
+        own.sealed_transfer.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|k| k.record_id == record_id)
+}
+
 /// [`self_keys`] for the running service.
 pub async fn self_keys_from_state(state: &crate::server::AppState, vta_did: &str) -> SelfKeys {
     #[cfg(feature = "webvh")]

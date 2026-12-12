@@ -1204,9 +1204,28 @@ pub async fn apply_for(
             // request, and only the request holding it may say what happened.
             // The same request resumes it once the lease has passed. The
             // plans set aside lose their `aside:` marks in the same write.
+            // The keys this entry takes out of the identity are out of force
+            // from here, before it is published: a crash between publishing
+            // and retiring their records then leaves them refused, never
+            // usable (R2.1, fail-safe; `role_keys::RETIRE_PENDING_PREFIX`).
+            crate::operations::dids::role_keys::mark_pending_retirements(deps.keys_ks, &plan, did)
+                .await?;
             let claimed = match plans.set_prepared_past(claimed, value, &set_aside).await {
                 Ok(c) => c,
                 Err(e) => {
+                    // Not held, so never published: its keys stay in force.
+                    // A mark that cannot be lifted keeps them refused (safe)
+                    // until the plan is resolved.
+                    if let Err(lift) =
+                        crate::operations::dids::role_keys::clear_pending_retirements(
+                            deps.keys_ks,
+                            &plan.preview_id,
+                        )
+                        .await
+                    {
+                        tracing::warn!(preview_id = %plan.preview_id, error = %lift,
+                            "the pending retirements of an entry never held could not be lifted");
+                    }
                     // Every plan is attempted; one that cannot be put back is
                     // kept, alerted, and put back by the reconciler.
                     if let Err(undo) = super::key_role_reconcile::undo_set_aside(

@@ -271,6 +271,32 @@ pub(super) async fn handle_revoke(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    // The VTA's own keys are loaded once, at boot, and held: revoking one
+    // while it runs would leave it signing with a revoked key until restart
+    // (VTI-KEY-125). Refused, audited, for every caller.
+    if crate::self_keys::is_own_record(state, &named.storage).await {
+        let reason = "the key is one of this VTA's own identity's keys, which it holds from boot; \
+                      it is not revoked while the VTA runs";
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            key_id = %named.storage,
+            "a revocation of one of the VTA's own keys was refused"
+        );
+        crate::audit::record_with_detail_best_effort(
+            &state.audit_sink,
+            "key.revoke",
+            &auth.did,
+            Some(&named.storage),
+            "denied",
+            Some(TRANSPORT_TRUST_TASK),
+            None,
+            Some("ownIdentity"),
+        )
+        .await;
+        return app_error_to_reject(&doc, crate::error::AppError::Conflict(reason.into()));
+    }
     match operations::keys::revoke_key(
         &state.keys_ks,
         &state.imported_ks,
@@ -283,6 +309,8 @@ pub(super) async fn handle_revoke(
     .await
     {
         Ok(mut body) => {
+            // A collected session holding the key drops it now.
+            state.collection.kick();
             body.key_id = key_names::wire_id(&named, &body.key_id);
             success_response(&doc, body)
         }

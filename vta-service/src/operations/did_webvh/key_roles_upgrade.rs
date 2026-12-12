@@ -82,6 +82,12 @@ pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
 
 const CHANNEL: &str = "trust-task";
 
+/// What a refusal to raise the VTA's own identity says, on the wire and in
+/// the audit row.
+pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is not raised by vta/dids/upgrade while it runs: a raise \
+     retires its level-1 key, which the VTA holds from boot and would go on using \
+     until restart (VTI-KEY-125)";
+
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
@@ -217,6 +223,16 @@ pub async fn upgrade_identity(
             "denied",
             format!("toLevel={to_level} previousKeys={previous} code=permissionDenied"),
         ),
+        Err(KeyRoleUpgradeError::App(AppError::Conflict(m)))
+            if m == OWN_IDENTITY_UPGRADE_REFUSAL =>
+        {
+            (
+                "denied",
+                format!(
+                    "toLevel={to_level} previousKeys={previous} code=taskFailed reason=ownIdentity"
+                ),
+            )
+        }
         Err(KeyRoleUpgradeError::App(e)) => ("failure", format!("toLevel={to_level} error={e}")),
     };
     // A raise replaces the keys that sign the identity's credentials and moves
@@ -435,6 +451,16 @@ async fn upgrade(
     let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
         return Err(not_found(did));
     };
+    // The VTA's own identity holds the keys it loaded at boot for the
+    // process's life; a raise retires its level-1 record whatever
+    // `previousKeys` says (`keep` retires the unbound record of the kept
+    // material), so the VTA would sign with a retired key until restart
+    // (VTI-KEY-125). Refused for every caller, audited.
+    if super::key_roles_rotate::is_own_identity(deps, did, &log_did).await? {
+        return Err(KeyRoleUpgradeError::App(AppError::Conflict(
+            OWN_IDENTITY_UPGRADE_REFUSAL.into(),
+        )));
+    }
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };

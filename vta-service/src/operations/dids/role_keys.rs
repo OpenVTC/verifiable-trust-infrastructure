@@ -112,6 +112,73 @@ pub async fn schedules_for(
     Ok(out)
 }
 
+/// The prefix of a pending retirement in the `keys` keyspace:
+/// `retire_pending:<key id>` → the `previewId` of the plan whose signed entry
+/// removes the key. Written before that entry is published and removed, as
+/// the key's record is retired, when the plan is activated
+/// ([`activate_and_complete`]). Between the two the key is out of force
+/// (`key_custody::require_key_in_force`): a crash after the entry is
+/// published and before its keys are retired leaves the key refused, never
+/// usable (R2.1, fail-safe). The marks are lifted
+/// ([`clear_pending_retirements`]) only where the entry is known never to be
+/// committed: not held, released by the host, superseded, or its identity
+/// gone. A plan whose fate is unknown (stalled, quarantined) keeps them, and
+/// its keys stay refused until it is adopted or discarded: availability is
+/// given up, never the rule.
+pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
+
+fn retire_pending_key(key_id: &str) -> String {
+    format!("{RETIRE_PENDING_PREFIX}{key_id}")
+}
+
+/// Whether a pending retirement holds `key_id` (see [`RETIRE_PENDING_PREFIX`]).
+pub async fn retirement_pending(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<bool, AppError> {
+    Ok(keys_ks.get_raw(retire_pending_key(key_id)).await?.is_some())
+}
+
+/// Mark, before its entry is published, every record `plan` will retire when
+/// it is activated (see [`RETIRE_PENDING_PREFIX`]). The same scope as the
+/// retirement itself ([`records_removed_by`]).
+pub async fn mark_pending_retirements(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+) -> Result<(), AppError> {
+    let removed = records_removed_by(keys_ks, plan, did, &Default::default()).await?;
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let mut batch = Batch::new();
+    for (_, _, record) in &removed {
+        batch.insert(
+            retire_pending_key(&record.key_id),
+            &serde_json::json!(plan.preview_id),
+        )?;
+    }
+    keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+/// Lift the pending retirements of the plan `preview_id`, whose entry is
+/// known never to be committed (it was not held, the host never took it, it
+/// was superseded, or its identity is gone): the keys it would have removed
+/// are still the identity's, and in force again.
+pub async fn clear_pending_retirements(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<(), AppError> {
+    let mut batch = Batch::new();
+    for (raw_key, value) in keys_ks.prefix_iter_raw(RETIRE_PENDING_PREFIX).await? {
+        if serde_json::from_slice::<String>(&value).ok().as_deref() == Some(preview_id) {
+            batch.remove(raw_key);
+        }
+    }
+    if !batch.is_empty() {
+        keys_ks.apply_batch(batch).await?;
+    }
+    Ok(())
+}
+
 /// What [`mint_pending`] could not do.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -327,6 +394,37 @@ pub async fn activate_and_complete(
     }
     let level = KeyAssuranceLevel::from_number(u64::from(plan.assurance_level))
         .ok_or_else(|| ActivateError::Unrecordable("an unknown assurance level".into()))?;
+    // Built from fresh reads and applied compare-and-set. A record the batch
+    // retires that changed underneath it (a label, a rename) fails the batch;
+    // it is rebuilt from what is stored now rather than left to stall the plan
+    // with its keys still active (#3244 review). A conflict on the plan's own
+    // records is not resolved by a retry and is answered as before.
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        let (batch, key_ids) = activation_batch(keys_ks, &plan, did, level).await?;
+        if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
+            plans.complete(claimed).await?;
+            return Ok(key_ids);
+        }
+        tracing::warn!(
+            preview_id = %plan.preview_id,
+            attempt,
+            "a plan's activation met a concurrent change to a record it writes; rebuilding it"
+        );
+    }
+    Err(ActivateError::AlreadyRecorded(
+        "a key of this plan was recorded concurrently".into(),
+    ))
+}
+
+/// One attempt's batch for [`activate_and_complete`], from what is stored now.
+async fn activation_batch(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    level: KeyAssuranceLevel,
+) -> Result<(Batch, Vec<String>), ActivateError> {
+    let plan = plan.clone();
     let now = Utc::now();
     let mut batch = Batch::new();
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
@@ -345,7 +443,8 @@ pub async fn activate_and_complete(
                 batch.require_absent(binding_row.clone());
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
-                retire_other_records(keys_ks, &record, now, &mut batch, &mut retired_ids).await?;
+                retire_other_records(keys_ks, &record, did, now, &mut batch, &mut retired_ids)
+                    .await?;
                 if let Some(switch) = &key.switch {
                     schedule_switch(
                         keys_ks,
@@ -370,14 +469,21 @@ pub async fn activate_and_complete(
         }
         key_ids.push(record.key_id);
     }
-    retire_removed_records(keys_ks, &plan, now, &mut batch, &retired_ids).await?;
-    if !batch.is_empty() && !keys_ks.apply_batch(batch).await?.is_applied() {
-        return Err(ActivateError::AlreadyRecorded(
-            "a key of this plan was recorded concurrently".into(),
-        ));
+    for (raw_key, value, record) in records_removed_by(keys_ks, &plan, did, &retired_ids).await? {
+        let mut retired = record;
+        retired.status = KeyStatus::Revoked;
+        retired.updated_at = now;
+        batch.require_unchanged(raw_key.clone(), value);
+        batch.insert(raw_key, &retired)?;
     }
-    plans.complete(claimed).await?;
-    Ok(key_ids)
+    // The plan's pending retirements are spent with it: the records they
+    // held are retired in this batch (or were, by an earlier attempt).
+    for (raw_key, value) in keys_ks.prefix_iter_raw(RETIRE_PENDING_PREFIX).await? {
+        if serde_json::from_slice::<String>(&value).ok().as_deref() == Some(&plan.preview_id) {
+            batch.remove(raw_key);
+        }
+    }
+    Ok((batch, key_ids))
 }
 
 /// Write, in `batch`, both sides of a planned rotation's switch (CONVENTIONS
@@ -458,9 +564,14 @@ async fn schedule_switch(
 /// unbound record passes `require_key_use` for any use, so the old key id
 /// must not stay usable beside the bound one (#3238 review). Each is
 /// compare-and-set against the record read.
+///
+/// Scoped as [`records_removed_by`] is: only a derived record of the same
+/// context, named under `did`. A record of the same material anywhere else is
+/// never touched, and the match is alerted.
 async fn retire_other_records(
     keys_ks: &KeyspaceHandle,
     record: &KeyRecord,
+    did: &str,
     now: chrono::DateTime<Utc>,
     batch: &mut Batch,
     retired_ids: &mut std::collections::HashSet<String>,
@@ -477,6 +588,10 @@ async fn retire_other_records(
         {
             continue;
         }
+        if !retirable_for(&other, did, record.context_id.as_deref()) {
+            alert_out_of_scope(&other, did, "the same key material as a key it binds");
+            continue;
+        }
         retired_ids.insert(other.key_id.clone());
         let mut retired = other;
         retired.status = vta_sdk::keys::KeyStatus::Revoked;
@@ -487,25 +602,65 @@ async fn retire_other_records(
     Ok(())
 }
 
-/// Retire, in `batch`, the records of every key the published change took
-/// out of the identity — each `retireKey` or `revokeKey` of the plan's
-/// previewed changes (an upgrade's `previousKeys: retire | revoke`, and step
-/// 10's `keys/retire` / `keys/revoke`). "When a key has been retired, it can't
-/// be used" (VTI-KEY-125): a record left `active` would pass every door that
-/// reads the record, and an unbound one every use `require_key_use` admits.
+/// The context the plan mints its keys in: the identity's own.
+fn plan_context(plan: &Plan) -> Option<&str> {
+    plan.pending_keys.iter().find_map(|k| match &k.material {
+        PendingMaterial::Derived { context_id, .. } => Some(context_id.as_str()),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    })
+}
+
+/// Whether `record` is one a change to `did` may retire: a key this VTA
+/// derived for that identity — named under `did`, derived, and in the
+/// identity's context when it is known. Never a key of another context, of
+/// the VTA's own identity, or one the VTA did not mint for this identity. A
+/// document names keys by their public halves, and those are public: a
+/// caller who lists another tenant's, or the VTA's own, public key in its
+/// document must not be able to retire that key (#3244 review).
+fn retirable_for(record: &KeyRecord, did: &str, context: Option<&str>) -> bool {
+    record.origin == KeyOrigin::Derived
+        && record
+            .key_id
+            .strip_prefix(did)
+            .is_some_and(|rest| rest.starts_with('#'))
+        && context.is_none_or(|c| record.context_id.as_deref() == Some(c))
+}
+
+/// A record a change would have retired by its key material, left alone
+/// because it is not the identity's own: alerted, since only a document
+/// naming another party's public key produces one.
+fn alert_out_of_scope(record: &KeyRecord, did: &str, why: &str) {
+    tracing::error!(
+        audit = true,
+        security_alert = true,
+        did,
+        key_id = %record.key_id,
+        context = record.context_id.as_deref().unwrap_or("-"),
+        why,
+        "a change to an identity matched a key that is not its own; the key was not retired"
+    );
+}
+
+/// The records `plan`'s published change takes out of the identity `did` —
+/// each `retireKey` or `revokeKey` of its previewed changes (an upgrade's
+/// `previousKeys: retire | revoke`, and step 10's `keys/retire` /
+/// `keys/revoke`) — with each one's raw key and stored value, for a
+/// compare-and-set. "When a key has been retired, it can't be used"
+/// (VTI-KEY-125): a record left `active` would pass every door that reads
+/// the record, and an unbound one every use `require_key_use` admits.
 ///
-/// Matched by key id (the method id), and by public key among records no
-/// role holds — the level-1 record of the same material — never a bound
-/// record: `keep` binds the single key's material as `operational`, and that
-/// record stays. Each is compare-and-set against the record read, in the
-/// batch that records the change, after the entry is durable (R2.1).
-async fn retire_removed_records(
+/// Matched by key id (the method id), or by public key among records no
+/// role holds — the level-1 record of the same material — and only within
+/// [`retirable_for`]'s scope. Never a bound record by material: `keep` binds
+/// the single key's material as `operational`, and that record stays.
+async fn records_removed_by(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
-    now: chrono::DateTime<Utc>,
-    batch: &mut Batch,
+    did: &str,
     retired_ids: &std::collections::HashSet<String>,
-) -> Result<(), ActivateError> {
+) -> Result<Vec<(Vec<u8>, Vec<u8>, KeyRecord)>, AppError> {
+    let context = plan_context(plan);
     let removed: Vec<(&str, &str)> = plan.preview["changes"]
         .as_array()
         .into_iter()
@@ -518,8 +673,9 @@ async fn retire_removed_records(
             ))
         })
         .collect();
+    let mut out = Vec::new();
     if removed.is_empty() {
-        return Ok(());
+        return Ok(out);
     }
     for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
@@ -538,13 +694,13 @@ async fn retire_removed_records(
         if !(by_id || by_material) {
             continue;
         }
-        let mut retired = record;
-        retired.status = vta_sdk::keys::KeyStatus::Revoked;
-        retired.updated_at = now;
-        batch.require_unchanged(raw_key.clone(), value);
-        batch.insert(raw_key, &retired)?;
+        if !retirable_for(&record, did, context) {
+            alert_out_of_scope(&record, did, "a key the change retires or revokes");
+            continue;
+        }
+        out.push((raw_key.to_vec(), value.to_vec(), record));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// The key record and custodian record of one pending key, as `did`'s.

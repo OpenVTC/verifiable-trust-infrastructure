@@ -1480,3 +1480,379 @@ async fn vti_key_125_a_retired_key_is_refused_at_every_door() {
     }
     assert!(walked > 0, "no retired key was walked");
 }
+
+// ---- #3244 re-review ----
+
+/// A stored record under `key_id` with `public_key`, in `context_id`: a key
+/// of someone other than the identity a change is made to.
+async fn plant_record(
+    h: &H,
+    template: &vta_sdk::keys::KeyRecord,
+    key_id: &str,
+    context_id: Option<&str>,
+    public_key: &str,
+) {
+    let mut r = template.clone();
+    r.key_id = key_id.to_string();
+    r.context_id = context_id.map(str::to_string);
+    r.public_key = public_key.to_string();
+    r.status = vta_sdk::keys::KeyStatus::Active;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(key_id), &r)
+        .await
+        .unwrap();
+}
+
+async fn record(h: &H, key_id: &str) -> vta_sdk::keys::KeyRecord {
+    h.state
+        .keys_ks
+        .get(crate::keys::store_key(key_id))
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no record {key_id}"))
+}
+
+/// The first verification method of `did`'s document and its record.
+async fn first_key(h: &H, did: &str) -> (String, vta_sdk::keys::KeyRecord) {
+    let id = h.head(did).await.document["verificationMethod"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = record(h, &id).await;
+    (id, r)
+}
+
+/// A plan for `did`, claimed, whose previewed changes take `removed`
+/// (`(verificationMethod, publicKeyMultibase)`) out with `op`.
+async fn claimed_removal(
+    h: &H,
+    did: &str,
+    op: &str,
+    removed: &[(String, String)],
+) -> crate::operations::dids::plans::ClaimedPlan {
+    use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, new_preview_id};
+    use vta_sdk::key_assurance::KeyAssuranceLevel;
+    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    let sa = Caller::other_super_admin();
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let head = h.head(did).await;
+    let successor =
+        append::mint_successor(&deps, &sa.auth, CONTEXT, KeyAssuranceLevel::RoleSeparated)
+            .await
+            .unwrap();
+    let changes: Vec<Value> = removed
+        .iter()
+        .map(|(vm, pk)| json!({ "op": op, "verificationMethod": vm, "publicKeyMultibase": pk }))
+        .collect();
+    let now = chrono::Utc::now().timestamp();
+    let plan = h
+        .plans()
+        .preview_with_id_for(
+            PlanDraft {
+                type_uri: UPGRADE.to_string(),
+                subject: PlanSubject::Identity {
+                    did: did.to_string(),
+                },
+                caller: sa.auth.did.clone(),
+                roles: vec![IdentityKeyRole::Update],
+                assurance_level: KeyAssuranceLevel::RoleSeparated,
+                request_digest: "victims".into(),
+                base_version_id: Some(head.version_id.clone()),
+                identity_keys: vec![],
+                preview: json!({ "changes": changes }),
+                pending_keys: vec![successor],
+            },
+            new_preview_id(),
+            None,
+            now,
+            600,
+            true,
+        )
+        .await
+        .unwrap();
+    h.plans()
+        .claim(
+            &plan.preview_id,
+            &ApplyRequest {
+                type_uri: UPGRADE,
+                caller: &sa.auth.did,
+                request_digest: "victims",
+                current_version_id: Some(&head.version_id),
+            },
+            now,
+        )
+        .await
+        .map_err(|_| "claim")
+        .unwrap()
+}
+
+/// #3244 re-review, must-fix 1: a document names keys by their public
+/// halves, which are public. A context admin who lists the VTA's own key and
+/// another context's key in its level-1 identity, then raises it with
+/// `previousKeys: retire` or `revoke`, must retire neither: only a derived
+/// record of the identity's own context, named under its DID, is retired.
+/// The identity's own key is retired.
+#[tokio::test]
+async fn a_change_never_retires_a_key_that_is_not_the_identitys_own() {
+    for op in ["retireKey", "revokeKey"] {
+        let h = H::new().await;
+        let did = h.level_one().await;
+        let (own_id, own) = first_key(&h, &did).await;
+        // The VTA's own `#key-0` and a context-B key, each listed in the
+        // identity's document under a fragment of its own.
+        let vta_key = "did:webvh:QmVta:vta.example#key-0";
+        let other_ctx = "did:webvh:QmOther:b.example#key-0";
+        plant_record(&h, &own, vta_key, None, "z6MkVtaOwnPublicKey").await;
+        plant_record(
+            &h,
+            &own,
+            other_ctx,
+            Some("context-b"),
+            "z6MkContextBPublicKey",
+        )
+        .await;
+        let removed = vec![
+            (own_id.clone(), own.public_key.clone()),
+            (
+                format!("{did}#planted-vta"),
+                "z6MkVtaOwnPublicKey".to_string(),
+            ),
+            (
+                format!("{did}#planted-b"),
+                "z6MkContextBPublicKey".to_string(),
+            ),
+            // Named by id, too: the id is not the identity's.
+            (vta_key.to_string(), "z6MkVtaOwnPublicKey".to_string()),
+            (other_ctx.to_string(), "z6MkContextBPublicKey".to_string()),
+        ];
+        let claimed = claimed_removal(&h, &did, op, &removed).await;
+        crate::operations::dids::role_keys::activate_and_complete(
+            &h.plans(),
+            &h.state.keys_ks,
+            claimed,
+            &did,
+        )
+        .await
+        .unwrap();
+        for victim in [vta_key, other_ctx] {
+            assert_eq!(
+                record(&h, victim).await.status,
+                vta_sdk::keys::KeyStatus::Active,
+                "{op}: {victim} stays active"
+            );
+        }
+        assert_eq!(
+            record(&h, &own_id).await.status,
+            vta_sdk::keys::KeyStatus::Revoked,
+            "{op}: its own key is retired"
+        );
+    }
+}
+
+/// #3244 re-review, low 4 (R2.1): the keys a change removes are out of force
+/// from before its entry is published, so a crash between publishing and
+/// retiring their records leaves them refused. Activation retires the record
+/// and spends the mark.
+#[tokio::test]
+async fn a_key_being_retired_is_out_of_force_before_the_entry_is_published() {
+    use crate::operations::dids::role_keys::{
+        RETIRE_PENDING_PREFIX, activate_and_complete, mark_pending_retirements,
+    };
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (own_id, own) = first_key(&h, &did).await;
+    assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
+    let claimed = claimed_removal(
+        &h,
+        &did,
+        "retireKey",
+        &[(own_id.clone(), own.public_key.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+        .await
+        .unwrap();
+    // The process dies here: the entry is published, the record still
+    // `active`. The key is used for nothing.
+    assert!(
+        !h.may(&own_id, KeyUse::GeneralSigning).await,
+        "refused while its retirement is pending"
+    );
+    assert!(
+        crate::operations::key_custody::require_key_in_force(
+            &h.state.keys_ks,
+            &h.state.audit_sink,
+            "test",
+            &own_id,
+            "test",
+        )
+        .await
+        .is_err()
+    );
+    activate_and_complete(&h.plans(), &h.state.keys_ks, claimed, &did)
+        .await
+        .unwrap();
+    assert!(
+        h.state
+            .keys_ks
+            .prefix_iter_raw(RETIRE_PENDING_PREFIX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the mark is spent with the plan"
+    );
+    assert_eq!(
+        record(&h, &own_id).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// #3244 re-review, low 5: label edits landing while an activation builds
+/// its batch do not stall the plan: the batch is rebuilt from a fresh read
+/// and the record retired.
+#[tokio::test]
+async fn a_concurrent_label_edit_does_not_stall_an_activation() {
+    use crate::operations::dids::role_keys::activate_and_complete;
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (own_id, own) = first_key(&h, &did).await;
+    let claimed = claimed_removal(
+        &h,
+        &did,
+        "retireKey",
+        &[(own_id.clone(), own.public_key.clone())],
+    )
+    .await;
+    // One edit lands before the activation reads; later ones may race it.
+    let mut edited = own.clone();
+    edited.label = Some("edited".into());
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&own_id), &edited)
+        .await
+        .unwrap();
+    let ks = h.state.keys_ks.clone();
+    let id = own_id.clone();
+    let editor = tokio::spawn(async move {
+        for i in 0..1 {
+            let mut r: vta_sdk::keys::KeyRecord =
+                ks.get(crate::keys::store_key(&id)).await.unwrap().unwrap();
+            if r.status != vta_sdk::keys::KeyStatus::Active {
+                return;
+            }
+            r.label = Some(format!("edited {i}"));
+            ks.insert(crate::keys::store_key(&id), &r).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    });
+    let out = activate_and_complete(&h.plans(), &h.state.keys_ks, claimed, &did).await;
+    editor.await.unwrap();
+    out.expect("the activation is not stalled by a label edit");
+    assert_eq!(
+        record(&h, &own_id).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// #3244 re-review, should-fix 3 (VTI-KEY-122): a collected session is
+/// stopped at the switch, not at the collector's next pass. The watcher every
+/// session runs cancels it within a second of the switch (and kicks the
+/// collector to reopen it with the keys in force).
+#[tokio::test]
+async fn vti_key_122_a_session_stops_signing_with_the_predecessor_at_the_switch() {
+    use crate::operations::collection::Candidate;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, applied) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &applied["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    let head = h.head(&did).await;
+    let cand = Candidate {
+        context_id: CONTEXT.into(),
+        identifier: did.clone(),
+        log_did: head.record.did.clone(),
+        mediator_did: "did:web:mediator.example".into(),
+        document: head.document.clone(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(
+        cand.next_key_boundary(&h.state.keys_ks, now).await,
+        Some(switch),
+        "the session's deadline is the switch"
+    );
+    let fingerprint = cand.session_fingerprint(&h.state.keys_ks, now).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(crate::messaging::collector::watch_key_force(
+        h.state.clone(),
+        cand.clone(),
+        fingerprint,
+        cancel.clone(),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(!cancel.is_cancelled(), "before the switch the session runs");
+    // The switch is now one second past.
+    h.advance(&rotation_id, switch - now + 1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), cancel.cancelled())
+        .await
+        .expect("the session is stopped within a second of the switch");
+}
+
+/// #3244 re-review, should-fix 2: the VTA's own identity is not raised (a
+/// raise retires its level-1 key, which it holds from boot), and its own key
+/// records are not revoked through `keys/revoke`: refused and audited.
+#[tokio::test]
+async fn the_vtas_own_identity_is_not_raised_nor_its_keys_revoked() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    h.state.config.write().await.vta_did = Some(did.clone());
+    for previous in ["retire", "revoke", "keep"] {
+        let mut payload =
+            json!({ "did": did, "toLevel": 2, "previousKeys": previous, "dryRun": true });
+        if previous == "revoke" {
+            payload["compromisedSince"] = json!("2026-01-01T00:00:00Z");
+        }
+        let b = body(
+            &super::super::dids_upgrade::handle_upgrade(
+                &h.state,
+                &sa.auth,
+                doc_with(&sa.auth.did, UPGRADE, payload),
+            )
+            .await,
+        );
+        assert_eq!(code(&b), "taskFailed", "{previous}: {b}");
+        assert!(b.to_string().contains("own identity"), "{previous}: {b}");
+    }
+    assert!(h.audit_text().await.contains("reason=ownIdentity"));
+
+    let own = crate::self_keys::self_keys_from_state(&h.state, &did).await;
+    let b = body(
+        &super::super::keys::handle_revoke(
+            &h.state,
+            &sa.auth,
+            doc_with(
+                &sa.auth.did,
+                vta_sdk::trust_tasks::TASK_KEYS_REVOKE_0_1,
+                json!({ "keyId": own.authentication.record_id }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(h.audit_text().await.contains("ownIdentity"));
+    assert_eq!(
+        record(&h, &own.authentication.record_id).await.status,
+        vta_sdk::keys::KeyStatus::Active,
+        "the VTA's own key stays"
+    );
+}

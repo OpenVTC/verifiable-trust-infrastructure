@@ -69,6 +69,13 @@ pub const CONFLICT_BOUND: usize = 5;
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// How long a session's websocket may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a session goes between checks that its keys are still in force,
+/// at most. A rotation's switch and the end of its overlap are on the clock
+/// and are met exactly ([`watch_key_force`]); a retirement off the clock (a
+/// record retired, a change removing the key being published) is seen within
+/// this, and at once where the operation kicks the collector.
+pub const KEY_FORCE_POLL: Duration = Duration::from_secs(1);
 /// Collected documents handled at once, per identifier.
 const MAX_INFLIGHT: usize = 8;
 /// The longest the supervisor waits before retrying an identifier whose
@@ -326,6 +333,12 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
         tsp,
     });
     tokio::spawn(inbound_loop(Arc::clone(&ctx), cancel.clone()));
+    tokio::spawn(watch_key_force(
+        state.clone(),
+        cand.clone(),
+        fingerprint.clone(),
+        cancel.clone(),
+    ));
     tokio::spawn(watch_for_conflict(
         state.clone(),
         cand.clone(),
@@ -576,6 +589,57 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     {
         warn!(identifier = %ctx.me.identifier, recipient = %sender, error = %e,
             "could not send a TSP answer as a collected identifier");
+    }
+}
+
+/// Whether a session built on `fingerprint` must stop at `now`: one of its
+/// keys changed phase or went out of force since it was opened
+/// (VTI-KEY-122, VTI-KEY-125).
+pub(crate) async fn session_out_of_force(
+    keys_ks: &crate::store::KeyspaceHandle,
+    cand: &Candidate,
+    fingerprint: &str,
+    now: i64,
+) -> bool {
+    cand.session_fingerprint(keys_ks, now).await != fingerprint
+}
+
+/// Stop the session the moment one of its keys leaves force: sleep to the
+/// next switch or overlap end of its keys (exactly), or [`KEY_FORCE_POLL`] at
+/// most, and cancel the session — its inbound loop stops answering, so it
+/// signs and encrypts nothing more with the key — then kick the collector to
+/// close its socket and reopen it with the keys in force. The rule is "a
+/// retired key can't be used", and from the switch "the node MUST NOT sign
+/// with the retiring key" (VTI-KEY-122): the collector's own interval would
+/// leave up to 30 s.
+pub(crate) async fn watch_key_force(
+    state: AppState,
+    cand: Candidate,
+    fingerprint: String,
+    cancel: CancellationToken,
+) {
+    loop {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let boundary = cand
+            .next_key_boundary(&state.keys_ks, now_ms.div_euclid(1000))
+            .await;
+        let wait = boundary
+            .map(|t| Duration::from_millis(u64::try_from(t * 1000 - now_ms).unwrap_or(0)))
+            .map_or(KEY_FORCE_POLL, |d| d.min(KEY_FORCE_POLL));
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let now = chrono::Utc::now().timestamp();
+        if session_out_of_force(&state.keys_ks, &cand, &fingerprint, now).await {
+            cancel.cancel();
+            warn!(
+                identifier = %cand.identifier,
+                "a key of a collected identifier left force; its session is stopped and reopened"
+            );
+            state.collection.kick();
+            return;
+        }
     }
 }
 

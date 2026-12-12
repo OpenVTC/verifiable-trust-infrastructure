@@ -199,8 +199,24 @@ async fn refuse_own_identity(
     did: &str,
     log_did: &str,
 ) -> Result<(), KeyRoleRotateError> {
+    if is_own_identity(deps, did, log_did).await? {
+        return Err(KeyRoleRotateError::App(AppError::Conflict(
+            OWN_IDENTITY_REFUSAL.into(),
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `did` (whose log is `log_did`) is the configured `vta_did`, under
+/// any of its forms: the request's DID, the log DID, the `did:scid` DID and
+/// its presented identity.
+pub(crate) async fn is_own_identity(
+    deps: &AppendDeps<'_>,
+    did: &str,
+    log_did: &str,
+) -> Result<bool, AppError> {
     let Some(own) = deps.config.vta_did.as_deref() else {
-        return Ok(());
+        return Ok(false);
     };
     let own = vta_sdk::did_scid::identity(own);
     let mut forms = vec![
@@ -211,12 +227,7 @@ async fn refuse_own_identity(
         forms.push(vta_sdk::did_scid::identity(&scid.scid_did));
         forms.push(vta_sdk::did_scid::identity(scid.identity()));
     }
-    if forms.contains(&own) {
-        return Err(KeyRoleRotateError::App(AppError::Conflict(
-            OWN_IDENTITY_REFUSAL.into(),
-        )));
-    }
-    Ok(())
+    Ok(forms.contains(&own))
 }
 
 fn malformed(why: impl Into<String>) -> KeyRoleRotateError {

@@ -201,9 +201,31 @@ pub async fn derive_record_key_offline(
         Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
         None => None,
     };
-    custody::authorize_record_derivation(record, base.as_deref())?
-        .load(keys_ks, engine)
-        .await
+    let authorized = custody::authorize_record_derivation(record, base.as_deref())?;
+    // Offline too, a key out of force is derived for no one — `vta keys
+    // secrets <id>` named explicitly included (VTI-KEY-122, VTI-KEY-125). The
+    // operator holds the seed, but this door does not print what the rule
+    // says cannot be used. No audit sink offline: logged, and refused.
+    let out = if record.status != vta_sdk::keys::KeyStatus::Active {
+        Some(format!(
+            "key `{}` has been retired or revoked and is used for nothing",
+            record.key_id
+        ))
+    } else {
+        key_out_of_force(keys_ks, &record.key_id).await
+    };
+    if let Some(reason) = out {
+        error!(
+            security_alert = true,
+            key_id = %record.key_id,
+            reason = %reason,
+            "an offline derivation of a key out of force was refused"
+        );
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    authorized.load(keys_ks, engine).await
 }
 
 /// Rule 6 against a base path key custody itself read.
@@ -1178,7 +1200,7 @@ pub async fn require_key_in_force(
 }
 
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
-async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+pub(crate) async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
     match keys_ks
         .get::<KeyRecord>(crate::keys::store_key(key_id))
         .await
@@ -1192,6 +1214,23 @@ async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<Stri
         Err(_) => {
             return Some(format!(
                 "the record of key `{key_id}` cannot be read; the key is not used while it stands"
+            ));
+        }
+    }
+    // A signed entry removing the key is being published: out of force from
+    // before its publication, so no crash leaves it usable (R2.1).
+    match crate::operations::dids::role_keys::retirement_pending(keys_ks, key_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Some(format!(
+                "key `{key_id}` is being retired by a change being published, and is used for \
+                 nothing"
+            ));
+        }
+        Err(_) => {
+            return Some(format!(
+                "whether key `{key_id}` is being retired cannot be read; the key is not used \
+                 while it stands"
             ));
         }
     }

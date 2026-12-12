@@ -71,6 +71,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"role_schedule:",
             segments: &[Segment::hidden_rest()],
         },
+        // `retire_pending:<key id>` → the previewId of the plan whose signed
+        // entry removes the key: out of force from before that entry is
+        // published until the plan retires its record (R2.1, VTI-KEY-125).
+        // Scanned whole when the plan is activated.
+        Family {
+            name: "retire_pending",
+            head: b"retire_pending:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
         // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
         Family {

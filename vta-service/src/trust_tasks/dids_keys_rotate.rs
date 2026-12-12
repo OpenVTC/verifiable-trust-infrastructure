@@ -119,10 +119,14 @@ pub(super) async fn handle_keys_rotate(
             let reason = step_up_reason(&doc, plan.base_version_id.as_deref().unwrap_or("?"));
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
-        Ok(KeyRoleRotate::Applied(response)) => match conform(&doc, response) {
-            Ok(r) => success_response(&doc, r),
-            Err(r) => r,
-        },
+        Ok(KeyRoleRotate::Applied(response)) => {
+            // A collected session of the identity re-reads its keys now.
+            state.collection.kick();
+            match conform(&doc, response) {
+                Ok(r) => success_response(&doc, r),
+                Err(r) => r,
+            }
+        }
         Err(KeyRoleRotateError::Refused {
             code,
             message,

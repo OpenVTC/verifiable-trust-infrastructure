@@ -1011,7 +1011,10 @@ in `retry_safety`.
   or unbound key), the derivation every derived key goes through
   (`derive_record_key` and its siblings, which also read the record in hand),
   `get_key_secret_internal` / `get_key_signer_internal` (the VTA's own signers
-  and the collected sessions, imported keys included) and the export door.
+  and the collected sessions, imported keys included), the export door, and
+  the offline derivation (`derive_record_key_offline`: `vta keys secrets`, the
+  offline DID document and status readers), which an operator's shell reaches
+  with the VTA stopped.
   The signing oracle and the other doors already refused a non-`active`
   record; they now also pass the derivation check. The census test
   `vti_key_125_a_retired_key_is_refused_at_every_door` walks every door with a
@@ -1026,7 +1029,26 @@ in `retry_safety`.
   records the change, every record named by a `retireKey` / `revokeKey` of the
   plan's changes (by key id, and by material among records no role holds),
   compare-and-set — the path step 10's `keys/retire` and `keys/revoke` will
-  take.
+  take. **Only the identity's own keys** (#3244 re-review): a document names
+  keys by public halves, which are public, so a caller could list the VTA's
+  own key or another context's in its identity and then retire it with a
+  raise. A record is retired only if it is `Derived`, named under the
+  identity's DID, and of the identity's context (the context the plan mints
+  in); a match outside that is left `active` and logged with
+  `security_alert` (`a_change_never_retires_a_key_that_is_not_the_identitys_own`).
+  The same scope holds `keep`'s retirement of the unbound record of the
+  material it binds. A concurrent label edit or rename fails the batch's
+  compare-and-set; the batch is rebuilt from fresh reads, up to three
+  attempts, rather than stalling the plan with its keys still `active`.
+- **No crash window between publishing and retiring** (R2.1). Before the
+  entry is held, the records it will retire are marked
+  `retire_pending:<key id>` → the plan's `previewId` in the `keys` keyspace,
+  and `require_key_in_force` refuses a marked key. Activation spends the marks
+  in its batch. A crash after the publish therefore leaves the removed keys
+  refused, never usable. The marks are lifted only where the entry is known
+  never to be committed (not held, released by the host, superseded, identity
+  gone); a stalled or quarantined plan keeps them, so its keys stay refused
+  until it is adopted or discarded: availability is given up, never the rule.
 - **Messaging keys follow the same phases.** VTI-KEY-122: a retiring
   `messaging` key "MUST NOT be used to encrypt". The identity's messaging
   session (the collector's ATM, and `send_as`) holds one secret set that it
@@ -1046,12 +1068,20 @@ in `retry_safety`.
   keys once, when it opens, and the switch changes no document, so its key is
   `Candidate::session_fingerprint`: the document's fingerprint, the rotation
   phase of every published key at the time, and whether its record has been
-  retired or revoked — so a session drops a key's secret once it retires. The collector reconciles
-  every `RECONCILE_INTERVAL` (30 s); at the first pass after the switch the
-  session is stale, closed, and reopened with the successor, so the retiring
-  key signs for at most that interval past the switch. The fingerprint is taken
-  before the keys load, so a switch passing during the load leaves the session
-  stale, never current with the wrong keys.
+  retired or revoked (or its retirement is pending) — so a session drops a
+  key's secret once it retires. Each session runs a watcher
+  (`collector::watch_key_force`) that sleeps to the next switch or overlap
+  end of its keys (`Candidate::next_key_boundary`), or one second
+  (`KEY_FORCE_POLL`) at most, recomputes the fingerprint and, if it moved,
+  cancels the session (its inbound loop stops answering, so it signs and
+  encrypts nothing more) and kicks the collector to close and reopen it with
+  the keys in force. A switch is met within a second, not within the
+  collector's 30 s pass; a retirement off the clock within the poll, and at
+  once where the operation kicks the collector (`vta/dids/keys/rotate` and
+  `vta/dids/upgrade` on apply, `keys/revoke`). The fingerprint is taken before
+  the keys load, so a switch passing during the load leaves the session stale,
+  never current with the wrong keys
+  (`vti_key_122_a_session_stops_signing_with_the_predecessor_at_the_switch`).
 - **The VTA's own identity is refused.** The VTA signs as itself (Trust Task
   proofs, its DIDComm sender, VCs, sealed-transfer assertions) with the keys
   `NodeKeyIds::from_document` picks, the first of each role, through
@@ -1060,8 +1090,15 @@ in `retry_safety`.
   retiring key forever after the switch. `rotate()` therefore refuses the
   configured `vta_did`, under any of its forms (`taskFailed`, `conflict`, a
   message naming the reason), for every caller and role, audited
-  `reason=ownIdentity` with `security_alert`. **Before this refusal is
-  lifted**, `self_keys` must pick the key the schedule makes active, and the
+  `reason=ownIdentity` with `security_alert`. So, for the same reason, are
+  `vta/dids/upgrade` of the VTA's own identity (any `previousKeys`: `keep`
+  too retires the unbound level-1 record of the material it binds) and
+  `keys/revoke` of a record `self_keys` names (`taskFailed`, audited
+  `ownIdentity`). The VTA's own signers (Trust Task reply proofs, the audit
+  checkpoint signer, its DIDComm / TSP identity) do not check force at each
+  use: they hold secrets loaded at boot, and with every door that could
+  retire those records refused, nothing retires them while the VTA runs.
+  **Before any of these refusals is lifted**, `self_keys` must pick the key the schedule makes active, and the
   internal signer doors must call the schedule half of the use gate (they
   now do: `require_key_in_force`), and the VTA's own DIDComm / TSP identity,
   which loads its secrets once at boot, must reload them at a switch and at a

@@ -695,6 +695,9 @@ async fn supersede_claimed(
     }
     crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, &plan)
         .await?;
+    // The entry was never taken: the keys it would have removed stay.
+    crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &plan.preview_id)
+        .await?;
     plans.drop_quarantined(&plan).await?;
     plans.forget_observation(&plan.preview_id).await?;
     error!(
@@ -857,6 +860,9 @@ pub(crate) async fn settle_quarantined(
         return Ok(None);
     }
     crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, plan)
+        .await?;
+    // Superseded, never committed: the keys it would have removed stay.
+    crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &plan.preview_id)
         .await?;
     if !plans.drop_quarantined(plan).await? {
         return Ok(None);
@@ -1281,6 +1287,8 @@ pub async fn discard(
             &plan,
         )
         .await?;
+        crate::operations::dids::role_keys::clear_pending_retirements(stores.keys_ks, preview_id)
+            .await?;
         plans.drop_quarantined(&plan).await?;
         plans.forget_observation(preview_id).await?;
         return Ok(Discarded::Destroyed(Box::new(plan)));
