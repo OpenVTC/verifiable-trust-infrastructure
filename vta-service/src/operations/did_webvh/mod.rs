@@ -2592,11 +2592,16 @@ pub async fn delete_did_webvh_with(
     // for an identifier that no longer resolves. No early break, because the
     // ids a rotation leaves behind are not contiguous with the live ones.
     let key_bound = record.next_fragment_id.clamp(2, 1024);
+    //
+    // Each deleted record leaves its derivation path refused for good
+    // (`key_custody::delete_key_record`): the identity is gone, and so is any
+    // use of its keys (VTI-KEY-125).
     for i in 0..key_bound {
-        let _ = deps
-            .keys_ks
-            .remove(keys::store_key(&format!("{did}#key-{i}")))
-            .await;
+        let _ = crate::operations::key_custody::delete_key_record(
+            deps.keys_ks,
+            &format!("{did}#key-{i}"),
+        )
+        .await;
     }
     // Clean up pre-rotation key records (M4: bound to the record's
     // declared count so a DID created with a high pre_rotation_count
@@ -2608,7 +2613,7 @@ pub async fn delete_did_webvh_with(
         if deps.keys_ks.get_raw(store_key.clone()).await?.is_none() {
             break;
         }
-        let _ = deps.keys_ks.remove(store_key).await;
+        let _ = crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await;
     }
 
     // ---- Cascade the authorization that named it --------------------------

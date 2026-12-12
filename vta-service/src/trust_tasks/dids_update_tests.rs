@@ -2417,20 +2417,21 @@ async fn a_quarantined_plan_put_back_before_the_lock_is_not_destroyed() {
     assert_eq!(h.plans().get(&stuck).await.unwrap().as_ref(), Some(&plan));
 }
 
-/// #3244 fourth review, should-fix 3 (a): a pending retirement whose plan is
-/// gone is lifted only when the host publishes nothing past the local head.
-/// A restore can bring back a head older than an entry the host already
-/// publishes — the entry that may remove the key — so then the mark is kept
-/// and its key stays refused; once the host publishes exactly the local log,
-/// it is lifted.
+/// #3244 fourth review, should-fix 3 (a), and #3252 review, should-fix 2: a
+/// pending retirement whose plan is gone, on a key the restored (stale) head
+/// still lists, is never lifted by what the host serves. A host publishing
+/// past the local head may hold the entry removing the key; a withholding
+/// host serving exactly the stale log may hold it too, and publish it later.
+/// The mark stays, its key refused, until an operator lifts it.
 #[tokio::test]
-async fn an_orphaned_mark_is_kept_while_the_host_publishes_past_the_local_head() {
+async fn an_orphaned_mark_on_a_listed_key_is_kept_whatever_the_host_serves() {
     use crate::operations::did_webvh::key_role_reconcile::{
         MarkResolution, resolve_orphaned_marks,
     };
     use crate::operations::dids::role_keys::{RetirementMark, retirement_pending};
     let h = H::hosted().await;
     let (did, _) = h.create().await;
+    // The restored head, older than an entry the plan published.
     let head = h.head(&did).await;
     let vm = head.document["verificationMethod"][0]["id"]
         .as_str()
@@ -2467,9 +2468,9 @@ async fn an_orphaned_mark_is_kept_while_the_host_publishes_past_the_local_head()
     assert_eq!(resolved, vec![(key_id.clone(), MarkResolution::Kept)]);
     assert!(retirement_pending(&h.state.keys_ks, &key_id).await.unwrap());
 
-    // The host publishes exactly the local log: lifted.
+    // A withholding host serves exactly the stale log: still kept.
     h.host().serve_log_late(&slot, &head.log);
     let resolved = resolve_orphaned_marks(&deps, "test").await.unwrap();
-    assert_eq!(resolved, vec![(key_id.clone(), MarkResolution::Lifted)]);
-    assert!(!retirement_pending(&h.state.keys_ks, &key_id).await.unwrap());
+    assert_eq!(resolved, vec![(key_id.clone(), MarkResolution::Kept)]);
+    assert!(retirement_pending(&h.state.keys_ks, &key_id).await.unwrap());
 }

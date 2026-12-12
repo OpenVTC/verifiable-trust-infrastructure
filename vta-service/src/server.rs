@@ -4309,6 +4309,34 @@ impl MessagingConnect {
             vta_did.to_string(),
         );
 
+        // A rotation of this VTA's own keys that finished while this session
+        // was connecting took its keys out of the shared resolver and the
+        // session then installed, not out of this one's copy. Read the shared
+        // resolver again now that this session is the installed one: an id it
+        // no longer holds is a retired key, and leaves this copy too
+        // (VTI-KEY-122, VTI-KEY-125). A rotation finishing after this point
+        // reaches this session through the bridge (`OwnSecretHolders`).
+        {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            let session = messaging.atm.get_tdk().secrets_resolver();
+            for id in [
+                app_state.signing_vm_id.as_deref(),
+                app_state.ka_vm_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if sr.get_secret(id).await.is_none() && session.get_secret(id).await.is_some() {
+                    session.remove_secret(id).await;
+                    error!(
+                        security_alert = true,
+                        key_id = id,
+                        "a key retired while the messaging session connected was taken out of it"
+                    );
+                }
+            }
+        }
+
         // Register the config-loaded mediator in the listener registry so the
         // delegated step-up push (buffered through the registry) can reach
         // approvers on this mediator.

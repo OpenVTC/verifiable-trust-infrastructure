@@ -2081,7 +2081,7 @@ async fn a_raise_is_refused_while_another_context_holds_the_level_one_key() {
 /// between marking and holding (the plan claimed, nothing signed) is lifted
 /// when the reconciler hands the plan back; one whose plan is gone — reaped,
 /// or a restore that brought the `keys` keyspace without `dids_plans` — is
-/// resolved: lifted while the identity still lists the key, its record
+/// resolved: kept while the identity still lists the key, its record
 /// retired once it does not.
 #[tokio::test]
 async fn orphaned_pending_retirements_are_resolved() {
@@ -2112,12 +2112,20 @@ async fn orphaned_pending_retirements_are_resolved() {
         .remove(format!("plan:{preview_id}"))
         .await
         .unwrap();
+    // #3252 review: the identity still lists it, but nothing the VTA reads
+    // says the removing entry is not out — kept, the key still refused,
+    // until an operator lifts it.
     let resolved = orphans(&h).await;
-    assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Lifted)]);
+    assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Kept)]);
     assert!(
-        h.may(&own_id, KeyUse::GeneralSigning).await,
-        "the identity still lists it: in force again"
+        !h.may(&own_id, KeyUse::GeneralSigning).await,
+        "a listed key's orphaned mark is never lifted automatically"
     );
+    assert_eq!(orphans(&h).await, resolved, "and kept on every pass");
+    crate::operations::dids::role_keys::lift_pending_retirement(&h.state.keys_ks, &own_id)
+        .await
+        .unwrap();
+    assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
 
     // A mark whose key the identity no longer lists (a restore of a backup
     // taken while its entry was being published): the record is retired.
@@ -2485,5 +2493,183 @@ async fn a_new_key_is_never_made_at_a_retired_keys_path() {
             out.map(|r| r.key_id)
         );
     }
-    assert!(h.audit_text().await.contains("retired or revoked"));
+    assert!(h.audit_text().await.contains("retired, revoked or deleted"));
+}
+
+/// `path` with its last index re-spelled by `spell` (the digits in, the
+/// spelling out), as the path parser still reads it.
+fn respelled(path: &str, spell: impl Fn(&str) -> String) -> String {
+    let (head, last) = path.rsplit_once('/').unwrap();
+    let digits = last.trim_end_matches('\'');
+    let hardened = if last.ends_with('\'') { "'" } else { "" };
+    format!("{head}/{}{hardened}", spell(digits))
+}
+
+/// #3252 review, should-fix 1: `05'`, `+5'` and `005'` derive the same key as
+/// `5'`. `keys/create` refuses a path not written in its canonical form
+/// (`malformedRequest`), and the retired-path check compares parsed paths,
+/// so no second spelling of a retired key's path reaches it.
+#[tokio::test]
+async fn a_retired_keys_path_is_refused_however_it_is_spelled() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, [mykey, _]) = level_one_from_named_keys(&h).await;
+    raise_with(&h, &sa, &did, "retire").await;
+    let retired = record(&h, &mykey).await;
+    assert_eq!(retired.status, vta_sdk::keys::KeyStatus::Revoked);
+    for spelling in [
+        respelled(&retired.derivation_path, |d| format!("0{d}")),
+        respelled(&retired.derivation_path, |d| format!("+{d}")),
+        respelled(&retired.derivation_path, |d| format!("00{d}")),
+    ] {
+        assert!(
+            crate::operations::key_custody::same_derivation_path(
+                &spelling,
+                &retired.derivation_path
+            ),
+            "{spelling}"
+        );
+        for key_type in [vta_keys::KeyType::Ed25519, vta_keys::KeyType::X25519] {
+            let out = crate::operations::keys::create_key(
+                &h.state.keys_ks,
+                &h.state.internal_ks,
+                &h.state.contexts_ks,
+                &h.state.key_engine,
+                &h.state.audit_sink,
+                &h.state.acl_ks,
+                &crate::test_support::super_admin_claims(),
+                crate::operations::keys::CreateKeyParams {
+                    owner_handle: None,
+                    key_type,
+                    internal: false,
+                    derivation_path: Some(spelling.clone()),
+                    key_id: Some("respelled".into()),
+                    mnemonic: None,
+                    label: None,
+                    context_id: Some(CONTEXT.into()),
+                },
+                "test",
+            )
+            .await;
+            assert!(
+                matches!(out, Err(vti_common::error::AppError::Validation(_))),
+                "{spelling}: {:?}",
+                out.map(|r| r.key_id)
+            );
+        }
+        // The check itself, past the canonical-form refusal, compares parsed
+        // paths: a record stored under any spelling is met.
+        let refused = crate::operations::key_custody::refuse_retired_path(
+            &h.state.keys_ks,
+            &crate::test_support::super_admin_claims(),
+            &spelling,
+            Some(CONTEXT),
+            &h.state.audit_sink,
+            "test",
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(vti_common::error::AppError::Conflict(_))),
+            "{spelling}"
+        );
+    }
+}
+
+/// #3252 review, low 6: deleting a derived key's record with its identity or
+/// context leaves a tombstone of its path, so the key is never derived again
+/// at that path, whatever its type.
+#[tokio::test]
+async fn a_deleted_keys_path_stays_refused() {
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, key0_record) = first_key(&h, &did).await;
+    crate::operations::key_custody::delete_key_record(&h.state.keys_ks, &key0)
+        .await
+        .unwrap();
+    assert!(
+        h.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&key0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for key_type in [vta_keys::KeyType::Ed25519, vta_keys::KeyType::X25519] {
+        let out = crate::operations::keys::create_key(
+            &h.state.keys_ks,
+            &h.state.internal_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &h.state.acl_ks,
+            &crate::test_support::super_admin_claims(),
+            crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
+                key_type,
+                internal: false,
+                derivation_path: Some(key0_record.derivation_path.clone()),
+                key_id: Some("revived".into()),
+                mnemonic: None,
+                label: None,
+                context_id: Some(CONTEXT.into()),
+            },
+            "test",
+        )
+        .await;
+        assert!(
+            matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+            "{:?}",
+            out.map(|r| r.key_id)
+        );
+    }
+}
+
+/// #3252 review, low 5: a record with no seed generation (`None`, read as
+/// generation 0 when its key is derived) and one stamped `Some(0)` at the
+/// same path hold one secret — the X25519 record at a legacy Ed25519 key's
+/// path is retired with it.
+#[tokio::test]
+async fn a_legacy_records_seed_generation_is_generation_zero() {
+    use crate::operations::dids::role_keys::removal_scope;
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, mut key0_record) = first_key(&h, &did).await;
+    assert_eq!(key0_record.seed_id.unwrap_or(0), 0, "the fixture's seed");
+    // The identity's key, a legacy record with no generation.
+    key0_record.seed_id = None;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&key0), &key0_record)
+        .await
+        .unwrap();
+    // An X25519 record at its path, stamped generation 0.
+    let converted = "converted-x25519-g0".to_string();
+    let x_pub = multibase::encode(
+        multibase::Base::Base58Btc,
+        [&[0xec, 0x01][..], &[9u8; 32][..]].concat(),
+    );
+    plant_record(&h, &key0_record, &converted, Some(CONTEXT), &x_pub).await;
+    let mut r = record(&h, &converted).await;
+    r.key_type = vta_sdk::keys::KeyType::X25519;
+    r.seed_id = Some(0);
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&converted), &r)
+        .await
+        .unwrap();
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(key0.clone(), key0_record.public_key.clone())],
+        &[],
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = scope
+        .retire
+        .iter()
+        .map(|(_, _, r)| r.key_id.clone())
+        .collect();
+    assert!(ids.contains(&converted), "{ids:?}");
 }

@@ -233,6 +233,7 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            crate::operations::key_custody::require_canonical_path(&path)?;
             crate::operations::key_custody::refuse_retired_path(
                 keys_ks,
                 auth,

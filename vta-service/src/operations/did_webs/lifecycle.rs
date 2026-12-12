@@ -910,9 +910,55 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
 
     // ── Publish, then commit (R2.1) ────────────────────────────────────
     publish(host, &record, &artifacts.keri_cesr).await?;
+    // This VTA's own identity (`record.did`, the canonical form `held`
+    // returned). Its signers hold the keys boot loaded: the shared resolver
+    // (reply proofs, the bridge's document signer, the audit checkpoint) and
+    // the live messaging session's own copy (DIDComm authcrypt, TSP sealing
+    // and signing). A retired key is used for nothing (VTI-KEY-125), and a
+    // retiring messaging key encrypts nothing (VTI-KEY-122), so every replaced
+    // key leaves every holder now — straight after the publish that removed
+    // it, before any record is written, so no failed write returns with it
+    // still live. Until the restart loads the new keys under their new ids,
+    // the VTA signs, encrypts and decrypts nothing as itself with them — a
+    // reply it cannot sign names itself as such, a checkpoint is skipped, a
+    // DIDComm or TSP send fails — rather than use a retired key. The replaced
+    // messaging key so also decrypts nothing more sent to it: availability
+    // given up, not a rule.
+    let own_identity = deps.config.vta_did.as_deref() == Some(record.did.as_str());
+    let out_of_use: Vec<String> = minted
+        .iter()
+        .filter_map(|(role, ..)| match role {
+            KeyRole::Attestation => record.attestation_key_id.clone(),
+            KeyRole::Operational => record.operational_key_id.clone(),
+            _ => Some(record.key_agreement_key_id.clone()),
+        })
+        .collect();
+    if own_identity && !out_of_use.is_empty() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        if let Some(holders) = deps.identity_secrets {
+            // Twice: the second read of the holders follows the shared
+            // resolver's removal, so a session a reconnect installed
+            // meanwhile is reached here, or, installed later, finds the key
+            // gone from the shared resolver and drops it itself
+            // (`connect_once`).
+            for _ in 0..2 {
+                for resolver in holders.holders() {
+                    for old in &out_of_use {
+                        resolver.remove_secret(old).await;
+                    }
+                }
+            }
+        }
+        tracing::error!(
+            security_alert = true,
+            did = %record.did,
+            retired = ?out_of_use,
+            "restart required: this VTA's own role keys were rotated; the replaced keys were \
+             taken out of its live secrets and its messaging session, so it signs and encrypts \
+             nothing as itself with them, and the new keys load at restart"
+        );
+    }
     let mut rotated = Vec::new();
-    let mut retired_ids: Vec<String> = Vec::new();
-    let mut replaced_messaging: Vec<String> = Vec::new();
     for (role, id, path, key_type, public, key_label, seed_id) in minted {
         keys::save_key_record(
             deps.keys_ks,
@@ -932,55 +978,18 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             KeyRole::Operational => Some(record.operational_key_id.replace(id)),
             _ => {
                 // The replaced messaging key stays held, for what was sent to
-                // it — except by this VTA's own live session (below).
-                let old = std::mem::replace(&mut record.key_agreement_key_id, id);
-                replaced_messaging.push(old);
+                // it — except by this VTA's own live session (above).
+                record.key_agreement_key_id = id;
                 None
             }
         };
-        if let Some(Some(old)) = retired {
-            if let Some(mut old_record) = deps.keys_ks.get::<KeyRecord>(store_key(&old)).await? {
-                old_record.status = KeyStatus::Revoked;
-                deps.keys_ks.insert(store_key(&old), &old_record).await?;
-            }
-            retired_ids.push(old);
+        if let Some(Some(old)) = retired
+            && let Some(mut old_record) = deps.keys_ks.get::<KeyRecord>(store_key(&old)).await?
+        {
+            old_record.status = KeyStatus::Revoked;
+            deps.keys_ks.insert(store_key(&old), &old_record).await?;
         }
         rotated.push(role.name().to_string());
-    }
-    // This VTA's own identity (`record.did`, the canonical form `held`
-    // returned). Its signers hold the keys boot loaded: the shared resolver
-    // (reply proofs, the bridge's document signer, the audit checkpoint) and
-    // the live messaging session's own copy (DIDComm authcrypt, TSP sealing
-    // and signing). A retired key is used for nothing (VTI-KEY-125), and a
-    // retiring messaging key encrypts nothing (VTI-KEY-122), so every replaced
-    // key leaves every holder now, before this returns: until the restart
-    // loads the new keys under their new ids, the VTA signs, encrypts and
-    // decrypts nothing as itself with them — a reply it cannot sign names
-    // itself as such, a checkpoint is skipped, a DIDComm or TSP send fails —
-    // rather than use a retired key.
-    let own_identity = deps.config.vta_did.as_deref() == Some(record.did.as_str());
-    let out_of_use: Vec<String> = retired_ids
-        .iter()
-        .chain(replaced_messaging.iter())
-        .cloned()
-        .collect();
-    if own_identity && !out_of_use.is_empty() {
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-        if let Some(holders) = deps.identity_secrets {
-            for resolver in holders.holders() {
-                for old in &out_of_use {
-                    resolver.remove_secret(old).await;
-                }
-            }
-        }
-        tracing::error!(
-            security_alert = true,
-            did = %record.did,
-            retired = ?out_of_use,
-            "restart required: this VTA's own role keys were rotated; the replaced keys were \
-             taken out of its live secrets and its messaging session, so it signs and encrypts \
-             nothing as itself with them, and the new keys load at restart"
-        );
     }
     record.keri_cesr = artifacts.keri_cesr;
     record.state = state;

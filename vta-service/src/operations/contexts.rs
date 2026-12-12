@@ -1485,7 +1485,9 @@ async fn purge_context_resources(
         // way. Both removals are no-ops for a key of the other origins.
         vta_keys::imported::delete_secret(ks.imported, key_id).await?;
         vta_keys::internal::delete(ks.internal, key_id).await?;
-        ks.keys.remove(crate::keys::store_key(key_id)).await?;
+        // The record goes with a tombstone of its derivation path, so the
+        // key is never derived again at an explicit path (VTI-KEY-125).
+        crate::operations::key_custody::delete_key_record(ks.keys, key_id).await?;
     }
     // No DID deletion here. The subtree's `did:webvh` DIDs are deleted by
     // `delete_context` through the full webvh path *before* this runs, so by
