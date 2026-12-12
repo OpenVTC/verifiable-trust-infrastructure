@@ -27,6 +27,8 @@
 //! returns the proven signer precisely so the caller can make that comparison
 //! itself. A proof by somebody else's key verifies perfectly well.
 
+#[cfg(test)]
+mod mldsa_vectors_tests;
 pub mod proof_set;
 pub mod purpose;
 pub mod verify;

@@ -792,4 +792,70 @@ mod tests {
             .expect_err("a changed document must not verify");
         assert!(matches!(err, DiProofError::VerifyFailed(_)), "{err:?}");
     }
+
+    /// An ML-DSA-65 or ML-DSA-87 `did:key` signs a Trust Task under the suite
+    /// its key decides (`mldsa65-jcs-2024`, `mldsa87-jcs-2024`), and the
+    /// receive pipeline's verifier accepts it; a changed document, or the
+    /// proof relabelled with another parameter set's suite, is refused.
+    #[tokio::test]
+    async fn ml_dsa_65_and_87_did_key_holders_sign_a_trust_task() {
+        use affinidi_data_integrity::{SignOptions, crypto_suites::CryptoSuite};
+        use affinidi_secrets_resolver::secrets::Secret;
+
+        let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        for (mut secret, suite, other) in [
+            (
+                Secret::generate_ml_dsa_65(None, Some(&[0x65; 32])),
+                CryptoSuite::MlDsa65Jcs2024,
+                "mldsa87-jcs-2024",
+            ),
+            (
+                Secret::generate_ml_dsa_87(None, Some(&[0x87; 32])),
+                CryptoSuite::MlDsa87Jcs2024,
+                "mldsa65-jcs-2024",
+            ),
+        ] {
+            let mb = secret.get_public_keymultibase().expect("multibase");
+            let did = format!("did:key:{mb}");
+            secret.id = format!("{did}#{mb}");
+            let mut doc = serde_json::json!({
+                "id": "urn:uuid:55555555-5555-4555-8555-555555555555",
+                "type": "https://trusttasks.org/spec/vta/contexts/create/1.0",
+                "issuer": did,
+                "recipient": "did:key:z6MkVta",
+                "issuedAt": "2026-12-11T00:00:00Z",
+                "payload": {},
+            });
+            let proof = DataIntegrityProof::sign(&doc, &secret, SignOptions::new())
+                .await
+                .expect("sign");
+            assert_eq!(proof.cryptosuite, suite);
+            doc["proof"] = serde_json::to_value(&proof).expect("proof serialises");
+            let resolver = TrustTaskVmResolver::did_key_only();
+            assert_eq!(
+                verify_trust_task_proof_value(&doc, &resolver)
+                    .await
+                    .unwrap_or_else(|e| panic!("{suite}: {e:?}")),
+                did
+            );
+
+            let mut relabelled = doc.clone();
+            relabelled["proof"]["cryptosuite"] = serde_json::json!(other);
+            assert!(
+                verify_trust_task_proof_value(&relabelled, &resolver)
+                    .await
+                    .is_err(),
+                "{suite} relabelled {other}"
+            );
+
+            doc["payload"] = serde_json::json!({ "tampered": true });
+            assert!(
+                matches!(
+                    verify_trust_task_proof_value(&doc, &resolver).await,
+                    Err(DiProofError::VerifyFailed(_))
+                ),
+                "{suite}: tampered"
+            );
+        }
+    }
 }

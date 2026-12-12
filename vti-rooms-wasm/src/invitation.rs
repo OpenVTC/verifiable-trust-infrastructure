@@ -75,6 +75,8 @@ const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa65Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// What a verified invitation yields: the id to record as spent, and nothing else worth
@@ -277,6 +279,20 @@ pub fn verify(
     if !ACCEPTED_CRYPTOSUITES.contains(&proof.cryptosuite) {
         return Err(format!(
             "the invitation's proof uses cryptosuite {}, which this verifier does not accept",
+            proof.cryptosuite
+        ));
+    }
+    // The key fixes the suite. `verification_key` yields only Ed25519 keys (a room signs with
+    // Ed25519), so a proof naming any other suite is refused here by name rather than left to
+    // fail inside the signature check.
+    if !proof
+        .cryptosuite
+        .compatible_key_types()
+        .contains(&affinidi_secrets_resolver::secrets::KeyType::Ed25519)
+    {
+        return Err(format!(
+            "the invitation's proof uses cryptosuite {}, which an Ed25519 key does not sign; a \
+             room signs with Ed25519",
             proof.cryptosuite
         ));
     }

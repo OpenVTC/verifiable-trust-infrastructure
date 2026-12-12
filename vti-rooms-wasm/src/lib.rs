@@ -1027,6 +1027,15 @@ mod tests {
                 .contains("is signed by")
         );
 
+        // 4a. A proof naming a suite its key does not sign: the room's key is Ed25519, so an
+        //     accepted post-quantum suite is refused by name before the signature is checked.
+        for suite in ["mldsa44-jcs-2024", "mldsa65-jcs-2024", "mldsa87-jcs-2024"] {
+            let mut renamed: serde_json::Value = serde_json::from_str(&good).unwrap();
+            renamed["proof"]["cryptosuite"] = serde_json::json!(suite);
+            let err = verify(&renamed.to_string(), &room, me, &[], None).unwrap_err();
+            assert!(err.contains("does not sign"), "{suite}: {err}");
+        }
+
         // 5. Already spent. Single-use is what stops an invitation being a standing
         //    entitlement to rejoin a room you were removed from.
         let spent = vec!["urn:uuid:i-1".to_string()];

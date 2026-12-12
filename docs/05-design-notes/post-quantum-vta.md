@@ -843,7 +843,9 @@ Into `dtgwg-vti-spec`, before code:
 Upstream, elsewhere:
 
 - **`affinidi-data-integrity`**: add `mldsa65-jcs-2024` (W3C draft;
-  SHA-384 digest).
+  SHA-384 digest). *Done:* 0.10.1 (affinidi-tdk-rs #1229) adds
+  `mldsa65-jcs-2024`, `mldsa65-rdfc-2024` and `mldsa87-jcs-2024`, and VTI's
+  verifiers accept the two JCS suites.
 - **TSP / `affinidi-tsp`**: how a DID publishes ML-DSA-65 and MLKEM768-X25519
   VID keys, and resolving them (§6.4).
 - **multicodec**: confirm the ML-DSA-44 / 65 Multikey codes (`0x1210` /
@@ -927,7 +929,11 @@ interleaved because D4 pulls them forward.
    so the first one is protected. *Built:* VTI-KEY-222 for attestation
    artefacts (#3066, the specification's MUST); retiring a cryptosuite by
    `[crypto] retired_cryptosuites` (VTI-KEY-013, #3099). `vti-vtn` and
-   `vti-rooms-wasm` keep their own accepted lists.
+   `vti-rooms-wasm` keep their own accepted lists. With
+   `affinidi-data-integrity` 0.10.1 the accepted set gains `mldsa65-jcs-2024`
+   and `mldsa87-jcs-2024`, each fixed by the resolved key; a proof outside the
+   accepted set (retired, RDFC or unknown) is set aside rather than evaluated
+   (VTI-KEY-102), and VTI-KEY-222 demands only accepted suites.
 7a. The key engine (§5.8.1), before any post-quantum key is minted, so those
     keys exist only inside it; and per-subsystem keyspace handles (§5.8.3).
     *Status (2026-12-06):* slice 1 in #3109 — `vta_keys::engine::KeyEngine`
