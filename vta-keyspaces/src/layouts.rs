@@ -1477,6 +1477,14 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"quarantine:",
             segments: &[Segment::hidden_rest()],
         },
+        // `aside:<previewId>`: a quarantined plan set aside for a revocation
+        // for compromise whose entry is not yet held, owed an undo
+        // (`key_role_reconcile`).
+        Family {
+            name: "aside",
+            head: b"aside:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `raised:<did>\0<public key>`: a level-1 update key admitted, once,
         // to sign its identity's raise (`vta/dids/upgrade`).
         Family {

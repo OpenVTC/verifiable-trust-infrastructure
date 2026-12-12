@@ -2194,3 +2194,225 @@ async fn a_change_whose_entry_the_log_holds_is_never_set_aside() {
     assert!(h.plans().get(&stuck).await.unwrap().is_some());
     assert!(h.plans().quarantined().await.unwrap().is_empty());
 }
+
+// ---- #3242 re-review: the set-aside's undo, and the stale copy ----
+
+/// A change claimed for `did` that signed nothing — the plan the quarantine
+/// rules would destroy the keys of (`(_, None)`) — as its `previewId`.
+async fn claimed_unsigned(h: &H, did: &str, at: &str) -> String {
+    let apply = h.approved(h.change(did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    let digest = request_digest(UPDATE, &apply).unwrap();
+    h.plans()
+        .claim(
+            &preview_id,
+            &ApplyRequest {
+                type_uri: UPDATE,
+                caller: &h.admin,
+                request_digest: &digest,
+                current_version_id: Some(at),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    preview_id
+}
+
+/// The outstanding-plan rows (`open:`), as stored.
+async fn open_rows(h: &H) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut rows = Vec::new();
+    for key in h
+        .state
+        .dids_plans_ks
+        .prefix_keys(b"open:".to_vec())
+        .await
+        .unwrap()
+    {
+        let value = h.state.dids_plans_ks.get_raw(key.clone()).await.unwrap();
+        rows.push((key, value));
+    }
+    rows
+}
+
+/// An audit trail that refuses every write and, as it does, occupies `jam`
+/// with a row no build reads as a plan: the storage failure that keeps a
+/// quarantined plan from being put back.
+struct Jamming {
+    ks: vti_common::store::KeyspaceHandle,
+    jam: String,
+}
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for Jamming {
+    async fn record(
+        &self,
+        _entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), AppError> {
+        self.ks
+            .insert_raw(self.jam.clone(), b"jammed".to_vec())
+            .await?;
+        Err(AppError::Internal("audit down".into()))
+    }
+}
+
+/// #3242 re-review: a set-aside whose audit row cannot be written is undone;
+/// a plan the undo cannot put back is kept quarantined, marked as set aside
+/// for the revocation, and its keys are never destroyed — though it signed
+/// nothing, the case the quarantine rules otherwise destroy at once. The
+/// reconciler keeps it while it still cannot be put back, and puts it back,
+/// exactly as it was, once it can.
+#[tokio::test]
+async fn a_set_aside_the_undo_cannot_put_back_keeps_its_keys_until_the_reconciler_does() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let successor = successor_key(&plan);
+    let rows = open_rows(&h).await;
+    assert!(!rows.is_empty());
+    let own = "pv_revocation_not_held_000";
+
+    let config = h.state.config.read().await.clone();
+    let sink: vta_audit::SharedAuditSink = std::sync::Arc::new(Jamming {
+        ks: h.state.dids_plans_ks.clone(),
+        jam: format!("plan:{stuck}"),
+    });
+    let mut deps = deps_of(&h, &config);
+    deps.audit = &sink;
+    let head = h.head(&did).await;
+    let clearance = reconcile::prepare_for_compromise(&deps, &head, own)
+        .await
+        .unwrap();
+    let refused =
+        reconcile::set_aside_for_compromise(&deps, &head, own, &h.admin, "test", clearance).await;
+    assert!(
+        matches!(&refused, Err(AppError::Internal(m)) if m.contains(&stuck)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        h.plans().set_aside_for(&stuck).await.unwrap().as_deref(),
+        Some(own),
+        "kept, marked as owed an undo"
+    );
+    assert_eq!(
+        h.plans().get_quarantined(&stuck).await.unwrap().as_ref(),
+        Some(&plan)
+    );
+
+    // Still jammed: kept with its keys, pass after pass.
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    for _ in 0..2 {
+        skew.advance(600);
+        let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+        assert!(done.is_empty(), "{done:?}");
+    }
+    assert!(!destroyed(&h, &successor).await, "never destroyed");
+
+    // Unjammed: put back, as it was.
+    h.state
+        .dids_plans_ks
+        .remove(format!("plan:{stuck}"))
+        .await
+        .unwrap();
+    skew.advance(600);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert_eq!(
+        done.first(),
+        Some(&(
+            stuck.clone(),
+            reconcile::Reconciled::Restored {
+                superseded_by: own.into()
+            }
+        )),
+        "{done:?}"
+    );
+    assert!(h.plans().get_quarantined(&stuck).await.unwrap().is_none());
+    assert!(h.plans().set_aside_for(&stuck).await.unwrap().is_none());
+    assert!(!destroyed(&h, &successor).await);
+    assert_eq!(
+        open_rows(&h).await,
+        rows,
+        "its outstanding-plan rows are back"
+    );
+}
+
+/// #3242 re-review: a set-aside the revocation's own undo puts back is exact
+/// — the plan, its outstanding-plan rows, and what was recorded of it.
+#[tokio::test]
+async fn an_undone_set_aside_puts_the_plan_back_exactly() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let rows = open_rows(&h).await;
+    let now = chrono::Utc::now().timestamp();
+    let obs = h.plans().record_publish_attempt(&stuck, now).await.unwrap();
+    let own = "pv_revocation_not_held_001";
+
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let head = h.head(&did).await;
+    let clearance = reconcile::prepare_for_compromise(&deps, &head, own)
+        .await
+        .unwrap();
+    let set_aside =
+        reconcile::set_aside_for_compromise(&deps, &head, own, &h.admin, "test", clearance)
+            .await
+            .unwrap();
+    assert_eq!(set_aside, vec![plan.clone()]);
+    assert!(open_rows(&h).await.is_empty(), "unindexed while set aside");
+    // The sweep, which runs without the lock, keeps what was recorded of a
+    // quarantined plan.
+    crate::operations::dids::plans::sweep(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.audit_sink,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.plans().observation(&stuck).await.unwrap(), obs);
+
+    reconcile::undo_set_aside(&deps, &h.plans(), &set_aside, &did, own, &h.admin, "test")
+        .await
+        .unwrap();
+    assert_eq!(h.plans().get(&stuck).await.unwrap().as_ref(), Some(&plan));
+    assert_eq!(open_rows(&h).await, rows);
+    assert_eq!(h.plans().observation(&stuck).await.unwrap(), obs);
+    assert!(h.plans().set_aside_for(&stuck).await.unwrap().is_none());
+    // A routine change is held by it again (`rotationInProgress`).
+    let mut dry = h.change(&did, 2).await;
+    dry["dryRun"] = json!(true);
+    assert_ne!(h.call(dry).await["payload"]["outcome"], "preview");
+}
+
+/// #3242 re-review: the reconciler lists the quarantined plans before it
+/// takes an identity's update lock. A plan put back in between — an undone
+/// set-aside or discard — is judged as it is under the lock, not from the
+/// copy listed: it is not quarantined, and nothing of it is destroyed.
+#[tokio::test]
+async fn a_quarantined_plan_put_back_before_the_lock_is_not_destroyed() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let successor = successor_key(&plan);
+    assert!(h.plans().quarantine(&plan).await.unwrap());
+    let listed = h.plans().quarantined().await.unwrap();
+    assert_eq!(listed, vec![plan.clone()]);
+    // Put back while the reconciler waited for the lock.
+    h.plans().unquarantine(&plan).await.unwrap();
+
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let settled = reconcile::settle_quarantined(&deps, &listed[0], &skew.clock())
+        .await
+        .unwrap();
+    assert_eq!(settled, None);
+    assert!(!destroyed(&h, &successor).await, "its keys are intact");
+    assert_eq!(h.plans().get(&stuck).await.unwrap().as_ref(), Some(&plan));
+}

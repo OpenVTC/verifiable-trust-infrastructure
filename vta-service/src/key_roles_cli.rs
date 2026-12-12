@@ -85,9 +85,15 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
         let PlanSubject::Identity { did } = &plan.subject else {
             continue;
         };
+        let why = match plans.set_aside_for(&plan.preview_id).await? {
+            Some(own) => format!(
+                "set aside for revocation {own}, which did not go ahead: the VTA puts it back, \
+                 its keys kept"
+            ),
+            None => "discarded, keys kept until the identity moves on".into(),
+        };
         println!(
-            "{} (quarantined: discarded, keys kept until the identity moves on)\n  \
-             identity:   {did}\n  base:       {}",
+            "{} (quarantined: {why})\n  identity:   {did}\n  base:       {}",
             plan.preview_id,
             plan.base_version_id.as_deref().unwrap_or("?"),
         );

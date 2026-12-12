@@ -637,19 +637,59 @@ rules decide the plan's keys afterwards.
      door and the preview binding both passed),
      `key_role_reconcile::set_aside_for_compromise` quarantines every other
      plan in flight with its entry and keys, as a discard would quarantine
-     it. It re-runs the checks first, and is all or nothing:
+     it. It re-runs the checks first, locally only (#3242 re-review). The
+     host is read only in the first half, and what that read established
+     (`CompromiseClearance`) is carried over under the same lock, so a
+     transient host failure cannot refuse a revocation whose signature is
+     spent. It is all or nothing:
      - each plan is audited `did.keys.discard` with
        `reason=compromiseRevocation supersededBy=<previewId>`, the caller and
        each pending key's path, and logged with `security_alert`;
-     - if a plan cannot be quarantined or audited, every plan quarantined so
-       far is put back and the revocation is refused;
+     - if a plan cannot be quarantined or audited (a refusal or a storage
+       error alike), every plan that may have been quarantined is put back
+       and the revocation is refused;
      - if the revocation's entry is then not held, `undo_set_aside` puts them
        back, audited.
 
-  A refused revocation therefore sets nothing aside. Before this, a
-  revocation refused after the set-aside (`VersionMovedPast`, a signing
-  failure, the raise door) left unrelated plans quarantined, and the keys of
-  those that had signed nothing were destroyed on the next pass.
+     The undo is exact. Each plan goes back to `plan:` as it was, with the
+     outstanding-plan (`open:`) rows the quarantine removed, so it again
+     refuses routine changes with `rotationInProgress`. The sweep drops an
+     observation only when its plan is neither in `plan:` nor quarantined (one
+     compare-and-set on both), so what was recorded of a plan survives.
+
+     A raise whose set-aside fails after it signed is set aside itself, as a
+     mismatched raise is (#3241), naming the rotate-then-raise recovery. Its
+     key's one admission is spent, so released it could only be refused at
+     the door.
+
+  A revocation refused **before its entry is held** therefore sets nothing
+  aside. One refused after (the host refusing the published entry) leaves the
+  plans set aside, by design: its entry is held and resumed (R2.1). Before
+  this, a revocation refused after the set-aside (`VersionMovedPast`, a
+  signing failure, the raise door) left unrelated plans quarantined, and the
+  keys of those that had signed nothing were destroyed on the next pass.
+
+  **Fail safe: the `aside:` mark.** Each plan is quarantined with a mark
+  naming the revocation, in the same compare-and-set
+  (`PlanStore::quarantine_aside`). The mark is dropped in the write that holds
+  the revocation's entry (`PlanStore::set_prepared_past`), or by the plan
+  being put back. A marked plan is never judged by the quarantine rules, so
+  its keys are never destroyed. The reconciler puts it back on each pass
+  (`Reconciled::Restored`), with a `security_alert` while it cannot. So a
+  plan the undo could not put back (a storage error), or one left by a crash
+  between the set-aside and holding the entry, is restored rather than lost.
+  `undo_set_aside` tries every plan and names those it could not put back.
+  The alternative, keeping such a plan until an operator acts, was rejected:
+  the plan was set aside for a revocation that did not happen, so putting it
+  back is always what the operator would do.
+
+  **The reconciler judges what is there under the lock.** It lists the
+  quarantined plans before taking an identity's update lock, then reads each
+  row again under the lock (`settle_quarantined`). A plan put back in the
+  meantime, by an undone set-aside or an undone discard, is no longer
+  quarantined, and nothing of it is destroyed. Before this, the listed copy
+  was judged and its keys destroyed before the compare-and-set that would
+  have failed. The offline discard takes the same lock.
 
   Nothing more is needed from the host, because nothing is destroyed. The
   quarantine rules then decide: adopted if the host serves the entry exactly
@@ -699,10 +739,10 @@ rules decide the plan's keys afterwards.
   its own, still counts for this.
 - **Limits.**
   - A level-1 identity whose stuck change is itself a signed raise has spent
-    that key's one admission (`KeyUse::RaiseEntry`). The compromise raise sets
-    the stuck change aside, and is then refused at the raise door, which names
-    the recovery: a level-1 rotation (no longer held by the stuck change),
-    then a new raise.
+    that key's one admission (`KeyUse::RaiseEntry`). The compromise raise is
+    refused at the raise door (`permissionDenied`) before anything is set
+    aside. The recovery is the operator exit for the stuck change, then a
+    level-1 rotation, then a new raise.
   - A quarantined plan whose base is missing from the local log is never
     "moved past", so its keys stay quarantined, holding nothing.
   - **Equivocation is bounded by the host, not prevented.** A stuck plan whose
@@ -718,10 +758,22 @@ rules decide the plan's keys afterwards.
   the log stays linear, the stuck entry is in no log, and the keys survive a
   host serving the stuck entry's log. `each_stuck_state_has_an_operator_exit_3240`
   covers the exits. In `dids_upgrade`, `a_compromise_raise_proceeds_past_a_stuck_change_vti_key_182`
-  covers the served task end to end. A refused revocation sets nothing aside:
-  `a_refused_compromise_revocation_sets_nothing_aside` (`VersionMovedPast`),
-  `a_compromise_raise_refused_at_the_door_sets_nothing_aside` and
-  `a_change_whose_entry_the_log_holds_is_never_set_aside`.
+  covers the served task end to end. Tests that a revocation refused before
+  its entry is held sets nothing aside:
+  - `a_refused_compromise_revocation_sets_nothing_aside` (`VersionMovedPast`);
+  - `a_compromise_raise_refused_at_the_door_sets_nothing_aside`, which
+    asserts the door's own `permissionDenied`;
+  - `a_change_whose_entry_the_log_holds_is_never_set_aside`.
+
+  Tests of the undo and the stale copy:
+  - `a_set_aside_the_undo_cannot_put_back_keeps_its_keys_until_the_reconciler_does`
+    injects an audit failure that also occupies the plan's row;
+  - `an_undone_set_aside_puts_the_plan_back_exactly`;
+  - `a_quarantined_plan_put_back_before_the_lock_is_not_destroyed`.
+
+  A refusal by the signing chokepoint (the raise door, a key-role refusal) now
+  reaches the caller with its own code. Through didwebvh-rs it used to surface
+  as `malformedRequest`, "Couldn't generate Data Integrity Proof".
 
 **Two refinements of the raise binding (#3241).** A signed raise that does
 not match its preview is now set aside (`PlanStore::set_aside`: aborted, so

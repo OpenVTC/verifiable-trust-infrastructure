@@ -1585,7 +1585,15 @@ async fn a_compromise_raise_refused_at_the_door_sets_nothing_aside() {
     let held = h.call(&sa, UPGRADE, apply.clone()).await;
     h.approve(&sa, &held).await;
     let refused = h.call(&sa, UPGRADE, apply).await;
-    assert_ne!(refused["payload"]["outcome"], "applied", "{refused}");
+    // The raise door's own refusal — not one before the set-aside's checks,
+    // which would leave this test passing vacuously (#3242 re-review).
+    assert_eq!(code(&refused), "permissionDenied", "{refused}");
+    assert!(
+        refused["payload"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("key role:")),
+        "{refused}"
+    );
 
     let plan = plans.get(&stuck).await.unwrap().expect("not set aside");
     assert!(matches!(

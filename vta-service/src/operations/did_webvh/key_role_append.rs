@@ -104,7 +104,9 @@
 //! only once its entry is signed and matches what was approved
 //! (`key_role_reconcile::set_aside_for_compromise`: quarantined with their
 //! entries and keys, audited, `security_alert`), and put back if that entry
-//! is then not held — a refused revocation sets nothing aside.
+//! is then not held: a revocation refused before its entry is held sets
+//! nothing aside. One refused after (the host refusing the published entry)
+//! leaves them set aside, by design: the entry is held and resumed (R2.1).
 //!
 //! What it does **not** do is make a second signed entry impossible. A stuck
 //! plan whose base is the head holds an entry at the version the revocation
@@ -513,6 +515,21 @@ struct HistoryEntrySigner<'a> {
     verification_method: String,
     detail: String,
     channel: &'a str,
+    refusal: Refusal,
+}
+
+/// The signing chokepoint's refusal, kept for [`sign_entry`] to return as it
+/// is: through didwebvh-rs it would surface only as a proof that could not be
+/// generated (`malformedRequest`), losing its code (#3242 re-review).
+type Refusal = std::sync::Arc<std::sync::Mutex<Option<AppError>>>;
+
+fn keep_refusal(slot: &Refusal, e: AppError) -> affinidi_data_integrity::DataIntegrityError {
+    let shown =
+        affinidi_data_integrity::DataIntegrityError::signing(std::io::Error::other(e.to_string()));
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(e);
+    }
+    shown
 }
 
 #[async_trait::async_trait]
@@ -545,7 +562,7 @@ impl affinidi_data_integrity::signer::Signer for HistoryEntrySigner<'_> {
             self.channel,
         )
         .await
-        .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+        .map_err(|e| keep_refusal(&self.refusal, e))
     }
 }
 
@@ -560,6 +577,7 @@ struct RaiseEntrySigner<'a> {
     verification_method: String,
     detail: String,
     channel: &'a str,
+    refusal: Refusal,
 }
 
 #[async_trait::async_trait]
@@ -596,7 +614,7 @@ impl affinidi_data_integrity::signer::Signer for RaiseEntrySigner<'_> {
             self.channel,
         )
         .await
-        .map_err(affinidi_data_integrity::DataIntegrityError::signing)
+        .map_err(|e| keep_refusal(&self.refusal, e))
     }
 }
 
@@ -665,6 +683,7 @@ async fn sign_entry(
         Signing::RoleKey(committed) => committed.public_key.clone(),
         Signing::Raise(handle) => handle.public_key.clone(),
     };
+    let refusal = Refusal::default();
     let result = match signing {
         Signing::RoleKey(committed) => {
             let signer = HistoryEntrySigner {
@@ -675,6 +694,7 @@ async fn sign_entry(
                 verification_method: format!("did:key:{revealed}#{revealed}"),
                 detail,
                 channel,
+                refusal: refusal.clone(),
             };
             let mut builder = UpdateDIDConfig::<HistoryEntrySigner<'_>, Secret>::builder_generic()
                 .state(state)
@@ -706,6 +726,7 @@ async fn sign_entry(
                 verification_method: format!("did:key:{revealed}#{revealed}"),
                 detail: format!("raiseEntry {detail}"),
                 channel,
+                refusal: refusal.clone(),
             };
             let mut builder = UpdateDIDConfig::<RaiseEntrySigner<'_>, Secret>::builder_generic()
                 .state(state)
@@ -730,8 +751,18 @@ async fn sign_entry(
             update_did(config).await
         }
     };
-    let result = result
-        .map_err(|e| AppError::Validation(format!("did:webvh refused the entry for {did}: {e}")))?;
+    let result = match result {
+        Ok(r) => r,
+        // The chokepoint refused to sign: that refusal, with its own code.
+        Err(e) => {
+            if let Some(refused) = refusal.lock().ok().and_then(|mut slot| slot.take()) {
+                return Err(refused);
+            }
+            return Err(AppError::Validation(format!(
+                "did:webvh refused the entry for {did}: {e}"
+            )));
+        }
+    };
     let entry = result.log_entry();
     let version_id = entry
         .get_version_id_fields()
@@ -997,15 +1028,26 @@ pub async fn apply_for(
             // holds the identity). Made sure of, all the same.
             if compromise {
                 use super::key_role_reconcile as reconcile;
-                reconcile::prepare_for_compromise(deps, &head, &plan.preview_id).await?;
-                reconcile::set_aside_for_compromise(
+                let clearance =
+                    reconcile::prepare_for_compromise(deps, &head, &plan.preview_id).await?;
+                let set_aside = reconcile::set_aside_for_compromise(
                     deps,
                     &head,
                     &plan.preview_id,
                     &auth.did,
                     channel,
+                    clearance,
                 )
                 .await?;
+                // Its entry is held already: they stay set aside.
+                if let Err(e) = plans.clear_set_aside(&set_aside).await {
+                    tracing::warn!(
+                        did = %did,
+                        error = %e,
+                        "the changes a resumed revocation for compromise set aside are still \
+                         marked; the reconciler puts them back"
+                    );
+                }
             }
             (claimed, entry)
         }
@@ -1017,14 +1059,23 @@ pub async fn apply_for(
             // A revocation for compromise: every check that can refuse it
             // past the plans in flight, before it signs; nothing is set aside
             // yet (#3242 review).
-            if compromise
-                && let Err(e) =
-                    super::key_role_reconcile::prepare_for_compromise(deps, &head, &plan.preview_id)
-                        .await
-            {
-                plans.release(claimed).await?;
-                return Err(e.into());
-            }
+            let clearance = if compromise {
+                match super::key_role_reconcile::prepare_for_compromise(
+                    deps,
+                    &head,
+                    &plan.preview_id,
+                )
+                .await
+                {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        plans.release(claimed).await?;
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                None
+            };
             let signed = async {
                 let successor = successor_of(&plan)?;
                 let signing = match authority {
@@ -1105,34 +1156,60 @@ pub async fn apply_for(
             // publishing it remain. Now, and only now, the plans in flight are
             // set aside (#3242 review) — all or nothing, and undone if this
             // entry is not held.
-            let set_aside = if compromise {
-                match super::key_role_reconcile::set_aside_for_compromise(
+            // The checks are local: the host was read, if at all, before
+            // signing (`clearance`), so a transient host failure cannot refuse
+            // here (#3242 re-review).
+            let set_aside = match clearance {
+                Some(clearance) => match super::key_role_reconcile::set_aside_for_compromise(
                     deps,
                     &head,
                     &plan.preview_id,
                     &auth.did,
                     channel,
+                    clearance,
                 )
                 .await
                 {
                     Ok(set_aside) => set_aside,
+                    // A raise's signature spent the level-1 key's one
+                    // admission: released, the same request could only be
+                    // refused at the door. Set aside, with the recovery, as a
+                    // mismatched raise is (#3241).
+                    Err(e) if matches!(authority, EntryAuthority::RaiseFromLevelOne) => {
+                        if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                            tracing::warn!(
+                                preview_id = %plan.preview_id,
+                                "a raise whose set-aside of the changes in flight failed changed \
+                                 before it was set aside"
+                            );
+                        }
+                        return Err(AppError::Conflict(format!(
+                            "{e}. Nothing was published, and the signed raise is set aside: \
+                             {did}'s level-1 update key was admitted for it, and is admitted \
+                             once. Rotate {did}'s level-1 update key with \
+                             vta/webvh/dids/rotate-keys, then preview the upgrade again"
+                        ))
+                        .into());
+                    }
                     Err(e) => {
                         plans.release(claimed).await?;
                         return Err(e.into());
                     }
-                }
-            } else {
-                Vec::new()
+                },
+                None => Vec::new(),
             };
             // Held before it is published (R2.1). If it cannot be held,
             // nothing was published and the plan is left claimed as it is:
             // the compare-and-set failing means the plan moved under this
             // request, and only the request holding it may say what happened.
-            // The same request resumes it once the lease has passed.
-            let claimed = match plans.set_prepared(claimed, value).await {
+            // The same request resumes it once the lease has passed. The
+            // plans set aside lose their `aside:` marks in the same write.
+            let claimed = match plans.set_prepared_past(claimed, value, &set_aside).await {
                 Ok(c) => c,
                 Err(e) => {
-                    super::key_role_reconcile::undo_set_aside(
+                    // Every plan is attempted; one that cannot be put back is
+                    // kept, alerted, and put back by the reconciler.
+                    if let Err(undo) = super::key_role_reconcile::undo_set_aside(
                         deps,
                         &plans,
                         &set_aside,
@@ -1141,7 +1218,10 @@ pub async fn apply_for(
                         &auth.did,
                         channel,
                     )
-                    .await?;
+                    .await
+                    {
+                        return Err(AppError::Internal(format!("{e}; {undo}")).into());
+                    }
                     return Err(e.into());
                 }
             };
