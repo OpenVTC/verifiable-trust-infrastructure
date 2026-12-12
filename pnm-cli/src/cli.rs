@@ -3439,7 +3439,13 @@ pub(crate) enum BootstrapCommands {
     /// provisionally. `--out` takes it up — signs in to the VTA with the
     /// request key, rolls the entry over to a long-term key minted here
     /// (VTI-CLT-017) and writes that key's credential. Run it before the
-    /// grant lapses; an interrupted run resumes when run again.
+    /// grant lapses. Until the take-up succeeds, the new key is kept in
+    /// pnm's bootstrap secret store beside the request seed, bound to the
+    /// bundle, and `--out` is written only once the VTA shows the new key as
+    /// the context's admin and the provisional entry gone. An interrupted run
+    /// resumes with that same key when run again, to the same or another
+    /// `--out` path. The take-up refuses an `--out` that already exists
+    /// unless `--force` is given, and never uses the key in such a file.
     ///
     /// Only a successful `--out` write consumes the single-use bootstrap
     /// secret. Inspecting keeps it, so the bundle can still be installed.
@@ -3456,6 +3462,13 @@ pub(crate) enum BootstrapCommands {
         /// that VTA.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
+        /// When taking up a `ContextAdminGrant`, replace an `--out` file that
+        /// already exists. A new long-term key is still minted for the grant
+        /// (or the one an interrupted take-up of it kept is reused); the key
+        /// in the existing file is never used. The file is replaced only once
+        /// the take-up has succeeded.
+        #[arg(long, requires = "out")]
+        force: bool,
         /// Expected SHA-256 digest, communicated out-of-band by the producer.
         #[arg(long)]
         expect_digest: Option<String>,

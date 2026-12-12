@@ -373,7 +373,11 @@ credential; `pnm contexts provision` produces the latter. A
 `ContextAdminGrant` (what `pnm contexts reprovision` produces for a
 request from `pnm bootstrap request`) carries no private key: `--out` takes it up by signing in to
 the VTA with the request key and writes the long-term credential it
-rolls over to. Other
+rolls over to, once the VTA shows the rollover done. Give it an `--out`
+path that does not exist yet: it refuses to overwrite an existing
+credential file (`--force` replaces it, still with a newly minted key),
+and an interrupted take-up resumes, with the key it minted, when the
+same command is run again. Other
 payload variants are rejected with a per-variant message.
 
 `--out` requires a `pnm` build that carries the flag. Older builds

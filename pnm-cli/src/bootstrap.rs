@@ -163,6 +163,7 @@ fn parse_var(raw: &str) -> Result<(String, serde_json::Value), Box<dyn std::erro
 pub async fn run_open(
     bundle_path: PathBuf,
     out: Option<PathBuf>,
+    force: bool,
     expect_digest: Option<String>,
     no_verify_digest: bool,
     expect_vta_did: Option<String>,
@@ -392,9 +393,10 @@ pub async fn run_open(
     if let (Some(path), SealedPayloadV1::ContextAdminGrant(_)) = (&out, &opened.payload) {
         // No credential travelled: the request key is the provisional admin,
         // and taking it up rolls that entry over to a key minted here
-        // (VTI-CLT-017). Anchored first, like any install. The seed is
-        // removed only once the long-term key is confirmed (VTI-CLT-034); on
-        // an error it is kept so the same command resumes (VTI-CLT-035).
+        // (VTI-CLT-017). Anchored first, like any install. The take-up
+        // removes the seed itself, and only once the long-term key is
+        // confirmed and written (VTI-CLT-034); on an error it is kept, with
+        // the long-term key, so the same command resumes (VTI-CLT-035, #3248).
         let verified = vta_cli_common::sealed_consumer::verify_context_admin_grant(
             opened,
             expect_digest.as_deref(),
@@ -402,13 +404,19 @@ pub async fn run_open(
             &secret,
         )?;
         println!();
-        println!(
-            "Taking up the grant of context '{}'...",
-            verified.grant.context_id
-        );
+        match verified.pending_successor_did()? {
+            Some(pending) => println!(
+                "Resuming the take-up of the grant of context '{}' with {pending}...",
+                verified.grant.context_id
+            ),
+            None => println!(
+                "Taking up the grant of context '{}'...",
+                verified.grant.context_id
+            ),
+        }
         let did =
-            vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, path).await?;
-        vta_cli_common::sealed_consumer::consume_request_secret(&secret);
+            vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, path, force)
+                .await?;
         println!(
             "Admin of context '{}' is now {did}. Its credential is in {} (0600); the request \
              key's provisional entry is gone.",
