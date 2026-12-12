@@ -588,13 +588,19 @@ digest = "sha256:b1484043d11505d6ba0d558d5dea25722a8f9fd0d4279086c2ee21a588c189e
 slug = "vta/dids/keys/add"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.1"
-digest = "sha256:f4f873e3b821e96f013ae1d893633c688b478cb06d7cc4d1ab90f5a3aa9e1626"
+digest = "sha256:0c2936b1a77d9369fd67dfe1f5e82de27d983f5598e28030e46f58cf19bee054"
 
 [[task]]
 slug = "vta/dids/keys/add"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.2"
-digest = "sha256:c601c930e1fc3940e42f749d1d8bbb78a6fe5cacfa39f9be48ab1ca00e556aba"
+digest = "sha256:1180c0222fbca91f038d09bdac0b67782692d993b0e06edfe85e2b32a05746b0"
+
+[[task]]
+slug = "vta/dids/keys/add"
+version = "1.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.3"
+digest = "sha256:c4bdc3f5ed7e976e9a362564182b4e034eda17be22d2d2673602602ff70256c0"
 
 [[task]]
 slug = "vta/dids/keys/list"

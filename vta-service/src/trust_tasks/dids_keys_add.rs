@@ -1,13 +1,16 @@
-//! `vta/dids/keys/add/1.1` and `1.2` — add a key to a role of a key-role
+//! `vta/dids/keys/add/1.1`, `1.2` and `1.3` — add a key to a role of a key-role
 //! identity under the did:webvh profile (key-roles plan, step 8c). The
 //! operation is `operations::did_webvh::key_roles_add`, over the shared log
 //! append (`operations::did_webvh::key_role_append`); this module is its wire:
 //! the dry run's `#response`, the two holds of *A step-up hold is a next step*
 //! ([`super::dids_step_up`]), the applied `#response`, and the family's codes.
 //!
-//! Both versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! All three versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
 //! `KeyType` adds `mldsa87`; 1.1, which cannot name it, is refused one
-//! (`vta/dids:unsupportedKeyType`).
+//! (`vta/dids:unsupportedKeyType`). 1.3 is 1.2's payload and response,
+//! declaring `methodNotEligible` and `assuranceLevelMismatch`; 1.1 and 1.2
+//! are sent the code they declare instead
+//! (`key_roles_add::as_declared`).
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -21,13 +24,18 @@ use crate::operations::did_webvh::key_role_append::AppendDeps;
 use crate::operations::did_webvh::key_roles_add::{KeyRoleAdd, KeyRoleAddError, add_key_role_key};
 use crate::operations::dids::DidStores;
 
-fn is_1_2(doc: &TrustTask<Value>) -> bool {
-    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2
+fn is(doc: &TrustTask<Value>, type_uri: &str) -> bool {
+    doc.type_uri.to_string() == type_uri
 }
 
 /// Read `doc`'s payload against its version's generated type.
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    if is_1_2(doc) {
+    use vta_sdk::trust_tasks::{TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3};
+    if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::keys::add::v1_3::Payload>(doc)
+            .map(|_| ())
+    } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_2) {
+        #[allow(deprecated)]
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::add::v1_2::Payload>(doc)
             .map(|_| ())
     } else {
@@ -40,7 +48,12 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if is_1_2(doc) {
+    use vta_sdk::trust_tasks::{TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3};
+    let checked = if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+        serde_json::from_value::<vti_specs::vta::dids::keys::add::v1_3::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_2) {
+        #[allow(deprecated)]
         serde_json::from_value::<vti_specs::vta::dids::keys::add::v1_2::Response>(response)
             .and_then(serde_json::to_value)
     } else {
@@ -58,7 +71,7 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
     })
 }
 
-/// `vta/dids/keys/add/1.1` and `1.2`.
+/// `vta/dids/keys/add/1.1`, `1.2` and `1.3`.
 pub(super) async fn handle_keys_add(
     state: &AppState,
     auth: &AuthClaims,

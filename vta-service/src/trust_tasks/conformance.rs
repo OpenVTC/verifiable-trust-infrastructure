@@ -7148,7 +7148,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
-    // ─── vta/dids/keys/add/1.1 and 1.2: a key joins a role (step 8c) ─
+    // ─── vta/dids/keys/add/1.1 – 1.3: a key joins a role (step 8c) ─
     //
     // The preview and the applied response, in the shapes
     // `operations::did_webvh::key_roles_add` builds them; the
@@ -7256,6 +7256,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::add::v1_2::Payload,
                 specs::vta::dids::keys::add::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_3,
+            checked!(
+                specs::vta::dids::keys::add::v1_3::Payload,
+                specs::vta::dids::keys::add::v1_3::Response,
                 request,
                 applied
             ),

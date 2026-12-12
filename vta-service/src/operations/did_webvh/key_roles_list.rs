@@ -371,11 +371,21 @@ fn pending_view(
     Ok(view)
 }
 
-/// A plan not yet published, as a change record (custody projection): the
-/// role it was asked for (the update authority moves with every did:webvh
+/// A plan awaiting its approval, as a change record (custody projection):
+/// the role it was asked for (the update authority moves with every did:webvh
 /// change, and is listed only when nothing else is), `pendingApproval`, and
 /// who started it.
+///
+/// Only a `Pending` plan whose bound step-up is unanswered is awaiting
+/// approval. An approved plan, or one being applied, is in none of
+/// `KeyChangeState`'s states (`vta/dids/_shared/0.3`): it is not awaiting
+/// approval, and nothing of it is published, so it is not `staged`. It is
+/// left out of `rotations` until its entry is published, when the history
+/// lists it; its keys stay listed `pending` under its `rotationId`.
 fn pending_record(did: &str, plan: &Plan, asked: &[IdentityKeyRole]) -> Option<Value> {
+    if !matches!(plan.state, PlanState::Pending) || plan.approval.is_some() {
+        return None;
+    }
     let role = plan
         .roles
         .iter()

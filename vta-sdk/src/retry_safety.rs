@@ -426,6 +426,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // replayed (public material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_3, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),

@@ -4247,6 +4247,9 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2 => dids_keys_add::handle_keys_add
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_3 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
