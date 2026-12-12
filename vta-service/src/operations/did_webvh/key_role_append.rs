@@ -97,13 +97,24 @@
 //! ([`ChangePurpose::CompromiseRevocation`]). It is never blocked by a pending
 //! change, which it supersedes (VTI-KEY-182): its preview is held past a plan
 //! in flight, and its apply — once its one approval is given, under the
-//! identity's update lock — first sets every such plan aside
-//! (`key_role_reconcile::set_aside_for_compromise`): quarantined with its
-//! entry and keys, audited, `security_alert`. Nothing it does can fork the
-//! log: its own entry is committed only once the host takes it, a quarantined
-//! entry the host serves after all is adopted rather than destroyed, and a
-//! plan whose base this VTA's log no longer holds is set aside only when the
-//! host is read serving exactly the local log.
+//! identity's update lock — sets every such plan aside, whatever its role
+//! (the identity has one linear log, which is broader than VTI-KEY-182's
+//! "same role"). Every check that can refuse the revocation runs first
+//! (`key_role_reconcile::prepare_for_compromise`); the plans are set aside
+//! only once its entry is signed and matches what was approved
+//! (`key_role_reconcile::set_aside_for_compromise`: quarantined with their
+//! entries and keys, audited, `security_alert`), and put back if that entry
+//! is then not held — a refused revocation sets nothing aside.
+//!
+//! What it does **not** do is make a second signed entry impossible. A stuck
+//! plan whose base is the head holds an entry at the version the revocation
+//! signs, revealing the same update key. This VTA commits locally only what
+//! the host takes (its own entry once the host confirms it; a quarantined
+//! entry the host serves after all is adopted, not destroyed), and a plan
+//! whose base its log no longer holds is set aside only when the host is read
+//! serving exactly the local log. But if the stuck entry was ever served, only
+//! the host's refusal of a log that does not extend its own keeps both from
+//! being published.
 //!
 //! A self-published identity (`selfPublish`) has no hosting service: the
 //! caller publishes the returned entry, and until it does resolvers see the
@@ -453,9 +464,9 @@ pub enum ChangePurpose {
     #[default]
     Routine,
     /// A revocation for compromise: never blocked by a pending, staged or
-    /// overlapping change, which it supersedes (VTI-KEY-182). Each plan in
-    /// flight is set aside when it is applied
-    /// (`key_role_reconcile::set_aside_for_compromise`).
+    /// overlapping change, which it supersedes (VTI-KEY-182). Every plan in
+    /// flight for the identity, whatever its role, is set aside once its
+    /// entry is signed (`key_role_reconcile::set_aside_for_compromise`).
     CompromiseRevocation,
 }
 
@@ -952,19 +963,7 @@ pub async fn apply_for(
         plans.release(claimed).await?;
         return Err(AppError::NotFound(format!("{did} is no longer held here")).into());
     };
-    if purpose == ChangePurpose::CompromiseRevocation
-        && let Err(e) = super::key_role_reconcile::set_aside_for_compromise(
-            deps,
-            &head,
-            &plan.preview_id,
-            &auth.did,
-            channel,
-        )
-        .await
-    {
-        plans.release(claimed).await?;
-        return Err(e.into());
-    }
+    let compromise = purpose == ChangePurpose::CompromiseRevocation;
 
     let prepared: Option<PreparedEntry> = match plan.prepared.clone() {
         None => None,
@@ -993,12 +992,38 @@ pub async fn apply_for(
                 ))
                 .into());
             }
+            // A resumed revocation: the plans in flight were set aside when
+            // it first signed, and none can have been claimed since (this one
+            // holds the identity). Made sure of, all the same.
+            if compromise {
+                use super::key_role_reconcile as reconcile;
+                reconcile::prepare_for_compromise(deps, &head, &plan.preview_id).await?;
+                reconcile::set_aside_for_compromise(
+                    deps,
+                    &head,
+                    &plan.preview_id,
+                    &auth.did,
+                    channel,
+                )
+                .await?;
+            }
             (claimed, entry)
         }
         None => {
             if head.version_id != base {
                 plans.release(claimed).await?;
                 return Err(AppendError::VersionMovedPast);
+            }
+            // A revocation for compromise: every check that can refuse it
+            // past the plans in flight, before it signs; nothing is set aside
+            // yet (#3242 review).
+            if compromise
+                && let Err(e) =
+                    super::key_role_reconcile::prepare_for_compromise(deps, &head, &plan.preview_id)
+                        .await
+            {
+                plans.release(claimed).await?;
+                return Err(e.into());
             }
             let signed = async {
                 let successor = successor_of(&plan)?;
@@ -1076,12 +1101,50 @@ pub async fn apply_for(
                 )));
             }
             let value = serde_json::to_value(&entry).map_err(AppError::from)?;
+            // Signed, and the entry what was approved: only holding and
+            // publishing it remain. Now, and only now, the plans in flight are
+            // set aside (#3242 review) — all or nothing, and undone if this
+            // entry is not held.
+            let set_aside = if compromise {
+                match super::key_role_reconcile::set_aside_for_compromise(
+                    deps,
+                    &head,
+                    &plan.preview_id,
+                    &auth.did,
+                    channel,
+                )
+                .await
+                {
+                    Ok(set_aside) => set_aside,
+                    Err(e) => {
+                        plans.release(claimed).await?;
+                        return Err(e.into());
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             // Held before it is published (R2.1). If it cannot be held,
             // nothing was published and the plan is left claimed as it is:
             // the compare-and-set failing means the plan moved under this
             // request, and only the request holding it may say what happened.
             // The same request resumes it once the lease has passed.
-            let claimed = plans.set_prepared(claimed, value).await?;
+            let claimed = match plans.set_prepared(claimed, value).await {
+                Ok(c) => c,
+                Err(e) => {
+                    super::key_role_reconcile::undo_set_aside(
+                        deps,
+                        &plans,
+                        &set_aside,
+                        did,
+                        &plan.preview_id,
+                        &auth.did,
+                        channel,
+                    )
+                    .await?;
+                    return Err(e.into());
+                }
+            };
             (claimed, entry)
         }
     };

@@ -76,18 +76,39 @@
 //! ## A revocation for compromise (VTI-KEY-182)
 //!
 //! A revocation for compromise is never blocked by a pending change, which it
-//! supersedes. Its apply, once approved and under the identity's update lock,
-//! calls [`set_aside_for_compromise`] before it signs: every other plan in
-//! flight for the identity is quarantined as a discard would quarantine it —
-//! entry and keys kept, audited `did.keys.discard` with
-//! `reason=compromiseRevocation`, `security_alert` — and the quarantine rules
-//! below then decide its keys. A plan whose entry the local log already holds
-//! is completed instead. No evidence of the host is needed: nothing is
-//! destroyed, and nothing the identity's history holds is set aside. One
-//! guard: a plan whose base the local log no longer holds (a restore, say)
-//! means this VTA's log may be behind its published history, and an entry
-//! built on it could fork that history; the revocation goes ahead only when
-//! the host is read serving exactly the local log.
+//! supersedes. Every other plan in flight for the identity is set aside,
+//! whatever role it changes: the identity has one linear log, so any of them
+//! holds the version the revocation needs. That is broader than VTI-KEY-182's
+//! "a change to the same role", which it implies; it is this implementation's
+//! choice, not the requirement's.
+//!
+//! The revocation's apply, once approved and under the identity's update
+//! lock, works in two halves (#3242 review):
+//!
+//! 1. **Before it signs**, after its own head checks,
+//!    [`prepare_for_compromise`] runs every check that can refuse it past the
+//!    plans, changing nothing: a plan whose entry is in the local log but not
+//!    at its head refuses it (that entry is committed here, and is never set
+//!    aside); a plan whose base the local log no longer holds (a restore,
+//!    say) refuses it unless the host is read serving exactly the local log,
+//!    since the log may be behind its published history. A plan whose entry
+//!    is the local head is completed, as the reconciler would complete it.
+//! 2. **Once its entry is signed** and matches what was approved,
+//!    [`set_aside_for_compromise`] quarantines every other plan in flight as a
+//!    discard would — entry and keys kept, audited `did.keys.discard` with
+//!    `reason=compromiseRevocation`, `security_alert` — all or nothing. If the
+//!    entry is then not held, [`undo_set_aside`] puts them back, audited. A
+//!    refused revocation sets nothing aside.
+//!
+//! The quarantine rules below then decide the keys. No evidence of the host
+//! is needed: nothing is destroyed, and nothing the identity's history holds
+//! is set aside.
+//!
+//! This does not make a second signed entry impossible: a stuck plan whose
+//! base is the head holds an entry at the version the revocation signs, with
+//! the same revealed update key. This VTA commits locally only what the host
+//! takes, but if the stuck entry was ever served, only the host's refusal of a
+//! log that does not extend its own keeps both from being published.
 //!
 //! ## Quarantine, not destruction (R1.1)
 //!
@@ -1137,27 +1158,21 @@ pub async fn discard(
     Ok(Discarded::Quarantined(Box::new(plan)))
 }
 
-/// Set aside every plan in flight for `head`'s identity but `own` — the
-/// revocation for compromise being applied — so it is not blocked by them
-/// (VTI-KEY-182; see the module docs). Called by the revocation's apply with
-/// the identity's update lock held, once its approval is given. `caller` is
-/// the revocation's, and is recorded.
+/// The other plans in flight for `head`'s identity, and whether a revocation
+/// for compromise may go ahead past them — every check that can refuse it,
+/// and nothing that changes them but the completion below (see the module
+/// docs). Pure but for the host read the fork guard needs.
 ///
-/// Each plan is quarantined with its entry and keys, as an operator's discard
-/// would, and audited `did.keys.discard` (`reason=compromiseRevocation`,
-/// `supersededBy=<own>`), `security_alert`; an unwritten audit row undoes it
-/// and refuses the revocation. A plan whose entry the local log holds is
-/// completed rather than set aside. Refused — nothing set aside, nothing
-/// signed — when a plan's base is missing from the local log and the host is
-/// not read serving exactly that log: an entry built on it could fork the
+/// Refused when a plan's entry is in the local log but not at its head (it
+/// is committed here, and the reconciler completes it; it is never set aside),
+/// and when a plan's base is missing from the local log and the host is not
+/// read serving exactly that log: an entry built on it could fork the
 /// identity's published history.
-pub async fn set_aside_for_compromise(
+async fn compromise_blockers(
     deps: &AppendDeps<'_>,
     head: &IdentityHead,
     own: &str,
-    caller: &str,
-    channel: &str,
-) -> Result<Vec<String>, AppError> {
+) -> Result<Vec<Plan>, AppError> {
     let plans = PlanStore::new(deps.plans_ks);
     let did = head.record.did.clone();
     let found: Vec<Plan> = plans
@@ -1167,12 +1182,28 @@ pub async fn set_aside_for_compromise(
         .filter(|p| p.preview_id != own)
         .collect();
     if found.is_empty() {
-        return Ok(Vec::new());
+        return Ok(found);
+    }
+    let ids = version_ids(&head.log).unwrap_or_default();
+    // An entry the local history holds is never set aside: at the head it is
+    // completed (by [`prepare_for_compromise`]), anywhere else it is refused.
+    if let Some((p, v)) = found.iter().find_map(|p| {
+        p.prepared
+            .as_ref()
+            .and_then(held_version)
+            .filter(|v| *v != head.version_id && ids.contains(v))
+            .map(|v| (p, v))
+    }) {
+        return Err(AppError::Conflict(format!(
+            "a change in flight for {did} ({}) has its entry {v} in this VTA's log already; it \
+             is never set aside. Let the VTA's reconciler complete it, then send the revocation \
+             again",
+            p.preview_id
+        )));
     }
     // A base this VTA built on and no longer holds: its log may be behind
     // what it published (a restore). Building on it is safe only if the host
     // serves exactly this log.
-    let ids = version_ids(&head.log).unwrap_or_default();
     if let Some(stale) = found
         .iter()
         .find(|p| p.base_version_id.as_ref().is_some_and(|b| !ids.contains(b)))
@@ -1205,26 +1236,72 @@ pub async fn set_aside_for_compromise(
             )));
         }
     }
-    let mut set_aside = Vec::new();
-    for plan in found {
-        let readable = plan
-            .prepared
-            .clone()
-            .and_then(|p| serde_json::from_value::<PreparedEntry>(p).ok());
-        // Committed here after all (the apply died before activating):
-        // finish it, as the reconciler would, rather than set it aside.
-        if let Some(entry) = &readable
+    Ok(found)
+}
+
+/// The first half of a revocation for compromise's passage past the plans in
+/// flight (#3242 review): run, with the identity's update lock held, after the
+/// revocation's own head checks and **before it signs**. Refuses as
+/// [`compromise_blockers`] does, changing nothing; otherwise completes each
+/// plan whose entry is the local head (the apply died before activating), as
+/// the reconciler would — that sets nothing aside and loses nothing. Nothing
+/// is quarantined here: that waits for [`set_aside_for_compromise`], once the
+/// revocation's entry is signed.
+pub async fn prepare_for_compromise(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    own: &str,
+) -> Result<(), AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    for plan in compromise_blockers(deps, head, own).await? {
+        if let Some(prepared) = &plan.prepared
+            && let Ok(entry) = serde_json::from_value::<PreparedEntry>(prepared.clone())
             && entry.version_id == head.version_id
             && let Some(claimed) = plans.take_over(&plan.preview_id, system_clock(), 0).await?
         {
-            complete(deps, &plans, claimed, head, entry, &head.log).await?;
-            continue;
+            complete(deps, &plans, claimed, head, &entry, &head.log).await?;
         }
+    }
+    Ok(())
+}
+
+/// Set aside every plan in flight for `head`'s identity but `own` — the
+/// revocation for compromise being applied — so it is not blocked by them
+/// (see the module docs). Called by the revocation's apply with the
+/// identity's update lock held, once its approval is given, its own checks
+/// have passed ([`prepare_for_compromise`]) and its entry is signed: nothing
+/// but holding and publishing that entry remains. `caller` is the
+/// revocation's, and is recorded.
+///
+/// Every plan is set aside, whatever role it changes: the identity has one
+/// linear log, so any plan in flight holds the next version. That is broader
+/// than VTI-KEY-182's "a change to the same role", which it implies.
+///
+/// Each plan is quarantined with its entry and keys, as an operator's discard
+/// would, and audited `did.keys.discard` (`reason=compromiseRevocation`,
+/// `supersededBy=<own>`), `security_alert`. The checks of
+/// [`compromise_blockers`] are made again first. All or nothing: if any plan
+/// cannot be quarantined or audited, every plan quarantined so far is put
+/// back, audited, and the revocation is refused.
+pub async fn set_aside_for_compromise(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    own: &str,
+    caller: &str,
+    channel: &str,
+) -> Result<Vec<Plan>, AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let did = head.record.did.clone();
+    let found = compromise_blockers(deps, head, own).await?;
+    let mut done: Vec<Plan> = Vec::new();
+    let mut failure = None;
+    for plan in found {
         if !plans.quarantine(&plan).await? {
-            return Err(AppError::Conflict(format!(
+            failure = Some(format!(
                 "a change in flight for {did} changed while it was being set aside; send the \
                  revocation again"
-            )));
+            ));
+            break;
         }
         let entry_version = plan
             .prepared
@@ -1252,23 +1329,68 @@ pub async fn set_aside_for_compromise(
         {
             // Unaudited, it does not happen.
             plans.unquarantine(&plan).await?;
-            return Err(AppError::Internal(format!(
+            failure = Some(format!(
                 "a change in flight for {did} was not set aside: its audit row could not be \
                  written ({e})"
-            )));
+            ));
+            break;
         }
-        plans.forget_observation(&plan.preview_id).await?;
+        done.push(plan);
+    }
+    if let Some(why) = failure {
+        undo_set_aside(deps, &plans, &done, &did, own, caller, channel).await?;
+        return Err(AppError::Conflict(why));
+    }
+    // Observations are left for the sweep: an undo puts a plan back as it was.
+    for plan in &done {
         error!(
             security_alert = true,
             did = %did,
             preview_id = %plan.preview_id,
-            entry = %entry_version,
             superseded_by = own,
             actor = caller,
-            "a key-role change in flight was set aside for a revocation for compromise \
-             (VTI-KEY-182); quarantined with its keys"
+            "a key-role change in flight was set aside for a revocation for compromise; \
+             quarantined with its keys"
         );
-        set_aside.push(plan.preview_id);
     }
-    Ok(set_aside)
+    Ok(done)
+}
+
+/// Put back the plans [`set_aside_for_compromise`] quarantined for `own`,
+/// which is not going ahead, each audited: a refused revocation sets nothing
+/// aside (#3242 review).
+pub async fn undo_set_aside(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    set_aside: &[Plan],
+    did: &str,
+    own: &str,
+    caller: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    for plan in set_aside {
+        plans.unquarantine(plan).await?;
+        vta_audit::record_with_detail_best_effort(
+            deps.audit,
+            DISCARD_ACTION,
+            caller,
+            Some(did),
+            "failure",
+            Some(channel),
+            None,
+            Some(&format!(
+                "previewId={} reason=compromiseRevocation supersededBy={own} undone: the \
+                 revocation did not go ahead",
+                plan.preview_id
+            )),
+        )
+        .await;
+        warn!(
+            did,
+            preview_id = %plan.preview_id,
+            "a change set aside for a revocation for compromise was put back: the revocation \
+             did not go ahead"
+        );
+    }
+    Ok(())
 }

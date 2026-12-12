@@ -1649,13 +1649,27 @@ async fn compromise_change(
     did: &str,
     n: u32,
 ) -> Result<append::Appended, append::ApplyError> {
+    compromise_change_on(h, did, n, None).await
+}
+
+/// [`compromise_change`], previewed on `base` rather than the head when
+/// given — as a revocation the identity has moved past since its preview.
+async fn compromise_change_on(
+    h: &H,
+    did: &str,
+    n: u32,
+    base: Option<&str>,
+) -> Result<append::Appended, append::ApplyError> {
     use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
     let config = h.state.config.read().await.clone();
     let deps = deps_of(h, &config);
     let auth = h.admin();
-    let head = h.head(did).await;
+    let mut head = h.head(did).await;
+    if let Some(base) = base {
+        head.version_id = base.to_string();
+    }
     let successor = append::mint_successor(&deps, &auth, CONTEXT, KeyAssuranceLevel::RoleSeparated)
         .await
         .map_err(|e| append::ApplyError::App(AppError::Internal(format!("{e:?}"))))?;
@@ -2112,4 +2126,71 @@ async fn each_stuck_state_has_an_operator_exit_3240() {
     let mut payload = h.change(&did, 2).await;
     payload["expectedVersionId"] = json!(at);
     h.update(UPDATE, payload).await;
+}
+
+/// #3242 review: a revocation for compromise that is refused sets nothing
+/// aside. Refused as `VersionMovedPast` — the identity moved past the version
+/// it was previewed on — it leaves the stuck change in flight, not
+/// quarantined, its keys intact through the reconciler's passes.
+#[tokio::test]
+async fn a_refused_compromise_revocation_sets_nothing_aside() {
+    let h = H::hosted().await;
+    let (did, first) = h.create().await;
+    let mut payload = h.change(&did, 1).await;
+    payload["expectedVersionId"] = json!(first);
+    h.update(UPDATE, payload).await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let successor = successor_key(&h.plans().get(&stuck).await.unwrap().unwrap());
+
+    let refused = compromise_change_on(&h, &did, 5, Some(&first)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(append::ApplyError::Stale(
+                vta_key_roles::plan::StaleReason::VersionMovedPast
+            ))
+        ),
+        "{refused:?}"
+    );
+    let still = h.plans().get(&stuck).await.unwrap().expect("not set aside");
+    assert!(still.holds_signed_entry());
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    assert!(
+        !h.audit_text().await.contains("reason=compromiseRevocation"),
+        "nothing was set aside"
+    );
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    for _ in 0..2 {
+        skew.advance(600);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    assert!(!destroyed(&h, &successor).await, "its keys are intact");
+}
+
+/// #3242 review: a change in flight whose entry is already in the local log,
+/// but not at its head, is committed here: it is never quarantined (it would
+/// be kept for ever, its keys never activated). The revocation is refused,
+/// setting nothing aside.
+#[tokio::test]
+async fn a_change_whose_entry_the_log_holds_is_never_set_aside() {
+    let h = H::hosted().await;
+    let (did, first) = h.create().await;
+    let mut payload = h.change(&did, 1).await;
+    payload["expectedVersionId"] = json!(first);
+    h.update(UPDATE, payload).await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    // Its entry, as far as it can be read, is the identity's first version.
+    edit_plan(&h, &stuck, |p| p["prepared"]["versionId"] = json!(first)).await;
+    let signed = signatures(&h).await;
+    let refused = compromise_change(&h, &did, 5).await;
+    assert!(
+        matches!(refused, Err(append::ApplyError::App(AppError::Conflict(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(signatures(&h).await, signed, "nothing was signed");
+    assert!(h.plans().get(&stuck).await.unwrap().is_some());
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
 }

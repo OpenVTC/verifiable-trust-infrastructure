@@ -1561,3 +1561,40 @@ async fn a_raise_that_does_not_match_its_preview_is_set_aside_3241() {
     let again = h.call(&sa, UPGRADE, apply).await;
     assert_eq!(code(&again), "vta/dids:previewStale", "{again}");
 }
+
+/// #3242 review: a compromise raise refused at the raise door — the level-1
+/// key's one admission already spent — sets nothing aside: the stuck change
+/// stays in flight, not quarantined, and nothing is audited as superseded.
+#[tokio::test]
+async fn a_compromise_raise_refused_at_the_door_sets_nothing_aside() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let key = level_one_key(&h, &did).await;
+    admit(&h, &did, &key)
+        .await
+        .expect("the one admission, spent");
+    let stuck = claimed_upgrade_plan(&h, &did).await;
+    let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
+
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "revoke",
+                          "compromisedSince": "2026-01-01T00:00:00Z" });
+    let b = h.call(&sa, UPGRADE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = h.call(&sa, UPGRADE, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let refused = h.call(&sa, UPGRADE, apply).await;
+    assert_ne!(refused["payload"]["outcome"], "applied", "{refused}");
+
+    let plan = plans.get(&stuck).await.unwrap().expect("not set aside");
+    assert!(matches!(
+        plan.state,
+        vta_key_roles::plan::PlanState::Applying { .. }
+    ));
+    assert!(plans.quarantined().await.unwrap().is_empty());
+    assert!(
+        !h.audit_text().await.contains("reason=compromiseRevocation"),
+        "nothing was set aside"
+    );
+}
