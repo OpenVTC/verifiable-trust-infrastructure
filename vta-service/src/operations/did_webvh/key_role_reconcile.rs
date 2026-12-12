@@ -90,7 +90,7 @@ use vta_key_roles::role_keys::PendingMaterial;
 use super::concurrency::DID_UPDATE_LOCKS;
 use super::key_role_append::{
     AppendDeps, IdentityHead, PreparedEntry, commit_local, host_head, publish, read_head,
-    with_newline,
+    served_log, with_newline,
 };
 use super::key_roles::APPLY_LEASE_SECS;
 use crate::error::AppError;
@@ -156,16 +156,26 @@ pub enum Reconciled {
     /// A quarantined plan whose entry its host serves after all: adopted and
     /// completed.
     Adopted { version_id: String },
-    /// A quarantined plan the identity has moved past: its keys destroyed.
-    Superseded,
+    /// A quarantined plan the identity has moved past, or a claimed one whose
+    /// identity moved past its base onto another entry: its keys destroyed.
+    Superseded {
+        /// The version the plan's entry followed (`none` if it signed none).
+        base: String,
+        /// The plan's own entry (`none` if it signed none).
+        entry: String,
+        /// The identity's local head when it was superseded (`absent` when
+        /// the identity is no longer held).
+        head: String,
+    },
 }
 
 impl Reconciled {
     fn audit_result(&self) -> &'static str {
         match self {
-            Self::Released | Self::Completed { .. } | Self::Adopted { .. } | Self::Superseded => {
-                "success"
-            }
+            Self::Released
+            | Self::Completed { .. }
+            | Self::Adopted { .. }
+            | Self::Superseded { .. } => "success",
             Self::Waiting { .. } => "pending",
             Self::Diverged { .. } => "failure",
         }
@@ -184,7 +194,9 @@ impl Reconciled {
             ),
             Self::Diverged { head } => format!("outcome=diverged head={head}"),
             Self::Adopted { version_id } => format!("outcome=adopted versionId={version_id}"),
-            Self::Superseded => "outcome=superseded".into(),
+            Self::Superseded { base, entry, head } => {
+                format!("outcome=superseded base={base} entry={entry} head={head}")
+            }
         }
     }
 
@@ -363,6 +375,9 @@ async fn settle(
         return complete(deps, plans, claimed, &head, &entry, &log).await;
     }
     if head.version_id != entry.base_version_id {
+        if moved_past(&head, &entry) {
+            return supersede_claimed(deps, plans, claimed, &head, &entry).await;
+        }
         return Ok(Reconciled::Diverged {
             head: head.version_id,
         });
@@ -377,7 +392,18 @@ async fn settle(
     let mut obs = plans.observation(&preview_id).await?;
     match host_head(deps, &head.record).await {
         Ok(Some(v)) if v == entry.version_id => {
-            return complete(deps, plans, claimed, &head, &entry, &full_log).await;
+            // Its word for its head is not enough: the log it serves must be
+            // this one, the base with this entry on top.
+            if host_serves(deps, &head, &full_log).await {
+                return complete(deps, plans, claimed, &head, &entry, &full_log).await;
+            }
+            obs.host_version_id = Some(v);
+            obs.host_read_at = Some(clock());
+            plans.observe(&preview_id, &obs).await?;
+            return Ok(Reconciled::Waiting {
+                host_version_id: obs.host_version_id,
+                attempts: obs.publish_attempts,
+            });
         }
         Ok(Some(v)) => {
             // Stamped when it answered, not when the pass began.
@@ -411,10 +437,12 @@ async fn settle(
         Ok(()) => true,
         // A failed send is no proof the entry was dropped (R1.1): only a
         // read-back serving it confirms.
-        Err(_) => matches!(
-            host_head(deps, &head.record).await,
-            Ok(Some(v)) if v == entry.version_id
-        ),
+        Err(_) => {
+            matches!(
+                host_head(deps, &head.record).await,
+                Ok(Some(v)) if v == entry.version_id
+            ) && host_serves(deps, &head, &full_log).await
+        }
     };
     if landed {
         return complete(deps, plans, claimed, &head, &entry, &full_log).await;
@@ -450,6 +478,100 @@ async fn complete(
     })
 }
 
+/// Whether the identity's local head has moved past `entry`'s base onto a
+/// different entry: the base is an entry of the head's own verified log, a
+/// later entry follows it, and `entry` is not among them. Hosted entries are
+/// committed locally only once the host confirmed them, so the host can then
+/// never serve `entry` (#3237). Anything else — the base absent from the log,
+/// the head behind it, a line that cannot be read, or `entry` itself in the
+/// log — is not "moved past", and the plan is left as it was.
+fn moved_past(head: &IdentityHead, entry: &PreparedEntry) -> bool {
+    let mut ids = Vec::new();
+    for line in head.log.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        let Some(id) = v.get("versionId").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        ids.push(id.to_string());
+    }
+    if ids.contains(&entry.version_id) {
+        return false;
+    }
+    ids.iter()
+        .position(|id| *id == entry.base_version_id)
+        .is_some_and(|i| i + 1 < ids.len())
+}
+
+/// A claimed plan the identity has moved past ([`moved_past`]): provably
+/// dead, so it is superseded as a quarantined one would be — moved to
+/// quarantine in one compare-and-set, its pending keys destroyed through
+/// `key_custody`, the quarantine row dropped — and alerted. Without this it
+/// would be `Diverged` for ever, holding the identity against every change,
+/// a compromise revocation included (VTI-KEY-182; #3237).
+async fn supersede_claimed(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    claimed: ClaimedPlan,
+    head: &IdentityHead,
+    entry: &PreparedEntry,
+) -> Result<Reconciled, AppError> {
+    let plan = claimed.plan().clone();
+    if !plans.quarantine(&plan).await? {
+        // Changed under us: the next pass judges it again.
+        return Ok(Reconciled::Diverged {
+            head: head.version_id.clone(),
+        });
+    }
+    crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, &plan)
+        .await?;
+    plans.drop_quarantined(&plan).await?;
+    plans.forget_observation(&plan.preview_id).await?;
+    error!(
+        security_alert = true,
+        did = %head.record.did,
+        preview_id = %plan.preview_id,
+        base = %entry.base_version_id,
+        entry = %entry.version_id,
+        head = %head.version_id,
+        "a key-role change was superseded: its identity moved past its base onto another \
+         entry, so its own entry can never be served; its pending keys were destroyed"
+    );
+    Ok(Reconciled::Superseded {
+        base: entry.base_version_id.clone(),
+        entry: entry.version_id.clone(),
+        head: head.version_id.clone(),
+    })
+}
+
+/// Whether `head`'s host serves exactly `expected` — the base log with the
+/// plan's entry on top — at the URL resolvers read, not only names its
+/// `versionId` (`did/info`). Before a host's answer is acted on by adopting
+/// or completing an entry, which can end in another plan's keys being
+/// destroyed, its log is read. A failed or oversized read, a missing log, or
+/// any other log is "no".
+async fn host_serves(deps: &AppendDeps<'_>, head: &IdentityHead, expected: &str) -> bool {
+    fn lines(log: &str) -> Vec<&str> {
+        log.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+    match served_log(deps, &head.record).await {
+        Ok(Some(log)) => lines(&log) == lines(expected),
+        Ok(None) => false,
+        Err(e) => {
+            warn!(
+                did = %head.record.did,
+                error = %e,
+                "the hosting service's log could not be read; its entry is not taken as served"
+            );
+            false
+        }
+    }
+}
+
 /// Judge one quarantined plan (see the module docs). `None` when it is kept.
 async fn settle_quarantined(
     deps: &AppendDeps<'_>,
@@ -462,10 +584,50 @@ async fn settle_quarantined(
     };
     let did = did.clone();
     let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
-    let entry: Option<PreparedEntry> = plan
-        .prepared
-        .clone()
-        .and_then(|p| serde_json::from_value(p).ok());
+    // Nothing signed is not the same as a held entry this build cannot read:
+    // that one may still land, so its keys are kept and an operator told.
+    let entry: Option<PreparedEntry> = match plan.prepared.clone() {
+        None => None,
+        Some(p) => match serde_json::from_value(p) {
+            Ok(e) => Some(e),
+            Err(e) => {
+                // Alerted and audited once, then at most every REALERT_SECS.
+                let now = clock();
+                let mut obs = plans.observation(&plan.preview_id).await?;
+                if obs
+                    .alerted_at
+                    .is_none_or(|at| now.saturating_sub(at) >= REALERT_SECS)
+                {
+                    obs.alerted_at = Some(now);
+                    plans.observe(&plan.preview_id, &obs).await?;
+                    error!(
+                        security_alert = true,
+                        did = %did,
+                        preview_id = %plan.preview_id,
+                        error = %e,
+                        "a quarantined key-role change holds an entry this build cannot read; it \
+                         is kept with its keys, since the entry may still land"
+                    );
+                    vta_audit::record_with_detail_best_effort(
+                        deps.audit,
+                        RECONCILE_ACTION,
+                        ACTOR,
+                        Some(&did),
+                        "failure",
+                        None,
+                        None,
+                        Some(&format!(
+                            "previewId={} outcome=kept reason=unreadableEntry base={}",
+                            plan.preview_id,
+                            plan.base_version_id.as_deref().unwrap_or("none")
+                        )),
+                    )
+                    .await;
+                }
+                return Ok(None);
+            }
+        },
+    };
     let head = read_head(deps.webvh_ks, &did).await?;
     let superseded = match (&head, &entry) {
         // Nothing to fork, or nothing signed.
@@ -474,8 +636,9 @@ async fn settle_quarantined(
             if head.version_id == entry.version_id {
                 false
             } else if head.version_id != entry.base_version_id {
-                // A different entry is committed at or past that version.
-                true
+                // A different entry is committed past the base: the host can
+                // never serve this one. Behind the base, or off it, is kept.
+                moved_past(head, entry)
             } else if head.record.server_id == "serverless" {
                 false
             } else {
@@ -483,6 +646,12 @@ async fn settle_quarantined(
                 // committed to a successor nobody holds.
                 if let Ok(Some(served)) = host_head(deps, &head.record).await
                     && served == entry.version_id
+                    && host_serves(
+                        deps,
+                        head,
+                        &format!("{}{}\n", with_newline(&head.log), entry.log_entry),
+                    )
+                    .await
                 {
                     return adopt(deps, &plans, plan, &did, clock).await;
                 }
@@ -506,7 +675,20 @@ async fn settle_quarantined(
     if !plans.drop_quarantined(plan).await? {
         return Ok(None);
     }
-    let outcome = Reconciled::Superseded;
+    let outcome = Reconciled::Superseded {
+        base: entry
+            .as_ref()
+            .map(|e| e.base_version_id.clone())
+            .or_else(|| plan.base_version_id.clone())
+            .unwrap_or_else(|| "none".into()),
+        entry: entry
+            .as_ref()
+            .map(|e| e.version_id.clone())
+            .unwrap_or_else(|| "none".into()),
+        head: head
+            .map(|h| h.version_id)
+            .unwrap_or_else(|| "absent".into()),
+    };
     vta_audit::record_with_detail_best_effort(
         deps.audit,
         RECONCILE_ACTION,
@@ -516,14 +698,19 @@ async fn settle_quarantined(
         None,
         None,
         Some(&format!(
-            "previewId={} {} head={}",
+            "previewId={} {}",
             plan.preview_id,
-            outcome.detail(),
-            head.map(|h| h.version_id)
-                .unwrap_or_else(|| "absent".into())
+            outcome.detail()
         )),
     )
     .await;
+    error!(
+        security_alert = true,
+        did = %did,
+        preview_id = %plan.preview_id,
+        outcome = %outcome.detail(),
+        "a quarantined key-role change was superseded; its pending keys were destroyed"
+    );
     Ok(Some(outcome))
 }
 
