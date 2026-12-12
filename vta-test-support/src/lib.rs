@@ -214,6 +214,15 @@ impl StubWebvhHost {
         self.heads.lock().unwrap().get(slot).cloned()
     }
 
+    /// Serve `version_id` for `slot` from now on, as though a publish had
+    /// landed late — one the VTA was told failed.
+    pub fn serve_version_late(&self, slot: &str, version_id: &str) {
+        self.heads
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), version_id.to_string());
+    }
+
     /// How many `did/delete` requests the host has accepted.
     pub fn deletes(&self) -> usize {
         self.deletes.load(std::sync::atomic::Ordering::SeqCst)

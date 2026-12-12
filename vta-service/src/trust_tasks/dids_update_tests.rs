@@ -881,3 +881,433 @@ async fn the_single_key_update_path_refuses_a_key_role_identity() {
         "{audit}"
     );
 }
+
+// ---- The reconciler and the operator escape (key-roles plan, step 8c) ----
+
+use crate::operations::did_webvh::key_role_reconcile as reconcile;
+
+fn deps_of<'a>(
+    h: &'a H,
+    config: &'a crate::config::AppConfig,
+) -> crate::operations::did_webvh::key_role_append::AppendDeps<'a> {
+    crate::operations::did_webvh::key_role_append::AppendDeps::from_app_state(
+        &h.state,
+        config,
+        h.state.did_resolver.as_ref().unwrap(),
+    )
+}
+
+/// The wall clock moved on by a settable number of seconds: each stamp reads
+/// it, as the reconciler's do.
+#[derive(Clone, Default)]
+struct Skew(std::sync::Arc<std::sync::atomic::AtomicI64>);
+
+impl Skew {
+    fn advance(&self, secs: i64) {
+        self.0.fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp() + self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn clock(&self) -> impl Fn() -> i64 + Send + Sync + 'static {
+        let s = self.clone();
+        move || s.now()
+    }
+}
+
+/// An apply the host refused: the plan is left claimed holding its signed
+/// entry. Returns the apply request and its `previewId`.
+async fn stalled_with_entry(h: &H, did: &str, failures: u32) -> (Value, String) {
+    let apply = h.approved(h.change(did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    h.host().fail_next_publishes(failures as usize);
+    let b = h.call(apply.clone()).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    assert!(
+        h.plans()
+            .get(&preview_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .holds_signed_entry()
+    );
+    (apply, preview_id)
+}
+
+fn stores(h: &H) -> reconcile::DiscardStores<'_> {
+    reconcile::DiscardStores {
+        plans_ks: &h.state.dids_plans_ks,
+        webvh_ks: &h.state.webvh_ks,
+        keys_ks: &h.state.keys_ks,
+        audit: &h.state.audit_sink,
+    }
+}
+
+/// Run the reconciler's passes until its attempts are spent and it has read
+/// the host long enough after the last one; the time of the last pass.
+async fn spend_attempts(h: &H, preview_id: &str, at: &str, skew: &Skew) {
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(h, &config);
+    let clock = skew.clock();
+    for n in 2..=reconcile::REPUBLISH_ATTEMPTS {
+        skew.advance(1_000);
+        let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+        assert_eq!(
+            done,
+            vec![(
+                preview_id.to_string(),
+                reconcile::Reconciled::Waiting {
+                    host_version_id: Some(at.to_string()),
+                    attempts: n
+                }
+            )]
+        );
+    }
+}
+
+/// R2.1: a change whose request never came back is finished by the service
+/// itself, once the apply lease has passed — the same signed entry, published
+/// again, never a second signature — and the caller's resend finds it spent.
+#[tokio::test]
+async fn the_reconciler_publishes_a_stalled_entry_and_completes_it_r2_1() {
+    let h = H::hosted().await;
+    let (did, _) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (apply, preview_id) = stalled_with_entry(&h, &did, 1).await;
+    let entry = h
+        .plans()
+        .get(&preview_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .prepared
+        .unwrap();
+    let signed = signatures(&h).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+
+    // Within the lease nothing is taken over: the apply may still be running.
+    assert!(
+        reconcile::reconcile_stalled(&deps, &clock)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    skew.advance(600);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert_eq!(
+        done,
+        vec![(
+            preview_id.clone(),
+            reconcile::Reconciled::Completed {
+                version_id: entry["versionId"].as_str().unwrap().to_string()
+            }
+        )]
+    );
+    assert_eq!(signatures(&h).await, signed, "nothing more was signed");
+    assert_eq!(h.head(&did).await.version_id, entry["versionId"]);
+    assert_eq!(
+        h.host().served_version(&record.mnemonic).as_deref(),
+        entry["versionId"].as_str()
+    );
+    assert!(h.plans().get(&preview_id).await.unwrap().is_none());
+    assert!(h.audit_text().await.contains("did.keys.reconcile"));
+    // The caller's resend finds the plan spent; the identity is free.
+    let again = h.call(apply).await;
+    assert_eq!(code(&again), "vta/dids:previewStale", "{again}");
+    let mut dry = h.change(&did, 2).await;
+    dry["dryRun"] = json!(true);
+    assert_eq!(h.call(dry).await["payload"]["outcome"], "preview");
+}
+
+/// A claim that signed nothing published nothing: the reconciler hands it
+/// back with its approval, and its request applies it.
+#[tokio::test]
+async fn the_reconciler_releases_a_claim_that_signed_nothing() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let apply = h.approved(h.change(&did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    let digest = request_digest(UPDATE, &apply).unwrap();
+    h.plans()
+        .claim(
+            &preview_id,
+            &ApplyRequest {
+                type_uri: UPDATE,
+                caller: &h.admin,
+                request_digest: &digest,
+                current_version_id: Some(&at),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    let config = h.state.config.read().await.clone();
+    let skew = Skew::default();
+    skew.advance(600);
+    let done = reconcile::reconcile_stalled(&deps_of(&h, &config), &skew.clock())
+        .await
+        .unwrap();
+    assert_eq!(
+        done,
+        vec![(preview_id.clone(), reconcile::Reconciled::Released)]
+    );
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert_eq!(plan.state, vta_key_roles::plan::PlanState::Pending);
+    assert!(plan.approval.is_some(), "the approval stays");
+    let b = h.call(apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+}
+
+/// VTI-KEY-182, R1.1: when the host keeps refusing the entry, the reconciler
+/// stops sending after its attempts and alerts once; only an operator then
+/// discards the change, only on a read of the host serving the base version
+/// taken long enough after the last attempt. The discard frees the identity
+/// but **quarantines** the keys; they are destroyed only once the identity has
+/// moved past that version.
+#[tokio::test]
+async fn a_discard_quarantines_until_the_identity_moves_on_vti_key_182() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (_, preview_id) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    let successor = plan
+        .pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone();
+    let skew = Skew::default();
+    spend_attempts(&h, &preview_id, &at, &skew).await;
+
+    // Right after the last attempt there is no evidence it did not land.
+    skew.advance(200);
+    let refused = reconcile::discard(
+        &stores(&h),
+        &preview_id,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            Err(reconcile::DiscardError::Refused(
+                reconcile::DiscardRefusal::NoHostEvidence(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    // The attempts are spent: passes only read the host, and the stuck plan
+    // alerts and is audited once, not on every pass.
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    let stuck_rows = || async {
+        h.audit_text()
+            .await
+            .matches(&format!(
+                "previewId={preview_id} outcome=waiting hostVersionId={at} publishAttempts=5"
+            ))
+            .count()
+    };
+    let before = stuck_rows().await;
+    for _ in 0..2 {
+        skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    // The pass that spent the last attempt alerted; the two after it did not.
+    assert_eq!(before, 1);
+    assert_eq!(stuck_rows().await, before, "alerted once");
+    assert_eq!(
+        h.host().served_version(&record.mnemonic).as_deref(),
+        Some(at.as_str())
+    );
+
+    skew.advance(200);
+    let discarded = reconcile::discard(
+        &stores(&h),
+        &preview_id,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(discarded, reconcile::Discarded::Quarantined(_)));
+    assert!(h.plans().get(&preview_id).await.unwrap().is_none());
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+    let text = h.audit_text().await;
+    assert!(text.contains("did.keys.discard"));
+    assert!(
+        text.contains("pendingKeys=[update:"),
+        "the paths are recorded"
+    );
+    assert!(
+        !text.contains(&format!("publicKeyMultibase={successor}")),
+        "the successor is not destroyed"
+    );
+    // A pass while the identity has not moved keeps it.
+    skew.advance(60);
+    assert!(
+        reconcile::reconcile_stalled(&deps, &clock)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The identity can change again; once it has, the quarantine is
+    // superseded and its keys destroyed.
+    let mut payload = h.change(&did, 2).await;
+    payload["expectedVersionId"] = json!(at);
+    h.update(UPDATE, payload).await;
+    skew.advance(60);
+    assert_eq!(
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
+        vec![(preview_id.clone(), reconcile::Reconciled::Superseded)]
+    );
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    assert!(
+        h.audit_text()
+            .await
+            .contains(&format!("publicKeyMultibase={successor}")),
+        "the successor's destruction is audited"
+    );
+}
+
+/// R1.1: an entry that lands after its change was discarded is adopted, not
+/// left committing the identity to a successor nobody holds.
+#[tokio::test]
+async fn a_discarded_entry_that_lands_late_is_adopted_r1_1() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (_, preview_id) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let entry = h
+        .plans()
+        .get(&preview_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .prepared
+        .unwrap();
+    let entry_version = entry["versionId"].as_str().unwrap().to_string();
+    let skew = Skew::default();
+    spend_attempts(&h, &preview_id, &at, &skew).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(200);
+    reconcile::discard(
+        &stores(&h),
+        &preview_id,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // The publish lands after all.
+    h.host()
+        .serve_version_late(&record.mnemonic, &entry_version);
+    skew.advance(60);
+    assert_eq!(
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
+        vec![(
+            preview_id.clone(),
+            reconcile::Reconciled::Adopted {
+                version_id: entry_version.clone()
+            }
+        )]
+    );
+    assert_eq!(h.head(&did).await.version_id, entry_version);
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    assert!(h.plans().get(&preview_id).await.unwrap().is_none());
+    // The successor the entry committed is the identity's: it changes again.
+    let mut payload = h.change(&did, 2).await;
+    payload["expectedVersionId"] = json!(entry_version);
+    h.update(UPDATE, payload).await;
+}
+
+/// A plan whose entry the identity's history — here or at its host — holds
+/// is never discarded; one with no recorded attempt is not either; a missing
+/// identity needs the operator to say so.
+#[tokio::test]
+async fn a_published_or_committed_entry_is_never_discarded() {
+    use reconcile::{DiscardRefusal, Observation, discardable};
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let (_, preview_id) = stalled_with_entry(&h, &did, 1).await;
+    let mut plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    plan.state = vta_key_roles::plan::PlanState::Applying { since: 0 };
+    let entry = plan.prepared.clone().unwrap();
+    let entry_version = entry["versionId"].as_str().unwrap().to_string();
+    let head = h.head(&did).await;
+    let now = chrono::Utc::now().timestamp();
+
+    assert!(matches!(
+        discardable(&plan, Some(&head), &Observation::default(), now, false),
+        Err(DiscardRefusal::NoHostEvidence(_))
+    ));
+    let served = |v: &str| Observation {
+        publish_attempts: 1,
+        last_publish_at: Some(0),
+        host_version_id: Some(v.to_string()),
+        host_read_at: Some(now),
+        alerted_at: None,
+    };
+    assert_eq!(
+        discardable(&plan, Some(&head), &served(&entry_version), now, false),
+        Err(DiscardRefusal::EntryCommitted(entry_version.clone()))
+    );
+    assert!(matches!(
+        discardable(&plan, Some(&head), &served("9-QmElsewhere"), now, false),
+        Err(DiscardRefusal::Diverged(_))
+    ));
+    let mut committed = head.clone();
+    committed.version_id = entry_version.clone();
+    assert_eq!(
+        discardable(&plan, Some(&committed), &served(&at), now, false),
+        Err(DiscardRefusal::EntryCommitted(entry_version))
+    );
+    let mut live = plan.clone();
+    live.state = vta_key_roles::plan::PlanState::Applying { since: now };
+    assert!(matches!(
+        discardable(&live, Some(&head), &served(&at), now, false),
+        Err(DiscardRefusal::WithinLease(..))
+    ));
+    // An entry with no recorded attempt (signed before attempts were
+    // recorded) has no window to measure.
+    let mut unrecorded = served(&at);
+    unrecorded.last_publish_at = None;
+    assert!(matches!(
+        discardable(&plan, Some(&head), &unrecorded, now, false),
+        Err(DiscardRefusal::NoHostEvidence(_))
+    ));
+    // A missing identity only with the operator's flag.
+    assert_eq!(
+        discardable(&plan, None, &Observation::default(), now, false),
+        Err(DiscardRefusal::IdentityMissing)
+    );
+    assert_eq!(
+        discardable(&plan, None, &Observation::default(), now, true),
+        Ok(())
+    );
+    // The base, read long enough after the last attempt: discardable.
+    assert_eq!(
+        discardable(&plan, Some(&head), &served(&at), now, false),
+        Ok(())
+    );
+}

@@ -135,7 +135,7 @@ impl CliStore {
     /// writes, so a row made offline is as tamper-evident as one made online
     /// (VTI-AUD-004). The offline CLI holds the store exclusively, so this is
     /// the only writer of the chain while it runs.
-    fn audit_sink(&self) -> Result<vta_audit::SharedAuditSink, vti_common::error::AppError> {
+    pub fn audit_sink(&self) -> Result<vta_audit::SharedAuditSink, vti_common::error::AppError> {
         if let Some(sink) = self.audit.get() {
             return Ok(sink.clone());
         }

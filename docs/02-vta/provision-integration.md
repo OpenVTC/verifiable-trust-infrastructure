@@ -603,7 +603,8 @@ means a relay cannot add a declaration; a relay that strips one only
 moves the recipient back to the minted bundle it can install.
 `pnm bootstrap request --no-admin-grant` leaves the declaration out, for
 a producer too old to read it (such a producer refuses the request as
-`unknown field accepts`).
+`unknown field accepts`; a Fig producer also needs `--classical` — see
+[Upgrading](#upgrading-a-current-pnm-with-a-fig-vta--pnm)).
 
 **The grant: the recipient's own key.** The bootstrap request already
 names an Ed25519 `did:key` the recipient minted and holds — the key
@@ -683,6 +684,67 @@ recipient takes it up. The caller's own entry, an admin acting in any
 other or any wider scope, and an entry with another label are never
 candidates. Online, nothing is offered when the client's own DID is
 unknown.
+
+#### Upgrading: a current pnm with a Fig `vta` / `pnm`
+
+Two request fields arrived after VTI-Fig: the version 2 (X-Wing) key
+(#3090) and the admin-grant declaration (#3204). Ginkgo is the first named
+release to read them. Every Fig `vta` and `pnm` predates both.
+
+**Symptom.** A Fig producer — `vta contexts reprovision` (offline),
+`pnm contexts reprovision`, `vta` / `pnm keys bundle` — refuses a request
+file made by a current `pnm bootstrap request`:
+
+```text
+parse BootstrapRequest: unknown field `kem_key`, expected one of `version`, `client_did`, `nonce`, `label` …
+parse BootstrapRequest: unknown field `accepts`, expected one of `version`, `client_did`, `nonce`, `label` …
+```
+
+The first is a default request; the second, one made with `--classical`.
+
+**Cause.** Fig's `BootstrapRequest` is `deny_unknown_fields` and knows
+only version 1, so it refuses the whole request at the first field it
+does not know rather than ignoring it. By default a current
+`pnm bootstrap request` writes a version 2 request (`kem_key`,
+`kem_key_proof`) and declares, signed by the request key, that it can
+take up a `ContextAdminGrant` (`accepts`, `accepts_proof`, above). The
+refusal is printed by the producer's tool, on the producer's machine:
+the request file is never sent anywhere the current `pnm` would see the
+error.
+
+**Workaround.** Make a version 1 request without the declaration, and
+hand the new file over:
+
+```bash
+pnm bootstrap request --out new-admin-request.json --classical --no-admin-grant
+```
+
+The Fig producer then seals what it always has: a bundle carrying an
+admin key, opened with `pnm bootstrap open` as before. The bundle is not
+post-quantum (version 1). Upgrading the producer's `vta` / `pnm` removes
+the need for both flags. The other direction needs nothing: a request
+from a Fig `pnm` is version 1 with no declaration, and a current producer
+seals it a bundle carrying a minted admin key.
+
+**Reprovision defaults changed too.** With a current `vta` / `pnm` on the
+producer's side, `contexts reprovision`:
+
+- sends a **no-key grant** to a request that declares it can take one up,
+  and an admin key minted in the command (#3200) only to one that does
+  not. Fig sealed an admin key into every bundle, minted at the VTA. The
+  recipient takes the grant up with `pnm bootstrap open … --out
+  <credential>`, which needs the VTA reachable; until then the entry is
+  provisional and lapses after 24 h (`--admin-expires`). See
+  [Where the admin identity comes from](#where-the-admin-identity-comes-from);
+- takes `--grant` (refuse a request without the declaration),
+  `--mint-admin-key` (a key in the bundle, for any recipient) or
+  `--admin-key [<id>]` (export a key the VTA holds) to choose explicitly;
+- offers to revoke the admin entries earlier reprovisions left
+  (`--revoke-previous` / `--keep-previous`; keep when there is no
+  terminal). See [Revoking earlier reprovisions](#revoking-earlier-reprovisions).
+
+A script that reprovisions a recipient set up before its VTA is reachable
+should pass `--mint-admin-key`, since a grant cannot be taken up yet.
 
 ---
 
