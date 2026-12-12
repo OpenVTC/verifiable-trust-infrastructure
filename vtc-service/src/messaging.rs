@@ -36,9 +36,10 @@ use crate::trust_tasks::{JoinAuthCtx, TrustTaskOutcome, dispatch_trust_task_core
 /// (the delivery-layer cut-over, D2 P1a) we re-declare the two we act on.
 const TRUST_PING_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping";
 const TRUST_PONG_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping-response";
-/// The high-frequency message-pickup status heartbeat. Dispatched as a no-op
-/// (was the framework's `ignore_handler`) and never logged.
-const MESSAGE_PICKUP_STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+/// The message-pickup status. Dispatched as a no-op (was the framework's
+/// `ignore_handler`) and never logged; the mediator's resync signal is handed
+/// to the inbox watch on the way (see `dispatch`).
+const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_STATUS_TYPE;
 
 // ─── inbox collection (VTI-50) ───────────────────────────────────────────
 //
@@ -1376,12 +1377,28 @@ struct Reply {
 async fn dispatch(inbound: Inbound, state: &AppState) -> Option<Reply> {
     let msg: Message = serde_json::from_slice(&inbound.message.payload).ok()?;
 
-    // Message-pickup status heartbeat: dispatch silently (was `ignore_handler`)
-    // — no handler, no log line. The one that lands here answers a
-    // live-delivery-change, which already redelivers the inbox; acting on
-    // missed messages is `vti_common::inbox::run_inbox_watch`'s, whose status requests are
-    // answered to their own waiter and never reach this dispatcher.
+    // Message-pickup status: no handler, no reply. A threaded one answers a
+    // live-delivery-change, which already redelivers the inbox (the inbox
+    // watch's own status requests are answered to their waiter and never
+    // reach this dispatcher). An unthreaded one from our mediator is its
+    // resync signal — a live push it could not queue is waiting — handed to
+    // the inbox watch, which asks for redelivery now rather than at its next
+    // check (`vti_common::inbox::run_inbox_watch`).
     if msg.typ == MESSAGE_PICKUP_STATUS_TYPE {
+        if let Some(messaging) = state.didcomm.get() {
+            let sender = inbound
+                .message
+                .sender
+                .as_deref()
+                .filter(|_| inbound.message.verified);
+            messaging.inbox.note_mediator_status(
+                &msg.typ,
+                msg.thid.as_deref(),
+                &msg.body,
+                sender,
+                &messaging.profile,
+            );
+        }
         return None;
     }
 

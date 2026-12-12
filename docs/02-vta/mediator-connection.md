@@ -101,6 +101,25 @@ restarts without persistent storage closes the account again. A failed or
 unanswered update is logged as a warning. The VTC does the same, through the
 same code (`vti_common::mediator_account`).
 
+### 5. Collecting what live delivery missed
+
+A message the mediator stores but does not push to the socket waits in the
+inbox, counting against its sender's per-peer queue. Two things bring it in,
+both by asking the mediator to push the stored inbox again (live delivery off,
+then on: a mediator ignores a request to turn on live delivery that is already
+on, so turning it on alone asks for nothing):
+
+- **The mediator's resync signal.** When the mediator cannot queue a live push
+  to a connected socket, it sends that socket an unthreaded Message Pickup 3.0
+  `status` reporting how many messages wait. The VTA (and the VTC, and the
+  witness and voting services) hand it to the inbox watch, which asks for
+  redelivery at once — at most once every 5 s, however many signals arrive. It
+  is acted on only when authenticated as the VTA's own mediator, unthreaded,
+  about the VTA's own inbox and reporting at least one message; it is a hint to
+  go and look, nothing more.
+- **The inbox watch's periodic check** (every 30 s), for anything waiting
+  longer than a live push takes, signal or not.
+
 ## Configuration
 
 All optional, under `[mediator_readiness]` in the VTA's `config.toml`. The
@@ -162,3 +181,5 @@ reconnect_max_elapsed_secs  = 0      # 0 = retry forever
 - `vta-service/src/messaging/service.rs` — `build_messaging` /
   `connect_transport`, including the socket teardown every error path takes.
 - `vta-config/src/lib.rs` — `MediatorReadinessConfig`, `ReadinessTimeoutPolicy`.
+- `vti-common/src/inbox.rs` — the inbox watch, the resync signal
+  (`is_resync_signal`, `InboxWatch::note_mediator_status`) and redelivery.

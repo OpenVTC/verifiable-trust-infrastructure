@@ -748,6 +748,19 @@ async fn handle_didcomm(
             gate_refusal(&gate, &msg, app_state).await
         }
         InboundGate::Authenticated(_) => {
+            // The mediator's resync signal: a live push it could not queue is
+            // waiting in the inbox. Handed to the inbox watch, which asks for
+            // redelivery now instead of at its next check; the router still
+            // treats the status as the silent no-op it is to everything else.
+            if message_type == router::MESSAGE_PICKUP_STATUS_TYPE {
+                messaging.inbox.note_mediator_status(
+                    &msg.typ,
+                    msg.thid.as_deref(),
+                    &msg.body,
+                    auth_sender.as_deref(),
+                    &messaging.profile,
+                );
+            }
             let ctx = crate::messaging::shim::HandlerContext {
                 sender_did: auth_sender.clone(),
             };
