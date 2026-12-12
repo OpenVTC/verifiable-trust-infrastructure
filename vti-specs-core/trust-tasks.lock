@@ -1098,13 +1098,13 @@ digest = "sha256:2426cabcf1218b14ab40befd90eeeaf9675849dce28d10e45e04fbb1b518228
 slug = "keys/export-secret"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/export-secret/0.2"
-digest = "sha256:728a7ab41dd0a0cb6fc8a3cb3fdc4addfd41c2d75a858df3b565cce40648efed"
+digest = "sha256:debef739b049efa1e7eedb5eb33182a66748fcdec14c7d9fee85bcfc5a25d138"
 
 [[task]]
 slug = "keys/export-secret"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/keys/export-secret/0.3"
-digest = "sha256:1d16b50e89249cb8c89eedf5e5914258c49661e154fdcd4e1b81c2e959b6a8b8"
+digest = "sha256:73c2d3ce3a60344854fd4cced5a3423b35cb40667d820500c225ca3dcec66872"
 
 [[task]]
 slug = "keys/import"
@@ -1182,7 +1182,7 @@ digest = "sha256:38c69c3bc3b251089d9fd78810ecc8eb97d884e29afdc549c88436ca02b52e2
 slug = "keys/revoke"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/revoke/0.2"
-digest = "sha256:84b3dda3da990fb8d2a10c5a9826ecdf978ec1f89aca1c5086927998873cdee5"
+digest = "sha256:9a873fe407e10295e769309df174db1deebab5750aabb22cb9a3d06bb39866f1"
 
 [[task]]
 slug = "keys/set-exportability"
@@ -1194,13 +1194,13 @@ digest = "sha256:84c54d084f65f14c5ab2b9a0c1cf8a18a314317338fb7488cbc65477aeb8913
 slug = "keys/set-exportability"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/set-exportability/0.2"
-digest = "sha256:73ad4ae6c806a4d23eaf893e60f7dc7f9eb4b8506d678b28f9d561d4c8677f2e"
+digest = "sha256:883a8348ff832b6bab6a8c7949c640a7df6192fd4b53530d78304e85e50c2a9d"
 
 [[task]]
 slug = "keys/set-exportability"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/keys/set-exportability/0.3"
-digest = "sha256:7b0429057ee370261df18044caa94a23c85c06a7374360a03099cbc85955d259"
+digest = "sha256:efc9f8ff9192f94bd40c8036ba671a3f36f5631ffa14aea33b2d196744f361c2"
 
 [[task]]
 slug = "keys/show"
@@ -1212,13 +1212,13 @@ digest = "sha256:4a40613885a27f37ddaf7d63a2cf490fcd591c83db91fcef4f5a27137e542c4
 slug = "keys/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/show/0.2"
-digest = "sha256:ce607481b3fb9cb48df4229be982eaf8fc544e194ecb8d1049432633b7820d3e"
+digest = "sha256:f9829eb740057bae563ffeb7e40efffd579cbf97bdd5b65421975ee0aaa6dc01"
 
 [[task]]
 slug = "keys/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/keys/show/0.3"
-digest = "sha256:945f326484cb6fca945551257a06070e4cf43436e7e6e44bb335ae95f87c1b6d"
+digest = "sha256:4b8537e9ef5e44042cbc0b24ed16a086c7020d4f1abd41b5a46b640dd684b234"
 
 [[task]]
 slug = "keys/sign"
@@ -1248,7 +1248,7 @@ digest = "sha256:26f97dd3de41cd3db31bc3e59355104dfcc73164773bc9f7d8ee36606c7adf8
 slug = "keys/sign-csr"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/sign-csr/0.2"
-digest = "sha256:3e12208dcdd0c39fd8d0535f4a82592a452588aa2703cc7b631883cd34e12d66"
+digest = "sha256:27a79d6f46b76f4effcef7d92d55c7ecda52f77a0b1fce9d34d33bdc72af2246"
 
 [[task]]
 slug = "keys/sign-document"
