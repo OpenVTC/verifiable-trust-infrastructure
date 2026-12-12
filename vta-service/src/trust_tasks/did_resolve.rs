@@ -1,9 +1,17 @@
-//! `vta/dids/resolve/0.1` — resolve **any** DID for an authenticated holder,
-//! under this VTA's egress policy, and answer the W3C DID Resolution result.
+//! `vta/dids/resolve/0.2` and `0.1` — resolve **any** DID for an
+//! authenticated holder, under this VTA's egress policy, and answer the W3C
+//! DID Resolution result.
 //!
 //! | URI                      | Auth              |
 //! |--------------------------|-------------------|
+//! | `vta/dids/resolve/0.2`   | any authenticated |
 //! | `vta/dids/resolve/0.1`   | any authenticated |
+//!
+//! The two differ only in their bounds (trust-tasks-tf #1552): 0.2's `did`
+//! admits 4,096 characters, so an ML-DSA-65 or -87 `did:key` (up to 3,552)
+//! resolves, and its request 32,768 bytes, so a request signed by such a key
+//! fits. 0.1 keeps 2,048 and 8,192: the request is read with the version asked
+//! for, and the DID is held to that version's bound again before resolving.
 //!
 //! The task exists for one reason: a browser extension cannot vet the address
 //! a DID's host name resolves to before it connects, so a `did:webvh` /
@@ -52,7 +60,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use trust_tasks_rs::{DeclaredErrorCode, TrustTask, TrustTaskCode};
-use vti_specs::vta::dids::resolve::v0_1 as t;
+use vti_specs::vta::dids::resolve::v0_2 as t;
 
 use crate::auth::AuthClaims;
 use crate::server::AppState;
@@ -67,9 +75,28 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// wallet resolving the DIDs on a screen stays well inside this.
 pub(crate) const RESOLVES_PER_WINDOW: u32 = 60;
 
-/// The schema's own bound on `did` (`maxLength`), held again here so a
-/// transport that skipped the schema still cannot hand the resolver more.
-const MAX_DID_LEN: usize = 2048;
+/// The schema's own bound on `did` (`maxLength`) at the newest version served,
+/// 0.2, held again here so a transport that skipped the schema still cannot
+/// hand the resolver more. 4,096 admits every `did:key`, ML-DSA-87's included.
+const MAX_DID_LEN: usize = 4096;
+
+/// 0.1's bound on `did`: an ML-DSA-65 or -87 `did:key` exceeds it, and is
+/// refused at 0.1 whatever the transport ([`max_did_len`]).
+const MAX_DID_LEN_0_1: usize = 2048;
+
+/// Whether `doc` asks for 0.1, the superseded version.
+fn asks_0_1(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1
+}
+
+/// The `did` bound of the version `doc` asks for.
+fn max_did_len(doc: &TrustTask<Value>) -> usize {
+    if asks_0_1(doc) {
+        MAX_DID_LEN_0_1
+    } else {
+        MAX_DID_LEN
+    }
+}
 
 /// Each fetch: connect, send and read the body.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -186,16 +213,27 @@ impl Egress {
     }
 }
 
-/// `vta/dids/resolve/0.1`.
+/// `vta/dids/resolve/0.2` and `0.1`.
 pub(super) async fn handle_resolve(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
+    // Read with the version asked for, so 0.1 refuses what only 0.2 admits;
+    // then as 0.2, which admits everything 0.1 does.
+    if asks_0_1(&doc) {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        if let Err(r) = parse_payload::<vti_specs::vta::dids::resolve::v0_1::Payload>(&doc) {
+            return r;
+        }
+    }
     let payload = match parse_payload::<t::Payload>(&doc) {
         Ok(p) => p,
         Err(r) => return r,
     };
+    if payload.did.as_str().len() > max_did_len(&doc) {
+        return reject(&doc, Failure::InvalidDid);
+    }
     // Counted before anything is fetched, so a refused caller costs nothing
     // further. The key is the authenticated DID, never anything in the body.
     if let Err(wait) = state.did_resolve_rate.try_acquire(&auth.did) {
@@ -455,7 +493,16 @@ fn answer(doc: &TrustTask<Value>, result: Result<Resolved, Failure>) -> TrustTas
             return reject(doc, Failure::ResolutionFailed);
         }
     }
-    match serde_json::from_value::<t::Response>(body) {
+    // Each version answers its own response type; the two are the same shape.
+    let conformed = if asks_0_1(doc) {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        let r = serde_json::from_value::<vti_specs::vta::dids::resolve::v0_1::Response>(body)
+            .and_then(serde_json::to_value);
+        r
+    } else {
+        serde_json::from_value::<t::Response>(body).and_then(serde_json::to_value)
+    };
+    match conformed {
         Ok(r) => success_response(doc, r),
         Err(e) => {
             tracing::warn!(error = %e, "vta/dids/resolve: result does not fit the response schema");

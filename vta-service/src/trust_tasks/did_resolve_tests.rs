@@ -1,5 +1,5 @@
-//! `vta/dids/resolve/0.1`: what is resolved, what is refused and by which
-//! code, and that a refusal for policy, size or reachability is one
+//! `vta/dids/resolve/0.1` and `0.2`: what is resolved, what is refused and
+//! by which code, and that a refusal for policy, size or reachability is one
 //! indistinguishable `resolutionFailed`.
 //!
 //! The `did:webvh` fixtures are served on loopback by wiremock, which the
@@ -30,6 +30,7 @@ async fn egress(allow_private: bool) -> Egress {
     let resolver = DIDCacheClient::new(
         DIDCacheConfigBuilder::default()
             .with_host_policy(policy)
+            .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
             .build(),
     )
     .await
@@ -560,4 +561,118 @@ async fn the_handler_refuses_a_method_it_does_not_serve() {
     )
     .await;
     assert_eq!(code(&out), "vta/dids/resolve:unsupportedMethod");
+}
+
+// ── 0.2: post-quantum `did:key`s (trust-tasks-tf #1552) ─────────────────────
+
+fn task_at(uri: &str, payload: Value) -> TrustTask<Value> {
+    let uri: TypeUri = uri.parse().expect("uri");
+    TrustTask::new(format!("urn:uuid:{}", uuid::Uuid::new_v4()), uri, payload)
+}
+
+/// An ML-DSA-87 key's own `did:key`: 3,552 characters at most, over 0.1's
+/// 2,048 and within 0.2's 4,096.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[9; 32])
+            .expect("an ML-DSA-87 key")
+            .public_key()
+            .to_did_key();
+    assert!(
+        (MAX_DID_LEN_0_1 + 1..=MAX_DID_LEN).contains(&did.len()),
+        "{}",
+        did.len()
+    );
+    did
+}
+
+#[tokio::test]
+async fn an_ml_dsa_87_did_key_resolves_at_0_2_and_is_refused_at_0_1() {
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let did = ml_dsa_87_did_key();
+    let claims = crate::test_support::super_admin_claims();
+
+    let out = handle_resolve(
+        &state,
+        &claims,
+        task_at(
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
+            json!({ "did": did }),
+        ),
+    )
+    .await;
+    let b = body(&out);
+    assert_eq!(code(&out), "<success>", "{b}");
+    assert_eq!(b["didDocument"]["id"], did.as_str());
+
+    let out = handle_resolve(
+        &state,
+        &claims,
+        task_at(
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1,
+            json!({ "did": did }),
+        ),
+    )
+    .await;
+    let b = body(&out);
+    assert_ne!(code(&out), "<success>", "0.1 admits 2,048 characters: {b}");
+    assert!(b.get("didDocument").is_none());
+}
+
+#[tokio::test]
+async fn at_0_2_a_did_of_4097_characters_is_refused() {
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let long = format!(
+        "did:key:z{}",
+        "a".repeat(MAX_DID_LEN - "did:key:z".len() + 1)
+    );
+    assert_eq!(long.len(), MAX_DID_LEN + 1);
+    let out = handle_resolve(
+        &state,
+        &crate::test_support::super_admin_claims(),
+        task_at(
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
+            json!({ "did": long }),
+        ),
+    )
+    .await;
+    assert_ne!(code(&out), "<success>");
+}
+
+/// The `maxLength` of the request's `did`, wherever the pinned schema puts it.
+fn did_bound(uri: &str) -> Option<u64> {
+    fn find(v: &Value) -> Option<u64> {
+        match v {
+            Value::Object(m) => {
+                if let Some(n) = m
+                    .get("properties")
+                    .and_then(|p| p.get("did"))
+                    .and_then(|d| d.get("maxLength"))
+                    .and_then(Value::as_u64)
+                {
+                    return Some(n);
+                }
+                m.values().find_map(find)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let schema: Value =
+        serde_json::from_str(vti_specs::schema_index::schema_for(uri).expect("pinned"))
+            .expect("JSON");
+    find(&schema)
+}
+
+#[test]
+fn the_did_bounds_are_the_pinned_schemas() {
+    assert_eq!(
+        did_bound(vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1),
+        Some(MAX_DID_LEN_0_1 as u64)
+    );
+    assert_eq!(
+        did_bound(vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2),
+        Some(MAX_DID_LEN as u64)
+    );
 }

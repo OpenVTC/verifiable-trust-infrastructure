@@ -10152,6 +10152,22 @@ fn did_summaries() -> Vec<Value> {
     vec![webvh.to_value(), webs.to_value(), key.to_value()]
 }
 
+/// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
+/// characters at most): over the 2,048 that `vta/dids/{get,resolve}/0.1` admit,
+/// within 0.2's 4,096.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[7; 32])
+            .expect("an ML-DSA-87 key")
+            .public_key()
+            .to_did_key();
+    assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+    did
+}
+
+// `vta/dids/{get,resolve}/0.1` are superseded by 0.2 and still served.
+#[allow(deprecated)]
 fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::vta::{contexts as ctx, services as svc, webvh as wv};
 
@@ -10336,6 +10352,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_GET_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::get::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_2::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_2::Response>,
+            ),
+        ),
+        (
             uris::TASK_VTA_DIDS_METHODS_LIST_0_1,
             (
                 json!({}),
@@ -10387,6 +10416,29 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "didResolutionMetadata": { "contentType": "application/did+json" },
                 }),
                 parses::<vti_specs::vta::dids::resolve::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": {
+                        "id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    },
+                    "didDocumentMetadata": {
+                        "created": "2026-10-02T09:12:00Z",
+                        "versionId": "2-QmBobEntryHash",
+                        "deactivated": false,
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Response>,
             ),
         ),
         (

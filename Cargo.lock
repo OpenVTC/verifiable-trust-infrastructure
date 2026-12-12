@@ -207,9 +207,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7195ef01a5323a7160c82c8feba351ced5cea58c4c5203a86ed38e1dd7e274af"
+checksum = "3468963a97632808dde31ba3ec237fe85b83e5cd157b4554e6a3381df5a5c8f5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
