@@ -197,17 +197,72 @@ impl From<&ReceiveHealth> for ReceiveLegHealth {
 
 /// A shared handle on [`InboxHealth`], written by [`run_inbox_watch`] and
 /// [`run_unprocessable_report`] and read by health endpoints.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InboxWatch {
     inner: Arc<Mutex<InboxHealth>>,
     /// The SDK's receive-health channel, read at snapshot time so the report
     /// is never older than the SDK's own last publish.
     receive: Arc<Mutex<Option<watch::Receiver<ReceiveHealth>>>>,
+    /// Bumped on every write to `inner` and on attaching `receive`, so
+    /// [`wait_until`](Self::wait_until) wakes on a change rather than polling.
+    changes: Arc<watch::Sender<u64>>,
+}
+
+impl Default for InboxWatch {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            receive: Arc::default(),
+            changes: Arc::new(watch::Sender::new(0)),
+        }
+    }
 }
 
 impl InboxWatch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wait until `done` holds for a [`snapshot`](Self::snapshot), and return
+    /// that snapshot.
+    ///
+    /// Woken by every change this handle records and by every publish of the
+    /// SDK's receive-side view, never by a timer, so it returns as soon as the
+    /// condition holds. It does not give up on its own: bound it with
+    /// `tokio::time::timeout`, and report [`snapshot`](Self::snapshot) when
+    /// the bound is reached.
+    pub async fn wait_until(&self, mut done: impl FnMut(&InboxHealth) -> bool) -> InboxHealth {
+        let mut own = self.changes.subscribe();
+        loop {
+            // Marked seen before the snapshot is read, so a change landing
+            // after the read wakes the wait below instead of being missed.
+            own.mark_unchanged();
+            let mut receive = self.receive.lock().expect("receive health mutex").clone();
+            if let Some(rx) = receive.as_mut() {
+                rx.mark_unchanged();
+            }
+            let health = self.snapshot();
+            if done(&health) {
+                return health;
+            }
+            tokio::select! {
+                // The sender lives as long as this handle, so this never ends.
+                _ = own.changed() => {}
+                // The SDK's receive-side view. Once its transport has ended
+                // nothing more is published there, so only this handle's own
+                // changes are waited on (attaching a new view is one).
+                changed = async {
+                    match receive.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        own.changed().await.ok();
+                    }
+                }
+            }
+        }
     }
 
     /// The latest observation, with the SDK's receive-side view as it stands.
@@ -226,10 +281,12 @@ impl InboxWatch {
     /// alongside the watch's own. [`run_inbox_watch`] does this itself.
     pub fn attach_receive_health(&self, rx: watch::Receiver<ReceiveHealth>) {
         *self.receive.lock().expect("receive health mutex") = Some(rx);
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn update(&self, f: impl FnOnce(&mut InboxHealth)) {
         f(&mut self.inner.lock().expect("inbox health mutex"));
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
@@ -1334,6 +1391,70 @@ mod tests {
         drop(tx);
         task.await.unwrap();
         assert_eq!(watch.snapshot().unprocessable_seen, 2);
+    }
+
+    /// `wait_until` returns on the change that satisfies it — woken by the
+    /// write, not by a timer — and on a condition already true, at once.
+    #[tokio::test]
+    async fn wait_until_wakes_on_the_change_that_satisfies_it() {
+        let (tx, rx) = broadcast::channel(4);
+        let watch = InboxWatch::new();
+        tokio::spawn(run_unprocessable_report(rx, watch.clone()));
+        let waiter = tokio::spawn({
+            let watch = watch.clone();
+            async move { watch.wait_until(|h| h.unprocessable_seen >= 2).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "nothing counted yet");
+        for _ in 0..2 {
+            tx.send(UnprocessableMessage {
+                attachment_id: None,
+                raw: String::new(),
+                reason: "DIDComm error: bad tag".into(),
+            })
+            .unwrap();
+        }
+        let health = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("woken by the count")
+            .unwrap();
+        assert_eq!(health.unprocessable_seen, 2);
+        let again = tokio::time::timeout(
+            Duration::from_secs(5),
+            watch.wait_until(|h| h.unprocessable_seen >= 2),
+        )
+        .await
+        .expect("already true");
+        assert_eq!(again.unprocessable_seen, 2);
+    }
+
+    /// The SDK's receive-side view wakes it too: `unprocessable_deleted` is
+    /// the SDK's count, published on its own channel.
+    #[tokio::test]
+    async fn wait_until_wakes_on_the_sdks_receive_health() {
+        let (tx, rx) = watch::channel(ReceiveHealth::default());
+        let inbox = InboxWatch::new();
+        inbox.attach_receive_health(rx);
+        let waiter = tokio::spawn({
+            let inbox = inbox.clone();
+            async move {
+                inbox
+                    .wait_until(|h| {
+                        h.receive
+                            .as_ref()
+                            .is_some_and(|r| r.unprocessable_deleted >= 1)
+                    })
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "nothing deleted yet");
+        tx.send_modify(|h| h.unprocessable_deleted = 1);
+        let health = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("woken by the SDK's publish")
+            .unwrap();
+        assert_eq!(health.receive.unwrap().unprocessable_deleted, 1);
     }
 
     fn peer_refusal() -> ATMError {
