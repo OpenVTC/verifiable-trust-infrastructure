@@ -65,8 +65,8 @@ async fn seed(state: &AppState, did: &str) {
         .expect("install default policies");
 }
 
-/// The namespaces a `git-ns/view/0.6` answer lists, as `forge/owner`.
-fn listed(view: &specs::view::v0_6::Response) -> Vec<String> {
+/// The namespaces a `git-ns/view/0.7` answer lists, as `forge/owner`.
+fn listed(view: &specs::view::v0_7::Response) -> Vec<String> {
     let v = serde_json::to_value(view).unwrap();
     v["namespaces"]
         .as_array()

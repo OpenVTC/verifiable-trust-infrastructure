@@ -20,17 +20,17 @@ use vti_common::error::AppError;
 use vti_specs::git_ns::account::{
     link::v0_1 as link, link_status::v0_1 as link_status, unlink::v0_1 as unlink,
 };
-use vti_specs::git_ns::bridge::job::v0_7 as job_wire;
+use vti_specs::git_ns::bridge::job::v0_8 as job_wire;
 use vti_specs::git_ns::namespace::{
-    bind::v0_2 as bind, reseat::v0_4 as reseat, unbind::v0_1 as unbind,
+    bind::v0_2 as bind, reseat::v0_5 as reseat, unbind::v0_1 as unbind,
 };
 use vti_specs::git_ns::repo::{
-    adopt::v0_3 as adopt, archive::v0_3 as archive, create::v0_4 as create,
-    transfer::v0_3 as transfer,
+    adopt::v0_4 as adopt, archive::v0_4 as archive, create::v0_5 as create,
+    transfer::v0_4 as transfer,
 };
 use vti_specs::git_ns::right::{
-    break_glass::v0_2 as break_glass, grant::v0_4 as grant, ratify::v0_2 as ratify,
-    revoke::v0_4 as revoke,
+    break_glass::v0_3 as break_glass, grant::v0_5 as grant, ratify::v0_3 as ratify,
+    revoke::v0_5 as revoke,
 };
 
 use crate::server::AppState;

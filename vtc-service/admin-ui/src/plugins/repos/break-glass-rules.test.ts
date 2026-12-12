@@ -171,7 +171,7 @@ describe("who may ratify and revoke (ratify 0.1, revoke 0.3)", () => {
 describe("break-glass and ratify tasks", () => {
   it("builds a break-glass with no subject and no expiry, as cnm will sign it", () => {
     const t = breakGlassTask("git.repo.own", "github.com/acme/docs", "  CVE fix tonight  ");
-    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/right/break-glass/0.2");
+    expect(t.taskUri).toBe("https://trusttasks.org/spec/git-ns/right/break-glass/0.3");
     expect(t.payload).toEqual({
       right: "git.repo.own",
       resource: "github.com/acme/docs",
@@ -209,8 +209,8 @@ describe("break-glass and ratify tasks", () => {
   });
 
   it("sends grant and revoke at 0.3, where separation of duties is specified", () => {
-    expect(TASK_URI["right.grant"]).toBe("https://trusttasks.org/spec/git-ns/right/grant/0.4");
-    expect(TASK_URI["right.revoke"]).toBe("https://trusttasks.org/spec/git-ns/right/revoke/0.4");
+    expect(TASK_URI["right.grant"]).toBe("https://trusttasks.org/spec/git-ns/right/grant/0.5");
+    expect(TASK_URI["right.revoke"]).toBe("https://trusttasks.org/spec/git-ns/right/revoke/0.5");
   });
 });
 

@@ -60,19 +60,19 @@ import type { GitNsDriftItem, GitNsRight, GitNsRoleMap } from "@/lib/wire-types"
 export const TASK_URI: Record<GitNsAction, string> = {
   "namespace.bind": "https://trusttasks.org/spec/git-ns/namespace/bind/0.2",
   "namespace.unbind": "https://trusttasks.org/spec/git-ns/namespace/unbind/0.1",
-  "namespace.reseat": "https://trusttasks.org/spec/git-ns/namespace/reseat/0.4",
+  "namespace.reseat": "https://trusttasks.org/spec/git-ns/namespace/reseat/0.5",
   // 0.3: separation of duties (fixed rule 7) and break-glass records.
-  "right.grant": "https://trusttasks.org/spec/git-ns/right/grant/0.4",
-  "right.revoke": "https://trusttasks.org/spec/git-ns/right/revoke/0.4",
-  "right.breakGlass": "https://trusttasks.org/spec/git-ns/right/break-glass/0.2",
-  "right.ratify": "https://trusttasks.org/spec/git-ns/right/ratify/0.2",
-  "repo.adopt": "https://trusttasks.org/spec/git-ns/repo/adopt/0.3",
-  "repo.transfer": "https://trusttasks.org/spec/git-ns/repo/transfer/0.3",
-  "repo.archive": "https://trusttasks.org/spec/git-ns/repo/archive/0.3",
-  "repo.create": "https://trusttasks.org/spec/git-ns/repo/create/0.4",
+  "right.grant": "https://trusttasks.org/spec/git-ns/right/grant/0.5",
+  "right.revoke": "https://trusttasks.org/spec/git-ns/right/revoke/0.5",
+  "right.breakGlass": "https://trusttasks.org/spec/git-ns/right/break-glass/0.3",
+  "right.ratify": "https://trusttasks.org/spec/git-ns/right/ratify/0.3",
+  "repo.adopt": "https://trusttasks.org/spec/git-ns/repo/adopt/0.4",
+  "repo.transfer": "https://trusttasks.org/spec/git-ns/repo/transfer/0.4",
+  "repo.archive": "https://trusttasks.org/spec/git-ns/repo/archive/0.4",
+  "repo.create": "https://trusttasks.org/spec/git-ns/repo/create/0.5",
   // 0.3: an adopt names the member who receives the right (`subject`), and
   // the VTC refuses a 0.1 adopt, which names nobody.
-  "drift.resolve": "https://trusttasks.org/spec/git-ns/drift/resolve/0.4",
+  "drift.resolve": "https://trusttasks.org/spec/git-ns/drift/resolve/0.5",
   "roles.reproject": "https://trusttasks.org/spec/git-ns/roles/reproject/0.2",
 };
 
@@ -236,7 +236,7 @@ export function reasonError(value: string): string | null {
     : null;
 }
 
-/** The longest break-glass justification (`git-ns/right/break-glass/0.2`). */
+/** The longest break-glass justification (`git-ns/right/break-glass/0.3`). */
 export const MAX_JUSTIFICATION = 2048;
 
 /** A break-glass justification: REQUIRED, never blank, at most 2048. */
@@ -249,7 +249,7 @@ export function justificationError(value: string): string | null {
 }
 
 /** A reseat's statement: REQUIRED, 1–1024 characters
- *  (`git-ns/namespace/reseat/0.4`). */
+ *  (`git-ns/namespace/reseat/0.5`). */
 export function statementError(value: string): string | null {
   const v = value.trim();
   if (!v) return "Say why the namespace is headless and why this member.";

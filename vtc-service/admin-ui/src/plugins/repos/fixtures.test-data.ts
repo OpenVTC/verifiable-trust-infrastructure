@@ -434,7 +434,7 @@ export function signedReads(o: {
 }
 
 /**
- * `git-ns/view/0.6` answering the administrator's view with `repos`' drift,
+ * `git-ns/view/0.7` answering the administrator's view with `repos`' drift,
  * ahead of [`signedReads`] (pass it in `extra`). A `breakGlass: true` view is
  * answered empty.
  */
@@ -461,7 +461,7 @@ export function driftViewRoute(
   };
 }
 
-/** A `git-ns/view/0.6` `scope: administrator` answer: `docs` has drifted. */
+/** A `git-ns/view/0.7` `scope: administrator` answer: `docs` has drifted. */
 function driftView(namespaces: GitNsNamespaceRow[], waived?: GitNsSelfGrantWaived[]) {
   return {
     ...(waived ? { ext: { "org.openvtc": { selfGrantWaived: waived } } } : {}),
@@ -493,7 +493,7 @@ function driftView(namespaces: GitNsNamespaceRow[], waived?: GitNsSelfGrantWaive
   };
 }
 
-/** A `git-ns/view/0.6` `breakGlass: true` answer holding these items. A
+/** A `git-ns/view/0.7` `breakGlass: true` answer holding these items. A
  *  fixture item marked `ratified` or `pending` gets the mark that says so. */
 function breakGlassView(namespaces: GitNsNamespaceRow[], items: GitNsBreakGlassItem[]) {
   return {

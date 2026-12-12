@@ -1104,7 +1104,7 @@ const ACTIVITY: Record<string, string> = {
 };
 
 /** A bridge job's kind in words, for the job list
- *  (`git-ns/bridge/job/list/0.4`): a `closePullRequest` job names the pull
+ *  (`git-ns/bridge/job/list/0.5`): a `closePullRequest` job names the pull
  *  request it closes. */
 export function jobKindLabel(job: { kind: string; number?: number }): string {
   switch (job.kind) {
@@ -1170,7 +1170,7 @@ export interface GitNsSelfGrantWaived {
   resource: string;
   /** When it was recorded. */
   at: string;
-  /** The task that recorded it (`git-ns/right/grant/0.4`, …). */
+  /** The task that recorded it (`git-ns/right/grant/0.5`, …). */
   task: string;
 }
 
@@ -1207,7 +1207,7 @@ export function waiverFor(
 export type BreakGlassState = "unratified" | "pending" | "ratified";
 
 /**
- * One break-glass record, as the console lists it: a `git-ns/view/0.6`
+ * One break-glass record, as the console lists it: a `git-ns/view/0.7`
  * record carrying `breakGlass`, with the namespace it is in and its state
  * now (`api.ts`, `breakGlassItems`). A console view model, not a wire shape.
  */

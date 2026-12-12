@@ -1861,7 +1861,7 @@
           },
           "occurredAt": {
             "type": "string",
-            "description": "When it happened (`git-ns/activity/list/0.3`; `at` before it)."
+            "description": "When it happened (`git-ns/activity/list/0.4`; `at` before it)."
           },
           "resource": {
             "type": [
@@ -2189,7 +2189,7 @@
         "properties": {
           "concludedAt": {
             "type": "string",
-            "description": "When the check run concluded (`git-ns/repo/list/0.2`; `at` in 0.1)."
+            "description": "When the check run concluded (`git-ns/repo/list/0.3`; `at` in 0.1)."
           },
           "conclusion": {
             "type": "string",
@@ -2602,7 +2602,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/GitNsBreakGlassMark",
-                "description": "Present exactly when the subject gave themselves this right through\n`git-ns/right/break-glass/0.2`. Unratified while `ratifiedBy` is absent."
+                "description": "Present exactly when the subject gave themselves this right through\n`git-ns/right/break-glass/0.3`. Unratified while `ratifiedBy` is absent."
               },
               {
                 "type": "null"
@@ -2699,7 +2699,7 @@
           }
         }
       },
-      "GitNsViewV0_6Bootstrap": {
+      "GitNsViewV0_7Bootstrap": {
         "type": "object",
         "description": "Whether each step that turns commit trust on for a repository is in place, as last reported. A step that this forge's plan does not need reads `true`.",
         "required": [
@@ -2728,7 +2728,7 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6BreakGlass": {
+      "GitNsViewV0_7BreakGlass": {
         "type": "object",
         "description": "How a self-granted right came to be, and whether another administrator has since ratified it. A record whose `breakGlass` has no `ratifiedBy` is **unratified**: it is live and published like any other right, it does not count toward the last-owner or last-admin invariants, and any community administrator or namespace admin of its namespace may revoke it. Ratification (git-ns/right/ratify) sets `ratifiedBy` and `ratifiedAt`; from then on the record is an ordinary grant, and `breakGlass` stays as its history. Never published to the Trust Registry.",
         "required": [
@@ -2738,7 +2738,7 @@
         ],
         "properties": {
           "by": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Did"
+            "$ref": "#/components/schemas/GitNsViewV0_7Did"
           },
           "effectiveAt": {
             "type": "string",
@@ -2758,7 +2758,7 @@
             "description": "When it was ratified. Present exactly when `ratifiedBy` is."
           },
           "ratifiedBy": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Did"
+            "$ref": "#/components/schemas/GitNsViewV0_7Did"
           },
           "recordedAt": {
             "type": "string",
@@ -2768,13 +2768,13 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6Did": {
+      "GitNsViewV0_7Did": {
         "type": "string",
-        "description": "A bare DID in the W3C DID Core syntax (§3.1): `did:`, a method name of lowercase letters and digits, `:`, and a method-specific id of colon-separated segments drawn from `A-Z a-z 0-9 . - _` and percent-encoded octets, the last segment non-empty. A DID URL is not a DID: no path, query or fragment (`/`, `?`, `#`), so a verification-method id such as `did:key:z6Mk…#z6Mk…` is refused. Compared by exact string equality — no case folding or percent-decoding. A consumer MUST still treat the value as data: the pattern keeps shell metacharacters, whitespace and quotes out of the wire form, but it does not make a DID safe to splice into a command or markup.",
-        "maxLength": 2048,
+        "description": "A bare DID in the W3C DID Core syntax (§3.1): `did:`, a method name of lowercase letters and digits, `:`, and a method-specific id of colon-separated segments drawn from `A-Z a-z 0-9 . - _` and percent-encoded octets, the last segment non-empty. A DID URL is not a DID: no path, query or fragment (`/`, `?`, `#`), so a verification-method id such as `did:key:z6Mk…#z6Mk…` is refused. Up to 4,096 characters, which admits the longest `did:key` of any key type the keys family defines (ML-DSA-87, 3,552). Compared by exact string equality — no case folding or percent-decoding. A consumer MUST still treat the value as data: the pattern keeps shell metacharacters, whitespace and quotes out of the wire form, but it does not make a DID safe to splice into a command or markup.",
+        "maxLength": 4096,
         "pattern": "^did:[a-z0-9]+:(?:(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})*:)*(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+$"
       },
-      "GitNsViewV0_6DriftItem": {
+      "GitNsViewV0_7DriftItem": {
         "type": "object",
         "description": "One difference between the forge's observed state and the VTC's projection of a repository.",
         "required": [
@@ -2783,7 +2783,7 @@
         ],
         "properties": {
           "account": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeAccount"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeAccount"
           },
           "expected": {
             "type": "string",
@@ -2796,7 +2796,7 @@
             "maxLength": 256
           },
           "resource": {
-            "$ref": "#/components/schemas/GitNsViewV0_6RepoResource"
+            "$ref": "#/components/schemas/GitNsViewV0_7RepoResource"
           },
           "type": {
             "type": "string",
@@ -2813,13 +2813,13 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6Ext": {
+      "GitNsViewV0_7Ext": {
         "type": "object",
         "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
         "additionalProperties": true,
         "minProperties": 1
       },
-      "GitNsViewV0_6ForgeAccount": {
+      "GitNsViewV0_7ForgeAccount": {
         "type": "object",
         "description": "A person's account on one forge. `id` is authoritative; `login` is for display only, because logins can be renamed and re-registered.",
         "required": [
@@ -2829,10 +2829,10 @@
         ],
         "properties": {
           "forge": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeHost"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeHost"
           },
           "id": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeId"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeId"
           },
           "login": {
             "type": "string",
@@ -2843,20 +2843,20 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6ForgeHost": {
+      "GitNsViewV0_7ForgeHost": {
         "type": "string",
         "description": "The lowercased DNS host of a forge: `github.com`, a GitHub Enterprise Server host, `codeberg.org`, `gitlab.com`, or a self-hosted Forgejo or GitLab instance such as `git.example.org`. No scheme, no port, no path. The host is a segment of every resource, so a right never crosses forges.",
         "maxLength": 253,
         "minLength": 3,
         "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$"
       },
-      "GitNsViewV0_6ForgeId": {
+      "GitNsViewV0_7ForgeId": {
         "type": "string",
         "description": "An identifier the forge itself assigns — a repository id, a user or organisation id — carried as a string so a forge whose ids are not numbers needs no new version. GitHub, Forgejo and GitLab ids are decimal integers written as strings (`\"812736451\"`). Unlike a name, it survives renames and transfers, which is why rights and bindings are keyed by it.",
         "maxLength": 64,
         "minLength": 1
       },
-      "GitNsViewV0_6GitNamespace": {
+      "GitNsViewV0_7GitNamespace": {
         "type": "object",
         "description": "The VTC's binding to one owner on one forge.",
         "required": [
@@ -2868,10 +2868,10 @@
         ],
         "properties": {
           "forge": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeHost"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeHost"
           },
           "id": {
-            "$ref": "#/components/schemas/GitNsViewV0_6NamespaceId"
+            "$ref": "#/components/schemas/GitNsViewV0_7NamespaceId"
           },
           "kind": {
             "type": "string",
@@ -2890,7 +2890,7 @@
             ]
           },
           "owner": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Segment"
+            "$ref": "#/components/schemas/GitNsViewV0_7Segment"
           },
           "state": {
             "type": "string",
@@ -2903,7 +2903,7 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6LinkedAccount": {
+      "GitNsViewV0_7LinkedAccount": {
         "type": "object",
         "description": "A forge account linked to the caller's DID with git-ns/account/link, and when the link completed.",
         "required": [
@@ -2912,7 +2912,7 @@
         ],
         "properties": {
           "account": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeAccount"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeAccount"
           },
           "linkedAt": {
             "type": "string",
@@ -2922,19 +2922,19 @@
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6NamespaceId": {
+      "GitNsViewV0_7NamespaceId": {
         "type": "string",
         "description": "The VTC's opaque identifier for a namespace, assigned when it is bound. Stable for the life of the binding; never reused for another binding.",
         "maxLength": 128,
         "minLength": 1
       },
-      "GitNsViewV0_6RepoResource": {
+      "GitNsViewV0_7RepoResource": {
         "type": "string",
         "description": "A forge-qualified resource naming exactly one repository: `<forge-host>/<owner>/<repo-path>`, lowercase, where the repository path has 1 to 21 segments (see `Resource`).",
         "maxLength": 5885,
         "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+/[a-z0-9_-][a-z0-9._-]{0,254}(?:/[a-z0-9_-][a-z0-9._-]{0,254}){1,21}$"
       },
-      "GitNsViewV0_6RepoSummary": {
+      "GitNsViewV0_7RepoSummary": {
         "type": "object",
         "description": "One repository as the VTC records it.",
         "required": [
@@ -2947,21 +2947,21 @@
         ],
         "properties": {
           "bootstrap": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Bootstrap"
+            "$ref": "#/components/schemas/GitNsViewV0_7Bootstrap"
           },
           "forgeId": {
-            "$ref": "#/components/schemas/GitNsViewV0_6ForgeId"
+            "$ref": "#/components/schemas/GitNsViewV0_7ForgeId"
           },
           "owners": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6Did"
+              "$ref": "#/components/schemas/GitNsViewV0_7Did"
             },
             "description": "The DIDs holding `git.repo.own` on this repository by an explicit grant. Empty only for an `unmanaged` repository, and for an `orphaned` one whose ownership rests with the namespace admins by implication.",
             "uniqueItems": true
           },
           "resource": {
-            "$ref": "#/components/schemas/GitNsViewV0_6RepoResource"
+            "$ref": "#/components/schemas/GitNsViewV0_7RepoResource"
           },
           "state": {
             "type": "string",
@@ -2976,15 +2976,15 @@
             ]
           },
           "sync": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Sync"
+            "$ref": "#/components/schemas/GitNsViewV0_7Sync"
           },
           "visibility": {
-            "$ref": "#/components/schemas/GitNsViewV0_6RepoVisibility"
+            "$ref": "#/components/schemas/GitNsViewV0_7RepoVisibility"
           }
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6RepoVisibility": {
+      "GitNsViewV0_7RepoVisibility": {
         "type": "string",
         "description": "Repository visibility on the forge.",
         "enum": [
@@ -2992,13 +2992,13 @@
           "private"
         ]
       },
-      "GitNsViewV0_6Resource": {
+      "GitNsViewV0_7Resource": {
         "type": "string",
         "description": "A forge-qualified resource, all lowercase: `<forge-host>/<owner>` for a namespace, or `<forge-host>/<owner>/<repo-path>` for one repository — `github.com/acme`, `github.com/acme/widgets`, `codeberg.org/acme`. On a forge with nested groups (GitLab) the repository path holds the subgroups between the top-level owner and the project: `gitlab.com/acme/platform/tools/cli` is one repository of the namespace `gitlab.com/acme`, and a subgroup such as `gitlab.com/acme/platform` is not a resource. A repository path has 1 to 21 segments (GitLab: 20 levels of subgroup and the project); GitHub and Forgejo repository paths are always one. The forge is never implied: `acme/widgets` alone is not a resource. Containment is by whole segment: `github.com/acme` contains `github.com/acme/widgets` and does not contain `github.com/acme-labs/x` or `codeberg.org/acme/widgets`.",
         "maxLength": 5885,
         "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+/[a-z0-9_-][a-z0-9._-]{0,254}(?:/[a-z0-9_-][a-z0-9._-]{0,254}){0,21}$"
       },
-      "GitNsViewV0_6Response": {
+      "GitNsViewV0_7Response": {
         "type": "object",
         "description": "What the caller may see — or, with `scope: administrator`, everything in the namespaces they administer — and the caller's own linked forge accounts.",
         "required": [
@@ -3011,38 +3011,38 @@
           "accounts": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6LinkedAccount"
+              "$ref": "#/components/schemas/GitNsViewV0_7LinkedAccount"
             },
             "description": "The forge accounts linked to the caller's own DID — never another member's — at most one per forge. With `resource`, only the account on that resource's forge. Empty when the caller has linked none."
           },
           "ext": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Ext"
+            "$ref": "#/components/schemas/GitNsViewV0_7Ext"
           },
           "namespaces": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6GitNamespace"
+              "$ref": "#/components/schemas/GitNsViewV0_7GitNamespace"
             },
             "description": "Namespaces bound to this VTC that contain, or are contained by, `resource`. With `scope: administrator`, only those the caller administers. With `breakGlass: true`, only those containing a returned record."
           },
           "repos": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6RepoSummary"
+              "$ref": "#/components/schemas/GitNsViewV0_7RepoSummary"
             },
             "description": "Repositories within `resource`. `unmanaged` repositories are included only for callers holding `git.ns.admin` over them, or with `scope: administrator`. With `breakGlass: true`, only those carrying a returned record."
           },
           "rights": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6RightRecord"
+              "$ref": "#/components/schemas/GitNsViewV0_7RightRecord"
             },
             "description": "Rights within `resource` the caller may see: always the caller's own; every right on a resource the caller owns or administers; every unratified break-glass record in a namespace they administer or on a resource they own. With `scope: administrator`, every recorded right in the namespaces the caller administers. `reason` is omitted except on resources the caller owns or administers. With `breakGlass: true`, only records carrying `breakGlass`."
           }
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6Right": {
+      "GitNsViewV0_7Right": {
         "type": "string",
         "description": "One of the five git rights. Each string is also the TRQP `action` the VTC publishes the right under in its Trust Registry, so it is carried verbatim. `git.ns.admin` and `git.repo.create` apply to a namespace resource; `git.repo.own` and `git.repo.maintain` to a repository resource; `git.commit.sign` to either.",
         "enum": [
@@ -3053,7 +3053,7 @@
           "git.commit.sign"
         ]
       },
-      "GitNsViewV0_6RightRecord": {
+      "GitNsViewV0_7RightRecord": {
         "type": "object",
         "description": "One recorded right. Implied rights (§4.2 of the rights model: `own` implies `maintain` implies `commit.sign` on the same resource; `ns.admin` implies `repo.create` and `own` across its namespace) are not records and never appear as RightRecords. A record carrying `breakGlass` was given by its subject to themselves through git-ns/right/break-glass; it is a real right, published like any other, and is shown with that flag on every surface that shows the record.",
         "required": [
@@ -3065,7 +3065,7 @@
         ],
         "properties": {
           "breakGlass": {
-            "$ref": "#/components/schemas/GitNsViewV0_6BreakGlass"
+            "$ref": "#/components/schemas/GitNsViewV0_7BreakGlass"
           },
           "expiresAt": {
             "type": "string",
@@ -3077,7 +3077,7 @@
             "format": "date-time"
           },
           "grantedBy": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Did"
+            "$ref": "#/components/schemas/GitNsViewV0_7Did"
           },
           "reason": {
             "type": "string",
@@ -3085,25 +3085,25 @@
             "maxLength": 1024
           },
           "resource": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Resource"
+            "$ref": "#/components/schemas/GitNsViewV0_7Resource"
           },
           "right": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Right"
+            "$ref": "#/components/schemas/GitNsViewV0_7Right"
           },
           "subject": {
-            "$ref": "#/components/schemas/GitNsViewV0_6Did"
+            "$ref": "#/components/schemas/GitNsViewV0_7Did"
           }
         },
         "additionalProperties": false
       },
-      "GitNsViewV0_6Segment": {
+      "GitNsViewV0_7Segment": {
         "type": "string",
         "description": "One lowercased owner, group or repository name. Forges compare these case-insensitively, so the wire form is always lowercase and a producer lowercases before sending. A leading `.` is refused, which rules out `.` and `..`. Up to 255 characters, the longest name GitLab allows; GitHub and Forgejo names are shorter.",
         "maxLength": 255,
         "minLength": 1,
         "pattern": "^[a-z0-9_-][a-z0-9._-]*$"
       },
-      "GitNsViewV0_6Sync": {
+      "GitNsViewV0_7Sync": {
         "type": "object",
         "description": "How the forge compares with the VTC's projection for one repository.",
         "required": [
@@ -3119,7 +3119,7 @@
           "drift": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/GitNsViewV0_6DriftItem"
+              "$ref": "#/components/schemas/GitNsViewV0_7DriftItem"
             },
             "description": "Outstanding drift. Empty unless `state` is `drift`."
           },

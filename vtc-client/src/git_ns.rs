@@ -23,12 +23,16 @@
 //! `trust-task-error` document whichever transport carried it.
 //!
 //! **Reads are signed Trust Tasks too**, and go the same way: a member's
-//! `git-ns/view`, and the administrator's reads — `git-ns/view/0.6` with
-//! `scope: administrator` or `breakGlass: true`, `git-ns/namespace/list/0.2`
-//! and `git-ns/repo/list/0.2` — which the VTC answers to a namespace's
+//! `git-ns/view`, and the administrator's reads — `git-ns/view/0.7` with
+//! `scope: administrator` or `breakGlass: true`, `git-ns/namespace/list/0.3`
+//! and `git-ns/repo/list/0.3` — which the VTC answers to a namespace's
 //! administrators only, from the signer's standing, never from a bearer token.
 //!
-//! Every task is sent at its current version, the only one the VTC serves.
+//! Every task is sent at its current version. A task trust-tasks-tf #1544
+//! gave a new version (DIDs of up to 4,096 characters, `git-ns/_shared/0.7`)
+//! falls back to the version before it for a community that answers the
+//! current one `unsupportedType` ([`superseded_by`]); a document signed ahead
+//! with [`VtcClient::git_ns_sign`] is sent at the version it was signed at.
 //!
 //! The payload and response types are the specification's own, generated
 //! into `vti_specs::git_ns` and re-exported here as [`specs`].
@@ -45,36 +49,125 @@ pub use vti_specs::git_ns as specs;
 use specs::account::{
     link::v0_1 as link, link_status::v0_1 as link_status, unlink::v0_1 as unlink,
 };
-use specs::drift::resolve::v0_4 as drift_resolve;
+use specs::drift::resolve::v0_5 as drift_resolve;
 use specs::namespace::{
-    bind::v0_2 as bind, list::v0_2 as namespace_list, reseat::v0_4 as reseat,
+    bind::v0_2 as bind, list::v0_3 as namespace_list, reseat::v0_5 as reseat,
     unbind::v0_1 as unbind,
 };
 
-/// `git-ns/namespace/reseat/0.4`, the only reseat version the VTC serves.
+/// `git-ns/namespace/reseat/0.5`, the only reseat version the VTC serves.
 pub const RESEAT_TYPE_URI: &str = <reseat::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 use specs::repo::{
-    adopt::v0_3 as adopt, archive::v0_3 as archive, create::v0_4 as create,
-    list::v0_2 as repo_list, transfer::v0_3 as transfer,
+    adopt::v0_4 as adopt, archive::v0_4 as archive, create::v0_5 as create,
+    list::v0_3 as repo_list, transfer::v0_4 as transfer,
 };
 use specs::right::{
-    break_glass::v0_2 as break_glass, grant::v0_4 as grant, ratify::v0_2 as ratify,
-    revoke::v0_4 as revoke,
+    break_glass::v0_3 as break_glass, grant::v0_5 as grant, ratify::v0_3 as ratify,
+    revoke::v0_5 as revoke,
 };
 use specs::roles::reproject::v0_2 as reproject;
-use specs::view::v0_6 as view;
+use specs::view::v0_7 as view;
 
-/// `git-ns/view/0.6`'s type URI: a member's view, or with `scope:
+/// `git-ns/view/0.7`'s type URI: a member's view, or with `scope:
 /// administrator` the administrator's.
 pub const GIT_NS_VIEW_TYPE: &str = <view::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// `git-ns/namespace/list/0.2`: the namespaces the signer administers.
+/// `git-ns/namespace/list/0.3`: the namespaces the signer administers.
 pub const GIT_NS_NAMESPACE_LIST_TYPE: &str =
     <namespace_list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// `git-ns/repo/list/0.2`: the repositories in the namespaces the signer
+/// `git-ns/repo/list/0.3`: the repositories in the namespaces the signer
 /// administers.
 pub const GIT_NS_REPO_LIST_TYPE: &str = <repo_list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// The version a current `git-ns/*` Type URI superseded, for a community
+/// that does not serve the current one yet: trust-tasks-tf #1544 gave every
+/// task whose wire carries a DID a version over `git-ns/_shared/0.7`, whose
+/// DIDs admit 4,096 characters (an ML-DSA-65 or -87 `did:key`).
+pub fn superseded_by(type_uri: &str) -> Option<&'static str> {
+    const OLDER: [(&str, &str); 19] = [
+        (
+            "https://trusttasks.org/spec/git-ns/namespace/list/0.3",
+            "https://trusttasks.org/spec/git-ns/namespace/list/0.2",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/repo/list/0.3",
+            "https://trusttasks.org/spec/git-ns/repo/list/0.2",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/account/list/0.3",
+            "https://trusttasks.org/spec/git-ns/account/list/0.2",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/break-glass/0.3",
+            "https://trusttasks.org/spec/git-ns/right/break-glass/0.2",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/ratify/0.3",
+            "https://trusttasks.org/spec/git-ns/right/ratify/0.2",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/repo/adopt/0.4",
+            "https://trusttasks.org/spec/git-ns/repo/adopt/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/repo/transfer/0.4",
+            "https://trusttasks.org/spec/git-ns/repo/transfer/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/repo/archive/0.4",
+            "https://trusttasks.org/spec/git-ns/repo/archive/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/list/0.4",
+            "https://trusttasks.org/spec/git-ns/right/list/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.4",
+            "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/projection/show/0.4",
+            "https://trusttasks.org/spec/git-ns/projection/show/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/activity/list/0.4",
+            "https://trusttasks.org/spec/git-ns/activity/list/0.3",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/grant/0.5",
+            "https://trusttasks.org/spec/git-ns/right/grant/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/right/revoke/0.5",
+            "https://trusttasks.org/spec/git-ns/right/revoke/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/repo/create/0.5",
+            "https://trusttasks.org/spec/git-ns/repo/create/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/drift/resolve/0.5",
+            "https://trusttasks.org/spec/git-ns/drift/resolve/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/namespace/reseat/0.5",
+            "https://trusttasks.org/spec/git-ns/namespace/reseat/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/bridge/job/list/0.5",
+            "https://trusttasks.org/spec/git-ns/bridge/job/list/0.4",
+        ),
+        (
+            "https://trusttasks.org/spec/git-ns/view/0.7",
+            "https://trusttasks.org/spec/git-ns/view/0.6",
+        ),
+    ];
+    OLDER
+        .iter()
+        .find(|(current, _)| *current == type_uri)
+        .map(|(_, older)| *older)
+}
 
 impl VtcClient {
     /// Sign one `git-ns/*` document as `key` and send it; returns the
@@ -88,7 +181,38 @@ impl VtcClient {
     /// [`VtcError::Refused`] over a session, as [`VtcError::Http`]'s body over
     /// HTTPS — so a caller can read its `code`, the specification's
     /// (`git-ns:lastOwner`, `git-ns:escalation`, …), with [`task_error`].
+    ///
+    /// A community that refuses `type_uri` as `unsupportedType` and served the
+    /// version before it ([`superseded_by`]) is asked again at that version,
+    /// and its answer read as `type_uri`'s — every such answer is one the
+    /// current version admits. A request the older version cannot carry (a
+    /// DID longer than 2,048 characters) is then refused by the community as
+    /// `malformedRequest`.
     pub async fn git_ns_task<P: Serialize, R: DeserializeOwned>(
+        &self,
+        type_uri: &str,
+        payload: &P,
+        key: &HolderKey,
+    ) -> Result<R, VtcError> {
+        let err = match self.git_ns_task_at::<P, R>(type_uri, payload, key).await {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        let Some(older) = superseded_by(type_uri) else {
+            return Err(err);
+        };
+        if task_error(&err).is_none_or(|(code, _)| code != "unsupportedType") {
+            return Err(err);
+        }
+        let answer: Value = self.git_ns_task_at(older, payload, key).await?;
+        serde_json::from_value(answer).map_err(|e| VtcError::Http {
+            status: 200,
+            body: format!("{older} response does not fit {type_uri}'s schema: {e}"),
+        })
+    }
+
+    /// [`Self::git_ns_task`] at `type_uri` alone.
+    async fn git_ns_task_at<P: Serialize, R: DeserializeOwned>(
         &self,
         type_uri: &str,
         payload: &P,
@@ -316,7 +440,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/repo/create/0.4`.
+    /// `git-ns/repo/create/0.5`.
     pub async fn git_ns_create_repo(
         &self,
         payload: &create::Payload,
@@ -330,7 +454,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/repo/adopt/0.3` — a nested repository path
+    /// `git-ns/repo/adopt/0.4` — a nested repository path
     /// (`gitlab.com/acme/platform/tools/cli`) included.
     pub async fn git_ns_adopt(
         &self,
@@ -347,7 +471,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/repo/transfer/0.3` — hand `key`'s ownership of `resource` to
+    /// `git-ns/repo/transfer/0.4` — hand `key`'s ownership of `resource` to
     /// `to`.
     pub async fn git_ns_transfer(
         &self,
@@ -364,7 +488,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/repo/archive/0.3`.
+    /// `git-ns/repo/archive/0.4`.
     pub async fn git_ns_archive(
         &self,
         resource: &str,
@@ -379,7 +503,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/right/grant/0.4` — separation of duties: an elevated right
+    /// `git-ns/right/grant/0.5` — separation of duties: an elevated right
     /// (`git.ns.admin`, `git.repo.create`, `git.repo.own`) is refused
     /// `git-ns:selfGrantNotAllowed` when the subject is the signer.
     pub async fn git_ns_grant(
@@ -395,7 +519,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/right/revoke/0.4`.
+    /// `git-ns/right/revoke/0.5`.
     pub async fn git_ns_revoke(
         &self,
         payload: &revoke::Payload,
@@ -409,7 +533,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/right/ratify/0.2` — ratify another member's break-glass.
+    /// `git-ns/right/ratify/0.3` — ratify another member's break-glass.
     pub async fn git_ns_ratify(
         &self,
         payload: &ratify::Payload,
@@ -423,7 +547,7 @@ impl VtcClient {
         .await
     }
 
-    /// `git-ns/view/0.6` — what `key`'s DID may see as a member: the
+    /// `git-ns/view/0.7` — what `key`'s DID may see as a member: the
     /// namespaces and repositories within `resource`, the records it holds or
     /// governs (each with its `breakGlass`), every unratified break-glass
     /// record it administers, and its own linked forge accounts. With
@@ -452,7 +576,7 @@ impl VtcClient {
             .await
     }
 
-    /// `git-ns/namespace/list/0.2` — the namespaces `key`'s DID administers,
+    /// `git-ns/namespace/list/0.3` — the namespaces `key`'s DID administers,
     /// or only `namespace`, with admins, bridge, role map and forge status.
     pub async fn git_ns_namespace_list(
         &self,
@@ -467,7 +591,7 @@ impl VtcClient {
             .await
     }
 
-    /// `git-ns/repo/list/0.2` — the repositories in the namespaces `key`'s DID
+    /// `git-ns/repo/list/0.3` — the repositories in the namespaces `key`'s DID
     /// administers, or in `namespace` only, with owners, right counts,
     /// bootstrap, sync and the bridge's report.
     pub async fn git_ns_repo_list(
@@ -482,7 +606,7 @@ impl VtcClient {
         self.git_ns_task(GIT_NS_REPO_LIST_TYPE, &payload, key).await
     }
 
-    /// `git-ns/drift/resolve/0.4` — adopt or revert one reported drift item.
+    /// `git-ns/drift/resolve/0.5` — adopt or revert one reported drift item.
     /// An adopt names the member who receives the right (`subject`); the VTC
     /// adopts nothing unless the account is still linked to exactly them.
     pub async fn git_ns_drift_resolve(
@@ -494,7 +618,7 @@ impl VtcClient {
             .await
     }
 
-    /// `git-ns/namespace/reseat/0.4` — a community administrator restores an
+    /// `git-ns/namespace/reseat/0.5` — a community administrator restores an
     /// admin to a headless namespace.
     pub async fn git_ns_reseat(
         &self,
@@ -586,24 +710,24 @@ impl VtcClient {
     }
 }
 
-/// The type URI of `git-ns/right/break-glass/0.2`.
+/// The type URI of `git-ns/right/break-glass/0.3`.
 pub const GIT_NS_BREAK_GLASS_TYPE: &str =
     <break_glass::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The type URI of `git-ns/right/grant/0.4`. Signed with
+/// The type URI of `git-ns/right/grant/0.5`. Signed with
 /// [`VtcClient::git_ns_sign`] and sent with [`VtcClient::git_ns_send_signed`]
 /// when the caller must be able to answer an operation-bound step-up and
 /// re-send the identical document — a self-grant under single-administrator
 /// mode, which carries `ext.org.openvtc.selfGrantWaived` in its answer.
 pub const GIT_NS_GRANT_TYPE: &str = <grant::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The type URI of `git-ns/repo/create/0.4` (see [`GIT_NS_GRANT_TYPE`]).
+/// The type URI of `git-ns/repo/create/0.5` (see [`GIT_NS_GRANT_TYPE`]).
 pub const GIT_NS_REPO_CREATE_TYPE: &str = <create::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The type URI of `git-ns/repo/adopt/0.3` (see [`GIT_NS_GRANT_TYPE`]).
+/// The type URI of `git-ns/repo/adopt/0.4` (see [`GIT_NS_GRANT_TYPE`]).
 pub const GIT_NS_REPO_ADOPT_TYPE: &str = <adopt::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
-/// The type URI of `git-ns/drift/resolve/0.4` (see [`GIT_NS_GRANT_TYPE`]).
+/// The type URI of `git-ns/drift/resolve/0.5` (see [`GIT_NS_GRANT_TYPE`]).
 pub const GIT_NS_DRIFT_RESOLVE_TYPE: &str =
     <drift_resolve::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
@@ -669,6 +793,31 @@ pub fn task_error(err: &VtcError) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every current Type URI this client sends names, as the version it
+    /// falls back to, one pinned in `vti-specs`; no older one falls further.
+    #[test]
+    fn superseded_by_names_the_pinned_version_before_each_current_one() {
+        for current in [
+            GIT_NS_VIEW_TYPE,
+            GIT_NS_NAMESPACE_LIST_TYPE,
+            GIT_NS_REPO_LIST_TYPE,
+            RESEAT_TYPE_URI,
+            GIT_NS_GRANT_TYPE,
+            GIT_NS_REPO_CREATE_TYPE,
+            GIT_NS_REPO_ADOPT_TYPE,
+            GIT_NS_DRIFT_RESOLVE_TYPE,
+            GIT_NS_BREAK_GLASS_TYPE,
+        ] {
+            let older = superseded_by(current).unwrap_or_else(|| panic!("{current}"));
+            assert!(vti_specs::schema_index::is_pinned(older), "{older}");
+            assert_eq!(
+                older.rsplit_once('/').unwrap().0,
+                current.rsplit_once('/').unwrap().0
+            );
+            assert_eq!(superseded_by(older), None);
+        }
+    }
 
     fn refusal(code: &str) -> String {
         serde_json::json!({

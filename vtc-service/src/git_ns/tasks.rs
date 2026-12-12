@@ -31,20 +31,20 @@ use vti_specs::git_ns::account::{
 // `git-ns/bridge/event` 0.6 and `git-ns/bridge/result` 0.2 since v0.31.0.
 use trust_tasks_rs::{AsyncDispatcher, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use vti_specs::git_ns::bridge::{event::v0_6 as event, result::v0_2 as result};
-use vti_specs::git_ns::drift::resolve::v0_4 as drift_resolve;
+use vti_specs::git_ns::drift::resolve::v0_5 as drift_resolve;
 use vti_specs::git_ns::namespace::{
-    bind::v0_2 as bind, reseat::v0_4 as reseat, unbind::v0_1 as unbind,
+    bind::v0_2 as bind, reseat::v0_5 as reseat, unbind::v0_1 as unbind,
 };
 use vti_specs::git_ns::repo::{
-    adopt::v0_3 as adopt, archive::v0_3 as archive, create::v0_4 as create,
-    transfer::v0_3 as transfer,
+    adopt::v0_4 as adopt, archive::v0_4 as archive, create::v0_5 as create,
+    transfer::v0_4 as transfer,
 };
 use vti_specs::git_ns::right::{
-    break_glass::v0_2 as break_glass, grant::v0_4 as grant, ratify::v0_2 as ratify,
-    revoke::v0_4 as revoke,
+    break_glass::v0_3 as break_glass, grant::v0_5 as grant, ratify::v0_3 as ratify,
+    revoke::v0_5 as revoke,
 };
 use vti_specs::git_ns::roles::reproject::v0_2 as reproject;
-use vti_specs::git_ns::view::v0_6 as view;
+use vti_specs::git_ns::view::v0_7 as view;
 
 use super::admin_reads::{
     account_list, activity_list, bridge_job_list, namespace_list, projection_show, repo_list,
@@ -129,7 +129,7 @@ pub(crate) fn dispatcher() -> AsyncDispatcher<GitNsCtx, TrustTaskOutcome> {
         .on_async(handle_revoke)
         .on_async(handle_break_glass)
         .on_async(handle_ratify)
-        // `git-ns/view/0.6`: the member's view, or with `scope: administrator`
+        // `git-ns/view/0.7`: the member's view, or with `scope: administrator`
         // the administrator's (`super::admin_reads::read_view`).
         .on_async(handle_view)
         .on_async(handle_namespace_list)
@@ -152,6 +152,27 @@ pub(crate) fn dispatcher() -> AsyncDispatcher<GitNsCtx, TrustTaskOutcome> {
         .on_async(handle_projection_show)
         .on_async(handle_account_list)
         .on_async(handle_activity_list)
+        // The versions trust-tasks-tf #1544 superseded, still answered
+        // ([`superseded`]).
+        .on_async(superseded::handle_create)
+        .on_async(superseded::handle_adopt)
+        .on_async(superseded::handle_transfer)
+        .on_async(superseded::handle_archive)
+        .on_async(superseded::handle_grant)
+        .on_async(superseded::handle_revoke)
+        .on_async(superseded::handle_break_glass)
+        .on_async(superseded::handle_ratify)
+        .on_async(superseded::handle_drift_resolve)
+        .on_async(superseded::handle_reseat)
+        .on_async(superseded::handle_namespace_list)
+        .on_async(superseded::handle_repo_list)
+        .on_async(superseded::handle_right_list)
+        .on_async(superseded::handle_right_issued_by_departed)
+        .on_async(superseded::handle_bridge_job_list)
+        .on_async(superseded::handle_projection_show)
+        .on_async(superseded::handle_account_list)
+        .on_async(superseded::handle_activity_list)
+        .on_async(superseded::handle_view)
 }
 
 /// Render an operation's outcome.
@@ -364,7 +385,7 @@ signed_handler!(
     drift_resolve::Payload,
     super::drift::drift_resolve
 );
-// `git-ns/namespace/reseat/0.4` — the only reseat version served (0.1 and
+// `git-ns/namespace/reseat/0.5`, and 0.4 through [`superseded`] (0.1 and
 // 0.2 queued a namespace-level forge projection that no longer exists).
 signed_handler!(handle_reseat, reseat::Payload, ops::namespace_reseat);
 // The administrator's reads (`super::admin_reads`). Each refuses an unsigned
@@ -439,7 +460,7 @@ macro_rules! event_handler {
 }
 event_handler!(handle_event, event::Payload, super::bridge::handle_event);
 
-/// `git-ns/view/0.6` — any member, what they may see; with `scope:
+/// `git-ns/view/0.7` — any member, what they may see; with `scope:
 /// administrator`, everything in the namespaces they administer
 /// ([`super::admin_reads::read_view`]).
 ///
@@ -474,4 +495,239 @@ pub(crate) async fn handle_link_status(
         Err(e) => Err(e),
     };
     respond(&doc, r)
+}
+
+/// The versions trust-tasks-tf #1544 superseded, still answered.
+///
+/// `git-ns/_shared/0.7` raised `Did` from 2,048 to 4,096 characters, so a DID
+/// that is an ML-DSA-65 or -87 `did:key` (up to 3,552) fits, and every task
+/// whose wire reaches it has a new version. The operations take and answer the
+/// current version only. A request at a superseded version is read as the
+/// current one: each superseded schema is narrower (a longer DID is refused at
+/// the older version by its own generated type before a handler runs), except
+/// the seven new versions that add a bound to an unbounded `cursor` or array
+/// and so do not `extends` — there a request outside the new bound is
+/// `malformedRequest`. The answer is given back at the version asked, and one
+/// that version cannot carry (a DID over 2,048 characters in a listing or a
+/// record) is refused `unsupportedVersion`, naming the version that can —
+/// never an answer its schema does not admit (as `keys/sign-document` 0.4
+/// refuses an ML-DSA-87 signer, #3247).
+///
+/// A step-up bound to one of these operations is bound to the current
+/// version's Type URI and the request's payload read as the current version:
+/// the operation knows one version, so the resend at the older version
+/// redeems the same binding.
+mod superseded {
+    // Every module named here is deprecated (superseded by the version the
+    // operations take). They stay pinned and served for callers that have not
+    // moved yet, so this module, which holds nothing else, allows it.
+    #![allow(deprecated)]
+
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use trust_tasks_rs::TrustTask;
+    use vti_specs::git_ns::account::list::v0_2 as account_list;
+    use vti_specs::git_ns::activity::list::v0_3 as activity_list;
+    use vti_specs::git_ns::bridge::job::list::v0_4 as bridge_job_list;
+    use vti_specs::git_ns::drift::resolve::v0_4 as drift_resolve;
+    use vti_specs::git_ns::namespace::{list::v0_2 as namespace_list, reseat::v0_4 as reseat};
+    use vti_specs::git_ns::projection::show::v0_3 as projection_show;
+    use vti_specs::git_ns::repo::{
+        adopt::v0_3 as adopt, archive::v0_3 as archive, create::v0_4 as create,
+        list::v0_2 as repo_list, transfer::v0_3 as transfer,
+    };
+    use vti_specs::git_ns::right::{
+        break_glass::v0_2 as break_glass, grant::v0_4 as grant,
+        issued_by_departed::v0_3 as right_issued_by_departed, list::v0_3 as right_list,
+        ratify::v0_2 as ratify, revoke::v0_4 as revoke,
+    };
+    use vti_specs::git_ns::view::v0_6 as view;
+
+    use super::{GitNsCtx, OpError, acting_as, reader_as, respond, signer};
+    use crate::trust_tasks::helpers::TrustTaskOutcome;
+
+    /// A superseded version's request, read as the current version's.
+    pub(super) fn forward<O: Serialize, N: DeserializeOwned>(old: &O) -> Result<N, OpError> {
+        let v = serde_json::to_value(old).map_err(|e| OpError::Malformed(e.to_string()))?;
+        serde_json::from_value(v).map_err(|e| {
+            OpError::Malformed(format!(
+                "the request does not fit the current version of this task, which bounds what \
+                 the older one left open: {e}"
+            ))
+        })
+    }
+
+    /// The current version's answer, given back at the version asked — or
+    /// `unsupportedVersion` naming `current`, when the older schema cannot
+    /// carry it.
+    pub(super) fn backward<N: Serialize, O: DeserializeOwned>(
+        new: N,
+        current: &str,
+    ) -> Result<O, OpError> {
+        let v = serde_json::to_value(new)
+            .map_err(|e| OpError::Internal(vti_common::error::AppError::from(e)))?;
+        serde_json::from_value(v).map_err(|e| {
+            OpError::UnsupportedVersion(format!(
+                "the answer names what this version cannot carry, such as a DID longer than \
+                 2,048 characters ({e}); ask {current}, whose DIDs admit 4,096"
+            ))
+        })
+    }
+
+    /// As `super::signed_handler`, for a superseded version `$old` of a task
+    /// whose operation takes the current version `$new`.
+    macro_rules! superseded_handler {
+        ($name:ident, $old:ident, $new:path, $op:path) => {
+            pub(crate) async fn $name(
+                doc: TrustTask<$old::Payload>,
+                ctx: GitNsCtx,
+            ) -> TrustTaskOutcome {
+                use $new as new;
+                let signer = match signer(&doc, &ctx) {
+                    Ok(a) => a,
+                    Err(r) => return r,
+                };
+                let r = async {
+                    let actor = acting_as(&ctx.state, &signer).await?;
+                    let p: new::Payload = forward(&doc.payload)?;
+                    let out = $op(&ctx.state, &actor, p).await?;
+                    backward::<_, $old::Response>(
+                        out,
+                        <new::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+                    )
+                }
+                .await;
+                respond(&doc, r)
+            }
+        };
+    }
+
+    superseded_handler!(
+        handle_create,
+        create,
+        vti_specs::git_ns::repo::create::v0_5,
+        crate::git_ns::ops::repo_create
+    );
+    superseded_handler!(
+        handle_adopt,
+        adopt,
+        vti_specs::git_ns::repo::adopt::v0_4,
+        crate::git_ns::ops::repo_adopt
+    );
+    superseded_handler!(
+        handle_transfer,
+        transfer,
+        vti_specs::git_ns::repo::transfer::v0_4,
+        crate::git_ns::ops::repo_transfer
+    );
+    superseded_handler!(
+        handle_archive,
+        archive,
+        vti_specs::git_ns::repo::archive::v0_4,
+        crate::git_ns::ops::repo_archive
+    );
+    superseded_handler!(
+        handle_grant,
+        grant,
+        vti_specs::git_ns::right::grant::v0_5,
+        crate::git_ns::ops::right_grant
+    );
+    superseded_handler!(
+        handle_revoke,
+        revoke,
+        vti_specs::git_ns::right::revoke::v0_5,
+        crate::git_ns::ops::right_revoke
+    );
+    superseded_handler!(
+        handle_break_glass,
+        break_glass,
+        vti_specs::git_ns::right::break_glass::v0_3,
+        crate::git_ns::break_glass::right_break_glass
+    );
+    superseded_handler!(
+        handle_ratify,
+        ratify,
+        vti_specs::git_ns::right::ratify::v0_3,
+        crate::git_ns::break_glass::right_ratify
+    );
+    superseded_handler!(
+        handle_drift_resolve,
+        drift_resolve,
+        vti_specs::git_ns::drift::resolve::v0_5,
+        crate::git_ns::drift::drift_resolve
+    );
+    superseded_handler!(
+        handle_reseat,
+        reseat,
+        vti_specs::git_ns::namespace::reseat::v0_5,
+        crate::git_ns::ops::namespace_reseat
+    );
+    superseded_handler!(
+        handle_namespace_list,
+        namespace_list,
+        vti_specs::git_ns::namespace::list::v0_3,
+        crate::git_ns::admin_reads::namespace_list
+    );
+    superseded_handler!(
+        handle_repo_list,
+        repo_list,
+        vti_specs::git_ns::repo::list::v0_3,
+        crate::git_ns::admin_reads::repo_list
+    );
+    superseded_handler!(
+        handle_right_list,
+        right_list,
+        vti_specs::git_ns::right::list::v0_4,
+        crate::git_ns::admin_reads::right_list
+    );
+    superseded_handler!(
+        handle_right_issued_by_departed,
+        right_issued_by_departed,
+        vti_specs::git_ns::right::issued_by_departed::v0_4,
+        crate::git_ns::admin_reads::right_issued_by_departed
+    );
+    superseded_handler!(
+        handle_bridge_job_list,
+        bridge_job_list,
+        vti_specs::git_ns::bridge::job::list::v0_5,
+        crate::git_ns::admin_reads::bridge_job_list
+    );
+    superseded_handler!(
+        handle_projection_show,
+        projection_show,
+        vti_specs::git_ns::projection::show::v0_4,
+        crate::git_ns::admin_reads::projection_show
+    );
+    superseded_handler!(
+        handle_account_list,
+        account_list,
+        vti_specs::git_ns::account::list::v0_3,
+        crate::git_ns::admin_reads::account_list
+    );
+    superseded_handler!(
+        handle_activity_list,
+        activity_list,
+        vti_specs::git_ns::activity::list::v0_4,
+        crate::git_ns::admin_reads::activity_list
+    );
+
+    /// `git-ns/view/0.6`, as `super::handle_view` answers 0.7.
+    pub(crate) async fn handle_view(
+        doc: TrustTask<view::Payload>,
+        ctx: GitNsCtx,
+    ) -> TrustTaskOutcome {
+        use vti_specs::git_ns::view::v0_7 as new;
+        let who = match signer(&doc, &ctx) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let r = async {
+            let (who, delegated) = reader_as(&ctx.state, &who, &doc).await?;
+            let p: new::Payload = forward(&doc.payload)?;
+            let out = crate::git_ns::admin_reads::read_view(&ctx.state, &who, delegated, p).await?;
+            backward::<_, view::Response>(out, <new::Payload as trust_tasks_rs::Payload>::TYPE_URI)
+        }
+        .await;
+        respond(&doc, r)
+    }
 }

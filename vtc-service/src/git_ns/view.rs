@@ -1,4 +1,4 @@
-//! `git-ns/view/0.6` — what a member may see, and the administrator's
+//! `git-ns/view/0.7` — what a member may see, and the administrator's
 //! complete view the admin console reads.
 //!
 //! The member's view is the specification's (*Request*):
@@ -203,7 +203,7 @@ pub fn linked_accounts_of(
     out
 }
 
-/// `git-ns/view/0.6`'s answer under `scope: member`, as JSON.
+/// `git-ns/view/0.7`'s answer under `scope: member`, as JSON.
 pub fn member(
     snap: &Snapshot,
     did: &str,
@@ -225,7 +225,7 @@ pub fn member(
     v
 }
 
-/// `git-ns/view/0.6` under `scope: administrator`, as JSON: every namespace in
+/// `git-ns/view/0.7` under `scope: administrator`, as JSON: every namespace in
 /// `within` (every one, and every repository whose namespace is no longer
 /// bound, when it is `None` — a community administrator), with every
 /// repository and every live or unratified break-glass record in them,
@@ -250,7 +250,7 @@ pub fn administrator(
     v
 }
 
-/// `git-ns/view/0.6`'s `breakGlass: true`: keep only the records carrying
+/// `git-ns/view/0.7`'s `breakGlass: true`: keep only the records carrying
 /// `breakGlass`, and the namespaces and repositories that contain one.
 /// `accounts` is left as it is. It narrows and never widens: it can only drop
 /// what the answer already held.
