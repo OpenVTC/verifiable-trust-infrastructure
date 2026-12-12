@@ -63,6 +63,9 @@ pub struct StubWebvhHost {
     /// The `versionId` of the last log published to each slot, so `did/info`
     /// answers what the host serves.
     heads: StubHeads,
+    /// The log each slot serves at its `didUrl` (`/logs/<slot>/did.jsonl`),
+    /// as resolvers would read it.
+    logs: StubHeads,
     /// When set, replies are signed by a key that is not the host's, while
     /// still naming the host's verification method — a forged answer.
     forge_replies: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -125,39 +128,10 @@ impl StubWebvhHost {
         let lose_replies = Arc::new(AtomicUsize::new(0));
         let deletes = Arc::new(AtomicUsize::new(0));
         let heads = StubHeads::default();
-        let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let logs = StubHeads::default();
 
-        let router = axum::Router::new().route(
-            "/api/trust-tasks",
-            post({
-                let fail_puts = fail_puts.clone();
-                let lose_replies = lose_replies.clone();
-                let deletes = deletes.clone();
-                let heads = heads.clone();
-                let forge_replies = forge_replies.clone();
-                move |axum::Json(doc): axum::Json<serde_json::Value>| {
-                    let fail_puts = fail_puts.clone();
-                    let lose_replies = lose_replies.clone();
-                    let deletes = deletes.clone();
-                    let heads = heads.clone();
-                    let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
-                    async move {
-                        axum::Json(
-                            stub_host_answer(
-                                &doc,
-                                &fail_puts,
-                                &lose_replies,
-                                &deletes,
-                                &heads,
-                                forge,
-                            )
-                            .await,
-                        )
-                    }
-                }
-            }),
-        );
-
+        // Bound first, so `did/info` can name the URL this host serves its
+        // logs at.
         // The VTA reaches this loopback host over plain http, which its
         // outbound REST send allows only with private endpoints enabled for
         // the process (`VTA_ALLOW_PRIVATE_ENDPOINTS`).
@@ -167,6 +141,60 @@ impl StubWebvhHost {
             .expect("bind stub webvh host port");
         let addr = listener.local_addr().expect("stub host local addr");
         let base_url = format!("http://{addr}");
+        let forge_replies = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let router = axum::Router::new()
+            .route(
+                "/api/trust-tasks",
+                post({
+                    let fail_puts = fail_puts.clone();
+                    let lose_replies = lose_replies.clone();
+                    let deletes = deletes.clone();
+                    let heads = heads.clone();
+                    let logs = logs.clone();
+                    let base_url = base_url.clone();
+                    let forge_replies = forge_replies.clone();
+                    move |axum::Json(doc): axum::Json<serde_json::Value>| {
+                        let fail_puts = fail_puts.clone();
+                        let lose_replies = lose_replies.clone();
+                        let deletes = deletes.clone();
+                        let heads = heads.clone();
+                        let logs = logs.clone();
+                        let base_url = base_url.clone();
+                        let forge = forge_replies.load(std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            axum::Json(
+                                stub_host_answer(
+                                    &doc,
+                                    &fail_puts,
+                                    &lose_replies,
+                                    &deletes,
+                                    &heads,
+                                    &logs,
+                                    &base_url,
+                                    forge,
+                                )
+                                .await,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/logs/{slot}/did.jsonl",
+                axum::routing::get({
+                    let logs = logs.clone();
+                    move |axum::extract::Path(slot): axum::extract::Path<String>| {
+                        let log = logs.lock().unwrap().get(&slot).cloned();
+                        async move {
+                            match log {
+                                Some(log) => (axum::http::StatusCode::OK, log),
+                                None => (axum::http::StatusCode::NOT_FOUND, String::new()),
+                            }
+                        }
+                    }
+                }),
+            );
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -183,6 +211,7 @@ impl StubWebvhHost {
             lose_replies,
             deletes,
             heads,
+            logs,
             forge_replies,
             shutdown: Some(tx),
             handle: Some(handle),
@@ -221,6 +250,27 @@ impl StubWebvhHost {
             .lock()
             .unwrap()
             .insert(slot.to_string(), version_id.to_string());
+    }
+
+    /// Serve `log` for `slot` from now on, head and log alike, as though a
+    /// publish of it had landed late.
+    pub fn serve_log_late(&self, slot: &str, log: &str) {
+        if let Some(version) = last_version_id(log) {
+            self.heads.lock().unwrap().insert(slot.to_string(), version);
+        }
+        self.logs
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), log.to_string());
+    }
+
+    /// Serve `log` at `slot`'s URL without changing what `did/info` names as
+    /// its head: a host whose word and log disagree.
+    pub fn serve_log(&self, slot: &str, log: &str) {
+        self.logs
+            .lock()
+            .unwrap()
+            .insert(slot.to_string(), log.to_string());
     }
 
     /// How many `did/delete` requests the host has accepted.
@@ -269,6 +319,8 @@ async fn stub_host_answer(
     lose_replies: &std::sync::atomic::AtomicUsize,
     deletes: &std::sync::atomic::AtomicUsize,
     heads: &StubHeads,
+    logs: &StubHeads,
+    base_url: &str,
     forge: bool,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
@@ -409,6 +461,11 @@ async fn stub_host_answer(
                 payload["didData"].as_str().and_then(last_version_id),
             ) {
                 heads.lock().unwrap().insert(path.to_string(), version);
+                if let Some(log) = payload["didData"].as_str() {
+                    logs.lock()
+                        .unwrap()
+                        .insert(path.to_string(), log.to_string());
+                }
             }
             #[allow(deprecated)] // as above
             let lose_reply = lose_replies
@@ -426,6 +483,8 @@ async fn stub_host_answer(
         "did/info/0.1" => {
             let mnemonic = payload["mnemonic"].as_str().unwrap_or("stub-mnemonic");
             let mut answer = json!({ "record": record(mnemonic) });
+            // Where this host serves the slot's log, so a reader can check it.
+            answer["record"]["didUrl"] = json!(format!("{base_url}/logs/{mnemonic}/did.jsonl"));
             if let Some(version) = heads.lock().unwrap().get(mnemonic) {
                 answer["logSummary"] = json!({ "latestVersionId": version });
             }

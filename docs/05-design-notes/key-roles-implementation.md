@@ -566,13 +566,30 @@ plan carries and is the only entry either will publish.
   holding an entry this build cannot read is not "nothing signed": the entry
   may still land. So it is kept with its keys, and an alert is raised;
   `prepared: None` alone counts as nothing signed.
-- **"Destroyed" pending keys stay derivable.** The `did.keys.discard` row
-  records each pending key's `context/path@seed`, deliberately, so that a
-  quarantined successor can be recovered. Destroying a superseded pending key
-  therefore drops its handle from the plan, but anyone holding the seed and
-  the audit log can derive it again. This is acceptable for pending keys that
-  were never published or activated. Do not rely on it where key destruction
-  is a requirement (compare VTI-KEY-125).
+- **A host's word for its head is not enough (#3239 review).** Adopting a
+  quarantined entry, or completing a claimed one because the host names it as
+  its head, can end in another plan's keys being destroyed. So before either,
+  the reconciler reads the log the host serves at its record's `didUrl`, where
+  resolvers read it (`WebvhHostClient::served_log`). The URL is vetted as a
+  peer endpoint and read through the hardened foreign-fetch client, capped at
+  4 MiB. The reconciler acts only if that log is exactly the local log with
+  the entry on top. A host that names an entry it does not serve gets nothing
+  adopted or completed, and nothing is destroyed.
+- **Audit.** A superseded plan's `did.keys.reconcile` row records
+  `base=`, `entry=` and `head=`, whether it was quarantined or claimed. The
+  `security_alert` is raised after its keys are destroyed. An unreadable
+  quarantined entry is alerted and audited (`outcome=kept
+  reason=unreadableEntry`) once, then at most every `REALERT_SECS`.
+- **Which destroyed pending keys stay derivable.** A *discarded* plan's
+  `did.keys.discard` row records each pending key's `context/path@seed`. This
+  is deliberate, so that a quarantined successor can be recovered. Once such a
+  plan is superseded, its keys are "destroyed" only in that their handles are
+  dropped from the plan: anyone holding the seed and the audit log can derive
+  them again. A *claimed* plan superseded directly (`supersede_claimed`) was
+  never discarded, so no row records its paths, and `did.keys.pendingDestroyed`
+  records only public keys. Either way the keys were never published or
+  activated, which is why this is acceptable. Do not rely on this kind of
+  destruction where key destruction is a requirement (compare VTI-KEY-125).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

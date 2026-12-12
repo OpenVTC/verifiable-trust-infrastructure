@@ -1170,9 +1170,20 @@ async fn a_discard_quarantines_until_the_identity_moves_on_vti_key_182() {
     payload["expectedVersionId"] = json!(at);
     h.update(UPDATE, payload).await;
     skew.advance(60);
-    assert_eq!(
-        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
-        vec![(preview_id.clone(), reconcile::Reconciled::Superseded)]
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert!(
+        matches!(
+            done.as_slice(),
+            [(id, reconcile::Reconciled::Superseded { base, head, .. })]
+                if *id == preview_id && *base == at && *head != at
+        ),
+        "{done:?}"
+    );
+    assert!(
+        h.audit_text()
+            .await
+            .contains(&format!("outcome=superseded base={at} entry=")),
+        "the base, entry and head are audited"
     );
     assert!(h.plans().quarantined().await.unwrap().is_empty());
     assert!(
@@ -1219,9 +1230,9 @@ async fn a_discarded_entry_that_lands_late_is_adopted_r1_1() {
     .await
     .unwrap();
 
-    // The publish lands after all.
+    // The publish lands after all: the host serves the log with the entry.
     h.host()
-        .serve_version_late(&record.mnemonic, &entry_version);
+        .serve_log_late(&record.mnemonic, &landed_log(&h, &did, &entry).await);
     skew.advance(60);
     assert_eq!(
         reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
@@ -1323,10 +1334,9 @@ async fn a_change_built_beside_an_adopted_entry_is_superseded_3237() {
     let (did, at) = h.create().await;
     let record = h.head(&did).await.record;
     let (_, q) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
-    let q_version = h.plans().get(&q).await.unwrap().unwrap().prepared.unwrap()["versionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let q_entry = h.plans().get(&q).await.unwrap().unwrap().prepared.unwrap();
+    let q_version = q_entry["versionId"].as_str().unwrap().to_string();
+    let q_log = landed_log(&h, &did, &q_entry).await;
     let skew = Skew::default();
     spend_attempts(&h, &q, &at, &skew).await;
     let config = h.state.config.read().await.clone();
@@ -1360,7 +1370,7 @@ async fn a_change_built_beside_an_adopted_entry_is_superseded_3237() {
         .clone();
 
     // Q lands late, and is adopted.
-    h.host().serve_version_late(&record.mnemonic, &q_version);
+    h.host().serve_log_late(&record.mnemonic, &q_log);
     let mut outcomes = Vec::new();
     for _ in 0..3 {
         skew.advance(600);
@@ -1376,7 +1386,8 @@ async fn a_change_built_beside_an_adopted_entry_is_superseded_3237() {
         "{outcomes:?}"
     );
     assert!(
-        outcomes.contains(&(b.clone(), reconcile::Reconciled::Superseded)),
+        outcomes.iter().any(|(id, o)| *id == b
+            && matches!(o, reconcile::Reconciled::Superseded { head, .. } if *head == q_version)),
         "{outcomes:?}"
     );
     assert_eq!(h.head(&did).await.version_id, q_version);
@@ -1468,4 +1479,154 @@ async fn an_unreadable_quarantined_entry_keeps_its_keys_3237() {
             .contains(&format!("publicKeyMultibase={successor}")),
         "the successor is kept"
     );
+}
+
+/// The identity's local log with `entry` (a plan's held entry) on top: what
+/// its host serves once that entry has landed.
+async fn landed_log(h: &H, did: &str, entry: &Value) -> String {
+    let log = h.head(did).await.log;
+    format!(
+        "{}\n{}\n",
+        log.trim_end(),
+        entry["logEntry"].as_str().unwrap()
+    )
+}
+
+/// #3239 review: a host's bare word for its head is not taken. One that names
+/// a discarded entry Q as its head while it serves another change's entry B
+/// gets nothing adopted, and nothing is destroyed: Q stays quarantined with
+/// its keys, and B stays claimed with its own.
+#[tokio::test]
+async fn a_host_naming_an_entry_it_does_not_serve_is_not_believed() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (_, q) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let q_plan = h.plans().get(&q).await.unwrap().unwrap();
+    let q_version = q_plan.prepared.as_ref().unwrap()["versionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let q_successor = q_plan
+        .pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone();
+    let skew = Skew::default();
+    spend_attempts(&h, &q, &at, &skew).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(200);
+    reconcile::discard(
+        &stores(&h),
+        &q,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Change B on the same base; the host takes it but says it failed.
+    let (_, b) = stalled_with_entry(&h, &did, 1).await;
+    let b_plan = h.plans().get(&b).await.unwrap().unwrap();
+    let b_successor = b_plan
+        .pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone();
+    let b_log = landed_log(&h, &did, b_plan.prepared.as_ref().unwrap()).await;
+    h.host().serve_log(&record.mnemonic, &b_log);
+    // And names Q as its head.
+    h.host().serve_version_late(&record.mnemonic, &q_version);
+
+    let mut outcomes = Vec::new();
+    for _ in 0..3 {
+        skew.advance(600);
+        outcomes.extend(reconcile::reconcile_stalled(&deps, &clock).await.unwrap());
+    }
+    assert!(
+        outcomes.iter().all(|(_, o)| !matches!(
+            o,
+            reconcile::Reconciled::Adopted { .. } | reconcile::Reconciled::Superseded { .. }
+        )),
+        "{outcomes:?}"
+    );
+    assert_eq!(h.head(&did).await.version_id, at, "nothing was committed");
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1, "Q is kept");
+    assert!(h.plans().get(&b).await.unwrap().is_some(), "B is kept");
+    let audit = h.audit_text().await;
+    for key in [&q_successor, &b_successor] {
+        assert!(
+            !audit.contains(&format!("publicKeyMultibase={key}")),
+            "no key was destroyed"
+        );
+    }
+}
+
+/// #3239 review: an unreadable quarantined entry is alerted and audited once,
+/// then at most every `REALERT_SECS`, not on every pass.
+#[tokio::test]
+async fn an_unreadable_quarantined_entry_is_audited_once_per_realert() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let (_, preview_id) = stalled_with_entry(&h, &did, reconcile::REPUBLISH_ATTEMPTS).await;
+    let skew = Skew::default();
+    spend_attempts(&h, &preview_id, &at, &skew).await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(200);
+    reconcile::discard(
+        &stores(&h),
+        &preview_id,
+        "operator",
+        "host refuses",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+    let key = format!("quarantine:{preview_id}");
+    let raw = h
+        .state
+        .dids_plans_ks
+        .get_raw(key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut plan: Value = serde_json::from_slice(&raw).unwrap();
+    plan["prepared"] = json!({ "unreadable": true });
+    h.state
+        .dids_plans_ks
+        .insert_raw(key, serde_json::to_vec(&plan).unwrap())
+        .await
+        .unwrap();
+
+    let rows = || async {
+        h.audit_text()
+            .await
+            .matches(&format!(
+                "previewId={preview_id} outcome=kept reason=unreadableEntry"
+            ))
+            .count()
+    };
+    for _ in 0..3 {
+        skew.advance(60);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    assert_eq!(rows().await, 1, "audited once");
+    skew.advance(reconcile::REALERT_SECS);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert_eq!(rows().await, 2, "and again after REALERT_SECS");
 }
