@@ -1954,6 +1954,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_KEYS_LIST_0_5,
+            checked!(
+                specs::keys::list::v0_5::Payload,
+                specs::keys::list::v0_5::Response,
+                to_v(ListKeysBody {
+                    owner: Some(OWNER_DID.into()),
+                    cursor: None,
+                    limit: Some(50),
+                    status: Some(KeyStatus::Active),
+                    context_id: Some("app".into()),
+                }),
+                to_v(ListKeysResultBody {
+                    keys: vec![
+                        owned_key_record(),
+                        KeyRecord {
+                            key_type: KeyType::MlKem1024,
+                            ..owned_key_record()
+                        },
+                    ],
+                    next_cursor: None,
+                })
+            ),
+        ),
+        (
             uris::TASK_KEYS_CREATE_0_3,
             checked!(
                 specs::keys::create::v0_3::Payload,
@@ -1977,10 +2001,53 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_KEYS_CREATE_0_4,
+            checked!(
+                specs::keys::create::v0_4::Payload,
+                specs::keys::create::v0_4::Response,
+                to_v(CreateKeyBody {
+                    key_id: Some("messaging-mlkem1024".into()),
+                    internal: None,
+                    key_type: KeyType::MlKem1024,
+                    derivation_path: None,
+                    mnemonic: None,
+                    label: Some("attestation key".into()),
+                    context_id: Some("app".into()),
+                }),
+                to_v(CreateKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlKem1024,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
             uris::TASK_KEYS_IMPORT_0_4,
             checked!(
                 specs::keys::import::v0_4::Payload,
                 specs::keys::import::v0_4::Response,
+                serde_json::json!({
+                    "keyType": "mldsa87",
+                    "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
+                    "label": "imported-attestation-key",
+                    "contextId": "app"
+                }),
+                to_v(vta_sdk::protocols::key_management::import::ImportKeyResponseBody {
+                    key: CreateKeyResultBody {
+                        owner: Some(OWNER_DID.into()),
+                        key_type: KeyType::MlDsa87,
+                        ..key_result()
+                    }
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_IMPORT_0_5,
+            checked!(
+                specs::keys::import::v0_5::Payload,
+                specs::keys::import::v0_5::Response,
                 serde_json::json!({
                     "keyType": "mldsa87",
                     "privateKeySealed": "-----BEGIN VTA SEALED BUNDLE-----",
@@ -2014,6 +2081,23 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_KEYS_SHOW_0_4,
+            checked!(
+                specs::keys::show::v0_4::Payload,
+                specs::keys::show::v0_4::Response,
+                to_v(GetKeyBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeyResponseBody {
+                    key: Some(KeyRecord {
+                        key_type: KeyType::MlKem1024,
+                        ..owned_key_record()
+                    }),
+                })
+            ),
+        ),
+        (
             uris::TASK_KEYS_EXPORT_SECRET_0_3,
             checked!(
                 specs::keys::export_secret::v0_3::Payload,
@@ -2025,6 +2109,23 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(GetKeySecretResultBody {
                     key_id: "attestation-mldsa87".into(),
                     key_type: vta_sdk::keys::KeyType::MlDsa87,
+                    public_key_multibase: "zPub".into(),
+                    private_key_multibase: "zPriv".into(),
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_EXPORT_SECRET_0_4,
+            checked!(
+                specs::keys::export_secret::v0_4::Payload,
+                specs::keys::export_secret::v0_4::Response,
+                to_v(GetKeySecretBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                }),
+                to_v(GetKeySecretResultBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_type: vta_sdk::keys::KeyType::MlKem1024,
                     public_key_multibase: "zPub".into(),
                     private_key_multibase: "zPriv".into(),
                 })
@@ -2044,6 +2145,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     key: KeyRecord {
                         exportable: Some(false),
                         key_type: KeyType::MlDsa87,
+                        ..owned_key_record()
+                    },
+                })
+            ),
+        ),
+        (
+            uris::TASK_KEYS_SET_EXPORTABILITY_0_4,
+            checked!(
+                specs::keys::set_exportability::v0_4::Payload,
+                specs::keys::set_exportability::v0_4::Response,
+                to_v(SetKeyExportabilityBody {
+                    key_id: "messaging-mlkem1024".into(),
+                    key_owner: Some(OWNER_DID.into()),
+                    exportable: false,
+                }),
+                to_v(SetKeyExportabilityResultBody {
+                    key: KeyRecord {
+                        exportable: Some(false),
+                        key_type: KeyType::MlKem1024,
                         ..owned_key_record()
                     },
                 })
@@ -7275,6 +7395,70 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 ),
             ),
         ]);
+
+        // ── 3.4: `vta/_shared/0.12`, whose template algorithms list `mlkem1024` ──
+        fn record_v3_pq_kem() -> DidTemplateRecord {
+            let mut record = record_v3_pq();
+            record.template.name = "vtc-pq-kem-key-roles".into();
+            let layouts = record.template.key_roles.as_mut().unwrap();
+            layouts[2] = serde_json::from_value(
+                json!({ "role": "messaging", "algorithms": ["x25519", "mlkem1024"] }),
+            )
+            .unwrap();
+            record
+        }
+        t.extend([
+            (
+                uris::TASK_DID_TEMPLATES_LIST_3_4,
+                checked!(
+                    specs::vta::did_templates::list::v3_4::Payload,
+                    specs::vta::did_templates::list::v3_4::Response,
+                    to_v(tpl::list::ListDidTemplatesBody {
+                        context_id: Some(CTX.into()),
+                    }),
+                    to_v(tpl::list::ListDidTemplatesResultBody {
+                        templates: vec![record_v2(), record_v3(), record_v3_pq_kem()],
+                    })
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_CREATE_3_4,
+                checked!(
+                    specs::vta::did_templates::create::v3_4::Payload,
+                    specs::vta::did_templates::create::v3_4::Response,
+                    to_v(tpl::create::CreateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        template: record_v3_pq_kem().template,
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_GET_3_4,
+                checked!(
+                    specs::vta::did_templates::get::v3_4::Payload,
+                    specs::vta::did_templates::get::v3_4::Response,
+                    to_v(tpl::get::GetDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-kem-key-roles".into(),
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+            (
+                uris::TASK_DID_TEMPLATES_UPDATE_3_4,
+                checked!(
+                    specs::vta::did_templates::update::v3_4::Payload,
+                    specs::vta::did_templates::update::v3_4::Response,
+                    to_v(tpl::update::UpdateDidTemplateBody {
+                        context_id: Some(CTX.into()),
+                        name: "vtc-pq-kem-key-roles".into(),
+                        template: record_v3_pq_kem().template,
+                    }),
+                    to_v(record_v3_pq_kem())
+                ),
+            ),
+        ]);
     }
 
     // ─── vta/dids/create/1.2: a key-role identity (key-roles step 7) ─
@@ -7357,7 +7541,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ));
         // 1.3 (`vta/dids/_shared/0.3`, CONVENTIONS §2.2): the attestation key
-        // may be ML-DSA-87.
+        // may be ML-DSA-87; 1.4 (`_shared/0.4`): messaging may add ML-KEM-1024.
         t.push((
             uris::TASK_VTA_DIDS_CREATE_1_3,
             checked!(
@@ -7419,6 +7603,76 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ));
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_4,
+            checked!(
+                specs::vta::dids::create::v1_4::Payload,
+                specs::vta::dids::create::v1_4::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vtc-pq-kem-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [
+                        {
+                            "role": "attestation",
+                            "keyType": "mldsa87",
+                            "state": "active",
+                            "publicKeyMultibase": "z6MkAttestation",
+                            "verificationMethod": format!("{DID}#z6MkAttestation"),
+                            "relationships": ["assertionMethod"],
+                            "custody": custody(true, &format!("{DID}#z6MkAttestation")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "x25519",
+                            "state": "active",
+                            "publicKeyMultibase": "z6LSMessaging",
+                            "verificationMethod": format!("{DID}#z6LSMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z6LSMessaging")),
+                        },
+                        {
+                            "role": "messaging",
+                            "keyType": "mlkem1024",
+                            "state": "active",
+                            "publicKeyMultibase": "z2FkMessaging",
+                            "verificationMethod": format!("{DID}#z2FkMessaging"),
+                            "relationships": ["keyAgreement"],
+                            "custody": custody(false, &format!("{DID}#z2FkMessaging")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "active",
+                            "updateKeyClass": "routine",
+                            "publicKeyMultibase": "z6MkUpdate",
+                            "custody": custody(true, &format!("{DID}#z6MkUpdate")),
+                        },
+                        {
+                            "role": "update",
+                            "keyType": "ed25519",
+                            "state": "committed",
+                            "updateKeyClass": "routine",
+                            "commitment": "QmSuccessorHash",
+                            "custody": custody(true, &format!("{DID}#z6MkSuccessor")),
+                        },
+                    ],
+                })
+            ),
+        ));
     }
 
     // ─── vta/dids/keys/list/1.1: a key-role identity's keys (step 8) ─
@@ -7445,6 +7699,66 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::list::v1_1::Payload,
                 specs::vta::dids::keys::list::v1_1::Response,
+                json!({ "did": DID, "roles": ["attestation", "update"], "includeHistory": true }),
+                json!({
+                    "did": DID,
+                    "method": "webvh",
+                    "versionId": "1-QmEntry",
+                    "projection": "custody",
+                    "assuranceLevel": 2,
+                    "roles": [
+                        {
+                            "role": "attestation",
+                            "relationships": ["assertionMethod"],
+                            "keys": [{
+                                "verificationMethod": format!("{DID}#z6MkAttestation"),
+                                "role": "attestation",
+                                "relationships": ["assertionMethod"],
+                                "keyType": "mldsa87",
+                                "publicKeyMultibase": "z6MkAttestation",
+                                "state": "active",
+                                "publishedInVersionId": "1-QmEntry",
+                                "label": "attestation",
+                                "custody": custody(&format!("{DID}#z6MkAttestation"), true),
+                            }],
+                        },
+                        {
+                            "role": "update",
+                            "relationships": [],
+                            "recoveryCommitted": false,
+                            "keys": [
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "publicKeyMultibase": "z6MkUpdate",
+                                    "state": "active",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkUpdate"), true),
+                                },
+                                {
+                                    "role": "update",
+                                    "relationships": [],
+                                    "keyType": "ed25519",
+                                    "commitment": "QmSuccessorHash",
+                                    "state": "committed",
+                                    "publishedInVersionId": "1-QmEntry",
+                                    "updateKeyClass": "routine",
+                                    "custody": custody(&format!("{DID}#z6MkSuccessor"), true),
+                                },
+                            ],
+                        },
+                    ],
+                    "rotations": [],
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_LIST_1_2,
+            checked!(
+                specs::vta::dids::keys::list::v1_2::Payload,
+                specs::vta::dids::keys::list::v1_2::Response,
                 json!({ "did": DID, "roles": ["attestation", "update"], "includeHistory": true }),
                 json!({
                     "did": DID,
@@ -7575,6 +7889,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::update::v1_2::Payload,
                 specs::vta::dids::update::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPDATE_1_3,
+            checked!(
+                specs::vta::dids::update::v1_3::Payload,
+                specs::vta::dids::update::v1_3::Response,
                 request,
                 applied
             ),
@@ -7698,6 +8021,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::add::v1_3::Payload,
                 specs::vta::dids::keys::add::v1_3::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_4,
+            checked!(
+                specs::vta::dids::keys::add::v1_4::Payload,
+                specs::vta::dids::keys::add::v1_4::Response,
                 request,
                 applied
             ),
@@ -7807,6 +8139,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::rotate::v1_2::Payload,
                 specs::vta::dids::keys::rotate::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            checked!(
+                specs::vta::dids::keys::rotate::v1_3::Payload,
+                specs::vta::dids::keys::rotate::v1_3::Response,
                 request,
                 applied
             ),
@@ -8176,6 +8517,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::upgrade::v1_2::Payload,
                 specs::vta::dids::upgrade::v1_2::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_3,
+            checked!(
+                specs::vta::dids::upgrade::v1_3::Payload,
+                specs::vta::dids::upgrade::v1_3::Response,
                 request,
                 applied
             ),

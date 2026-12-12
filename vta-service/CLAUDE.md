@@ -686,6 +686,16 @@ When adding a flow, add it here and a line to the root index.
   sign with it (`keyTypeUnsupported`) — never answer with what its response
   schema cannot carry. `vta/dids/create/1.2` and `vta/did-templates/*` before
   3.3 hold the same line for `mldsa87` in a layout.
+- **ML-KEM-1024 and `keys/_shared/0.4`**: the same line one step on. Only
+  `keys/list/0.5`, `create/0.4`, `import/0.5`, `show/0.4`,
+  `set-exportability/0.4`, `export-secret/0.4`; `vta/dids/` `create/1.4`,
+  `keys/list/1.2`, `keys/add/1.4`, `update/1.3`, `keys/rotate/1.3`,
+  `upgrade/1.3`; and `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
+  only agrees keys: the `messaging` role and a second (non-`ka`) template
+  key-agreement slot admit it, it never signs, and it is derived from the full
+  64-byte seed under `ml-kem-1024-key-derivation`
+  (`vta_keys::derive_ml_kem_1024_slot_key`). A DID advertises it to senders
+  with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`).
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.

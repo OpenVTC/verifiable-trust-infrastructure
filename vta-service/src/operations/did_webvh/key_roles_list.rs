@@ -46,7 +46,7 @@ use vta_key_roles::registry::registration_by_name;
 use vta_key_roles::role_keys::{ExportPolicy, PendingKey, RoleBinding};
 use vta_sdk::key_assurance::establish_levels;
 use vta_sdk::keys::{KeyOrigin, KeyRecord};
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use crate::acl::Role;
 use crate::auth::AuthClaims;

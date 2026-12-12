@@ -468,25 +468,31 @@ digest = "sha256:b9e9204a4dfa12570f614d75d75f8d24bbbca7c9f85e206dbedabe945cfdcc0
 slug = "vta/did-templates/create"
 version = "3.0"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/create/3.0"
-digest = "sha256:79e38d28622fb74222834692c22f39e1d89e8476a8d69b3901fb77eb31cc43b7"
+digest = "sha256:17dee2c5e5aeb68b6bdaf3ed7574f26ae35c61a2a04fdfe73df439c6f0a17e65"
 
 [[task]]
 slug = "vta/did-templates/create"
 version = "3.1"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/create/3.1"
-digest = "sha256:b0fa8da5e8a850064bea9b8effdbb12ce9a80265c5e16d2f029529a915b2c774"
+digest = "sha256:686b098d49e60085159a1bdfc9a9a63d79c25511f7362a6d8dac670ae4fe7836"
 
 [[task]]
 slug = "vta/did-templates/create"
 version = "3.2"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/create/3.2"
-digest = "sha256:c68ae546f5bf1e68732e76640d0fe995b716ce82ce137f5cb71c2b9e1ba729da"
+digest = "sha256:99260d9ebb54d04bb74b382787ae5a1bc04ed96f11b8406d190bd8ad36ed6fb3"
 
 [[task]]
 slug = "vta/did-templates/create"
 version = "3.3"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/create/3.3"
-digest = "sha256:f9fc9e19f864ed6f30caa212159198aa24e05d20d5276e9cf8918a48be6edd8b"
+digest = "sha256:cf65bdc0d71895acc5a6e91ab09571c30cab113aeda14eaf5c44a585b7ce0421"
+
+[[task]]
+slug = "vta/did-templates/create"
+version = "3.4"
+type_uri = "https://trusttasks.org/spec/vta/did-templates/create/3.4"
+digest = "sha256:10c2b3dc4c685d40c14851bf7c548c9fef119e506cd3e4990bdaf557af39c1c4"
 
 [[task]]
 slug = "vta/did-templates/delete"
@@ -498,43 +504,55 @@ digest = "sha256:a997dfb45adb8a869bb935e5c8888334117a525d72869f1c38a4144c456ad18
 slug = "vta/did-templates/get"
 version = "3.0"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/get/3.0"
-digest = "sha256:1c753e54783bfb56c687fb05c695188c5e023305270d29d11ee2ed386c965ea6"
+digest = "sha256:0ffedc128edcd7342b812b88f6c8f2ca208a4ab0b0f285d3db031625837ea5b2"
 
 [[task]]
 slug = "vta/did-templates/get"
 version = "3.1"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/get/3.1"
-digest = "sha256:c9d13500d946de3f12e3c83fdaa3996651ae86e1b2dacb1a1b1e0b7bc99d7d94"
+digest = "sha256:f55bf9363d150263c47684dcab2e78c672d1234cdf054881f222d21d6b0133e3"
 
 [[task]]
 slug = "vta/did-templates/get"
 version = "3.2"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/get/3.2"
-digest = "sha256:b22622b90d0b9b1014f90b786317d84e5a43f0b5338546acc86f79d5e9f42ca0"
+digest = "sha256:28077a94ae5ede4a8c337c52d79bc2aebbca634cef6de6fcf9b909ac8b9d9343"
 
 [[task]]
 slug = "vta/did-templates/get"
 version = "3.3"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/get/3.3"
-digest = "sha256:61efa8a584cbbabbc25ac7def92038d51276c26b197679d3f0d1cc355fd32b9b"
+digest = "sha256:17629439818753e3e9c5217bee6214ae93b446386aa5a7bd1d9d2b6bb02637a8"
+
+[[task]]
+slug = "vta/did-templates/get"
+version = "3.4"
+type_uri = "https://trusttasks.org/spec/vta/did-templates/get/3.4"
+digest = "sha256:3614f93e3f9605138a460464c22963907f5bc19c16def342777b3bc469e1ce80"
 
 [[task]]
 slug = "vta/did-templates/list"
 version = "3.1"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/list/3.1"
-digest = "sha256:cf38343d88a705a272257a8a20c76030a5f1d9c5bb79d06000589cf57625ec95"
+digest = "sha256:bbcf4346451044192fb0cd775a032767a2b004bcb4f698578966fb5b98c430bb"
 
 [[task]]
 slug = "vta/did-templates/list"
 version = "3.2"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/list/3.2"
-digest = "sha256:294958e42aa18741cd8412bf9fd6b28f20c6a4274d673faed6273fb52187c3cc"
+digest = "sha256:73cb8e9c9c2f47707c74c507856bb0632b1c0b17001bd931f1cf45a1a077d34c"
 
 [[task]]
 slug = "vta/did-templates/list"
 version = "3.3"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/list/3.3"
-digest = "sha256:057722a09c869fac9b97ba0358ba38c307d2fcbbfd9d65e10b5a8e99ad9f232b"
+digest = "sha256:992732f93fd965b725405c781c8e7a933eae7d40f6dee5f1a59ff187a3847d58"
+
+[[task]]
+slug = "vta/did-templates/list"
+version = "3.4"
+type_uri = "https://trusttasks.org/spec/vta/did-templates/list/3.4"
+digest = "sha256:544bf4be459f2f9a055a6230470a1cfa0bc0a1bcc46cf6caddfbe205799e4dce"
 
 [[task]]
 slug = "vta/did-templates/render"
@@ -546,37 +564,49 @@ digest = "sha256:67b5ddb60749a0746e626f46eddf38916f576dafd98cf5f144fd81d1f97e148
 slug = "vta/did-templates/update"
 version = "3.0"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.0"
-digest = "sha256:7cde478b9f2547f3332c26281bc49fffa35e4e2d6a5f61c07116b7f5abccc131"
+digest = "sha256:145e7e9af45798916629198d6579567d9f268a09e68df948d28c22a894d958ab"
 
 [[task]]
 slug = "vta/did-templates/update"
 version = "3.1"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.1"
-digest = "sha256:dfba2c42d92d16018126ca3766a152b46d5d4630de6c34de38e8a16fd42e4926"
+digest = "sha256:c282fadccc90282ae7b0489882b3b4a4d05ffbc3bf10d218176fa10819034cdb"
 
 [[task]]
 slug = "vta/did-templates/update"
 version = "3.2"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.2"
-digest = "sha256:b1a05dc7a6be84e5c4efed356ab961e17ecd6117cc1aa79c341aa8ae4f669860"
+digest = "sha256:b29a53b72463bf10c363bd0c2fd4250806f751d88f845a824e352cb998cf0280"
 
 [[task]]
 slug = "vta/did-templates/update"
 version = "3.3"
 type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.3"
-digest = "sha256:f8850babaa413179399c4edbf0b2c4f6960327c328a09b4abdb3568cd73c2788"
+digest = "sha256:a411a2c53fc2bbf46cc76501d80e5a959e8e5e5fed1bbf5f22fba8854a64b4af"
+
+[[task]]
+slug = "vta/did-templates/update"
+version = "3.4"
+type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.4"
+digest = "sha256:194a450a7f21595916dcb71fcba606a13845de824160ba7dec071c7b2ad0d138"
 
 [[task]]
 slug = "vta/dids/create"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/create/1.2"
-digest = "sha256:8345c090b7eea5cca56efef71dcbca78e5b45887647cb6d279761f5459228f64"
+digest = "sha256:f81ba59f8e4a4dc7cb03fc8ff21b2b0912c7f43d15aa929718cf38204f976ef1"
 
 [[task]]
 slug = "vta/dids/create"
 version = "1.3"
 type_uri = "https://trusttasks.org/spec/vta/dids/create/1.3"
-digest = "sha256:f4e3ea204f7f383697aeae718f584313349f5b0de955064dc7c72b0b0bb35c66"
+digest = "sha256:3773e083b1f3ddbf30f5bd94b1ef9bb6bd2a2b82b2171eafd64783e79a168c91"
+
+[[task]]
+slug = "vta/dids/create"
+version = "1.4"
+type_uri = "https://trusttasks.org/spec/vta/dids/create/1.4"
+digest = "sha256:ee432f5aefc314e9085dbfeed389360411dd4e9c92a6771a7d13712c16e518a0"
 
 [[task]]
 slug = "vta/dids/get"
@@ -594,31 +624,43 @@ digest = "sha256:a7f9100e5d2fafc6240b3efc2287034c5513f3f6a1b699fda0994a020aaeda5
 slug = "vta/dids/keys/add"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.1"
-digest = "sha256:0c2936b1a77d9369fd67dfe1f5e82de27d983f5598e28030e46f58cf19bee054"
+digest = "sha256:651ef8279fab620a78e2f1eb0ca5f2980fdd7695d2b7bc6b4064aa75092b3ca8"
 
 [[task]]
 slug = "vta/dids/keys/add"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.2"
-digest = "sha256:1180c0222fbca91f038d09bdac0b67782692d993b0e06edfe85e2b32a05746b0"
+digest = "sha256:6391361b3df98c6730ead5a7e6d2bacfd2f3f9ca24e0d26c8cd5f7a4b21aaa9e"
 
 [[task]]
 slug = "vta/dids/keys/add"
 version = "1.3"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.3"
-digest = "sha256:c4bdc3f5ed7e976e9a362564182b4e034eda17be22d2d2673602602ff70256c0"
+digest = "sha256:179160320a950818a06176b6e964a30259a304db0f2b92bb142278a9e0ba31f2"
+
+[[task]]
+slug = "vta/dids/keys/add"
+version = "1.4"
+type_uri = "https://trusttasks.org/spec/vta/dids/keys/add/1.4"
+digest = "sha256:a1d6cfb1c3e44c0ed61ae21ac51e8b59822ea7b76412edcfdd446858b1a35ad8"
 
 [[task]]
 slug = "vta/dids/keys/list"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/list/1.0"
-digest = "sha256:15aa8618a85f5416765b8faf0441e312930a52543fe7dac4e2e183ccf8b0bf1c"
+digest = "sha256:965535395af71cf49052b4019ab9809e6cde2f7c982494b03bca5f8f194ee7d5"
 
 [[task]]
 slug = "vta/dids/keys/list"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/list/1.1"
-digest = "sha256:0c5efc909905719eccc85fa82858f49f14362c1e3d2ffc350e3b835605b5f6fa"
+digest = "sha256:211de8513d40e5e7b709a0adb59d0a486e6f0c1c4af9b49b066fc3c4387afdff"
+
+[[task]]
+slug = "vta/dids/keys/list"
+version = "1.2"
+type_uri = "https://trusttasks.org/spec/vta/dids/keys/list/1.2"
+digest = "sha256:417ac32b443d18875947a6958cd821e92bb88e1ba7b152279cdb71c52a2148a2"
 
 [[task]]
 slug = "vta/dids/keys/retire"
@@ -648,13 +690,19 @@ digest = "sha256:05d994b534fec0bdfd682fa3cea505132a2f4882ed25487d7fa8de961d91841
 slug = "vta/dids/keys/rotate"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.1"
-digest = "sha256:1a83da2009e884991c8fe0e9becd3ae22922297b9fc6c118406daec76b0f46f5"
+digest = "sha256:6d5d9a0452b09451227d74149321bb358691b4eb15dc76bdaa69e473d2e3f5c7"
 
 [[task]]
 slug = "vta/dids/keys/rotate"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.2"
-digest = "sha256:41f63a8c59494811b45d3e984e3ee41dbdb73d7342154447eb6f23f7a8e69b66"
+digest = "sha256:7f033edeb14b331b6d002644e4f32999c5ec3008a7cef31301e18ccc446b4fbd"
+
+[[task]]
+slug = "vta/dids/keys/rotate"
+version = "1.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/keys/rotate/1.3"
+digest = "sha256:cd8e1bbdac90834f5a4239a82428fb97a97a016b08aa99c743bafbbb0a39b600"
 
 [[task]]
 slug = "vta/dids/list"
@@ -672,13 +720,19 @@ digest = "sha256:2a891b42dcbc9752e8d998316dbc3d7553f8a2b33506683fefab0a55a3cab6e
 slug = "vta/dids/recover"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/recover/1.2"
-digest = "sha256:1d4bf79a6ee5521ad1d274ddaa726cb303a7c82c4618d94d1efc855cfa294cc6"
+digest = "sha256:e4019c753c851fa5a43737ea0ad2eaa40a9b496bc4e9508f9f2267f179463b34"
 
 [[task]]
 slug = "vta/dids/recover"
 version = "1.3"
 type_uri = "https://trusttasks.org/spec/vta/dids/recover/1.3"
-digest = "sha256:9fc0df4f1e4881682b02c97f1198a6f06412d9826098e7b869c5738f3e5ebacd"
+digest = "sha256:1c0012c519158eb8f8f0363710025a73f0944b6563c718da758a57832d2d9699"
+
+[[task]]
+slug = "vta/dids/recover"
+version = "1.4"
+type_uri = "https://trusttasks.org/spec/vta/dids/recover/1.4"
+digest = "sha256:6aa800fc269499e58db3dbf1baa11e50c5b17d195c1ef631d6e8229536b41a98"
 
 [[task]]
 slug = "vta/dids/resolve"
@@ -696,25 +750,37 @@ digest = "sha256:5da094dfc696071855feefebb5ea7e9f5dea877f21a16f15db564ac19da034f
 slug = "vta/dids/update"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/update/1.1"
-digest = "sha256:9bbbd83052b0bb0b166dcc157672d80cbe42b39cabbad82822f3414c222bcd9d"
+digest = "sha256:89c29c009f7678dcedcbb0c5136b3c0311e0a41f7acd651a26c36eddaef75bce"
 
 [[task]]
 slug = "vta/dids/update"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/update/1.2"
-digest = "sha256:3a462ae10f2a6fa76c9c3c67e9a5208e6750c96885a1b216424e319cc13f46fd"
+digest = "sha256:dedad6af90e0cbcd0f789a768bfee9e09969932dea0d242eff9f6aafb062efea"
+
+[[task]]
+slug = "vta/dids/update"
+version = "1.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/update/1.3"
+digest = "sha256:9f2998e0f09a24cf56c23f30fa0fc8c80f705a8816c4434a442847527c52aebd"
 
 [[task]]
 slug = "vta/dids/upgrade"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/vta/dids/upgrade/1.1"
-digest = "sha256:2f03216437f076ebea8f7f7238e1bb0d4f27722323e68b9bc550fff321c706f2"
+digest = "sha256:e75a3dbcaa9d2cc8cb27699091c046297fda0f304ca500c5b2d2a7000980d51a"
 
 [[task]]
 slug = "vta/dids/upgrade"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/upgrade/1.2"
-digest = "sha256:412bd19921df4444a0f43b91ff9a64593f7a7f23f32a9e9863788919dd6c2a42"
+digest = "sha256:b8d66146ecb5246b28aca196ad4e6972f408e6f8bf65bf22920f216db1071085"
+
+[[task]]
+slug = "vta/dids/upgrade"
+version = "1.3"
+type_uri = "https://trusttasks.org/spec/vta/dids/upgrade/1.3"
+digest = "sha256:5bc17ae827eaf70fc75130bb7c6cd754f809cedf79c647da1559e8da51fca0b2"
 
 [[task]]
 slug = "vta/events/cancel"

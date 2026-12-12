@@ -57,7 +57,7 @@ use vta_key_roles::plan::{
 };
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
@@ -267,6 +267,7 @@ pub async fn add_key_role_key(
 ///
 /// The audit row records the code sent.
 fn as_declared(type_uri: &str, e: KeyRoleAddError) -> KeyRoleAddError {
+    #[allow(deprecated)] // superseded, still served
     let older = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2;
     match e {
@@ -321,11 +322,15 @@ fn read_request<'a>(
 }
 
 /// `vta/dids/keys/add/1.1` speaks `vta/dids/_shared/0.2`, whose `KeyType` has
-/// no `mldsa87`: neither its request nor its response can name one.
+/// no `mldsa87`, and 1.1 – 1.3 speak no `_shared` with `mlkem1024`: neither
+/// request nor response can name such a key.
 fn refuse_unlisted_key_type(request: &Request<'_>) -> Result<(), KeyRoleAddError> {
     #[allow(deprecated)] // superseded by 1.2, still served
     let before_shared_0_3 = request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1;
-    if before_shared_0_3 && request.key_type == KeyType::Mldsa87 {
+    let before_shared_0_4 = request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4;
+    if (before_shared_0_3 && request.key_type == KeyType::Mldsa87)
+        || (before_shared_0_4 && request.key_type == KeyType::Mlkem1024)
+    {
         return Err(RoleKeyRefusal::UnsupportedKeyType {
             role: request.role.to_string(),
             key_type: request.key_type.to_string(),

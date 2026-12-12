@@ -57,8 +57,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-keys/src/lib.rs",
-        5,
-        "entity-key derivation helpers taking a caller-loaded seed at VTA-allocated bases",
+        6,
+        "entity-key derivation helpers (ML-KEM-1024 template slot keys included) taking a caller-loaded seed at VTA-allocated bases",
     ),
     // ── Seed-wide operations, gated on instance authority ────────────────
     (

@@ -932,7 +932,7 @@ async fn level_3_rotations_and_the_recovery_and_quorum_paths_are_refused() {
 async fn compromise_change(h: &H, did: &str) -> append::Appended {
     use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(
@@ -1544,7 +1544,7 @@ async fn claimed_removal_as(
 ) -> crate::operations::dids::plans::ClaimedPlan {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(

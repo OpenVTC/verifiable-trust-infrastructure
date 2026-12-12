@@ -63,7 +63,7 @@ use vta_key_roles::{Assurance, render};
 use vta_key_roles::{RevokedKey, RoleKey, key_type_of_multikey};
 use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
 use vta_sdk::keys::KeyOrigin;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,

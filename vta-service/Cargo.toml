@@ -53,7 +53,10 @@ default = ["setup", "keyring", "rest", "didcomm", "tsp", "cli-synthesis", "webs"
 jemalloc = ["dep:tikv-jemallocator"]
 
 rest = []
-didcomm = []
+# Opens the hybrid ML-KEM envelope (`didcomm/v2;env=pq-hybrid`) an identity
+# publishing an ML-KEM key-agreement key receives; stated here rather than
+# left to `affinidi-tdk`'s default features reaching the same crate.
+didcomm = ["dep:affinidi-messaging-sdk", "affinidi-messaging-sdk/post-quantum"]
 # Trust Spanning Protocol transport — the preferred transport, ON by default
 # alongside DIDComm (Keyring VTI-33: a VTA that could not receive TSP was the
 # default, while every peer prefers it). A build without it refuses
