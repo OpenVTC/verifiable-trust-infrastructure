@@ -412,6 +412,52 @@ from a sweeper rather than only by the caller resending (done in 8c-ii); `keys/l
 pending plan's keys and `rotations` (an update records the movement of the
 update key in the log, which `includeHistory` can now read).
 
+**Step 8c-i, as built (`keys/add`, `keys/list`'s pending keys and changes).**
+`vta/dids/keys/add/1.1` and `1.2` are served
+(`operations::did_webvh::key_roles_add`); both differ only in `KeyType`, so a
+1.1 request naming `mldsa87` is refused `vta/dids:unsupportedKeyType` rather
+than answered with a type its response cannot name.
+
+- **The apply is shared.** `key_role_append::claim_and_append` is the step-up
+  hold check, claim, resume past the lease, the release of a plan whose change
+  cannot be built, and the append, for every task over the log; `update` and
+  `keys/add` each give it only a closure building the `EntryChange` from the
+  claimed plan. `keys/add` publishes the plan's **own** document — the one the
+  approver was shown — never one recomputed at apply.
+- **What `keys/add` mints and publishes.** At preview, through `mint_pending`
+  (so `key_custody::mint_role_key`, `has_context_access`, refusals audited):
+  the added key, at the role's level-2 origin (derived) and an algorithm
+  CONVENTIONS §2.2 admits for the role — ML-DSA-44/65/87 or Ed25519 for
+  `attestation` and `operational`, X25519 only for `messaging`; anything else
+  `unsupportedKeyType`, never substituted (VTI-KEY-184) — and the update
+  successor (Ed25519). The document is re-rendered with the key
+  (`vta_key_roles::add::add_key`: level 2 only, the head must round-trip
+  through the renderer, the key goes after its role's last key, revoked
+  methods stay last). The preview names all three changes — `addKey`,
+  `rotateUpdateKey`, `commitUpdateKey` (VTI-KEY-180). On activation the added
+  key's record (`KeyPurpose::DidVerificationMethod`) and `role_binding` are
+  written beside the successor's; an operator `label` rides in the plan's
+  `PendingKey` (a new optional field) and becomes the key record's label.
+- **Authorization (CONVENTIONS §7).** `operational` and `messaging`: a context
+  `admin` (read through `has_context_access`) or super-admin; `attestation`:
+  super-admin only; `update` and `authenticator`: `notApplicableToRole`.
+  Unreachable is `notFound`, a reachable caller without the cell
+  `permissionDenied`. The bound step-up is taken for every role (MUST for
+  `attestation`, SHOULD — taken — for the others); the quorum §6.5 recommends
+  for `attestation` is step 12's floor. Level 3 is `assuranceLevelMismatch`.
+  Every outcome is audited `did.keys.add` (a refused `attestation` addition
+  logged `security_alert`), a stored preview `did.keys.preview`. `Keyed` in
+  `retry_safety`.
+- **`keys/list`.** The custody projection lists each live plan's keys
+  (`pending`, `rotationId` = the plan's `previewId`, no `publishedInVersionId`)
+  in their roles, and, with `includeHistory`, `rotations` is the plans not yet
+  published (`pendingApproval`, with `initiatedBy`) followed by every change
+  the verified history records, role by role, newest first
+  (`vta_key_roles::listing::rotations`: the update role's movement each
+  entry — `recovery` when a recovery commitment was spent — and an added,
+  replaced or revoked method of the other roles, `addition` / `planned` /
+  `compromise`). The public projection states neither pending keys nor plans.
+
 **Step 8c-ii, as built (a stalled change: the reconciler and the operator
 escape).** A plan left `Applying` held the identity until its own request was
 resent; a caller that never resends wedged the identity, and VTI-KEY-182

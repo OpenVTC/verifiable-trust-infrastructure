@@ -7105,6 +7105,120 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/add/1.1 and 1.2: a key joins a role (step 8c) ─
+    //
+    // The preview and the applied response, in the shapes
+    // `operations::did_webvh::key_roles_add` builds them; the
+    // `trust_tasks::dids_keys_add` tests parse the live ones into the same
+    // generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let request = json!({
+            "did": DID,
+            "role": "attestation",
+            "keyType": "mldsa44",
+            "label": "post-quantum seal",
+            "expectedVersionId": "1-QmEntry",
+            "reason": "post-quantum attestation proofs beside Ed25519",
+        });
+        let custody = json!({
+            "exportable": false,
+            "neverExportable": true,
+            "inBackups": true,
+            "protection": "software",
+            "origin": "derived",
+        });
+        let preview = json!({
+            "did": DID,
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-11T12:15:00Z",
+                "baseVersionId": "1-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "attestation",
+                        "keyType": "mldsa44",
+                        "publicKeyMultibase": "z2SyPq",
+                        "verificationMethod": format!("{DID}#zQmPq"),
+                        "relationships": ["assertionMethod"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups"],
+            },
+            "keys": [
+                {
+                    "role": "attestation",
+                    "keyType": "mldsa44",
+                    "state": "pending",
+                    "publicKeyMultibase": "z2SyPq",
+                    "verificationMethod": format!("{DID}#zQmPq"),
+                    "relationships": ["assertionMethod"],
+                    "custody": custody.clone(),
+                },
+                {
+                    "role": "update",
+                    "keyType": "ed25519",
+                    "state": "committed",
+                    "commitment": "QmSuccessorHash",
+                    "updateKeyClass": "routine",
+                    "custody": custody,
+                },
+            ],
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "2-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "mldsa44",
+                "state": "active",
+                "publicKeyMultibase": "z2SyPq",
+                "verificationMethod": format!("{DID}#zQmPq"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "2-QmEntry",
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_1,
+            checked!(
+                specs::vta::dids::keys::add::v1_1::Payload,
+                specs::vta::dids::keys::add::v1_1::Response,
+                request.clone(),
+                preview
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_ADD_1_2,
+            checked!(
+                specs::vta::dids::keys::add::v1_2::Payload,
+                specs::vta::dids::keys::add::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── passkey-vms (feature-gated like their dispatch arms) ─────
     #[cfg(all(feature = "webvh", feature = "didcomm"))]
     {

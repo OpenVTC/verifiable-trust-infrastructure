@@ -26,7 +26,7 @@ use vti_common::error::AppError;
 
 use vta_sdk::protocols::members::MEMBERSHIP_CREDENTIAL_TYPE;
 
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
 use crate::error::TaskError;
 use crate::join::{JoinStatus, get_join_request};
 use crate::members::{get_member, store_member};
@@ -368,41 +368,27 @@ async fn verify_member_vmc(
 
     // Cryptographic issuer proof: key under the member, resolved (did:key +
     // did:webvh) and verified.
-    let proof_value = obj
-        .get("proof")
-        .ok_or_else(|| invalid("member vmc has no issuer `proof`".into()))?;
-    // A proof SET: a hybrid VMC carries one per suite.
-    let proofs = crate::credentials::proof_set::proof_set(proof_value)
-        .map_err(|e| invalid(format!("member vmc proof is not Data-Integrity: {e}")))?;
-    // Bound to the member on EVERY proof, before any signature is checked — a
-    // proof naming another DID is a credential claiming the wrong author, not a
-    // signature that failed.
-    for proof in &proofs {
-        check_issuer_binding(&proof.verification_method, member_did)
-            .map_err(|e| TaskError::declared(VMC_ERR_INVALID_CREDENTIAL, e))?;
+    if obj.get("proof").is_none() {
+        return Err(invalid("member vmc has no issuer `proof`".into()));
     }
-
+    // The member's proof set through the VTC's one `assertionMethod`
+    // chokepoint: bound to the member on EVERY proof before any signature is
+    // checked (a proof naming another DID is a credential claiming the wrong
+    // author, not a signature that failed), every evaluated proof valid, and
+    // none stripped from a hybrid member's set (VTI-KEY-222).
+    use crate::credentials::proof_set::IssuedRefusal;
     let resolver = DidVmResolver::new(state.did_resolver.clone());
-    let mut unsigned = vc.clone();
-    if let Some(o) = unsigned.as_object_mut() {
-        o.remove("proof");
-    }
-
-    let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
-    for proof in &proofs {
-        let did = crate::credentials::proof_set::proof_signer_did(proof).to_string();
-        let r = crate::credentials::proof_set::verify_one(
-            proof,
-            &unsigned,
-            &resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await;
-        outcomes.push((did, r));
-    }
-
-    crate::credentials::proof_set::accept_all(&outcomes)
-        .map_err(|e| invalid(format!("member vmc issuer proof did not verify: {e}")))?;
+    crate::credentials::proof_set::verify_issued_set(vc, member_did, &resolver)
+        .await
+        .map_err(|e| match e {
+            IssuedRefusal::Unreadable(e) => {
+                invalid(format!("member vmc proof is not Data-Integrity: {e}"))
+            }
+            IssuedRefusal::WrongIssuer(e) => TaskError::declared(VMC_ERR_INVALID_CREDENTIAL, e),
+            IssuedRefusal::NotVerified(e) => {
+                invalid(format!("member vmc issuer proof did not verify: {e}"))
+            }
+        })?;
 
     obj.get("id")
         .and_then(JsonValue::as_str)

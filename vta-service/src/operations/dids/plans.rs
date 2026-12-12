@@ -439,6 +439,21 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
+    /// Every readable plan of `subject`, in any state (`vta/dids/keys/list`'s
+    /// pending keys and change records read this). A scan, as
+    /// [`Self::in_flight_for`].
+    pub async fn for_subject(&self, subject: &PlanSubject) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && &plan.subject == subject
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
     /// Every identity plan claimed at least `lease_secs` before `now` — whose
     /// applying request has stopped, or should have (the reconciler,
     /// `operations::did_webvh::key_role_reconcile`).

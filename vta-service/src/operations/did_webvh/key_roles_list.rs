@@ -24,9 +24,14 @@
 //!   VTA can show. Nothing private, and no boundary label (none is assigned
 //!   below level 3).
 //!
-//! Not yet listed, because nothing served creates them: `pending` keys of a
-//! change previewed against an existing identity (`keys/add`, `keys/rotate`),
-//! and rotation records (`includeHistory` answers an empty `rotations`).
+//! - **Pending keys** (custody projection only): the keys a plan previewed
+//!   against the identity holds `pending` (`keys/add`, and the update successor
+//!   of every change), until it is published, lapses or is set aside; each
+//!   names its plan as `rotationId`.
+//! - **Rotations** (`includeHistory`): every change the verified history
+//!   records, role by role, newest first ([`vta_key_roles::listing::rotations`]);
+//!   in the custody projection, the plans not yet published before them, as
+//!   `pendingApproval` with their initiator.
 //!
 //! Every refusal is audited as `did.keys.list`, outcome `denied`, with its
 //! code. A successful read is not: it changes nothing (CONVENTIONS §12 lists
@@ -36,7 +41,9 @@ use affinidi_tdk::secrets_resolver::secrets::Secret;
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::listing::{self, ListingError, UpdateKey, Version};
-use vta_key_roles::role_keys::RoleBinding;
+use vta_key_roles::plan::{Plan, PlanState, PlanSubject};
+use vta_key_roles::registry::registration_by_name;
+use vta_key_roles::role_keys::{ExportPolicy, PendingKey, RoleBinding};
 use vta_sdk::key_assurance::establish_levels;
 use vta_sdk::keys::{KeyOrigin, KeyRecord};
 use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
@@ -44,6 +51,7 @@ use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 use crate::acl::Role;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
+use crate::operations::dids::plans::PlanStore;
 use crate::operations::dids::{self, DidStores};
 use crate::webvh_store;
 
@@ -58,6 +66,9 @@ const NOT_FOUND: &str = "vta/dids:notFound";
 /// What a listing needs from the running service.
 pub struct KeysListDeps<'a> {
     pub stores: DidStores<'a>,
+    /// The preview plans (`dids_plans`): a change previewed against the
+    /// identity holds its keys `pending` there.
+    pub plans_ks: &'a crate::store::KeyspaceHandle,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub config: &'a crate::config::AppConfig,
 }
@@ -238,6 +249,13 @@ async fn list(
     // through the act scope (`has_context_access`), never the context list.
     let custody = auth.role == Role::Admin && auth.has_context_access(&context_id);
     let mut roles = serde_json::to_value(&roles).map_err(AppError::from)?;
+    // The plans previewed against the identity and not yet published: their
+    // keys are `pending`, which only the custody projection states (§11).
+    let plans = if custody {
+        live_plans(deps.plans_ks, &log_did).await?
+    } else {
+        Vec::new()
+    };
     if custody {
         let held =
             crate::operations::dids::role_keys::bindings_for(deps.stores.keys_ks, &log_did).await?;
@@ -245,6 +263,14 @@ async fn list(
         for summary in roles.as_array_mut().into_iter().flatten() {
             for key in summary["keys"].as_array_mut().into_iter().flatten() {
                 add_custody(key, &held, protection)?;
+            }
+            let role = summary["role"].as_str().unwrap_or_default().to_string();
+            if let Some(keys) = summary["keys"].as_array_mut() {
+                for plan in &plans {
+                    for key in plan.pending_keys.iter().filter(|k| k.role == role) {
+                        keys.push(pending_view(&log_did, plan, key, protection)?);
+                    }
+                }
             }
         }
     }
@@ -258,11 +284,135 @@ async fn list(
         "roles": roles,
     });
     if include_history {
-        // No served task records a rotation yet (keys/rotate, keys/retire,
-        // keys/revoke): the history is truthfully empty.
-        response["rotations"] = json!([]);
+        // The published changes, read from the verified history (newest
+        // first); in the custody projection, the plans awaiting their
+        // approval or their apply before them (§11: initiators are custody
+        // data).
+        let mut rotations: Vec<Value> = plans
+            .iter()
+            .filter_map(|p| pending_record(&log_did, p, &asked))
+            .collect();
+        for record in listing::rotations(&versions, &asked) {
+            rotations.push(serde_json::to_value(record).map_err(AppError::from)?);
+        }
+        response["rotations"] = Value::Array(rotations);
     }
     Ok(response)
+}
+
+/// The plans for `did` that still hold their keys `pending`: neither lapsed,
+/// set aside nor declined — or in flight, which holds them whatever its
+/// expiry (CONVENTIONS §6.1, §6.4). Newest first.
+async fn live_plans(
+    plans_ks: &crate::store::KeyspaceHandle,
+    did: &str,
+) -> Result<Vec<Plan>, AppError> {
+    let now = chrono::Utc::now().timestamp();
+    let subject = PlanSubject::Identity {
+        did: did.to_string(),
+    };
+    let mut plans: Vec<Plan> = PlanStore::new(plans_ks)
+        .for_subject(&subject)
+        .await?
+        .into_iter()
+        .filter(|p| {
+            p.is_in_flight()
+                || (p.is_outstanding(now) && !matches!(p.state, PlanState::Declined { .. }))
+        })
+        .collect();
+    plans.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    Ok(plans)
+}
+
+/// A pending key of `plan`, as the custody projection states it: minted and
+/// held by the VTA, published nowhere (CONVENTIONS §8, `pending`).
+fn pending_view(
+    did: &str,
+    plan: &Plan,
+    key: &PendingKey,
+    protection: &'static str,
+) -> Result<Value, AppError> {
+    let reg = registration_by_name(&key.role)
+        .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", key.role)))?;
+    let level = plan
+        .level()
+        .ok_or_else(|| AppError::Internal("a plan at an unknown level".into()))?;
+    let export = ExportPolicy::of(reg.role(), level);
+    let mut view = json!({
+        "role": key.role,
+        "keyType": key.key_type,
+        "state": "pending",
+        "publicKeyMultibase": key.public_key_multibase,
+        "rotationId": plan.preview_id,
+        "custody": {
+            "exportable": false,
+            "neverExportable": export.never_exportable,
+            "inBackups": export.in_backups,
+            "protection": protection,
+            "origin": "derived",
+        },
+    });
+    match reg.relationship_name() {
+        Some(rel) => {
+            let fragment = key
+                .fragment()
+                .map_err(|e| AppError::Internal(format!("a pending key's fragment: {e}")))?;
+            view["verificationMethod"] = json!(format!("{did}#{fragment}"));
+            view["relationships"] = json!([rel]);
+        }
+        None => {
+            view["relationships"] = json!([]);
+            view["updateKeyClass"] = json!("routine");
+        }
+    }
+    if let Some(label) = &key.label {
+        view["label"] = json!(label);
+    }
+    Ok(view)
+}
+
+/// A plan not yet published, as a change record (custody projection): the
+/// role it was asked for (the update authority moves with every did:webvh
+/// change, and is listed only when nothing else is), `pendingApproval`, and
+/// who started it.
+fn pending_record(did: &str, plan: &Plan, asked: &[IdentityKeyRole]) -> Option<Value> {
+    let role = plan
+        .roles
+        .iter()
+        .find(|r| r.as_str() != "update")
+        .or_else(|| plan.roles.first())?;
+    if !asked.iter().any(|r| r.to_string() == *role) {
+        return None;
+    }
+    let kind = if plan.type_uri.contains("/dids/keys/add/") {
+        "addition"
+    } else {
+        "planned"
+    };
+    let successors: Vec<String> = plan
+        .pending_keys
+        .iter()
+        .filter(|k| &k.role == role)
+        // Verification-method identifiers; for `update`, public keys.
+        .map(|k| match k.fragment() {
+            Ok(f) if role != "update" => format!("{did}#{f}"),
+            _ => k.public_key_multibase.clone(),
+        })
+        .collect();
+    let mut record = json!({
+        "rotationId": plan.preview_id,
+        "role": role,
+        "kind": kind,
+        "state": "pendingApproval",
+        "initiatedBy": plan.caller,
+        "startedAt": chrono::DateTime::<chrono::Utc>::from_timestamp(plan.created_at, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if !successors.is_empty() {
+        record["successors"] = json!(successors);
+    }
+    Some(record)
 }
 
 /// The custody of one listed key (`IdentityKeyCustody`), from the custodian

@@ -43,7 +43,7 @@
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 
-use crate::credentials::vm_resolver::{DidVmResolver, check_issuer_binding};
+use crate::credentials::vm_resolver::DidVmResolver;
 use crate::routing::rate_limit::{RELATIONSHIPS_LIMITER, RateLimited};
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -984,42 +984,21 @@ async fn verify_di_proof(
     controller_did: &str,
     resolver: &DIDCacheClient,
 ) -> Result<(), String> {
-    let vrc = doc;
-    let proof_value = vrc
-        .get("proof")
-        .ok_or_else(|| "document missing proof".to_string())?;
-    // A proof SET. As elsewhere, `verificationMethod` was read off the raw
-    // JSON, which is `None` for an array — so the binding check was
-    // unreachable for a hybrid document rather than merely unperformed.
-    let proofs = crate::credentials::proof_set::proof_set(proof_value)
-        .map_err(|e| format!("parse proof: {e}"))?;
-
-    for proof in &proofs {
-        check_issuer_binding(&proof.verification_method, controller_did)
-            .map_err(|e| e.to_string())?;
+    if doc.get("proof").is_none() {
+        return Err("document missing proof".to_string());
     }
-
-    let mut vrc_without_proof = vrc.clone();
-    if let Some(obj) = vrc_without_proof.as_object_mut() {
-        obj.remove("proof");
-    }
-
+    // The VTC's one `assertionMethod` chokepoint: every proof bound to the
+    // controller, every evaluated proof valid, and none stripped from a hybrid
+    // controller's set (VTI-KEY-222).
+    use crate::credentials::proof_set::IssuedRefusal;
     let vm_resolver = DidVmResolver::new(Some(resolver.clone()));
-    let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
-    for proof in &proofs {
-        let did = crate::credentials::proof_set::proof_signer_did(proof).to_string();
-        let r = crate::credentials::proof_set::verify_one(
-            proof,
-            &vrc_without_proof,
-            &vm_resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await;
-        outcomes.push((did, r));
-    }
-
-    crate::credentials::proof_set::accept_all(&outcomes).map_err(|e| format!("verify: {e}"))?;
-    Ok(())
+    crate::credentials::proof_set::verify_issued_set(doc, controller_did, &vm_resolver)
+        .await
+        .map_err(|e| match e {
+            IssuedRefusal::Unreadable(e) => format!("parse proof: {e}"),
+            IssuedRefusal::WrongIssuer(e) => e.to_string(),
+            IssuedRefusal::NotVerified(e) => format!("verify: {e}"),
+        })
 }
 
 /// A member is `is_current` iff they have a live ACL row +

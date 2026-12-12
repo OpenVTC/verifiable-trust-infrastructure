@@ -12,6 +12,7 @@ pub(crate) mod host;
 pub mod key_role_append;
 pub mod key_role_reconcile;
 pub mod key_roles;
+pub mod key_roles_add;
 pub mod key_roles_list;
 pub mod key_roles_update;
 mod lifecycle;

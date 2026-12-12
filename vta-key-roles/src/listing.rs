@@ -479,6 +479,145 @@ fn update_keys(
     Ok(keys)
 }
 
+/// What kind of change a [`RotationRecord`] is (`KeyChangeKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ChangeKind {
+    /// Keys left the role and others joined it, on the operator's schedule.
+    Planned,
+    /// A key was revoked (CONVENTIONS §9.1).
+    Compromise,
+    /// Keys joined the role and none left it.
+    Addition,
+    /// The update authority moved to the committed recovery key.
+    Recovery,
+}
+
+/// Where a [`RotationRecord`] is (`KeyChangeState`). A change read from the
+/// history is published, so it is `completed`; the custody projection adds
+/// the plans still awaiting their approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ChangeState {
+    /// Published.
+    Completed,
+}
+
+/// One change to a role's key set as the history shows it
+/// (`KeyChangeRecord`, public projection: kind, state and version
+/// identifiers, and the keys that left and joined — CONVENTIONS §11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotationRecord {
+    /// `<versionId>/<role>`: a version changes a role at most once.
+    pub rotation_id: String,
+    /// The role.
+    pub role: IdentityKeyRole,
+    /// The kind of change.
+    pub kind: ChangeKind,
+    /// Its state.
+    pub state: ChangeState,
+    /// The version that published it.
+    pub started_in_version_id: String,
+    /// The version that completed it: the same, as nothing read from the
+    /// history is staged.
+    pub ended_in_version_id: String,
+    /// The verification methods (for `update`, public keys) leaving the role.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<String>,
+    /// The verification methods (for `update`, public keys) entering it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub successors: Vec<String>,
+}
+
+/// Keys in `after` and not in `before`, in `after`'s order.
+fn entering(before: &[String], after: &[String]) -> Vec<String> {
+    after
+        .iter()
+        .filter(|k| !before.contains(k))
+        .cloned()
+        .collect()
+}
+
+/// The changes `history` (oldest first) made to `roles`, newest first: one
+/// record per version and role whose keys moved. The creating version moves
+/// nothing: it is where every key starts. A version before a raise binds no
+/// role, so the raise reads as additions to every role it fills.
+pub fn rotations(history: &[Version<'_>], roles: &[IdentityKeyRole]) -> Vec<RotationRecord> {
+    let identities: Vec<Option<KeyRoleIdentity>> = history
+        .iter()
+        .map(|v| check_key_role_identity(v.document).ok())
+        .collect();
+    let mut out = Vec::new();
+    for i in 1..history.len() {
+        let version = &history[i];
+        let record = |role, kind, predecessors, successors| RotationRecord {
+            rotation_id: format!("{}/{role}", version.version_id),
+            role,
+            kind,
+            state: ChangeState::Completed,
+            started_in_version_id: version.version_id.to_string(),
+            ended_in_version_id: version.version_id.to_string(),
+            predecessors,
+            successors,
+        };
+        for role in roles {
+            if *role == IdentityKeyRole::Update {
+                let keys = |v: &Version<'_>| -> Vec<String> {
+                    v.update_keys
+                        .iter()
+                        .map(|k| k.public_key_multibase.clone())
+                        .collect()
+                };
+                let (before, after) = (keys(&history[i - 1]), keys(version));
+                let successors = entering(&before, &after);
+                if successors.is_empty() {
+                    continue;
+                }
+                let predecessors = entering(&after, &before);
+                let recovery = recovery_commitments(&history[i - 1]);
+                let kind = if version.update_keys.iter().any(|k| {
+                    successors.contains(&k.public_key_multibase) && recovery.contains(&k.commitment)
+                }) {
+                    ChangeKind::Recovery
+                } else {
+                    ChangeKind::Planned
+                };
+                out.push(record(*role, kind, predecessors, successors));
+                continue;
+            }
+            let name = role.to_string();
+            let methods = |identity: &Option<KeyRoleIdentity>| -> Vec<String> {
+                identity
+                    .as_ref()
+                    .map(|i| i.methods(&name).to_vec())
+                    .unwrap_or_default()
+            };
+            let (before, after) = (methods(&identities[i - 1]), methods(&identities[i]));
+            let successors = entering(&before, &after);
+            let predecessors = entering(&after, &before);
+            if successors.is_empty() && predecessors.is_empty() {
+                continue;
+            }
+            let revoked = predecessors
+                .iter()
+                .any(|id| method(version.document, id).is_some_and(|m| m.contains_key("revoked")));
+            let kind = if revoked {
+                ChangeKind::Compromise
+            } else if predecessors.is_empty() {
+                ChangeKind::Addition
+            } else {
+                ChangeKind::Planned
+            };
+            out.push(record(*role, kind, predecessors, successors));
+        }
+    }
+    out.reverse();
+    out
+}
+
 #[cfg(test)]
 #[path = "listing_tests.rs"]
 mod tests;

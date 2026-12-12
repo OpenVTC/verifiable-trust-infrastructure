@@ -417,6 +417,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // keyed, and replayed (public material only).
     (trust_tasks::TASK_VTA_DIDS_UPDATE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPDATE_1_2, Keyed),
+    // As update: a preview writes only a plan (a repeat supersedes it, and the
+    // sweep destroys the first plan's pending keys), and an apply spends its
+    // plan, so a repeat cannot add a second key: it resumes the same entry or
+    // is refused `previewStale`. A lost reply to an apply leaves the caller
+    // without the new `versionId` and the key's identifier: keyed, and
+    // replayed (public material only).
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
