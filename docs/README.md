@@ -60,6 +60,7 @@ VTA via the `vtc-host` DID template.
 | Use a VTA from Claude Code / Claude Desktop | [vta-mcp](02-vta/vta-mcp.md) |
 | Run or take part in a community from Claude Code / Claude Desktop | [vtc-mcp](03-vtc/vtc-mcp.md) |
 | Provision a mediator / webvh-host / custom integration | [Provision-integration](02-vta/provision-integration.md) |
+| Hand a request from a current `pnm` to a Fig `vta` / `pnm` (`unknown field kem_key` / `accepts`), or learn what reprovision does by default now | [Upgrading: a current pnm with a Fig vta / pnm](02-vta/provision-integration.md#upgrading-a-current-pnm-with-a-fig-vta--pnm) |
 | Require a second person to approve an operation | [Approvals](02-vta/approvals.md) |
 | Understand the consent ceremony (DTTE) end to end | [Task consent](02-vta/task-consent.md) |
 | Create or run a data room | [Data rooms](02-vta/data-rooms.md) |
