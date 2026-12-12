@@ -22,7 +22,10 @@ use trust_tasks_rs::TrustTask;
 use vti_common::acl::Capability;
 use vti_common::error::AppError;
 use vti_rooms::revocation::Entry;
-use vti_specs::rooms::owner::revoke::v0_1 as spec;
+// 0.1 and 0.2 are read and answered as 0.2: 0.2 is 0.1 with `subject` admitting a
+// 4,096-character DID (trust-tasks-tf #1552), and the spine holds a 0.1 request to 0.1's
+// bound before it is dispatched.
+use vti_specs::rooms::owner::revoke::v0_2 as spec;
 
 use crate::auth::AuthClaims;
 use crate::operations::room_revocation as revocation;

@@ -991,6 +991,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // the links the host relays — a retry finds them applied and fetches nothing.
     (trust_tasks::TASK_ROOMS_KEYS_READ_0_2, RetrySafe),
     (trust_tasks::TASK_ROOMS_KEYS_READ_0_3, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_READ_0_4, RetrySafe),
     // Same, over a listing. The room may have moved between attempts, so two
     // tries can differ — that is the room changing, not the task misbehaving,
     // and `headVersion` is what tells them apart.
@@ -1003,6 +1004,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_5, RetrySafe),
     // 0.5 within an exclusive `beforeVersion`: still a read, stores nothing.
     (trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_6, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7, RetrySafe),
     // Sealing is a pure function of the key and the bytes, and it stores nothing:
     // a lost reply costs the caller a round trip, never any state. Re-sealing the
     // same body yields a different nonce, which is correct and changes nothing. The
@@ -1024,6 +1026,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_ROOMS_KEYS_ACT_0_10, RetrySafe),
     (trust_tasks::TASK_ROOMS_KEYS_ACT_0_11, RetrySafe),
     (trust_tasks::TASK_ROOMS_KEYS_ACT_0_12, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_ACT_0_13, RetrySafe),
     // `rooms/keys/watch/0.1` *A repeated request*: it sets a state. Re-arming a watch already
     // armed at the same watermark keeps its address and answers the same; cancelling one
     // the VTA does not hold answers `armed: false` (VTI-OPS-060's second class).
@@ -1031,6 +1034,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A live renewal extends the lease of the same watch at the same address; a repeat is
     // harmless (rooms/keys/watch/0.2, *A repeated request*).
     (trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3, RetrySafe),
     // A one-way signal: the VTA passes it on once to the client that armed the watch and
     // forgets the watch, which a repeat finds gone and drops.
     (trust_tasks::TASK_ROOMS_CHANGED_0_1, RetrySafe),
@@ -1040,23 +1044,28 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // replaced, not appended, so a repeat leaves the label as the first left it and answers
     // `changed: false`. No key needed — there is nothing a repeat could duplicate.
     (trust_tasks::TASK_ROOMS_KEYS_LABEL_0_1, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2, RetrySafe),
     // 0.2's read, which can also carry the member's read markers.
     (trust_tasks::TASK_ROOMS_KEYS_LIST_0_3, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_LIST_0_4, RetrySafe),
     // Idempotent by specification (`rooms/keys/read-marker/set/0.1` *Retry safety*,
     // VTI-OPS-060's second class): a repeated forward set finds the marker where it put it
     // and answers `moved: false`; a repeated rewind finds it equal. A late forward set after
     // a rewind is the client's to avoid (it SHOULD NOT retry one issued before a rewind).
     (trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2, RetrySafe),
     // `rooms/keys/read-marker/moved/0.1` is not here: the VTA sends it and serves nothing
     // under it, as `rooms/keys/changed/0.1`, so it is not in `ALL_URIS`.
     // A read, as `rooms/keys/read` is: the host serves the same records and this agent
     // opens and judges them again. A retry costs another disclosure of the presentation.
     (trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_2, RetrySafe),
     // Convergent: the profile is one record per epoch, so a second write replaces the
     // first at the same key with the same profile (one more version, the same end state),
     // and a second clear finds the record already retracted and changes nothing. The
     // specification says as much of `contended`: retrying is safe.
     (trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1, RetrySafe),
+    (trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2, RetrySafe),
     // Issuance mints a NEW credential with a fresh id on every call, so a retry
     // without a key leaves a second durable artefact that persists and matters —
     // two memberships for one member, or two grants where the owner meant one.
@@ -1090,6 +1099,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // changes nothing, so a retry after a lost reply reports a refusal over a
     // group that in fact exists — a worse message, not a worse world.
     (trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1, RetrySafe),
+    (trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_2, RetrySafe),
     // `Keyed`, because the answer is the only copy of something. The Welcome
     // exists in the response and nowhere else once the admission is applied:
     // a retry after a lost reply is refused `alreadyMember`, and the member can
@@ -1102,6 +1112,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // refusal did nothing of the request, so its repeat under a new key is a new request,
     // as the code's meaning says.
     (trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_3, Keyed),
+    (trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_4, Keyed),
     // `Keyed`, like add. A second execution after a lost reply is refused
     // `notMember` — the removal happened, but the caller is told the member was never
     // there, and an operator reading that may conclude the wrong person was named; on an
@@ -1110,12 +1121,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // `earlierRemovalRefused` refusal changed nothing of the request, so its repeat under
     // a new key is a new request, as the code's meaning says.
     (trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4, Keyed),
+    (trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5, Keyed),
     // `Keyed`. With withdrawals, a second execution signs a second list carrying the same
     // withdrawals again at a later `revokedAt` — harmless to a host, but a list that grows
     // with every lost reply and a second sequence the caller asked for once. Replaying the
     // first answer reports the list and each host's outcome. With nothing to withdraw it is
     // a re-delivery and could simply run again; the key costs nothing there.
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1, Keyed),
+    (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2, Keyed),
     // `Keyed`, like add and remove. A second execution after a lost reply is not
     // refused — it renews again, advancing the room a second epoch the caller
     // asked for once, and every member's key holder then has two commits to
@@ -1123,6 +1136,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // that happened. Nothing in the answer is secret. An `earlierRemovalRefused` refusal
     // did nothing of the request, as at add.
     (trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2, Keyed),
+    (trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3, Keyed),
     (trust_tasks::TASK_VTA_MEMORY_DELETE_0_1, RetrySafe),
     // ── Application state ───────────────────────────────────────────────
     //

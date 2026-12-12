@@ -83,7 +83,10 @@ use super::room_group::declared;
 
 #[allow(deprecated)] // 0.1 is still served beside 0.2 (trust-tasks-tf #1087)
 use vti_specs::rooms::keys::watch::v0_1 as spec;
-use vti_specs::rooms::keys::watch::v0_2 as spec_v2;
+// 0.2 and 0.3 are read and answered as 0.3: 0.3 is 0.2 with `member` and `host` admitting a
+// 4,096-character DID (trust-tasks-tf #1552), the spine holds a 0.2 request to 0.2's bounds,
+// and the answer echoes the request's member and host.
+use vti_specs::rooms::keys::watch::v0_3 as spec_v2;
 #[allow(deprecated)] // a one-shot watch is still armed at a host with 0.1
 use vti_specs::rooms::watch::v0_1 as host_watch;
 use vti_specs::rooms::watch::v0_2 as host_watch_v2;
@@ -98,7 +101,7 @@ struct WatchRequest {
     live: bool,
 }
 
-#[allow(deprecated)] // 0.1 is still served beside 0.2
+#[allow(deprecated)] // 0.1 is still served beside 0.2 and 0.3
 fn read_request(doc: &TrustTask<Value>, v2: bool) -> Result<WatchRequest, TrustTaskOutcome> {
     if v2 {
         let req: spec_v2::Payload = parse_payload(doc)?;
@@ -194,8 +197,15 @@ pub(super) async fn handle_watch(
     {
         return r;
     }
-    let v2 = doc.type_uri.to_string().split('#').next()
-        == Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2);
+    let type_uri = doc.type_uri.to_string();
+    #[allow(deprecated)] // 0.2 is still served beside 0.3
+    let v2 = matches!(
+        type_uri.split('#').next(),
+        Some(
+            vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2
+                | vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3
+        )
+    );
     let req = match read_request(&doc, v2) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -778,8 +788,23 @@ pub(crate) async fn receive_document(state: &AppState, address: &str, sender: &s
     pass_on(state, &watch, latest_version).await;
 }
 
-/// The `rooms/keys/changed/0.1` document for `watch`'s caller: the signal's room and
+/// The `changed` version that carries `watch`'s member and host (trust-tasks-tf #1552).
+fn changed_type(watch: &WatchRecord) -> &'static str {
+    use super::room_did_bound::{ROOM_DID_MAX_CHARS_BEFORE_1552 as MAX, fits};
+    if fits(&watch.member, MAX) && fits(&watch.host, MAX) {
+        #[allow(deprecated)] // 0.1 is still what a client from before #1552 reads
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1
+    } else {
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_2
+    }
+}
+
+/// The `rooms/keys/changed` document for `watch`'s caller: the signal's room and
 /// latest version, and the watch's member and host — nothing else.
+///
+/// 0.1 where the member and host fit its 2,048-character bounds, so a client from before
+/// trust-tasks-tf #1552 still reads it; 0.2 otherwise — a watch with a longer member or host
+/// was armed at `rooms/keys/watch/0.3`, by a client that reads 0.2.
 pub(crate) fn changed_document(
     vta_did: Option<&str>,
     watch: &WatchRecord,
@@ -787,7 +812,7 @@ pub(crate) fn changed_document(
 ) -> Value {
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_ROOMS_KEYS_CHANGED_0_1,
+        "type": changed_type(watch),
         "recipient": watch.caller,
         "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "payload": {

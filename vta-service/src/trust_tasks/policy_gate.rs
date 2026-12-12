@@ -118,6 +118,7 @@ async fn task_subject(
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_10
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_11
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_12
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13
     {
         return super::room_act::act_subject(state, auth, payload).await;
     }
@@ -130,6 +131,9 @@ async fn task_subject(
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3
     {
         return payload
             .get("member")

@@ -49,12 +49,17 @@ use super::helpers::{app_error_to_reject, parse_payload, reject_with_code, succe
 use super::room_group::{declared, now, outbound_identity, record, signing_context};
 
 /// `rooms/owner/group/create/0.1` — found a room's group, with the owner as its only leaf.
+///
+/// Also `rooms/owner/group/create/0.2` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_create(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_create::v0_1::error_codes as codes;
+    use spec_create::v0_2::error_codes as codes;
     if let Err(r) = super::helpers::require_capability(
         state,
         auth,
@@ -66,7 +71,7 @@ pub(super) async fn handle_create(
     {
         return r;
     }
-    let req: spec_create::v0_1::Payload = match parse_payload(&doc) {
+    let req: spec_create::v0_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -146,12 +151,17 @@ pub(super) async fn handle_create(
 /// `earlierRemovalRefused` `{member, code, listKept}` when settling discards it,
 /// `hostUnreachable` at `stage: revocation` when its list goes unanswered. `hostRefused`
 /// means only that the host declined this request's own advance (trust-tasks-tf #824).
+///
+/// Also `rooms/owner/group/add/0.4` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_add_v0_3(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_add::v0_3::error_codes as codes;
+    use spec_add::v0_4::error_codes as codes;
     let advance = AdvanceCodes::settling(
         codes::NO_AUTHORITY,
         codes::EPOCH_CONFLICT,
@@ -170,7 +180,7 @@ pub(super) async fn handle_add_v0_3(
     {
         return r;
     }
-    let req: spec_add::v0_3::Payload = match parse_payload(&doc) {
+    let req: spec_add::v0_4::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -356,12 +366,17 @@ pub(super) async fn handle_add_v0_3(
 /// [`handle_add_v0_3`] and [`handle_remove_v0_4`], on the same machinery. An earlier removal
 /// left pending is settled by `rooms/owner/group/remove/0.4` item 8 and reported as this
 /// task's own (item 6.1), as `rooms/owner/group/add/0.3` reports it (trust-tasks-tf #824).
+///
+/// Also `rooms/owner/group/renew/0.3` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_renew_v0_2(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec_renew::v0_2::error_codes as codes;
+    use spec_renew::v0_3::error_codes as codes;
     let advance = AdvanceCodes::settling(
         codes::NO_AUTHORITY,
         codes::EPOCH_CONFLICT,
@@ -380,7 +395,7 @@ pub(super) async fn handle_renew_v0_2(
     {
         return r;
     }
-    let req: spec_renew::v0_2::Payload = match parse_payload(&doc) {
+    let req: spec_renew::v0_3::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -480,7 +495,7 @@ pub(super) async fn handle_renew_v0_2(
 fn own_leaf(doc: &TrustTask<Value>, room_id: &str, member: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
-        declared(spec_remove::v0_4::error_codes::OWN_LEAF),
+        declared(spec_remove::v0_5::error_codes::OWN_LEAF),
         format!(
             "`{member}` is this agent's own leaf in room `{room_id}`'s group; a key holder \
              does not remove itself — hand the room on with rooms/owner/transfer"
@@ -1043,13 +1058,20 @@ impl<'a> HostCall<'a> {
             pending.host
         );
         // Item 8.2: at every task and version served, that task's own
-        // `earlierRemovalRefused` (`remove/0.4`, `add/0.3`, `renew/0.2`).
+        // `earlierRemovalRefused` (`remove/0.4` and `0.5`, `add/0.3` and `0.4`, `renew/0.2`
+        // and `0.3`). `details.member` is bounded as the asked version bounds it: 4,096
+        // characters at the versions trust-tasks-tf #1552 published, 2,048 before.
+        let member_max = if super::room_did_bound::published_by_1552(&doc.type_uri.to_string()) {
+            super::room_did_bound::ROOM_DID_MAX_CHARS
+        } else {
+            super::room_did_bound::ROOM_DID_MAX_CHARS_BEFORE_1552
+        };
         reject_with_code(
             doc,
             declared(codes.earlier_removal_refused),
             message,
             Some(serde_json::json!({
-                "member": bounded(member, 2048),
+                "member": bounded(member, member_max),
                 "code": bounded(code, 128),
                 "listKept": list_kept,
             })),
@@ -1377,13 +1399,18 @@ impl HostCall<'_> {
 /// by what that refusal shows (item 8.2), the request refused with
 /// `earlierRemovalRefused` whenever settling discards it (trust-tasks-tf #821); one that
 /// carries no list — a private room's — is settled by item 8.3 alone.
+///
+/// Also `rooms/owner/group/remove/0.5` (trust-tasks-tf #1552): the same task with its DID members admitting 4,096
+/// characters, read and answered as its types at both versions — the spine holds the older
+/// version's request to its own bounds, and nothing answered is a DID the request did not
+/// name.
 pub(super) async fn handle_remove_v0_4(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
     use crate::operations::room_revocation as revocation;
-    use spec_remove::v0_4::error_codes as codes;
+    use spec_remove::v0_5::error_codes as codes;
     let advance = AdvanceCodes {
         no_authority: codes::NO_AUTHORITY,
         epoch_conflict: codes::EPOCH_CONFLICT,
@@ -1403,7 +1430,7 @@ pub(super) async fn handle_remove_v0_4(
     {
         return r;
     }
-    let req: spec_remove::v0_4::Payload = match parse_payload(&doc) {
+    let req: spec_remove::v0_5::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -1758,6 +1785,7 @@ fn decode_b64(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim())
 }
 
+#[allow(deprecated)] // the superseded versions are still served, and tested
 #[cfg(test)]
 mod tests {
     //! The owner's group verbs against a stand-in room host on a loopback port.

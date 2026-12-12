@@ -63,8 +63,8 @@
 use std::time::Duration;
 use vta_config::ServerConfig;
 use vta_sdk::trust_tasks::{
-    TASK_ROOMS_KEYS_WATCH_0_1, TASK_ROOMS_KEYS_WATCH_0_2, TASK_VAULT_RELEASE_0_2,
-    TASK_WEBVH_DIDS_CREATE_1_2, TASK_WEBVH_DIDS_DELETE_1_0,
+    TASK_ROOMS_KEYS_WATCH_0_1, TASK_ROOMS_KEYS_WATCH_0_2, TASK_ROOMS_KEYS_WATCH_0_3,
+    TASK_VAULT_RELEASE_0_2, TASK_WEBVH_DIDS_CREATE_1_2, TASK_WEBVH_DIDS_DELETE_1_0,
 };
 pub use vti_trust_task_server::budget::{BudgetClock, Caller, Refused, Scope};
 use vti_trust_task_server::budget::{BudgetConfig, BudgetSpec};
@@ -84,7 +84,9 @@ pub(crate) fn weight(type_uri: &str) -> u32 {
         // Up to 64 rooms, each a presentation minted and signed as the member, a host
         // request and an address minted: not measured, and charged as the heaviest task
         // so one request cannot spend 64 signs for the price of one.
-        TASK_ROOMS_KEYS_WATCH_0_1 | TASK_ROOMS_KEYS_WATCH_0_2 => MAX_WEIGHT,
+        TASK_ROOMS_KEYS_WATCH_0_1 | TASK_ROOMS_KEYS_WATCH_0_2 | TASK_ROOMS_KEYS_WATCH_0_3 => {
+            MAX_WEIGHT
+        }
         _ => 1,
     }
 }

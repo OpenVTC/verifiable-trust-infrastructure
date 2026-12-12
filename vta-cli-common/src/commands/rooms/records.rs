@@ -102,7 +102,7 @@ pub async fn cmd_rooms_list(
 /// (else `updatedAt`) is after the marker's `createdAt`; without one, a record past the
 /// marker's version.
 pub(super) async fn unread_summary(client: &VtaClient, room_id: &str, records: &[&Value]) {
-    let Ok(list) = client.room_list_v0_3(true).await else {
+    let Ok(list) = client.room_list_v0_4(true).await else {
         return;
     };
     let held: Vec<_> = list
