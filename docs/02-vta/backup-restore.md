@@ -89,6 +89,31 @@ a committed restore; restore KMS reachability and boot again.
   without the restored seed, and the next boot discards it.
 - **After:** every boot applies it until it has been applied completely.
 
+### Keys a change was retiring when the backup was taken
+
+A key-role change (`vta/dids/upgrade`, `vta/dids/keys/rotate`) marks the keys it
+will retire before it publishes its entry, and those keys refuse every use from
+then on. The marks are in the backup; the change's plan is not. So after
+restoring a backup taken while such a change was in flight, the key stays
+refused:
+
+- if the restored document no longer lists it, the VTA retires its record on its
+  own shortly after boot;
+- if the restored document still lists it, the VTA cannot tell whether the entry
+  removing it was already published, so the mark stays, alerted
+  (`security_alert`) on every reconciler pass.
+
+Check what the identity's host serves. If the key is still the identity's, stop
+the VTA and lift the mark, which is audited:
+
+```sh
+vta key-roles marks list
+vta key-roles marks lift '<key id>' --reason 'restored before the change; host log checked'
+```
+
+If the host serves the entry that removed the key, leave the mark: the key stays
+out of use.
+
 ## Requirements
 
 - `pnm` must reach the VTA over DIDComm or TSP. A backup export or import is

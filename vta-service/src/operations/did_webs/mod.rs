@@ -83,6 +83,16 @@ pub struct WebsDeps<'a> {
     pub identity_secrets: Option<&'a dyn OwnSecretHolders>,
 }
 
+/// Serialises a messaging connect's copy of this VTA's own secrets with a
+/// rotation's removal of them (#3253 review). `connect_once` holds it from
+/// the copy until the new session is installed (`set_messaging`); a rotation
+/// of the VTA's own keys holds it while it takes the replaced keys out of
+/// every holder. So either the rotation finishes first and the copy finds
+/// nothing, or the session is installed first and the rotation's
+/// [`OwnSecretHolders::holders`] reaches it — the new session never
+/// authenticates, encrypts or signs with a retired key.
+pub static OWN_SECRETS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Where a running VTA holds its own identity's secrets.
 pub trait OwnSecretHolders: Send + Sync {
     /// Every resolver holding them now: the shared one (reply proofs, the

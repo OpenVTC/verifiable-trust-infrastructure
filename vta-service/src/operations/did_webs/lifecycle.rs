@@ -936,11 +936,12 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     if own_identity && !out_of_use.is_empty() {
         use affinidi_tdk::secrets_resolver::SecretsResolver as _;
         if let Some(holders) = deps.identity_secrets {
-            // Twice: the second read of the holders follows the shared
-            // resolver's removal, so a session a reconnect installed
-            // meanwhile is reached here, or, installed later, finds the key
-            // gone from the shared resolver and drops it itself
-            // (`connect_once`).
+            // Under the lock a connect holds from its copy of the secrets to
+            // installing its session (`super::OWN_SECRETS_LOCK`): a connect in
+            // progress is waited for, and its session is then among the
+            // holders. Read twice regardless, and `connect_once` drops after
+            // installing any key the shared resolver lost: belts.
+            let _serialised = super::OWN_SECRETS_LOCK.lock().await;
             for _ in 0..2 {
                 for resolver in holders.holders() {
                     for old in &out_of_use {

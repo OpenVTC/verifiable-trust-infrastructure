@@ -1061,7 +1061,20 @@ in `retry_safety`.
   record deleted with its `did:webvh` or its context leaves a tombstone,
   `retired_path:<canonical path>` in `keys` (so it is backed up), which the
   same check reads: the path stays refused once no record names it
-  (`key_custody::delete_key_record`, `a_deleted_keys_path_stays_refused`).
+  (`key_custody::delete_key_record`, compare-and-set on the record it
+  deletes; `a_deleted_keys_path_stays_refused`,
+  `a_deleted_identitys_key_paths_are_tombstoned`,
+  `a_purged_contexts_key_paths_are_tombstoned`). A tombstone is keyed by
+  the path alone and has deliberately no exit — not even after a seed
+  rotation: it costs only a super-admin's choice of that explicit path, and
+  omitting `derivationPath` (the VTA allocates a fresh one) is always the
+  way round it. The retired-path check runs before the canonical-form check,
+  so a re-spelled retired path is refused and audited as the custody refusal
+  it is. `keys/import` likewise refuses material a retired, revoked or
+  retiring record holds or a tombstone names (which carries the deleted
+  key's public key), and the X25519 key converted from such an Ed25519 key,
+  audited with `security_alert`
+  (`importing_a_retired_keys_material_is_refused`).
   Those are retired. Any other
   active record of the material — another context's, an imported key, the
   VTA's own, another identity's bound key — is **foreign**: a document names
@@ -1104,7 +1117,8 @@ in `retry_safety`.
   serving exactly the older log, and publish it later, validly signed, and a
   self-published log may already have been put elsewhere (#3252 review). So
   the mark is kept, the key stays refused, and it is alerted on every pass;
-  the decision is the operator's, through the audited `marks lift` below.
+  the decision is the operator's, through the audited `marks lift` below
+  (the operator side is in `docs/02-vta/backup-restore.md`).
   "Lists" is by the key's own id, or by its material under a method whose
   record no role binding holds; after a `keep` raise the material is listed
   under the role's id, so the named record is a second record of the role's
@@ -1182,12 +1196,18 @@ in `retry_safety`.
   holders straight after the publish that removes it, before any record is
   written, so no failed write returns with it live
   (`WebsDeps::identity_secrets`, an `OwnSecretHolders` read at that moment),
-  logged `security_alert`, "restart required". The holders are read twice,
-  the second time after the shared resolver has lost the key, and
-  `connect_once`, once its new session is installed, drops from it any own
-  key the shared resolver no longer holds: so a reconnect racing the
-  rotation installs no session holding a retired key, whichever finishes
-  first. Until the restart loads the new keys, the VTA signs, encrypts
+  logged `security_alert`, "restart required". A reconnect racing the
+  rotation is serialised with it by one async lock
+  (`did_webs::OWN_SECRETS_LOCK`): `connect_once` holds it from copying the
+  own secrets until its session is installed (`set_messaging`), and the
+  rotation holds it while it removes the keys from every holder. So either
+  the rotation finishes first and the copy finds nothing, or the session is
+  installed first and the rotation reaches it — the new session never
+  authenticates to its mediator, drains its outbox, encrypts or signs with a
+  retired key (`a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session`).
+  Two belts stay: the holders are read twice, and `connect_once`, once its
+  session is installed, drops any own key the shared resolver no longer
+  holds. Until the restart loads the new keys, the VTA signs, encrypts
   and decrypts nothing as itself with them: a reply it cannot sign names
   itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
   closed — rather than use a retired key
