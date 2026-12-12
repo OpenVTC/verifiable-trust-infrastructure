@@ -427,6 +427,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_3, Keyed),
+    // As keys/add: a preview writes only a plan (a repeat supersedes it, and
+    // the sweep destroys the first plan's pending successors), and an apply
+    // spends its plan, so a repeat cannot rotate twice: it resumes the same
+    // entry or is refused `previewStale`. A lost reply to an apply leaves the
+    // caller without the new `versionId`, the successors' identifiers and the
+    // switch time: keyed, and replayed (public material only).
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_1, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),

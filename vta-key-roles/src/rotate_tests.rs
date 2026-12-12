@@ -1,0 +1,287 @@
+//! The pure half of `vta/dids/keys/rotate` (VTI-KEY-122, VTI-KEY-134,
+//! VTI-KEY-184; CONVENTIONS §8, §10).
+
+use serde_json::{Value, json};
+use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+
+use super::*;
+use crate::{Assurance, RoleKey, check_key_role_identity, render};
+
+const DID: &str = "did:webvh:QmScid:vtc.example";
+const HOUR: i64 = 3600;
+
+fn key(role: IdentityKeyRole, key_type: KeyType, fill: u8) -> RoleKey {
+    let len = match key_type {
+        KeyType::Mldsa44 => 1312,
+        _ => 32,
+    };
+    RoleKey {
+        role,
+        key_type,
+        public_key: vec![fill; len],
+    }
+}
+
+fn rendered() -> Value {
+    render(
+        &json!({ "@context": ["https://www.w3.org/ns/did/v1"], "id": DID }),
+        &[
+            key(IdentityKeyRole::Attestation, KeyType::Ed25519, 1),
+            key(IdentityKeyRole::Attestation, KeyType::Mldsa44, 4),
+            key(IdentityKeyRole::Operational, KeyType::Ed25519, 2),
+            key(IdentityKeyRole::Messaging, KeyType::X25519, 3),
+        ],
+        &[],
+        &Assurance::RoleSeparated,
+    )
+    .unwrap()
+}
+
+#[test]
+fn authenticator_keys_are_not_rotated() {
+    assert!(rotatable(IdentityKeyRole::Update).is_ok());
+    assert!(rotatable(IdentityKeyRole::Attestation).is_ok());
+    let e = rotatable(IdentityKeyRole::Authenticator).unwrap_err();
+    assert_eq!(e.code(), Some("vta/dids:notApplicableToRole"));
+}
+
+/// CONVENTIONS §10.1, VTI-KEY-134: the horizon is the longer of the document's
+/// validity period and the 24 h verifier cache cap — never shorter than it.
+#[test]
+fn vti_key_134_the_horizon_is_never_shorter_than_the_verifier_cache_cap() {
+    assert_eq!(horizon_secs(None), 86_400);
+    assert_eq!(horizon_secs(Some(3600)), 86_400);
+    assert_eq!(horizon_secs(Some(200_000)), 200_000);
+}
+
+/// CONVENTIONS §10.2: `activatesAt` no earlier than the horizon, and
+/// `overlapUntil` after the switch, or `overlapTooShort`.
+#[test]
+fn an_early_switch_or_an_empty_overlap_is_overlap_too_short() {
+    let now = 1_000_000;
+    let h = horizon_secs(None);
+    assert!(check_requested_schedule(now, h, None, None).is_ok());
+    assert!(check_requested_schedule(now, h, Some(now + h), Some(now + h + 1)).is_ok());
+    let e = check_requested_schedule(now, h, Some(now + h - 1), None).unwrap_err();
+    assert_eq!(e.code(), Some(OVERLAP_TOO_SHORT));
+    let e = check_requested_schedule(now, h, Some(now + 2 * h), Some(now + 2 * h)).unwrap_err();
+    assert_eq!(e.code(), Some(OVERLAP_TOO_SHORT));
+    // With no activatesAt, the overlap is judged against the horizon.
+    let e = check_requested_schedule(now, h, None, Some(now + h)).unwrap_err();
+    assert_eq!(e.code(), Some(OVERLAP_TOO_SHORT));
+}
+
+/// CONVENTIONS §10.2: a late apply defers the switch to its own horizon; it
+/// never brings the switch inside it.
+#[test]
+fn a_late_apply_defers_the_switch_never_advances_it() {
+    let s = Switch {
+        replaces: format!("{DID}#k"),
+        activates_at: Some(10 * HOUR + 86_400),
+        overlap_until: Some(12 * HOUR + 86_400),
+        horizon_secs: 86_400,
+        auto_retire: true,
+    };
+    assert_eq!(s.effective_activation(10 * HOUR), 10 * HOUR + 86_400);
+    // Published two hours later than the preview assumed.
+    assert_eq!(s.effective_activation(12 * HOUR), 12 * HOUR + 86_400);
+    assert_eq!(
+        s.effective_overlap_until(12 * HOUR + 86_400),
+        12 * HOUR + 86_401
+    );
+    let default = Switch {
+        activates_at: None,
+        overlap_until: None,
+        ..s
+    };
+    assert_eq!(default.effective_activation(0), 86_400);
+    assert_eq!(default.effective_overlap_until(86_400), 2 * 86_400);
+}
+
+/// VTI-KEY-184: each successor keeps its predecessor's algorithm unless the
+/// request names one; a named one the role does not take is refused, never
+/// substituted.
+#[test]
+fn vti_key_184_successors_keep_their_predecessors_algorithm() {
+    let doc = rendered();
+    let active = role_keys(&doc, IdentityKeyRole::Attestation).unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(
+        successor_types(IdentityKeyRole::Attestation, &active, None).unwrap(),
+        [KeyType::Ed25519, KeyType::Mldsa44]
+    );
+    assert_eq!(
+        successor_types(
+            IdentityKeyRole::Attestation,
+            &active,
+            Some(KeyType::Mldsa65)
+        )
+        .unwrap(),
+        [KeyType::Mldsa65, KeyType::Mldsa65]
+    );
+    let e =
+        successor_types(IdentityKeyRole::Attestation, &active, Some(KeyType::X25519)).unwrap_err();
+    assert_eq!(e.code(), Some("vta/dids:unsupportedKeyType"));
+}
+
+#[test]
+fn replace_names_active_keys_of_the_role_or_key_not_found() {
+    let doc = rendered();
+    let active = role_keys(&doc, IdentityKeyRole::Attestation).unwrap();
+    let all = choose_predecessors(IdentityKeyRole::Attestation, &active, None).unwrap();
+    assert_eq!(all, active);
+    let one = vec![active[1].verification_method.clone()];
+    let chosen = choose_predecessors(IdentityKeyRole::Attestation, &active, Some(&one)).unwrap();
+    assert_eq!(chosen, [active[1].clone()]);
+    // A fragment alone names the same key.
+    let fragment = active[0]
+        .verification_method
+        .split_once('#')
+        .map(|(_, f)| format!("#{f}"))
+        .unwrap();
+    let chosen =
+        choose_predecessors(IdentityKeyRole::Attestation, &active, Some(&[fragment])).unwrap();
+    assert_eq!(chosen, [active[0].clone()]);
+    // An operational key is not an attestation key.
+    let operational = role_keys(&doc, IdentityKeyRole::Operational).unwrap();
+    let e = choose_predecessors(
+        IdentityKeyRole::Attestation,
+        &active,
+        Some(&[operational[0].verification_method.clone()]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), Some(KEY_NOT_FOUND));
+    let e = choose_predecessors(IdentityKeyRole::Attestation, &[], None).unwrap_err();
+    assert_eq!(e.code(), Some(KEY_NOT_FOUND));
+}
+
+/// CONVENTIONS §10.2 phase 1: the successor joins the role beside its
+/// predecessor, which stays; the update role is never staged.
+#[test]
+fn phase_1_publishes_the_successor_beside_the_predecessor() {
+    let doc = rendered();
+    let successor = key(IdentityKeyRole::Operational, KeyType::Ed25519, 9);
+    let staged = stage_successors(
+        &doc,
+        IdentityKeyRole::Operational,
+        &[(KeyType::Ed25519, successor.public_key.clone())],
+    )
+    .unwrap();
+    let ops = role_keys(&staged, IdentityKeyRole::Operational).unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(
+        ops[0],
+        role_keys(&doc, IdentityKeyRole::Operational).unwrap()[0]
+    );
+    assert_eq!(
+        check_key_role_identity(&staged)
+            .unwrap()
+            .methods("operational")
+            .len(),
+        2
+    );
+    let e = stage_successors(&doc, IdentityKeyRole::Update, &[]).unwrap_err();
+    assert_eq!(e.code(), Some("vta/dids:notApplicableToRole"));
+}
+
+fn schedule(role: &str, side: ScheduleSide) -> KeySchedule {
+    KeySchedule {
+        key_id: format!("{DID}#k"),
+        did: DID.into(),
+        role: role.into(),
+        rotation_id: "pv_0123456789abcdef".into(),
+        side,
+        counterpart: format!("{DID}#other"),
+        started_in_version_id: "2-Qm".into(),
+        cache_horizon_at: 100,
+        switch_at: 100,
+        overlap_until: 200,
+        auto_retire: true,
+    }
+}
+
+/// VTI-KEY-122, CONVENTIONS §10.2 phase 3: a staged successor signs nothing
+/// before the switch; from the switch the predecessor signs nothing again.
+#[test]
+fn vti_key_122_staged_keys_wait_and_retiring_keys_stop_signing() {
+    let sign = KeyUse::GeneralSigning;
+    let artefact = KeyUse::AttestationArtefact { did: DID };
+    let messaging = KeyUse::IdentityMessaging { did: DID };
+
+    let s = schedule("operational", ScheduleSide::Successor);
+    assert_eq!(s.state_at(99), ScheduledState::Staged);
+    assert!(matches!(
+        check_schedule(&s, sign, 99),
+        Err(KeyUseRefusal::NotInUse {
+            state: "staged",
+            ..
+        })
+    ));
+    assert!(check_schedule(&s, messaging, 99).is_err());
+    assert!(check_schedule(&s, sign, 100).is_ok());
+
+    let p = schedule("operational", ScheduleSide::Predecessor);
+    assert!(check_schedule(&p, sign, 99).is_ok());
+    assert!(matches!(
+        check_schedule(&p, sign, 100),
+        Err(KeyUseRefusal::NotInUse {
+            state: "retiring",
+            ..
+        })
+    ));
+
+    let a = schedule("attestation", ScheduleSide::Predecessor);
+    assert!(check_schedule(&a, artefact, 99).is_ok());
+    assert!(check_schedule(&a, artefact, 150).is_err());
+    assert!(a.holds_role_at(150));
+    assert!(!a.holds_role_at(200));
+}
+
+/// CONVENTIONS §10.3: the VTA holds both messaging keys through the overlap
+/// and decrypts with either.
+#[test]
+fn a_messaging_key_decrypts_in_every_phase() {
+    let messaging = KeyUse::IdentityMessaging { did: DID };
+    for side in [ScheduleSide::Successor, ScheduleSide::Predecessor] {
+        let s = schedule("messaging", side);
+        for now in [0, 100, 150, 250] {
+            assert!(check_schedule(&s, messaging, now).is_ok(), "{side:?} {now}");
+        }
+    }
+}
+
+/// VTI-KEY-074: a schedule naming a role this build does not know refuses
+/// every use.
+#[test]
+fn an_unknown_role_in_a_schedule_refuses_everything() {
+    let s = schedule("seal", ScheduleSide::Successor);
+    assert_eq!(
+        check_schedule(&s, KeyUse::GeneralSigning, 1000),
+        Err(KeyUseRefusal::Unrecognised)
+    );
+}
+
+/// No key material in what a plan or the keys keyspace keeps of a rotation:
+/// identifiers and times only.
+#[test]
+fn a_switch_and_a_schedule_carry_no_key_material() {
+    let s = Switch {
+        replaces: format!("{DID}#k"),
+        activates_at: None,
+        overlap_until: None,
+        horizon_secs: 86_400,
+        auto_retire: true,
+    };
+    let v = serde_json::to_value(&s).unwrap();
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["autoRetire", "horizonSecs", "replaces"]
+    );
+    let v = serde_json::to_value(schedule("operational", ScheduleSide::Successor)).unwrap();
+    for k in v.as_object().unwrap().keys() {
+        assert!(
+            !k.to_lowercase().contains("secret") && !k.to_lowercase().contains("private"),
+            "{k}"
+        );
+    }
+}

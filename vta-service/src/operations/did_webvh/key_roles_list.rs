@@ -260,9 +260,11 @@ async fn list(
         let held =
             crate::operations::dids::role_keys::bindings_for(deps.stores.keys_ks, &log_did).await?;
         let protection = super::key_roles::derived_protection(deps.config);
+        let now = chrono::Utc::now().timestamp();
         for summary in roles.as_array_mut().into_iter().flatten() {
             for key in summary["keys"].as_array_mut().into_iter().flatten() {
                 add_custody(key, &held, protection)?;
+                scheduled_state(deps.stores.keys_ks, key, now).await?;
             }
             let role = summary["role"].as_str().unwrap_or_default().to_string();
             if let Some(keys) = summary["keys"].as_array_mut() {
@@ -423,6 +425,46 @@ fn pending_record(did: &str, plan: &Plan, asked: &[IdentityKeyRole]) -> Option<V
         record["successors"] = json!(successors);
     }
     Some(record)
+}
+
+/// A published key's place in a planned rotation, which only the custody
+/// projection states (CONVENTIONS §11: `staged` and `retiring` together tell
+/// an observer which published key the VTA is not signing with): a `staged`
+/// successor with its `activatesAt`, a `retiring` predecessor with its
+/// `retireAfter`, each naming its `rotationId`.
+async fn scheduled_state(
+    keys_ks: &crate::store::KeyspaceHandle,
+    key: &mut Value,
+    now: i64,
+) -> Result<(), AppError> {
+    if key["state"] != "active" {
+        return Ok(());
+    }
+    let Some(key_id) = key["custody"]["keyId"].as_str().map(str::to_string) else {
+        return Ok(());
+    };
+    let Some(schedule) = crate::operations::dids::role_keys::schedule(keys_ks, &key_id).await?
+    else {
+        return Ok(());
+    };
+    let at = |secs: i64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    match schedule.state_at(now) {
+        vta_key_roles::rotate::ScheduledState::Staged => {
+            key["state"] = json!("staged");
+            key["activatesAt"] = json!(at(schedule.switch_at));
+        }
+        vta_key_roles::rotate::ScheduledState::Retiring => {
+            key["state"] = json!("retiring");
+            key["retireAfter"] = json!(at(schedule.overlap_until));
+        }
+        _ => return Ok(()),
+    }
+    key["rotationId"] = json!(schedule.rotation_id);
+    Ok(())
 }
 
 /// The custody of one listed key (`IdentityKeyCustody`), from the custodian

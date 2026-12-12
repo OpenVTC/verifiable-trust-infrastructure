@@ -431,6 +431,15 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // Offset by `keys/export-secret`'s two codes, witnessed in the same
         // change, so the ceiling still falls.
         s::vta::dids::update::v1_2::error_codes::DOCUMENT_NOT_WRITABLE,
+        // vta/dids/keys/rotate/1.2 (key-roles step 9) at level 2 only: a
+        // `recoveryProof` is answered only after `awaitingRecoveryProof`, which
+        // needs level 3's recovery key (step 6). Every request carrying one is
+        // refused before it is read — `malformedRequest` without a commitment
+        // and `useRecoveryKey: true`, `assuranceLevelMismatch` below level 3,
+        // `unsupportedKeyType` at it — so no proof is ever verified. Witnessed
+        // when step 6 lands. (`recoveryCommitmentRequired` is rotate's too,
+        // baselined above for create.)
+        s::vta::dids::keys::rotate::v1_2::error_codes::RECOVERY_PROOF_INVALID,
         // BASELINE-END
     ]
 }
@@ -438,7 +447,10 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 /// The ceiling [`unwitnessed`]'s length may never exceed — a ratchet, not a
 /// count. Only *growing* the baseline past it needs an edit, which always
 /// wants a human decision.
-const UNWITNESSED_CEILING: usize = 351;
+///
+/// 352: raised by one for `vta/dids/keys/rotate`'s `recoveryProofInvalid`,
+/// unreachable until key-roles step 6 builds the recovery key (see its row).
+const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.
 fn declared_in_scope() -> BTreeMap<&'static str, (&'static str, DeclaredErrorCode)> {
