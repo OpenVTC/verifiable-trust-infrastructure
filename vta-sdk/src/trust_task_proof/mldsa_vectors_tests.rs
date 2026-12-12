@@ -31,6 +31,8 @@ const HASHES: &str =
     include_str!("../../tests/fixtures/vc-di-quantum-resistant/hashing-combined.json");
 const SIGNED_65_JCS: &str =
     include_str!("../../tests/fixtures/vc-di-quantum-resistant/signed-mldsa65-jcs-2024.json");
+const SIGNED_44_JCS: &str =
+    include_str!("../../tests/fixtures/vc-di-quantum-resistant/signed-mldsa44-jcs-2024.json");
 const SIGNED_65_RDFC: &str =
     include_str!("../../tests/fixtures/vc-di-quantum-resistant/signed-mldsa65-rdfc-2024.json");
 const MLDSA87_VECTOR: &str = include_str!("../../tests/fixtures/mldsa87-jcs-2024.json");
@@ -44,6 +46,12 @@ fn unhex(s: &str) -> Vec<u8> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The specification's ML-DSA-44 public key.
+fn spec_mldsa44_public() -> Vec<u8> {
+    let keys: Value = serde_json::from_str(KEYS).unwrap();
+    unhex(keys["mldsa44"]["publicKeyHex"].as_str().unwrap())
 }
 
 /// The specification's ML-DSA-65 public key.
@@ -239,6 +247,7 @@ async fn the_mldsa87_jcs_2024_vector_agrees_across_implementations() {
         "credentialSubject": { "id": "did:example:subject" },
     });
     let made_by_vti = vta_signing::di::sign_document(
+        vta_signing::di::DocumentSuites::From0_4,
         &vti,
         &fresh,
         kid,
@@ -353,6 +362,7 @@ async fn the_w3c_ml_dsa_suites_agree_across_implementations() {
         assert_eq!(tdk.get_public_bytes(), vti.public_key().as_bytes());
 
         let made_by_vti = vta_signing::di::sign_document(
+            vta_signing::di::DocumentSuites::From0_4,
             &vti,
             &document,
             &kid,
@@ -409,4 +419,71 @@ async fn the_w3c_ml_dsa_suites_agree_across_implementations() {
         .unwrap_or_else(|e| panic!("VTI's verifier accepts vta-signing's {suite:?}: {e:?}"));
         assert_eq!(verified.proofs()[0].cryptosuite, tdk_suite);
     }
+}
+
+/// `keys/sign-document/0.4`'s `mldsa44-jcs-2024`, against W3C's own vector:
+/// `vta-signing` builds the same proof configuration from the specification's
+/// credential — the document's `@context` copied into it — and the
+/// specification's hash data (two SHA-256 digests); the specification's proof,
+/// `proofValue` base64url (`u`), verifies under the specification's key
+/// through `vta-signing` and through VTI's verifier. Re-encoded base58btc, the
+/// same signature is refused.
+#[tokio::test]
+async fn the_w3c_mldsa44_jcs_2024_vector_verifies() {
+    let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    let signed: Value = serde_json::from_str(SIGNED_44_JCS).unwrap();
+    let mut unsigned = signed.clone();
+    let proof = unsigned.as_object_mut().unwrap().remove("proof").unwrap();
+    let mut config = proof.clone();
+    config.as_object_mut().unwrap().remove("proofValue");
+    let suite = vta_signing::di::Cryptosuite::MlDsa44Jcs2024;
+
+    let built = vta_signing::di::proof_config(
+        suite,
+        &unsigned,
+        proof["verificationMethod"].as_str().unwrap(),
+        proof["proofPurpose"].as_str().unwrap(),
+        proof["created"].as_str().unwrap(),
+        None,
+        None,
+    );
+    assert_eq!(
+        built, config,
+        "vta-signing builds the specification's configuration"
+    );
+
+    let hashes: Value = serde_json::from_str(HASHES).unwrap();
+    let hash_data = vta_signing::di::hash_data(suite, &unsigned, &config).unwrap();
+    assert_eq!(hash_data.len(), 64, "two SHA-256 digests");
+    assert_eq!(
+        hex(&hash_data),
+        hashes["mldsa44-jcs-2024"].as_str().unwrap()
+    );
+
+    let key =
+        vta_signing::PublicKey::ml_dsa(vta_signing::Algorithm::MlDsa44, &spec_mldsa44_public())
+            .unwrap();
+    assert!(proof["proofValue"].as_str().unwrap().starts_with('u'));
+    vta_signing::di::verify_document(&signed, &key).expect("the W3C vector verifies");
+
+    let right = OneKey {
+        vm: vm_of(&signed),
+        key: ResolvedKey::new(KeyType::MlDsa44, spec_mldsa44_public()),
+    };
+    let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &right)
+        .await
+        .expect("VTI's verifier accepts the specification's mldsa44-jcs-2024 credential");
+    assert_eq!(
+        verified.proofs()[0].cryptosuite,
+        CryptoSuite::MlDsa44Jcs2024
+    );
+
+    let (_, signature) = multibase::decode(proof["proofValue"].as_str().unwrap()).unwrap();
+    let mut rebased = signed.clone();
+    rebased["proof"]["proofValue"] =
+        multibase::encode(multibase::Base::Base58Btc, &signature).into();
+    assert!(matches!(
+        vta_signing::di::verify_document(&rebased, &key),
+        Err(vta_signing::VerifyError::Malformed(_))
+    ));
 }

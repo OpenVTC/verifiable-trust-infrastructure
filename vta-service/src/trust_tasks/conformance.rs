@@ -2127,7 +2127,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     vta_signing::di::proof_config(
                         vta_signing::di::Cryptosuite::MlDsa44Jcs2024,
                         &document,
-                        "did:example:community#attestation-mldsa44",
+                        "did:example:community#issuer-mldsa44",
                         "assertionMethod",
                         "2026-12-11T09:00:01Z",
                         None,
@@ -2141,12 +2141,12 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     specs::keys::sign_document::v0_4::Payload,
                     specs::keys::sign_document::v0_4::Response,
                     serde_json::json!({
-                        "keyId": "attestation-mldsa44",
+                        "keyId": "issuer-mldsa44",
                         "keyOwner": OWNER_DID,
                         "document": document
                     }),
                     serde_json::json!({
-                        "keyId": "attestation-mldsa44",
+                        "keyId": "issuer-mldsa44",
                         "signerDid": "did:example:community",
                         "document": secured,
                         "proof": proof

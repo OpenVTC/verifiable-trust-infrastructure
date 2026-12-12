@@ -355,10 +355,13 @@ pub fn finish_document(input: DocumentSigningInput, signature: &[u8]) -> Secured
 
 /// A proof over `document` by `signer`, under the suite its key decides
 /// ([`Cryptosuite::for_algorithm`]): `eddsa-jcs-2022` for Ed25519,
-/// `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` for ML-DSA.
-/// A signer answering a particular version of `keys/sign-document` checks
-/// [`DocumentSuites::for_algorithm`] first.
+/// `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` for ML-DSA —
+/// if `suites`, the version of `keys/sign-document` being answered, defines
+/// it. A key whose suite that version does not define is
+/// [`SignError::NoCryptosuite`], so a signer answering 0.3 can never put a
+/// base64url ML-DSA-44 / -65 proof in its answer.
 pub fn sign_document(
+    suites: DocumentSuites,
     signer: &dyn Signer,
     document: &Value,
     verification_method: &str,
@@ -367,7 +370,7 @@ pub fn sign_document(
     challenge: Option<&str>,
     domain: Option<&str>,
 ) -> Result<Secured, SignError> {
-    let Some(suite) = Cryptosuite::for_algorithm(signer.algorithm()) else {
+    let Some(suite) = suites.for_algorithm(signer.algorithm()) else {
         return Err(SignError::NoCryptosuite(signer.algorithm()));
     };
     let input = prepare_document(
@@ -490,6 +493,7 @@ mod tests {
 
     fn sign(secret: &SigningSecret) -> Secured {
         sign_document(
+            DocumentSuites::From0_4,
             secret,
             &document(),
             VM,
@@ -621,6 +625,7 @@ mod tests {
     fn a_challenge_and_a_domain_are_signed_and_cannot_be_dropped_or_swapped() {
         let secret = SigningSecret::ed25519([4; 32]);
         let secured = sign_document(
+            DocumentSuites::From0_4,
             &secret,
             &document(),
             VM,
@@ -699,8 +704,32 @@ mod tests {
         let ml65 = SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa65, &[6; 32]).unwrap();
 
         assert_eq!(
-            sign_document(&p256, &document(), VM, "assertionMethod", "t", None, None),
+            sign_document(
+                DocumentSuites::From0_4,
+                &p256,
+                &document(),
+                VM,
+                "assertionMethod",
+                "t",
+                None,
+                None
+            ),
             Err(SignError::NoCryptosuite(Algorithm::Es256))
+        );
+        // Answering 0.3, the one-call signer refuses the key rather than make
+        // a proof 0.3 cannot carry.
+        assert_eq!(
+            sign_document(
+                DocumentSuites::Through0_3,
+                &ml65,
+                &document(),
+                VM,
+                "assertionMethod",
+                "t",
+                None,
+                None
+            ),
+            Err(SignError::NoCryptosuite(Algorithm::MlDsa65))
         );
         // The key has a suite, but `keys/sign-document/0.3` does not define
         // it: 0.3 fixes every proofValue as base58btc, which ML-DSA-65's W3C

@@ -1113,6 +1113,69 @@ async fn vti_key_222_a_hybrid_identity_gets_the_proof_set_it_must_carry() {
     }
 }
 
+/// VTI-VTA-009 at 0.4: an ML-DSA-44 key bound to an identity's `attestation`
+/// role — the key the key-role templates publish — is refused
+/// `failedPrecondition` by `keys/sign-document/0.4`, as by 0.3: a suite 0.4
+/// defines for the key does not open this general door to it.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_vta_009_an_ml_dsa_44_attestation_key_is_refused_at_0_4() {
+    use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
+
+    const DID: &str = "did:webvh:QmBoundAttestation:example.com";
+    let f = Fixture::new().await;
+    let public = key_of_type(&f, "bound-pq", "mldsa44").await;
+    webvh_identity(&f, DID, &[("attestation", &public)]).await;
+    // Bound under the key's storage id, which owner namespaces prefix.
+    let vta_did = super::key_names::vta_did(&f.state).await;
+    let handle = vta_keys::owner::handle_of(&f.state.keys_ks, &f.auth.did, vta_did.as_deref())
+        .await
+        .unwrap();
+    let storage = vta_keys::owner::resolve(&f.state.keys_ks, handle.as_deref(), "bound-pq")
+        .await
+        .unwrap();
+    let binding = RoleBinding {
+        key_id: storage.clone(),
+        did: DID.into(),
+        role: "attestation".into(),
+        slot: KeySlot::Current,
+        assurance_level: 2,
+        export: ExportPolicy {
+            never_exportable: true,
+            in_backups: true,
+        },
+        preview_id: "p".into(),
+        bound_at: 0,
+    };
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(DID);
+
+    // Before the binding the key signs, so the refusal below is the role's.
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+    let out = sign_at(&f, uri, "bound-pq", credential.clone()).await;
+    assert!(out.status.is_success(), "{:#}", body(&out));
+
+    f.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}{storage}",
+                crate::operations::dids::role_keys::BINDING_PREFIX
+            ),
+            &binding,
+        )
+        .await
+        .unwrap();
+    let out = sign_at(&f, uri, "bound-pq", credential).await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:failedPrecondition",
+        "{:#}",
+        body(&out)
+    );
+    assert!(body(&out).pointer("/payload/document").is_none());
+}
+
 /// The 2,048-character bound is 0.4's too.
 #[test]
 fn signer_did_bound_is_the_0_4_schemas() {
