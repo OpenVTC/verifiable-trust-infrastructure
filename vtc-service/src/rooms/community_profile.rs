@@ -69,7 +69,9 @@ const FIRST_PASS: Duration = Duration::from_secs(90);
 const RETRY_BASE: Duration = Duration::from_secs(60);
 const RETRY_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const PROFILE_READ: &str = <profile_read::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const PROFILE_WRITE: &str = <profile_write::Payload as Payload>::TYPE_URI;
 
 /// The `ext` namespace in which a request to the VTA names the member it acts as — the
@@ -388,6 +390,7 @@ async fn attempt(
 /// carry over what the community does not manage, write the label and description — and
 /// the record members `requested` sets, when it sets them (empty: none). Answers the
 /// record members the written profile lists.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn write_at_vta(
     holder: &KeyHolder,
     vtc_did: &str,
@@ -445,6 +448,7 @@ async fn write_at_vta(
 /// `emoji` and `ext` dropped `recordMembers`. A read that fails is an error, not an empty
 /// profile: written blind, the profile would lose the `recordMembers` that let the room's
 /// writers reply and react, so the write stays pending and is retried.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 async fn carried_members(
     holder: &KeyHolder,
     vtc_did: &str,

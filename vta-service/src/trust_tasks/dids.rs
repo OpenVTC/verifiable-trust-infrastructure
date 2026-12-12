@@ -1,11 +1,11 @@
-//! `vta/dids/{list,get,methods/list}/0.1` — what every identity this VTA holds
-//! is, whatever its method (`operations::dids`;
+//! `vta/dids/{list,methods/list}/0.1` and `vta/dids/get/0.2` — what every
+//! identity this VTA holds is, whatever its method (`operations::dids`;
 //! `docs/05-design-notes/did-management.md`).
 //!
 //! | URI                             | Auth                       |
 //! |---------------------------------|----------------------------|
 //! | `vta/dids/list/0.1`             | context access, per DID    |
-//! | `vta/dids/get/0.1`              | the DID's context          |
+//! | `vta/dids/get/0.2` (and `0.1`)  | the DID's context          |
 //! | `vta/dids/methods/list/0.1`     | any authenticated          |
 
 use serde::Serialize;
@@ -148,14 +148,25 @@ pub(super) async fn handle_list(
     respond::<t::Response>(&doc, v)
 }
 
-/// `vta/dids/get/0.1`.
+/// `vta/dids/get/0.2` and `0.1`.
+///
+/// 0.2 differs only in its `did` bound: 4,096 characters to 0.1's 2,048, so an
+/// ML-DSA-65 or -87 `did:key` can be asked for (trust-tasks-tf #1552). The
+/// request is read with the version asked for, so 0.1 still refuses a longer
+/// one; both answer the same summary, which bounds no DID.
 pub(super) async fn handle_get(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::get::v0_1 as t;
-    if let Err(r) = parse_payload::<t::Payload>(&doc) {
+    use spec::get::v0_2 as t;
+    let parsed = if doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1 {
+        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+        parse_payload::<spec::get::v0_1::Payload>(&doc).map(drop)
+    } else {
+        parse_payload::<t::Payload>(&doc).map(drop)
+    };
+    if let Err(r) = parsed {
         return r;
     }
     let did = str_of(&doc.payload, "did").unwrap_or_default();
@@ -209,5 +220,56 @@ mod tests {
             filters_digest(&json!({ "contextId": "a", "limit": 5, "cursor": "x" })),
             filters_digest(&json!({ "contextId": "a" }))
         );
+    }
+
+    fn get_at(uri: &str, did: &str) -> TrustTask<Value> {
+        TrustTask::new(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            uri.parse::<trust_tasks_rs::TypeUri>().expect("uri"),
+            json!({ "did": did }),
+        )
+    }
+
+    fn code(out: &TrustTaskOutcome) -> String {
+        serde_json::from_slice::<Value>(&out.body).expect("JSON")["payload"]["code"]
+            .as_str()
+            .unwrap_or("<success>")
+            .to_string()
+    }
+
+    /// An ML-DSA-87 `did:key` (over 2,048 characters) is a `did` 0.2 can ask
+    /// about — answered as any DID this VTA does not hold is — and 0.1 cannot.
+    #[tokio::test]
+    async fn an_ml_dsa_87_did_key_is_asked_at_0_2_and_refused_at_0_1() {
+        use vta_signing::Signer as _;
+        let did =
+            vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[3; 32])
+                .expect("an ML-DSA-87 key")
+                .public_key()
+                .to_did_key();
+        assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let claims = crate::test_support::super_admin_claims();
+
+        let out = handle_get(
+            &state,
+            &claims,
+            get_at(vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2, &did),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/dids/get:notFound");
+
+        let out = handle_get(
+            &state,
+            &claims,
+            get_at(vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1, &did),
+        )
+        .await;
+        let refused = code(&out);
+        assert_ne!(
+            refused, "vta/dids/get:notFound",
+            "0.1 admits 2,048 characters"
+        );
+        assert_ne!(refused, "<success>");
     }
 }

@@ -657,3 +657,62 @@ async fn racing_writes_to_different_details_both_land() {
     assert_eq!(stored.label.as_deref(), Some("from the phone"));
     assert_eq!(stored.notes.as_deref(), Some("from the laptop"));
 }
+
+/// trust-tasks-tf #1552: an ML-DSA-87 `did:key` member is admitted at `rooms/keys/label/0.2`
+/// and refused at 0.1 by the spine's schema check, before any handler runs — and the 0.2
+/// request reaches the handler, which reads it and answers as for any member it does not
+/// act as.
+#[tokio::test]
+async fn an_ml_dsa_87_member_is_admitted_at_label_0_2_and_refused_at_0_1() {
+    let f = fixture().await;
+    let member = crate::trust_tasks::room_did_bound::ml_dsa_87_did_key();
+    assert!(member.chars().count() > 2048, "longer than 0.1 admits");
+    let payload = json!({ "roomId": ROOM, "member": member, "label": "PQ" });
+
+    #[allow(deprecated)] // the superseded version, still served
+    let at_0_1 = request(LABEL, payload.clone());
+    let refused = crate::trust_tasks::validate_payload(&f.state, LABEL, &at_0_1)
+        .await
+        .expect("0.1 refuses a member over 2,048 characters");
+    assert_eq!(code(&body(refused)), "malformedRequest");
+
+    let label_0_2 = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2;
+    let at_0_2 = request(label_0_2, payload);
+    assert!(
+        crate::trust_tasks::validate_payload(&f.state, label_0_2, &at_0_2)
+            .await
+            .is_none(),
+        "0.2 admits it"
+    );
+    let answered = body(handle_label(&f.state, &alice_caller(), at_0_2).await);
+    assert_eq!(code(&answered), "rooms/keys/label:notHeld", "{answered}");
+}
+
+/// The notices a VTA sends choose their version by the DIDs they carry: 0.1 while the
+/// member fits it, 0.2 for an ML-DSA-87 one (trust-tasks-tf #1552).
+#[test]
+fn a_moved_notice_for_an_ml_dsa_87_member_is_sent_at_0_2() {
+    let marker = room_groups::ReadMarker::new(3, None).unwrap();
+    let pq = crate::trust_tasks::room_did_bound::ml_dsa_87_did_key();
+    let doc = crate::trust_tasks::room_read_marker::moved_document(
+        None,
+        "did:key:zClient",
+        ROOM,
+        &pq,
+        &marker,
+    );
+    assert_eq!(
+        doc["type"],
+        vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2
+    );
+    let classical = crate::trust_tasks::room_read_marker::moved_document(
+        None,
+        "did:key:zClient",
+        ROOM,
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        &marker,
+    );
+    #[allow(deprecated)] // what a client from before #1552 reads
+    let v0_1 = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1;
+    assert_eq!(classical["type"], v0_1);
+}

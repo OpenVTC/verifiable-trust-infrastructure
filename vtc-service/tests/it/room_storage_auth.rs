@@ -35,6 +35,7 @@ const UPDATE: &str = "https://trusttasks.org/spec/vtc/storage/configs/update/0.3
 const SET: &str = "https://trusttasks.org/spec/vtc/storage/credentials/set/0.3";
 const RECIPIENT: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.1";
 const RECIPIENT_0_2: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.2";
+const RECIPIENT_0_3: &str = "https://trusttasks.org/spec/vtc/storage/credentials/recipient/0.3";
 
 const ROLE: &str = "arn:aws:iam::123456789012:role/northwind-rooms-writer";
 const SECRET: &str = "example-secret-not-a-real-one";
@@ -717,6 +718,22 @@ async fn vtc_storage_credentials_recipient_0_2_publishes_the_kem_key() {
 
     let v0_1 = send(&fix, &a, RECIPIENT, json!({})).await;
     assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
+}
+
+/// `vtc/storage/credentials/recipient/0.3` (trust-tasks-tf #1541): 0.2's
+/// answer, with `verificationMethod` bounded at 8,192 characters.
+#[tokio::test]
+async fn vtc_storage_credentials_recipient_0_3_answers_as_0_2_does() {
+    let fix = fixture(permits(false, true)).await;
+    let a = admin(&fix).await;
+    let at_0_2 = send(&fix, &a, RECIPIENT_0_2, json!({})).await;
+    let at_0_3 = send(&fix, &a, RECIPIENT_0_3, json!({})).await;
+    assert_eq!(at_0_3["payload"], at_0_2["payload"], "{at_0_3}");
+    assert_eq!(
+        at_0_3["type"],
+        format!("{RECIPIENT_0_3}#response"),
+        "answered at the version asked"
+    );
 }
 
 /// Item 3: a document that publishes another signing key — a rotation not yet

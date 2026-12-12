@@ -200,7 +200,7 @@ pub async fn cmd_rooms_owner_revoke(
     until: Option<chrono::DateTime<chrono::Utc>>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use vti_specs::rooms::owner::revoke::v0_1::Withdrawal;
+    use vti_specs::rooms::owner::revoke::v0_2::Withdrawal;
     let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     let mut raw: Vec<serde_json::Value> = Vec::new();
     for s in subjects {

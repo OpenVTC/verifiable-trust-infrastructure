@@ -81,6 +81,7 @@ enum Version {
     V0_1,
     V0_2,
     V0_3,
+    V0_4,
 }
 
 impl Version {
@@ -114,14 +115,27 @@ impl Version {
                     not_a_member: c::NOT_A_MEMBER,
                 }
             }
+            Self::V0_4 => {
+                use vti_specs::rooms::keys::read::v0_4::error_codes as c;
+                Codes {
+                    unreachable: c::HOST_UNREACHABLE,
+                    refused: c::HOST_REFUSED,
+                    cannot_open: c::CANNOT_OPEN,
+                    not_a_member: c::NOT_A_MEMBER,
+                }
+            }
         }
     }
 
     /// The code refusing a purpose, where this version declares one.
     fn purpose_code(self) -> Option<DeclaredErrorCode> {
         match self {
+            #[allow(deprecated)] // read/0.3 is still served beside 0.4
             Self::V0_3 => {
                 Some(vti_specs::rooms::keys::read::v0_3::error_codes::PURPOSE_NOT_GRANTED)
+            }
+            Self::V0_4 => {
+                Some(vti_specs::rooms::keys::read::v0_4::error_codes::PURPOSE_NOT_GRANTED)
             }
             _ => None,
         }
@@ -177,6 +191,7 @@ pub(super) async fn handle_read_v0_2(
 
 /// `rooms/keys/read/0.3`: 0.2's read, for the `purpose` the caller names (VTI-ACL-103),
 /// which is passed on to the host as `rooms/records/get/0.4`'s where the host serves it.
+#[allow(deprecated)] // read/0.3 is still served beside 0.4
 pub(super) async fn handle_read_v0_3(
     state: &AppState,
     auth: &AuthClaims,
@@ -185,13 +200,36 @@ pub(super) async fn handle_read_v0_3(
     if let Err(resp) = parse_payload::<vti_specs::rooms::keys::read::v0_3::Payload>(&doc) {
         return resp;
     }
+    read_with_purpose(state, auth, doc, Version::V0_3).await
+}
+
+/// `rooms/keys/read/0.4`: 0.3's read, its `host` and each record's `createdBy` admitting a
+/// 4,096-character DID (`rooms/_shared/0.4`, trust-tasks-tf #1552).
+pub(super) async fn handle_read_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(resp) = parse_payload::<vti_specs::rooms::keys::read::v0_4::Payload>(&doc) {
+        return resp;
+    }
+    read_with_purpose(state, auth, doc, Version::V0_4).await
+}
+
+/// 0.3 and 0.4: the `purpose` taken out and passed on, the rest read as the read it extends.
+async fn read_with_purpose(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+    version: Version,
+) -> TrustTaskOutcome {
     let mut doc = doc;
     let requested = doc
         .payload
         .as_object_mut()
         .and_then(|m| m.remove("purpose"))
         .and_then(|v| v.as_str().map(str::to_string));
-    read_within(state, auth, doc, Budget::DEFAULT, Version::V0_3, requested).await
+    read_within(state, auth, doc, Budget::DEFAULT, version, requested).await
 }
 
 /// [`handle_read_v0_2`] under `budget` — the tests' way to reach `notAttempted`.
@@ -204,8 +242,9 @@ pub(super) async fn read_v0_2_within(
     read_within(state, auth, doc, budget, Version::V0_2, None).await
 }
 
-/// 0.2 and 0.3, the latter's payload read as the former's (`extends`).
-#[allow(deprecated)] // the 0.2 payload type reads 0.3's too
+/// 0.2, 0.3 and 0.4, each payload read as 0.4's: 0.4 extends 0.3, which extends 0.2, and
+/// the spine has already held the request to the bounds of the version it names — so a
+/// `host` longer than 2,048 characters reaches here only at 0.4.
 async fn read_within(
     state: &AppState,
     auth: &AuthClaims,
@@ -214,7 +253,7 @@ async fn read_within(
     version: Version,
     requested: Option<String>,
 ) -> TrustTaskOutcome {
-    let req: vti_specs::rooms::keys::read::v0_2::Payload = match parse_payload(&doc) {
+    let req: vti_specs::rooms::keys::read::v0_4::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -351,7 +390,9 @@ async fn read(
         // The host holds the read to the purposes its authority chain states, where it
         // serves get/0.4 (`rooms/keys/read/0.3`); only a purpose that was named is passed.
         purpose: requested.clone(),
-        ask_v4: AtomicBool::new(version == Version::V0_3 && requested.is_some()),
+        ask_v4: AtomicBool::new(
+            matches!(version, Version::V0_3 | Version::V0_4) && requested.is_some(),
+        ),
     };
 
     match keys {

@@ -1053,7 +1053,7 @@ agent-names = "0.3"
 # 0.6.2 + `ml-dsa`: a verification method's RFC 9964 AKP `publicKeyJwk`
 # decodes to its ML-DSA key (length-checked, `priv` refused), so an ML-DSA
 # key published as a JWK resolves for Data Integrity as a Multikey does.
-affinidi-did-common = { version = "0.6.2", features = ["ml-dsa"] }
+affinidi-did-common = { version = "0.6.3", features = ["ml-dsa"] }
 
 # WebAuthn / passkey infrastructure: the relying party is our own
 # (`vti_webauthn::rp`, aws-lc-rs + ciborium), used through `vti-passkey` by the

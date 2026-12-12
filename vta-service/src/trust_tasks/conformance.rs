@@ -3859,6 +3859,41 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        (
+            uris::TASK_ROOMS_KEYS_WATCH_0_3,
+            checked!(
+                specs::rooms::keys::watch::v0_3::Payload,
+                specs::rooms::keys::watch::v0_3::Response,
+                json!({
+                    "member": "did:webvh:example.com:people:alice",
+                    "host": "did:web:rooms.example.com",
+                    "rooms": [
+                        { "roomId": "did:webvh:example.com:rooms:standup", "sinceVersion": 2071 },
+                        { "roomId": "did:webvh:example.com:rooms:deal" }
+                    ],
+                    "leaseSeconds": 120,
+                    "live": true
+                }),
+                json!({
+                    "member": "did:webvh:example.com:people:alice",
+                    "host": "did:web:rooms.example.com",
+                    "watches": [
+                        {
+                            "roomId": "did:webvh:example.com:rooms:standup",
+                            "armed": true,
+                            "live": true,
+                            "expiresAt": "2026-01-01T00:02:00Z"
+                        },
+                        {
+                            "roomId": "did:webvh:example.com:rooms:deal",
+                            "armed": false,
+                            "refused": "hostRefused",
+                            "hostCode": "rooms/watch:liveNotPermitted"
+                        }
+                    ]
+                })
+            ),
+        ),
         // ─── rooms/changed: a watch's signal ─────────────────────
         // One-way: the specification declares no response and this VTA answers
         // nothing, so the response side is the empty acknowledgement.
@@ -5691,6 +5726,47 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_BROWSE_0_7,
+            checked!(
+                specs::rooms::keys::browse::v0_7::Payload,
+                specs::rooms::keys::browse::v0_7::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "order": "newestFirst",
+                    "beforeVersion": 30412,
+                    "limit": 50,
+                    "maxPages": 1
+                }),
+                // "Load older" from the lowest version held: bounded above, so never
+                // comparable against the room's count, and the host's cursor for the page
+                // before it — bound to the same `beforeVersion`.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "records": [{
+                        "key": "q4bZ0sYw9LkVnT2xHcRe1A",
+                        "version": 30411,
+                        "epoch": 7,
+                        "status": "active",
+                        "updatedAt": "2026-01-01T00:00:00Z",
+                        "createdAt": "2026-01-01T00:00:00Z"
+                    }],
+                    "complete": false,
+                    "nextCursor": "n30411b30412",
+                    "verification": {
+                        "priorRoots": "noneHeld",
+                        "anchor": "notChecked",
+                        "count": "notComparable",
+                        "head": {
+                            "dataCommitment": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                            "recordCount": 30120,
+                            "headVersion": 30412
+                        }
+                    }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_READ_0_2,
             checked!(
                 specs::rooms::keys::read::v0_2::Payload,
@@ -5747,6 +5823,59 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::rooms::keys::read::v0_3::Payload,
                 specs::rooms::keys::read::v0_3::Response,
+                json!({
+                    "purpose": "personalisation",
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "keys": ["giXFLTGBdnnQJRoIsktuIg", "Hc7pY2wQe9tLmB4sVn1KxA", "q1Zr8mVbT0yWl3nK5xHc2A"]
+                }),
+                // The batch form: a record, a key the host does not hold, and one not come to.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "results": [
+                        {
+                            "key": "giXFLTGBdnnQJRoIsktuIg",
+                            "version": 412,
+                            "status": "active",
+                            "updatedAt": "2026-01-01T00:00:00Z",
+                            "createdAt": "2025-12-31T09:14:02Z",
+                            "createdBy": "did:webvh:example.com:people:alice",
+                            "bodyStoredAt": "2025-12-31T09:14:02Z",
+                            "author": "did:webvh:example.com:people:alice",
+                            "plaintext": "eyJ0aXRsZSI6IlByaWNpbmcgaG9sZHMifQ",
+                            "verification": {
+                                "trace": "verified",
+                                "priorRoots": "agree",
+                                "anchor": "notChecked",
+                                "head": {
+                                    "dataCommitment": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                                    "recordCount": 118,
+                                    "headVersion": 412
+                                }
+                            }
+                        },
+                        {
+                            "key": "Hc7pY2wQe9tLmB4sVn1KxA",
+                            "error": {
+                                "code": "rooms/keys/read:hostRefused",
+                                "message": "room host refused: notFound",
+                                "retryable": false,
+                                "details": { "code": "notFound", "reason": "no such record" }
+                            }
+                        },
+                        {
+                            "key": "q1Zr8mVbT0yWl3nK5xHc2A",
+                            "error": { "code": "rooms/keys/read:notAttempted", "retryable": true }
+                        }
+                    ]
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_READ_0_4,
+            checked!(
+                specs::rooms::keys::read::v0_4::Payload,
+                specs::rooms::keys::read::v0_4::Response,
                 json!({
                     "purpose": "personalisation",
                     "roomId": "did:webvh:example.com:rooms:northwind",
@@ -5991,6 +6120,43 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_ACT_0_13,
+            checked!(
+                specs::rooms::keys::act::v0_13::Payload,
+                specs::rooms::keys::act::v0_13::Response,
+                json!({
+                    "document": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a9",
+                        "type": "https://trusttasks.org/spec/rooms/watch/0.1#request",
+                        "issuer": "did:webvh:example.com:people:alice",
+                        "recipient": "did:web:rooms.example.com",
+                        "issuedAt": "2026-01-01T00:14:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "address": "did:webvh:example.com:people:alice-watches",
+                            "sinceVersion": 41
+                        }
+                    }
+                }),
+                json!({
+                    "principal": "did:webvh:example.com:people:alice",
+                    "document": {
+                        "id": "urn:uuid:00000000-0000-4000-8000-0000000000a9",
+                        "type": "https://trusttasks.org/spec/rooms/watch/0.1#request",
+                        "issuer": "did:webvh:example.com:people:alice",
+                        "recipient": "did:web:rooms.example.com",
+                        "issuedAt": "2026-01-01T00:14:00Z",
+                        "payload": {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "address": "did:webvh:example.com:people:alice-watches",
+                            "sinceVersion": 41
+                        },
+                        "proof": { "type": "DataIntegrityProof" }
+                    }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_LIST_0_2,
             checked!(
                 specs::rooms::keys::list::v0_2::Payload,
@@ -6040,6 +6206,32 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_LIST_0_4,
+            checked!(
+                specs::rooms::keys::list::v0_4::Payload,
+                specs::rooms::keys::list::v0_4::Response,
+                json!({ "includePersonal": true }),
+                json!({
+                    "rooms": [
+                        {
+                            "roomId": "did:webvh:example.com:rooms:northwind",
+                            "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                            "epoch": 4,
+                            "earliestReadableEpoch": 1,
+                            "personal": {
+                                "label": "Northwind tender",
+                                "updatedAt": "2026-01-01T00:00:00Z"
+                            },
+                            "readMarker": {
+                                "version": 415,
+                                "createdAt": "2026-01-01T10:14:02Z"
+                            }
+                        }
+                    ]
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1,
             checked!(
                 specs::rooms::keys::read_marker::set::v0_1::Payload,
@@ -6059,10 +6251,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2,
+            checked!(
+                specs::rooms::keys::read_marker::set::v0_2::Payload,
+                specs::rooms::keys::read_marker::set::v0_2::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "readMarker": { "version": 408, "createdAt": "2026-01-01T09:58:41Z" },
+                    "rewind": true
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "readMarker": { "version": 408, "createdAt": "2026-01-01T09:58:41Z" },
+                    "moved": true
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_LABEL_0_1,
             checked!(
                 specs::rooms::keys::label::v0_1::Payload,
                 specs::rooms::keys::label::v0_1::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "label": "Northwind tender",
+                    "removeNotes": true
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "personal": {
+                        "label": "Northwind tender",
+                        "updatedAt": "2026-01-01T00:00:00Z"
+                    },
+                    "changed": true
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_LABEL_0_2,
+            checked!(
+                specs::rooms::keys::label::v0_2::Payload,
+                specs::rooms::keys::label::v0_2::Response,
                 json!({
                     "roomId": "did:webvh:example.com:rooms:northwind",
                     "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
@@ -6109,10 +6342,62 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_KEYS_PROFILE_READ_0_2,
+            checked!(
+                specs::rooms::keys::profile::read::v0_2::Payload,
+                specs::rooms::keys::profile::read::v0_2::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:board",
+                    "host": "did:webvh:example.com:community"
+                }),
+                // Found one epoch down, below a rename by a member holding only `write`
+                // — what `resolve` answers when somebody tried.
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:board",
+                    "status": "found",
+                    "profile": { "name": "Board pack — 2027", "tags": ["board"], "emoji": "📋" },
+                    "author": "did:example:community",
+                    "issuedAt": "2026-10-15T09:30:02Z",
+                    "epoch": 4,
+                    "version": 87,
+                    "stale": true,
+                    "searched": { "fromEpoch": 5, "toEpoch": 4 },
+                    "rejected": [
+                        { "epoch": 5, "version": 93, "reason": "noAuthority", "author": "did:example:mallory" }
+                    ],
+                    "verification": { "trace": "verified", "priorRoots": "agree", "anchor": "notChecked" }
+                })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
             checked!(
                 specs::rooms::keys::profile::write::v0_1::Payload,
                 specs::rooms::keys::profile::write::v0_1::Response,
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:community",
+                    "profile": {
+                        "name": "Northwind renewal",
+                        "description": "Everything for the 2027 Northwind contract renewal.",
+                        "tags": ["deal", "renewal"],
+                        "emoji": "🤝"
+                    }
+                }),
+                json!({
+                    "roomId": "did:webvh:example.com:rooms:northwind",
+                    "outcome": "written",
+                    "key": "Qm4c8XkR2pVt7sLw0aJbYg",
+                    "version": 214,
+                    "epoch": 6
+                })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
+            checked!(
+                specs::rooms::keys::profile::write::v0_2::Payload,
+                specs::rooms::keys::profile::write::v0_2::Response,
                 json!({
                     "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:community",
@@ -6203,6 +6488,16 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_GROUP_CREATE_0_2,
+            checked!(
+                specs::rooms::owner::group::create::v0_2::Payload,
+                specs::rooms::owner::group::create::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind", "epoch": 1 })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
             checked!(
                 specs::rooms::owner::group::add::v0_3::Payload,
@@ -6218,10 +6513,45 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
+            checked!(
+                specs::rooms::owner::group::add::v0_4::Payload,
+                specs::rooms::owner::group::add::v0_4::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "keyPackage": "AAEAAgADAAQ" }),
+                // The response is 0.2's; what 0.3 adds is how an earlier removal is refused.
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "epoch": 2, "welcome": "AAEAAgADAAQ", "ratchetTree": "AAEAAgADAAQ" })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
             checked!(
                 specs::rooms::owner::group::remove::v0_4::Payload,
                 specs::rooms::owner::group::remove::v0_4::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "signingKeyId": "room-northwind-signing",
+                    "until": "2027-01-01T00:00:00Z",
+                    "reason": "Left the deal team" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "withdrawn": true,
+                    "revocation": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "revokedAt": "2026-10-16T09:29:58Z",
+                    "epoch": 4 })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
+            checked!(
+                specs::rooms::owner::group::remove::v0_5::Payload,
+                specs::rooms::owner::group::remove::v0_5::Response,
                 json!({ "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:northwind-community",
                     "member": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
@@ -6265,10 +6595,48 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_REVOKE_0_2,
+            checked!(
+                specs::rooms::owner::revoke::v0_2::Payload,
+                specs::rooms::owner::revoke::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "withdraw": [{ "kind": "subject",
+                        "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK" }],
+                    "reason": "Left the deal team" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 1, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "subject",
+                            "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                            "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 1,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "accepted",
+                        "head": { "sequence": 1,
+                            "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                        "inForceAt": "2026-10-16T09:30:00Z" }] })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
             checked!(
                 specs::rooms::owner::group::renew::v0_2::Payload,
                 specs::rooms::owner::group::renew::v0_2::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "host": "did:webvh:example.com:northwind-community",
+                    "reason": "Quarterly renewal" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind", "epoch": 5 })
+            ),
+        ),
+        (
+            uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
+            checked!(
+                specs::rooms::owner::group::renew::v0_3::Payload,
+                specs::rooms::owner::group::renew::v0_3::Response,
                 json!({ "roomId": "did:webvh:example.com:rooms:northwind",
                     "host": "did:webvh:example.com:northwind-community",
                     "reason": "Quarterly renewal" }),
@@ -9214,6 +9582,7 @@ type RespParts = (Value, ParseFn);
 /// so a fixture here is the last place a specimen phone number or address
 /// belongs — anything an implementer might copy is shaped to be obviously
 /// fictional.
+#[allow(deprecated)] // the predecessors of #1552's widened persona tasks: superseded, still served
 fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use vta_sdk::trust_tasks as u;
 
@@ -9350,6 +9719,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "correlation": { "severity": "high", "sharedAttributeCount": 1 }
                 }),
                 parses::<specs::persona::profile::compose::v1_1::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_PROFILE_COMPOSE_1_2,
+            (
+                // One claim of each form, so the witness exercises the
+                // untagged discrimination between a typed and a held claim.
+                json!({
+                    "contextId": CTX,
+                    "name": "Co-op",
+                    "claims": [
+                        { "type": "name.display", "valueType": "string", "value": "Fixture",
+                          "slot": "displayName" },
+                        { "type": "email.personal", "valueType": "string",
+                          "value": "fixture@example.test", "share": "pool" },
+                        { "attributeId": ATTR }
+                    ],
+                    "personaDid": PERSONA_DID,
+                    "label": "Fixture at the co-op"
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Payload>,
+                validates::<specs::persona::profile::compose::v1_2::Payload>,
+            ),
+            (
+                json!({
+                    "profileId": PROFILE, "scope": "pool", "version": 3,
+                    "pooled": [{ "attributeId": ATTR, "wasCreated": false }],
+                    "binding": { "personaDid": PERSONA_DID, "version": 4, "alsoBoundPersonaCount": 0 },
+                    "correlation": { "severity": "high", "sharedAttributeCount": 1 }
+                }),
+                parses::<specs::persona::profile::compose::v1_2::Response>,
             ),
         ),
         (
@@ -9581,6 +9981,22 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::binding::set::v1_1::Payload>,
+                validates::<specs::persona::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE,
+                    "version": 3, "materialisedClaimCount": 1, "boundAt": NOW,
+                    "correlation": { "severity": "none", "alsoBoundPersonaCount": 0 }
+                }),
+                parses::<specs::persona::binding::set::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_BINDING_GET_1_0,
             (
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
@@ -9595,6 +10011,23 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
                 }),
                 parses::<specs::persona::binding::get::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_BINDING_GET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID }),
+                parses::<specs::persona::binding::get::v1_1::Payload>,
+                validates::<specs::persona::binding::get::v1_1::Payload>,
+            ),
+            (
+                // Thin by construction: bound, a label, a count. There is
+                // nowhere in this shape to put a claim value.
+                json!({
+                    "contextId": CTX, "personaDid": PERSONA_DID, "bound": true,
+                    "profileId": PROFILE, "profileName": "Work", "claimCount": 1, "boundAt": NOW
+                }),
+                parses::<specs::persona::binding::get::v1_1::Response>,
             ),
         ),
         (
@@ -9639,6 +10072,21 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
                         "annotationsChanged": true }),
                 parses::<specs::persona::contact::put::v1_2::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_CONTACT_PUT_1_3,
+            (
+                // The annotating form: a star and a list, no revision.
+                json!({ "contextId": CTX, "contactId": CONTACT, "starred": true,
+                        "lists": [LIST_ID] }),
+                parses::<specs::persona::contact::put::v1_3::Payload>,
+                validates::<specs::persona::contact::put::v1_3::Payload>,
+            ),
+            (
+                json!({ "contactId": CONTACT, "rev": 2, "wasCreated": false,
+                        "annotationsChanged": true }),
+                parses::<specs::persona::contact::put::v1_3::Response>,
             ),
         ),
         (
@@ -9764,6 +10212,37 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            u::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "verifierDid": VERIFIER,
+                        "purpose": "age check at entry" }),
+                parses::<specs::persona::disclosure::preview::v1_1::Payload>,
+                validates::<specs::persona::disclosure::preview::v1_1::Payload>,
+            ),
+            (
+                json!({
+                    "previewId": PREVIEW,
+                    // Pairwise, not the persona DID: the account is not the face.
+                    "subject": SUBJECT,
+                    "claims": [
+                        { "type": "name.display", "value": "Fixture Name",
+                          "provenance": "selfAsserted", "rung": "whole",
+                          "newToThisVerifier": true },
+                        // A predicate claim carries NO value. That absence is
+                        // the point, and the witness shows it.
+                        { "type": "person.birthDate",
+                          "predicate": { "op": "gte", "arg": 18 },
+                          "provenance": "credentialBacked", "rung": "predicate",
+                          "newToThisVerifier": true }
+                    ],
+                    "renderer": { "id": "rcard", "drops": [] },
+                    "correlation": { "severity": "low" },
+                    "expiresAt": "2026-01-01T00:05:00Z"
+                }),
+                parses::<specs::persona::disclosure::preview::v1_1::Response>,
+            ),
+        ),
+        (
             u::TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
             (
                 json!({ "contextId": CTX, "previewId": PREVIEW, "challenge": "fixture-nonce" }),
@@ -9792,6 +10271,24 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "rungs": ["whole"], "disclosedAt": NOW
                 }]}),
                 parses::<specs::persona::disclosure::history::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
+            (
+                // The question the agent-scoped pool owes the holder: where has
+                // this fact reached.
+                json!({ "attributeType": "address.postal" }),
+                parses::<specs::persona::disclosure::history::v1_1::Payload>,
+                validates::<specs::persona::disclosure::history::v1_1::Payload>,
+            ),
+            (
+                json!({ "disclosures": [{
+                    "disclosureId": DISCLOSURE, "contextId": CTX, "verifierDid": VERIFIER,
+                    "personaDid": PERSONA_DID, "claimTypes": ["address.postal"],
+                    "rungs": ["whole"], "disclosedAt": NOW
+                }]}),
+                parses::<specs::persona::disclosure::history::v1_1::Response>,
             ),
         ),
         (
@@ -9935,6 +10432,19 @@ fn persona_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "contextId": CTX, "personaDid": PERSONA_DID,
                         "profileId": PROFILE, "version": 5 }),
                 parses::<specs::persona::local::binding::set::v1_0::Response>,
+            ),
+        ),
+        (
+            u::TASK_PERSONA_LOCAL_BINDING_SET_1_1,
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID, "profileId": PROFILE }),
+                parses::<specs::persona::local::binding::set::v1_1::Payload>,
+                validates::<specs::persona::local::binding::set::v1_1::Payload>,
+            ),
+            (
+                json!({ "contextId": CTX, "personaDid": PERSONA_DID,
+                        "profileId": PROFILE, "version": 5 }),
+                parses::<specs::persona::local::binding::set::v1_1::Response>,
             ),
         ),
     ]
@@ -10152,6 +10662,22 @@ fn did_summaries() -> Vec<Value> {
     vec![webvh.to_value(), webs.to_value(), key.to_value()]
 }
 
+/// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
+/// characters at most): over the 2,048 that `vta/dids/{get,resolve}/0.1` admit,
+/// within 0.2's 4,096.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[7; 32])
+            .expect("an ML-DSA-87 key")
+            .public_key()
+            .to_did_key();
+    assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+    did
+}
+
+// `vta/dids/{get,resolve}/0.1` are superseded by 0.2 and still served.
+#[allow(deprecated)]
 fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::vta::{contexts as ctx, services as svc, webvh as wv};
 
@@ -10336,6 +10862,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_GET_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::get::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_2::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_2::Response>,
+            ),
+        ),
+        (
             uris::TASK_VTA_DIDS_METHODS_LIST_0_1,
             (
                 json!({}),
@@ -10387,6 +10926,29 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "didResolutionMetadata": { "contentType": "application/did+json" },
                 }),
                 parses::<vti_specs::vta::dids::resolve::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_2,
+            (
+                // 0.2's one change: a `did` over 0.1's 2,048 characters.
+                json!({ "did": ml_dsa_87_did_key() }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": {
+                        "id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    },
+                    "didDocumentMetadata": {
+                        "created": "2026-10-02T09:12:00Z",
+                        "versionId": "2-QmBobEntryHash",
+                        "deactivated": false,
+                    },
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_2::Response>,
             ),
         ),
         (

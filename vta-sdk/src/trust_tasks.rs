@@ -310,9 +310,16 @@ pub const TASK_VTA_DIDS_LIST_0_1: &str =
     <vti_specs::vta::dids::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/get/0.1` — one identity's `DidSummary`; `notFound` for one
-/// the VTA holds no record of or the caller cannot reach.
+/// the VTA holds no record of or the caller cannot reach. Its `did` admits
+/// 2,048 characters, so an ML-DSA-65 or -87 `did:key` is asked for at 0.2.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_VTA_DIDS_GET_0_1: &str =
     <vti_specs::vta::dids::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/get/0.2` — 0.1 with a `did` of up to 4,096 characters
+/// (trust-tasks-tf #1552), which every `did:key` fits, ML-DSA-87's included.
+pub const TASK_VTA_DIDS_GET_0_2: &str =
+    <vti_specs::vta::dids::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
 /// level 2 or 3 from a key-role template (`schemaVersion` 3), under preview and
@@ -411,8 +418,17 @@ pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
 /// Resolution result back. For a client that cannot vet the address it
 /// connects to (a browser extension), so a DID whose host rebinds to a private
 /// address never turns it into a request forger. Auth: any authenticated.
+/// Its `did` admits 2,048 characters, so an ML-DSA-65 or -87 `did:key` is
+/// resolved at 0.2.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
     <vti_specs::vta::dids::resolve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/resolve/0.2` — 0.1 with a `did` of up to 4,096 characters
+/// and a request of up to 32,768 bytes (trust-tasks-tf #1552), so an
+/// ML-DSA-87 `did:key` is resolved and a request signed by one fits.
+pub const TASK_VTA_DIDS_RESOLVE_0_2: &str =
+    <vti_specs::vta::dids::resolve::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
 //
@@ -1301,8 +1317,15 @@ pub const TASK_ROOMS_KEYS_READ_0_2: &str =
 /// `spec/rooms/keys/read/0.3` — 0.2's, with the `purpose` the caller will use what
 /// it opens for (VTI-ACL-100 – 110); a purpose its entry does not grant is
 /// `purposeNotGranted`.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_READ_0_3: &str =
     <vti_specs::rooms::keys::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/read/0.4` — [`TASK_ROOMS_KEYS_READ_0_3`], its `createdBy` admitting a 4,096-character DID
+/// (`rooms/_shared/0.4`), so a record written by a member identified by an ML-DSA-65 or
+/// ML-DSA-87 `did:key` is answered (trust-tasks-tf #1552).
+pub const TASK_ROOMS_KEYS_READ_0_4: &str =
+    <vti_specs::rooms::keys::read::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/browse/0.3` — list a room's records at its host, and check the
 /// listing against what the host committed to, with the room's `lastPrune` passed through
@@ -1336,9 +1359,16 @@ pub const TASK_ROOMS_KEYS_BROWSE_0_5: &str =
 /// passed through to the host's `rooms/records/list/0.8`: an exclusive upper bound on
 /// `version`, so a surface loads older records from the lowest version it holds without
 /// keeping the host's cursor (trust-tasks-tf #1289). A host that cannot apply it is
-/// `hostRefused`. Auth: `roomOpen` capability. The version this SDK sends.
+/// `hostRefused`. Auth: `roomOpen` capability. Sent to a VTA that predates 0.7.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_BROWSE_0_6: &str =
     <vti_specs::rooms::keys::browse::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/browse/0.7` — [`TASK_ROOMS_KEYS_BROWSE_0_6`], its member and `createdBy` admitting a
+/// 4,096-character DID (`rooms/_shared/0.4`, trust-tasks-tf #1552). Auth: `roomOpen`
+/// capability. The version this SDK sends.
+pub const TASK_ROOMS_KEYS_BROWSE_0_7: &str =
+    <vti_specs::rooms::keys::browse::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/seal/0.2` — seal one record body with the room's current epoch key;
 /// it does not write. With `signAsPrincipal` the VTA signs the
@@ -1399,8 +1429,15 @@ pub const TASK_ROOMS_KEYS_ACT_0_11: &str =
 /// its own; that address may not be the client's own identifier, the VTA's or the
 /// member's (Producer item 6). A client with no such address asks its VTA to watch for it
 /// with [`TASK_ROOMS_KEYS_WATCH_0_1`].
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_ACT_0_12: &str =
     <vti_specs::rooms::keys::act::v0_12::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/act/0.13` — [`TASK_ROOMS_KEYS_ACT_0_12`], the document's `issuer` and `recipient` and the
+/// response's `principal` admitting a 4,096-character DID, so a member identified by an
+/// ML-DSA-65 or ML-DSA-87 `did:key` acts (trust-tasks-tf #1552). The table is 0.12's.
+pub const TASK_ROOMS_KEYS_ACT_0_13: &str =
+    <vti_specs::rooms::keys::act::v0_13::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/watch/0.1` — a member's own client asks its VTA to watch up to 64 rooms
 /// at one host for it: the VTA arms `rooms/watch/0.1` at the host for each room as the
@@ -1415,16 +1452,30 @@ pub const TASK_ROOMS_KEYS_WATCH_0_1: &str =
 /// first, while the client renews it (about once a minute; the host leases at most 120 s).
 /// Only on a room whose signal delay is `none`; the host's refusal is reported as
 /// `hostRefused` with `hostCode` `rooms/watch:liveNotPermitted` (trust-tasks-tf #1087).
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_WATCH_0_2: &str =
     <vti_specs::rooms::keys::watch::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/watch/0.3` — [`TASK_ROOMS_KEYS_WATCH_0_2`], its `member` and `host` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552).
+pub const TASK_ROOMS_KEYS_WATCH_0_3: &str =
+    <vti_specs::rooms::keys::watch::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/changed/0.1` — the VTA passes a room host's signal on to the client that
 /// armed the watch with [`TASK_ROOMS_KEYS_WATCH_0_1`]: the room, the member, the host and the
 /// room's latest version, nothing else, and no response. Sent once per arming, the way
 /// `task-consent/granted` is. Not in [`ALL_URIS`]: a VTA sends it and serves nothing under
 /// it.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_CHANGED_0_1: &str =
     <vti_specs::rooms::keys::changed::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/changed/0.2` — [`TASK_ROOMS_KEYS_CHANGED_0_1`], its `member` and `host` admitting a 4,096-character
+/// DID. Sent in place of 0.1 only where 0.1 cannot carry the member or host (a watch armed
+/// at [`TASK_ROOMS_KEYS_WATCH_0_3`] for such a member). Not in [`ALL_URIS`]: sent, never
+/// served.
+pub const TASK_ROOMS_KEYS_CHANGED_0_2: &str =
+    <vti_specs::rooms::keys::changed::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `rooms/changed/0.1` — a room's host tells a watch's address that the room moved past
 /// the version its member had read to: the room and its latest version, nothing about what
@@ -1458,8 +1509,15 @@ pub const TASK_ROOMS_KEYS_LIST_0_2: &str =
 /// `spec/rooms/keys/list/0.3` — [`TASK_ROOMS_KEYS_LIST_0_2`], with `includePersonal` also
 /// adding each entry's read marker ([`TASK_ROOMS_KEYS_READ_MARKER_SET_0_1`]) where one is
 /// held. Auth: `roomOpen` capability.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_LIST_0_3: &str =
     <vti_specs::rooms::keys::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/list/0.4` — [`TASK_ROOMS_KEYS_LIST_0_3`], each entry's `member` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552). Older versions leave out an entry whose member they cannot
+/// carry. Auth: `roomOpen` capability.
+pub const TASK_ROOMS_KEYS_LIST_0_4: &str =
+    <vti_specs::rooms::keys::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/read-marker/set/0.1` — tell the VTA where the member has now seen one
 /// room's conversation up to, so every one of their devices agrees on what is unread. Only
@@ -1467,36 +1525,66 @@ pub const TASK_ROOMS_KEYS_LIST_0_3: &str =
 /// marker in force and whether it `moved`. Kept beside the group state, sent to nobody but
 /// the member's own clients. Auth: `roomOpen` capability, and acting as the named `member`;
 /// a delegate is refused.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_1: &str =
     <vti_specs::rooms::keys::read_marker::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/read-marker/set/0.2` — [`TASK_ROOMS_KEYS_READ_MARKER_SET_0_1`], its `member` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552).
+pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_2: &str =
+    <vti_specs::rooms::keys::read_marker::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/read-marker/moved/0.1` — the VTA tells the member's other clients
 /// watching a room ([`TASK_ROOMS_KEYS_WATCH_0_1`]) that the member's read marker moved: the
 /// room, the member and the marker in force, no response. Not in [`ALL_URIS`]: a VTA sends
 /// it and serves nothing under it.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1: &str =
     <vti_specs::rooms::keys::read_marker::moved::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/read-marker/moved/0.2` — [`TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1`], its `member` admitting a 4,096-character DID.
+/// Sent in place of 0.1 only where 0.1 cannot carry the member. Not in [`ALL_URIS`].
+pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2: &str =
+    <vti_specs::rooms::keys::read_marker::moved::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/label/0.1` — set, change or remove the member's own private
 /// name, description, notes and tags for one room they hold, kept by this VTA
 /// beside the group state and sent nowhere else. Auth: `roomOpen` capability, and
 /// acting as the named `member`; a delegate is refused.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_LABEL_0_1: &str =
     <vti_specs::rooms::keys::label::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/label/0.2` — [`TASK_ROOMS_KEYS_LABEL_0_1`], its `member` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552). Auth: as 0.1.
+pub const TASK_ROOMS_KEYS_LABEL_0_2: &str =
+    <vti_specs::rooms::keys::label::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/profile/read/0.1` — what a room calls itself: the agent finds the
 /// room's profile where only a key holder can compute it (`profile_key(E)`, from the epoch's
 /// storage key), fetches and opens it as the member, and returns the newest one whose
 /// author held `curate` or `admin` — reporting any it ignored. Auth: `roomOpen` capability.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_PROFILE_READ_0_1: &str =
     <vti_specs::rooms::keys::profile::read::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/profile/read/0.2` — [`TASK_ROOMS_KEYS_PROFILE_READ_0_1`], its `host` and each statement's `author` admitting
+/// a 4,096-character DID (trust-tasks-tf #1552).
+pub const TASK_ROOMS_KEYS_PROFILE_READ_0_2: &str =
+    <vti_specs::rooms::keys::profile::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/keys/profile/write/0.1` — name a room for its members: the agent signs the
 /// profile as the member, with their authority chain inside it, seals it under the current
 /// epoch and stores it at the host as the member; or retracts it (`clear`). Auth:
 /// `roomOpen` capability, and never a delegate — it signs as the principal.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_1: &str =
     <vti_specs::rooms::keys::profile::write::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/keys/profile/write/0.2` — [`TASK_ROOMS_KEYS_PROFILE_WRITE_0_1`], its `host` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552).
+pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_2: &str =
+    <vti_specs::rooms::keys::profile::write::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/owner/invite/0.1` — mint a Verifiable Invitation Credential in the
 /// room's own name. Joining is consent, and this is the artefact.
@@ -1554,6 +1642,11 @@ pub const TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_3: &str =
 pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_1: &str =
     "https://trusttasks.org/spec/rooms/owner/group/create/0.1";
 
+/// `spec/rooms/owner/group/create/0.2` — [`TASK_ROOMS_OWNER_GROUP_CREATE_0_1`], its DIDs admitting 4,096 characters
+/// (trust-tasks-tf #1552).
+pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_2: &str =
+    <vti_specs::rooms::owner::group::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/rooms/owner/group/add/0.3` — admit a member's KeyPackage to a room's group:
 /// advance the room's epoch at its host first, then this agent's group, and return the
 /// Welcome for the caller to deliver with `rooms/keys/welcome`. A request that repeats the
@@ -1567,8 +1660,15 @@ pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_1: &str =
 /// request's own advance (`{code, reason}`).
 /// Auth: `credentialWrite` capability, plus the caller's `admin` authority credential for
 /// the room in this agent's vault.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_OWNER_GROUP_ADD_0_3: &str =
     <vti_specs::rooms::owner::group::add::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/owner/group/add/0.4` — [`TASK_ROOMS_OWNER_GROUP_ADD_0_3`], its `member` and `host` admitting a 4,096-character
+/// DID, so a member identified by an ML-DSA-65 or ML-DSA-87 `did:key` is admitted
+/// (trust-tasks-tf #1552). An earlier removal is settled as at 0.3.
+pub const TASK_ROOMS_OWNER_GROUP_ADD_0_4: &str =
+    <vti_specs::rooms::owner::group::add::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/owner/group/remove/0.4` — remove a member from a sealed room, either tier.
 /// On an `attributed` room, withdraw first: the agent signs the room's next revocation list
@@ -1583,16 +1683,28 @@ pub const TASK_ROOMS_OWNER_GROUP_ADD_0_3: &str =
 /// Auth: `credentialWrite` capability, the caller's `admin` authority credential for the
 /// room in this agent's vault, and — on an `attributed` room — control of the room's signing
 /// key (`signingKeyId`, refused `noSigningKey` when absent there).
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_4: &str =
     <vti_specs::rooms::owner::group::remove::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/owner/group/remove/0.5` — [`TASK_ROOMS_OWNER_GROUP_REMOVE_0_4`], its `member` and `host` admitting a
+/// 4,096-character DID (trust-tasks-tf #1552). Settles an earlier removal as 0.4 does.
+pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_5: &str =
+    <vti_specs::rooms::owner::group::remove::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/owner/revoke/0.1` — withdraw credentials a room issued: the agent signs the
 /// room's next revocation list as the room, keeps it, and delivers it to each host serving
 /// the room with `rooms/revocations/put`. With nothing to withdraw, it re-delivers the list
 /// it holds. Auth: `credentialWrite`, control of the room's signing key, and the caller's
 /// `admin` authority credential for the room in this agent's vault.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_OWNER_REVOKE_0_1: &str =
     <vti_specs::rooms::owner::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/owner/revoke/0.2` — [`TASK_ROOMS_OWNER_REVOKE_0_1`], each `subject` and host admitting a 4,096-character DID
+/// (trust-tasks-tf #1552).
+pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str =
+    <vti_specs::rooms::owner::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/rooms/owner/group/renew/0.2` — renew a sealed room: advance its group with a
 /// commit that adds and removes nobody, and the room's epoch at its host with that commit
@@ -1603,8 +1715,14 @@ pub const TASK_ROOMS_OWNER_REVOKE_0_1: &str =
 /// this request's own advance only).
 /// Auth: `credentialWrite` capability, plus the caller's `admin` authority credential for
 /// the room in this agent's vault.
+#[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
 pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_2: &str =
     <vti_specs::rooms::owner::group::renew::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/rooms/owner/group/renew/0.3` — [`TASK_ROOMS_OWNER_GROUP_RENEW_0_2`], its `host` admitting a 4,096-character DID
+/// (trust-tasks-tf #1552). Settles an earlier removal as 0.2 does.
+pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_3: &str =
+    <vti_specs::rooms::owner::group::renew::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/memory/delete/0.1` — remove one entry by key (`not_found` if
 /// absent). Auth: context access. Payload:
@@ -1646,6 +1764,12 @@ pub const TASK_PERSONA_ATTRIBUTE_PROMOTE_1_1: &str =
 /// `spec/persona/profile/compose/1.1`
 pub const TASK_PERSONA_PROFILE_COMPOSE_1_1: &str =
     "https://trusttasks.org/spec/persona/profile/compose/1.1";
+
+/// `spec/persona/profile/compose/1.2` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_PROFILE_COMPOSE_1_2: &str =
+    "https://trusttasks.org/spec/persona/profile/compose/1.2";
 
 /// `spec/persona/profile/retire/1.0`
 pub const TASK_PERSONA_PROFILE_RETIRE_1_0: &str =
@@ -1694,9 +1818,21 @@ pub const TASK_PERSONA_WORLD_DELETE_1_0: &str =
 pub const TASK_PERSONA_BINDING_SET_1_0: &str =
     "https://trusttasks.org/spec/persona/binding/set/1.0";
 
+/// `spec/persona/binding/set/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_BINDING_SET_1_1: &str =
+    "https://trusttasks.org/spec/persona/binding/set/1.1";
+
 /// `spec/persona/binding/get/1.0`
 pub const TASK_PERSONA_BINDING_GET_1_0: &str =
     "https://trusttasks.org/spec/persona/binding/get/1.0";
+
+/// `spec/persona/binding/get/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_BINDING_GET_1_1: &str =
+    "https://trusttasks.org/spec/persona/binding/get/1.1";
 
 /// `spec/persona/binding/list/1.0`
 pub const TASK_PERSONA_BINDING_LIST_1_0: &str =
@@ -1709,6 +1845,12 @@ pub const TASK_PERSONA_CONTACT_DELETE_1_0: &str =
 /// `spec/persona/contact/put/1.2`
 pub const TASK_PERSONA_CONTACT_PUT_1_2: &str =
     "https://trusttasks.org/spec/persona/contact/put/1.2";
+
+/// `spec/persona/contact/put/1.3` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_CONTACT_PUT_1_3: &str =
+    "https://trusttasks.org/spec/persona/contact/put/1.3";
 
 /// `spec/persona/contact/get/1.1`
 pub const TASK_PERSONA_CONTACT_GET_1_1: &str =
@@ -1738,6 +1880,12 @@ pub const TASK_PERSONA_CONTACT_LISTS_DELETE_1_0: &str =
 pub const TASK_PERSONA_DISCLOSURE_PREVIEW_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/preview/1.0";
 
+/// `spec/persona/disclosure/preview/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_DISCLOSURE_PREVIEW_1_1: &str =
+    "https://trusttasks.org/spec/persona/disclosure/preview/1.1";
+
 /// `spec/persona/disclosure/present/1.0`
 pub const TASK_PERSONA_DISCLOSURE_PRESENT_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/present/1.0";
@@ -1745,6 +1893,12 @@ pub const TASK_PERSONA_DISCLOSURE_PRESENT_1_0: &str =
 /// `spec/persona/disclosure/history/1.0`
 pub const TASK_PERSONA_DISCLOSURE_HISTORY_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/history/1.0";
+
+/// `spec/persona/disclosure/history/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_DISCLOSURE_HISTORY_1_1: &str =
+    "https://trusttasks.org/spec/persona/disclosure/history/1.1";
 
 /// `spec/persona/correlation/analyze/1.2` — where the holder's identities
 /// link. Each finding names its plain-language cause `reason` (1.1's `why`).
@@ -1778,6 +1932,12 @@ pub const TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0: &str =
 /// `spec/persona/local/binding/set/1.0`
 pub const TASK_PERSONA_LOCAL_BINDING_SET_1_0: &str =
     "https://trusttasks.org/spec/persona/local/binding/set/1.0";
+
+/// `spec/persona/local/binding/set/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_LOCAL_BINDING_SET_1_1: &str =
+    "https://trusttasks.org/spec/persona/local/binding/set/1.1";
 
 // ─── Application-state slice (spec/vta/app-state/*) ──────────────────────
 //
@@ -3861,6 +4021,7 @@ pub const ALL_URIS: &[&str] = &[
     // Method-neutral DIDs (spec/vta/dids/*)
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
+    TASK_VTA_DIDS_GET_0_2,
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_KEYS_LIST_1_1,
@@ -3875,6 +4036,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
+    TASK_VTA_DIDS_RESOLVE_0_2,
     // Keys slice
     TASK_KEYS_LIST_0_2,
     TASK_KEYS_CREATE_0_1,
@@ -4099,10 +4261,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_KEYS_READ_0_1,
     TASK_ROOMS_KEYS_READ_0_2,
     TASK_ROOMS_KEYS_READ_0_3,
+    TASK_ROOMS_KEYS_READ_0_4,
     TASK_ROOMS_KEYS_BROWSE_0_3,
     TASK_ROOMS_KEYS_BROWSE_0_4,
     TASK_ROOMS_KEYS_BROWSE_0_5,
     TASK_ROOMS_KEYS_BROWSE_0_6,
+    TASK_ROOMS_KEYS_BROWSE_0_7,
     TASK_ROOMS_KEYS_SEAL_0_2,
     TASK_ROOMS_KEYS_SEAL_0_3,
     TASK_ROOMS_KEYS_ACT_0_8,
@@ -4110,17 +4274,24 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_KEYS_ACT_0_10,
     TASK_ROOMS_KEYS_ACT_0_11,
     TASK_ROOMS_KEYS_ACT_0_12,
+    TASK_ROOMS_KEYS_ACT_0_13,
     TASK_ROOMS_KEYS_WATCH_0_1,
     TASK_ROOMS_KEYS_WATCH_0_2,
+    TASK_ROOMS_KEYS_WATCH_0_3,
     TASK_ROOMS_CHANGED_0_1,
     TASK_ROOMS_KEYS_FILE_KEY_0_2,
     TASK_ROOMS_KEYS_FILE_KEY_0_3,
     TASK_ROOMS_KEYS_LIST_0_2,
     TASK_ROOMS_KEYS_LIST_0_3,
+    TASK_ROOMS_KEYS_LIST_0_4,
     TASK_ROOMS_KEYS_LABEL_0_1,
+    TASK_ROOMS_KEYS_LABEL_0_2,
     TASK_ROOMS_KEYS_READ_MARKER_SET_0_1,
+    TASK_ROOMS_KEYS_READ_MARKER_SET_0_2,
     TASK_ROOMS_KEYS_PROFILE_READ_0_1,
+    TASK_ROOMS_KEYS_PROFILE_READ_0_2,
     TASK_ROOMS_KEYS_PROFILE_WRITE_0_1,
+    TASK_ROOMS_KEYS_PROFILE_WRITE_0_2,
     TASK_ROOMS_OWNER_INVITE_0_1,
     TASK_ROOMS_OWNER_REGISTER_0_2,
     TASK_ROOMS_OWNER_REGISTER_0_3,
@@ -4129,10 +4300,15 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_2,
     TASK_ROOMS_OWNER_ISSUE_AUTHORITY_0_3,
     TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+    TASK_ROOMS_OWNER_GROUP_CREATE_0_2,
     TASK_ROOMS_OWNER_GROUP_ADD_0_3,
+    TASK_ROOMS_OWNER_GROUP_ADD_0_4,
     TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
+    TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
     TASK_ROOMS_OWNER_REVOKE_0_1,
+    TASK_ROOMS_OWNER_REVOKE_0_2,
     TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
+    TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
     TASK_VTA_MEMORY_DELETE_0_1,
     // External accounts (`external/*`)
     TASK_EXTERNAL_ACCOUNTS_LIST_0_2,
@@ -4303,6 +4479,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_ATTRIBUTE_PURGE_VERSION_1_0,
     TASK_PERSONA_ATTRIBUTE_PROMOTE_1_1,
     TASK_PERSONA_PROFILE_COMPOSE_1_1,
+    TASK_PERSONA_PROFILE_COMPOSE_1_2,
     TASK_PERSONA_PROFILE_RETIRE_1_0,
     TASK_PERSONA_PROFILE_REINSTATE_1_0,
     TASK_PERSONA_PROFILE_USAGE_1_0,
@@ -4315,10 +4492,13 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_WORLD_LIST_1_0,
     TASK_PERSONA_WORLD_DELETE_1_0,
     TASK_PERSONA_BINDING_SET_1_0,
+    TASK_PERSONA_BINDING_SET_1_1,
     TASK_PERSONA_BINDING_GET_1_0,
+    TASK_PERSONA_BINDING_GET_1_1,
     TASK_PERSONA_BINDING_LIST_1_0,
     TASK_PERSONA_CONTACT_DELETE_1_0,
     TASK_PERSONA_CONTACT_PUT_1_2,
+    TASK_PERSONA_CONTACT_PUT_1_3,
     TASK_PERSONA_CONTACT_GET_1_1,
     TASK_PERSONA_CONTACT_LIST_1_1,
     TASK_PERSONA_CONTACT_LISTS_PUT_1_1,
@@ -4326,8 +4506,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_CONTACT_LISTS_SHOW_1_0,
     TASK_PERSONA_CONTACT_LISTS_DELETE_1_0,
     TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+    TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
     TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
     TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
+    TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
     TASK_PERSONA_CORRELATION_ANALYZE_1_2,
     TASK_PERSONA_RENDERERS_LIST_1_0,
     TASK_PERSONA_CLAIM_TYPES_LIST_1_0,
@@ -4336,6 +4518,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_LOCAL_PROFILE_LIST_1_0,
     TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0,
     TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+    TASK_PERSONA_LOCAL_BINDING_SET_1_1,
     // Policy slice (spec/policy/*)
     TASK_POLICY_LIST_0_3,
     TASK_POLICY_GET_0_1,

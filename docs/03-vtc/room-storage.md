@@ -84,6 +84,12 @@ The page forgets the key the moment it is sealed. If the browser cannot seal —
 refusal, or no console key enrolled — the page says so and shows the terminal command
 instead.
 
+The community serves the task at 0.1, 0.2 (which adds `kemKey`, the X-Wing key for the
+post-quantum sealed transfer v2) and 0.3 (0.2 with the verification method bounded at
+8,192 characters rather than 1,200). A community whose verification method is longer
+than 1,200 characters answers only at 0.3 and refuses 0.1 and 0.2, naming 0.3. `cnm`
+asks 0.3 first, then 0.2 from a community that does not serve it.
+
 From a terminal holding an administrator's `cnm` profile:
 
 ```sh

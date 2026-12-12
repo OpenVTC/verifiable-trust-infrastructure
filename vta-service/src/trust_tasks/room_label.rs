@@ -34,9 +34,15 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vti_common::acl::Capability;
 use vti_common::error::AppError;
+// `label` is read and answered as 0.2 at both served versions: 0.2 is 0.1 with `member`
+// admitting a 4,096-character DID (trust-tasks-tf #1552), and the spine holds a 0.1 request
+// to 0.1's bound before it is dispatched; the answer echoes the request's `member`.
 use vti_specs::rooms::keys::{
-    label::v0_1 as label_spec, list::v0_2 as list_spec, list::v0_3 as list_v0_3,
+    label::v0_2 as label_spec, list::v0_2 as list_spec, list::v0_3 as list_v0_3,
+    list::v0_4 as list_v0_4,
 };
+
+use super::room_did_bound::{ROOM_DID_MAX_CHARS, ROOM_DID_MAX_CHARS_BEFORE_1552};
 
 use crate::auth::AuthClaims;
 use crate::operations::{room_groups, room_member};
@@ -47,7 +53,7 @@ use super::helpers::{
     parse_payload, reject_declared, reject_with, success_response,
 };
 
-/// `rooms/keys/label/0.1`.
+/// `rooms/keys/label/0.1` and `0.2`.
 pub(super) async fn handle_label(
     state: &AppState,
     auth: &AuthClaims,
@@ -283,7 +289,16 @@ pub(super) async fn handle_list_v0_2(
         Ok(r) => r.include_personal == Some(true),
         Err(resp) => return resp,
     };
-    match list_rooms(state, auth, &doc, include_personal, false).await {
+    match list_rooms(
+        state,
+        auth,
+        &doc,
+        include_personal,
+        false,
+        ROOM_DID_MAX_CHARS_BEFORE_1552,
+    )
+    .await
+    {
         Ok(payload) => respond::<list_spec::Response>(&doc, payload),
         Err(r) => r,
     }
@@ -294,6 +309,7 @@ pub(super) async fn handle_list_v0_2(
 /// 0.2's answer, with — under the same `includePersonal`, and only then — each entry's read
 /// marker (`rooms/keys/read-marker/set/0.1`) where one is held, which has the label's
 /// audience: the caller acting as the member, and nobody else.
+#[allow(deprecated)] // superseded by 0.4, still served to clients that ask at 0.3
 pub(super) async fn handle_list_v0_3(
     state: &AppState,
     auth: &AuthClaims,
@@ -314,8 +330,56 @@ pub(super) async fn handle_list_v0_3(
         Ok(r) => r.include_personal == Some(true),
         Err(resp) => return resp,
     };
-    match list_rooms(state, auth, &doc, include_personal, include_personal).await {
+    match list_rooms(
+        state,
+        auth,
+        &doc,
+        include_personal,
+        include_personal,
+        ROOM_DID_MAX_CHARS_BEFORE_1552,
+    )
+    .await
+    {
         Ok(payload) => respond::<list_v0_3::Response>(&doc, payload),
+        Err(r) => r,
+    }
+}
+
+/// `rooms/keys/list/0.4` (trust-tasks-tf #1552): 0.3, each entry's `member` admitting a
+/// 4,096-character DID. 0.2 and 0.3 leave out an entry whose member is longer than the
+/// 2,048 characters their schemas admit — an ML-DSA-65 or -87 `did:key` — rather than
+/// answer with what they cannot carry.
+pub(super) async fn handle_list_v0_4(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(r) = super::helpers::require_capability(
+        state,
+        auth,
+        &doc,
+        Capability::RoomOpen,
+        "listing the rooms this VTA holds keys for",
+    )
+    .await
+    {
+        return r;
+    }
+    let include_personal = match parse_payload::<list_v0_4::Payload>(&doc) {
+        Ok(r) => r.include_personal == Some(true),
+        Err(resp) => return resp,
+    };
+    match list_rooms(
+        state,
+        auth,
+        &doc,
+        include_personal,
+        include_personal,
+        ROOM_DID_MAX_CHARS,
+    )
+    .await
+    {
+        Ok(payload) => respond::<list_v0_4::Response>(&doc, payload),
         Err(r) => r,
     }
 }
@@ -337,13 +401,15 @@ where
 }
 
 /// The entries every served `rooms/keys/list` version shares, with the member's label when
-/// `with_label` and their read marker when `with_marker`.
+/// `with_label` and their read marker when `with_marker`. A member longer than
+/// `member_max_chars` — the version's bound on `member` — is left out.
 async fn list_rooms(
     state: &AppState,
     auth: &AuthClaims,
     doc: &TrustTask<Value>,
     with_label: bool,
     with_marker: bool,
+    member_max_chars: usize,
 ) -> Result<Value, TrustTaskOutcome> {
     let delegate = match super::room_act::is_delegate(state, auth).await {
         Ok(d) => d,
@@ -361,7 +427,10 @@ async fn list_rooms(
     };
 
     let mut rooms = Vec::with_capacity(members.len());
-    for m in &members {
+    for m in members
+        .iter()
+        .filter(|m| super::room_did_bound::fits(m.persona(), member_max_chars))
+    {
         let held = room_groups::held_room(&state.room_groups_ks, m)
             .await
             .map_err(|e| app_error_to_reject(doc, e))?;

@@ -954,8 +954,9 @@ fn needs_network_probe(did: &str) -> bool {
 }
 
 async fn resolves_now(did: &str, resolver_url: Option<&str>) -> bool {
-    let mut builder =
-        DIDCacheConfigBuilder::default().with_host_policy(vta_sdk::resolver::webvh_host_policy());
+    let mut builder = DIDCacheConfigBuilder::default()
+        .with_host_policy(vta_sdk::resolver::webvh_host_policy())
+        .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES);
     if let Some(url) = resolver_url {
         builder = builder.with_network_mode(url);
     }

@@ -157,6 +157,7 @@ pub(crate) mod received;
 mod room_act;
 mod room_catch_up;
 pub(crate) mod room_changed;
+mod room_did_bound;
 mod room_group;
 pub(crate) mod room_key_watch;
 mod room_keys;
@@ -840,8 +841,11 @@ fn carries_personal_state(type_uri: &str) -> bool {
     let bare = type_uri.split('#').next().unwrap_or(type_uri);
     bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_1
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_2
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_3
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_4
         || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1
+        || bare == vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2
 }
 
 /// Responses that carry a bearer artefact whose task is not classed as
@@ -1037,7 +1041,9 @@ fn is_hcp_notice_answer(body: &[u8]) -> bool {
 /// the line's time is when the member read the room, which no log may record
 /// (`rooms/keys/read-marker/set/0.1` recipient item 9).
 fn logs_receipt(type_uri: &str) -> bool {
-    type_uri.split('#').next() != Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1)
+    let bare = type_uri.split('#').next();
+    bare != Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1)
+        && bare != Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2)
 }
 
 /// Attach this agent's Data-Integrity proof to a success response.
@@ -3564,6 +3570,9 @@ dispatch_table! {
     // (trust-tasks-tf #1087). Same handler; the type picks the version.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_2 => room_key_watch::handle_watch
         [ Mutating None true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_WATCH_0_3 => room_key_watch::handle_watch
+        [ Mutating None true ],
     vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1 => notifications::handle_notify
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_NOTIFICATIONS_RELAY_0_1 => notifications::handle_relay
@@ -3844,6 +3853,9 @@ dispatch_table! {
     // 0.3: the `purpose` a read is made for, passed on as get/0.4's.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_0_3 => room_read::handle_read_v0_3
         [ Mutating Secret true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_0_4 => room_read::handle_read_v0_4
+        [ Mutating Secret true ],
     // Metadata only, and still `actsAsSubject`: the presentation names a member
     // of the room to the host it is shown to. 0.3 adds the room's `lastPrune` (as
     // `prunedAt`), passed through from list 0.5; 0.1 and 0.2 are not served.
@@ -3857,6 +3869,9 @@ dispatch_table! {
         [ None Metadata true ],
     // 0.6: 0.5, and `beforeVersion` passed through to list/0.8 (trust-tasks-tf #1289).
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_6 => room_group::handle_browse_v0_6
+        [ None Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7 => room_group::handle_browse_v0_7
         [ None Metadata true ],
     // `actsAsSubject`: under `signAsPrincipal` it signs the record body as the member.
     // 0.3 accepts the members a room's `recordMembers` governs, which 0.2 refuses.
@@ -3881,6 +3896,9 @@ dispatch_table! {
     // 0.12: 0.11, with `rooms/watch/0.1` (`read`) in the table.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_12 => room_act::handle_act_v0_12
         [ None Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13 => room_act::handle_act_v0_13
+        [ None Metadata true ],
     // 0.2: each entry names its member; `includePersonal` adds the member's own label.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_2 => room_label::handle_list_v0_2
         [ None Metadata false ],
@@ -3888,13 +3906,22 @@ dispatch_table! {
     // nowhere, its text never logged or audited (`rooms/keys/label/0.1` items 9–10).
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_1 => room_label::handle_label
         [ Mutating Metadata false ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LABEL_0_2 => room_label::handle_label
+        [ Mutating Metadata false ],
     // 0.3: 0.2, with `includePersonal` adding the member's read marker.
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_3 => room_label::handle_list_v0_3
+        [ None Metadata false ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_LIST_0_4 => room_label::handle_list_v0_4
         [ None Metadata false ],
     // The member's read marker for a room: this VTA's storage only, told to the member's
     // other watching clients and nobody else, never logged or audited
     // (`rooms/keys/read-marker/set/0.1` items 6-9).
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_1 => room_read_marker::handle_set
+        [ Mutating Metadata false ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_READ_MARKER_SET_0_2 => room_read_marker::handle_set
         [ Mutating Metadata false ],
     // The room's own profile. `actsAsSubject` both ways: the reads and writes reach the
     // room's host as the member, presenting their grant. `read` returns what a sealed room
@@ -3902,6 +3929,12 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_1 => room_profile::handle_read
         [ None Secret true ],
     vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_1 => room_profile::handle_write
+        [ Mutating Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_READ_0_2 => room_profile::handle_read
+        [ None Secret true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_KEYS_PROFILE_WRITE_0_2 => room_profile::handle_write
         [ Mutating Metadata true ],
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_INVITE_0_1 => room_owner::handle_invite
         [ Mutating Metadata false ],
@@ -3927,6 +3960,9 @@ dispatch_table! {
     // Founding a room's group keeps everything inside this agent.
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1 => room_owner_group::handle_create
         [ Mutating Metadata false ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_2 => room_owner_group::handle_create
+        [ Mutating Metadata false ],
     // `actsAsSubject`, like register: it advances the room at its host in the
     // principal's name, presenting their `admin` authority.
     // 0.2: a repeated admission is answered with its kept Welcome (item 8).
@@ -3934,19 +3970,31 @@ dispatch_table! {
     // `hostUnreachable` carries its `stage` (trust-tasks-tf #824).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_3 => room_owner_group::handle_add_v0_3
         [ Mutating Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_4 => room_owner_group::handle_add_v0_3
+        [ Mutating Metadata true ],
     // The mirror of add: same host, same authority, the other direction. On an attributed
     // room the member's credentials are withdrawn at the host first, signed with the room's
     // key (trust-tasks-tf #804, #821); on a private room the leaf alone, `withdrawn: false`
     // (0.4, trust-tasks-tf #975). 0.1 and 0.3 are superseded by 0.4 and not served.
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4 => room_owner_group::handle_remove_v0_4
         [ Mutating Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5 => room_owner_group::handle_remove_v0_4
+        [ Mutating Metadata true ],
     // Signs as the room and delivers to every host serving it, presenting the
     // principal's `admin` authority — `actsAsSubject`, like the group verbs.
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1 => room_owner_revoke::handle_revoke
         [ Mutating Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2 => room_owner_revoke::handle_revoke
+        [ Mutating Metadata true ],
     // And renewal: same host, same authority, no membership change.
     // 0.2: settles an earlier removal as add 0.3 does (trust-tasks-tf #824).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2 => room_owner_group::handle_renew_v0_2
+        [ Mutating Metadata true ],
+    // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3 => room_owner_group::handle_renew_v0_2
         [ Mutating Metadata true ],
     // ─── Application-state slice (spec/vta/app-state/*) ──────────
     // Versioned, namespaced per-context JSON the VTA stores but never
@@ -3991,6 +4039,10 @@ dispatch_table! {
     // Values arrive in new claims; the response is identifiers and counts.
     vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_1 => persona::handle_profile_compose
         [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_2 => persona::handle_profile_compose
+        [ Mutating None false ],
     // Clears every binding to a face and marks it retired; reversible, and
     // nothing is removed. Identifiers only.
     vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_RETIRE_1_0 => persona::handle_profile_retire
@@ -4026,15 +4078,27 @@ dispatch_table! {
     // projection into a context — a push across the trust boundary.
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_SET_1_0 => persona::handle_binding_set
         [ Mutating Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_BINDING_SET_1_1 => persona::handle_binding_set
+        [ Mutating Metadata false ],
     // Context-callable and deliberately thin: whether bound, the label, a
     // claim count. Never contents.
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_GET_1_0 => persona::handle_binding_get
+        [ None Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_BINDING_GET_1_1 => persona::handle_binding_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_LIST_1_0 => persona::handle_binding_list
         [ None Metadata false ],
     // Contacts are a third party's disclosed data held for the holder.
     // With the holder's own annotations, and their lists. Never sent anywhere.
     vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_PUT_1_2 => persona::handle_contact_put
+        [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_PUT_1_3 => persona::handle_contact_put
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_GET_1_1 => persona::handle_contact_get
         [ None Metadata false ],
@@ -4054,11 +4118,19 @@ dispatch_table! {
     // caller must not have.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_0 => persona::handle_disclosure_history
         [ None Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_1 => persona::handle_disclosure_history
+        [ None Metadata false ],
     // Two calls that cannot be collapsed: present consumes a single-use token
     // only preview can mint. preview is Mutating despite looking like a read,
     // because that token is durable state — and it is what makes the summary
     // unskippable.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0 => persona::handle_disclosure_preview
+        [ Mutating Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1 => persona::handle_disclosure_preview
         [ Mutating Metadata false ],
     // The only task in the family that releases personal data to a third party.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PRESENT_1_0 => persona::handle_disclosure_present
@@ -4082,6 +4154,10 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0 => persona::handle_local_profile_delete
         [ Destructive None false ],
     vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_0 => persona::handle_local_binding_set
+        [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_1 => persona::handle_local_binding_set
         [ Mutating None false ],
     // ─── Config slice ────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_CONFIG_SHOW_0_1 => config::handle_get
@@ -4208,6 +4284,10 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1 => dids::handle_get
         [ None Metadata false ],
+    // 0.2 admits a 4,096-character `did` (an ML-DSA-65 or -87 `did:key`);
+    // same handler, which reads the request at the version asked.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2 => dids::handle_get
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1 => dids::handle_methods_list
         [ None Metadata false ],
     // Any DID, not one the VTA holds: fetched under the egress policy for a
@@ -4215,6 +4295,10 @@ dispatch_table! {
     // with no state change; discloses public DID material (the spec's
     // `exposure.discloses: metadata`).
     vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1 => did_resolve::handle_resolve
+        [ None Metadata false ],
+    // 0.2: a 4,096-character `did` and a 32,768-byte request, so an ML-DSA-87
+    // `did:key` resolves and a request it signs fits. Same handler.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2 => did_resolve::handle_resolve
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2 => webvh::handle_dids_create

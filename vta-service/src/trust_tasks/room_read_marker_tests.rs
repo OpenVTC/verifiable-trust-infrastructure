@@ -426,6 +426,7 @@ async fn list_0_3_returns_the_marker_only_when_asked() {
     set(&f, marker(415, Some(SEEN_AT))).await;
     let alice = client(ALICE_PHONE, "alice");
     let listed = list(&f, LIST_0_3, &alice, json!({ "includePersonal": true })).await;
+    #[allow(deprecated)] // list/0.3 is superseded by 0.4 and still served
     let _: vti_specs::rooms::keys::list::v0_3::Response =
         serde_json::from_value(listed["payload"].clone()).unwrap();
     assert_eq!(

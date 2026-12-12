@@ -42,7 +42,7 @@ const FACET_PUT: &str = "https://trusttasks.org/spec/persona/facet/put/1.0";
 const ATTR_DELETE: &str = "https://trusttasks.org/spec/persona/attribute/delete/1.0";
 const ATTR_PURGE_VERSION: &str = "https://trusttasks.org/spec/persona/attribute/purge-version/1.0";
 const ATTR_PROMOTE: &str = "https://trusttasks.org/spec/persona/attribute/promote/1.1";
-const PROFILE_COMPOSE: &str = "https://trusttasks.org/spec/persona/profile/compose/1.1";
+const PROFILE_COMPOSE: &str = "https://trusttasks.org/spec/persona/profile/compose/1.2";
 const PROFILE_RETIRE: &str = "https://trusttasks.org/spec/persona/profile/retire/1.0";
 const PROFILE_REINSTATE: &str = "https://trusttasks.org/spec/persona/profile/reinstate/1.0";
 const PROFILE_USAGE: &str = "https://trusttasks.org/spec/persona/profile/usage/1.0";
@@ -51,24 +51,29 @@ const PROFILE_PUT: &str = "https://trusttasks.org/spec/persona/profile/put/1.1";
 const PROFILE_GET: &str = "https://trusttasks.org/spec/persona/profile/get/1.0";
 const PROFILE_LIST: &str = "https://trusttasks.org/spec/persona/profile/list/1.0";
 const PROFILE_DELETE: &str = "https://trusttasks.org/spec/persona/profile/delete/1.0";
-const BINDING_SET: &str = "https://trusttasks.org/spec/persona/binding/set/1.0";
-const BINDING_GET: &str = "https://trusttasks.org/spec/persona/binding/get/1.0";
+const BINDING_SET: &str = "https://trusttasks.org/spec/persona/binding/set/1.1";
+const BINDING_GET: &str = "https://trusttasks.org/spec/persona/binding/get/1.1";
 const BINDING_LIST: &str = "https://trusttasks.org/spec/persona/binding/list/1.0";
 const CORRELATION: &str = "https://trusttasks.org/spec/persona/correlation/analyze/1.2";
 const RENDERERS: &str = "https://trusttasks.org/spec/persona/renderers/list/1.0";
 const CLAIM_TYPES: &str = "https://trusttasks.org/spec/persona/claim-types/list/1.0";
-const DISCLOSURE_HISTORY: &str = "https://trusttasks.org/spec/persona/disclosure/history/1.0";
-const PREVIEW: &str = "https://trusttasks.org/spec/persona/disclosure/preview/1.0";
+const DISCLOSURE_HISTORY: &str = "https://trusttasks.org/spec/persona/disclosure/history/1.1";
+const PREVIEW: &str = "https://trusttasks.org/spec/persona/disclosure/preview/1.1";
 const PRESENT: &str = "https://trusttasks.org/spec/persona/disclosure/present/1.0";
 const LOCAL_PROFILE_PUT: &str = "https://trusttasks.org/spec/persona/local/profile/put/1.1";
 const LOCAL_PROFILE_GET: &str = "https://trusttasks.org/spec/persona/local/profile/get/1.0";
 const LOCAL_PROFILE_LIST: &str = "https://trusttasks.org/spec/persona/local/profile/list/1.0";
 const LOCAL_PROFILE_DELETE: &str = "https://trusttasks.org/spec/persona/local/profile/delete/1.0";
-const LOCAL_BINDING_SET: &str = "https://trusttasks.org/spec/persona/local/binding/set/1.0";
-const CONTACT_PUT: &str = "https://trusttasks.org/spec/persona/contact/put/1.2";
+const LOCAL_BINDING_SET: &str = "https://trusttasks.org/spec/persona/local/binding/set/1.1";
+const CONTACT_PUT: &str = "https://trusttasks.org/spec/persona/contact/put/1.3";
 const CONTACT_GET: &str = "https://trusttasks.org/spec/persona/contact/get/1.1";
 const CONTACT_LIST: &str = "https://trusttasks.org/spec/persona/contact/list/1.1";
 const CONTACT_DELETE: &str = "https://trusttasks.org/spec/persona/contact/delete/1.0";
+// The predecessors trust-tasks-tf #1552 widened, still served: a DID member
+// of at most 2,048 characters where the versions above admit 4,096.
+const BINDING_SET_1_0: &str = "https://trusttasks.org/spec/persona/binding/set/1.0";
+const BINDING_GET_1_0: &str = "https://trusttasks.org/spec/persona/binding/get/1.0";
+const CONTACT_PUT_1_2: &str = "https://trusttasks.org/spec/persona/contact/put/1.2";
 
 const CTX: &str = "ctx-persona-e2e";
 
@@ -2902,7 +2907,7 @@ async fn a_name_change_is_answerable_end_to_end() {
                 "disclosure/history: {status} {body}"
             );
             let payload = payload_of(&body).clone();
-            serde_json::from_value::<vti_specs::persona::disclosure::history::v1_0::Response>(
+            serde_json::from_value::<vti_specs::persona::disclosure::history::v1_1::Response>(
                 payload.clone(),
             )
             .unwrap_or_else(|e| panic!("does not match the published schema: {e}\n{payload:#}"));
@@ -3276,7 +3281,7 @@ async fn a_face_composed_in_a_context_stays_there_until_promoted() {
     .await;
     assert!(!refused(status, &body), "compose: {status} {body}");
     let out = payload_of(&body).clone();
-    serde_json::from_value::<compose::v1_1::Response>(out.clone())
+    serde_json::from_value::<compose::v1_2::Response>(out.clone())
         .unwrap_or_else(|e| panic!("does not match the published schema: {e}\n{out:#}"));
     assert_eq!(out["scope"], "local");
     assert!(out.get("pooled").is_none(), "{out}");
@@ -4685,4 +4690,138 @@ async fn the_contact_annotation_tasks_refuse_what_they_declare() {
         payload_of(&body)["details"]["limit"],
         vta_persona::MAX_LISTS
     );
+}
+
+// ---------------------------------------------------------------------------
+// Post-quantum persona DIDs (trust-tasks-tf #1552)
+// ---------------------------------------------------------------------------
+
+/// An ML-DSA-87 `did:key`: some 3,500 characters, over the 2,048 the first
+/// persona versions admit and within the 4,096 their successors do.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[11; 32])
+            .expect("ML-DSA-87 key from seed")
+            .public_key()
+            .to_did_key();
+    assert!(
+        (2_049..=4_096).contains(&did.len()),
+        "the fixture must sit between the two bounds, it is {} characters",
+        did.len()
+    );
+    did
+}
+
+/// `binding/set/1.1` binds a post-quantum persona DID; `1.0` refuses the same
+/// request, binds nothing, and `binding/get/1.0` will not even ask about it.
+#[tokio::test]
+async fn an_ml_dsa_persona_did_binds_at_1_1_and_is_refused_at_1_0() {
+    let (router, ctx) = build_test_app().await;
+    let holder = authed_holder(&ctx, "pq-binding", &[]).await;
+    let persona = ml_dsa_87_did_key();
+
+    let attr = put_attribute(&router, &holder, "name.display", "Ada").await;
+    let (status, body) = post(
+        &router,
+        &holder,
+        PROFILE_PUT,
+        json!({ "name": "pq", "entries": [{ "ref": attr }] }),
+    )
+    .await;
+    assert!(!refused(status, &body), "profile/put: {status} {body}");
+    let profile = payload_of(&body)["profileId"]
+        .as_str()
+        .expect("profileId")
+        .to_string();
+    let set = json!({ "contextId": CTX, "personaDid": persona, "profileId": profile });
+
+    let (status, body) = post(&router, &holder, BINDING_SET_1_0, set.clone()).await;
+    assert!(
+        refused(status, &body),
+        "binding/set/1.0 must refuse a DID over 2,048 characters: {status} {body}"
+    );
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(!refused(status, &body), "binding/get/1.1: {status} {body}");
+    assert_eq!(
+        payload_of(&body)["bound"],
+        false,
+        "the refused 1.0 request bound something: {body}"
+    );
+
+    let (status, body) = post(&router, &holder, BINDING_SET, set).await;
+    assert!(!refused(status, &body), "binding/set/1.1: {status} {body}");
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(!refused(status, &body), "binding/get/1.1: {status} {body}");
+    assert_eq!(payload_of(&body)["bound"], true, "{body}");
+    assert_eq!(payload_of(&body)["personaDid"], persona.as_str());
+
+    // 1.0's answer could not carry this DID, so 1.0 is not asked about it.
+    let (status, body) = post(
+        &router,
+        &holder,
+        BINDING_GET_1_0,
+        json!({ "contextId": CTX, "personaDid": persona }),
+    )
+    .await;
+    assert!(
+        refused(status, &body),
+        "binding/get/1.0 must refuse a DID over 2,048 characters: {status} {body}"
+    );
+}
+
+/// `contact/put/1.3` records a peer whose DID is post-quantum; `1.2` refuses it.
+#[tokio::test]
+async fn an_ml_dsa_subject_did_is_a_contact_at_1_3_and_refused_at_1_2() {
+    let (router, ctx) = build_test_app().await;
+    let scoped = authed(&ctx, "pq-contact", "admin", &[CTX]).await;
+    let put = json!({
+        "contextId": CTX,
+        "subjectDid": ml_dsa_87_did_key(),
+        "knownByPersona": "did:key:z6MkPersonaKnows",
+        "document": {
+            "claims": [
+                { "type": "name.display", "value": "Grace", "valueType": "string" }
+            ]
+        },
+    });
+
+    let (status, body) = post(&router, &scoped, CONTACT_PUT_1_2, put.clone()).await;
+    assert!(
+        refused(status, &body),
+        "contact/put/1.2 must refuse a subjectDid over 2,048 characters: {status} {body}"
+    );
+
+    let (status, body) = post(&router, &scoped, CONTACT_PUT, put).await;
+    assert!(!refused(status, &body), "contact/put/1.3: {status} {body}");
+    let contact_id = payload_of(&body)["contactId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no contactId in {body}"))
+        .to_string();
+    assert_eq!(
+        payload_of(&body)["wasCreated"],
+        true,
+        "the refused 1.2 request created the contact: {body}"
+    );
+
+    let (status, body) = post(
+        &router,
+        &scoped,
+        CONTACT_GET,
+        json!({ "contextId": CTX, "contactId": contact_id }),
+    )
+    .await;
+    assert!(!refused(status, &body), "contact/get: {status} {body}");
 }

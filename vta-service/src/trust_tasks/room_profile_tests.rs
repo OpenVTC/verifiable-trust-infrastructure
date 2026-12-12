@@ -2137,6 +2137,67 @@ async fn browse_0_6_names_its_refusals() {
     );
 }
 
+// --- rooms/keys/browse/0.7 (trust-tasks-tf #1552) -------------------------------------------
+// 0.6 with DID members admitting 4,096 characters, served by the same handler.
+
+const BROWSE_0_7: &str = vta_sdk::trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7;
+
+async fn browse_v0_7(v: &Vta, room: &str, host: &str, extra: Value) -> Value {
+    let mut payload = json!({ "roomId": room, "host": host });
+    for (k, val) in extra.as_object().unwrap() {
+        payload[k] = val.clone();
+    }
+    body(
+        super::super::room_group::handle_browse_v0_7(
+            &v.state,
+            &admin(),
+            request(BROWSE_0_7, payload),
+        )
+        .await,
+    )
+}
+
+/// browse/0.7 names its refusals at its own version: no membership is `notAMember`, a
+/// host nobody answers at is `hostUnreachable`, and `beforeVersion` at a host without
+/// list/0.8 is `hostRefused` with the host's refusal.
+#[tokio::test]
+async fn browse_0_7_names_its_refusals() {
+    let mut s = sealed_room().await;
+    let stranger = Party::new().did;
+    let got = browse_v0_7(&s.owner, &stranger, &s.host.did, json!({})).await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::NOT_A_MEMBER.to_string(),
+        "{got}"
+    );
+
+    let (dead, doc) = unreachable_host();
+    knows(&mut s.owner, &dead, doc).await;
+    let got = browse_v0_7(&s.owner, &s.room.did, &dead, json!({ "beforeVersion": 9 })).await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::HOST_UNREACHABLE.to_string(),
+        "{got}"
+    );
+
+    const PREDATES_V8: &[&str] = &[vti_rooms::wire::ROOMS_RECORDS_LIST_V8_TYPE];
+    let host = start_host_refusing(false, PREDATES_V8).await;
+    let (room, owner) = open_room_with(&host, 3).await;
+    let got = browse_v0_7(
+        &owner,
+        &room.did,
+        &host.did,
+        json!({ "order": "newestFirst", "beforeVersion": 3 }),
+    )
+    .await;
+    assert_eq!(
+        got["payload"]["code"],
+        vti_specs::rooms::keys::browse::v0_7::error_codes::HOST_REFUSED.to_string(),
+        "{got}"
+    );
+    assert_eq!(host.received(LIST_V7), 0, "never listed without the bound");
+}
+
 /// browse/0.5 names its refusals as 0.4 does, at its own version: no membership is
 /// `notAMember`; a host nobody answers at is `hostUnreachable`.
 #[tokio::test]

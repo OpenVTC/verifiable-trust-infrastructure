@@ -346,7 +346,9 @@ impl AgentSession {
         // back to `did:key`/`did:peer` only when no resolver can be built.
         let resolver = crate::trust_task_proof::TrustTaskVmResolver::from_optional(
             affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
-                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default()
+                    .with_max_did_size_in_bytes(crate::resolver::MAX_RESOLVABLE_DID_BYTES)
+                    .build(),
             )
             .await
             .ok(),

@@ -223,7 +223,7 @@ pub async fn cmd_rooms_watch_live(
 /// The rooms `answer` says are watched live, printing each one that is not with what to do;
 /// an error when a room was refused live because of its signal delay.
 pub(super) fn live_rooms(
-    answer: &vti_specs::rooms::keys::watch::v0_2::Response,
+    answer: &vti_specs::rooms::keys::watch::v0_3::Response,
     req: &WatchThroughVta<'_>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut live = Vec::new();
@@ -472,7 +472,7 @@ pub async fn cmd_rooms_watch_via_host(
     )?;
     #[allow(deprecated)] // `--via-host` arms a one-shot watch, still rooms/watch/0.1
     let answer: vti_specs::rooms::watch::v0_1::Response =
-        match client.room_act_v0_12(&document).await {
+        match client.room_act_v0_13(&document).await {
             Ok(completed) => {
                 // The member is known once the VTA has resolved it; the completed document
                 // has not been sent.

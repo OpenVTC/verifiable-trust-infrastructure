@@ -578,19 +578,19 @@ struct Codes {
 }
 
 const READ_CODES: Codes = Codes {
-    not_a_member: spec_read::v0_1::error_codes::NOT_A_MEMBER,
-    host_unreachable: spec_read::v0_1::error_codes::HOST_UNREACHABLE,
-    host_refused: spec_read::v0_1::error_codes::HOST_REFUSED,
+    not_a_member: spec_read::v0_2::error_codes::NOT_A_MEMBER,
+    host_unreachable: spec_read::v0_2::error_codes::HOST_UNREACHABLE,
+    host_refused: spec_read::v0_2::error_codes::HOST_REFUSED,
     no_authority: None,
     contended: None,
 };
 
 const WRITE_CODES: Codes = Codes {
-    not_a_member: spec_write::v0_1::error_codes::NOT_A_MEMBER,
-    host_unreachable: spec_write::v0_1::error_codes::HOST_UNREACHABLE,
-    host_refused: spec_write::v0_1::error_codes::HOST_REFUSED,
-    no_authority: Some(spec_write::v0_1::error_codes::NO_AUTHORITY),
-    contended: Some(spec_write::v0_1::error_codes::CONTENDED),
+    not_a_member: spec_write::v0_2::error_codes::NOT_A_MEMBER,
+    host_unreachable: spec_write::v0_2::error_codes::HOST_UNREACHABLE,
+    host_refused: spec_write::v0_2::error_codes::HOST_REFUSED,
+    no_authority: Some(spec_write::v0_2::error_codes::NO_AUTHORITY),
+    contended: Some(spec_write::v0_2::error_codes::CONTENDED),
 };
 
 fn refuse(doc: &TrustTask<Value>, codes: &Codes, e: ProfileError) -> TrustTaskOutcome {
@@ -646,7 +646,7 @@ pub(super) async fn handle_read(
     {
         return r;
     }
-    let req: spec_read::v0_1::Payload = match parse_payload(&doc) {
+    let req: spec_read::v0_2::Payload = match parse_payload(&doc) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -879,7 +879,7 @@ pub(super) async fn handle_write(
     }
     // Parsed through the generated type, which holds the schema's bounds on the profile and
     // its one-of `profile` / `clear`.
-    if let Err(resp) = parse_payload::<spec_write::v0_1::Payload>(&doc) {
+    if let Err(resp) = parse_payload::<spec_write::v0_2::Payload>(&doc) {
         return resp;
     }
     // The bounds the generated type does not carry (`recordMembers` a non-empty set): a

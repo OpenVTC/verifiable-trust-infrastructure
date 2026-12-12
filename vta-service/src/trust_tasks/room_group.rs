@@ -1289,12 +1289,24 @@ pub(super) async fn handle_browse_v0_6(
     browse_at(state, auth, doc, BrowseVersion::V0_6).await
 }
 
+/// `rooms/keys/browse/0.7`: 0.6, its `host`, member and each row's `createdBy` admitting a
+/// 4,096-character DID (`rooms/_shared/0.4`, trust-tasks-tf #1552). Read and answered as
+/// 0.6 is.
+pub(super) async fn handle_browse_v0_7(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    browse_at(state, auth, doc, BrowseVersion::V0_7).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BrowseVersion {
     V0_3,
     V0_4,
     V0_5,
     V0_6,
+    V0_7,
 }
 
 /// The request members `browse` reads.
@@ -1401,8 +1413,42 @@ async fn browse_at(
                 Err(resp) => Err(resp),
             }
         }
+        #[allow(deprecated)] // browse/0.6 is still served beside 0.7
         BrowseVersion::V0_6 => {
             use vti_specs::rooms::keys::browse::v0_6 as browse;
+            match parse_payload::<browse::Payload>(&doc) {
+                Ok(r) => {
+                    let order = match r.order {
+                        None => Ok(None),
+                        Some(browse::ListOrder::OldestFirst) => Ok(Some("oldestFirst")),
+                        Some(browse::ListOrder::NewestFirst) => Ok(Some("newestFirst")),
+                        Some(other) => Err(other),
+                    };
+                    match order {
+                        Ok(order) => Ok(BrowseRequest {
+                            room_id: r.room_id.to_string(),
+                            host: r.host.to_string(),
+                            prefix: r.prefix.map(|p| p.to_string()),
+                            since_version: r.since_version,
+                            limit: r.limit.map(u64::from),
+                            order,
+                            max_pages: r.max_pages.map(u64::from),
+                            cursor: r.cursor.map(|c| c.to_string()),
+                            before_version: r.before_version.map(|b| b.get()),
+                        }),
+                        Err(other) => Err(app_error_to_reject(
+                            &doc,
+                            vti_common::error::AppError::Validation(format!(
+                                "`order` {other} is not one this agent lists in"
+                            )),
+                        )),
+                    }
+                }
+                Err(resp) => Err(resp),
+            }
+        }
+        BrowseVersion::V0_7 => {
+            use vti_specs::rooms::keys::browse::v0_7 as browse;
             match parse_payload::<browse::Payload>(&doc) {
                 Ok(r) => {
                     let order = match r.order {
@@ -1456,6 +1502,9 @@ async fn browse_at(
         // 0.3 keeps the refusal it has always given.
         Err(vti_common::error::AppError::NotFound(why)) if version != BrowseVersion::V0_3 => {
             let code = match version {
+                BrowseVersion::V0_7 => {
+                    vti_specs::rooms::keys::browse::v0_7::error_codes::NOT_A_MEMBER
+                }
                 BrowseVersion::V0_6 => {
                     vti_specs::rooms::keys::browse::v0_6::error_codes::NOT_A_MEMBER
                 }
@@ -1475,7 +1524,7 @@ async fn browse_at(
         BrowseVersion::V0_3 => vti_rooms::wire::ROOMS_RECORDS_LIST_V5_TYPE,
         BrowseVersion::V0_4 => vti_rooms::wire::ROOMS_RECORDS_LIST_V6_TYPE,
         BrowseVersion::V0_5 => vti_rooms::wire::ROOMS_RECORDS_LIST_V7_TYPE,
-        BrowseVersion::V0_6 => vti_rooms::wire::ROOMS_RECORDS_LIST_V8_TYPE,
+        BrowseVersion::V0_6 | BrowseVersion::V0_7 => vti_rooms::wire::ROOMS_RECORDS_LIST_V8_TYPE,
     };
     let newest_first = req.order == Some("newestFirst");
 
@@ -1612,8 +1661,8 @@ async fn browse_at(
                     codes::HOST_REFUSED,
                 );
             }
-            (Err(e), BrowseVersion::V0_6) => {
-                use vti_specs::rooms::keys::browse::v0_6::error_codes as codes;
+            (Err(e), BrowseVersion::V0_6 | BrowseVersion::V0_7) => {
+                use vti_specs::rooms::keys::browse::v0_7::error_codes as codes;
                 return host_failure(
                     &doc,
                     e,
@@ -1736,8 +1785,10 @@ async fn browse_at(
     }
     // 0.5 item 4: the host's continuation, unchanged, exactly when the listing is not
     // complete. Earlier versions carry none.
-    if matches!(version, BrowseVersion::V0_5 | BrowseVersion::V0_6)
-        && !complete
+    if matches!(
+        version,
+        BrowseVersion::V0_5 | BrowseVersion::V0_6 | BrowseVersion::V0_7
+    ) && !complete
         && let Some(next) = cursor
     {
         body["nextCursor"] = serde_json::json!(next);
