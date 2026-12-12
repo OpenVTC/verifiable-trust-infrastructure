@@ -961,7 +961,7 @@ fn limiter_from_body(limited_by: RateLimitSource, body: &str) -> Option<String> 
 }
 
 /// The mediator's problem code for a refused delivery.
-#[cfg(feature = "tsp")]
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
 const DELIVERY_REFUSED_CODE: &str = "e.p.delivery.refused";
 
 /// Whether an HTTP error body is a mediator's `e.p.delivery.refused`.
@@ -970,7 +970,7 @@ const DELIVERY_REFUSED_CODE: &str = "e.p.delivery.refused";
 /// `message` is itself the problem report's JSON (`{"code": "…", "comment":
 /// "…"}`). Read structurally: a body that only mentions the code somewhere
 /// else is not one.
-#[cfg(feature = "tsp")]
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
 fn is_delivery_refused_body(body: &str) -> bool {
     let Ok(envelope) = serde_json::from_str::<serde_json::Value>(body) else {
         return false;
@@ -997,7 +997,7 @@ fn is_delivery_refused_body(body: &str) -> bool {
 /// (`e.p.delivery.refused`) becomes [`VtaError::DeliveryRefused`], so a caller
 /// can tell "the peer is not reachable through its mediator" from a transport
 /// failure; anything else stays [`VtaError::TspTransport`].
-#[cfg(feature = "tsp")]
+#[cfg(all(feature = "tsp", any(feature = "client", feature = "session")))]
 pub(crate) fn tsp_relate_error(peer: &str, e: &(dyn std::error::Error + 'static)) -> VtaError {
     use affinidi_tdk::messaging::errors::ATMError;
     let refused = e
@@ -1461,7 +1461,7 @@ mod version_age_hint_tests {
     }
 }
 
-#[cfg(all(test, feature = "tsp"))]
+#[cfg(all(test, feature = "tsp", any(feature = "client", feature = "session")))]
 mod tsp_relate_error_tests {
     use super::{VtaError, tsp_relate_error};
     use affinidi_tdk::messaging::errors::{ATMError, HttpStatusError};
