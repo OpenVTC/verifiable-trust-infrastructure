@@ -697,6 +697,31 @@ async fn preview(
     // preview names it and an identity this VTA cannot sign for is refused
     // before anything is minted.
     let authority = key_role_append::level_one_authority(deps, head).await?;
+    // `keep` must not leave one key in two roles. A level-1 identity's
+    // single key is usually also its update key in force. With pre-rotation
+    // the raise reveals a committed key and the single key stops being one;
+    // without it the raise restates no update keys, so the key kept as
+    // `operational` would stay the update key of the published version —
+    // reused across roles (VTI-KEY-071), the single key become an update key
+    // (VTI-KEY-147). Refused then (#3238 review).
+    if let Some(k) = &kept
+        && head.next_key_hashes.is_empty()
+        && (k.public_key_multibase == authority.public_key
+            || head
+                .active_update_keys
+                .iter()
+                .any(|u| *u == k.public_key_multibase))
+    {
+        return Err(refused(
+            NOT_APPLICABLE_TO_ROLE,
+            format!(
+                "{did}'s single key is also its update key in force, so `keep` would leave one \
+                 key as both its `operational` and its update key (VTI-KEY-071, VTI-KEY-147); \
+                 send `previousKeys: retire` (or `revoke`), or rotate its update key first \
+                 with vta/webvh/dids/rotate-keys and preview again"
+            ),
+        ));
+    }
 
     let requests = layout_to_mint(request, level_one)?;
     let mut minted = mint_pending(

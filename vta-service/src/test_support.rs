@@ -69,6 +69,8 @@ pub struct TestStore {
     /// service generated rather than one a caller imported.
     pub internal_ks: KeyspaceHandle,
     pub webvh_ks: KeyspaceHandle,
+    /// The key-role plans ([`crate::keyspaces::DIDS_PLANS`]).
+    pub dids_plans_ks: KeyspaceHandle,
     /// `did:webs` records ([`crate::webs_store`]).
     pub webs_ks: KeyspaceHandle,
     pub sealed_nonces_ks: KeyspaceHandle,
@@ -118,6 +120,9 @@ pub async fn open_test_store() -> TestStore {
             .keyspace(crate::keyspaces::INTERNAL_KEYS)
             .expect("internal keys ks"),
         webvh_ks: store.keyspace(crate::keyspaces::WEBVH).expect("webvh ks"),
+        dids_plans_ks: store
+            .keyspace(crate::keyspaces::DIDS_PLANS)
+            .expect("dids plans ks"),
         webs_ks: store.keyspace(crate::keyspaces::WEBS).expect("webs ks"),
         sealed_nonces_ks: store
             .keyspace(crate::keyspaces::SEALED_NONCES)

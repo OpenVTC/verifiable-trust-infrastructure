@@ -72,6 +72,7 @@ pub async fn strip_all_passkey_vms(
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     webvh_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     key_engine: &crate::keys::engine::KeyEngine,
     did_resolver: &DIDCacheClient,
@@ -125,6 +126,7 @@ pub async fn strip_all_passkey_vms(
             imported_ks,
             contexts_ks,
             webvh_ks,
+            plans_ks,
             // Publishes; never compares a host's listing.
             webs_ks: None,
             // Publishing a service change never deletes a DID.

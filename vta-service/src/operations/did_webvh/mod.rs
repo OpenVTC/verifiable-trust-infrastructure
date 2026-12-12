@@ -127,6 +127,11 @@ pub struct WebvhDeps<'a> {
     pub imported_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
+    /// The key-role plans (`dids_plans`): a single-key update or rotation is
+    /// refused while a key-role change to the identity — a raise held for
+    /// publish — is in flight, since signing beside it would fork the log
+    /// (CONVENTIONS §6.4).
+    pub plans_ks: &'a KeyspaceHandle,
     /// The did:webs records, for what must see every slot this VTA holds on a
     /// server — reconcile and retire-orphan, where a did:webs slot read as
     /// missing from this VTA would be offered up for removal. `None` only on
@@ -179,6 +184,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,
@@ -209,6 +215,7 @@ impl<'a> WebvhDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: Some(&s.webs_ks),
             delete_cascade: Some(DeleteCascadeDeps {
                 acl_ks: &s.acl_ks,

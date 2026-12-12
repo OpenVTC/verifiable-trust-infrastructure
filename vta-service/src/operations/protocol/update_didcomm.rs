@@ -601,6 +601,7 @@ mod tests {
         imported_ks: KeyspaceHandle,
         contexts_ks: KeyspaceHandle,
         webvh_ks: KeyspaceHandle,
+        plans_ks: KeyspaceHandle,
         webs_ks: KeyspaceHandle,
         audit: vta_audit::SharedAuditSink,
         snapshot_ks: KeyspaceHandle,
@@ -623,6 +624,7 @@ mod tests {
             let (d3, contexts_ks) = empty_keyspace("contexts").await;
             let (d4, webvh_ks) = empty_keyspace("webvh").await;
             let (d_webs, webs_ks) = empty_keyspace("webs").await;
+            let (d_plans, plans_ks) = empty_keyspace("dids_plans").await;
             let (d5, audit_ks) = empty_keyspace("audit").await;
             let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks);
             let (d6, snapshot_ks) = empty_keyspace(snapshot::KEYSPACE_NAME).await;
@@ -630,11 +632,12 @@ mod tests {
             let (d8, drains_ks) = empty_keyspace("drains").await;
             let sweeper = sweeper_for(Arc::clone(&registry), drains_ks.clone());
             Self {
-                _dirs: vec![d1, d2, d3, d4, d_webs, d5, d6, d7, d8],
+                _dirs: vec![d1, d2, d3, d4, d_webs, d_plans, d5, d6, d7, d8],
                 keys_ks,
                 imported_ks,
                 contexts_ks,
                 webvh_ks,
+                plans_ks,
                 webs_ks,
                 audit,
                 snapshot_ks,
@@ -657,6 +660,7 @@ mod tests {
                 imported_ks: &self.imported_ks,
                 contexts_ks: &self.contexts_ks,
                 webvh_ks: &self.webvh_ks,
+                plans_ks: &self.plans_ks,
                 webs_ks: &self.webs_ks,
                 webs_host: None,
                 audit: &self.audit,

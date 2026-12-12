@@ -605,17 +605,56 @@ fn read_host_head(chain: &[&str], host_head: Option<&str>, expected: &str) -> Ho
 }
 
 /// Refuse, audited, to write a key-role identity's log on the single-key
-/// path (see step 2a of [`run_update`]).
+/// path (see step 2a of [`run_update`]), and to write a single-key identity's
+/// log while a key-role change to it is in flight.
 ///
 /// Fails closed: an unreadable log, or a head whose document cannot be read,
 /// is refused too, since this path cannot show the identity is single-key.
+///
+/// A level-1 identity has a key-role change in flight only while
+/// `vta/dids/upgrade` raises it: its entry is signed by the very update key
+/// this path signs with, and may be published but unconfirmed. An entry
+/// written here beside it would fork the log at the base, with one key
+/// signing two entries at one version (CONVENTIONS §6.4). So the plans are
+/// read here too, for every caller of this path — `webvh/dids/update`,
+/// `rotate-keys` and every internal patcher (#3238 review).
 pub(super) async fn refuse_key_role_identity(
     webvh_ks: &crate::store::KeyspaceHandle,
+    plans_ks: &crate::store::KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
     record: &vta_sdk::webvh::WebvhDidRecord,
     channel: &str,
 ) -> Result<(), UpdateDidWebvhError> {
+    let plans = crate::operations::dids::plans::PlanStore::new(plans_ks);
+    if let Err(why) = crate::operations::did_webvh::key_role_append::refuse_in_flight(
+        &plans,
+        &record.did,
+        &auth.did,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(
+            security_alert = true,
+            did = %record.did,
+            caller = %auth.did,
+            channel,
+            "refused a single-key update while a key-role change to the identity is in flight"
+        );
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.update",
+            &auth.did,
+            Some(&record.did),
+            "denied",
+            Some(channel),
+            Some(&record.context_id),
+            Some("code=rotationInProgress path=single-key"),
+        )
+        .await;
+        return Err(UpdateDidWebvhError::Conflict(why));
+    }
     let log = webvh_store::get_did_log(webvh_ks, &record.did)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_did_log: {e}")))?;
@@ -830,13 +869,46 @@ async fn run_update(
     //     caller of this function — `webvh/dids/update`, `rotate-keys`, agent
     //     names, passkey methods, the room anchor, service patchers — goes
     //     through here, so the refusal is in the operation, not a transport.
-    refuse_key_role_identity(webvh_ks, audit, auth, &record, channel).await?;
+    refuse_key_role_identity(webvh_ks, deps.plans_ks, audit, auth, &record, channel).await?;
 
     // 3. Validate caller-supplied inputs (cheap; do before key derivation).
     let mut new_doc = match opts.document {
         Some(doc) => Some(validate_document_for_update(doc, &record.did)?),
         None => None,
     };
+    // 3a. Nor may this path *make* a key-role identity: a new document that
+    //     declares `keyRoles` or a key assurance level above 1 would claim
+    //     roles no step-up approved, no super-admin raised and no
+    //     `KeyUse::RaiseEntry` signed — and would leave the identity
+    //     changeable by neither path. Only `vta/dids/upgrade` raises an
+    //     identity (CONVENTIONS §3.1, §3.5; #3238 review).
+    if let Some(doc) = &new_doc
+        && !vta_key_roles::is_single_key_identity(doc)
+    {
+        tracing::warn!(
+            security_alert = true,
+            did = %record.did,
+            caller = %auth.did,
+            channel,
+            "refused a single-key update whose document claims key roles"
+        );
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.update",
+            &auth.did,
+            Some(&record.did),
+            "denied",
+            Some(channel),
+            Some(&record.context_id),
+            Some("code=keyRoleIdentity path=single-key document=keyRoles"),
+        )
+        .await;
+        return Err(UpdateDidWebvhError::KeyRoleIdentity(format!(
+            "the new document of {} declares `keyRoles` or a key assurance level above 1; a \
+             single-key (level-1) update cannot raise an identity — use vta/dids/upgrade",
+            record.did
+        )));
+    }
     // An X-Wing key-agreement method in the document must be the key this
     // VTA's X25519 key-agreement secret derives, never one the caller chose
     // (keys/_shared/0.2 CONVENTIONS §7). A rotation's document passes: its

@@ -181,6 +181,9 @@ pub struct ServiceOpDeps<'a> {
     pub imported_ks: &'a crate::store::KeyspaceHandle,
     pub contexts_ks: &'a crate::store::KeyspaceHandle,
     pub webvh_ks: &'a crate::store::KeyspaceHandle,
+    /// The key-role plans: the single-key update path these ops publish
+    /// through refuses while a key-role change is in flight.
+    pub plans_ks: &'a crate::store::KeyspaceHandle,
     /// `did:webs` records — read and written when the VTA's own DID is a
     /// `did:webs` ([`preconditions::VtaDocBacking::Webs`]).
     pub webs_ks: &'a crate::store::KeyspaceHandle,
@@ -230,6 +233,7 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: &s.webs_ks,
             webs_host: None,
             audit: &s.audit_sink,
@@ -263,6 +267,7 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: &s.imported_ks,
             contexts_ks: &s.contexts_ks,
             webvh_ks: &s.webvh_ks,
+            plans_ks: &s.dids_plans_ks,
             webs_ks: &s.webs_ks,
             webs_host: None,
             audit: &s.audit_sink,
@@ -291,6 +296,7 @@ impl<'a> ServiceOpDeps<'a> {
             imported_ks: self.imported_ks,
             contexts_ks: self.contexts_ks,
             webvh_ks: self.webvh_ks,
+            plans_ks: self.plans_ks,
             // Publishes; never compares a host's listing.
             webs_ks: None,
             // This bundle serves the protocol ops, none of which delete a DID.

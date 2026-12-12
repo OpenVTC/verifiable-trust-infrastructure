@@ -133,6 +133,7 @@ pub async fn rotate_did_webvh_keys(
     // key-role tasks (VTI-KEY-113, VTI-KEY-180).
     super::orchestrator::refuse_key_role_identity(
         deps.webvh_ks,
+        deps.plans_ks,
         deps.audit,
         auth,
         &record,

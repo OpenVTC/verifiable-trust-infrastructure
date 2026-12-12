@@ -454,6 +454,7 @@ mod tests {
             imported_ks: webvh_ks,
             contexts_ks: webvh_ks,
             webvh_ks,
+            plans_ks: webvh_ks,
             webs_ks: None,
             audit,
             key_engine,

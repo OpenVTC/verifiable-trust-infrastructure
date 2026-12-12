@@ -258,3 +258,53 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
     out.sort();
     out
 }
+
+/// `KeyUse::RaiseEntry` has one door (#3238 review): `require_raise_key_use`
+/// is called only by `sign_raise_entry`, and `sign_raise_entry` only by the
+/// key-role log append's raise signer. A second caller of either is a second
+/// way to sign with a level-1 identity's update key, and must be reviewed as
+/// such.
+#[test]
+fn the_raise_door_has_one_caller_each() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let callers = |name: &str| -> BTreeMap<String, usize> {
+        let call = format!("{name}(");
+        let definition = format!("fn {name}(");
+        let mut found = BTreeMap::new();
+        for krate in CRATES {
+            let dir = workspace.join(krate);
+            if !dir.exists() {
+                continue;
+            }
+            for file in rust_files(&dir) {
+                let rel = file
+                    .strip_prefix(workspace)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.ends_with("_tests.rs") || rel.ends_with("test_support.rs") {
+                    continue;
+                }
+                let text = production_part(&std::fs::read_to_string(&file).unwrap());
+                let n = count_calls(&text, &call) - count_calls(&text, &definition);
+                if n > 0 {
+                    found.insert(rel, n);
+                }
+            }
+        }
+        found
+    };
+    assert_eq!(
+        callers("require_raise_key_use"),
+        BTreeMap::from([("vta-service/src/operations/keys/sign.rs".to_string(), 1)]),
+    );
+    assert_eq!(
+        callers("sign_raise_entry"),
+        BTreeMap::from([(
+            "vta-service/src/operations/did_webvh/key_role_append.rs".to_string(),
+            1
+        )]),
+    );
+}

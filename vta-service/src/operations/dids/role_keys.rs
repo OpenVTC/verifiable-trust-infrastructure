@@ -156,12 +156,6 @@ pub async fn binding(
     })))
 }
 
-/// Every custodian record bound to `did`, with the key record it binds, in
-/// key-id order (`vta/dids/keys/list`'s custody projection, CONVENTIONS §11).
-///
-/// A custodian record this build cannot read is skipped here rather than
-/// read as restrictive: a listing states what it can attribute, and an
-/// unreadable row names no identity.
 /// The custodian record of the key whose `publicKeyMultibase` is
 /// `public_key`, with that key's record, if any key holding it is bound to a
 /// role of any identity. For a door admitting only a key bound to none
@@ -193,6 +187,12 @@ pub async fn binding_for_public_key(
     Ok(None)
 }
 
+/// Every custodian record bound to `did`, with the key record it binds, in
+/// key-id order (`vta/dids/keys/list`'s custody projection, CONVENTIONS §11).
+///
+/// A custodian record this build cannot read is skipped here rather than
+/// read as restrictive: a listing states what it can attribute, and an
+/// unreadable row names no identity.
 pub async fn bindings_for(
     keys_ks: &KeyspaceHandle,
     did: &str,
@@ -289,6 +289,7 @@ pub async fn activate_and_complete(
                 batch.require_absent(binding_row.clone());
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
+                retire_other_records(keys_ks, &record, now, &mut batch).await?;
             }
             // This plan's own, from an attempt that wrote them and then failed
             // to complete the plan.
@@ -307,6 +308,38 @@ pub async fn activate_and_complete(
     }
     plans.complete(claimed).await?;
     Ok(key_ids)
+}
+
+/// Retire, in `batch`, every other active record of `record`'s key material
+/// that no role holds — `keep`'s level-1 record of the key it binds as
+/// `operational`. A key serves one role of one identity (VTI-KEY-071), and an
+/// unbound record passes `require_key_use` for any use, so the old key id
+/// must not stay usable beside the bound one (#3238 review). Each is
+/// compare-and-set against the record read.
+async fn retire_other_records(
+    keys_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+    now: chrono::DateTime<Utc>,
+    batch: &mut Batch,
+) -> Result<(), ActivateError> {
+    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(other) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if other.key_id == record.key_id
+            || other.public_key != record.public_key
+            || other.status != vta_sdk::keys::KeyStatus::Active
+            || binding(keys_ks, &other.key_id).await?.is_some()
+        {
+            continue;
+        }
+        let mut retired = other;
+        retired.status = vta_sdk::keys::KeyStatus::Revoked;
+        retired.updated_at = now;
+        batch.require_unchanged(raw_key.clone(), value);
+        batch.insert(raw_key, &retired)?;
+    }
+    Ok(())
 }
 
 /// The key record and custodian record of one pending key, as `did`'s.

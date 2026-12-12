@@ -452,6 +452,7 @@ pub async fn run_delete_did(
     let audit_ks = cs.keyspace(crate::keyspaces::AUDIT)?;
     let audit: vta_audit::SharedAuditSink = vta_audit::shared_keyspace_sink(audit_ks.clone());
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     // The offline delete cascades exactly as the online one does. An operator
     // reaching for the break-glass CLI is the *last* person who should be left
     // with a half-deleted DID.
@@ -484,6 +485,7 @@ pub async fn run_delete_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
@@ -606,6 +608,7 @@ pub async fn run_edit_did(
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -725,6 +728,7 @@ pub async fn run_edit_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,
@@ -867,6 +871,7 @@ pub async fn run_register_did(
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let webvh_ks = cs.keyspace(crate::keyspaces::WEBVH)?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let imported_ks = cs.keyspace(crate::keyspaces::IMPORTED_SECRETS)?;
     let contexts_ks = cs.keyspace(crate::keyspaces::CONTEXTS)?;
@@ -895,6 +900,7 @@ pub async fn run_register_did(
         imported_ks: &imported_ks,
         contexts_ks: &contexts_ks,
         webvh_ks: &webvh_ks,
+        plans_ks: &plans_ks,
         // Never compares a host's listing.
         webs_ks: None,
         audit: &audit,

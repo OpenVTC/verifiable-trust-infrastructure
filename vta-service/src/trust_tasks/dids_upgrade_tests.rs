@@ -440,11 +440,30 @@ async fn keep_binds_the_single_key_as_the_operational_key() {
         })
         .unwrap()["publicKeyMultibase"]
         .clone();
+    let level_one_record = crate::operations::keys::find_key_by_public_multibase_in_context(
+        &h.state.keys_ks,
+        single.as_str().unwrap(),
+        CONTEXT,
+    )
+    .await
+    .unwrap()
+    .expect("the level-1 key record");
     h.raise(
         &sa,
         json!({ "did": did, "toLevel": 2, "previousKeys": "keep" }),
     )
     .await;
+    // The level-1 record of the kept key, bound to no role, is retired: only
+    // the bound `operational` record of that material stays usable
+    // (VTI-KEY-071).
+    let old = h
+        .state
+        .keys_ks
+        .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(&level_one_record.key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.status, vta_sdk::keys::KeyStatus::Revoked);
     let after = h.document(&did).await;
     let operational = role_ids(&after, "operational");
     assert_eq!(operational.len(), 1, "{after:#}");
@@ -883,7 +902,7 @@ async fn the_raise_signs_once_through_the_chokepoint() {
         derivation_path: &handle.derivation_path,
         seed_id: handle.seed_id,
     };
-    let sign = |auth: AuthClaims| {
+    let sign = |auth: AuthClaims, preview_id: String| {
         let head = &head;
         let key = &key;
         let state = &h.state;
@@ -903,7 +922,7 @@ async fn the_raise_signs_once_through_the_chokepoint() {
                     active_update_keys: &head.active_update_keys,
                 },
                 key,
-                "pv_test_chokepoint_00000",
+                &preview_id,
                 b"the raising entry",
                 "test",
                 "test",
@@ -911,19 +930,217 @@ async fn the_raise_signs_once_through_the_chokepoint() {
             .await
         }
     };
-    let err = sign(Caller::context_admin().auth)
+    // No claimed upgrade plan of this identity on this head: refused before
+    // the key is admitted, so the one admission is not spent.
+    let err = sign(
+        Caller::super_admin().auth,
+        "pv_test_no_such_plan_0000".into(),
+    )
+    .await
+    .expect_err("no plan");
+    assert!(matches!(err, crate::error::AppError::Forbidden(_)), "{err}");
+    let preview_id = claimed_upgrade_plan(&h, &did).await;
+    let err = sign(Caller::context_admin().auth, preview_id.clone())
         .await
         .expect_err("not a super-admin");
     assert!(matches!(err, crate::error::AppError::Forbidden(_)), "{err}");
-    let signature = sign(Caller::super_admin().auth)
+    let signature = sign(Caller::super_admin().auth, preview_id.clone())
         .await
         .expect("the one signature");
     assert_eq!(signature.len(), 64);
-    let err = sign(Caller::super_admin().auth)
+    let err = sign(Caller::super_admin().auth, preview_id)
         .await
         .expect_err("a second signature");
     assert!(
         crate::operations::key_custody::is_key_role_refusal(&err),
         "{err}"
     );
+}
+
+/// A `vta/dids/upgrade` plan of `did`, claimed by a super-admin's apply and
+/// not yet signed — a raise in flight, as the apply leaves it between its
+/// claim and its commit (and as an unconfirmed publish leaves it for the
+/// reconciler).
+async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
+    use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
+    use vta_sdk::key_assurance::KeyAssuranceLevel;
+    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    let head = read_head(&h.state.webvh_ks, did).await.unwrap().unwrap();
+    let caller = Caller::super_admin().auth.did;
+    let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
+    let now = chrono::Utc::now().timestamp();
+    let plan = plans
+        .preview(
+            PlanDraft {
+                type_uri: UPGRADE.to_string(),
+                subject: PlanSubject::Identity {
+                    did: did.to_string(),
+                },
+                caller: caller.clone(),
+                roles: vec![IdentityKeyRole::Update],
+                assurance_level: KeyAssuranceLevel::RoleSeparated,
+                request_digest: "test-digest".into(),
+                base_version_id: Some(head.version_id.clone()),
+                identity_keys: vec![],
+                preview: json!({}),
+                pending_keys: vec![],
+            },
+            now,
+            600,
+        )
+        .await
+        .map_err(|_| "preview")
+        .unwrap();
+    plans
+        .claim(
+            &plan.preview_id,
+            &ApplyRequest {
+                type_uri: UPGRADE,
+                caller: &caller,
+                request_digest: "test-digest",
+                current_version_id: Some(&head.version_id),
+            },
+            now,
+        )
+        .await
+        .map_err(|_| "claim")
+        .unwrap();
+    plan.preview_id
+}
+
+// ---- The level-1 update path beside a raise (#3238 review) ----
+
+/// While a raise of a level-1 identity is in flight — its entry signed by the
+/// identity's update key and perhaps published, unconfirmed — the level-1
+/// update path refuses to write that identity's log, audited: an entry
+/// written beside the raise would fork the log at its base, one key signing
+/// two entries at one version. The update and the rotation alike; the log
+/// stays as it was.
+#[tokio::test]
+async fn a_level_one_update_is_refused_while_a_raise_is_in_flight() {
+    use crate::operations::did_webvh::{
+        RotateDidWebvhKeysOptions, UpdateDidWebvhError, UpdateDidWebvhOptions, WebvhDeps,
+        rotate_did_webvh_keys, update_did_webvh,
+    };
+    let h = H::new().await;
+    let did = h.level_one(1).await;
+    let before = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    claimed_upgrade_plan(&h, &did).await;
+
+    let resolver = h.state.did_resolver.clone().unwrap();
+    let deps = WebvhDeps::from_app_state(&h.state, &resolver);
+    // A context admin of the identity's context, as the passkey-VM and room
+    // patchers and `webvh/dids/update` reach this path.
+    let auth = Caller::context_admin().auth;
+    let in_flight = |r: Result<_, UpdateDidWebvhError>, what: &str| match r {
+        Err(UpdateDidWebvhError::Conflict(_)) => {}
+        Err(e) => panic!("{what}: refused for another reason: {e}"),
+        Ok(_) => panic!("{what}: not refused"),
+    };
+    in_flight(
+        update_did_webvh(
+            &deps,
+            &auth,
+            &did,
+            UpdateDidWebvhOptions {
+                ttl: Some(60),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await,
+        "update_did_webvh",
+    );
+    in_flight(
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &did,
+            RotateDidWebvhKeysOptions::default(),
+            None,
+            None,
+            "test",
+        )
+        .await,
+        "rotate_did_webvh_keys",
+    );
+    let after = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    assert_eq!(after.version_id, before.version_id, "the log is unchanged");
+    let audit = h.audit_text().await;
+    assert!(
+        audit.contains("code=rotationInProgress path=single-key"),
+        "{audit}"
+    );
+}
+
+/// The level-1 update path cannot raise an identity itself: a new document
+/// declaring `keyRoles`, or a key assurance level above 1, is refused,
+/// audited, for any caller — only `vta/dids/upgrade` raises, under its
+/// super-admin gate, its bound step-up and `KeyUse::RaiseEntry`.
+#[tokio::test]
+async fn a_level_one_update_cannot_declare_key_roles() {
+    use crate::operations::did_webvh::{
+        UpdateDidWebvhError, UpdateDidWebvhOptions, WebvhDeps, update_did_webvh,
+    };
+    let h = H::new().await;
+    let did = h.level_one(1).await;
+    let before = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    let resolver = h.state.did_resolver.clone().unwrap();
+    let deps = WebvhDeps::from_app_state(&h.state, &resolver);
+    let doc = h.document(&did).await;
+    let mut level_two = doc.clone();
+    level_two["keyAssurance"] = json!({ "level": 2 });
+    let mut roles = doc.clone();
+    roles["keyRoles"] = json!({ "operational": [format!("{did}#key-0")] });
+    for (what, document) in [("level 2", level_two), ("keyRoles", roles)] {
+        for caller in [Caller::context_admin(), Caller::super_admin()] {
+            match update_did_webvh(
+                &deps,
+                &caller.auth,
+                &did,
+                UpdateDidWebvhOptions {
+                    document: Some(document.clone()),
+                    ..Default::default()
+                },
+                None,
+                "test",
+            )
+            .await
+            {
+                Err(UpdateDidWebvhError::KeyRoleIdentity(_)) => {}
+                Err(e) => panic!("{what}: refused for another reason: {e}"),
+                Ok(_) => panic!("{what}: published"),
+            }
+        }
+    }
+    let after = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    assert_eq!(after.version_id, before.version_id, "the log is unchanged");
+    let audit = h.audit_text().await;
+    assert!(
+        audit.contains("code=keyRoleIdentity path=single-key document=keyRoles"),
+        "{audit}"
+    );
+}
+
+/// `keep` without pre-rotation is refused: the identity's single key is its
+/// update key in force, and a raise that restates no update keys would leave
+/// it as both the `operational` key and the update key (VTI-KEY-071,
+/// VTI-KEY-147). The refusal names the fix.
+#[tokio::test]
+async fn keep_is_refused_when_the_single_key_stays_the_update_key() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(0).await;
+    let b = h
+        .call(
+            &sa,
+            UPGRADE,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "keep" }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:notApplicableToRole", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(message.contains("retire"), "{message}");
+    assert!(message.contains("vta/webvh/dids/rotate-keys"), "{message}");
 }

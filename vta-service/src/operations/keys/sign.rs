@@ -3441,6 +3441,55 @@ pub async fn sign_raise_entry(
             "only a super-admin raises an identity's key assurance level".into(),
         ));
     }
+    // The admission serves one entry: the raise of a claimed
+    // `vta/dids/upgrade` plan of this identity, on this head, that has not
+    // signed yet. Anything else asking for the level-1 key is refused before
+    // the key is admitted (#3238 review).
+    let plan = crate::operations::dids::plans::PlanStore::new(plans_ks)
+        .get(preview_id)
+        .await?;
+    let upgrade = |uri: &str| {
+        uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+    };
+    let fits = plan.as_ref().is_some_and(|p| {
+        matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
+            && upgrade(&p.type_uri)
+            && matches!(p.state, vta_key_roles::plan::PlanState::Applying { .. })
+            && p.base_version_id.as_deref() == Some(head.version_id)
+            && p.prepared.is_none()
+    });
+    if !fits {
+        let reason = format!(
+            "no claimed vta/dids/upgrade plan {preview_id} of {} on {} awaits its raise",
+            head.did, head.version_id
+        );
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            actor = %auth.did,
+            did = head.did,
+            preview_id,
+            channel,
+            reason = %reason,
+            "a level-1 update key was asked to sign outside a raise",
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            &auth.did,
+            Some(head.did),
+            "denied",
+            Some(channel),
+            Some(key.context_id),
+            Some(&format!(
+                "raiseEntry publicKey={}: {reason}",
+                key.public_key
+            )),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!("key role: {reason}")));
+    }
     crate::operations::key_custody::require_raise_key_use(
         keys_ks,
         plans_ks,

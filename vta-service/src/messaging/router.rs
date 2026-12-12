@@ -76,6 +76,10 @@ pub struct VtaState {
     pub service_state_ks: KeyspaceHandle,
     #[cfg(feature = "webvh")]
     pub webvh_ks: KeyspaceHandle,
+    /// The key-role plans, mirrored from `AppState`: the single-key update
+    /// path refuses while a key-role change to the identity is in flight.
+    #[cfg(feature = "webvh")]
+    pub dids_plans_ks: KeyspaceHandle,
     /// `did:webs` records, mirrored from `AppState`: a did:webs VTA's own key
     /// event log, which its keys by role, its trust bundle and its runtime
     /// services are read from and written to.
@@ -201,6 +205,8 @@ impl From<&AppState> for VtaState {
             service_state_ks: state.service_state_ks.clone(),
             #[cfg(feature = "webvh")]
             webvh_ks: state.webvh_ks.clone(),
+            #[cfg(feature = "webvh")]
+            dids_plans_ks: state.dids_plans_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             issued_credentials_ks: state.issued_credentials_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),

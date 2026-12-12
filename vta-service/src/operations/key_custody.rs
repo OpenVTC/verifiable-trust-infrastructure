@@ -1063,7 +1063,10 @@ pub async fn require_raise_key_use(
         .await?
     {
         return Err(refuse(format!(
-            "the key has already been admitted to raise {did}; it is admitted once"
+            "the key has already been admitted to raise {did}; it is admitted once. If that \
+             raise never signed (the process stopped before its entry was held), discard its \
+             plan (`vta key-roles plans discard <previewId>`), rotate {did}'s level-1 update \
+             key with vta/webvh/dids/rotate-keys, then preview the upgrade again"
         ))
         .await);
     }

@@ -624,25 +624,63 @@ request.
     key passes no gate again.
   - **Without pre-rotation.** The raise is the entry that switches pre-rotation
     on: it commits the successor and restates no update keys.
+  - **Only for a raise in flight.** Before admitting the key, the chokepoint
+    also requires a claimed `vta/dids/upgrade` plan of the identity, the one
+    the signer names, computed on the head being signed over and holding no
+    entry yet. Anything else asking for the level-1 key is refused, audited,
+    and spends no admission. `key_custody_census::the_raise_door_has_one_caller_each`
+    pins `sign_raise_entry` as the only caller of `require_raise_key_use`, and
+    the append's raise signer as the only caller of `sign_raise_entry`.
+- **`keep` and the update key.** Without pre-rotation, the single key is
+  usually also the update key in force, and the raise restates no update keys.
+  `keep` would then leave one key as both the `operational` key and the update
+  key (VTI-KEY-071, VTI-KEY-147), so it is refused as `notApplicableToRole`.
+  The refusal names the fixes: `retire` or `revoke`, or a level-1 rotation
+  first. Under pre-rotation, the raise reveals a committed key, and `keep` is
+  served. At activation, the kept key's level-1 record, which no role holds,
+  is marked revoked. Only the bound `operational` record of that material
+  stays usable, because an unbound record would pass `require_key_use`.
 - **A crash between the admission and the held entry.** The marker is written
   before the signature. A process that dies after the marker and before
-  `set_prepared` leaves a key that will not be admitted again, and a plan that
-  cannot sign. Recovery is a level-1 rotation (`vta/webvh/dids/rotate-keys`),
-  which moves the authority to a fresh key, followed by a new raise. The marker
-  is per key, so the new key is admitted. This trades a recoverable stall for
-  the guarantee that the key signs once.
+  `set_prepared` leaves a key that will not be admitted again, and a claimed
+  plan that cannot sign. That plan holds no entry, so it is discardable once
+  its lease runs out (`vta key-roles plans discard`). While it stands, the
+  level-1 path refuses the identity. Recovery takes three steps:
+  1. Discard the plan.
+  2. Run a level-1 rotation (`vta/webvh/dids/rotate-keys`), which moves the
+     authority to a fresh key.
+  3. Preview a new raise.
+  The marker is per key, so the new key is admitted. This trades a recoverable
+  stall for the guarantee that the key signs once.
+- **"Once" is per store.** The marker lives in `dids_plans`, which is
+  `EXCLUDED_FROM_BACKUP`. A VTA restored from a backup taken before the raise
+  has no marker, and holds a level-1 head on which the key would be admitted
+  again. The host still serves the raise, so the restored store is behind
+  the host's log, like any restore that predates a published entry. So the
+  guarantee is that the key signs at most one raise per store's lifetime, not
+  across a restore. Restore does not yet re-read the served log before the
+  first key-role write. That is a recorded limitation, not a mitigation.
+
 - **Divergence candidates, not yet in Appendix F:**
   - `followUp` (`statusListsToResign`, `artefactsToReissue`) is not reported:
     the signing record cannot count the status lists and artefacts the retired
     key signed.
   - `retire` is applied without an overlap period: the level-1 key leaves the
     document in the raising entry.
-- **Known limitation.** The level-1 update path (`update::run_update`,
-  `rotate-keys`) does not consult key-role plans. A level-1 change made while a
-  raise is held for publish forks the log at the base; the raise's apply
-  is then refused at its base check. That path's deps carry no
-  `dids_plans` handle. Teaching it to refuse while a raise is in flight is a
-  follow-up.
+- **The level-1 path beside a raise.** The level-1 update path
+  (`update::run_update`, `rotate-keys`, and every internal patcher that goes
+  through them) reads the key-role plans: `WebvhDeps` carries `plans_ks`. It
+  refuses an identity with a key-role change in flight
+  (`key_role_append::refuse_in_flight`), audited as
+  `code=rotationInProgress path=single-key` with `security_alert`. A level-1
+  entry written beside a held raise would fork the log at its base, with one
+  key signing two entries at one version.
+- **The level-1 path cannot raise.** That path also refuses a new document
+  that declares `keyRoles`, or a key assurance level above 1
+  (`vta_key_roles::is_single_key_identity`). The refusal is audited as
+  `code=keyRoleIdentity path=single-key document=keyRoles`. Only
+  `vta/dids/upgrade` raises an identity, under its super-admin gate, the bound
+  step-up and `KeyUse::RaiseEntry`.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
