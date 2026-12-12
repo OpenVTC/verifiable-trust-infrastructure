@@ -107,7 +107,7 @@ pub fn allow_private_did_hosts() -> bool {
 /// characters, ML-DSA-65's 2,678 and ML-DSA-87's 3,552 — and a verification
 /// method URL under one of them. Every DID or DID URL a workspace resolver is
 /// handed must fit the suite's bound, so the resolver's bound is that one.
-pub const MAX_RESOLVABLE_DID_BYTES: usize = 8_192;
+pub const MAX_RESOLVABLE_DID_BYTES: usize = crate::identifier::MAX_DID_URL_LEN;
 
 /// The [`HostPolicy`] every resolver this helper builds is configured with.
 ///
