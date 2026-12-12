@@ -2,6 +2,92 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.28.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-vtn-v0.28.0...vti-vtn-v0.28.1) — 2026-12-12
+
+
+### Added
+
+- **vta-sdk**: Accept mldsa65-jcs-2024 and mldsa87-jcs-2024 Data Integrity proofs ([#3228](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3228))
+
+* feat(vta-sdk): accept mldsa65-jcs-2024 and mldsa87-jcs-2024 Data Integrity proofs
+
+  affinidi-data-integrity 0.10.1 (affinidi-tdk-rs #1229) defines
+  mldsa65-jcs-2024, mldsa65-rdfc-2024 and mldsa87-jcs-2024. VTI's verifiers
+  now accept the two JCS suites, each fixed by the resolved key: a proof whose
+  cryptosuite is not one its key's algorithm signs is refused.
+
+  - Dependencies: minimum versions raised to the releases that carry the
+    suites (affinidi-crypto 0.5.2, affinidi-data-integrity 0.10.1,
+    affinidi-secrets-resolver 0.7.2, affinidi-did-common 0.6.2,
+    affinidi-messaging-didcomm 0.17.2, affinidi-messaging-sdk 0.54.5), so a
+    lock-free resolve cannot pick one without them. Root and enclave-proxy
+    lockfiles updated (affinidi-rdf-encoding 0.1.13, affinidi-encoding 0.2.1).
+    affinidi-did-common gains its ml-dsa feature.
+  - vta_sdk::data_integrity_suites: mldsa65-jcs-2024 and mldsa87-jcs-2024
+    join the accepted set. The RDFC suites, mldsa65-rdfc-2024 included, stay
+    outside it: their signature covers the RDF dataset, not the JSON every VTI
+    policy reads.
+  - Proof sets (VTI-KEY-102, VTI-KEY-013): a proof in a suite outside the
+    accepted set (unimplemented, RDFC or retired) is set aside rather than
+    evaluated, so a retired algorithm no longer vetoes a hybrid artefact its
+    other proofs establish. VTI-KEY-222 demands a proof only under suites
+    accepted now: a retired suite is no longer demanded, and ML-DSA-65 and
+    ML-DSA-87 attestation keys now are.
+  - vm_resolver: an RFC 9964 AKP publicKeyJwk resolves to its ML-DSA parameter
+    set (length-checked, priv refused), as a Multikey does.
+  - vti-vtn: the local list gains both suites. KeyResolver gains a provided
+    resolve_typed, which LocalDidKeyResolver and VmKeyResolver implement, so
+    the key's algorithm fixes the suite there too.
+  - vti-rooms-wasm: the local list gains both suites, and a proof naming a
+    suite an Ed25519 key does not sign is refused by name.
+  - vta-service: a rotated ML-DSA-87 own-DID key is loaded into the live
+    resolver like the other ML-DSA sets (from #3218).
+
+  vta-signing keeps its own mldsa87-jcs-2024 (the workspace rule puts signing
+  there, with no TDK dependency); a test shows it and affinidi-data-integrity
+  reproduce the TDK reference vector byte for byte and verify each other's
+  proofs. W3C Quantum-Resistant Cryptosuites v1.0 vectors are vendored with
+  provenance under vta-sdk/tests/fixtures/.
+
+
+
+### Security
+
+- Pin the attested KMS key in pnm bootstrap connect (VTI-B034); guard VTN deliveries (VTN-M1) ([#3171](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3171))
+
+* security(pnm): pin the attested KMS key with `bootstrap connect --expect-key-arn` (VTI-B034)
+
+  Nothing called `verify_config_attestation(expected_key_arn)`, and
+  `pnm bootstrap connect` pinned PCR0 and PCR8 only. On a fleet image
+  (`BAKE_CONFIG=false`) one PCR0 serves every tenant and the parent host
+  supplies `tee.kms.key_arn` at boot. The enclave seals its first-boot seed
+  under that key, so a hostile parent could name a key it controls, and the
+  connect would still succeed.
+
+  - `--expect-key-arn <ARN>` (env `PNM_EXPECT_KEY_ARN`): before the claim is
+    sent, `connect` asks for a fresh `vta/attestation/config-report/0.1`
+    with a 32-byte nonce of its own and verifies it with
+    `ConfigAttestationReport::verify`, which is `verify_config_attestation`
+    plus the outer-metadata cross-check: Nitro root, nonce, pinned
+    PCR0/PCR8, and `tee.kms.key_arn == ARN`. Any failure, including a VTA
+    that serves no config report, refuses the connect before
+    `/bootstrap/request`, so the one-shot carve-out stays unspent and the
+    claim DID is not enrolled.
+  - The ARN is syntax-checked with the PCR pins before any network I/O, in
+    the shape the tenant overlay accepts. It needs `--expect-pcr0`, because
+    the key is read from the configuration the pinned image reports.
+  - Without the flag, `connect` warns and does not refuse. On a baked image
+    the key ARN is inside the PCR0 measurement and the check is redundant.
+    `connect` cannot tell a baked image from a fleet image before the check,
+    and refusing would break baked-image operators for no gain. The warning
+    says that fleet tenants must pass the flag.
+  - pnm has no config-file pin for `connect` (the PCR pins are flags too),
+    so the config-file equivalent is the environment variable.
+  - Documented in pnm-cli/README.md, deploy/nitro/README.md and
+    docs/02-vta/tee-architecture.md.
+
+
+
 ## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-vtn-v0.27.0...vti-vtn-v0.28.0) — 2026-12-08
 
 

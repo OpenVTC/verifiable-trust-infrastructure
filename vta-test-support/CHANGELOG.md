@@ -2,6 +2,100 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.20.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.19.0...vta-test-support-v0.20.0) — 2026-12-12
+
+
+### Added
+
+- **key-roles**: Finish or set aside a stalled key-role change (reconciler and offline escape) ([#3231](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3231))
+
+* feat(key-roles): finish or set aside a stalled key-role change (reconciler and offline escape)
+
+  Step 8c-ii of the key-roles plan (R2.1, R1.1; CONVENTIONS 6.4; VTI-KEY-182).
+
+  A plan left Applying held its identity until its own request was resent.
+  Two ways out, neither of which signs anything:
+
+  - The reconciler (operations::did_webvh::key_role_reconcile, spawned at
+    start, every minute) takes over each identity plan claimed longer ago than
+    the apply lease, under the identity's update lock and by compare-and-set
+    (PlanStore::take_over), and settles it against the local and the host's
+    head: no signed entry, released with its approval; the entry committed
+    here, served by the host, or self-published, committed and activated; the
+    host serving the base, the same full log published again, at most five
+    times in all; no answer, wait; anything else, left with a security_alert.
+    Audited did.keys.reconcile.
+  - The operator escape (offline: vta key-roles plans list | discard
+    <previewId> --reason). Refused within the lease, when the identity's
+    history holds the entry, when the local head is neither base nor entry,
+    and (hosted) unless a read of the host serving the base was recorded at
+    least 600 s after the last publish attempt. The discard is one
+    compare-and-set (Plan::discard, AbortReason::Discarded), the audit row
+    did.keys.discard (undone if it cannot be written), a security_alert, then
+    the pending keys destroyed through key_custody and the plan dropped.
+
+  Every publish attempt, the apply's included, is recorded before it is sent
+  (obs:<previewId> in dids_plans, plans::Observation); dropped with the plan.
+
+- **vta**: The key-role log append and vta/dids/update/1.1 and 1.2 ([#3227](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3227))
+
+* feat(vta): the key-role log append and vta/dids/update/1.1 and 1.2
+
+  Key-roles plan, step 8b. Every did:webvh entry of a key-role identity
+  reveals the update key the head committed, is signed by it, and commits a
+  fresh routine successor (VTI-KEY-116, VTI-KEY-124). The shared step is
+  operations::did_webvh::key_role_append; vta/dids/update is the first task
+  over it (keys/add and upgrade follow in 8c).
+
+  The committed key is found among the identity's own update custodian
+  records by hash, never by a caller-named path or key id. The successor is
+  minted pending at preview through key_custody::mint_role_key and held in a
+  plan whose subject is the identity. The entry is signed at apply, after the
+  plan-bound step-up is approved (VTI-KEY-180), through the signing
+  chokepoint: sign_payload_bytes takes the KeyUse it checks, and
+  sign_history_entry passes KeyUse::HistoryEntry so only an update key bound
+  to that identity signs (VTI-KEY-113), audited before the signature leaves
+  (VTI-VTA-006). Log proofs and update keys stay Ed25519 / eddsa-jcs-2022.
+
+
+
+### Fixed
+
+- **key-roles**: Supersede a claimed plan its identity moved past; keep an unreadable quarantined entry's keys ([#3239](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3239))
+
+* fix(key-roles): supersede a claimed plan its identity moved past; keep an unreadable quarantined entry's keys
+
+
+
+### Security
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
 ## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.18.0...vta-test-support-v0.19.0) — 2026-12-08
 
 

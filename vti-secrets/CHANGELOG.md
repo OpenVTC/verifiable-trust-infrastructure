@@ -2,6 +2,30 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.56.0...vti-secrets-v0.56.1) — 2026-12-12
+
+
+### Fixed
+
+- **vtc**: Setup offers an encrypted file, never a cleartext key bundle ([#3199](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3199))
+
+* fix(vtc): setup offers an encrypted file, never a cleartext key bundle
+
+  On a plain Linux VPS, `vtc setup` offered only "Config file" or
+  "Plaintext file" for the integration key bundle, and the running VTC
+  then logged the cleartext SECURITY warning.
+
+  Root cause: the VTC wizard asked through vti-common's generic
+  `configure_secrets`, which never gained an "Encrypted file" entry when
+  the encrypted-file backend landed in vti-secrets and the VTC factory
+  ([#1820](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/1820)). It always offered plaintext, offered config whenever
+  `config-secret` was built, and offered the keyring without checking the
+  host. So on a headless host with no usable keyring, the only choices
+  left were cleartext ones. The VTC runtime already supported
+  `backend = "encrypted-file"`; only the question was missing.
+
+
+
 ## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.55.0...vti-secrets-v0.56.0) — 2026-12-08
 
 

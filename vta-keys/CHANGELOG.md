@@ -2,6 +2,134 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.61.0...vta-keys-v0.62.0) — 2026-12-12
+
+
+### Added
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **signing**: Sign and verify with ML-DSA; keys/sign and keys/sign-jws accept ML-DSA-44/65 keys ([#3220](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3220))
+
+vta-signing gains ML-DSA (FIPS 204) for all three parameter sets:
+  Algorithm::MlDsa44/65/87 (JOSE names ML-DSA-44/65/87, RFC 9964),
+  PublicKey::MlDsa44/65/87 (length-checked, multicodec 0x1210/0x1211/0x1212),
+  and SigningSecret::ml_dsa_from_seed, holding the 32-byte FIPS 204 seed in
+  zeroizing memory and expanding it per signature. Signatures are pure
+  ML-DSA, empty context, deterministic, as RFC 9964 specifies for a JWS.
+  JWS prepare/finish/verify take the alg from the key; verify_jws refuses a
+  header naming another parameter set or family before any signature work.
+  Over RustCrypto ml-dsa 0.1.1, the version the TDK already resolves, with
+  default features off (no RNG, no PKCS#8).
+
+  The signing oracle signs with ML-DSA-44 and ML-DSA-65 keys the VTA derives:
+  SignAlgorithm gains MlDsa44/MlDsa65 (wire "ML-DSA-44"/"ML-DSA-65", the
+  values the pinned keys/sign 0.1/0.2 and keys/sign-jws schemas list), with
+  SignAlgorithm::for_key_type as the one key-to-algorithm rule used by
+  sign_payload_recorded's three origin checks and protocol_signing_key.
+  RecordKey::sign_message signs from the same domain-separated seed the
+  record's published key is derived from (one label table in derivation.rs),
+  so the two cannot disagree. The role-key use gate and every other check of
+  the chokepoint run unchanged. keys/sign-csr and keys/sign-document still
+  refuse an ML-DSA key (keyTypeUnsupported); keys/sign-sshsig stays
+  EdDSA/ES256. ML-DSA-87 has no SignAlgorithm or KeyType variant: no pinned
+  keys/* schema names it, so the VTA would refuse its own response.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Security
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
 ## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.60.0...vta-keys-v0.61.0) — 2026-12-08
 
 

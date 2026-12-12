@@ -2,6 +2,826 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.101.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.100.0...vta-service-v0.101.0) — 2026-12-12
+
+
+### Added
+
+- **key-roles**: Vta/dids/upgrade 1.1 and 1.2, a raise from level 1 to level 2, signed once by the level-1 key (KeyUse::RaiseEntry) ([#3238](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3238))
+
+* feat(key-roles)!: vta/dids/upgrade 1.1 and 1.2, a raise from level 1 to level 2, signed once by the level-1 key (KeyUse::RaiseEntry)
+
+  Key-roles plan step 8c-iii; CONVENTIONS section 3.5; VTI-KEY-147, 180.
+
+  vta/dids/upgrade/1.1 and 1.2 (both already pinned) are served over the
+  shared key-role log append. A super-admin raises a held single-key
+  did:webvh identity to level 2:
+  - Every role in the layout is minted pending at preview, with a routine
+    Ed25519 successor.
+  - previousKeys retire, revoke (revoked = compromisedSince) or keep (the
+    single authentication key is bound as the operational key) settles
+    the level-1 keys.
+  - The previewed document is published after a step-up bound to the
+    preview.
+
+  Refused before anything is minted:
+  - level 3: unsupportedKeyType, since there is no role-key KEK;
+  - a non-raise, or a recovery commitment at level 2:
+    assuranceLevelMismatch;
+  - methodParameters: methodParameterUnsupported;
+  - a layout naming update or authenticator, or omitting operational or
+    messaging: notApplicableToRole;
+  - an ineligible method: methodNotEligible;
+  - a future compromise time: compromiseTimeInFuture.
+  Each refusal is audited as did.upgrade.
+
+  The raise's signer is a new KeyUse variant, RaiseEntry, checked in the
+  signing chokepoint and never a bypass:
+  - check_use refuses it to every role. require_key_use and
+    require_bound_key_use refuse it to every key.
+  - Only key_custody::require_raise_key_use admits a key to it, and only
+    if:
+    1. the key is bound to no role;
+    2. the head declares level 1;
+    3. the key is the head's own update authority (nextKeyHashes, or the
+       active update keys);
+    4. the key has never been admitted before. A compare-and-set
+       raised:<did>\0<key> marker in dids_plans enforces this.
+  - Only operations::keys::sign_raise_entry calls it. It derives the key
+    through key custody and refuses a handle whose path derives another
+    key.
+  - Refusals and the admission are audited (key.role_use_refused,
+    key.raise_use) and logged with security_alert.
+  - The append asks for it explicitly (EntryAuthority::RaiseFromLevelOne).
+    After the commit, every handle of the level-1 key is superseded.
+
+  Breaking (vta-service): ApplyArgs gains an authority field,
+  key_role_append::apply gains an authority argument, and IdentityHead
+  gains active_update_keys. KeyUse is non_exhaustive, so its new variant
+  is additive.
+
+  Registered in retry_safety (Keyed), the dispatch table (Destructive),
+  conformance and the dids_plans layout (raised family). The design note
+  records the as-built design, two divergence candidates (followUp not
+  reported; retire without overlap) and the level-1 update path not
+  consulting key-role plans.
+
+- **signing**: Keys/sign-document 0.4 signs mldsa44-jcs-2024 and mldsa65-jcs-2024 ([#3236](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3236))
+
+* feat(signing)!: keys/sign-document 0.4 signs mldsa44-jcs-2024 and mldsa65-jcs-2024
+
+  Pin keys/sign-document/0.4 (tt-tf #1538) in vti-specs-core beside 0.1 - 0.3,
+  which stay served, and serve it. VTI-KEY-222 asks an attestation artefact to
+  carry a proof under every algorithm its signer publishes for attestation, and
+  the key-role templates publish ML-DSA-44 attestation keys, so a VTA has to be
+  able to make that proof.
+
+  0.4 adds the W3C Quantum-Resistant suites mldsa44-jcs-2024 (ML-DSA-44 over
+  SHA-256 hash data) and mldsa65-jcs-2024 (ML-DSA-65, SHA-384), whose
+  proofValue is multibase base64url without padding (u), beside 0.3's
+  eddsa-jcs-2022 and mldsa87-jcs-2024 (base58btc, z). The key decides the
+  suite. The 2,048-character signerDid bound is 0.3's: an ML-DSA-44 did:key
+  fits and signs, an ML-DSA-65 one is failedPrecondition before signing. 0.4
+  does not extend 0.3, so it has its own dispatch row.
+
+- **key-roles**: Finish or set aside a stalled key-role change (reconciler and offline escape) ([#3231](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3231))
+
+* feat(key-roles): finish or set aside a stalled key-role change (reconciler and offline escape)
+
+  Step 8c-ii of the key-roles plan (R2.1, R1.1; CONVENTIONS 6.4; VTI-KEY-182).
+
+  A plan left Applying held its identity until its own request was resent.
+  Two ways out, neither of which signs anything:
+
+  - The reconciler (operations::did_webvh::key_role_reconcile, spawned at
+    start, every minute) takes over each identity plan claimed longer ago than
+    the apply lease, under the identity's update lock and by compare-and-set
+    (PlanStore::take_over), and settles it against the local and the host's
+    head: no signed entry, released with its approval; the entry committed
+    here, served by the host, or self-published, committed and activated; the
+    host serving the base, the same full log published again, at most five
+    times in all; no answer, wait; anything else, left with a security_alert.
+    Audited did.keys.reconcile.
+  - The operator escape (offline: vta key-roles plans list | discard
+    <previewId> --reason). Refused within the lease, when the identity's
+    history holds the entry, when the local head is neither base nor entry,
+    and (hosted) unless a read of the host serving the base was recorded at
+    least 600 s after the last publish attempt. The discard is one
+    compare-and-set (Plan::discard, AbortReason::Discarded), the audit row
+    did.keys.discard (undone if it cannot be written), a security_alert, then
+    the pending keys destroyed through key_custody and the plan dropped.
+
+  Every publish attempt, the apply's included, is recorded before it is sent
+  (obs:<previewId> in dids_plans, plans::Observation); dropped with the plan.
+
+- **key-roles**: Serve vta/dids/keys/add 1.1 and 1.2; keys/list states pending keys and changes ([#3230](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3230))
+
+Step 8c-i of the key-roles plan.
+
+  vta/dids/keys/add/1.1 and 1.2 add a newly minted key to the attestation,
+  operational or messaging role of a level-2 key-role identity under did:webvh,
+  by one log entry over the 8b append, which also moves the update key to its
+  committed successor and commits a fresh one. The key and the successor are
+  minted at preview through mint_pending / key_custody::mint_role_key, at an
+  algorithm CONVENTIONS 2.2 admits for the role (ML-DSA-44/65/87 or Ed25519 for
+  signing roles, X25519 only for messaging; anything else unsupportedKeyType,
+  never substituted, VTI-KEY-184). The document is re-rendered with the key
+  (vta_key_roles::add::add_key) and the preview names every change the entry
+  makes: addKey, rotateUpdateKey, commitUpdateKey (VTI-KEY-180). The apply
+  publishes the plan's own document, the one the approver was shown. On
+  activation the added key's record (KeyPurpose::DidVerificationMethod) and
+  role binding are written beside the successor's.
+
+  Authorization follows CONVENTIONS 7: operational and messaging for a context
+  admin or super-admin, attestation for a super-admin only, update and
+  authenticator notApplicableToRole; unreachable is notFound. The plan-bound
+  step-up is taken for every role. 1.1 cannot name mldsa87 and refuses it.
+  Every outcome is audited did.keys.add. Keyed in retry_safety; conformance
+  and error-code witnesses added.
+
+  The apply sequence is now shared: key_role_append::claim_and_append, which
+  update and keys/add each give only a closure building the EntryChange.
+
+- **vta-sdk**: Accept mldsa65-jcs-2024 and mldsa87-jcs-2024 Data Integrity proofs ([#3228](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3228))
+
+* feat(vta-sdk): accept mldsa65-jcs-2024 and mldsa87-jcs-2024 Data Integrity proofs
+
+  affinidi-data-integrity 0.10.1 (affinidi-tdk-rs #1229) defines
+  mldsa65-jcs-2024, mldsa65-rdfc-2024 and mldsa87-jcs-2024. VTI's verifiers
+  now accept the two JCS suites, each fixed by the resolved key: a proof whose
+  cryptosuite is not one its key's algorithm signs is refused.
+
+  - Dependencies: minimum versions raised to the releases that carry the
+    suites (affinidi-crypto 0.5.2, affinidi-data-integrity 0.10.1,
+    affinidi-secrets-resolver 0.7.2, affinidi-did-common 0.6.2,
+    affinidi-messaging-didcomm 0.17.2, affinidi-messaging-sdk 0.54.5), so a
+    lock-free resolve cannot pick one without them. Root and enclave-proxy
+    lockfiles updated (affinidi-rdf-encoding 0.1.13, affinidi-encoding 0.2.1).
+    affinidi-did-common gains its ml-dsa feature.
+  - vta_sdk::data_integrity_suites: mldsa65-jcs-2024 and mldsa87-jcs-2024
+    join the accepted set. The RDFC suites, mldsa65-rdfc-2024 included, stay
+    outside it: their signature covers the RDF dataset, not the JSON every VTI
+    policy reads.
+  - Proof sets (VTI-KEY-102, VTI-KEY-013): a proof in a suite outside the
+    accepted set (unimplemented, RDFC or retired) is set aside rather than
+    evaluated, so a retired algorithm no longer vetoes a hybrid artefact its
+    other proofs establish. VTI-KEY-222 demands a proof only under suites
+    accepted now: a retired suite is no longer demanded, and ML-DSA-65 and
+    ML-DSA-87 attestation keys now are.
+  - vm_resolver: an RFC 9964 AKP publicKeyJwk resolves to its ML-DSA parameter
+    set (length-checked, priv refused), as a Multikey does.
+  - vti-vtn: the local list gains both suites. KeyResolver gains a provided
+    resolve_typed, which LocalDidKeyResolver and VmKeyResolver implement, so
+    the key's algorithm fixes the suite there too.
+  - vti-rooms-wasm: the local list gains both suites, and a proof naming a
+    suite an Ed25519 key does not sign is refused by name.
+  - vta-service: a rotated ML-DSA-87 own-DID key is loaded into the live
+    resolver like the other ML-DSA sets (from #3218).
+
+  vta-signing keeps its own mldsa87-jcs-2024 (the workspace rule puts signing
+  there, with no TDK dependency); a test shows it and affinidi-data-integrity
+  reproduce the TDK reference vector byte for byte and verify each other's
+  proofs. W3C Quantum-Resistant Cryptosuites v1.0 vectors are vendored with
+  provenance under vta-sdk/tests/fixtures/.
+
+- **vta**: The key-role log append and vta/dids/update/1.1 and 1.2 ([#3227](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3227))
+
+* feat(vta): the key-role log append and vta/dids/update/1.1 and 1.2
+
+  Key-roles plan, step 8b. Every did:webvh entry of a key-role identity
+  reveals the update key the head committed, is signed by it, and commits a
+  fresh routine successor (VTI-KEY-116, VTI-KEY-124). The shared step is
+  operations::did_webvh::key_role_append; vta/dids/update is the first task
+  over it (keys/add and upgrade follow in 8c).
+
+  The committed key is found among the identity's own update custodian
+  records by hash, never by a caller-named path or key id. The successor is
+  minted pending at preview through key_custody::mint_role_key and held in a
+  plan whose subject is the identity. The entry is signed at apply, after the
+  plan-bound step-up is approved (VTI-KEY-180), through the signing
+  chokepoint: sign_payload_bytes takes the KeyUse it checks, and
+  sign_history_entry passes KeyUse::HistoryEntry so only an update key bound
+  to that identity signs (VTI-KEY-113), audited before the signature leaves
+  (VTI-VTA-006). Log proofs and update keys stay Ed25519 / eddsa-jcs-2022.
+
+- **vta**: List a key-role identity's keys (vta/dids/keys/list/1.1) ([#3226](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3226))
+
+* feat(vta): list a key-role identity's keys (vta/dids/keys/list/1.1)
+
+  Key-roles plan, step 8a (CONVENTIONS §7, §8, §11; VTI-KEY-093,
+  VTI-KEY-171, VTI-KEY-199).
+
+  vta/dids/keys/list/1.1 answers a key-role identity's keys role by role,
+  read from its verified did:webvh log:
+
+  - vta_key_roles::listing is the public projection: each role's keys from
+    keyRoles, never guessed (a level-1 head is vta/dids:notKeyRoleIdentity,
+    worded as the raise-or-recreate instruction of CONVENTIONS §3.1), active
+    keys in document order, retired ones only with includeEnded, and a
+    revoked method the document still lists always. The update role is the
+    head's update keys in force (active) and its nextKeyHashes (committed,
+    no public half), with recoveryCommitted stated truthfully: false at
+    level 2. No pending, staged or retiring key, no custody, no label.
+  - The level is the one a verifier establishes over the log
+    (establish_levels, VTI-KEY-199), not the declaration.
+  - An absent and an unreachable identity are both vta/dids:notFound; an
+    identity under an ineligible method is vta/dids:methodNotEligible with
+    details.missing; the monitor role is refused the cell
+    (permissionDenied), a narrowing CONVENTIONS §7 permits.
+  - A context admin or super-admin gets the custody projection: each key's
+    custodian record and key record (keyId, origin, export policy,
+    inBackups, protection no stronger than the VTA can show).
+  - Every refusal is audited as did.keys.list.
+
+  Only 1.1 is served: no client sent 1.0, whose KeyType cannot name
+  mldsa87 (plan decision 8). includeHistory answers an empty rotations
+  list, and no pending key is listed, because no served task yet records a
+  rotation or previews a change to an existing identity.
+
+  The plan splits step 8: 8b is the key-role log append and
+  vta/dids/update, 8c keys/add and upgrade over it.
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **did-templates**: Key-role templates bind an ML-DSA-44 attestation key beside Ed25519 (VTI-KEY-223) ([#3221](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3221))
+
+The built-in vtc-, vtn- and vta-key-roles templates list ed25519 then mldsa44
+  for attestation, so an identity created from them publishes a post-quantum
+  attestation key from its first version, signing as a proof set of
+  eddsa-jcs-2022 and mldsa44-jcs-2024.
+
+  ML-DSA-44 because its Data Integrity cryptosuites are the ones defined, and
+  VTI makes and verifies mldsa44-jcs-2024 itself (VTI-KEY-223's MUST NOT). The
+  Ed25519 key stays first: a node signs with keyRoles.attestation[0]. No other
+  role gains a post-quantum key: messaging is X25519 only, update is the
+  method's (did:webvh: Ed25519), and operational has no SHOULD. persona-key-roles
+  has no attestation role and is unchanged.
+
+- **signing**: Sign and verify with ML-DSA; keys/sign and keys/sign-jws accept ML-DSA-44/65 keys ([#3220](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3220))
+
+vta-signing gains ML-DSA (FIPS 204) for all three parameter sets:
+  Algorithm::MlDsa44/65/87 (JOSE names ML-DSA-44/65/87, RFC 9964),
+  PublicKey::MlDsa44/65/87 (length-checked, multicodec 0x1210/0x1211/0x1212),
+  and SigningSecret::ml_dsa_from_seed, holding the 32-byte FIPS 204 seed in
+  zeroizing memory and expanding it per signature. Signatures are pure
+  ML-DSA, empty context, deterministic, as RFC 9964 specifies for a JWS.
+  JWS prepare/finish/verify take the alg from the key; verify_jws refuses a
+  header naming another parameter set or family before any signature work.
+  Over RustCrypto ml-dsa 0.1.1, the version the TDK already resolves, with
+  default features off (no RNG, no PKCS#8).
+
+  The signing oracle signs with ML-DSA-44 and ML-DSA-65 keys the VTA derives:
+  SignAlgorithm gains MlDsa44/MlDsa65 (wire "ML-DSA-44"/"ML-DSA-65", the
+  values the pinned keys/sign 0.1/0.2 and keys/sign-jws schemas list), with
+  SignAlgorithm::for_key_type as the one key-to-algorithm rule used by
+  sign_payload_recorded's three origin checks and protocol_signing_key.
+  RecordKey::sign_message signs from the same domain-separated seed the
+  record's published key is derived from (one label table in derivation.rs),
+  so the two cannot disagree. The role-key use gate and every other check of
+  the chokepoint run unchanged. keys/sign-csr and keys/sign-document still
+  refuse an ML-DSA key (keyTypeUnsupported); keys/sign-sshsig stays
+  EdDSA/ES256. ML-DSA-87 has no SignAlgorithm or KeyType variant: no pinned
+  keys/* schema names it, so the VTA would refuse its own response.
+
+- **vta**: Give DID-hosting node DIDs the wallet sign-in services ([#3219](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3219))
+
+* feat(vta): give DID-hosting node DIDs the wallet sign-in services
+
+  A DID-hosting node whose DID this VTA minted from `did-host-didcomm` or
+  `did-host-tsp` lacked `TrustTaskHTTPS` and `SignInPortal`, so wallets refused
+  its sign-in links ("This code can't be used", VTI-LNK-102). The node cannot
+  fix its own document: the VTA holds the update keys.
+
+- **vta-config**: Upgrades tolerate retired config settings ([#3216](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3216))
+
+An upgraded VTA no longer refuses to start over a config.toml line this
+  version only ignores. `vta_config::retired::RETIRED_SETTINGS` is the one
+  registry of retired settings. Each entry is either Ignore (no effect, or
+  dropping it is as safe or safer: warn and continue) or Refuse (dropping it
+  would weaken a control or change data silently: the load fails, naming the
+  fix). `AppConfig::load` applies it before deserializing. Retiring a setting
+  never turns a control off: `[hardened] enabled = false` loads as `true`.
+
+- **vta**: Create key-role identities at level 2 (vta/dids/create/1.2, did-templates 3.2) ([#3212](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3212))
+
+* feat(vta)!: create key-role identities at level 2 (vta/dids/create/1.2, did-templates 3.2)
+
+  Key-roles plan step 7, creation at key assurance level 2 (VTI-KEY-110,
+  VTI-KEY-116, VTI-KEY-180; CONVENTIONS §4, §6).
+
+  Template schemaVersion 3 is a key-role template: a keyRoles layout, no
+  keys, no key member in its document. Built-ins vtc-, vtn-, vta- and
+  persona-key-roles. vta/did-templates/*/3.2 is served beside 3.1, and only
+  3.2 stores or returns a v3 template.
+
+  vta/dids/create/1.2 previews by minting every key pending in the plan,
+  rendering the document from the layout and the role registry, and signing
+  the first did:webvh log entry with the new update key, committing its
+  successor. The entry is held as the plan's prepared artefact, so the
+  approval binds the exact DID and document. The apply is held for the
+  plan-bound step-up, then claims the plan, publishes first, and only then
+  commits the DID record, log, update-key handles and key activation, and
+  audits did.create (R2.1). An apply that dies after publishing is resumed
+  by the same request once its lease has passed. Level 3 is refused
+  unsupportedKeyType. vta/dids/upgrade/1.1 is left to a follow-up.
+
+- **cli**: Reprovision sends a no-key admin grant to recipients that can take it up ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204))
+
+* feat(cli)!: reprovision enrols the recipient's own key as a provisional admin
+
+  `pnm contexts reprovision` / `vta contexts reprovision` now default to the
+  recipient's own bootstrap-request key (`client_did`) as the context's admin,
+  and the sealed bundle carries no admin private key (VTI-CLT-001/002). The
+  entry acts in exactly the context, expires after 24h or `--admin-expires`
+  (VTI-CLT-014), and is marked as a hand-off (VTI-ACL-054). The payload is
+  the new additive variant `SealedPayloadV1::ContextAdminGrant`.
+
+  `pnm bootstrap open --out` takes the grant up. It signs in with the request
+  key and rolls the entry over to a long-term key minted there (VTI-CLT-017,
+  VTI-ACL-055..057), as the TEE hand-over already does. It does not use
+  `acl/swap-key`, which would keep the provisional expiry (VTI-CLT-029).
+  An interrupted run resumes (VTI-CLT-033..035). A grant that is never taken
+  up lapses.
+
+  The earlier sources remain behind flags: `--mint-admin-key` (mint
+  locally and seal the secret, #3200) and `--admin-key [<id>]` (export a key
+  the VTA holds, #3198's picker when no id is given).
+
+  A reprovision can revoke the admin entries that earlier reprovisions of the
+  context created. A candidate is labelled `admin-reprovision` and acts in
+  exactly this context, read through the act scope. Never revoked: the
+  caller, any other admin, and any other label. On a terminal it asks
+  (default: revoke). `--revoke-previous` / `--keep-previous` decide without
+  asking. With no terminal and no flag, the entries are kept and the
+  command prints the `acl delete` for each.
+
+- **key-roles**: Level-2 role keys, pending in their plan (VTI-KEY-110, VTI-KEY-116) ([#3209](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3209))
+
+* feat(key-roles)!: level-2 role keys, pending in their plan, activated on apply, destroyed with it (VTI-KEY-110, VTI-KEY-116, CONVENTIONS §5.5, §6.1)
+
+  Key-roles plan step 5, the level-2 part.
+
+  - vta_key_roles::role_keys: plan_mint decides what a change may mint at a
+    level (level 2 derives every role; level 3 is refused with
+    vta/dids:unsupportedKeyType, never minted derived in place of generated);
+    PendingKey now carries its role, slot, algorithm, public key and handle
+    (breaking: it replaces the step-4 placeholder); RoleBinding and
+    ExportPolicy are a published key's custodian record (§2.1 item 6, §5.5).
+  - key_custody::mint_role_key: the caller names a context and an algorithm,
+    never a path (FTL-29904); the VTA allocates a fresh path under the
+    context's base, re-checks it against every context, and returns only the
+    public half. No new raw seed site.
+  - operations::dids::role_keys: mint_pending at preview time (no key record,
+    so a pending key is unusable); activate_and_complete takes only a
+    ClaimedPlan and writes key records and custodian records in one batch
+    before spending the plan, resumable without re-minting.
+  - The plan sweep destroys a reaped plan's keys through
+    key_custody::destroy_pending_role_keys (audited by public key, never by
+    path) and keeps a plan whose keys are already bound.
+  - keys/export-secret answers neverExportable, keys/set-exportability
+    notPermittedForThisKey and keys/revoke boundToIdentifier for a bound key,
+    whatever the caller's authority.
+
+  The messaging key is the X25519 image of an Ed25519 key derived at its own
+  path and published nowhere (VTI-KEY-184 permits it); the design note's
+  decision 4 is narrowed. Nothing is served until vta/dids/create (step 7),
+  which must also bring the use gates on bound attestation and update keys.
+
+- **vta**: Preview plans and the step-up bound to them (VTI-KEY-180, VTI-APV-013) ([#3201](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3201))
+
+Key-roles plan step 4 (docs/05-design-notes/key-roles-implementation.md).
+  CONVENTIONS §6.1 - 6.3 and §6.5 of vta/dids/_shared/0.1, with the step-up
+  hold of the pinned vta/dids/create/1.2.
+
+- **key-roles**: The role registry, the document renderer and the key-role-identity check ([#3197](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3197))
+
+* feat(key-roles): the role registry, the document renderer and the key-role-identity check
+
+  Step 3 of docs/05-design-notes/key-roles-implementation.md, from the VTI
+  specification's Key roles chapter and vta/dids/_shared/0.1 CONVENTIONS
+  §2.1, §2.2, §3.1, §9.1, §15.
+
+- **key-roles**: Method profiles and the key-role eligibility gate; pin vta/dids/* ([#3193](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3193))
+- **sdk**: Key assurance levels, for verifiers (VTI-KEY-191, VTI-KEY-197 - VTI-KEY-201) ([#3194](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3194))
+
+Key-roles plan step 2. A new vta_sdk::key_assurance module:
+
+  - KeyAssuranceLevel (non_exhaustive, ordered) and a strict read of the
+    keyAssurance declaration (VTI-KEY-197); absent means level 1.
+  - establish_levels: VTI-KEY-199 items 1-4 over a method-neutral History,
+    returning the EstablishedLevel typestate with the caps that explain any
+    gap between declared and established level. A claim is never trusted.
+  - artefact_level: VTI-KEY-201, judging an attestation artefact by the
+    versions binding its key (method id and public key), lowest level wins.
+  - KeyAssurancePolicy: VTI-KEY-200 minimums per attestation kind,
+    operational use and issuer, strictest applicable; default level 1, so
+    no decision changes. Takes only established or artefact levels.
+  - persona::persona_key_use: VTI-KEY-191, authenticator keys accept
+    WebAuthn and never Data Integrity; other keys by relationship.
+  - webvh::history (feature key-assurance-webvh): a validated did:webvh log
+    as a History, verifying each entry proof itself so that only keys whose
+    proofs verify count as authorizing a recovery-commitment change.
+
+  Not yet wired into any verifier or node configuration: a configurable
+  minimum nothing enforces would fail open.
+
+- **external**: Credentials/issue 0.4 seals v2 to a published X-Wing key-agreement method ([#3187](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3187))
+
+Implements trustoverip/dtgwg-trust-tasks-tf#1519 (keys/_shared/0.2
+  CONVENTIONS §7, external/credentials/issue/0.4), pinned from that PR's
+  branch until it merges.
+
+  - vta_sdk::sealed_transfer::xwing_vm parses and emits
+    XWingKeyAgreementKey2026 (z + base58btc of the raw 1216-byte key) and
+    finds it in a DID document by type, never by #id; a method that fails
+    §7.2 is an error, so a sender cannot downgrade to X25519.
+  - The X-Wing key is derived from the DID's X25519 key-agreement secret
+    (derive_xwing_keypair_for_key_agreement): no new secret is stored or
+    delivered.
+  - The VTA serves issue/0.4: v2 to a published X-Wing method, else v1;
+    noKeyAgreement with neither; responseTooLarge sized for the version
+    sealed. 0.3 is still served and still seals v1.
+  - The SDK and the VTC send 0.4 and fall back to 0.3 at a VTA without it;
+    a consumer publishing an X-Wing key refuses a v1 answer.
+  - DID templates gain an opt-in keyAgreement slot with algorithms
+    ["xwing"], rendered from the ka slot's secret. No built-in declares it.
+
+- **keys**: The SDK imports over keys/import/0.3; 0.1 and 0.2 deprecated ([#3186](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3186))
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+- **vta**: Serve rooms/keys/present/0.3 - an earlier leaf end and an audited grantId ([#3176](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3176))
+
+
+### Fixed
+
+- **key-roles**: A stuck plan never blocks a revocation for compromise; set a mismatched raise aside ([#3242](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3242))
+
+* fix(key-roles): a stuck plan never blocks a revocation for compromise; set a mismatched raise aside
+
+  A claimed key-role plan holding a signed entry could stick in three states
+  that held the identity against every change, a VTI-KEY-182 compromise
+  revocation included: the host naming a version that is neither the base nor
+  the entry, the local head behind the base or the base missing from the local
+  log, and a held entry this build cannot read ([#3240](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3240)).
+
+  A revocation for compromise now supersedes them (key_role_append::
+  ChangePurpose::CompromiseRevocation; today vta/dids/upgrade with
+  previousKeys: revoke, and the base step 10's keys/revoke builds on).
+  refuse_in_flight_for lets it through at preview, and preview_with_id_for
+  holds it beside an applying plan of the same caller and role. Once its one
+  approval is given, its apply, under the identity's update lock, calls
+  key_role_reconcile::set_aside_for_compromise. That quarantines every other
+  plan in flight with its entry and keys, audits it did.keys.discard with
+  reason=compromiseRevocation, and logs security_alert. A plan whose entry is
+  the local head is completed instead. If a stuck plan's base is missing from
+  the local log, that log may be behind the published history: the revocation
+  goes ahead only when the host serves exactly the local log, and is otherwise
+  refused before anything is signed, so nothing forks.
+
+  Keys a log the host serves commits to are never destroyed. A plan the
+  identity moved past has its keys destroyed only once the host is read
+  serving exactly the local log (served_log, the #3239 exact-log compare). This
+  holds for quarantined and claimed plans alike.
+
+  Each state also has an audited operator exit, and the reconciler records its
+  evidence. discardable accepts a host read, taken DISCARD_QUIESCENCE_SECS
+  after the last attempt, that serves anything but the entry. For an
+  unreadable entry it accepts only a read serving exactly the local head. The
+  reconciler reports an unreadable entry as Reconciled::Unreadable instead of
+  erring on every pass. For it, and for a missing base, the reconciler reads
+  and records the host.
+
+- **key-roles**: Supersede a claimed plan its identity moved past; keep an unreadable quarantined entry's keys ([#3239](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3239))
+
+* fix(key-roles): supersede a claimed plan its identity moved past; keep an unreadable quarantined entry's keys
+
+- **key-roles**: Serve keys/add 1.3; send each version only its declared codes; pendingApproval only while awaiting approval ([#3234](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3234))
+
+Follow-up to the review of #3230.
+
+  keys/add reaches two vta/dids family codes that 1.1 and 1.2 do not
+  declare: methodNotEligible, for a held identity under a method with no
+  key-role profile such as did:key, and assuranceLevelMismatch, for a
+  level-3 identity. This VTA has no role-key KEK, so it could add only a
+  derived key, which is a lower level. CONVENTIONS section 17 requires a
+  task to declare every family code it sends.
+
+  - vta/dids/keys/add/1.3 (tt-tf #1538) declares both codes (conformance
+    items 1 and 4). It is pinned in vti-specs-vta, with 1.1 and 1.2 kept
+    pinned, and is served by the same handler, with rows in retry_safety
+    (Keyed), the dispatch table and conformance. The spec pin census
+    covers it. The registry marks 1.1 and 1.2 superseded by 1.3, which
+    changed both bundles in place.
+  - A 1.1 or 1.2 caller is sent the code its version declares for the
+    same refusal (key_roles_add::as_declared):
+    - methodNotEligible becomes notKeyRoleIdentity. Such an identity was
+      not, and cannot be, created with key roles.
+    - assuranceLevelMismatch becomes unsupportedKeyType, which these
+      versions declare for a key that cannot be minted for the role's
+      custody. That is this VTA's position at level 3, and it is the code
+      create sends for a level-3 request.
+    No version now emits an undeclared code, so no Appendix F row is
+    needed. The audit row records the code that was sent.
+  - Witness tests for both codes on 1.3 and the mapped codes on 1.1 and
+    1.2. The level-3 identity is made through the log append itself, so
+    the chain verifies.
+  - The KeyRoleAddError::Refused doc comment said the code was one that
+    vta/dids/keys/add declares, which was false for 1.1 and 1.2. It is
+    corrected.
+  - keys/list: rotations lists a plan as pendingApproval only while it is
+    Pending with its bound step-up unanswered. An approved or in-flight
+    plan fits none of KeyChangeState's states: it is not awaiting
+    approval, and nothing of it is published, so it is not staged. It is
+    left out of rotations until its entry is published, and its keys stay
+    listed pending under its rotationId. Tested and documented in the
+    design note.
+
+- **vta-service**: Keys/rename refuses DID-bound keys with keys:invalidArgument ([#3225](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3225))
+
+trustoverip/dtgwg-trust-tasks-tf#1528 changed keys/rename/0.2 in place: it
+  now declares keys:invalidArgument and adds consumer item 3a, which refuses
+  with it (a) a keyId naming a key bound to a DID document the custodian
+  maintains, (b) a newKeyId that is a DID URL, and (c) a DID-URL keyId sent
+  with keyOwner (CONVENTIONS 6.3 item 3). #3207 already refused (a) and (b),
+  but answered malformedRequest because 0.2 did not declare the code.
+
+  - Re-pin keys/rename/0.2 in vti-specs-core (trust-tasks update): the
+    published bundle's only change is the added errorCodes entry. No other
+    pinned task moved.
+  - operations::keys::rename_key_typed returns KeyRenameError, keeping the
+    item 3a refusals typed; rename_key keeps its signature and maps them to a
+    validation error. A DID-URL newKeyId is now refused before the key is
+    looked up; the DID-document check still runs after the caller-scope
+    lookup, so an unreachable key stays keys:notFound. permissionDenied
+    (not an administrator) still comes first.
+  - The keys/rename handler answers keys:invalidArgument on 0.2 for (a) and
+    (b); (c) was already refused with it by key_names::resolve. 0.1 declares
+    no such code and keeps malformedRequest.
+  - did:key identity and admin-credential keys are still renamed; the
+    key.rename denied audit row is unchanged.
+  - The SDK already maps keys:invalidArgument to VtaError::Rejected with the
+    code (now pinned by a test), and pnm prints the refusal's fix beside it.
+  - key-custody.md describes the wire code and the order.
+
+- **vta-service**: Role keys record their purpose (VTI-KEY-021) ([#3213](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3213))
+
+main does not compile since #3205 made KeyRecord.purpose part of every
+  record: #3209's role-key activation and its test were written before it and
+  merged first. A role key is its identity's: the update role holds the
+  identity's history (DidUpdate), every other role is one of its verification
+  methods (DidVerificationMethod). Never an administrator's credential.
+
+- **vta-service**: Keep the VTA's own mediator account open across reconnects, on the transport the mediator speaks ([#3203](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3203))
+
+The VTA opened its mediator account (`[messaging] setup_acl`) with the
+  fire-and-forget DIDComm call on a second profile built on the auth ATM,
+  once per supervised session. Three gaps, the ones the VTC had until
+  #3196:
+
+  - A TSP-only mediator answers no DIDComm-issued account/update, so the
+    account was never opened there.
+  - The SDK reconnects the socket inside a session without the supervisor
+    noticing; a mediator that restarted without persistent storage left the
+    account closed until the session itself ended.
+  - A refused or unanswered update was logged at debug only.
+
+  The VTC's fix ([#3196](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3196)) moves to vti-common as `mediator_account`, behind
+  the new `mediator-account` feature, and both services use it: the arm is
+  read from the mediator's DID document (matched on service type), the
+  update goes out on the session's own profile, again on every reconnect
+  the session's connection state reports, and a failure is a warning. The
+  VTA's task ends with its session.
+
+- **cli**: Reprovision mints a new admin key locally, never at the VTA ([#3200](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3200))
+
+`pnm contexts reprovision` and `vta contexts reprovision`, when creating a
+  new admin key, had the VTA mint it (`keys/create`) and then exported its
+  private half (`keys/export-secret`) to build the admin credential, contrary
+  to VTI-CLT-001 / VTI-CLT-002. The key also stayed at the VTA as a record
+  that could be exported again. Over REST, where the export is refused, each
+  attempt left an orphan key record behind.
+
+  The new-key path now mints the key in the CLI with the helper `contexts
+  provision` uses (`local_keygen::generate_admin_did_key`). It registers only
+  the public did:key, as an admin ACL entry acting in exactly that context
+  (labelled `admin-reprovision` unless `--admin-label` is given), and seals
+  the bundle client-side from the locally held secret. There is no key record
+  and no secret export. The ACL entry is the only write and comes after every
+  read and the seal (R2.1). If the bundle cannot then be emitted, the entry is
+  withdrawn.
+
+  The offline path does the same. On the VTA host it still matters: the key no
+  longer becomes a seed-derived keystore record that outlives the command.
+
+  Reusing an existing admin key (`--admin-key`, or the menu) still exports a
+  VTA-held key and is unchanged. That remains server-side custody.
+
+  Additive API: `sealed_producer::{seal_context_provision_bundle,
+  emit_sealed_context_provision, SealedContextProvision}`,
+  `contexts::REPROVISION_ADMIN_LABEL`,
+  `export::build_context_provision_bundle_with_credential`.
+
+- **vtc**: Setup offers an encrypted file, never a cleartext key bundle ([#3199](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3199))
+
+* fix(vtc): setup offers an encrypted file, never a cleartext key bundle
+
+  On a plain Linux VPS, `vtc setup` offered only "Config file" or
+  "Plaintext file" for the integration key bundle, and the running VTC
+  then logged the cleartext SECURITY warning.
+
+  Root cause: the VTC wizard asked through vti-common's generic
+  `configure_secrets`, which never gained an "Encrypted file" entry when
+  the encrypted-file backend landed in vti-secrets and the VTC factory
+  ([#1820](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/1820)). It always offered plaintext, offered config whenever
+  `config-secret` was built, and offered the keyring without checking the
+  host. So on a headless host with no usable keyring, the only choices
+  left were cleartext ones. The VTC runtime already supported
+  `backend = "encrypted-file"`; only the question was missing.
+
+- **cli**: Reprovision offers only admin credential keys, never a DID's keys ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198))
+
+`pnm contexts reprovision` without `--admin-key` listed every active Ed25519
+  key in the context as a candidate admin credential. On a context with a DID
+  that included the DID's own verification-method keys (`<did>#key-0`), so
+  picking one exported the DID's signing key and turned it into an admin
+  `did:key` login: one key serving two purposes, which VTI-KEY-021 forbids.
+
+  Root cause: a key record states no purpose, and the picker treated "Ed25519
+  in this context" as "may be an admin credential".
+
+  What marks a key as an admin credential is that it already is one. The
+  picker now offers only active Ed25519 keys that are not a verification
+  method of another DID (a DID URL other than the key's own
+  `did:key:<mb>#<mb>`) and whose `did:key` holds an admin ACL entry acting in
+  exactly this context (written by an earlier reprovision or by
+  provision-integration's admin mint). A super-admin's or wider admin's key is
+  never offered. When none qualifies the menu is skipped and a new admin key
+  is created, saying so. If the ACL cannot be read, nothing is offered.
+
+  `--admin-key` naming a DID's verification-method key is refused, in
+  `pnm contexts reprovision` and in the offline `vta contexts reprovision`,
+  with the command to run instead (omit the flag).
+
+- **did-webvh**: Rotation re-derives a published X-Wing key-agreement method; an update may publish only the derived one ([#3189](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3189))
+
+An XWingKeyAgreementKey2026 method has no key record of its own: it is
+  derived from the DID's X25519 key-agreement secret (keys/_shared/0.2
+  CONVENTIONS §7). rotate_did_webvh_keys replaced the X25519 key and left the
+  X-Wing key stale, so a sender would seal to a key nobody could open, and a
+  holder publishing it refuses a v1 answer.
+
+  - rotate_did_webvh_keys re-derives every X-Wing method from the rotated
+    X25519 secret before the document is published; with two rotated X25519
+    key-agreement keys it refuses rather than guess.
+  - update_did_webvh refuses a caller-supplied X-Wing method that is not the
+    key the X25519 key-agreement secret this VTA holds (for the key the
+    document publishes) derives, reached through key custody's audited door.
+
+- **vta**: Setup offers only seed backends it and the VTA accept ([#3181](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3181))
+- **vta**: Rooms/keys/present refuses an action not held as actionNotHeld ([#3178](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3178))
+
+An action the principal's room credentials do not confer was refused as
+  malformedRequest, from the credential library's failure to attenuate. Both
+  present 0.2 and 0.3 now check it after the room-scope gate and before
+  minting, and refuse with the task's declared rooms/keys/present:actionNotHeld,
+  as rooms/keys/act does.
+
+
+
+### Security
+
+- **vta-service**: Keys/rename refuses a DID document's keys (VTI-KEY-021) ([#3207](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3207))
+
+* security(vta-service): keys/rename refuses a DID document's keys (VTI-KEY-021)
+
+  `keys/rename` checked only the new id, so a DID's verification-method or
+  update key (`did:webvh:…#key-0`, `#pre-rotation-0`) could be renamed to a
+  bare name. The VTA finds a DID's keys by their DID URLs, so the DID lost
+  its own key, and the record's id no longer said what the key was for.
+
+- **vta-service**: A DID's own key is never an ACL subject (VTI-KEY-021) ([#3206](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3206))
+
+A reprovision that offered a registry DID's #key-0 as the admin key wrote an
+  admin ACL entry for that key's did:key, making a DID's verification method a
+  second identity's credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). The CLIs now refuse the shape, but the
+  VTA itself accepted it from any client. VTI-KEY-021: "A key authorized for one
+  purpose MUST NOT be used for another."
+
+- **key-roles**: Hold a key bound to a role to its role at every signing door (VTI-VTA-009, VTI-KEY-113) ([#3210](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3210))
+
+A key bound to a role of a key-role identity is an ordinary key record, so
+  until now every door that signs with a stored key would sign with it:
+  keys/sign would sign anything with an attestation key, and an update key
+  could sign for any identity. Step 7 serves activation, and must not land
+  before these gates.
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+- **vta-service**: A UV key change decision names its device (SEC-4254) ([#3174](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3174))
+
+The digest a UV key change decision approves covered only the new
+  enrolment, and spent decision ids are kept per device. Two devices enrolled
+  with one hardware UV key could therefore have one decision replace both
+  keys: it was spent on the first and still unspent on the second.
+
+  The digest is now SHA-256 over `org.openvtc.uv-key-change/v2|`, the
+  changing device's DID, `|`, and the JCS enrolment
+  (`vta_sdk::protocols::device_management::uv_key_change_digest_input`). The
+  heartbeat sender's DID is what the VTA verifies against, inline and for the
+  remote flow.
+
+  The remote key-change prompt quoted the browser's display name, which the
+  browser sets itself by heartbeat, as the browser's name. The request's
+  `subject` is now the device DID, and the summary labels the name as one the
+  browser gave itself, stripped of quotes and control characters.
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
 ## [0.100.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.99.0...vta-service-v0.100.0) — 2026-12-08
 
 

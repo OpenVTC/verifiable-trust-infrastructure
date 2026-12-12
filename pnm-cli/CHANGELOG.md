@@ -2,6 +2,287 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.79.0...pnm-cli-v0.80.0) — 2026-12-12
+
+
+### Added
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **cli**: Reprovision sends a no-key admin grant to recipients that can take it up ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204))
+
+* feat(cli)!: reprovision enrols the recipient's own key as a provisional admin
+
+  `pnm contexts reprovision` / `vta contexts reprovision` now default to the
+  recipient's own bootstrap-request key (`client_did`) as the context's admin,
+  and the sealed bundle carries no admin private key (VTI-CLT-001/002). The
+  entry acts in exactly the context, expires after 24h or `--admin-expires`
+  (VTI-CLT-014), and is marked as a hand-off (VTI-ACL-054). The payload is
+  the new additive variant `SealedPayloadV1::ContextAdminGrant`.
+
+  `pnm bootstrap open --out` takes the grant up. It signs in with the request
+  key and rolls the entry over to a long-term key minted there (VTI-CLT-017,
+  VTI-ACL-055..057), as the TEE hand-over already does. It does not use
+  `acl/swap-key`, which would keep the provisional expiry (VTI-CLT-029).
+  An interrupted run resumes (VTI-CLT-033..035). A grant that is never taken
+  up lapses.
+
+  The earlier sources remain behind flags: `--mint-admin-key` (mint
+  locally and seal the secret, #3200) and `--admin-key [<id>]` (export a key
+  the VTA holds, #3198's picker when no id is given).
+
+  A reprovision can revoke the admin entries that earlier reprovisions of the
+  context created. A candidate is labelled `admin-reprovision` and acts in
+  exactly this context, read through the act scope. Never revoked: the
+  caller, any other admin, and any other label. On a terminal it asks
+  (default: revoke). `--revoke-previous` / `--keep-previous` decide without
+  asking. With no terminal and no flag, the entries are kept and the
+  command prints the `acl delete` for each.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Documentation
+
+- **vta**: Upgrade note for a current pnm request handed to a Fig producer ([#3232](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3232))
+
+* docs(vta): upgrade note for a current pnm request handed to a Fig producer
+
+  A Fig vta / pnm predates both the version 2 (X-Wing) bootstrap request
+  ([#3090](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3090)) and the signed admin-grant declaration ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204)), and its
+  BootstrapRequest is deny_unknown_fields. So a Fig producer (contexts
+  reprovision, keys bundle) refuses a request from a current
+  `pnm bootstrap request` at its first unknown field: `kem_key` for a
+  default request, `accepts` for one made with --classical. The workaround
+  is `pnm bootstrap request --classical --no-admin-grant`.
+
+  The note lives in docs/02-vta/provision-integration.md as an
+  "Upgrading:" subsection, next to the reprovision docs, as other
+  upgrade notes do (trust-registry.md, rate-limiting.md): symptom, cause,
+  workaround, and reprovision's changed defaults (no-key grant to declared
+  requesters, --grant / --mint-admin-key / --admin-key, --revoke-previous /
+  --keep-previous, take-up with `pnm bootstrap open --out`). docs/README.md
+  links it from the task index.
+
+  The refusal is printed by the producer's own tool from the request file,
+  so it never reaches the current pnm; there is no error to rewrite on
+  the current side.
+
+
+
+### Fixed
+
+- **cli**: Reprovision mints a new admin key locally, never at the VTA ([#3200](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3200))
+
+`pnm contexts reprovision` and `vta contexts reprovision`, when creating a
+  new admin key, had the VTA mint it (`keys/create`) and then exported its
+  private half (`keys/export-secret`) to build the admin credential, contrary
+  to VTI-CLT-001 / VTI-CLT-002. The key also stayed at the VTA as a record
+  that could be exported again. Over REST, where the export is refused, each
+  attempt left an orphan key record behind.
+
+  The new-key path now mints the key in the CLI with the helper `contexts
+  provision` uses (`local_keygen::generate_admin_did_key`). It registers only
+  the public did:key, as an admin ACL entry acting in exactly that context
+  (labelled `admin-reprovision` unless `--admin-label` is given), and seals
+  the bundle client-side from the locally held secret. There is no key record
+  and no secret export. The ACL entry is the only write and comes after every
+  read and the seal (R2.1). If the bundle cannot then be emitted, the entry is
+  withdrawn.
+
+  The offline path does the same. On the VTA host it still matters: the key no
+  longer becomes a seed-derived keystore record that outlives the command.
+
+  Reusing an existing admin key (`--admin-key`, or the menu) still exports a
+  VTA-held key and is unchanged. That remains server-side custody.
+
+  Additive API: `sealed_producer::{seal_context_provision_bundle,
+  emit_sealed_context_provision, SealedContextProvision}`,
+  `contexts::REPROVISION_ADMIN_LABEL`,
+  `export::build_context_provision_bundle_with_credential`.
+
+- **cli**: Reprovision offers only admin credential keys, never a DID's keys ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198))
+
+`pnm contexts reprovision` without `--admin-key` listed every active Ed25519
+  key in the context as a candidate admin credential. On a context with a DID
+  that included the DID's own verification-method keys (`<did>#key-0`), so
+  picking one exported the DID's signing key and turned it into an admin
+  `did:key` login: one key serving two purposes, which VTI-KEY-021 forbids.
+
+  Root cause: a key record states no purpose, and the picker treated "Ed25519
+  in this context" as "may be an admin credential".
+
+  What marks a key as an admin credential is that it already is one. The
+  picker now offers only active Ed25519 keys that are not a verification
+  method of another DID (a DID URL other than the key's own
+  `did:key:<mb>#<mb>`) and whose `did:key` holds an admin ACL entry acting in
+  exactly this context (written by an earlier reprovision or by
+  provision-integration's admin mint). A super-admin's or wider admin's key is
+  never offered. When none qualifies the menu is skipped and a new admin key
+  is created, saying so. If the ACL cannot be read, nothing is offered.
+
+  `--admin-key` naming a DID's verification-method key is refused, in
+  `pnm contexts reprovision` and in the offline `vta contexts reprovision`,
+  with the command to run instead (omit the flag).
+
+- **vta-cli-common**: Page keys/list by the cursor, never past 100 ([#3183](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3183))
+
+`pnm contexts reprovision` (choosing an admin key) and
+  `pnm keys secrets --context` refused before sending anything:
+  `keys/list/0.3 ... 10000 is greater than the maximum of 100`. Both asked one
+  page of 10000 keys. The specification caps a page at 100, and the client
+  checks every request against the pinned schema before sending it, so neither
+  path ever reached the VTA.
+
+  - vta-sdk: `VtaClient::list_all_keys(status, context_id)` reads every page by
+    the cursor at `KEYS_LIST_MAX_LIMIT` (100, held to the pinned schema's
+    `limit.maximum` by a test). It is bounded at 1000 pages and refuses a
+    listing that does not end, rather than returning part of it, as
+    `list_dids` does.
+  - vta-cli-common: both callers use it.
+  - Four hand-rolled cursor loops now call it too: `fetch_context_secrets` and
+    pnm's messaging console (`context_dids`, `export_did_keys`).
+  - `list_keys_limit_census` (vta-sdk/tests) reads every `list_keys(` /
+    `list_keys_of(` call in the workspace and fails on a literal page size
+    above the maximum. Checked against the old code: it names
+    `vta-cli-common/src/commands/keys.rs:863: limit 10000`.
+
+  A workspace sweep found no other sender over a pinned list task's maximum:
+  `vta/collection/list` 200 of 200, `vta/memory/list` 500 of 1000, `audit/list`
+  200 of 1000, `registry/record/query` 200 of 200, `voting/board/read` 1000 of
+  1000, `did-management/did/list` 1000 of 1000. CLI `--limit` defaults are 50.
+
+- **pnm**: Report setup's acceptance check by what the VTA said, not as "could not reach" ([#3182](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3182))
+
+`pnm setup` authenticates as the phase-1 temp DID to find out whether the
+  VTA already accepts it. Two failures were both reported as "Could not reach
+  <vta> ... tsp transport error" with the raw error appended:
+
+  - A VTA that answered and refused the temp DID. The rotation's
+    `acl/swap-key` refusal (`Forbidden: DID not in ACL`) was flattened into a
+    string by `rotate_key_over_client`, so `GrantCheck` could not see that it
+    was an authorization refusal. It is now a `SwapKeyFailed` error that keeps
+    the `VtaError` as its source (same Display), and pnm finds it through the
+    source chain: the expected pre-`import-did` state reads as "does not
+    accept ... yet".
+
+  - A mediator refusing the TSP relationship invite for the VTA
+    (`e.p.delivery.refused`, HTTP 403). The mediator refuses every
+    recipient-side reason identically and whoever the sender is — it does not
+    depend on the VTA's ACL: a fresh, ungranted did:key relates to a running
+    VTA without error. It means the VTA is not reachable through the mediator
+    its DID document names yet, which is where a new stack is when PNM is set
+    up before the VTA is up on its mediator. The SDK now classifies that
+    response as a new `VtaError::DeliveryRefused { recipient, detail }`
+    (VtaError is `#[non_exhaustive]`) at every TSP relate site, and pnm prints
+    a calm expected-state message with the `vta import-did` command instead
+    of the raw mediator body.
+
+  The full error, and the mediator's response, are logged at debug, so
+  `--verbose` still shows them. The stored-session summary now prints before
+  "Checking whether ...", so the result follows the line announcing the check.
+
+
+
+### Security
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+- Pin the attested KMS key in pnm bootstrap connect (VTI-B034); guard VTN deliveries (VTN-M1) ([#3171](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3171))
+
+* security(pnm): pin the attested KMS key with `bootstrap connect --expect-key-arn` (VTI-B034)
+
+  Nothing called `verify_config_attestation(expected_key_arn)`, and
+  `pnm bootstrap connect` pinned PCR0 and PCR8 only. On a fleet image
+  (`BAKE_CONFIG=false`) one PCR0 serves every tenant and the parent host
+  supplies `tee.kms.key_arn` at boot. The enclave seals its first-boot seed
+  under that key, so a hostile parent could name a key it controls, and the
+  connect would still succeed.
+
+  - `--expect-key-arn <ARN>` (env `PNM_EXPECT_KEY_ARN`): before the claim is
+    sent, `connect` asks for a fresh `vta/attestation/config-report/0.1`
+    with a 32-byte nonce of its own and verifies it with
+    `ConfigAttestationReport::verify`, which is `verify_config_attestation`
+    plus the outer-metadata cross-check: Nitro root, nonce, pinned
+    PCR0/PCR8, and `tee.kms.key_arn == ARN`. Any failure, including a VTA
+    that serves no config report, refuses the connect before
+    `/bootstrap/request`, so the one-shot carve-out stays unspent and the
+    claim DID is not enrolled.
+  - The ARN is syntax-checked with the PCR pins before any network I/O, in
+    the shape the tenant overlay accepts. It needs `--expect-pcr0`, because
+    the key is read from the configuration the pinned image reports.
+  - Without the flag, `connect` warns and does not refuse. On a baked image
+    the key ARN is inside the PCR0 measurement and the check is redundant.
+    `connect` cannot tell a baked image from a fleet image before the check,
+    and refusing would break baked-image operators for no gain. The warning
+    says that fleet tenants must pass the flag.
+  - pnm has no config-file pin for `connect` (the PCR pins are flags too),
+    so the config-file equivalent is the environment variable.
+  - Documented in pnm-cli/README.md, deploy/nitro/README.md and
+    docs/02-vta/tee-architecture.md.
+
+
+
 ## [0.79.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.78.0...pnm-cli-v0.79.0) — 2026-12-08
 
 

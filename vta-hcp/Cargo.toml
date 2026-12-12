@@ -2,7 +2,7 @@
 name = "vta-hcp"
 description = "The VTA's Human Context Protocol provider: grants, tokens, holds, entries and notices, behind vta-service's hcp feature"
 readme = "README.md"
-version = "0.11.0"
+version = "0.11.1"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it (optionally, behind its
 # `hcp` feature) — and a crate cannot go to crates.io without its whole
@@ -28,13 +28,13 @@ trust-tasks-rs = { workspace = true }
 # `KeyspaceHandle`, `Store` and `AppError`.
 vti-common = { path = "../vti-common", version = "0.83" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.57" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.58" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
 vta-audit = { path = "../vta-audit", version = "0.55" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
 # `proof-verify`: `trust_task_proof::PurposeVmResolver`, the DID resolution a
 # VC Evidence credential's verification method goes through (HCP 14.6).
-vta-sdk = { path = "../vta-sdk", version = "0.107", features = ["proof-verify"] }
+vta-sdk = { path = "../vta-sdk", version = "0.108", features = ["proof-verify"] }
 # The VC Evidence Profile (HCP 14, `vc_evidence`): `eddsa-rdfc-2022` over the
 # contexts bundled in `affinidi-rdf-encoding` (nothing fetched), the key type
 # check, and the Bitstring Status List decoder. All three are already

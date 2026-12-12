@@ -2,6 +2,243 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.80.0...vta-cli-common-v0.81.0) — 2026-12-12
+
+
+### Added
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **cli**: Reprovision sends a no-key admin grant to recipients that can take it up ([#3204](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3204))
+
+* feat(cli)!: reprovision enrols the recipient's own key as a provisional admin
+
+  `pnm contexts reprovision` / `vta contexts reprovision` now default to the
+  recipient's own bootstrap-request key (`client_did`) as the context's admin,
+  and the sealed bundle carries no admin private key (VTI-CLT-001/002). The
+  entry acts in exactly the context, expires after 24h or `--admin-expires`
+  (VTI-CLT-014), and is marked as a hand-off (VTI-ACL-054). The payload is
+  the new additive variant `SealedPayloadV1::ContextAdminGrant`.
+
+  `pnm bootstrap open --out` takes the grant up. It signs in with the request
+  key and rolls the entry over to a long-term key minted there (VTI-CLT-017,
+  VTI-ACL-055..057), as the TEE hand-over already does. It does not use
+  `acl/swap-key`, which would keep the provisional expiry (VTI-CLT-029).
+  An interrupted run resumes (VTI-CLT-033..035). A grant that is never taken
+  up lapses.
+
+  The earlier sources remain behind flags: `--mint-admin-key` (mint
+  locally and seal the secret, #3200) and `--admin-key [<id>]` (export a key
+  the VTA holds, #3198's picker when no id is given).
+
+  A reprovision can revoke the admin entries that earlier reprovisions of the
+  context created. A candidate is labelled `admin-reprovision` and acts in
+  exactly this context, read through the act scope. Never revoked: the
+  caller, any other admin, and any other label. On a terminal it asks
+  (default: revoke). `--revoke-previous` / `--keep-previous` decide without
+  asking. With no terminal and no flag, the entries are kept and the
+  command prints the `acl delete` for each.
+
+- **external**: Credentials/issue 0.4 seals v2 to a published X-Wing key-agreement method ([#3187](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3187))
+
+Implements trustoverip/dtgwg-trust-tasks-tf#1519 (keys/_shared/0.2
+  CONVENTIONS §7, external/credentials/issue/0.4), pinned from that PR's
+  branch until it merges.
+
+  - vta_sdk::sealed_transfer::xwing_vm parses and emits
+    XWingKeyAgreementKey2026 (z + base58btc of the raw 1216-byte key) and
+    finds it in a DID document by type, never by #id; a method that fails
+    §7.2 is an error, so a sender cannot downgrade to X25519.
+  - The X-Wing key is derived from the DID's X25519 key-agreement secret
+    (derive_xwing_keypair_for_key_agreement): no new secret is stored or
+    delivered.
+  - The VTA serves issue/0.4: v2 to a published X-Wing method, else v1;
+    noKeyAgreement with neither; responseTooLarge sized for the version
+    sealed. 0.3 is still served and still seals v1.
+  - The SDK and the VTC send 0.4 and fall back to 0.3 at a VTA without it;
+    a consumer publishing an X-Wing key refuses a v1 answer.
+  - DID templates gain an opt-in keyAgreement slot with algorithms
+    ["xwing"], rendered from the ka slot's secret. No built-in declares it.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Fixed
+
+- **cli**: Reprovision mints a new admin key locally, never at the VTA ([#3200](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3200))
+
+`pnm contexts reprovision` and `vta contexts reprovision`, when creating a
+  new admin key, had the VTA mint it (`keys/create`) and then exported its
+  private half (`keys/export-secret`) to build the admin credential, contrary
+  to VTI-CLT-001 / VTI-CLT-002. The key also stayed at the VTA as a record
+  that could be exported again. Over REST, where the export is refused, each
+  attempt left an orphan key record behind.
+
+  The new-key path now mints the key in the CLI with the helper `contexts
+  provision` uses (`local_keygen::generate_admin_did_key`). It registers only
+  the public did:key, as an admin ACL entry acting in exactly that context
+  (labelled `admin-reprovision` unless `--admin-label` is given), and seals
+  the bundle client-side from the locally held secret. There is no key record
+  and no secret export. The ACL entry is the only write and comes after every
+  read and the seal (R2.1). If the bundle cannot then be emitted, the entry is
+  withdrawn.
+
+  The offline path does the same. On the VTA host it still matters: the key no
+  longer becomes a seed-derived keystore record that outlives the command.
+
+  Reusing an existing admin key (`--admin-key`, or the menu) still exports a
+  VTA-held key and is unchanged. That remains server-side custody.
+
+  Additive API: `sealed_producer::{seal_context_provision_bundle,
+  emit_sealed_context_provision, SealedContextProvision}`,
+  `contexts::REPROVISION_ADMIN_LABEL`,
+  `export::build_context_provision_bundle_with_credential`.
+
+- **cli**: Reprovision offers only admin credential keys, never a DID's keys ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198))
+
+`pnm contexts reprovision` without `--admin-key` listed every active Ed25519
+  key in the context as a candidate admin credential. On a context with a DID
+  that included the DID's own verification-method keys (`<did>#key-0`), so
+  picking one exported the DID's signing key and turned it into an admin
+  `did:key` login: one key serving two purposes, which VTI-KEY-021 forbids.
+
+  Root cause: a key record states no purpose, and the picker treated "Ed25519
+  in this context" as "may be an admin credential".
+
+  What marks a key as an admin credential is that it already is one. The
+  picker now offers only active Ed25519 keys that are not a verification
+  method of another DID (a DID URL other than the key's own
+  `did:key:<mb>#<mb>`) and whose `did:key` holds an admin ACL entry acting in
+  exactly this context (written by an earlier reprovision or by
+  provision-integration's admin mint). A super-admin's or wider admin's key is
+  never offered. When none qualifies the menu is skipped and a new admin key
+  is created, saying so. If the ACL cannot be read, nothing is offered.
+
+  `--admin-key` naming a DID's verification-method key is refused, in
+  `pnm contexts reprovision` and in the offline `vta contexts reprovision`,
+  with the command to run instead (omit the flag).
+
+- **vta-cli-common**: Page keys/list by the cursor, never past 100 ([#3183](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3183))
+
+`pnm contexts reprovision` (choosing an admin key) and
+  `pnm keys secrets --context` refused before sending anything:
+  `keys/list/0.3 ... 10000 is greater than the maximum of 100`. Both asked one
+  page of 10000 keys. The specification caps a page at 100, and the client
+  checks every request against the pinned schema before sending it, so neither
+  path ever reached the VTA.
+
+  - vta-sdk: `VtaClient::list_all_keys(status, context_id)` reads every page by
+    the cursor at `KEYS_LIST_MAX_LIMIT` (100, held to the pinned schema's
+    `limit.maximum` by a test). It is bounded at 1000 pages and refuses a
+    listing that does not end, rather than returning part of it, as
+    `list_dids` does.
+  - vta-cli-common: both callers use it.
+  - Four hand-rolled cursor loops now call it too: `fetch_context_secrets` and
+    pnm's messaging console (`context_dids`, `export_did_keys`).
+  - `list_keys_limit_census` (vta-sdk/tests) reads every `list_keys(` /
+    `list_keys_of(` call in the workspace and fails on a literal page size
+    above the maximum. Checked against the old code: it names
+    `vta-cli-common/src/commands/keys.rs:863: limit 10000`.
+
+  A workspace sweep found no other sender over a pinned list task's maximum:
+  `vta/collection/list` 200 of 200, `vta/memory/list` 500 of 1000, `audit/list`
+  200 of 1000, `registry/record/query` 200 of 200, `voting/board/read` 1000 of
+  1000, `did-management/did/list` 1000 of 1000. CLI `--limit` defaults are 50.
+
+
+
+### Security
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
 ## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.79.0...vta-cli-common-v0.80.0) — 2026-12-08
 
 

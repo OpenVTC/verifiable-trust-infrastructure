@@ -2,6 +2,67 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.60.0...vta-tee-v0.61.0) — 2026-12-12
+
+
+### Fixed
+
+- **vta-tee**: Keep the enclave clock on the hypervisor's time ([#3215](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3215))
+
+* feat(tee): keep the enclave clock on the hypervisor's time
+
+  A Nitro enclave's clock is set once, when the enclave starts, and then
+  runs free: it has no network and no time service. The VTA stamps and
+  checks every timestamp from that clock, so a long-running enclave ends up
+  producing times its peers refuse, starting with a did:webvh log entry
+  whose versionTime is in the future.
+
+  Every attestation document from /dev/nsm carries a millisecond timestamp
+  written by the hypervisor, which the parent instance cannot set. The new
+  vta_tee::clock_sync samples it (three requests, tightest round trip),
+  steps the clock once at boot when it is more than 100 ms off, and then
+  feeds the kernel's phase-locked loop every 60 s, which also learns the
+  drift rate. Later steps happen only above 500 ms. Only the wall clock
+  moves; monotonic timers never jump.
+
+  It does nothing outside an enclave, never fails the boot, and stops with
+  one warning when the process may not set the clock.
+
+  Proof of concept: compiled and unit-tested, not yet run in an enclave.
+  The method follows nitro-timesync (MIT OR Apache-2.0).
+
+
+
+### Security
+
+- **vta-sdk**: Key records carry the purpose the VTA minted them for (VTI-KEY-021) ([#3205](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3205))
+
+A KeyRecord said how a key was made and where it lives, never what it is
+  for, so the VTA could not tell a DID's verification-method key from a
+  free-standing admin credential ([#3198](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3198)). VTI-KEY-021: "A key authorized for
+  one purpose MUST NOT be used for another."
+
+  KeyRecord gains `purpose: Option<KeyPurpose>` (didVerificationMethod,
+  didUpdate, adminCredential, didKeyIdentity, freeStanding), set by the VTA on
+  the path that creates the key and never taken from a caller:
+  `save_key_record` and `derive_and_store_did_key` / `KeyEngine::did_key` take
+  the purpose; keys/create and keys/import write freeStanding; DID mints and
+  updates write didVerificationMethod, pre-rotation and next keys didUpdate;
+  provision-integration's admin mint writes adminCredential and its
+  integration did:key didKeyIdentity; a committed did:webs next key becomes a
+  verification method.
+
+  Storage only: the keys/_shared KeyRecord has no such member
+  (additionalProperties: false), so wire_record strips it beside
+  owner_handle. It survives keys/rename, which a DID URL id does not.
+
+  Records written before this are backfilled at boot from the id the VTA
+  stored them under (a DID URL other than a did:key's own is that DID's key:
+  keys/create, import and rename refuse such ids); `effective_purpose` reads
+  the same inference until then. A did:key:<mb>#<mb> record stays unmarked.
+
+
+
 ## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.59.0...vta-tee-v0.60.0) — 2026-12-08
 
 
