@@ -528,6 +528,10 @@ and in `vta-service/CLAUDE.md` ("HCP provider"):
   #1505, #1506) ([hcp.md](hcp.md) §4.4, §8).
 - [x] **One-scan start** (#3030): `hcp/grants/fetch-request/0.1` served,
   `hcp/grants/issued/0.1` sent ([hcp.md](hcp.md) §5.3).
+- [x] **Post-quantum DIDs** (trust-tasks-tf #1543): `hcp/management-client/
+  {get,set,removal-notice}/0.2` and `hcp/grants/fetch-request/0.2`, each DID
+  bounded at 4,096 characters; the 0.1 versions still answered
+  ([hcp.md](hcp.md) §4.4, §5.3).
 - [x] **The one store** ([hcp-memory-one-store.md](hcp-memory-one-store.md)
   §9): the writer record on every memory item (#3028, phase 1);
   `hcp/context-sources/{set,get}/0.1` with the `credential/` provider

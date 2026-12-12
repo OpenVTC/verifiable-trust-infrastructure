@@ -1356,12 +1356,18 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // same-value set and changes nothing, a replacement repeated is one too
     // (its "Repeated requests"). The read changes nothing.
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2, RetrySafe),
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2, ReadOnly),
     // The VTA's removal notice to a Management Client key: a fresh document
     // per attempt under one `noticeId`, which the key de-duplicates on, and a
     // report that changes nothing.
     (
         trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
         RetrySafe,
     ),
     // An election is made once per request: a second, fresh document is
@@ -1379,6 +1385,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // original response, and a fresh one for the same offer gets `notFetched`
     // because the site hands its request over once; nothing is held twice.
     (trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_2, RetrySafe),
     // Sent by the provider; each attempt is a fresh document under the same
     // grant, and the client keeps the newest token.
     (trust_tasks::TASK_HCP_GRANTS_ISSUED_0_1, RetrySafe),

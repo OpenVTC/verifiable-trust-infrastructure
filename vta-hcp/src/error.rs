@@ -788,10 +788,10 @@ impl HcpError {
     }
 }
 
-/// The Type URI of `hcp/management-client/set` 0.1, which
+/// The Type URI of `hcp/management-client/set` 0.2, the newest served, which
 /// `managementClientNotConfigured` names in `details.setWith`.
 const SET_MANAGEMENT_CLIENT: &str =
-    <vti_specs_hcp::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+    <vti_specs_hcp::hcp::management_client::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// A code only one task declares, as that task declares it; `taskFailed` with
 /// the same message where the answered task does not declare it.
@@ -817,10 +817,11 @@ fn task_code(type_uri: &str, code: &str, message: &'static str) -> HcpRefusal {
 mod task {
     use vti_specs_hcp::hcp::context_sources::set::v0_1::error_codes as sources;
     use vti_specs_hcp::hcp::grants::elect::v0_1::error_codes as elect;
-    use vti_specs_hcp::hcp::grants::fetch_request::v0_1::error_codes as fetch;
+    // 0.2's codes are 0.1's (it extends 0.1, bounding only its DIDs).
+    use vti_specs_hcp::hcp::grants::fetch_request::v0_2::error_codes as fetch;
     use vti_specs_hcp::hcp::grants::renew::v0_1::error_codes as renew;
     use vti_specs_hcp::hcp::grants::request::v0_3::error_codes as request;
-    use vti_specs_hcp::hcp::management_client::set::v0_1::error_codes as set;
+    use vti_specs_hcp::hcp::management_client::set::v0_2::error_codes as set;
 
     pub(super) const NOT_AWAITING: &str = elect::NOT_AWAITING.code;
     pub(super) const ELECTION_CLOSED: &str = elect::ELECTION_CLOSED.code;

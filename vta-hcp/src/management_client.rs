@@ -610,7 +610,7 @@ pub struct SetOutcome {
 }
 
 impl SetOutcome {
-    /// The `hcp/management-client/set/0.1` response.
+    /// The `hcp/management-client/set/0.2` response (0.1's, as JSON).
     pub fn into_response(self) -> Result<crate::wire::management_client_set::Response, HcpError> {
         let mut response = json!({
             "managementClient": self.primary.as_str(),

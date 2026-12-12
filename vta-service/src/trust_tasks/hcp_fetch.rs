@@ -46,7 +46,11 @@ use vta_hcp::error::NotPermittedCause;
 use vta_hcp::model::{FetchedDelivery, FetchedRequest, GrantId, HoldKey};
 use vta_hcp::provider::{ConsentStatus, GrantRequest, GrantRequestOutcome};
 use vta_hcp::{HcpError, ManagementAuthority, RequestOrigin, Transport, Vid};
-use vti_specs::hcp::grants::fetch_request::v0_1 as fetch_request;
+// Leg A is served at 0.1 and 0.2, whose payloads differ only in
+// `sitePeerDid`'s bound (2,048 and 4,096 characters, checked by the spine
+// against the version asked); leg B is sent at 0.1, which every site serves
+// and whose payload carries no DID.
+use vti_specs::hcp::grants::fetch_request::v0_2 as fetch_request;
 use vti_specs::hcp::grants::request::v0_3 as grants_request;
 
 use vta_sdk::trust_tasks::{
@@ -79,7 +83,7 @@ fn base_did(did: &str) -> &str {
     did.split('#').next().unwrap_or(did)
 }
 
-/// `hcp/grants/fetch-request/0.1`, leg A: the Management Client asks for the
+/// `hcp/grants/fetch-request/0.1` and `0.2`, leg A: the Management Client asks for the
 /// site's request; answered with the held request's `threadId` once leg B has
 /// ended and the request is held, or with an error.
 pub(in crate::trust_tasks) async fn handle_grants_fetch_request(

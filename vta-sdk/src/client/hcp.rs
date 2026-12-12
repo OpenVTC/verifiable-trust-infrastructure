@@ -69,7 +69,7 @@ use vti_specs::hcp::entries::set_categories::v0_1 as entries_set_categories;
 use vti_specs::hcp::entries::withdraw::v0_3 as entries_withdraw;
 use vti_specs::hcp::export::v0_1 as export;
 use vti_specs::hcp::grants::elect::v0_1 as grants_elect;
-use vti_specs::hcp::grants::fetch_request::v0_1 as grants_fetch_request;
+use vti_specs::hcp::grants::fetch_request::v0_2 as grants_fetch_request;
 use vti_specs::hcp::grants::list::v0_1 as grants_list;
 use vti_specs::hcp::grants::read_own::v0_1 as grants_read_own;
 use vti_specs::hcp::grants::relinquish::v0_1 as grants_relinquish;
@@ -77,8 +77,8 @@ use vti_specs::hcp::grants::renew::v0_1 as grants_renew;
 use vti_specs::hcp::grants::request::v0_3 as grants_request;
 use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 use vti_specs::hcp::import::v0_2 as import;
-use vti_specs::hcp::management_client::get::v0_1 as management_client_get;
-use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
+use vti_specs::hcp::management_client::get::v0_2 as management_client_get;
+use vti_specs::hcp::management_client::set::v0_2 as management_client_set;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -213,7 +213,7 @@ impl VtaClient {
         from_value(trust_tasks::TASK_HCP_GRANTS_REQUEST_0_3, value)
     }
 
-    /// `hcp/grants/fetch-request/0.1` (leg A) — the person's Management Client,
+    /// `hcp/grants/fetch-request/0.2` (leg A) — the person's Management Client,
     /// after the person scanned a site's code, asks its provider to fetch the
     /// site's signed grant request (`sitePeerDid`, `requestId`). The provider
     /// fetches it from the site, holds it for the person's consent as a
@@ -229,14 +229,13 @@ impl VtaClient {
         &self,
         payload: &grants_fetch_request::Payload,
     ) -> Result<grants_fetch_request::Response, VtaError> {
-        let value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
-                to_value(payload)?,
-                HCP_FETCH_TIMEOUT,
-            )
-            .await?;
-        from_value(trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1, value)
+        self.hcp_call_or_earlier(
+            trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
+            trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+            payload,
+            HCP_FETCH_TIMEOUT,
+        )
+        .await
     }
 
     /// `hcp/entries/query/0.1` — the Context Client reads the person's context
@@ -321,7 +320,7 @@ impl VtaClient {
             .await
     }
 
-    /// `hcp/management-client/get/0.1` — an administrator reads the
+    /// `hcp/management-client/get/0.2` — an administrator reads the
     /// Management Client keys, the primary grant requests are put to, the
     /// keys that left (`formerKeys`, with any compromise mark), where the
     /// choice comes from (`config`, `store`, `soleAdmin` or `none`), when the
@@ -330,14 +329,16 @@ impl VtaClient {
     pub async fn hcp_management_client_get(
         &self,
     ) -> Result<management_client_get::Response, VtaError> {
-        self.hcp_call(
+        self.hcp_call_or_earlier(
+            trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
             trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
             &management_client_get::Payload::default(),
+            HCP_TT_TIMEOUT,
         )
         .await
     }
 
-    /// `hcp/management-client/set/0.1` — an administrator unrestricted in
+    /// `hcp/management-client/set/0.2` — an administrator unrestricted in
     /// scope names `did` the whole Management Client list and its primary
     /// (`action: set`). `replace` asks to replace a different list, which
     /// only a key on it may do.
@@ -354,11 +355,10 @@ impl VtaClient {
         if replace {
             payload["replace"] = Value::Bool(true);
         }
-        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
-            .await
+        self.management_client_set(&payload).await
     }
 
-    /// `hcp/management-client/set/0.1`, `action: add` — a key on the list
+    /// `hcp/management-client/set/0.2`, `action: add` — a key on the list
     /// appends `did` (another device's key, an unrestricted admin). With no
     /// list set, a first set. Refusals as for a set, and `tooManyKeys`
     /// (`details.maxKeys`).
@@ -367,11 +367,10 @@ impl VtaClient {
         did: &str,
     ) -> Result<management_client_set::Response, VtaError> {
         let payload = serde_json::json!({ "action": "add", "did": did });
-        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
-            .await
+        self.management_client_set(&payload).await
     }
 
-    /// `hcp/management-client/set/0.1`, `action: remove` — a key on the list
+    /// `hcp/management-client/set/0.2`, `action: remove` — a key on the list
     /// takes `did` off. `compromised` (`Some`) marks it compromised, from
     /// the instant given or, `Some(None)`, from when it joined, so its writes
     /// since stop counting as the person's; it may name a key removed
@@ -389,11 +388,10 @@ impl VtaClient {
                     Value::String(since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
             }
         }
-        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
-            .await
+        self.management_client_set(&payload).await
     }
 
-    /// `hcp/management-client/set/0.1`, `action: primary` — a key on the
+    /// `hcp/management-client/set/0.2`, `action: primary` — a key on the
     /// list makes `did`, already on it, the primary that grant requests are
     /// put to. Refusals: `notListed`, `alreadySet`.
     pub async fn hcp_management_client_primary(
@@ -401,11 +399,10 @@ impl VtaClient {
         did: &str,
     ) -> Result<management_client_set::Response, VtaError> {
         let payload = serde_json::json!({ "action": "primary", "did": did });
-        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
-            .await
+        self.management_client_set(&payload).await
     }
 
-    /// `hcp/management-client/set/0.1`, `action: cancelRemoval` — any key on
+    /// `hcp/management-client/set/0.2`, `action: cancelRemoval` — any key on
     /// the list, the target included, cancels the pending removal of `did`
     /// (trust-tasks-tf #1506). Refusals: `noPendingRemoval`, `alreadySet`.
     pub async fn hcp_management_client_cancel_removal(
@@ -413,8 +410,7 @@ impl VtaClient {
         did: &str,
     ) -> Result<management_client_set::Response, VtaError> {
         let payload = serde_json::json!({ "action": "cancelRemoval", "did": did });
-        self.hcp_call(trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, &payload)
-            .await
+        self.management_client_set(&payload).await
     }
 
     /// `hcp/directives/set/0.1` — the Management Client sets a directive the
@@ -689,6 +685,40 @@ impl VtaClient {
     ) -> Result<R, VtaError> {
         self.hcp_call_within(type_uri, payload, HCP_TT_TIMEOUT)
             .await
+    }
+
+    /// `hcp/management-client/set`: 0.2, or 0.1 at a VTA that does not serve
+    /// 0.2 (whose DIDs are bounded at 2,048 characters rather than 4,096).
+    async fn management_client_set(
+        &self,
+        payload: &Value,
+    ) -> Result<management_client_set::Response, VtaError> {
+        self.hcp_call_or_earlier(
+            trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+            trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+            payload,
+            HCP_TT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Ask `current`; at a VTA that does not serve it
+    /// ([`VtaError::UnsupportedTaskType`]), ask `earlier` with the same payload.
+    /// The two versions answer alike (trust-tasks-tf #1543 bounds only their
+    /// DIDs), so the answer is read as `current`'s.
+    async fn hcp_call_or_earlier<P: Serialize, R: DeserializeOwned>(
+        &self,
+        current: &str,
+        earlier: &str,
+        payload: &P,
+        timeout: u64,
+    ) -> Result<R, VtaError> {
+        match self.hcp_call_within(current, payload, timeout).await {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                self.hcp_call_within(earlier, payload, timeout).await
+            }
+            other => other,
+        }
     }
 
     /// [`hcp_call`](Self::hcp_call) with its own round-trip timeout (seconds).

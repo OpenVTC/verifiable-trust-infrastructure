@@ -510,6 +510,21 @@ async fn send_removal_notice(
     queue_removal_notice(state, vta_did, &delivery).await
 }
 
+/// The `hcp/management-client/removal-notice` version a notice with `payload`
+/// is sent at: 0.1, which every Management Client speaks, unless the payload
+/// names a DID longer than 0.1's 2,048 characters, which only 0.2 carries
+/// (trust-tasks-tf #1543). A key that cannot read 0.2 could not have read
+/// that notice at 0.1 either.
+pub(crate) fn removal_notice_type(payload: &serde_json::Value) -> &'static str {
+    use vta_sdk::trust_tasks::{
+        TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1 as V0_1,
+        TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2 as V0_2,
+    };
+    let fits_0_1 = vti_specs::schema_index::schema_for(V0_1)
+        .is_some_and(|schema| vta_sdk::schema_cache::check(schema, payload).is_ok());
+    if fits_0_1 { V0_1 } else { V0_2 }
+}
+
 /// Sign an attempt at `delivery` (a fresh document on its `threadId`, its
 /// payload unchanged) and hand it to the push engine for the rest of its 24
 /// hours. `Ok` is the push id.
@@ -527,7 +542,7 @@ async fn queue_removal_notice(
         .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+        "type": removal_notice_type(&delivery.payload),
         "issuer": vta_did,
         "recipient": delivery.recipient.as_str(),
         "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -607,8 +622,9 @@ pub(crate) async fn removal_notice_still_owed(
     document: &serde_json::Value,
 ) -> Option<bool> {
     let ty = document.get("type").and_then(serde_json::Value::as_str)?;
-    if ty.strip_suffix("#request").unwrap_or(ty)
-        != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+    let bare = ty.strip_suffix("#request").unwrap_or(ty);
+    if bare != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+        && bare != vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
     {
         return None;
     }
