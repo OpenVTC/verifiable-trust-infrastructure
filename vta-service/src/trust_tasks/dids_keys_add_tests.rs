@@ -18,6 +18,7 @@ use crate::operations::did_webvh::key_role_append::read_head;
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.2";
 const ADD_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.1";
+const ADD_1_3: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.3";
 const UPDATE: &str = "https://trusttasks.org/spec/vta/dids/update/1.2";
 const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
 const CONTEXT: &str = "vtc-example";
@@ -651,4 +652,189 @@ async fn keys_list_shows_pending_keys_and_the_changes_conventions_11() {
     assert!(!public.to_string().contains("pendingApproval"));
     assert!(!public.to_string().contains(&preview_id));
     assert!(!public.to_string().contains("initiatedBy"));
+}
+
+/// `pendingApproval` is said only of a plan awaiting its approval. Once its
+/// bound step-up is answered the plan is in none of `KeyChangeState`'s
+/// states: it leaves `rotations`, and its key stays listed `pending` until
+/// the entry is published (#3230 review).
+#[tokio::test]
+async fn an_approved_plan_is_not_pending_approval() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let payload = json!({ "did": did, "role": "messaging", "keyType": "x25519" });
+    let b = h.call(&sa, ADD, payload.clone()).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let mut apply = payload;
+    apply["previewId"] = preview_id.clone();
+
+    let in_rotations = |listing: &Value, state: Option<&str>| {
+        listing["rotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rotationId"] == preview_id && state.is_none_or(|s| r["state"] == s))
+    };
+    let listing = h
+        .list(&sa, json!({ "did": did, "includeHistory": true }))
+        .await;
+    assert!(
+        in_rotations(&listing, Some("pendingApproval")),
+        "{listing:#}"
+    );
+
+    let held = h.call(&sa, ADD, apply).await;
+    h.approve(&sa, &held).await;
+    let listing = h
+        .list(&sa, json!({ "did": did, "includeHistory": true }))
+        .await;
+    assert!(!in_rotations(&listing, None), "{listing:#}");
+    assert!(
+        role_keys(&listing, "messaging")
+            .iter()
+            .any(|k| k["state"] == "pending" && k["rotationId"] == preview_id),
+        "{listing:#}"
+    );
+}
+
+/// A did:key this VTA holds, in `CONTEXT`: never a key-role identity
+/// (CONVENTIONS §3.2, criteria 1 – 6).
+async fn hold_a_did_key(h: &H) -> String {
+    let mb = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let did = format!("did:key:{mb}");
+    let now = chrono::Utc::now();
+    let record = vta_sdk::keys::KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: format!("{did}#{mb}"),
+        derivation_path: "m/26'/2'/0'/9'".into(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: vta_sdk::keys::KeyStatus::Active,
+        public_key: mb.into(),
+        label: None,
+        context_id: Some(CONTEXT.into()),
+        seed_id: Some(0),
+        exportable: None,
+        origin: vta_sdk::keys::KeyOrigin::Derived,
+        purpose: None,
+        created_at: now,
+        updated_at: now,
+    };
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&record.key_id), &record)
+        .await
+        .unwrap();
+    did
+}
+
+/// `keys/add/1.3` declares `vta/dids:methodNotEligible` (conformance item 1)
+/// and sends it, with the criteria missed; 1.1 and 1.2, which do not declare
+/// it, send the code they declare for an identity without key roles
+/// (CONVENTIONS §17).
+#[tokio::test]
+async fn an_ineligible_method_is_method_not_eligible_on_1_3_only() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = hold_a_did_key(&h).await;
+    let payload = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+
+    let b = h.call(&sa, ADD_1_3, payload.clone()).await;
+    assert_eq!(code(&b), "vta/dids:methodNotEligible", "{b}");
+    assert_eq!(
+        b["payload"]["details"]["missing"],
+        json!([1, 2, 3, 4, 5, 6]),
+        "{b}"
+    );
+    for older in [ADD, ADD_1_1] {
+        let b = h.call(&sa, older, payload.clone()).await;
+        assert_eq!(code(&b), "vta/dids:notKeyRoleIdentity", "{older}: {b}");
+    }
+    assert!(
+        h.audit_text()
+            .await
+            .contains("code=vta/dids:methodNotEligible")
+    );
+}
+
+/// Rewrite `did`'s head as a level-3 declaration: an entry signed by its
+/// committed update key through the log append itself, carrying a
+/// `keys/add` plan's successor, so the chain verifies. No task reaches
+/// level 3 on this VTA, which has no role-key KEK; this is the only way to
+/// hold one in a test.
+async fn declare_level_3(h: &H, sa: &Caller, did: &str) {
+    use crate::operations::did_webvh::key_role_append::{AppendDeps, EntryChange, apply};
+    use crate::operations::dids::plans::PlanStore;
+
+    let b = h
+        .call(
+            sa,
+            ADD,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+        )
+        .await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plans = PlanStore::new(&h.state.dids_plans_ks);
+    let plan = plans.get(&preview_id).await.unwrap().unwrap();
+    let claimed = plans
+        .claim(
+            &preview_id,
+            &vta_key_roles::plan::ApplyRequest {
+                type_uri: &plan.type_uri,
+                caller: &plan.caller,
+                request_digest: &plan.request_digest,
+                current_version_id: plan.base_version_id.as_deref(),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    let mut document = h.document(did).await;
+    document["keyAssurance"]["level"] = json!(3);
+    let config = h.state.config.read().await;
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
+    apply(
+        &deps,
+        &sa.auth,
+        claimed,
+        &EntryChange {
+            document: Some(document),
+        },
+        crate::operations::did_webvh::key_role_append::EntryAuthority::RoleKey,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.document(did).await["keyAssurance"]["level"], 3);
+}
+
+/// `keys/add/1.3` declares `vta/dids:assuranceLevelMismatch` (conformance
+/// item 4): this VTA holds no role-key KEK, so a key it would add to a
+/// level-3 identity would be derived from the seed, a lower level. 1.1 and
+/// 1.2, which do not declare it, send `unsupportedKeyType`, which they
+/// declare for a key that cannot be minted for the role's custody.
+#[tokio::test]
+async fn a_level_3_identity_is_assurance_level_mismatch_on_1_3_only() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    declare_level_3(&h, &sa, &did).await;
+    let payload = json!({ "did": did, "role": "attestation", "keyType": "mldsa44" });
+
+    let b = h.call(&sa, ADD_1_3, payload.clone()).await;
+    assert_eq!(code(&b), "vta/dids:assuranceLevelMismatch", "{b}");
+    for older in [ADD, ADD_1_1] {
+        let b = h.call(&sa, older, payload.clone()).await;
+        assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{older}: {b}");
+    }
+    assert!(
+        h.audit_text()
+            .await
+            .contains("code=vta/dids:assuranceLevelMismatch")
+    );
 }

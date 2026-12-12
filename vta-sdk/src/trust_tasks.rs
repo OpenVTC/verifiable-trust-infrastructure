@@ -365,8 +365,14 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_1: &str =
 
 /// `spec/vta/dids/keys/add/1.2` — as 1.1 over `vta/dids/_shared/0.3`, whose
 /// `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded by 1.3, still served
 pub const TASK_VTA_DIDS_KEYS_ADD_1_2: &str =
     <vti_specs::vta::dids::keys::add::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/keys/add/1.3` — as 1.2, declaring the family codes it
+/// reaches: `vta/dids:methodNotEligible` and `vta/dids:assuranceLevelMismatch`.
+pub const TASK_VTA_DIDS_KEYS_ADD_1_3: &str =
+    <vti_specs::vta::dids::keys::add::v1_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/vta/dids/upgrade/1.1` — raise an identity's key assurance level,
 /// from level 1 by splitting its single key into roles (CONVENTIONS §3.5).
@@ -3826,6 +3832,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPDATE_1_2,
     TASK_VTA_DIDS_KEYS_ADD_1_1,
     TASK_VTA_DIDS_KEYS_ADD_1_2,
+    TASK_VTA_DIDS_KEYS_ADD_1_3,
     TASK_VTA_DIDS_UPGRADE_1_1,
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,

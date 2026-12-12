@@ -20,7 +20,7 @@ use crate::operations::key_custody::{RaiseHead, require_raise_key_use};
 const UPGRADE: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.2";
 const UPGRADE_1_1: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.1";
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
-const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.2";
+const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.3";
 const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";

@@ -248,6 +248,20 @@ fn last_version_id(did_log: &str) -> Option<String> {
         .and_then(|e| e["versionId"].as_str().map(str::to_string))
 }
 
+/// Whether a mediator's answer to a REST `forward` says it took the message:
+/// `"Forwarded"`. For a next hop with an account on this mediator — every
+/// recipient the harness sends to — that answer is given only after the
+/// message is stored in the recipient's inbox (`store_forwarded_message` is
+/// awaited before it); a refusal is an HTTP error, not this.
+#[cfg(feature = "transport-harness")]
+fn forward_taken(answer: &affinidi_messaging_sdk::transports::SendMessageResponse) -> bool {
+    matches!(
+        answer,
+        affinidi_messaging_sdk::transports::SendMessageResponse::RestAPI(body)
+            if body.get("data").and_then(serde_json::Value::as_str) == Some("Forwarded")
+    )
+}
+
 /// The stub hosting service's answer to one request document.
 async fn stub_host_answer(
     doc: &serde_json::Value,
@@ -1152,19 +1166,39 @@ impl MockVta {
     /// The VTA listener's inbox health, as its health endpoint reads it.
     #[cfg(feature = "transport-harness")]
     pub fn inbox_health(&self) -> vti_common::inbox::InboxHealth {
+        self.inbox_watch().snapshot()
+    }
+
+    /// The VTA listener's inbox health handle, to wait on a change with
+    /// [`InboxWatch::wait_until`](vti_common::inbox::InboxWatch::wait_until)
+    /// rather than poll [`inbox_health`](Self::inbox_health).
+    #[cfg(feature = "transport-harness")]
+    pub fn inbox_watch(&self) -> vti_common::inbox::InboxWatch {
         self.transports
             .as_ref()
-            .expect("inbox_health() requires start_with_transports()")
+            .expect("inbox_watch() requires start_with_transports()")
             .messaging
             .inbox
-            .snapshot()
+            .clone()
     }
 
     /// Send `to` (the VTA, or a [`listener_identity`](Self::listener_identity))
     /// `n` frames it cannot unpack, from a fresh account on the embedded
     /// mediator: anoncrypted DIDComm messages, which the listener's SDK refuses
-    /// by policy, reports on its unprocessable channel and deletes. The sender's
-    /// socket is shut down before this returns.
+    /// by policy, reports on its unprocessable channel and deletes.
+    ///
+    /// Returns once the mediator has **stored** every frame for `to`: each is
+    /// posted over REST, which the mediator answers only once the frame is in
+    /// `to`'s inbox, so a caller may count on all `n` reaching it.
+    ///
+    /// They used to go over a websocket that was shut down straight after the
+    /// last write. A websocket send `Ok` means only that the frame was handed
+    /// to the local socket (R1.1), not that the mediator read it, and closing
+    /// a TCP socket that still holds unread input sends a reset on Linux and
+    /// drops whatever it had not yet transmitted. The mediator's answer to the
+    /// sender's own live-delivery request can land just then, so now and then
+    /// the last frame never arrived and the listener counted `n - 1`
+    /// (`unprocessable_seen: 2` of 3 in CI).
     #[cfg(feature = "transport-harness")]
     pub async fn send_unreadable_frames(&self, to: &str, n: usize) {
         use affinidi_tdk::common::TDKSharedState;
@@ -1207,13 +1241,12 @@ impl MockVta {
         let profile = ATMProfile::new(&atm, None, did, Some(t.mediator_did.clone()))
             .await
             .expect("sender profile");
+        // No websocket: with none, the SDK sends over REST, and the POST is
+        // answered once the mediator has stored the message.
         let profile = atm
             .profile_add(&profile, false)
             .await
             .expect("register the sender profile");
-        atm.profile_enable_websocket(&profile)
-            .await
-            .expect("sender websocket");
 
         let vta_did = to.to_string();
         for _ in 0..n {
@@ -1228,19 +1261,24 @@ impl MockVta {
                 .pack_encrypted(&msg, &vta_did, None, None)
                 .await
                 .expect("anoncrypt pack");
-            atm.forward_and_send_message(
-                &profile,
-                false,
-                &jwe,
-                Some(&msg.id),
-                &t.mediator_did,
-                &vta_did,
-                None,
-                None,
-                false,
-            )
-            .await
-            .expect("forward_and_send_message");
+            let answer = atm
+                .forward_and_send_message(
+                    &profile,
+                    false,
+                    &jwe,
+                    Some(&msg.id),
+                    &t.mediator_did,
+                    &vta_did,
+                    None,
+                    None,
+                    false,
+                )
+                .await
+                .expect("forward_and_send_message");
+            assert!(
+                forward_taken(&answer),
+                "the mediator stored the frame for {vta_did}: {answer:?}"
+            );
         }
         atm.graceful_shutdown().await;
     }
