@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.60.0...vta-config-v0.61.0) — 2026-12-12
+
+
+### Added
+
+- **vta**: Give DID-hosting node DIDs the wallet sign-in services ([#3219](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3219))
+
+* feat(vta): give DID-hosting node DIDs the wallet sign-in services
+
+  A DID-hosting node whose DID this VTA minted from `did-host-didcomm` or
+  `did-host-tsp` lacked `TrustTaskHTTPS` and `SignInPortal`, so wallets refused
+  its sign-in links ("This code can't be used", VTI-LNK-102). The node cannot
+  fix its own document: the VTA holds the update keys.
+
+- **vta-config**: Upgrades tolerate retired config settings ([#3216](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3216))
+
+An upgraded VTA no longer refuses to start over a config.toml line this
+  version only ignores. `vta_config::retired::RETIRED_SETTINGS` is the one
+  registry of retired settings. Each entry is either Ignore (no effect, or
+  dropping it is as safe or safer: warn and continue) or Refuse (dropping it
+  would weaken a control or change data silently: the load fails, naming the
+  fix). `AppConfig::load` applies it before deserializing. Retiring a setting
+  never turns a control off: `[hardened] enabled = false` loads as `true`.
+
+
+
 ## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-config-v0.59.0...vta-config-v0.60.0) — 2026-12-08
 
 

@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.61.0...vta-persona-v0.62.0) — 2026-12-12
+
+
+### Security
+
+- **vtc-service**: Purge needs a step-up and cannot remove another administrator (SEC-4254) ([#3172](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3172))
+
+* security(vtc-service)!: purge refuses another administrator and takes a step-up (SEC-4254)
+
+  `vtc/members/purge/0.1` checked only `vtc.members.manage`. #1924 replaced
+  its super-admin check with that capability (as `vtc-admin-roles.md` section 4
+  assigns purge) and put nothing in its place for an administrator subject,
+  so a moderator could purge a community administrator that
+  `vtc/members/admin-remove` refuses it with VTI-ACL-050. A purge also runs no
+  removal policy, so it skipped VTI-APV-019's gesture and consent too.
+
+  - `purge_member` refuses another live administrator before any gesture and
+    names the way that has the gates: `vtc/members/admin-remove` with
+    `disposition: purge`. Self-purge and tombstones are unchanged.
+  - Every purge takes the actor's operation-bound gesture
+    (`bound_step_up::redeem_or_request`), since it cannot be undone
+    (VTI-B126). The attrition guard is checked first, so a purge that would
+    be refused `lastAdministrator` never asks for one.
+  - The console sends purge through `postSignedWithStepUp`: the console key
+    signs and redeems, and the administrator's passkey makes the gesture.
+  - `record_mark_for_test` is available under `test-support`.
+  - Stale super-admin docs corrected.
+
+
+
 ## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-persona-v0.60.0...vta-persona-v0.61.0) — 2026-12-08
 
 

@@ -2,6 +2,20 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.38.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.37.0...vti-voting-v0.38.0) — 2026-12-12
+
+
+### Fixed
+
+- **voting**: Name a journal written in an earlier key format, and how to move past it ([#3202](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3202))
+
+Upgrading the voting service across the PCS 0.2 move ([#3007](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3007)) failed at
+  startup with "restoring the journal: votingKey: pcs: serialization error:
+  the input buffer contained invalid data (malformedRequest)": no election
+  named, a refusal code that belongs to a request, and no way forward.
+
+
+
 ## [0.37.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-voting-v0.36.0...vti-voting-v0.37.0) — 2026-12-08
 
 

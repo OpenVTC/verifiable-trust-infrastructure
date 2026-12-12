@@ -2,6 +2,14 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.14.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.1...vti-specs-rooms-v0.14.2) — 2026-12-12
+
+
+### Added
+
+- **vta**: Serve rooms/keys/present/0.3 - an earlier leaf end and an audited grantId ([#3176](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3176))
+
+
 ## [0.14.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.0...vti-specs-rooms-v0.14.1) — 2026-12-08
 
 

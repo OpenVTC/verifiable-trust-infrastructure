@@ -2,6 +2,214 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.47.0...vtc-service-v0.48.0) — 2026-12-12
+
+
+### Added
+
+- **external**: Credentials/issue 0.4 seals v2 to a published X-Wing key-agreement method ([#3187](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3187))
+
+Implements trustoverip/dtgwg-trust-tasks-tf#1519 (keys/_shared/0.2
+  CONVENTIONS §7, external/credentials/issue/0.4), pinned from that PR's
+  branch until it merges.
+
+  - vta_sdk::sealed_transfer::xwing_vm parses and emits
+    XWingKeyAgreementKey2026 (z + base58btc of the raw 1216-byte key) and
+    finds it in a DID document by type, never by #id; a method that fails
+    §7.2 is an error, so a sender cannot downgrade to X25519.
+  - The X-Wing key is derived from the DID's X25519 key-agreement secret
+    (derive_xwing_keypair_for_key_agreement): no new secret is stored or
+    delivered.
+  - The VTA serves issue/0.4: v2 to a published X-Wing method, else v1;
+    noKeyAgreement with neither; responseTooLarge sized for the version
+    sealed. 0.3 is still served and still seals v1.
+  - The SDK and the VTC send 0.4 and fall back to 0.3 at a VTA without it;
+    a consumer publishing an X-Wing key refuses a v1 answer.
+  - DID templates gain an opt-in keyAgreement slot with algorithms
+    ["xwing"], rendered from the ka slot's secret. No built-in declares it.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Fixed
+
+- **vtc**: VTI-KEY-222 on issued and presented credentials ([#3229](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3229))
+
+* fix(vtc): VTI-KEY-222 on issued and presented credentials
+
+  A VTC verifying a credential did not require a proof under every algorithm
+  its issuer publishes for attestation, so a hybrid issuer's credential with
+  one proof stripped from its set was accepted:
+
+  - credentials::proof_set::verify_issued (invitation, recognition, join
+    criteria, directory cards, elections) verified the set under the
+    acceptance rule but never called require_published_algorithms.
+  - The DI VP path (credentials/exchange/verify.rs) parsed each embedded
+    credential's proof as one object and verified it alone, so a credential
+    carrying a proof set did not even parse, and one carrying a single proof
+    from a hybrid issuer verified.
+
+  verify_issued now ends with require_published_algorithms over the issuer's
+  published attestation keys, as vta_sdk's verify_proof_set does on the VTA,
+  and the DI VP path verifies each credential through verify_issued. The
+  holder-proof half of the DI VP is unchanged.
+
+- **vtc**: Console adopts a repository in a nested group ([#3224](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3224))
+
+* fix(vtc): console adopts a repository in a nested group
+
+  The console's "Adopt an existing repository" form refused any repository
+  name containing a slash, so a repository in a subgroup, such as
+  `experiments/widgets` under `gitlab.com/acme`, could not be adopted from
+  the browser. The VTC and `cnm git adopt` already take the whole path: a
+  repository path is 1 to 21 segments under the top-level owner.
+
+  The form now checks the name as a repository path: each `/`-separated
+  name is held to the segment rules, with no empty name and at most 21 of
+  them. The owner field of a namespace binding and the name of a new
+  repository stay single segments, as their specifications require.
+
+- **vta-service**: Keep the VTA's own mediator account open across reconnects, on the transport the mediator speaks ([#3203](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3203))
+
+The VTA opened its mediator account (`[messaging] setup_acl`) with the
+  fire-and-forget DIDComm call on a second profile built on the auth ATM,
+  once per supervised session. Three gaps, the ones the VTC had until
+  #3196:
+
+  - A TSP-only mediator answers no DIDComm-issued account/update, so the
+    account was never opened there.
+  - The SDK reconnects the socket inside a session without the supervisor
+    noticing; a mediator that restarted without persistent storage left the
+    account closed until the session itself ended.
+  - A refused or unanswered update was logged at debug only.
+
+  The VTC's fix ([#3196](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3196)) moves to vti-common as `mediator_account`, behind
+  the new `mediator-account` feature, and both services use it: the arm is
+  read from the mediator's DID document (matched on service type), the
+  update goes out on the session's own profile, again on every reconnect
+  the session's connection state reports, and a failure is a warning. The
+  VTA's task ends with its session.
+
+- **vtc**: Setup offers an encrypted file, never a cleartext key bundle ([#3199](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3199))
+
+* fix(vtc): setup offers an encrypted file, never a cleartext key bundle
+
+  On a plain Linux VPS, `vtc setup` offered only "Config file" or
+  "Plaintext file" for the integration key bundle, and the running VTC
+  then logged the cleartext SECURITY warning.
+
+  Root cause: the VTC wizard asked through vti-common's generic
+  `configure_secrets`, which never gained an "Encrypted file" entry when
+  the encrypted-file backend landed in vti-secrets and the VTC factory
+  ([#1820](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/1820)). It always offered plaintext, offered config whenever
+  `config-secret` was built, and offered the keyring without checking the
+  host. So on a headless host with no usable keyring, the only choices
+  left were cleartext ones. The VTC runtime already supported
+  `backend = "encrypted-file"`; only the question was missing.
+
+- **vtc-service**: Honour [messaging] setup_acl and open the VTC's own mediator account ([#3196](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3196))
+
+* fix(vtc-service): honour [messaging] setup_acl and open the VTC's own mediator account
+
+  The VTC parsed `[messaging] setup_acl` but never read it, so it never
+  opened its own account on its mediator. On a mediator whose
+  `global_acl_default` keeps new accounts closed, messages forwarded to the
+  VTC were refused and its DIDComm requests timed out. The VTA, pnm and cnm
+  all open their own account; the VTC was the one component that did not.
+
+  With `setup_acl = true` the VTC now calls
+  `vta_sdk::acl_setup::set_client_acl_on_connection` once its mediator
+  session is up, as the VTA does: fire-and-forget, a failure is logged and
+  startup continues. The mediator keys the ACL on the DID, not on a
+  transport, so the one update covers TSP delivery too. The default stays
+  `false`.
+
+- **vtc-service**: Accurate console signing setup and no label greeting ([#3185](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3185))
+
+Set up signing: the VTC answers a key it never enrolled and one whose
+  delegation lapsed with the same refusal, but the console's single
+  `not-enrolled` state told a fresh install's administrator that their
+  browser's key had "expired, was revoked, or the community was restored" -
+  the key was simply left from an earlier install at the same address. Split
+  the state into `unrecognised` (refused, or absent from the listing; copy
+  claims no revocation) and `lapsed` (listed inactive; says revoked or
+  expired, with the date). enrolThisBrowser now revokes the key it replaces
+  only when the caller saw it listed active (`revokePrevious`: a renewal, or
+  another administrator's key in this browser), so an unrecognised key is no
+  longer followed by a revoke answered 422 notFound. No server-side check
+  changes.
+
+
+
+### Security
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+- **vtc-service**: Purge needs a step-up and cannot remove another administrator (SEC-4254) ([#3172](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3172))
+
+* security(vtc-service)!: purge refuses another administrator and takes a step-up (SEC-4254)
+
+  `vtc/members/purge/0.1` checked only `vtc.members.manage`. #1924 replaced
+  its super-admin check with that capability (as `vtc-admin-roles.md` section 4
+  assigns purge) and put nothing in its place for an administrator subject,
+  so a moderator could purge a community administrator that
+  `vtc/members/admin-remove` refuses it with VTI-ACL-050. A purge also runs no
+  removal policy, so it skipped VTI-APV-019's gesture and consent too.
+
+  - `purge_member` refuses another live administrator before any gesture and
+    names the way that has the gates: `vtc/members/admin-remove` with
+    `disposition: purge`. Self-purge and tombstones are unchanged.
+  - Every purge takes the actor's operation-bound gesture
+    (`bound_step_up::redeem_or_request`), since it cannot be undone
+    (VTI-B126). The attrition guard is checked first, so a purge that would
+    be refused `lastAdministrator` never asks for one.
+  - The console sends purge through `postSignedWithStepUp`: the console key
+    signs and redeems, and the administrator's passkey makes the gesture.
+  - `record_mark_for_test` is available under `test-support`.
+  - Stale super-admin docs corrected.
+
+
+
 ## [0.47.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.46.0...vtc-service-v0.47.0) — 2026-12-08
 
 

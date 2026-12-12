@@ -2,6 +2,152 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.11.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.10.1...vti-specs-core-v0.11.0) — 2026-12-12
+
+
+### Added
+
+- **signing**: Keys/sign-document 0.4 signs mldsa44-jcs-2024 and mldsa65-jcs-2024 ([#3236](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3236))
+
+* feat(signing)!: keys/sign-document 0.4 signs mldsa44-jcs-2024 and mldsa65-jcs-2024
+
+  Pin keys/sign-document/0.4 (tt-tf #1538) in vti-specs-core beside 0.1 - 0.3,
+  which stay served, and serve it. VTI-KEY-222 asks an attestation artefact to
+  carry a proof under every algorithm its signer publishes for attestation, and
+  the key-role templates publish ML-DSA-44 attestation keys, so a VTA has to be
+  able to make that proof.
+
+  0.4 adds the W3C Quantum-Resistant suites mldsa44-jcs-2024 (ML-DSA-44 over
+  SHA-256 hash data) and mldsa65-jcs-2024 (ML-DSA-65, SHA-384), whose
+  proofValue is multibase base64url without padding (u), beside 0.3's
+  eddsa-jcs-2022 and mldsa87-jcs-2024 (base58btc, z). The key decides the
+  suite. The 2,048-character signerDid bound is 0.3's: an ML-DSA-44 did:key
+  fits and signs, an ML-DSA-65 one is failedPrecondition before signing. 0.4
+  does not extend 0.3, so it has its own dispatch row.
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **external**: Credentials/issue 0.4 seals v2 to a published X-Wing key-agreement method ([#3187](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3187))
+
+Implements trustoverip/dtgwg-trust-tasks-tf#1519 (keys/_shared/0.2
+  CONVENTIONS §7, external/credentials/issue/0.4), pinned from that PR's
+  branch until it merges.
+
+  - vta_sdk::sealed_transfer::xwing_vm parses and emits
+    XWingKeyAgreementKey2026 (z + base58btc of the raw 1216-byte key) and
+    finds it in a DID document by type, never by #id; a method that fails
+    §7.2 is an error, so a sender cannot downgrade to X25519.
+  - The X-Wing key is derived from the DID's X25519 key-agreement secret
+    (derive_xwing_keypair_for_key_agreement): no new secret is stored or
+    delivered.
+  - The VTA serves issue/0.4: v2 to a published X-Wing method, else v1;
+    noKeyAgreement with neither; responseTooLarge sized for the version
+    sealed. 0.3 is still served and still seals v1.
+  - The SDK and the VTC send 0.4 and fall back to 0.3 at a VTA without it;
+    a consumer publishing an X-Wing key refuses a v1 answer.
+  - DID templates gain an opt-in keyAgreement slot with algorithms
+    ["xwing"], rendered from the ka slot's secret. No built-in declares it.
+
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Fixed
+
+- **vta-service**: Keys/rename refuses DID-bound keys with keys:invalidArgument ([#3225](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3225))
+
+trustoverip/dtgwg-trust-tasks-tf#1528 changed keys/rename/0.2 in place: it
+  now declares keys:invalidArgument and adds consumer item 3a, which refuses
+  with it (a) a keyId naming a key bound to a DID document the custodian
+  maintains, (b) a newKeyId that is a DID URL, and (c) a DID-URL keyId sent
+  with keyOwner (CONVENTIONS 6.3 item 3). #3207 already refused (a) and (b),
+  but answered malformedRequest because 0.2 did not declare the code.
+
+  - Re-pin keys/rename/0.2 in vti-specs-core (trust-tasks update): the
+    published bundle's only change is the added errorCodes entry. No other
+    pinned task moved.
+  - operations::keys::rename_key_typed returns KeyRenameError, keeping the
+    item 3a refusals typed; rename_key keeps its signature and maps them to a
+    validation error. A DID-URL newKeyId is now refused before the key is
+    looked up; the DID-document check still runs after the caller-scope
+    lookup, so an unreachable key stays keys:notFound. permissionDenied
+    (not an administrator) still comes first.
+  - The keys/rename handler answers keys:invalidArgument on 0.2 for (a) and
+    (b); (c) was already refused with it by key_names::resolve. 0.1 declares
+    no such code and keeps malformedRequest.
+  - did:key identity and admin-credential keys are still renamed; the
+    key.rename denied audit row is unchanged.
+  - The SDK already maps keys:invalidArgument to VtaError::Rejected with the
+    code (now pinned by a test), and pnm prints the refusal's fix beside it.
+  - key-custody.md describes the wire code and the order.
+
+
+
+### Security
+
+- **keys**: Free-standing key names are unique per owner (VTI-B084) ([#3173](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3173))
+
+* security(keys)!: free-standing key names are unique per owner (VTI-B084)
+
+  keys/_shared/0.2 CONVENTIONS §6, served as keys/{create,import,show,rename,
+  revoke,set-exportability,export-secret,sign,sign-sshsig,sign-jws,sign-csr,
+  sign-document}/0.2 and keys/list/0.3 beside the earlier versions.
+
+  - A key created or imported is stored in the authenticated caller's owner
+    namespace, so another owner's name no longer refuses it, and
+    keys:alreadyExists speaks only of the caller's own names.
+  - A bare keyId resolves in the caller's namespace and nowhere else; keyOwner
+    names another owner's; a DID URL names its key on its own (keyOwner beside
+    it is keys:invalidArgument).
+  - On every 0.2 door a key out of reach is answered exactly as an absent one
+    (keys:notFound; keys/show answers key: null).
+  - An owner's namespace moves with its ACL entry on acl/swap-key and on a
+    hand-off rollover.
+  - At boot, records written before owner namespaces are attributed to the
+    creator the audit log names, else to the VTA (idempotent, marked done).
+  - SDK: KeyRef (keyId + optional keyOwner), KeyRecord.owner, the 0.2 / 0.3
+    URIs, retry-safety rows, keys:alreadyExists read as Conflict. CLIs: --owner.
+
+  Pins are from the merged specification (trustoverip/dtgwg-trust-tasks-tf#1516).
+
+
+
 ## [0.10.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.10.0...vti-specs-core-v0.10.1) — 2026-12-08
 
 

@@ -2,6 +2,51 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.83.0...vti-common-v0.84.0) — 2026-12-12
+
+
+### Fixed
+
+- **vta-service**: Keep the VTA's own mediator account open across reconnects, on the transport the mediator speaks ([#3203](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3203))
+
+The VTA opened its mediator account (`[messaging] setup_acl`) with the
+  fire-and-forget DIDComm call on a second profile built on the auth ATM,
+  once per supervised session. Three gaps, the ones the VTC had until
+  #3196:
+
+  - A TSP-only mediator answers no DIDComm-issued account/update, so the
+    account was never opened there.
+  - The SDK reconnects the socket inside a session without the supervisor
+    noticing; a mediator that restarted without persistent storage left the
+    account closed until the session itself ended.
+  - A refused or unanswered update was logged at debug only.
+
+  The VTC's fix ([#3196](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3196)) moves to vti-common as `mediator_account`, behind
+  the new `mediator-account` feature, and both services use it: the arm is
+  read from the mediator's DID document (matched on service type), the
+  update goes out on the session's own profile, again on every reconnect
+  the session's connection state reports, and a failure is a warning. The
+  VTA's task ends with its session.
+
+- **vtc-service**: Honour [messaging] setup_acl and open the VTC's own mediator account ([#3196](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3196))
+
+* fix(vtc-service): honour [messaging] setup_acl and open the VTC's own mediator account
+
+  The VTC parsed `[messaging] setup_acl` but never read it, so it never
+  opened its own account on its mediator. On a mediator whose
+  `global_acl_default` keeps new accounts closed, messages forwarded to the
+  VTC were refused and its DIDComm requests timed out. The VTA, pnm and cnm
+  all open their own account; the VTC was the one component that did not.
+
+  With `setup_acl = true` the VTC now calls
+  `vta_sdk::acl_setup::set_client_acl_on_connection` once its mediator
+  session is up, as the VTA does: fire-and-forget, a failure is logged and
+  startup continues. The mediator keys the ACL on the DID, not on a
+  transport, so the one update covers TSP delivery too. The default stays
+  `false`.
+
+
+
 ## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.82.0...vti-common-v0.83.0) — 2026-12-08
 
 

@@ -2,6 +2,99 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.20.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.19.0...vti-specs-vta-v0.20.0) — 2026-12-12
+
+
+### Added
+
+- **keys**: ML-DSA-87 keys, keys/* over keys/_shared/0.3 and keys/sign-document/0.3 with mldsa87-jcs-2024 ([#3223](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3223))
+
+Pin the Trust Task versions tt-tf #1531 published for ML-DSA-87 and the
+  mldsa87-jcs-2024 suite, beside the versions they supersede, and serve them:
+
+  - keys/{create,show,set-exportability,export-secret,sign,sign-jws,
+    sign-document}/0.3, keys/{import,list}/0.4
+  - vta/dids/create/1.3, and vta/did-templates/{create,get,list,update}/3.3
+  - vta/dids/keys/*, recover, update and upgrade at their new versions are
+    pinned but not served: no version of them has a handler yet.
+
+  A version that cannot name mldsa87 never answers with it:
+
+  - keys/list < 0.4 leaves an mldsa87 key out.
+  - keys/show < 0.3 answers it absent.
+  - keys/export-secret and keys/set-exportability < 0.3 refuse it as not found
+    before acting.
+  - keys/sign-jws and keys/sign-document < 0.3 refuse it keyTypeUnsupported.
+  - vta/dids/create/1.2 refuses an mldsa87 layout with unsupportedKeyType.
+  - vta/did-templates < 3.3 neither accepts nor returns a template naming
+    mldsa87.
+
+- **key-roles**: Method profiles and the key-role eligibility gate; pin vta/dids/* ([#3193](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3193))
+- **sealed-transfer**: Trust Tasks carry the post-quantum v2 recipient key ([#3184](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3184))
+
+* feat(sealed-transfer): Trust Tasks carry the post-quantum v2 recipient key
+
+  Pins provision/integration/0.4, vta/attestation/mnemonic-export/1.2,
+  keys/import-wrapping-key/0.2, keys/import/0.3 and
+  vtc/storage/credentials/recipient/0.2 from trustoverip/dtgwg-trust-tasks-tf#1518's
+  branch, and serves the VTA's four:
+
+  - provision/integration/0.4: the holder's VP carries kemKey (derived from its
+    seed), the VTA seals v2 to it, and the holder refuses a v1 bundle.
+  - vta/attestation/mnemonic-export/1.2: a kemKey is sealed v2 to.
+  - keys/import-wrapping-key/0.2: an X-Wing key pair is generated with every
+    wrapping key and held like its private half; every opener opens v1 or v2
+    by the armor's version, and clients seal v2 when kemKey is present.
+  - keys/import/0.3: served without privateKeyJwe; 0.1/0.2 and their JWE
+    opener stay until they are unpinned.
+
+
+
+### Fixed
+
+- **key-roles**: Serve keys/add 1.3; send each version only its declared codes; pendingApproval only while awaiting approval ([#3234](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3234))
+
+Follow-up to the review of #3230.
+
+  keys/add reaches two vta/dids family codes that 1.1 and 1.2 do not
+  declare: methodNotEligible, for a held identity under a method with no
+  key-role profile such as did:key, and assuranceLevelMismatch, for a
+  level-3 identity. This VTA has no role-key KEK, so it could add only a
+  derived key, which is a lower level. CONVENTIONS section 17 requires a
+  task to declare every family code it sends.
+
+  - vta/dids/keys/add/1.3 (tt-tf #1538) declares both codes (conformance
+    items 1 and 4). It is pinned in vti-specs-vta, with 1.1 and 1.2 kept
+    pinned, and is served by the same handler, with rows in retry_safety
+    (Keyed), the dispatch table and conformance. The spec pin census
+    covers it. The registry marks 1.1 and 1.2 superseded by 1.3, which
+    changed both bundles in place.
+  - A 1.1 or 1.2 caller is sent the code its version declares for the
+    same refusal (key_roles_add::as_declared):
+    - methodNotEligible becomes notKeyRoleIdentity. Such an identity was
+      not, and cannot be, created with key roles.
+    - assuranceLevelMismatch becomes unsupportedKeyType, which these
+      versions declare for a key that cannot be minted for the role's
+      custody. That is this VTA's position at level 3, and it is the code
+      create sends for a level-3 request.
+    No version now emits an undeclared code, so no Appendix F row is
+    needed. The audit row records the code that was sent.
+  - Witness tests for both codes on 1.3 and the mapped codes on 1.1 and
+    1.2. The level-3 identity is made through the log append itself, so
+    the chain verifies.
+  - The KeyRoleAddError::Refused doc comment said the code was one that
+    vta/dids/keys/add declares, which was false for 1.1 and 1.2. It is
+    corrected.
+  - keys/list: rotations lists a plan as pendingApproval only while it is
+    Pending with its bound step-up unanswered. An approved or in-flight
+    plan fits none of KeyChangeState's states: it is not awaiting
+    approval, and nothing of it is published, so it is not staged. It is
+    left out of rotations until its entry is published, and its keys stay
+    listed pending under its rotationId. Tested and documented in the
+    design note.
+
+
+
 ## [0.19.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.18.1...vti-specs-vta-v0.19.0) — 2026-12-08
 
 
