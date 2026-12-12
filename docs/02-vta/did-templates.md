@@ -602,9 +602,12 @@ Each built-in with an `attestation` role (all but `persona-key-roles`) lists
 `ed25519` then `mldsa44` for it, so the identity publishes an ML-DSA-44
 attestation key beside the Ed25519 one from its first version (VTI-KEY-223):
 its attestation artefacts carry a proof set of `eddsa-jcs-2022` and
-`mldsa44-jcs-2024`. ML-DSA-44 because its Data Integrity cryptosuites are the
-ones defined; ML-DSA-65 is added beside it once VTI accepts `mldsa65-jcs-2024`,
-and ML-DSA-87 has no cryptosuite at all. The Ed25519 key is listed first
+`mldsa44-jcs-2024`. ML-DSA-44 because it is the algorithm the specification
+names for attestation (VTI-KEY-223's note). VTI also accepts
+`mldsa65-jcs-2024` and `mldsa87-jcs-2024` proofs, so an operator's template
+may list `mldsa65` or `mldsa87` for `attestation` too (`vta/dids/_shared/0.3`
+admits both); the built-ins do not, since nothing in the specification asks
+for them. The Ed25519 key is listed first
 because a node signs with `keyRoles.attestation[0]` (`vta_sdk::node_keys`). No
 other role gains a post-quantum key: `messaging` keys are X25519 only and the
 `update` key is what the method accepts (did:webvh: Ed25519). An ML-DSA key's

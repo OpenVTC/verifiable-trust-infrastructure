@@ -4,7 +4,18 @@
 //! document the proof is attached to. It accepts only the cryptosuites VTI
 //! verifies policy for: the JCS suites, listed in [`ACCEPTED_CRYPTOSUITES`].
 //! A proof in any other suite is refused, even one the underlying library
-//! implements.
+//! implements — the RDFC suites (`eddsa-rdfc-2022`, `mldsa44-rdfc-2024`,
+//! `mldsa65-rdfc-2024`) among them: their signature covers the RDF dataset the
+//! JSON expands to, not the JSON every VTI policy reads, so array order and
+//! repeated values a policy may act on are not signed.
+//!
+//! The post-quantum suites are those of W3C Quantum-Resistant Cryptosuites
+//! v1.0 (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`, SHA-384 hash data) and
+//! `mldsa87-jcs-2024` (ML-DSA-87 over SHA-512 hash data, base58btc
+//! `proofValue`), which `affinidi-data-integrity` 0.10.1 defines and a VTA
+//! makes for `keys/sign-document/0.3`. Each signs with one parameter set, and the
+//! verifier refuses a proof whose resolved key is of another
+//! (`affinidi_data_integrity`'s key-type check), so the key fixes the suite.
 //!
 //! `affinidi_data_integrity::VerifyOptions::new()` places no restriction on
 //! the suite, so a verifier passes [`verify_options`] instead. A verifier that
@@ -32,6 +43,8 @@ pub const ACCEPTED_CRYPTOSUITES: &[CryptoSuite] = &[
     CryptoSuite::EddsaJcs2022,
     CryptoSuite::EcdsaJcs2019,
     CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa65Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
 ];
 
 /// The suites this process has retired ([`retire`]). Empty until a node's
@@ -103,6 +116,11 @@ pub fn is_accepted(suite: &CryptoSuite) -> bool {
             .contains(suite)
 }
 
+/// Serialises this crate's unit tests that retire a suite or depend on none
+/// being retired: retirement is process-wide.
+#[cfg(test)]
+pub(crate) static TEST_SUITE_POLICY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,15 +130,36 @@ mod tests {
         for suite in ACCEPTED_CRYPTOSUITES {
             assert!(!suite.is_rdfc(), "{suite} is listed");
         }
-        for suite in [CryptoSuite::EddsaRdfc2022, CryptoSuite::MlDsa44Rdfc2024] {
-            assert!(!is_accepted(&suite), "{suite} is accepted");
+        for suite in [
+            CryptoSuite::EddsaRdfc2022,
+            CryptoSuite::MlDsa44Rdfc2024,
+            CryptoSuite::MlDsa65Rdfc2024,
+        ] {
+            assert!(!ACCEPTED_CRYPTOSUITES.contains(&suite), "{suite} is listed");
         }
     }
 
-    /// One test, because retirement is process-wide: it would race any other
-    /// test in this binary that read the set at the same moment.
+    /// Every ML-DSA parameter set has its JCS suite listed, so an identity
+    /// may bind an `attestation` key of any of them (VTI-KEY-223: a node binds
+    /// no key whose cryptosuite it cannot itself use).
+    #[test]
+    fn every_ml_dsa_parameter_set_has_an_accepted_suite() {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        for (key_type, suite) in [
+            (KeyType::MlDsa44, CryptoSuite::MlDsa44Jcs2024),
+            (KeyType::MlDsa65, CryptoSuite::MlDsa65Jcs2024),
+            (KeyType::MlDsa87, CryptoSuite::MlDsa87Jcs2024),
+        ] {
+            assert!(ACCEPTED_CRYPTOSUITES.contains(&suite), "{suite}");
+            assert_eq!(suite.compatible_key_types(), [key_type], "{suite}");
+        }
+    }
+
+    /// One test, holding [`TEST_SUITE_POLICY`], because retirement is
+    /// process-wide.
     #[test]
     fn vti_key_013_a_suite_is_retired_by_configuration() {
+        let _policy = TEST_SUITE_POLICY.blocking_lock();
         assert_eq!(verify_options().allowed_suites, ACCEPTED_CRYPTOSUITES);
 
         retire(&["ecdsa-jcs-2019".into()]).unwrap();
