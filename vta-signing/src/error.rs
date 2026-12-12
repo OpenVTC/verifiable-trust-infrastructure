@@ -62,7 +62,7 @@ pub enum SignError {
     /// The signer could not make the signature (a remote or hardware signer).
     Signer(String),
     /// No Data Integrity cryptosuite this crate implements signs with the key's
-    /// algorithm (`keys/sign-document`: only Ed25519 and ML-DSA-87 do).
+    /// algorithm (`keys/sign-document`: only Ed25519 and ML-DSA do).
     NoCryptosuite(Algorithm),
 }
 

@@ -61,6 +61,7 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
 ];
 
 /// The `keys/*` versions over `keys/_shared/0.3`, whose `KeyType` lists
@@ -77,6 +78,7 @@ const KEYS_SHARED_0_3: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_JWS_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
 ];
 
 /// The `keys/_shared` vocabulary `doc`'s version speaks: what key types and

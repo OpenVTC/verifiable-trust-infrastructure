@@ -18,8 +18,12 @@ It holds everything that is the same wherever a key signs:
   the compact serialisation, and verification.
 - **Data Integrity** (`keys/sign-document`) — the proof configuration, hash
   data, proof and verification of `eddsa-jcs-2022` (Ed25519, SHA-256) and
-  `mldsa87-jcs-2024` (ML-DSA-87, SHA-512, `keys/sign-document/0.3`), the suite
-  chosen by the key.
+  `mldsa87-jcs-2024` (ML-DSA-87, SHA-512, `keys/sign-document/0.3`), and of
+  the W3C Quantum-Resistant `mldsa44-jcs-2024` (ML-DSA-44, SHA-256) and
+  `mldsa65-jcs-2024` (ML-DSA-65, SHA-384) (`keys/sign-document/0.4`), the
+  suite chosen by the key and its `proofValue` base by the suite (base58btc
+  `z`, or base64url `u` for the two W3C suites), a proof in another base
+  refused.
 - **SSHSIG** (`keys/sign-sshsig/0.1`) — the statement an SSH signature covers.
 - **Signer rules** — which key may sign as which DID, read from a DID document.
 

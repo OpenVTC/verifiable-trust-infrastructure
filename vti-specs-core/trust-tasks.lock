@@ -1254,19 +1254,25 @@ digest = "sha256:3e12208dcdd0c39fd8d0535f4a82592a452588aa2703cc7b631883cd34e12d6
 slug = "keys/sign-document"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.1"
-digest = "sha256:639bc0834355caef3549c019b8837be5067ea5d5dfa342889c3f2258e427c4c8"
+digest = "sha256:19ab184f2e88c135c85e5218125afa701d85d3d0884ff5d1d67d3893b0d70c2c"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.2"
-digest = "sha256:f4446f6641f1e2171f71d2b726fb586471a2ef0f515624a49b04ac61f452ff56"
+digest = "sha256:37be04986773692688775f417461ada53bc0cffb0e8e0347cf8f114a3d66c7a8"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.3"
-digest = "sha256:9f57747307022a133744aadc7675c5fa9bea36db91d08ab5315decaf010b2bda"
+digest = "sha256:757617154b583e61443bcdcf9e2d2f32519e05b87ce038716485b338231bbf50"
+
+[[task]]
+slug = "keys/sign-document"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/keys/sign-document/0.4"
+digest = "sha256:9813f4468d7c90e6a372a2d9365463fe94a2a4a23fb33e83e3f7df6030d16842"
 
 [[task]]
 slug = "keys/sign-jws"

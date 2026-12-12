@@ -331,6 +331,7 @@ async fn a_document_proof_is_the_eddsa_jcs_2022_signature_over_its_hash_data() {
         Some("a-challenge"),
         Some("example.com"),
         crate::operations::keys::KeysVocabulary::Shared0_3,
+        vta_signing::di::DocumentSuites::Through0_3,
         CHANNEL,
     )
     .await

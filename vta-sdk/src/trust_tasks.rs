@@ -503,8 +503,19 @@ pub const TASK_KEYS_SIGN_JWS_0_3: &str =
 /// signs as `mldsa87-jcs-2024` (ML-DSA-87 over JCS hash data with SHA-512,
 /// `proofValue` base58btc). A signer DID over the 2,048 characters `signerDid`
 /// admits is refused `failedPrecondition` before signing.
+#[allow(deprecated)] // superseded by 0.4, still served
 pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str =
     <vti_specs::keys::sign_document::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-document/0.4` — `keys/sign-document/0.3`, and an ML-DSA-44 or
+/// ML-DSA-65 key signs as the W3C Quantum-Resistant `mldsa44-jcs-2024`
+/// (SHA-256) or `mldsa65-jcs-2024` (SHA-384), whose `proofValue` is base64url
+/// without padding (`u`). Each suite fixes its base, and a proof in the other
+/// is refused (VTI-KEY-222 asks a proof per published ML-DSA attestation key
+/// algorithm). Not declared to extend 0.3: widening `proofValue` is not an
+/// addition.
+pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str =
+    <vti_specs::keys::sign_document::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
@@ -3857,6 +3868,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_0_3,
     TASK_KEYS_SIGN_JWS_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_3,
+    TASK_KEYS_SIGN_DOCUMENT_0_4,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,

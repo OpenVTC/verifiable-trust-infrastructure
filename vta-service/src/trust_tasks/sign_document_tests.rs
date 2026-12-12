@@ -819,3 +819,311 @@ fn signer_did_bound_is_the_pinned_schemas() {
         "the 0.3 response schema bounds signerDid at SIGNER_DID_MAX_CHARS"
     );
 }
+
+// ─── keys/sign-document/0.4: the W3C ML-DSA-44 / -65 suites ─────────────
+
+/// A key of `key_type` in `CTX`, the caller's, minted over `keys/create/0.3`;
+/// its `publicKeyMultibase`.
+async fn key_of_type(f: &Fixture, name: &str, key_type: &str) -> String {
+    let uri: TypeUri = vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3
+        .parse()
+        .expect("task uri");
+    let doc = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        uri,
+        serde_json::json!({ "keyId": name, "keyType": key_type, "contextId": CTX }),
+    );
+    let created = body(&crate::trust_tasks::keys::handle_create(&f.state, &f.auth, doc).await);
+    created["payload"]["key"]["publicKey"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the created {key_type} key: {created:#}"))
+        .to_string()
+}
+
+/// A `did:webvh` this VTA holds whose document lists each `(fragment, key)`
+/// under `assertionMethod`.
+#[cfg(feature = "webvh")]
+async fn webvh_identity(f: &Fixture, did: &str, keys: &[(&str, &str)]) {
+    let methods: Vec<Value> = keys
+        .iter()
+        .map(|(fragment, public)| {
+            serde_json::json!({
+                "id": format!("{did}#{fragment}"), "type": "Multikey",
+                "controller": did, "publicKeyMultibase": public,
+            })
+        })
+        .collect();
+    let assertion: Vec<String> = keys
+        .iter()
+        .map(|(fragment, _)| format!("{did}#{fragment}"))
+        .collect();
+    let log = serde_json::json!({
+        "versionId": "1-QmPq",
+        "versionTime": "2026-12-11T12:00:00Z",
+        "parameters": { "updateKeys": ["z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH"] },
+        "state": {
+            "id": did,
+            "verificationMethod": methods,
+            "assertionMethod": assertion,
+        },
+    })
+    .to_string();
+    vta_webvh::webvh_store::store_did_log(&f.state.webvh_ks, did, &log)
+        .await
+        .unwrap();
+}
+
+/// The payload of a successful answer at `uri`, the answer checked against
+/// its version's response schema.
+fn signed_payload(out: &TrustTaskOutcome, uri: &str) -> Value {
+    assert_eq!(
+        crate::test_support::response_conformance::observe(out.status, &out.body)
+            .map(|b| String::from_utf8_lossy(&b).into_owned()),
+        None,
+        "{uri} conforms to its response schema"
+    );
+    let b = body(out);
+    assert!(out.status.is_success(), "{b:#}");
+    b["payload"].clone()
+}
+
+/// `keys/sign-document/0.4` (tt-tf #1538): an ML-DSA-44 key signs
+/// `mldsa44-jcs-2024` (SHA-256) and an ML-DSA-65 key `mldsa65-jcs-2024`
+/// (SHA-384), each `proofValue` base64url without padding (`u`), as a DID
+/// whose document lists it, and the proof verifies under the key. 0.3 defines
+/// no suite for either, so the same request there is `keyTypeUnsupported`.
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn ml_dsa_44_and_65_keys_sign_their_w3c_suites_at_0_4_only() {
+    let f = Fixture::new().await;
+    for (key_type, suite) in [
+        ("mldsa44", "mldsa44-jcs-2024"),
+        ("mldsa65", "mldsa65-jcs-2024"),
+    ] {
+        let did = format!("did:webvh:Qm{key_type}Test:example.com");
+        let key_id = format!("pq-{key_type}");
+        let public = key_of_type(&f, &key_id, key_type).await;
+        webvh_identity(&f, &did, &[("attestation", &public)]).await;
+        let mut credential = f.credential();
+        credential["issuer"] = serde_json::json!(did);
+
+        // 0.3 keeps its behaviour: no suite for this key.
+        let out = sign_at(
+            &f,
+            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+            &key_id,
+            credential.clone(),
+        )
+        .await;
+        assert_eq!(
+            code(&out),
+            "keys/sign-document:keyTypeUnsupported",
+            "{key_type} at 0.3: {:#}",
+            body(&out)
+        );
+
+        let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+        let out = sign_at(&f, uri, &key_id, credential).await;
+        let p = signed_payload(&out, uri);
+        assert_eq!(p["signerDid"], did.as_str());
+        assert_eq!(p["proof"]["cryptosuite"], suite);
+        assert_eq!(p["document"]["proof"], p["proof"]);
+        let proof_value = p["proof"]["proofValue"].as_str().unwrap();
+        assert!(proof_value.starts_with('u'), "{key_type}: {proof_value}");
+        let key = vta_signing::PublicKey::from_did_key(&public).unwrap();
+        vta_signing::di::verify_document(&p["document"], &key)
+            .unwrap_or_else(|e| panic!("the {suite} proof verifies under the key: {e}"));
+
+        // The same signature in base58btc is not a proof under the suite.
+        let (_, signature) = multibase::decode(proof_value).unwrap();
+        let mut rebased = p["document"].clone();
+        rebased["proof"]["proofValue"] =
+            multibase::encode(multibase::Base::Base58Btc, &signature).into();
+        assert!(matches!(
+            vta_signing::di::verify_document(&rebased, &key),
+            Err(vta_signing::VerifyError::Malformed(_))
+        ));
+    }
+}
+
+/// `keys/sign-document/0.4` keeps 0.3's suites and their base58btc
+/// `proofValue`: an Ed25519 key still signs `eddsa-jcs-2022`, `z`.
+#[tokio::test]
+async fn an_ed25519_key_still_signs_eddsa_jcs_2022_base58btc_at_0_4() {
+    let f = Fixture::new().await;
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+    let out = sign_at(&f, uri, &f.key_id, f.credential()).await;
+    let p = signed_payload(&out, uri);
+    assert_eq!(p["proof"]["cryptosuite"], "eddsa-jcs-2022");
+    assert!(p["proof"]["proofValue"].as_str().unwrap().starts_with('z'));
+    verifies(&p["document"], ProofPurpose::AssertionMethod).await;
+}
+
+/// `keys/sign-document/0.4` keeps 0.3's 2,048-character `signerDid` bound: an
+/// ML-DSA-44 key's own `did:key` (about 1,800 characters) fits and signs, an
+/// ML-DSA-65 one does not and is `failedPrecondition`, before signing.
+#[tokio::test]
+async fn at_0_4_an_ml_dsa_44_did_key_signs_and_an_ml_dsa_65_one_is_too_long() {
+    let f = Fixture::new().await;
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+
+    let public = key_of_type(&f, "pq44-did-key", "mldsa44").await;
+    let did = format!("did:key:{public}");
+    assert!(did.len() <= crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(did);
+    let out = sign_at(&f, uri, "pq44-did-key", credential).await;
+    let p = signed_payload(&out, uri);
+    assert_eq!(p["signerDid"], did.as_str());
+    assert_eq!(p["proof"]["cryptosuite"], "mldsa44-jcs-2024");
+    let key = vta_signing::PublicKey::from_did_key(&public).unwrap();
+    vta_signing::di::verify_document(&p["document"], &key).expect("the proof verifies");
+
+    let public = key_of_type(&f, "pq65-did-key", "mldsa65").await;
+    let did = format!("did:key:{public}");
+    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(did);
+    let out = sign_at(&f, uri, "pq65-did-key", credential).await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:failedPrecondition",
+        "{:#}",
+        body(&out)
+    );
+}
+
+/// Resolves the verification methods of one DID document, for any purpose —
+/// a VTA identity's published document, without the network.
+#[cfg(feature = "webvh")]
+struct PublishedDocument {
+    did: String,
+    keys: Vec<(String, affinidi_data_integrity::ResolvedKey)>,
+}
+
+#[cfg(feature = "webvh")]
+#[async_trait::async_trait]
+impl vta_sdk::trust_task_proof::PurposeVmResolver for PublishedDocument {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        _purpose: ProofPurpose,
+    ) -> Result<affinidi_data_integrity::ResolvedKey, affinidi_data_integrity::DataIntegrityError>
+    {
+        self.keys
+            .iter()
+            .find(|(id, _)| id == vm)
+            .map(|(_, k)| k.clone())
+            .ok_or_else(|| affinidi_data_integrity::DataIntegrityError::Resolver(vm.to_string()))
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        _purpose: ProofPurpose,
+    ) -> Result<
+        Vec<affinidi_secrets_resolver::secrets::KeyType>,
+        affinidi_data_integrity::DataIntegrityError,
+    > {
+        let mut out = Vec::new();
+        if did == self.did {
+            for (_, key) in &self.keys {
+                if !out.contains(&key.key_type) {
+                    out.push(key.key_type);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// VTI-KEY-222 end to end: a VTA identity publishing an Ed25519 and an
+/// ML-DSA-44 attestation key gets a proof under each from
+/// `keys/sign-document/0.4` — `eddsa-jcs-2022` and `mldsa44-jcs-2024` — and
+/// the two, as a proof set on the credential, verify through VTI's verifier,
+/// which demands both: either one stripped is refused.
+///
+/// The keys are published under `assertionMethod` (VTI-KEY-105) but not bound
+/// to an identity's `attestation` role: a role-bound key is refused by this
+/// general door (VTI-VTA-009, above).
+#[cfg(feature = "webvh")]
+#[tokio::test]
+async fn vti_key_222_a_hybrid_identity_gets_the_proof_set_it_must_carry() {
+    use affinidi_data_integrity::ResolvedKey;
+    use affinidi_secrets_resolver::secrets::KeyType;
+    use vta_sdk::trust_task_proof::proof_set::verify_proof_set;
+
+    const DID: &str = "did:webvh:QmHybridTest:example.com";
+    let f = Fixture::new().await;
+    let ed = key_of_type(&f, "attest-ed", "ed25519").await;
+    let pq = key_of_type(&f, "attest-pq", "mldsa44").await;
+    webvh_identity(&f, DID, &[("key-0", &ed), ("key-1", &pq)]).await;
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(DID);
+
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+    let mut proofs = Vec::new();
+    for key_id in ["attest-ed", "attest-pq"] {
+        let out = sign_at(&f, uri, key_id, credential.clone()).await;
+        let p = signed_payload(&out, uri);
+        // Each proof is over the credential as sent, so the two form a set.
+        let mut unsecured = p["document"].clone();
+        unsecured.as_object_mut().unwrap().remove("proof");
+        assert_eq!(unsecured, credential);
+        proofs.push(p["proof"].clone());
+    }
+    assert_eq!(proofs[0]["cryptosuite"], "eddsa-jcs-2022");
+    assert_eq!(proofs[1]["cryptosuite"], "mldsa44-jcs-2024");
+    assert!(proofs[1]["proofValue"].as_str().unwrap().starts_with('u'));
+
+    let raw = |did_key: &str| {
+        vta_signing::PublicKey::from_did_key(did_key)
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    let resolver = PublishedDocument {
+        did: DID.to_string(),
+        keys: vec![
+            (
+                format!("{DID}#key-0"),
+                ResolvedKey::new(KeyType::Ed25519, raw(&ed)),
+            ),
+            (
+                format!("{DID}#key-1"),
+                ResolvedKey::new(KeyType::MlDsa44, raw(&pq)),
+            ),
+        ],
+    };
+    let mut hybrid = credential.clone();
+    hybrid["proof"] = Value::Array(proofs.clone());
+    let verified = verify_proof_set(&hybrid, ProofPurpose::AssertionMethod, &resolver)
+        .await
+        .expect("the hybrid proof set verifies");
+    assert_eq!(verified.signer(), DID);
+    assert_eq!(verified.proofs().len(), 2);
+
+    for kept in &proofs {
+        let mut stripped = credential.clone();
+        stripped["proof"] = Value::Array(vec![kept.clone()]);
+        let err = verify_proof_set(&stripped, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect_err("a proof stripped from the hybrid set is refused");
+        assert!(format!("{err:?}").contains("VTI-KEY-222"), "{err:?}");
+    }
+}
+
+/// The 2,048-character bound is 0.4's too.
+#[test]
+fn signer_did_bound_is_the_0_4_schemas() {
+    let bundle: Value = serde_json::from_str(include_str!(
+        "../../../vti-specs-core/trust-tasks/keys/sign-document/0.4.bundle.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        bundle
+            .pointer("/responseSchema/$defs/Did/maxLength")
+            .and_then(Value::as_u64),
+        Some(crate::operations::keys::SIGNER_DID_MAX_CHARS as u64),
+    );
+}

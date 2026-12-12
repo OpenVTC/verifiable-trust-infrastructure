@@ -247,6 +247,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,

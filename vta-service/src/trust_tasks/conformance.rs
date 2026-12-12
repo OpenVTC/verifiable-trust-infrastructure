@@ -2112,6 +2112,49 @@ fn table() -> Vec<(&'static str, Conformance)> {
             },
         ),
         (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_4,
+            {
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": "did:example:community",
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                // An `mldsa44-jcs-2024` proof, `proofValue` base64url (`u`)
+                // as the suite fixes.
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa44Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa44Jcs2024,
+                        &document,
+                        "did:example:community#attestation-mldsa44",
+                        "assertionMethod",
+                        "2026-12-11T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_4::Payload,
+                    specs::keys::sign_document::v0_4::Response,
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa44",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "attestation-mldsa44",
+                        "signerDid": "did:example:community",
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
             checked!(
                 specs::keys::derive_and_sign::v0_1::Payload,

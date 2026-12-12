@@ -3241,6 +3241,10 @@ dispatch_table! {
     // An ML-DSA-87 key signs as `mldsa87-jcs-2024` too.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3 => keys::handle_sign_document
         [ None None true ],
+    // An ML-DSA-44 or -65 key signs as `mldsa44-jcs-2024` / `mldsa65-jcs-2024`
+    // too, `proofValue` base64url. 0.4 does not extend 0.3, so it is its own row.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4 => keys::handle_sign_document
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1 => keys::handle_derive_and_sign_document

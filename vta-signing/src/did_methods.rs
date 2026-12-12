@@ -1,7 +1,7 @@
 //! Which key may sign as which DID, for `keys/sign-document`.
 //!
 //! Pure functions over a DID document: the DID a document names as its signer,
-//! and the Ed25519 and ML-DSA-87 verification methods a signer DID's document
+//! and the Ed25519 and ML-DSA verification methods a signer DID's document
 //! lists — the key types a document proof is made with. Fetching
 //! the document is the caller's: a VTA reads its own persona or resolves, a
 //! service that signs with its own keys reads its own DID document.
@@ -72,7 +72,7 @@ pub fn document_signer(document: &Value) -> Result<String, FormatRefusal> {
 }
 
 /// One verification method of a signer DID: its identifier, its key (Ed25519
-/// or ML-DSA-87), and the relationships its document lists it under.
+/// or ML-DSA-44 / -65 / -87), and the relationships its document lists it under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerMethod {
     pub id: String,
@@ -88,7 +88,7 @@ fn proof_key(key: PublicKey) -> Option<PublicKey> {
     Cryptosuite::for_algorithm(key.algorithm()).map(|_| key)
 }
 
-/// The Ed25519 or ML-DSA-87 key a verification method object publishes, if it
+/// The Ed25519 or ML-DSA key a verification method object publishes, if it
 /// publishes one (a JWK only for Ed25519).
 fn method_key(vm: &Map<String, Value>) -> Option<PublicKey> {
     if let Some(mb) = vm.get("publicKeyMultibase").and_then(Value::as_str) {
@@ -106,7 +106,7 @@ fn method_key(vm: &Map<String, Value>) -> Option<PublicKey> {
     Some(PublicKey::Ed25519(key))
 }
 
-/// The Ed25519 and ML-DSA-87 verification methods `did`'s document lists, in the order it
+/// The Ed25519 and ML-DSA verification methods `did`'s document lists, in the order it
 /// lists them — in `verificationMethod` or embedded in a relationship — each
 /// with the signing relationships that name it. A relative identifier
 /// (`#key-1`) is read against `did`.
@@ -179,7 +179,7 @@ pub fn signer_methods(did: &str, document: &Value) -> Vec<SignerMethod> {
 }
 
 /// The methods of a `did:key`, read from the identifier itself: one Ed25519
-/// or ML-DSA-87 key, listed under every signing relationship.
+/// or ML-DSA key, listed under every signing relationship.
 pub fn did_key_methods(did: &str) -> Option<Vec<SignerMethod>> {
     let mb = did.strip_prefix("did:key:")?;
     // An X25519 or P-256 did:key makes no document proof here.
@@ -371,5 +371,12 @@ mod tests {
         );
         assert_eq!(did_key_methods(&did).unwrap()[0].key, ml);
         assert_eq!(did_key_methods(&p256.to_did_key()), None);
+        // ML-DSA-44 and -65 keys sign `keys/sign-document/0.4`'s W3C suites.
+        for algorithm in [crate::Algorithm::MlDsa44, crate::Algorithm::MlDsa65] {
+            let key = SigningSecret::ml_dsa_from_seed(algorithm, &[7; 32])
+                .unwrap()
+                .public_key();
+            assert_eq!(did_key_methods(&key.to_did_key()).unwrap()[0].key, key);
+        }
     }
 }

@@ -955,9 +955,11 @@ pub(super) async fn handle_sign_csr(
     }
 }
 
-/// Handler for `keys/sign-document/0.1` — an `eddsa-jcs-2022` proof over a
-/// document that names its signer, from a key that never leaves the VTA. The
-/// document is read as received: every member of it is signed as given.
+/// Handler for `keys/sign-document/0.1` – `0.4` — a Data Integrity proof over a
+/// document that names its signer, from a key that never leaves the VTA, under
+/// the suite the key decides and the version admits
+/// ([`vta_signing::di::DocumentSuites`]). The document is read as received:
+/// every member of it is signed as given.
 pub(super) async fn handle_sign_document(
     state: &AppState,
     auth: &AuthClaims,
@@ -986,6 +988,14 @@ pub(super) async fn handle_sign_document(
         );
     };
     let text = |k: &str| doc.payload.get(k).and_then(Value::as_str);
+    // 0.4 defines the W3C ML-DSA-44 / -65 suites; 0.1 – 0.3 do not, and a
+    // key of either type is refused `keyTypeUnsupported` there.
+    let at_0_4 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+    let suites = if at_0_4 {
+        vta_signing::di::DocumentSuites::From0_4
+    } else {
+        vta_signing::di::DocumentSuites::Through0_3
+    };
     let signed = operations::keys::sign_document(
         &state.keys_ks,
         &state.imported_ks,
@@ -1004,6 +1014,7 @@ pub(super) async fn handle_sign_document(
         text("challenge"),
         text("domain"),
         key_names::vocabulary(&doc),
+        suites,
         TRANSPORT_TRUST_TASK,
     )
     .await;
@@ -1015,11 +1026,29 @@ pub(super) async fn handle_sign_document(
                 "document": s.document,
                 "proof": s.proof,
             });
-            // Through the generated response, so an answer its schema refuses
-            // is never sent — but sent as built: the document is the bytes the
-            // proof covers.
-            match serde_json::from_value::<SignDocumentResponse>(body.clone()) {
-                Ok(_) => success_response(&doc, body),
+            // Through the generated response of the version asked, so an
+            // answer its schema refuses is never sent — but sent as built: the
+            // document is the bytes the proof covers. 0.4's schema admits
+            // either `proofValue` base under every suite, so the base the
+            // suite fixes is checked as well (its item 12).
+            let checked = if at_0_4 {
+                serde_json::from_value::<SignDocumentResponse>(body.clone())
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        vta_signing::di::check_proof_value_base(&body["proof"])
+                            .map_err(|e| e.to_string())
+                    })
+            } else {
+                #[allow(deprecated)] // 0.3, superseded by 0.4, still served
+                serde_json::from_value::<vti_specs::keys::sign_document::v0_3::Response>(
+                    body.clone(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            };
+            match checked {
+                Ok(()) => success_response(&doc, body),
                 Err(e) => reject_with(
                     &doc,
                     RejectReason::InternalError {
