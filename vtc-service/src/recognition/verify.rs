@@ -40,7 +40,6 @@ use thiserror::Error;
 use vta_sdk::http::ForeignFetchError;
 use vti_common::auth::PurposeVmResolver;
 
-use crate::credentials::vm_resolver::check_issuer_binding;
 use crate::registry::{RegistryError, TrustRegistryClient};
 
 /// Failure modes the verifier surfaces. Mapped to HTTP 403
@@ -289,46 +288,21 @@ async fn verify_proof(
     resolver: &dyn PurposeVmResolver,
     label: &str,
 ) -> Result<(), RecognitionError> {
-    let proof_value = vc
-        .proof
-        .as_ref()
-        .ok_or_else(|| RecognitionError::ProofInvalid(format!("{label} has no proof")))?;
-    // A proof SET: a hybrid credential carries one per suite. Reading
-    // `verificationMethod` off the raw JSON, as this did, returns `None` for an
-    // array — so the binding check below could not even be reached. It now
-    // reads each parsed proof's own field, which is also the more direct
-    // source.
-    let proofs = crate::credentials::proof_set::proof_set(proof_value)
-        .map_err(|e| RecognitionError::ProofInvalid(format!("{label} parse proof: {e}")))?;
-
-    // The signing key must sit under the foreign issuer (a key controlled by
-    // some other DID must not sign this credential), and that holds for EVERY
-    // proof — a credential is not made acceptable by carrying one correctly
-    // bound proof beside one that names somebody else.
-    for proof in &proofs {
-        check_issuer_binding(&proof.verification_method, issuer_did)
-            .map_err(|e| RecognitionError::ProofInvalid(format!("{label}: {e}")))?;
+    if vc.proof.is_none() {
+        return Err(RecognitionError::ProofInvalid(format!(
+            "{label} has no proof"
+        )));
     }
-
-    let mut vc_without_proof = vc.clone();
-    vc_without_proof.proof = None;
-
-    let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
-    for proof in &proofs {
-        let did = crate::credentials::proof_set::proof_signer_did(proof).to_string();
-        let r = crate::credentials::proof_set::verify_one(
-            proof,
-            &vc_without_proof,
-            resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await;
-        outcomes.push((did, r));
-    }
-
-    crate::credentials::proof_set::accept_all(&outcomes)
-        .map_err(|e| RecognitionError::ProofInvalid(format!("{label}: {e}")))?;
-    Ok(())
+    // The issuer's proof set through the VTC's one `assertionMethod`
+    // chokepoint: every proof's key under the foreign issuer (a credential is
+    // not made acceptable by one correctly bound proof beside one naming
+    // somebody else), every evaluated proof valid, and none stripped from a
+    // hybrid issuer's set (VTI-KEY-222).
+    let doc = serde_json::to_value(vc)
+        .map_err(|e| RecognitionError::ProofInvalid(format!("{label} unreadable: {e}")))?;
+    crate::credentials::proof_set::verify_issued_set(&doc, issuer_did, resolver)
+        .await
+        .map_err(|e| RecognitionError::ProofInvalid(format!("{label}: {e}")))
 }
 
 async fn check_status_list(
@@ -602,51 +576,29 @@ async fn verify_status_list_signature(
         )));
     }
 
-    let proof_value = list_credential.get("proof").ok_or_else(|| {
-        RecognitionError::StatusListFailed(format!("status list {url} has no proof to verify"))
-    })?;
-    // A proof SET: a status list is a credential like any other and a hybrid
-    // issuer will sign it with every suite it holds. Note this read
-    // `verificationMethod` off the raw JSON, which is `None` for an array — so
-    // the binding check could not be reached at all.
-    let proofs = crate::credentials::proof_set::proof_set(proof_value).map_err(|e| {
-        RecognitionError::StatusListFailed(format!("status list {url} unparseable proof: {e}"))
-    })?;
-
-    // The signing key must belong to the list's own issuer — on every proof.
-    // This one carries weight beyond tidiness: a status list decides whether a
-    // credential is revoked, so a list whose proof set mixes issuers is exactly
-    // the substitution the check above it refuses by URL.
-    for proof in &proofs {
-        check_issuer_binding(&proof.verification_method, &list_issuer)
-            .map_err(|e| RecognitionError::StatusListFailed(format!("status list {url} {e}")))?;
+    if list_credential.get("proof").is_none() {
+        return Err(RecognitionError::StatusListFailed(format!(
+            "status list {url} has no proof to verify"
+        )));
     }
-
-    // JCS is presence-sensitive: strip `proof` exactly as signing did.
-    let mut signing_doc = list_credential.clone();
-    if let Some(obj) = signing_doc.as_object_mut() {
-        obj.remove("proof");
-    }
-
-    let mut outcomes: Vec<(String, Result<(), String>)> = Vec::with_capacity(proofs.len());
-    for proof in &proofs {
-        let did = crate::credentials::proof_set::proof_signer_did(proof).to_string();
-        let r = crate::credentials::proof_set::verify_one(
-            proof,
-            &signing_doc,
-            resolver,
-            vti_common::auth::ProofPurpose::AssertionMethod,
-        )
-        .await;
-        outcomes.push((did, r));
-    }
-
-    crate::credentials::proof_set::accept_all(&outcomes).map_err(|e| {
-        RecognitionError::StatusListFailed(format!(
-            "status list {url} issuer signature did not verify: {e}"
-        ))
-    })?;
-    Ok(())
+    // A status list decides whether a credential is revoked, so it is held to
+    // the same `assertionMethod` chokepoint as a credential: every proof's key
+    // under the list's own issuer (a list whose proof set mixes issuers is the
+    // substitution the check above refuses by URL), every evaluated proof
+    // valid, and none stripped from a hybrid issuer's set (VTI-KEY-222) — a
+    // list stripped to a forgeable proof could otherwise un-revoke.
+    use crate::credentials::proof_set::IssuedRefusal;
+    crate::credentials::proof_set::verify_issued_set(list_credential, &list_issuer, resolver)
+        .await
+        .map_err(|e| {
+            RecognitionError::StatusListFailed(match e {
+                IssuedRefusal::Unreadable(e) => format!("status list {url} unparseable proof: {e}"),
+                IssuedRefusal::WrongIssuer(e) => format!("status list {url} {e}"),
+                IssuedRefusal::NotVerified(e) => {
+                    format!("status list {url} issuer signature did not verify: {e}")
+                }
+            })
+        })
 }
 
 /// Reject URLs that don't pass the SSRF allowlist before the recognise handler
@@ -1546,6 +1498,140 @@ mod tests {
             matches!(err, RecognitionError::StatusListFailed(_)),
             "{err:?}"
         );
+    }
+
+    // ── VTI-KEY-222: a hybrid issuer's proof set, stripped ─────────────────
+
+    /// An issuer whose DID document publishes an Ed25519 and an ML-DSA-44
+    /// attestation key, each resolved with its algorithm.
+    struct HybridIssuer(Vec<affinidi_secrets_resolver::secrets::Secret>);
+
+    impl HybridIssuer {
+        fn new(did: &str) -> Self {
+            use affinidi_secrets_resolver::secrets::Secret;
+            Self(vec![
+                Secret::generate_ed25519(Some(&format!("{did}#key-0")), Some(&[0x71; 32])),
+                Secret::generate_ml_dsa_44(Some(&format!("{did}#key-1")), Some(&[0x72; 32])),
+            ])
+        }
+
+        /// `doc` re-signed by the proofs at `kept` of the issuer's set.
+        async fn sign(&self, mut doc: JsonValue, kept: &[usize]) -> JsonValue {
+            use affinidi_data_integrity::signer::Signer as DiSigner;
+            use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+            doc.as_object_mut().unwrap().remove("proof");
+            let signers: Vec<&dyn DiSigner> = self.0.iter().map(|s| s as &dyn DiSigner).collect();
+            let proofs = DataIntegrityProof::sign_multi(
+                &doc,
+                &signers,
+                SignOptions::new().with_proof_purpose("assertionMethod"),
+            )
+            .await
+            .unwrap();
+            let kept: Vec<_> = kept.iter().map(|i| proofs[*i].clone()).collect();
+            doc["proof"] = if kept.len() == 1 {
+                serde_json::to_value(&kept[0]).unwrap()
+            } else {
+                serde_json::to_value(&kept).unwrap()
+            };
+            doc
+        }
+    }
+
+    #[async_trait]
+    impl PurposeVmResolver for HybridIssuer {
+        async fn resolve_vm_for_purpose(
+            &self,
+            vm: &str,
+            _purpose: vti_common::auth::ProofPurpose,
+        ) -> Result<affinidi_data_integrity::ResolvedKey, affinidi_data_integrity::DataIntegrityError>
+        {
+            let key = self.0.iter().find(|s| s.id == vm).ok_or_else(|| {
+                affinidi_data_integrity::DataIntegrityError::Resolver(format!("no key {vm}"))
+            })?;
+            Ok(affinidi_data_integrity::ResolvedKey::new(
+                key.get_key_type(),
+                key.get_public_bytes().to_vec(),
+            ))
+        }
+
+        async fn published_key_types(
+            &self,
+            _did: &str,
+            _purpose: vti_common::auth::ProofPurpose,
+        ) -> Result<
+            Vec<affinidi_secrets_resolver::secrets::KeyType>,
+            affinidi_data_integrity::DataIntegrityError,
+        > {
+            Ok(self.0.iter().map(|s| s.get_key_type()).collect())
+        }
+    }
+
+    /// `/v1/auth/recognise` (`verify_foreign_role`): a foreign community's
+    /// hybrid role credential verifies with its whole proof set, and is refused
+    /// naming VTI-KEY-222 with either proof stripped.
+    #[tokio::test]
+    async fn vti_key_222_a_stripped_hybrid_role_credential_is_not_recognised() {
+        let issuer = "did:webvh:hybrid.example.com:abc";
+        let subject = "did:key:zSubject";
+        let hybrid = HybridIssuer::new(issuer);
+        let (vac, vmc, _) = fresh_pair(issuer, subject, VtcRole::Moderator, 3600).await;
+        let resign = |vc: &VerifiableCredential, kept: &'static [usize]| {
+            let doc = serde_json::to_value(vc).unwrap();
+            let hybrid = &hybrid;
+            async move {
+                serde_json::from_value::<VerifiableCredential>(hybrid.sign(doc, kept).await)
+                    .unwrap()
+            }
+        };
+        let vmc = resign(&vmc, &[0, 1]).await;
+        let mock_reg = MockRegistryClient::new();
+        mock_reg.set_recognised(issuer).await;
+        let reg: Arc<dyn TrustRegistryClient> = Arc::new(mock_reg);
+        let fetcher = StubStatusFetcher::new();
+
+        let full = resign(&vac, &[0, 1]).await;
+        verify_foreign_role(&full, &vmc, &hybrid, &fetcher, reg.clone(), Utc::now())
+            .await
+            .expect("the whole set is recognised");
+
+        for kept in [&[0usize][..], &[1usize][..]] {
+            let stripped = resign(&vac, kept).await;
+            let err =
+                verify_foreign_role(&stripped, &vmc, &hybrid, &fetcher, reg.clone(), Utc::now())
+                    .await
+                    .expect_err("a stripped set is refused");
+            assert!(
+                matches!(&err, RecognitionError::ProofInvalid(m) if m.contains("VTI-KEY-222")),
+                "kept {kept:?}: {err:?}"
+            );
+        }
+    }
+
+    /// The status list decides revocation: a hybrid issuer's list verifies with
+    /// its whole proof set, and is refused naming VTI-KEY-222 with either proof
+    /// stripped — a list stripped to a forgeable proof cannot un-revoke.
+    #[tokio::test]
+    async fn vti_key_222_a_stripped_hybrid_status_list_is_refused() {
+        let issuer = "did:web:hybrid-issuer.example";
+        let hybrid = HybridIssuer::new(issuer);
+        let (list, _) = signed_status_list(issuer).await;
+
+        let full = hybrid.sign(list.clone(), &[0, 1]).await;
+        verify_status_list_signature(&full, Some(issuer), &hybrid, "https://x/sl")
+            .await
+            .expect("the whole set verifies");
+        for kept in [&[0usize][..], &[1usize][..]] {
+            let stripped = hybrid.sign(list.clone(), kept).await;
+            let err =
+                verify_status_list_signature(&stripped, Some(issuer), &hybrid, "https://x/sl")
+                    .await
+                    .expect_err("a stripped list is refused");
+            assert!(
+                matches!(&err, RecognitionError::StatusListFailed(m) if m.contains("VTI-KEY-222")),
+                "kept {kept:?}: {err:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
