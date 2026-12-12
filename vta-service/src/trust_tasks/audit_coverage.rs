@@ -160,41 +160,20 @@ fn request_fixture(uri: &str) -> Option<Value> {
     super::conformance::request_payload_for(uri)
 }
 
-#[tokio::test]
-async fn every_consequential_task_records_an_audit_entry() {
-    let uris = consequential_uris();
-    assert!(
-        uris.len() > 40,
-        "only {} consequential URIs — the dispatch table walk is broken, and a \
-         census that inspects nothing passes vacuously",
-        uris.len()
-    );
-
-    // Silence is split by what the dispatch actually did, because the two mean
-    // very different things and a single number conflates them:
-    //
-    //   - **succeeded and recorded nothing** — an unambiguous gap. The task did
-    //     its work and left no trace.
-    //   - **failed and recorded nothing** — the handler audits on success only.
-    //     Weaker, and still a finding: a refused privileged attempt is exactly
-    //     what an incident review looks for, and this is the shape that hides
-    //     it. Separated so the fix can be sized honestly rather than sounding
-    //     larger than it is.
-    let mut silent_on_success: Vec<&str> = Vec::new();
-    let mut silent_on_failure: Vec<&str> = Vec::new();
-    let mut unfixtured: Vec<&str> = Vec::new();
-    let mut failures = 0usize;
-    let mut checked = 0usize;
-
-    for uri in &uris {
-        let Some(payload) = request_fixture(uri) else {
-            // No conformance witness means no schema-valid payload to send.
-            // Reported rather than skipped: the two sweeps are meant to cover
-            // the same surface, and a URI in neither is invisible to both.
-            unfixtured.push(uri);
-            continue;
-        };
-
+/// Drive `uri` with `payload` through the spine on a fresh app state:
+/// whether it succeeded, and whether it recorded any audit entry.
+///
+/// Boxed by a plain function so the dispatch future, which holds every
+/// handler's state, is built in a frame that ends at once and never in the
+/// test's own: in a debug build the test's poll frame reserves room for
+/// every future it awaits inline, and with the app-state builder beside the
+/// dispatch that outgrew the 2 MiB test thread (the server always runs
+/// dispatch on a spawned task, on the heap).
+fn drive<'a>(
+    uri: &'a str,
+    payload: Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, bool)> + 'a>> {
+    Box::pin(async move {
         let sink = Arc::new(Recording::default());
         let (state, _dir) = build_signing_test_app_state_with_sink(Some(
             sink.clone() as vta_audit::SharedAuditSink
@@ -244,14 +223,58 @@ async fn every_consequential_task_records_an_audit_entry() {
         )
         .await;
 
+        (
+            outcome.status.is_success(),
+            !sink.seen.lock().unwrap().is_empty(),
+        )
+    })
+}
+
+#[tokio::test]
+async fn every_consequential_task_records_an_audit_entry() {
+    let uris = consequential_uris();
+    assert!(
+        uris.len() > 40,
+        "only {} consequential URIs — the dispatch table walk is broken, and a \
+         census that inspects nothing passes vacuously",
+        uris.len()
+    );
+
+    // Silence is split by what the dispatch actually did, because the two mean
+    // very different things and a single number conflates them:
+    //
+    //   - **succeeded and recorded nothing** — an unambiguous gap. The task did
+    //     its work and left no trace.
+    //   - **failed and recorded nothing** — the handler audits on success only.
+    //     Weaker, and still a finding: a refused privileged attempt is exactly
+    //     what an incident review looks for, and this is the shape that hides
+    //     it. Separated so the fix can be sized honestly rather than sounding
+    //     larger than it is.
+    let mut silent_on_success: Vec<&str> = Vec::new();
+    let mut silent_on_failure: Vec<&str> = Vec::new();
+    let mut unfixtured: Vec<&str> = Vec::new();
+    let mut failures = 0usize;
+    let mut checked = 0usize;
+
+    for uri in &uris {
+        let Some(payload) = request_fixture(uri) else {
+            // No conformance witness means no schema-valid payload to send.
+            // Reported rather than skipped: the two sweeps are meant to cover
+            // the same surface, and a URI in neither is invisible to both.
+            unfixtured.push(uri);
+            continue;
+        };
+
+        let (succeeded, recorded) = drive(uri, payload).await;
+
         checked += 1;
-        if !outcome.status.is_success() {
+        if !succeeded {
             failures += 1;
         }
         let excused = NO_AUDIT_BY_DESIGN.iter().any(|(u, _)| u == uri)
             || NO_AUDIT_WHEN_NO_OP.iter().any(|(u, _)| u == uri);
-        if sink.seen.lock().unwrap().is_empty() && !excused {
-            if outcome.status.is_success() {
+        if !recorded && !excused {
+            if succeeded {
                 silent_on_success.push(uri);
             } else {
                 silent_on_failure.push(uri);
