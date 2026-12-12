@@ -707,10 +707,7 @@ async fn preview(
     if let Some(k) = &kept
         && head.next_key_hashes.is_empty()
         && (k.public_key_multibase == authority.public_key
-            || head
-                .active_update_keys
-                .iter()
-                .any(|u| *u == k.public_key_multibase))
+            || head.active_update_keys.contains(&k.public_key_multibase))
     {
         return Err(refused(
             NOT_APPLICABLE_TO_ROLE,
