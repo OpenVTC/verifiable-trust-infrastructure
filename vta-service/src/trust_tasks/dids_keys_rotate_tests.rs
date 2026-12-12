@@ -570,10 +570,11 @@ async fn a_role_with_a_rotation_staged_or_overlapping_is_rotation_in_progress() 
     let dry = json!({ "did": did, "role": "messaging", "dryRun": true });
     let b = h.call(&sa, ROTATE, dry.clone()).await;
     assert_eq!(code(&b), "vta/dids:rotationInProgress", "staged: {b}");
-    // A messaging key decrypts throughout (CONVENTIONS §10.3).
+    // VTI-KEY-122: a staged messaging key is not loaded into the identity's
+    // messaging session, which would also encrypt and authcrypt with it.
     assert!(
-        h.may(new, KeyUse::IdentityMessaging { did: &did }).await,
-        "staged messaging key decrypts"
+        !h.may(new, KeyUse::IdentityMessaging { did: &did }).await,
+        "staged messaging key is not used"
     );
     h.advance(rotation_id, 1_000 * DAY).await;
     let b = h.call(&sa, ROTATE, dry).await;
@@ -1100,6 +1101,14 @@ async fn no_key_material_in_responses_plans_schedules_or_audit() {
     let plan_text = String::from_utf8_lossy(&plan_row).into_owned();
     let (_, applied) = h.rotate(&sa, ROTATE, payload).await;
     let successor = applied["rotation"]["successors"][0].as_str().unwrap();
+    // A staged key is derived for no one (VTI-KEY-122): past the switch, the
+    // successor is the key in use and its private half can be read here.
+    let switch = rfc3339_secs(&applied["rotation"]["activatesAt"]);
+    h.advance(
+        applied["rotation"]["rotationId"].as_str().unwrap(),
+        switch - chrono::Utc::now().timestamp() + 1,
+    )
+    .await;
 
     // The successor's private half, in every encoding it could leak in.
     let record: vta_sdk::keys::KeyRecord = h
@@ -1157,4 +1166,317 @@ async fn no_key_material_in_responses_plans_schedules_or_audit() {
     }
     // The label is custody data: never in the preview.
     assert!(!preview.to_string().contains("December"));
+}
+
+/// VTI-KEY-122 for a collected identifier: its messaging session is keyed on
+/// the rotation phase of its keys as well as its document, so a session
+/// opened before the switch is stale at it and is rebuilt from the keys in use
+/// then — the successor, never the retiring key.
+#[tokio::test]
+async fn vti_key_122_a_collection_session_is_rebuilt_at_the_switch() {
+    use crate::operations::collection::{Candidate, collection_secrets};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let old = role_ids(&h.head(&did).await.document, "operational");
+    let (_, applied) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &applied["rotation"];
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    let head = h.head(&did).await;
+    let cand = Candidate {
+        context_id: CONTEXT.into(),
+        identifier: did.clone(),
+        log_did: head.record.did.clone(),
+        mediator_did: "did:web:mediator.example".into(),
+        document: head.document.clone(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let before = cand.session_fingerprint(&h.state.keys_ks, now).await;
+    let (secrets, signing) = collection_secrets(&h.state, &cand).await.unwrap();
+    assert_eq!(
+        signing.as_deref(),
+        Some(old[0].as_str()),
+        "the predecessor signs"
+    );
+    assert!(
+        !secrets.iter().any(|s| s.id == new),
+        "the staged key is not loaded"
+    );
+
+    let fingerprint = cand.fingerprint();
+    h.advance(rotation["rotationId"].as_str().unwrap(), switch - now + 1)
+        .await;
+    let after = cand.session_fingerprint(&h.state.keys_ks, now).await;
+    assert_ne!(before, after, "the session is stale at the switch");
+    assert_eq!(
+        cand.fingerprint(),
+        fingerprint,
+        "though the document is not"
+    );
+    let (secrets, signing) = collection_secrets(&h.state, &cand).await.unwrap();
+    assert_eq!(
+        signing.as_deref(),
+        Some(new.as_str()),
+        "the successor signs"
+    );
+    assert!(
+        !secrets.iter().any(|s| s.id == old[0]),
+        "the retiring key is not loaded"
+    );
+}
+
+/// The VTA signs as itself with the first key of each role and does not yet
+/// follow a rotation's switch, so its own identity is refused for every
+/// caller and role, and audited (VTI-KEY-122).
+#[tokio::test]
+async fn the_vtas_own_identity_is_not_rotated() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    h.state.config.write().await.vta_did = Some(did.clone());
+    for role in ["update", "attestation", "operational", "messaging"] {
+        let b = h
+            .call(
+                &sa,
+                ROTATE,
+                json!({ "did": did, "role": role, "dryRun": true }),
+            )
+            .await;
+        assert_eq!(code(&b), "taskFailed", "{role}: {b}");
+        assert!(b.to_string().contains("own identity"), "{role}: {b}");
+    }
+    assert!(h.audit_text().await.contains("reason=ownIdentity"));
+    assert!(
+        h.plans()
+            .in_flight_for(&vta_key_roles::plan::PlanSubject::Identity { did: did.clone() })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `replace` naming one key twice — `#k` and `did…#k`, which the schema's
+/// `uniqueItems` cannot see — is `malformedRequest`, never two successors for
+/// one predecessor.
+#[tokio::test]
+async fn replace_naming_one_key_twice_is_malformed() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let old = role_ids(&h.head(&did).await.document, "operational");
+    let fragment = format!("#{}", old[0].split_once('#').unwrap().1);
+    let b = h
+        .call(
+            &sa,
+            ROTATE,
+            json!({
+                "did": did,
+                "role": "operational",
+                "replace": [fragment, old[0]],
+                "dryRun": true,
+            }),
+        )
+        .await;
+    assert_eq!(code(&b), "malformedRequest", "{b}");
+}
+
+/// Every door through which a stored key is used, or its material reached,
+/// walked with `key_id`: each must refuse. `did` is the identity the key was
+/// published in. The census of VTI-KEY-122 / VTI-KEY-125 ("when a key has
+/// been retired, it can't be used"): add a row when a door is added.
+async fn every_door_refuses(h: &H, sa: &Caller, did: &str, key_id: &str) {
+    use crate::operations::internal_authority::InternalAuthority;
+    use crate::operations::key_custody::{
+        derive_record_key, require_bound_key_use, require_key_in_force,
+    };
+    use vta_sdk::protocols::key_management::sign::{SignAlgorithm, SigningDomain};
+    let s = &h.state;
+    let uses = [
+        ("general signing", KeyUse::GeneralSigning),
+        ("history entry", KeyUse::HistoryEntry { did }),
+        ("identity messaging", KeyUse::IdentityMessaging { did }),
+        ("attestation artefact", KeyUse::AttestationArtefact { did }),
+    ];
+    for (name, requested) in uses {
+        assert!(!h.may(key_id, requested).await, "require_key_use: {name}");
+        assert!(
+            require_bound_key_use(&s.keys_ks, &s.audit_sink, "t", key_id, requested, "t")
+                .await
+                .is_err(),
+            "require_bound_key_use: {name}"
+        );
+    }
+    assert!(
+        require_key_in_force(&s.keys_ks, &s.audit_sink, "t", key_id, "t")
+            .await
+            .is_err(),
+        "require_key_in_force"
+    );
+    let record: vta_sdk::keys::KeyRecord = s
+        .keys_ks
+        .get(crate::keys::store_key(key_id))
+        .await
+        .unwrap()
+        .expect("the key's record is kept");
+    assert!(
+        derive_record_key(
+            &s.contexts_ks,
+            &s.keys_ks,
+            &s.key_engine,
+            &s.audit_sink,
+            "t",
+            &record,
+            "t"
+        )
+        .await
+        .is_err(),
+        "derive_record_key: every derived key's material"
+    );
+    assert!(
+        crate::operations::keys::get_key_secret_internal(
+            &s.keys_ks,
+            &s.imported_ks,
+            &s.contexts_ks,
+            &s.key_engine,
+            &s.audit_sink,
+            InternalAuthority::for_tests("census"),
+            key_id,
+            "t",
+        )
+        .await
+        .is_err(),
+        "get_key_secret_internal: the VTA's own loader"
+    );
+    assert!(
+        crate::operations::keys::get_key_signer_internal(
+            &s.keys_ks,
+            &s.imported_ks,
+            &s.contexts_ks,
+            &s.key_engine,
+            &s.audit_sink,
+            InternalAuthority::for_tests("census"),
+            key_id,
+            "t",
+        )
+        .await
+        .is_err(),
+        "get_key_signer_internal: the VTA's own signer"
+    );
+    assert!(
+        crate::operations::keys::sign_payload(
+            &s.keys_ks,
+            &s.imported_ks,
+            &s.internal_ks,
+            &s.contexts_ks,
+            &s.acl_ks,
+            &s.key_engine,
+            &s.audit_sink,
+            &sa.auth,
+            key_id,
+            b"census",
+            &SignAlgorithm::EdDSA,
+            SigningDomain::Opaque,
+            "t",
+        )
+        .await
+        .is_err(),
+        "sign_payload: the signing oracle"
+    );
+    // A collected identity's session (its sender, signer and decrypter).
+    let head = h.head(did).await;
+    let cand = crate::operations::collection::Candidate {
+        context_id: CONTEXT.into(),
+        identifier: did.to_string(),
+        log_did: head.record.did.clone(),
+        mediator_did: "did:web:mediator.example".into(),
+        document: head.document.clone(),
+    };
+    let (secrets, signing) = crate::operations::collection::collection_secrets(&h.state, &cand)
+        .await
+        .unwrap();
+    assert!(
+        !secrets
+            .iter()
+            .any(|x| x.id == key_id || x.id.ends_with(key_id.rsplit('#').next().unwrap())),
+        "collection_secrets: a messaging session"
+    );
+    assert_ne!(signing.as_deref(), Some(key_id), "collection signer");
+}
+
+/// VTI-KEY-122, VTI-KEY-125: past its `overlapUntil` a predecessor is retired
+/// — whether or not the entry removing it is published — and used for
+/// nothing at any door: an `operational` key signs nothing, and a `messaging`
+/// key decrypts nothing either.
+#[tokio::test]
+async fn vti_key_125_past_overlap_until_a_key_is_used_for_nothing() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    for role in ["operational", "messaging"] {
+        let old = role_ids(&h.head(&did).await.document, role);
+        let (_, applied) = h
+            .rotate(&sa, ROTATE, json!({ "did": did, "role": role }))
+            .await;
+        let rotation = &applied["rotation"];
+        let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+        let now = chrono::Utc::now().timestamp();
+        h.advance(
+            rotation["rotationId"].as_str().unwrap(),
+            overlap_until - now + 1,
+        )
+        .await;
+        let s = schedule(&h.state.keys_ks, &old[0]).await.unwrap().unwrap();
+        assert_eq!(
+            s.state_at(chrono::Utc::now().timestamp()).as_str(),
+            "retired",
+            "{role}"
+        );
+        assert!(
+            !h.may(&old[0], KeyUse::IdentityMessaging { did: &did })
+                .await,
+            "{role}: no decrypt past overlapUntil"
+        );
+        every_door_refuses(&h, &sa, &did, &old[0]).await;
+        // The successor is the key in use.
+        let new = rotation["successors"][0].as_str().unwrap();
+        assert!(h.may(new, KeyUse::IdentityMessaging { did: &did }).await);
+    }
+}
+
+/// VTI-KEY-125: a key retired in its record — here the single key an upgrade
+/// retires (`previousKeys: retire`) — is used for nothing at any door.
+#[tokio::test]
+async fn vti_key_125_a_retired_key_is_refused_at_every_door() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let before = h.head(&did).await.document;
+    let level_one_keys: Vec<String> = before["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|vm| vm["id"].as_str().map(str::to_string))
+        .collect();
+    h.raise(&sa, &did).await;
+    let mut walked = 0;
+    for key_id in &level_one_keys {
+        let record: Option<vta_sdk::keys::KeyRecord> = h
+            .state
+            .keys_ks
+            .get(crate::keys::store_key(key_id))
+            .await
+            .unwrap();
+        let Some(record) = record else { continue };
+        assert_eq!(
+            record.status,
+            vta_sdk::keys::KeyStatus::Revoked,
+            "{key_id}: retired by the raise"
+        );
+        every_door_refuses(&h, &sa, &did, key_id).await;
+        walked += 1;
+    }
+    assert!(walked > 0, "no retired key was walked");
 }

@@ -457,7 +457,12 @@ async fn scheduled_state(
             key["state"] = json!("staged");
             key["activatesAt"] = json!(at(schedule.switch_at));
         }
-        vta_key_roles::rotate::ScheduledState::Retiring => {
+        // Past `overlapUntil` the key is retired and used for nothing, but it
+        // is still published until the entry removing it (step 10), so it is
+        // listed as what a resolver still sees beside it: `retiring`, its
+        // `retireAfter` passed.
+        vta_key_roles::rotate::ScheduledState::Retiring
+        | vta_key_roles::rotate::ScheduledState::Retired => {
             key["state"] = json!("retiring");
             key["retireAfter"] = json!(at(schedule.overlap_until));
         }

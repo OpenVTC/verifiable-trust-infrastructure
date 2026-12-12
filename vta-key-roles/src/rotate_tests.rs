@@ -155,6 +155,29 @@ fn replace_names_active_keys_of_the_role_or_key_not_found() {
     assert_eq!(e.code(), Some(KEY_NOT_FOUND));
 }
 
+/// A key named twice — relatively and absolutely, which `uniqueItems` cannot
+/// see, or twice alike — would mint two successors for one predecessor; it
+/// is refused as malformed, with no family code.
+#[test]
+fn replace_naming_one_key_twice_is_refused() {
+    let doc = rendered();
+    let active = role_keys(&doc, IdentityKeyRole::Attestation).unwrap();
+    let absolute = active[0].verification_method.clone();
+    let fragment = absolute
+        .split_once('#')
+        .map(|(_, f)| format!("#{f}"))
+        .unwrap();
+    for named in [
+        vec![fragment.clone(), absolute.clone()],
+        vec![absolute.clone(), absolute.clone()],
+    ] {
+        let e =
+            choose_predecessors(IdentityKeyRole::Attestation, &active, Some(&named)).unwrap_err();
+        assert!(matches!(e, RotateError::DuplicateReplace(_)), "{named:?}");
+        assert_eq!(e.code(), None);
+    }
+}
+
 /// CONVENTIONS §10.2 phase 1: the successor joins the role beside its
 /// predecessor, which stays; the update role is never staged.
 #[test]
@@ -237,17 +260,64 @@ fn vti_key_122_staged_keys_wait_and_retiring_keys_stop_signing() {
     assert!(!a.holds_role_at(200));
 }
 
-/// CONVENTIONS §10.3: the VTA holds both messaging keys through the overlap
-/// and decrypts with either.
+/// VTI-KEY-122: a retiring `messaging` key "MUST NOT be used to encrypt",
+/// and a staged one is not used before the switch. The VTA's messaging
+/// session uses one secret set to encrypt, authcrypt as the sender and
+/// decrypt, so a messaging key is loaded into it only while it is the key in
+/// use: the staged successor from the switch, the predecessor until it.
 #[test]
-fn a_messaging_key_decrypts_in_every_phase() {
+fn vti_key_122_a_messaging_key_is_used_only_while_active() {
     let messaging = KeyUse::IdentityMessaging { did: DID };
-    for side in [ScheduleSide::Successor, ScheduleSide::Predecessor] {
-        let s = schedule("messaging", side);
-        for now in [0, 100, 150, 250] {
-            assert!(check_schedule(&s, messaging, now).is_ok(), "{side:?} {now}");
-        }
+    let successor = schedule("messaging", ScheduleSide::Successor);
+    let predecessor = schedule("messaging", ScheduleSide::Predecessor);
+    for now in [0, 99] {
+        assert!(check_schedule(&successor, messaging, now).is_err(), "{now}");
+        assert!(
+            check_schedule(&predecessor, messaging, now).is_ok(),
+            "{now}"
+        );
     }
+    for (now, state) in [(100, "retiring"), (150, "retiring"), (250, "retired")] {
+        assert!(check_schedule(&successor, messaging, now).is_ok(), "{now}");
+        assert_eq!(
+            check_schedule(&predecessor, messaging, now),
+            Err(KeyUseRefusal::NotInUse {
+                role: "messaging".into(),
+                did: DID.into(),
+                state,
+                switch_at: "1970-01-01T00:01:40Z".into(),
+            }),
+            "{now}"
+        );
+    }
+}
+
+/// VTI-KEY-125: from its `overlapUntil` a predecessor is `retired` — whether
+/// or not the entry removing it has been published — and used for nothing,
+/// whatever is asked.
+#[test]
+fn vti_key_125_past_overlap_until_the_predecessor_is_retired() {
+    let p = schedule("operational", ScheduleSide::Predecessor);
+    assert_eq!(p.state_at(199), ScheduledState::Retiring);
+    assert_eq!(p.state_at(200), ScheduledState::Retired);
+    assert_eq!(p.state_at(10_000), ScheduledState::Retired);
+    for requested in [
+        KeyUse::GeneralSigning,
+        KeyUse::IdentityMessaging { did: DID },
+        KeyUse::HistoryEntry { did: DID },
+        KeyUse::AttestationArtefact { did: DID },
+    ] {
+        assert!(matches!(
+            check_schedule(&p, requested, 200),
+            Err(KeyUseRefusal::NotInUse {
+                state: "retired",
+                ..
+            })
+        ));
+    }
+    // The successor stays the key in use.
+    let s = schedule("operational", ScheduleSide::Successor);
+    assert_eq!(s.state_at(10_000), ScheduledState::Active);
 }
 
 /// VTI-KEY-074: a schedule naming a role this build does not know refuses

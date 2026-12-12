@@ -53,6 +53,14 @@ impl InternalAuthority {
         Self { purpose }
     }
 
+    /// [`Self::new`] for tests outside `operations` that walk the
+    /// internal-authority doors (the retired-key door census).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_tests(purpose: &'static str) -> Self {
+        Self { purpose }
+    }
+
     /// The purpose tag passed at construction. Used by callers to render
     /// an audit-log actor field in the form `internal:<purpose>`.
     #[must_use]

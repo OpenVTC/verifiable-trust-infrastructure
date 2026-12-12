@@ -157,6 +157,7 @@ impl From<RotateError> for KeyRoleRotateError {
     fn from(e: RotateError) -> Self {
         match e.code() {
             Some(code) => refused(code, e.to_string()),
+            None if matches!(e, RotateError::DuplicateReplace(_)) => malformed(e.to_string()),
             None => Self::App(AppError::Internal(e.to_string())),
         }
     }
@@ -175,6 +176,47 @@ fn not_found(did: &str) -> KeyRoleRotateError {
         NOT_FOUND,
         format!("no identity {did} is held here that you may change"),
     )
+}
+
+/// What a refusal to rotate the VTA's own identity says, on the wire and in
+/// the audit row.
+pub(crate) const OWN_IDENTITY_REFUSAL: &str = "the VTA's own identity is not rotated by vta/dids/keys/rotate in this build: \
+     the VTA signs as itself with the first key of each role and does not yet \
+     follow a rotation's switch (VTI-KEY-122)";
+
+/// Refuse a rotation of the VTA's own DID, under any of its forms.
+///
+/// The VTA signs as itself — Trust Task proofs, its DIDComm sender, VCs,
+/// sealed-transfer assertions — through `NodeKeyIds::from_document`, which
+/// takes the first key of each role, and the internal signer doors, which do
+/// not read a key's schedule. A rotation appends the successor, so after the
+/// switch the VTA would go on signing with the retiring key: VTI-KEY-122's
+/// "from the first use of the new key, the node MUST NOT sign with the
+/// retiring key" broken. Until those paths are schedule-aware, refused for
+/// every caller (`taskFailed`, `conflict`), audited.
+async fn refuse_own_identity(
+    deps: &AppendDeps<'_>,
+    did: &str,
+    log_did: &str,
+) -> Result<(), KeyRoleRotateError> {
+    let Some(own) = deps.config.vta_did.as_deref() else {
+        return Ok(());
+    };
+    let own = vta_sdk::did_scid::identity(own);
+    let mut forms = vec![
+        vta_sdk::did_scid::identity(did),
+        vta_sdk::did_scid::identity(log_did),
+    ];
+    if let Some(scid) = webvh_store::get_scid_identity(deps.webvh_ks, log_did).await? {
+        forms.push(vta_sdk::did_scid::identity(&scid.scid_did));
+        forms.push(vta_sdk::did_scid::identity(scid.identity()));
+    }
+    if forms.contains(&own) {
+        return Err(KeyRoleRotateError::App(AppError::Conflict(
+            OWN_IDENTITY_REFUSAL.into(),
+        )));
+    }
+    Ok(())
 }
 
 fn malformed(why: impl Into<String>) -> KeyRoleRotateError {
@@ -221,6 +263,18 @@ pub async fn rotate_key_role_keys(
         }
         Err(KeyRoleRotateError::App(AppError::Validation(_))) => {
             ("denied", format!("role={role} code=malformedRequest"))
+        }
+        Err(KeyRoleRotateError::App(AppError::Conflict(m))) if m == OWN_IDENTITY_REFUSAL => {
+            tracing::warn!(
+                security_alert = true,
+                actor = %auth.did,
+                did,
+                "a rotation of the VTA's own identity was refused"
+            );
+            (
+                "denied",
+                format!("role={role} code=taskFailed reason=ownIdentity"),
+            )
         }
         Err(KeyRoleRotateError::App(e)) => ("failure", format!("role={role} error={e}")),
     };
@@ -462,6 +516,7 @@ async fn rotate(
     let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
         return Err(not_found(did));
     };
+    refuse_own_identity(deps, did, &log_did).await?;
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };

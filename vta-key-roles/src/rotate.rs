@@ -16,9 +16,9 @@
 //!   [`KeySchedule`] each key gets when the change is applied, which
 //!   `vta-service`'s use gate reads ([`check_schedule`]): a `staged` key is
 //!   used for nothing until it switches in, and from the switch the
-//!   predecessor — `retiring` — signs nothing again (VTI-KEY-122). A
-//!   `messaging` key decrypts in every phase: the VTA holds both private
-//!   halves and decrypts with either (§10.3).
+//!   predecessor — `retiring` — is used for nothing again (VTI-KEY-122). A
+//!   `messaging` key too: a retiring one "MUST NOT be used to encrypt", and
+//!   the session that would decrypt with it encrypts with the same secrets.
 //!
 //! The cache horizon of a change is its publication time plus the longer of
 //! the document's validity period and the verifier cache cap
@@ -80,6 +80,13 @@ pub enum RotateError {
     /// (`vta/dids/keys/rotate:overlapTooShort`).
     #[error("{0}")]
     OverlapTooShort(String),
+    /// `replace` names one key twice, relatively (`#fragment`) and absolutely
+    /// or twice alike. The schema's `uniqueItems` compares strings, so it
+    /// cannot see the first; a request naming a predecessor twice would mint
+    /// two successors for it. A malformed request (`malformedRequest`), with
+    /// no family code.
+    #[error("{0}")]
+    DuplicateReplace(String),
     /// The document half: the successor cannot be added (a level other than
     /// 2, a document not rendered here, an algorithm the role does not take).
     #[error(transparent)]
@@ -93,6 +100,7 @@ impl RotateError {
             Self::NotApplicableToRole(_) => Some(crate::role_keys::NOT_APPLICABLE_TO_ROLE),
             Self::KeyNotFound(_) => Some(KEY_NOT_FOUND),
             Self::OverlapTooShort(_) => Some(OVERLAP_TOO_SHORT),
+            Self::DuplicateReplace(_) => None,
             Self::Add(e) => e.code(),
         }
     }
@@ -161,21 +169,31 @@ pub fn choose_predecessors(
         }
         return Ok(active.to_vec());
     };
-    named
-        .iter()
-        .map(|vm| {
-            active
-                .iter()
-                .find(|k| {
-                    k.verification_method == *vm
-                        || (vm.starts_with('#') && k.verification_method.ends_with(vm.as_str()))
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    RotateError::KeyNotFound(format!("{vm} is not an active `{role}` key"))
-                })
-        })
-        .collect()
+    let mut out: Vec<PublishedKey> = Vec::with_capacity(named.len());
+    for vm in named {
+        let key = active
+            .iter()
+            .find(|k| {
+                k.verification_method == *vm
+                    || (vm.starts_with('#') && k.verification_method.ends_with(vm.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                RotateError::KeyNotFound(format!("{vm} is not an active `{role}` key"))
+            })?;
+        // Compared resolved, so `#k` and `did:…#k` are one key.
+        if out
+            .iter()
+            .any(|k| k.verification_method == key.verification_method)
+        {
+            return Err(RotateError::DuplicateReplace(format!(
+                "`replace` names {} more than once",
+                key.verification_method
+            )));
+        }
+        out.push(key);
+    }
+    Ok(out)
 }
 
 /// Each successor's algorithm: `key_type` when the request names one, else
@@ -362,8 +380,11 @@ pub enum ScheduledState {
     Staged,
     /// The key the VTA uses.
     Active,
-    /// Published, never used to sign again.
+    /// Published, used for nothing again (from the switch).
     Retiring,
+    /// Past its `overlapUntil`: retired, whether or not the entry removing it
+    /// has been published yet, and used for nothing (VTI-KEY-125).
+    Retired,
 }
 
 impl ScheduledState {
@@ -373,6 +394,7 @@ impl ScheduledState {
             Self::Staged => "staged",
             Self::Active => "active",
             Self::Retiring => "retiring",
+            Self::Retired => "retired",
         }
     }
 }
@@ -384,6 +406,9 @@ impl KeySchedule {
             (ScheduleSide::Successor, false) => ScheduledState::Staged,
             (ScheduleSide::Successor, true) => ScheduledState::Active,
             (ScheduleSide::Predecessor, false) => ScheduledState::Active,
+            (ScheduleSide::Predecessor, true) if now >= self.overlap_until => {
+                ScheduledState::Retired
+            }
             (ScheduleSide::Predecessor, true) => ScheduledState::Retiring,
         }
     }
@@ -400,24 +425,29 @@ impl KeySchedule {
 /// own rule ([`crate::key_use::check_use`]) having passed.
 ///
 /// A `staged` key is used for nothing until it switches in, and a `retiring`
-/// one signs nothing again (VTI-KEY-122; CONVENTIONS §10.2 phase 3) — except
-/// that a `messaging` key decrypts in every phase: senders with a newer copy
-/// encrypt to the successor, senders with an older one to the predecessor,
-/// and the VTA holds both (§10.3). A schedule naming a role this build does
-/// not register refuses every use (VTI-KEY-074).
+/// one is used for nothing again (VTI-KEY-122; CONVENTIONS §10.2 phase 3).
+/// That holds for a `messaging` key too: VTI-KEY-122 says a retiring one
+/// "MUST NOT be used to encrypt", and the identity's messaging session holds
+/// one secret set it encrypts, authcrypts as the sender and decrypts with, so
+/// a key that may not encrypt is not loaded into it at all. What is given up
+/// is decrypting a message encrypted to the predecessor *alone* after the
+/// switch — one from a sender whose copy of the document predates the
+/// successor's publication by more than the cache horizon (VTI-KEY-134); a
+/// sender holding the current document encrypts to every `keyAgreement` key,
+/// the successor among them. A schedule naming a role this build does not
+/// register refuses every use (VTI-KEY-074).
 pub fn check_schedule(
     schedule: &KeySchedule,
-    requested: KeyUse<'_>,
+    // Kept for the gate's shape: outside the active phase every use is
+    // refused alike, whatever is asked.
+    _requested: KeyUse<'_>,
     now: i64,
 ) -> Result<(), KeyUseRefusal> {
-    let Some(role) = registry::registration_by_name(&schedule.role).map(|r| r.role()) else {
+    if registry::registration_by_name(&schedule.role).is_none() {
         return Err(KeyUseRefusal::Unrecognised);
-    };
+    }
     let state = schedule.state_at(now);
     if state == ScheduledState::Active {
-        return Ok(());
-    }
-    if role == IdentityKeyRole::Messaging && matches!(requested, KeyUse::IdentityMessaging { .. }) {
         return Ok(());
     }
     Err(KeyUseRefusal::NotInUse {

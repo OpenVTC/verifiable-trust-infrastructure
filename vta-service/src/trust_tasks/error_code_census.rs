@@ -450,6 +450,7 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
 ///
 /// 352: raised by one for `vta/dids/keys/rotate`'s `recoveryProofInvalid`,
 /// unreachable until key-roles step 6 builds the recovery key (see its row).
+/// Approved by a maintainer on 2026-12-12 (#3244).
 const UNWITNESSED_CEILING: usize = 352;
 
 /// Every declared code in scope, keyed by code, with the URI declaring it.

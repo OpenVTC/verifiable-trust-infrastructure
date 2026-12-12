@@ -996,9 +996,94 @@ in `retry_safety`.
   (`vta_key_roles::rotate::check_schedule`): a `staged` successor is used for
   nothing before the switch, and from the switch the `retiring` predecessor
   signs nothing again (VTI-KEY-122), audited `key.role_use_refused` with
-  `security_alert`. A `messaging` key decrypts in every phase (§10.3). A
-  schedule row that cannot be read refuses (VTI-KEY-074). The switch needs no
-  scheduled action, so `did.keys.activate` is not written.
+  `security_alert`. A schedule row that cannot be read refuses
+  (VTI-KEY-074). The switch needs no scheduled action, so
+  `did.keys.activate` is not written.
+- **A retired key is used for nothing** (VTI-KEY-122, VTI-KEY-125; a
+  maintainer's rule: "when a key has been retired, it can't be used").
+  `key_custody::require_key_in_force` refuses, audited `key.role_use_refused`
+  with `security_alert`, a key whose record is not `active` (retired by a
+  rotation, an upgrade's `previousKeys: retire | revoke`, `keys/retire` or a
+  revocation), a key a schedule holds out of use (`staged`; `retiring` from
+  the switch; `retired` from `overlapUntil`, whether or not the entry removing
+  it has been published), and a key whose record or schedule cannot be read.
+  It sits at every point key material is reached: `require_key_use` (bound
+  or unbound key), the derivation every derived key goes through
+  (`derive_record_key` and its siblings, which also read the record in hand),
+  `get_key_secret_internal` / `get_key_signer_internal` (the VTA's own signers
+  and the collected sessions, imported keys included) and the export door.
+  The signing oracle and the other doors already refused a non-`active`
+  record; they now also pass the derivation check. The census test
+  `vti_key_125_a_retired_key_is_refused_at_every_door` walks every door with a
+  key an upgrade retired, and `vti_key_125_past_overlap_until_a_key_is_used_for_nothing`
+  does the same with a predecessor past `overlapUntil`, an `operational` and a
+  `messaging` one (no decrypt). Add a row to `every_door_refuses` with every
+  new door.
+- **Retirement is recorded with the change.** Before this, an upgrade's
+  `previousKeys: retire | revoke` removed the level-1 keys from the document
+  but left their records `active`, so the sign oracle would still sign with
+  them. `role_keys::activate_and_complete` now retires, in the batch that
+  records the change, every record named by a `retireKey` / `revokeKey` of the
+  plan's changes (by key id, and by material among records no role holds),
+  compare-and-set — the path step 10's `keys/retire` and `keys/revoke` will
+  take.
+- **Messaging keys follow the same phases.** VTI-KEY-122: a retiring
+  `messaging` key "MUST NOT be used to encrypt". The identity's messaging
+  session (the collector's ATM, and `send_as`) holds one secret set that it
+  encrypts, authcrypts as the sender and decrypts with, so a staged or retiring
+  messaging key is not loaded into it at all: `KeyUse::IdentityMessaging` is
+  refused outside the active phase like every other use. What that gives up is
+  decrypting a message encrypted to the predecessor *alone* after the switch,
+  which only a sender whose copy of the document predates the successor's
+  publication by more than the cache horizon sends; a sender with the current
+  document encrypts to every `keyAgreement` key, the successor among them.
+  Decrypting such a message is a MAY (the `KeyLifecycleState` text: "a
+  retiring `messaging` key still decrypts until retirement"), encrypting with
+  a retiring key a MUST NOT, and the session cannot do one without the other,
+  so the MUST wins. Past `overlapUntil` there is no MAY left: a retired
+  messaging key decrypts nothing.
+- **Collected identifiers follow the switch.** A collection session loads its
+  keys once, when it opens, and the switch changes no document, so its key is
+  `Candidate::session_fingerprint`: the document's fingerprint, the rotation
+  phase of every published key at the time, and whether its record has been
+  retired or revoked — so a session drops a key's secret once it retires. The collector reconciles
+  every `RECONCILE_INTERVAL` (30 s); at the first pass after the switch the
+  session is stale, closed, and reopened with the successor, so the retiring
+  key signs for at most that interval past the switch. The fingerprint is taken
+  before the keys load, so a switch passing during the load leaves the session
+  stale, never current with the wrong keys.
+- **The VTA's own identity is refused.** The VTA signs as itself (Trust Task
+  proofs, its DIDComm sender, VCs, sealed-transfer assertions) with the keys
+  `NodeKeyIds::from_document` picks, the first of each role, through
+  `get_key_secret_internal` / `get_key_signer_internal`, which do not read a
+  schedule. A rotation appends the successor, so the VTA would sign with the
+  retiring key forever after the switch. `rotate()` therefore refuses the
+  configured `vta_did`, under any of its forms (`taskFailed`, `conflict`, a
+  message naming the reason), for every caller and role, audited
+  `reason=ownIdentity` with `security_alert`. **Before this refusal is
+  lifted**, `self_keys` must pick the key the schedule makes active, and the
+  internal signer doors must call the schedule half of the use gate (they
+  now do: `require_key_in_force`), and the VTA's own DIDComm / TSP identity,
+  which loads its secrets once at boot, must reload them at a switch and at a
+  retirement. Today a retirement of its own keys comes only from the own-identity
+  rotations that predate key roles (`did:webs`'s `rotate_role_keys`, which
+  answers `own_identity` so the caller restarts); a restart loads only keys in
+  force, because boot derives them through `derive_record_key`.
+- **Recorded, not changed:**
+  - *No upper bound on `activatesAt` / `overlapUntil`, and no abort before
+    step 10.* The specification sets only a lower bound. One approved request
+    with a far-future `activatesAt` keeps the successor staged, the predecessor
+    the only key in use, and the role `rotationInProgress` until its
+    `overlapUntil`. Step 10 must give a rotation an abort, and its revocation
+    for compromise must end the schedules it supersedes (VTI-KEY-182).
+  - *A downgrade or restore onto an older build ignores `role_schedule:`
+    rows*: a staged key becomes usable at once and a retiring key signs
+    again. Rolling back past this build is unsupported anyway: an older build
+    cannot read a plan written with `PendingKey.switch`, because `PendingKey`
+    is `deny_unknown_fields`.
+  - *One unreadable schedule row refuses every rotation*, of every identity,
+    because `schedules_for` scans them all and fails closed. That is
+    availability, never a key used past its phase.
 - **One rotation of a role at a time.** While any schedule of the role holds it
   (until its `overlapUntil`), a second rotation of that role is
   `rotationInProgress` (§6.4). Other roles, and the update authority, are not
@@ -1038,8 +1123,9 @@ in `retry_safety`.
   retired attestation key, is a second log entry the VTA makes on the
   initiator's authority. It lands with `keys/retire` (step 10), which ends an
   overlap by request and builds the same entry. Until then a retiring
-  predecessor stays published, in its relationship, and signs nothing; its
-  schedule records `autoRetire` and `overlapUntil` for step 10 to act on. This
+  predecessor stays published, in its relationship, and is used for nothing
+  (from `overlapUntil` it is `retired` in the gate, VTI-KEY-125, though still
+  published); its schedule records `autoRetire` and `overlapUntil` for step 10 to act on. This
   is an open gap against CONVENTIONS §10.2 phase 4, not a silent behaviour: the
   response states the schedule, and `keys/list`'s custody projection reads
   the key `retiring` (with `retireAfter`) and its successor `staged` (with
@@ -1060,7 +1146,12 @@ in `retry_safety`.
   `level_3_rotations_and_the_recovery_and_quorum_paths_are_refused`,
   `vti_key_182_a_pending_rotation_never_blocks_a_compromise_revocation`
   (awaiting approval, being applied, staged),
-  `no_key_material_in_responses_plans_schedules_or_audit`; and the pure rules
+  `no_key_material_in_responses_plans_schedules_or_audit`,
+  `vti_key_122_a_collection_session_is_rebuilt_at_the_switch`,
+  `the_vtas_own_identity_is_not_rotated`,
+  `replace_naming_one_key_twice_is_malformed`,
+  `vti_key_125_past_overlap_until_a_key_is_used_for_nothing`,
+  `vti_key_125_a_retired_key_is_refused_at_every_door`; and the pure rules
   in `vta_key_roles::rotate`'s tests.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;

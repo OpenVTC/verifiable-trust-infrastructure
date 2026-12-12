@@ -330,6 +330,8 @@ pub async fn activate_and_complete(
     let now = Utc::now();
     let mut batch = Batch::new();
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
+    // The records this batch already retires, so none is written twice.
+    let mut retired_ids = std::collections::HashSet::new();
     for key in &plan.pending_keys {
         let (record, bound) = records_for(&plan, key, did, level, now)?;
         let record_key = crate::keys::store_key(&record.key_id);
@@ -343,7 +345,7 @@ pub async fn activate_and_complete(
                 batch.require_absent(binding_row.clone());
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
-                retire_other_records(keys_ks, &record, now, &mut batch).await?;
+                retire_other_records(keys_ks, &record, now, &mut batch, &mut retired_ids).await?;
                 if let Some(switch) = &key.switch {
                     schedule_switch(
                         keys_ks,
@@ -368,6 +370,7 @@ pub async fn activate_and_complete(
         }
         key_ids.push(record.key_id);
     }
+    retire_removed_records(keys_ks, &plan, now, &mut batch, &retired_ids).await?;
     if !batch.is_empty() && !keys_ks.apply_batch(batch).await?.is_applied() {
         return Err(ActivateError::AlreadyRecorded(
             "a key of this plan was recorded concurrently".into(),
@@ -460,6 +463,7 @@ async fn retire_other_records(
     record: &KeyRecord,
     now: chrono::DateTime<Utc>,
     batch: &mut Batch,
+    retired_ids: &mut std::collections::HashSet<String>,
 ) -> Result<(), ActivateError> {
     for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(other) = serde_json::from_slice::<KeyRecord>(&value) else {
@@ -468,11 +472,73 @@ async fn retire_other_records(
         if other.key_id == record.key_id
             || other.public_key != record.public_key
             || other.status != vta_sdk::keys::KeyStatus::Active
+            || retired_ids.contains(&other.key_id)
             || binding(keys_ks, &other.key_id).await?.is_some()
         {
             continue;
         }
+        retired_ids.insert(other.key_id.clone());
         let mut retired = other;
+        retired.status = vta_sdk::keys::KeyStatus::Revoked;
+        retired.updated_at = now;
+        batch.require_unchanged(raw_key.clone(), value);
+        batch.insert(raw_key, &retired)?;
+    }
+    Ok(())
+}
+
+/// Retire, in `batch`, the records of every key the published change took
+/// out of the identity — each `retireKey` or `revokeKey` of the plan's
+/// previewed changes (an upgrade's `previousKeys: retire | revoke`, and step
+/// 10's `keys/retire` / `keys/revoke`). "When a key has been retired, it can't
+/// be used" (VTI-KEY-125): a record left `active` would pass every door that
+/// reads the record, and an unbound one every use `require_key_use` admits.
+///
+/// Matched by key id (the method id), and by public key among records no
+/// role holds — the level-1 record of the same material — never a bound
+/// record: `keep` binds the single key's material as `operational`, and that
+/// record stays. Each is compare-and-set against the record read, in the
+/// batch that records the change, after the entry is durable (R2.1).
+async fn retire_removed_records(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    now: chrono::DateTime<Utc>,
+    batch: &mut Batch,
+    retired_ids: &std::collections::HashSet<String>,
+) -> Result<(), ActivateError> {
+    let removed: Vec<(&str, &str)> = plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| matches!(c["op"].as_str(), Some("retireKey" | "revokeKey")))
+        .filter_map(|c| {
+            Some((
+                c["verificationMethod"].as_str()?,
+                c["publicKeyMultibase"].as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if record.status != vta_sdk::keys::KeyStatus::Active || retired_ids.contains(&record.key_id)
+        {
+            continue;
+        }
+        let by_id = removed.iter().any(|(vm, _)| *vm == record.key_id);
+        let by_material = !by_id
+            && removed
+                .iter()
+                .any(|(_, pk)| !pk.is_empty() && *pk == record.public_key)
+            && binding(keys_ks, &record.key_id).await?.is_none();
+        if !(by_id || by_material) {
+            continue;
+        }
+        let mut retired = record;
         retired.status = vta_sdk::keys::KeyStatus::Revoked;
         retired.updated_at = now;
         batch.require_unchanged(raw_key.clone(), value);

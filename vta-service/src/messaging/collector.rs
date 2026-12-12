@@ -170,13 +170,16 @@ async fn reconcile(
         .map(|(c, _)| (identity(&c.log_did), c))
         .collect();
 
-    // Close what is no longer ours, or whose identifier changed under it.
+    // Close what is no longer ours, or whose identifier changed under it —
+    // its document, or the rotation phase of one of its keys: a switch is a
+    // schedule, not a document change, and from it the retiring key is used
+    // no more (VTI-KEY-122).
     for held in state.collection.collecting() {
         let stale = match desired.get(&held) {
             None => true,
             Some(c) => {
-                state.collection.session_fingerprint(&held).as_deref()
-                    != Some(c.fingerprint().as_str())
+                let current = c.session_fingerprint(&state.keys_ks, now.timestamp()).await;
+                state.collection.session_fingerprint(&held).as_deref() != Some(current.as_str())
             }
         };
         if stale {
@@ -259,6 +262,12 @@ async fn may_open(state: &AppState, cand: &Candidate) -> Result<bool, vti_common
 /// Open `cand`'s session. Every error after the ATM holds a profile tears it
 /// down, so a failed attempt leaves no socket behind.
 async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaSession>, String> {
+    // Taken before the keys are loaded: a switch passing while they load
+    // leaves the session stale at the next pass, never current with the
+    // wrong keys (VTI-KEY-122).
+    let fingerprint = cand
+        .session_fingerprint(&state.keys_ks, chrono::Utc::now().timestamp())
+        .await;
     let (secrets, signing_id) = engine::collection_secrets(state, cand)
         .await
         .map_err(|e| format!("load the identifier's keys: {e}"))?;
@@ -326,7 +335,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
     Ok(Arc::new(PersonaSession {
         atm,
         cancel,
-        fingerprint: cand.fingerprint(),
+        fingerprint,
     }))
 }
 
