@@ -3418,7 +3418,9 @@ pub(crate) enum BootstrapCommands {
         /// Leave out the declaration that this pnm can take up a context
         /// admin grant: a reprovision then mints an admin key and seals it in.
         /// Needed only for a producer too old to read the declaration (it
-        /// refuses the request with "unknown field `accepts`").
+        /// refuses the request with "unknown field `accepts`"). A Fig-era
+        /// producer is also older than version 2 requests: pair this with
+        /// `--classical`, or it refuses with "unknown field `kem_key`".
         #[arg(long)]
         no_admin_grant: bool,
     },

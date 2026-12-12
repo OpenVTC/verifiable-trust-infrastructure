@@ -408,7 +408,7 @@ say so in the record.
 **Deferred to 8c:** `keys/add` and `upgrade` over the same append (each only
 decides its `EntryChange` and the keys it mints beside the successor); witness
 collection for key-role entries; resuming a stuck `Applying` plan at boot or
-from a sweeper rather than only by the caller resending; `keys/list` showing a
+from a sweeper rather than only by the caller resending (done in 8c-ii); `keys/list` showing a
 pending plan's keys and `rotations` (an update records the movement of the
 update key in the log, which `includeHistory` can now read).
 
@@ -457,6 +457,77 @@ than answered with a type its response cannot name.
   entry — `recovery` when a recovery commitment was spent — and an added,
   replaced or revoked method of the other roles, `addition` / `planned` /
   `compromise`). The public projection states neither pending keys nor plans.
+
+**Step 8c-ii, as built (a stalled change: the reconciler and the operator
+escape).** A plan left `Applying` held the identity until its own request was
+resent; a caller that never resends wedged the identity, and VTI-KEY-182
+requires that a revocation for compromise not be blocked by a pending change.
+`operations::did_webvh::key_role_reconcile` adds two ways out. Neither signs
+anything: an entry, if the plan holds one, was signed under the approval the
+plan carries and is the only entry either will publish.
+
+- **The reconciler** (in the service, spawned at start: first pass after 30 s,
+  then every minute). Each identity plan claimed longer ago than
+  `APPLY_LEASE_SECS` is taken over (`PlanStore::take_over`: a compare-and-set
+  re-stamping the claim, under the identity's `DID_UPDATE_LOCKS` entry, so a
+  live apply finishes first and a resending request and the reconciler cannot
+  both win) and settled: no held entry → released with its approval (nothing
+  signed, nothing published); local head = the entry → commit (idempotent) and
+  activate; local head = the base and self-published → commit and activate
+  (the entry never left the VTA); hosted and the host serves the entry →
+  commit and activate; the host serves the base → publish the same full log
+  again while fewer than `REPUBLISH_ATTEMPTS` (5) attempts are recorded, the
+  applying request's own included (a caller's resend still publishes past the
+  cap, and records its attempt, which moves the evidence window on); no answer
+  → wait; any other head, local or hosted → left, `security_alert`. Audited
+  `did.keys.reconcile`; a plan stuck past its attempts or diverged alerts and is
+  audited once, then at most daily. Every time is read from the clock when it
+  is stamped (the claim, the host read, the attempt immediately before the
+  send), never once per pass. A caller's resend after the reconciler completed
+  the change is `previewStale`; it reads the result with `keys/list`.
+- **What is recorded** (`obs:<previewId>` in `dids_plans`,
+  `plans::Observation`): every publish attempt — the apply's and the
+  reconciler's — counted **before** it is sent, so a crash after the send
+  still counts it; the last version the host was read serving, with when; the
+  last alert. Dropped with the plan; the sweep drops orphans.
+- **The operator escape** (offline, VTA stopped): `vta key-roles plans list`,
+  and `vta key-roles plans discard <previewId> --reason …`. `discardable`
+  refuses within the lease, when the identity's local history holds the entry
+  (it is completed by starting the VTA, never discarded), when the local head
+  is neither base nor entry, and — hosted — unless a publish attempt is
+  recorded and a read of the host serving the **base** was recorded at least
+  `DISCARD_QUIESCENCE_SECS` (600) after it; a host serving the entry or
+  anything else refuses too, and so does an entry with no recorded attempt
+  (one signed before attempts were recorded may have been sent at any time).
+  Self-published needs only the local head at the base. Since the reconciler
+  reads before it sends, that evidence exists only once its attempts are
+  spent. A plan whose identity is no longer held is discarded only with
+  `--identity-missing`, and its keys are destroyed at once: there is no
+  identity to fork.
+- **Quarantine, not destruction (R1.1).** A publish sent through a messaging
+  transport may be delivered after any read-back. Destroying the successor at
+  the discard would turn such a late landing into an identity committed to a
+  key nobody holds — unable to publish again, even the revocation for
+  compromise VTI-KEY-182 says must never be blocked, and contradicting
+  VTI-KEY-180's "exactly the previewed change or nothing". So the discard is
+  one compare-and-set moving the plan, its entry and its keys intact to
+  `quarantine:<previewId>` (`PlanStore::quarantine`), then the audit row
+  (`did.keys.discard`, actor break-glass, with base, entry, caller, attempts,
+  host head, reason and each pending key's derivation path — never key
+  material; undone if the row cannot be written), then a `security_alert`. A
+  quarantined plan holds the identity against nothing, and its keys are never
+  signed with or activated. Each reconciler pass judges it: the host serves its
+  entry after all and the local head is still the base → **adopted** (back to
+  a claimed plan, committed and activated in the same pass); the local head
+  moved past the base to a different entry — committed, when hosted, only once
+  the host confirmed it, so the quarantined entry can never be served →
+  **superseded**, keys destroyed through `key_custody`, row dropped; otherwise
+  kept. **For step 10:** a revocation for compromise must not wait on a
+  pending change (VTI-KEY-182). A merely `Pending` plan is superseded; an
+  in-flight one may already be published and cannot be — the revocation is
+  built on whichever head it settles to, which the reconciler bounds in time,
+  and the operator escape ends when the host does not take it, without
+  stranding the identity if it does after all.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
