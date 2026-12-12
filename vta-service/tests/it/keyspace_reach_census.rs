@@ -196,7 +196,13 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "dids_plans_ks",
         &[
+            // The single-key webvh deps (`WebvhDeps::from_app_state`,
+            // `ServiceOpDeps`, `VtaState`): the level-1 update path refuses an
+            // identity with a key-role change in flight (#3238 review).
+            "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",
