@@ -785,7 +785,7 @@ async fn a_signer_did_too_long_for_the_response_is_failed_precondition() {
     let f = Fixture::new().await;
     let public = ml_dsa_87_key(&f, "pq-did-key").await;
     let did = format!("did:key:{public}");
-    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4);
     let mut credential = f.credential();
     credential["issuer"] = serde_json::json!(did);
     let out = sign_at(
@@ -803,21 +803,50 @@ async fn a_signer_did_too_long_for_the_response_is_failed_precondition() {
     );
 }
 
-/// The 2,048-character bound is the pinned schema's: `keys/sign-document/0.3`'s
-/// response caps `signerDid` at it.
+/// Each version's `signerDid` bound is its pinned schema's, response and
+/// request alike: 2,048 characters through `keys/sign-document/0.4`, 4,096 at
+/// 0.5 (tt-tf #1539).
 #[test]
-fn signer_did_bound_is_the_pinned_schemas() {
-    let bundle: Value = serde_json::from_str(include_str!(
-        "../../../vti-specs-core/trust-tasks/keys/sign-document/0.3.bundle.json"
-    ))
-    .unwrap();
-    assert_eq!(
-        bundle
-            .pointer("/responseSchema/$defs/Did/maxLength")
-            .and_then(Value::as_u64),
-        Some(crate::operations::keys::SIGNER_DID_MAX_CHARS as u64),
-        "the 0.3 response schema bounds signerDid at SIGNER_DID_MAX_CHARS"
-    );
+fn signer_did_bounds_are_the_pinned_schemas() {
+    use crate::operations::keys::{SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_THROUGH_0_4};
+    for (version, bundle, bound) in [
+        (
+            "0.1",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.1.bundle.json"),
+            SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+        ),
+        (
+            "0.2",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.2.bundle.json"),
+            SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+        ),
+        (
+            "0.3",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.3.bundle.json"),
+            SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+        ),
+        (
+            "0.4",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.4.bundle.json"),
+            SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+        ),
+        (
+            "0.5",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.5.bundle.json"),
+            SIGNER_DID_MAX_CHARS,
+        ),
+    ] {
+        let bundle: Value = serde_json::from_str(bundle).unwrap();
+        for schema in ["/schema", "/responseSchema"] {
+            assert_eq!(
+                bundle
+                    .pointer(&format!("{schema}/$defs/Did/maxLength"))
+                    .and_then(Value::as_u64),
+                Some(bound as u64),
+                "keys/sign-document/{version}{schema} bounds signerDid at {bound}"
+            );
+        }
+    }
 }
 
 // ─── keys/sign-document/0.4: the W3C ML-DSA-44 / -65 suites ─────────────
@@ -969,7 +998,7 @@ async fn at_0_4_an_ml_dsa_44_did_key_signs_and_an_ml_dsa_65_one_is_too_long() {
 
     let public = key_of_type(&f, "pq44-did-key", "mldsa44").await;
     let did = format!("did:key:{public}");
-    assert!(did.len() <= crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    assert!(did.len() <= crate::operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4);
     let mut credential = f.credential();
     credential["issuer"] = serde_json::json!(did);
     let out = sign_at(&f, uri, "pq44-did-key", credential).await;
@@ -981,7 +1010,7 @@ async fn at_0_4_an_ml_dsa_44_did_key_signs_and_an_ml_dsa_65_one_is_too_long() {
 
     let public = key_of_type(&f, "pq65-did-key", "mldsa65").await;
     let did = format!("did:key:{public}");
-    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS);
+    assert!(did.len() > crate::operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4);
     let mut credential = f.credential();
     credential["issuer"] = serde_json::json!(did);
     let out = sign_at(&f, uri, "pq65-did-key", credential).await;
@@ -991,6 +1020,104 @@ async fn at_0_4_an_ml_dsa_44_did_key_signs_and_an_ml_dsa_65_one_is_too_long() {
         "{:#}",
         body(&out)
     );
+}
+
+// ─── keys/sign-document/0.5: a 4,096-character signerDid ────────────────
+
+/// `keys/sign-document/0.5` (tt-tf #1539): an ML-DSA-65 or ML-DSA-87 key's own
+/// `did:key` — over the 2,048 characters 0.4 admits, within 0.5's 4,096 —
+/// signs at 0.5 under the suite the key decides, and the proof verifies. The
+/// same request at 0.4 is still `failedPrecondition`, before signing: an
+/// older version keeps its own bound.
+#[tokio::test]
+async fn ml_dsa_65_and_87_did_keys_sign_at_0_5_and_are_too_long_at_0_4() {
+    use crate::operations::keys::{SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_THROUGH_0_4};
+    let f = Fixture::new().await;
+    for (key_type, suite, base) in [
+        ("mldsa65", "mldsa65-jcs-2024", 'u'),
+        ("mldsa87", "mldsa87-jcs-2024", 'z'),
+    ] {
+        let key_id = format!("{key_type}-did-key");
+        let public = key_of_type(&f, &key_id, key_type).await;
+        let did = format!("did:key:{public}");
+        assert!(
+            (SIGNER_DID_MAX_CHARS_THROUGH_0_4 + 1..=SIGNER_DID_MAX_CHARS).contains(&did.len()),
+            "{key_type}'s did:key is {} characters",
+            did.len()
+        );
+        let mut credential = f.credential();
+        credential["issuer"] = serde_json::json!(did);
+
+        let out = sign_at(
+            &f,
+            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
+            &key_id,
+            credential.clone(),
+        )
+        .await;
+        assert_eq!(
+            code(&out),
+            "keys/sign-document:failedPrecondition",
+            "{key_type} at 0.4: {:#}",
+            body(&out)
+        );
+        assert!(body(&out).pointer("/payload/document").is_none());
+
+        let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5;
+        let out = sign_at(&f, uri, &key_id, credential).await;
+        let p = signed_payload(&out, uri);
+        assert_eq!(p["signerDid"], did.as_str());
+        assert_eq!(p["proof"]["cryptosuite"], suite);
+        assert!(
+            p["proof"]["proofValue"].as_str().unwrap().starts_with(base),
+            "{key_type}"
+        );
+        let key = vta_signing::PublicKey::from_did_key(&public).unwrap();
+        vta_signing::di::verify_document(&p["document"], &key)
+            .unwrap_or_else(|e| panic!("the {suite} proof verifies under the key: {e}"));
+    }
+}
+
+/// `keys/sign-document/0.5` item 6: a signer DID of 4,097 characters, one
+/// over the 4,096 0.5's `signerDid` admits, is `failedPrecondition` before
+/// anything is signed (or resolved).
+#[tokio::test]
+async fn at_0_5_a_signer_did_of_4097_characters_is_failed_precondition() {
+    let f = Fixture::new().await;
+    let did = format!(
+        "did:web:{}",
+        "a".repeat(crate::operations::keys::SIGNER_DID_MAX_CHARS + 1 - "did:web:".len())
+    );
+    assert_eq!(did.chars().count(), 4097);
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(did);
+    let out = sign_at(
+        &f,
+        vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+        &f.key_id,
+        credential,
+    )
+    .await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:failedPrecondition",
+        "{:#}",
+        body(&out)
+    );
+    assert!(body(&out).pointer("/payload/document").is_none());
+}
+
+/// `keys/sign-document/0.5` keeps 0.4's suites and bases: an Ed25519 key
+/// signs `eddsa-jcs-2022`, `z`, as its DID.
+#[tokio::test]
+async fn an_ed25519_key_still_signs_eddsa_jcs_2022_at_0_5() {
+    let f = Fixture::new().await;
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5;
+    let out = sign_at(&f, uri, &f.key_id, f.credential()).await;
+    let p = signed_payload(&out, uri);
+    assert_eq!(p["proof"]["cryptosuite"], "eddsa-jcs-2022");
+    assert!(p["proof"]["proofValue"].as_str().unwrap().starts_with('z'));
+    verifies(&p["document"], ProofPurpose::AssertionMethod).await;
 }
 
 /// Resolves the verification methods of one DID document, for any purpose —
@@ -1174,19 +1301,4 @@ async fn vti_vta_009_an_ml_dsa_44_attestation_key_is_refused_at_0_4() {
         body(&out)
     );
     assert!(body(&out).pointer("/payload/document").is_none());
-}
-
-/// The 2,048-character bound is 0.4's too.
-#[test]
-fn signer_did_bound_is_the_0_4_schemas() {
-    let bundle: Value = serde_json::from_str(include_str!(
-        "../../../vti-specs-core/trust-tasks/keys/sign-document/0.4.bundle.json"
-    ))
-    .unwrap();
-    assert_eq!(
-        bundle
-            .pointer("/responseSchema/$defs/Did/maxLength")
-            .and_then(Value::as_u64),
-        Some(crate::operations::keys::SIGNER_DID_MAX_CHARS as u64),
-    );
 }

@@ -3247,6 +3247,10 @@ dispatch_table! {
     // too, `proofValue` base64url. 0.4 does not extend 0.3, so it is its own row.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4 => keys::handle_sign_document
         [ None None true ],
+    // 0.5 extends 0.4: `signerDid` admits 4,096 characters, so an ML-DSA-65 or
+    // -87 key's own `did:key` signs. Same handler, same class.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5 => keys::handle_sign_document
+        [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1 => keys::handle_derive_and_sign_document

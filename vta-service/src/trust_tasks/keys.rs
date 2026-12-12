@@ -955,7 +955,7 @@ pub(super) async fn handle_sign_csr(
     }
 }
 
-/// Handler for `keys/sign-document/0.1` – `0.4` — a Data Integrity proof over a
+/// Handler for `keys/sign-document/0.1` – `0.5` — a Data Integrity proof over a
 /// document that names its signer, from a key that never leaves the VTA, under
 /// the suite the key decides and the version admits
 /// ([`vta_signing::di::DocumentSuites`]). The document is read as received:
@@ -989,12 +989,22 @@ pub(super) async fn handle_sign_document(
     };
     let text = |k: &str| doc.payload.get(k).and_then(Value::as_str);
     // 0.4 defines the W3C ML-DSA-44 / -65 suites; 0.1 – 0.3 do not, and a
-    // key of either type is refused `keyTypeUnsupported` there.
-    let at_0_4 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
-    let suites = if at_0_4 {
+    // key of either type is refused `keyTypeUnsupported` there. 0.5 extends
+    // 0.4 and only raises `signerDid`'s bound from 2,048 characters to 4,096,
+    // so an ML-DSA-65 or -87 key's own `did:key` signs at 0.5 and is still
+    // `failedPrecondition` at 0.4 and before.
+    let type_uri = doc.type_uri.to_string();
+    let at_0_5 = type_uri == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5;
+    let at_0_4 = type_uri == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
+    let suites = if at_0_5 || at_0_4 {
         vta_signing::di::DocumentSuites::From0_4
     } else {
         vta_signing::di::DocumentSuites::Through0_3
+    };
+    let signer_did_max_chars = if at_0_5 {
+        operations::keys::SIGNER_DID_MAX_CHARS
+    } else {
+        operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4
     };
     let signed = operations::keys::sign_document(
         &state.keys_ks,
@@ -1015,6 +1025,7 @@ pub(super) async fn handle_sign_document(
         text("domain"),
         key_names::vocabulary(&doc),
         suites,
+        signer_did_max_chars,
         TRANSPORT_TRUST_TASK,
     )
     .await;
@@ -1028,19 +1039,27 @@ pub(super) async fn handle_sign_document(
             });
             // Through the generated response of the version asked, so an
             // answer its schema refuses is never sent — but sent as built: the
-            // document is the bytes the proof covers. 0.4's schema admits
-            // either `proofValue` base under every suite, so the base the
-            // suite fixes is checked as well (its item 12).
-            let checked = if at_0_4 {
+            // document is the bytes the proof covers. 0.4's and 0.5's schemas
+            // admit either `proofValue` base under every suite, so the base
+            // the suite fixes is checked as well (their item 12).
+            let base = || {
+                vta_signing::di::check_proof_value_base(&body["proof"]).map_err(|e| e.to_string())
+            };
+            let checked = if at_0_5 {
                 serde_json::from_value::<SignDocumentResponse>(body.clone())
                     .map(|_| ())
                     .map_err(|e| e.to_string())
-                    .and_then(|()| {
-                        vta_signing::di::check_proof_value_base(&body["proof"])
-                            .map_err(|e| e.to_string())
-                    })
+                    .and_then(|()| base())
+            } else if at_0_4 {
+                #[allow(deprecated)] // 0.4, superseded by 0.5, still served
+                serde_json::from_value::<vti_specs::keys::sign_document::v0_4::Response>(
+                    body.clone(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+                .and_then(|()| base())
             } else {
-                #[allow(deprecated)] // 0.3, superseded by 0.4, still served
+                #[allow(deprecated)] // 0.3, superseded by 0.5, still served
                 serde_json::from_value::<vti_specs::keys::sign_document::v0_3::Response>(
                     body.clone(),
                 )

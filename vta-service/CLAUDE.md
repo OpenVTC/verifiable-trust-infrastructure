@@ -619,9 +619,9 @@ When adding a flow, add it here and a line to the root index.
   `sign-jws` / `sign-csr` **only**: `sign` is not accepted, because this VTA
   frames `keys/sign` payloads and the specs say such a custodian SHOULD NOT
   widen `sign` into either.
-- **Documents** (`keys/sign-document/0.1` – `0.4`: credentials, a member's
+- **Documents** (`keys/sign-document/0.1` – `0.5`: credentials, a member's
   external directory card): an `eddsa-jcs-2022` proof — or, at 0.3, an
-  `mldsa87-jcs-2024` one from an ML-DSA-87 key, and at 0.4 an
+  `mldsa87-jcs-2024` one from an ML-DSA-87 key, and from 0.4 an
   `mldsa44-jcs-2024` / `mldsa65-jcs-2024` one from an ML-DSA-44 / -65 key; the
   key decides the suite, the version whether it may answer with it
   (`vta_signing::di::DocumentSuites`) —
@@ -632,11 +632,13 @@ When adding a flow, add it here and a line to the root index.
   builds the proof configuration and the hash data (`vta_signing::di`: 64
   bytes, 96 for `mldsa65-jcs-2024`, 128 for `mldsa87-jcs-2024`), signed as
   `ProtocolDefined`. Each suite fixes its `proofValue` base — base64url (`u`)
-  for the two W3C suites, base58btc (`z`) otherwise — which 0.4's schema does
-  not check, so the base is held in `vta_signing::di` and a proof in the other
+  for the two W3C suites, base58btc (`z`) otherwise — which 0.4's and 0.5's
+  schemas do not check, so the base is held in `vta_signing::di` and a proof in the other
   base is refused (custodian, SDK producer and verifier alike). A signer
-  DID longer than the 2,048 characters the response admits (an ML-DSA
-  `did:key`) is `failedPrecondition` before anything is signed. Gated on `sign-document`
+  DID longer than the version's response admits is `failedPrecondition` before
+  anything is signed: 2,048 characters through 0.4 (an ML-DSA-65 or -87
+  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits;
+  `operations::keys::SIGNER_DID_MAX_CHARS{,_THROUGH_0_4}`). Gated on `sign-document`
   **only**; never sign a document that names no signer or already has a proof,
   nor one that carries the member's authority — `auth/oob/{identify,grant}` or
   `auth/signing-key/authorize`, any version or host
@@ -648,7 +650,7 @@ When adding a flow, add it here and a line to the root index.
 - **ML-DSA-87 and `keys/_shared/0.3`**: only the `keys/*` versions over
   `keys/_shared/0.3` (`list/0.4`, `create/0.3`, `import/0.4`, `show/0.3`,
   `set-exportability/0.3`, `export-secret/0.3`, `sign/0.3`, `sign-jws/0.3`,
-  `sign-document/0.3` and `0.4`; `trust_tasks::key_names::vocabulary`) name `mldsa87` or
+  `sign-document/0.3` – `0.5`; `trust_tasks::key_names::vocabulary`) name `mldsa87` or
   `ML-DSA-87`. An earlier version leaves such a key out of a list, answers it
   absent, refuses it `notFound` before exporting or changing it, and refuses to
   sign with it (`keyTypeUnsupported`) — never answer with what its response

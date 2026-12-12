@@ -2155,6 +2155,59 @@ fn table() -> Vec<(&'static str, Conformance)> {
             },
         ),
         (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_5,
+            {
+                // 0.5's one change: an ML-DSA-65 key's own `did:key`, over the
+                // 2,048 characters 0.4 admits, is the signer.
+                use vta_signing::Signer as _;
+                let did = vta_signing::SigningSecret::ml_dsa_from_seed(
+                    vta_signing::Algorithm::MlDsa65,
+                    &[5; 32],
+                )
+                .expect("an ML-DSA-65 key")
+                .public_key()
+                .to_did_key();
+                assert!((2049..=4096).contains(&did.len()), "{}", did.len());
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": did,
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let fragment = did.trim_start_matches("did:key:").to_string();
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                        &document,
+                        &format!("{did}#{fragment}"),
+                        "assertionMethod",
+                        "2026-12-12T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_5::Payload,
+                    specs::keys::sign_document::v0_5::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "signerDid": did,
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
             uris::TASK_KEYS_DERIVE_AND_SIGN_0_1,
             checked!(
                 specs::keys::derive_and_sign::v0_1::Payload,
