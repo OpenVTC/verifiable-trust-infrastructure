@@ -1311,6 +1311,13 @@ fn acl_key(did: &str) -> String {
     format!("acl:{did}")
 }
 
+mod revocation;
+pub use revocation::{
+    REVOCATION_PREFIX, Reach, RevocationEvent, RevocationRecord, get_revocation_record,
+    get_revocation_record_with_bytes, lift_revocation_record_if_unchanged, list_revocation_records,
+    revoke_acl_entry_if_unchanged, subject_revoked, undo_revocation,
+};
+
 /// Retrieve an ACL entry by DID.
 pub async fn get_acl_entry(acl: &KeyspaceHandle, did: &str) -> Result<Option<AclEntry>, AppError> {
     acl.get(acl_key(did)).await
@@ -1330,25 +1337,53 @@ pub async fn get_acl_entry_with_bytes(
 
 /// Replace the entry for `old_did` with `successor` in one atomic step, only if
 /// `old_did`'s row still holds exactly `expected` and `successor.did` has no
-/// entry. See [`crate::store::KeyspaceHandle::move_if_unchanged`].
+/// entry — a rotation (VTI-CLT-025) or a hand-off rollover (VTI-ACL-056).
+///
+/// Refused with [`AppError::SubjectRevoked`] where `successor.did` holds a
+/// revocation record its entry would reach (VTI-ACL-086); the record is
+/// required unchanged in the same batch, so a revocation landing meanwhile is
+/// re-judged rather than missed. A successor that holds a live entry stays
+/// [`MoveOutcome::TargetExists`](crate::store::MoveOutcome::TargetExists).
 pub async fn move_acl_entry_if_unchanged(
     acl: &KeyspaceHandle,
     old_did: &str,
     expected: Vec<u8>,
     successor: &AclEntry,
 ) -> Result<crate::store::MoveOutcome, AppError> {
-    let outcome = acl
-        .move_if_unchanged(
-            acl_key(old_did),
-            expected,
-            acl_key(&successor.did),
-            successor,
-        )
-        .await?;
-    if outcome == crate::store::MoveOutcome::Moved {
-        crate::integrity::reseal_if_active().await?;
+    use crate::store::{BatchOutcome, MoveOutcome};
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        let record = get_revocation_record_with_bytes(acl, &successor.did).await?;
+        let read = record.as_ref().map(|(_, b)| b.clone());
+        if record.is_some_and(|(r, _)| r.bars(successor, None)) {
+            if acl.get_raw(acl_key(&successor.did)).await?.is_some() {
+                return Ok(MoveOutcome::TargetExists);
+            }
+            return Err(subject_revoked(&successor.did));
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(acl_key(old_did), expected.clone());
+        batch.require_absent(acl_key(&successor.did));
+        revocation::require_record_as_read(&mut batch, &successor.did, read);
+        batch.remove(acl_key(old_did));
+        batch.insert(acl_key(&successor.did), successor)?;
+        match acl.apply_batch(batch).await? {
+            BatchOutcome::Applied => {
+                crate::integrity::reseal_if_active().await?;
+                return Ok(MoveOutcome::Moved);
+            }
+            BatchOutcome::Refused { check: 0 } => {
+                return Ok(if acl.get_raw(acl_key(old_did)).await?.is_some() {
+                    MoveOutcome::SourceChanged
+                } else {
+                    MoveOutcome::SourceMissing
+                });
+            }
+            BatchOutcome::Refused { check: 1 } => return Ok(MoveOutcome::TargetExists),
+            // The successor's record changed meanwhile: judge it again.
+            BatchOutcome::Refused { .. } => continue,
+        }
     }
-    Ok(outcome)
+    Err(AclWriteRetry::attempts().exhausted(&successor.did))
 }
 
 /// Why [`create_acl_entry_if_absent`] wrote nothing.
@@ -1360,6 +1395,10 @@ pub enum CreateRefused {
     /// against.
     GranterChanged,
 }
+// A revocation record barring `entry.did` (VTI-ACL-086) is not a variant
+// here: it is `Err(AppError::SubjectRevoked)`, so that adding it broke no
+// exhaustive match of this public enum, and so that every caller that
+// propagates errors refuses it without a change.
 
 /// Create `entry` in one conditional write: only if `entry.did` has no entry,
 /// and — when `granter` is given as `(did, bytes)` from
@@ -1373,21 +1412,42 @@ pub async fn create_acl_entry_if_absent(
     entry: &AclEntry,
     granter: Option<(&str, Vec<u8>)>,
 ) -> Result<Result<(), CreateRefused>, AppError> {
-    let mut batch = Batch::new();
-    batch.require_absent(acl_key(&entry.did));
-    if let Some((did, bytes)) = granter {
-        batch.require_unchanged(acl_key(did), bytes);
-    }
-    batch.insert(acl_key(&entry.did), entry)?;
-    match acl.apply_batch(batch).await? {
-        crate::store::BatchOutcome::Applied => {}
-        crate::store::BatchOutcome::Refused { check: 0 } => return Ok(Err(CreateRefused::Exists)),
-        crate::store::BatchOutcome::Refused { .. } => {
-            return Ok(Err(CreateRefused::GranterChanged));
+    for _ in 0..ACL_ENTRY_WRITE_ATTEMPTS {
+        // VTI-ACL-086: a revoked subject is not enrolled again within the
+        // scope it was revoked from. A live entry is still `Exists` first, so
+        // the conflict a caller already handles is unchanged.
+        let record = get_revocation_record_with_bytes(acl, &entry.did).await?;
+        let read = record.as_ref().map(|(_, b)| b.clone());
+        if record.is_some_and(|(r, _)| r.bars(entry, None)) {
+            if acl.get_raw(acl_key(&entry.did)).await?.is_some() {
+                return Ok(Err(CreateRefused::Exists));
+            }
+            return Err(subject_revoked(&entry.did));
+        }
+        let mut batch = Batch::new();
+        batch.require_absent(acl_key(&entry.did));
+        let granter_check = granter.as_ref().map(|(did, bytes)| {
+            batch.require_unchanged(acl_key(did), bytes.clone());
+        });
+        revocation::require_record_as_read(&mut batch, &entry.did, read);
+        let record_check = 1 + usize::from(granter_check.is_some());
+        batch.insert(acl_key(&entry.did), entry)?;
+        match acl.apply_batch(batch).await? {
+            crate::store::BatchOutcome::Applied => {
+                crate::integrity::reseal_if_active().await?; // P0.2a
+                return Ok(Ok(()));
+            }
+            crate::store::BatchOutcome::Refused { check: 0 } => {
+                return Ok(Err(CreateRefused::Exists));
+            }
+            // The record changed meanwhile: judge it again.
+            crate::store::BatchOutcome::Refused { check } if check == record_check => continue,
+            crate::store::BatchOutcome::Refused { .. } => {
+                return Ok(Err(CreateRefused::GranterChanged));
+            }
         }
     }
-    crate::integrity::reseal_if_active().await?; // P0.2a
-    Ok(Ok(()))
+    Err(AclWriteRetry::attempts().exhausted(&entry.did))
 }
 
 /// How many times [`modify_acl_entry`] reads, changes and conditionally writes
@@ -1509,12 +1569,24 @@ pub async fn replace_acl_entry_if_unchanged(
     entry: &AclEntry,
     bound: BoundRow<'_>,
 ) -> Result<bool, AppError> {
+    // VTI-ACL-086: an amendment never widens an entry back into a scope its
+    // subject was revoked from. One that stays within what the entry already
+    // reached is not refused, so a heartbeat or a label edit never is.
+    let previous: AclEntry = serde_json::from_slice(&expected)?;
+    let record = get_revocation_record_with_bytes(acl, &entry.did).await?;
+    let read = record.as_ref().map(|(_, b)| b.clone());
+    if record.is_some_and(|(r, _)| r.bars(entry, Some(&previous))) {
+        return Err(subject_revoked(&entry.did));
+    }
     let key = acl_key(&entry.did);
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), expected);
     if let Some((did, bytes)) = bound {
         batch.require_unchanged(acl_key(did), bytes);
     }
+    // A record written or widened meanwhile refuses the write; the caller
+    // re-reads and re-judges, as for any other lost race.
+    revocation::require_record_as_read(&mut batch, &entry.did, read);
     batch.insert(key, entry)?;
     if !acl.apply_batch(batch).await?.is_applied() {
         return Ok(false);

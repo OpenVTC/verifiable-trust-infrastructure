@@ -150,6 +150,12 @@ pub mod trust_task_reject_reasons {
     ///
     /// [`VtaError::UnsupportedDidMethod`]: crate::error::VtaError::UnsupportedDidMethod
     pub const UNSUPPORTED_DID_METHOD: &str = "unsupportedDidMethod";
+
+    /// `details.reason` of a `permissionDenied` refusing a write that would
+    /// give a revoked subject authority within its revoked scope
+    /// (VTI-ACL-086), on a task version that declares no `subjectRevoked`
+    /// code of its own. Also the REST body's `error`.
+    pub const SUBJECT_REVOKED: &str = "subjectRevoked";
 }
 
 /// Machine-readable `details` members the VTA puts on an

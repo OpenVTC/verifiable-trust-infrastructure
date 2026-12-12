@@ -27,6 +27,14 @@ pub enum VtaError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// The write would give a revoked subject authority within the scope it
+    /// was revoked from (VTI-ACL-086): the VTA holds a revocation record for
+    /// it. Not a lack of the caller's authority — the subject's key is the
+    /// problem. Mint a new key; only an administrator's audited lift of the
+    /// record clears it.
+    #[error("subject revoked: {0}")]
+    SubjectRevoked(String),
+
     /// Conflict (409) — e.g. duplicate key ID.
     #[error("conflict: {0}")]
     Conflict(String),
@@ -553,10 +561,20 @@ impl VtaError {
         }
         // The VTI-KEY-009 refusal carries its discriminator and method in the
         // body whatever the status.
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body)
-            && let Some(e) = Self::method_refusal_from(&parsed)
-        {
-            return e;
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(e) = Self::method_refusal_from(&parsed) {
+                return e;
+            }
+            if parsed.get("error").and_then(|v| v.as_str())
+                == Some(crate::protocols::trust_task_reject_reasons::SUBJECT_REVOKED)
+            {
+                let message = parsed
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&body)
+                    .to_string();
+                return Self::SubjectRevoked(message);
+            }
         }
         match status.as_u16() {
             429 => Self::RateLimited {
@@ -808,6 +826,12 @@ impl VtaError {
             Self::Forbidden(_) => Some(
                 "Your role or context access doesn't permit this operation. Inspect \
                  the ACL entry for your DID against the target context.",
+            ),
+            Self::SubjectRevoked(_) => Some(
+                "That DID was revoked on this VTA, and a revocation record bars it from being \
+                 enrolled again in that scope. Mint a new key and use it instead. If the DID \
+                 really should come back, an administrator lifts the record first \
+                 (`vta acl lift-revocation <did> --reason ...` offline).",
             ),
             Self::Gone(_) => Some(
                 "The resource was single-use or time-limited and has been consumed or has \

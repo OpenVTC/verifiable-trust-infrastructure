@@ -393,6 +393,11 @@ pub async fn run_acl_delete(
 
     eprintln!("About to delete:\n");
     print_entry_details(&entry);
+    eprintln!(
+        "  Deleting revokes: {did} cannot be enrolled again in {} until the revocation is \
+         lifted (`vta acl lift-revocation`).\n",
+        vti_common::acl::Reach::of_entry(&entry)
+    );
 
     if !skip_confirm
         && !Confirm::new()
@@ -404,28 +409,130 @@ pub async fn run_acl_delete(
         return Ok(());
     }
 
-    // Only the entry the operator was shown and confirmed: one changed since
-    // (by the running service, say) is left for the operator to look at again.
-    if !vti_common::acl::delete_acl_entry_if_unchanged(&acl_ks, &did, bytes, None).await? {
+    // A revocation, so it writes the record (VTI-ACL-083, and VTI-ACL-089 for
+    // an offline writer). Only the entry the operator was shown and
+    // confirmed: one changed since (by the running service, say) is left for
+    // the operator to look at again.
+    let record_before = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .map(|(_, b)| b);
+    if !vti_common::acl::revoke_acl_entry_if_unchanged(
+        &acl_ks,
+        &did,
+        bytes,
+        None,
+        "vta-cli (break-glass)",
+    )
+    .await?
+    {
         return Err(format!(
             "the ACL entry for {did} changed after it was shown; nothing was deleted — run \
              the command again to see it as it is now"
         )
         .into());
     }
-    // The undo re-creates the entry only while nothing has taken its place.
+    let record_written = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .map(|(_, b)| b)
+        .ok_or("the revocation record just written is missing")?;
+    // The undo puts the entry and the record back only while nothing has
+    // changed either since.
     cs.audit_or_undo("acl.delete", &did, None, || async {
-        match vti_common::acl::create_acl_entry_if_absent(&acl_ks, &entry, None).await? {
-            Ok(()) => Ok(()),
-            Err(_) => Err(vti_common::error::AppError::Conflict(format!(
-                "an ACL entry for {did} was written before this delete could be undone"
-            ))),
+        if vti_common::acl::undo_revocation(&acl_ks, &entry, record_before, record_written).await? {
+            Ok(())
+        } else {
+            Err(vti_common::error::AppError::Conflict(format!(
+                "the ACL entry or the revocation record for {did} changed before this delete \
+                 could be undone"
+            )))
         }
     })
     .await?;
     cs.persist().await?;
 
-    eprintln!("ACL entry deleted: {did}");
+    eprintln!("ACL entry deleted and revoked: {did}");
+    Ok(())
+}
+
+pub async fn run_acl_revoked(
+    config_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
+    let records = vti_common::acl::list_revocation_records(&acl_ks).await?;
+    if records.is_empty() {
+        eprintln!("No revocation records.");
+        return Ok(());
+    }
+    for r in records {
+        println!("{}  barred from: {}", r.subject, r.scope);
+        for ev in &r.revocations {
+            println!(
+                "    revoked {} by {} (reach: {})",
+                format_timestamp(ev.revoked_at),
+                ev.revoked_by,
+                ev.scope
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_acl_lift_revocation(
+    config_path: Option<PathBuf>,
+    did: String,
+    reason: String,
+    skip_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if reason.trim().is_empty() {
+        return Err("--reason must say why the DID may come back".into());
+    }
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let acl_ks = cs.keyspace(crate::keyspaces::ACL)?;
+
+    let (record, bytes) = vti_common::acl::get_revocation_record_with_bytes(&acl_ks, &did)
+        .await?
+        .ok_or_else(|| format!("no revocation record for {did}"))?;
+    eprintln!(
+        "About to lift the revocation of {did}, barred from: {}\n  It may then be enrolled \
+         there again. This grants nothing by itself.\n",
+        record.scope
+    );
+    if !skip_confirm
+        && !Confirm::new()
+            .with_prompt("Lift this revocation?")
+            .default(false)
+            .interact()?
+    {
+        eprintln!("Aborted.");
+        return Ok(());
+    }
+
+    // VTI-ACL-088: the audit row first; no row, no lift.
+    let detail = format!("lifted scope: {}; reason: {reason}", record.scope);
+    cs.audit_break_glass_with_detail("acl.revocation.lift", &did, &detail)
+        .await
+        .map_err(|e| {
+            format!("the lift's audit row could not be written ({e}); nothing was lifted")
+        })?;
+    tracing::warn!(
+        security_alert = true,
+        did = %did,
+        scope = %record.scope,
+        reason = %reason,
+        "revocation record lifted offline (VTI-ACL-087)"
+    );
+    if !vti_common::acl::lift_revocation_record_if_unchanged(&acl_ks, &did, bytes).await? {
+        return Err(format!(
+            "the revocation record for {did} changed after it was shown (revoked again, \
+             perhaps); nothing was lifted — run the command again to see it as it is now"
+        )
+        .into());
+    }
+    cs.persist().await?;
+    eprintln!("Revocation lifted: {did}. Enrol it with `vta acl create` if it should come back.");
     Ok(())
 }
 
