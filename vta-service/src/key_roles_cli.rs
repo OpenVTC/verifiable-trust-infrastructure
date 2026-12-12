@@ -146,3 +146,108 @@ pub async fn run_discard(
     }
     Ok(())
 }
+
+/// Whether the plan `preview_id` still exists, live or quarantined.
+async fn plan_exists(
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(
+        plans.get(preview_id).await?.is_some()
+            || plans.get_quarantined(preview_id).await?.is_some(),
+    )
+}
+
+/// `vta key-roles marks list`: every pending retirement
+/// (`role_keys::RETIRE_PENDING_PREFIX`) — a key a change being published
+/// removes, refused until its plan retires it — with whether its plan still
+/// exists.
+pub async fn run_marks_list(config_path: Option<PathBuf>) -> CliResult {
+    use crate::operations::dids::role_keys::pending_retirements;
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let plans = PlanStore::new(&plans_ks);
+    let marks = pending_retirements(&keys_ks).await?;
+    if marks.is_empty() {
+        println!("No key is held by a pending retirement.");
+    }
+    for (key_id, mark) in marks {
+        match mark {
+            Some(m) => {
+                let plan = if plan_exists(&plans, &m.preview_id).await? {
+                    "exists"
+                } else {
+                    "gone: the running VTA resolves it, or `vta key-roles marks lift` lifts it"
+                };
+                println!(
+                    "{key_id}\n  identity:   {}\n  plan:       {} ({plan})",
+                    m.did, m.preview_id
+                );
+            }
+            None => println!("{key_id}\n  unreadable by this build"),
+        }
+    }
+    Ok(())
+}
+
+/// `vta key-roles marks lift <keyId> --reason <text>`: lift the pending
+/// retirement of `key_id`, whose key is then usable again. Refused while its
+/// plan exists — the plan's own apply, the reconciler or a discard settles
+/// it. Audited `did.keys.retirementResolved` and logged `security_alert`:
+/// lifting one whose entry was published makes a removed key usable, so read
+/// the identity's document first.
+pub async fn run_marks_lift(
+    config_path: Option<PathBuf>,
+    key_id: String,
+    reason: String,
+) -> CliResult {
+    use crate::operations::dids::role_keys::{lift_pending_retirement, pending_retirements};
+    let config = AppConfig::load(config_path)?;
+    let cs = CliStore::open(&config).await?;
+    let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
+    let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
+    let plans = PlanStore::new(&plans_ks);
+    let Some((_, mark)) = pending_retirements(&keys_ks)
+        .await?
+        .into_iter()
+        .find(|(id, _)| *id == key_id)
+    else {
+        return Err(
+            format!("no pending retirement holds `{key_id}` (vta key-roles marks list)").into(),
+        );
+    };
+    if let Some(m) = &mark
+        && plan_exists(&plans, &m.preview_id).await?
+    {
+        return Err(format!(
+            "the plan {} of `{key_id}`'s pending retirement still exists, and settles it: use \
+             vta key-roles plans list / discard",
+            m.preview_id
+        )
+        .into());
+    }
+    lift_pending_retirement(&keys_ks, &key_id).await?;
+    let detail = format!(
+        "lifted offline: {reason}; previewId={} did={}",
+        mark.as_ref().map_or("?", |m| m.preview_id.as_str()),
+        mark.as_ref().map_or("?", |m| m.did.as_str()),
+    );
+    tracing::warn!(security_alert = true, key_id = %key_id, detail = %detail,
+        "a pending retirement was lifted offline");
+    vta_audit::record_with_detail(
+        &cs.audit_sink()?,
+        crate::operations::did_webvh::key_role_reconcile::MARK_RESOLVED_ACTION,
+        BREAK_GLASS_ACTOR,
+        Some(&key_id),
+        "success",
+        Some(crate::cli_store::BREAK_GLASS_CHANNEL),
+        None,
+        Some(&detail),
+    )
+    .await?;
+    cs.persist().await?;
+    println!("Lifted the pending retirement of {key_id}: the key is usable again.");
+    Ok(())
+}

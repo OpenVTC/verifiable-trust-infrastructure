@@ -247,6 +247,96 @@ impl Candidate {
         vta_sdk::hex::lower(&h.finalize())
     }
 
+    /// [`Self::fingerprint`] with the rotation phase of every published key
+    /// at `now`: what a session for this identifier is built from and keyed
+    /// on. A planned rotation's switch is a schedule, not a document change
+    /// (`vta/dids/keys/rotate`, CONVENTIONS §10.2), so the document alone
+    /// would let a session opened before the switch keep signing with the
+    /// retiring key after it — VTI-KEY-122: "from the first use of the new
+    /// key, the node MUST NOT sign with the retiring key". With the phase in
+    /// it, the session is stale at the switch and is rebuilt from the keys in
+    /// use then. A schedule that cannot be read is folded in as such, so the
+    /// session is rebuilt and the key gate refuses the key.
+    pub async fn session_fingerprint(
+        &self,
+        keys_ks: &crate::store::KeyspaceHandle,
+        now: i64,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.fingerprint().as_bytes());
+        let methods = self.document["verificationMethod"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for vm in &methods {
+            let Some(id) = vm.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let id = if id.starts_with('#') {
+                format!("{}{id}", self.log_did)
+            } else {
+                id.to_string()
+            };
+            // A key retired or revoked in its record, or being retired by a
+            // change being published, though still listed, is out of force
+            // too (VTI-KEY-125): the session drops it.
+            let force = crate::operations::key_custody::key_out_of_force(keys_ks, &id)
+                .await
+                .map(|_| "out")
+                .unwrap_or("");
+            let schedule = match crate::operations::dids::role_keys::schedule(keys_ks, &id).await {
+                Ok(None) => "",
+                Ok(Some(s)) => s.state_at(now).as_str(),
+                Err(_) => "unreadable",
+            };
+            if force.is_empty() && schedule.is_empty() {
+                continue;
+            }
+            let phase = format!("{force}/{schedule}");
+            h.update(b"\0");
+            h.update(id.as_bytes());
+            h.update(b"=");
+            h.update(phase.as_bytes());
+        }
+        vta_sdk::hex::lower(&h.finalize())
+    }
+
+    /// The next instant after `now` at which a rotation changes the phase of
+    /// one of this identifier's published keys — a switch, or the end of an
+    /// overlap — if any. A session is closed at that instant, not at the
+    /// collector's next pass: from the switch the retiring key is used no
+    /// more (VTI-KEY-122), and that is exact, not "within an interval".
+    pub async fn next_key_boundary(
+        &self,
+        keys_ks: &crate::store::KeyspaceHandle,
+        now: i64,
+    ) -> Option<i64> {
+        let methods = self.document["verificationMethod"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut next: Option<i64> = None;
+        for vm in &methods {
+            let Some(id) = vm.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let id = if id.starts_with('#') {
+                format!("{}{id}", self.log_did)
+            } else {
+                id.to_string()
+            };
+            if let Ok(Some(s)) = crate::operations::dids::role_keys::schedule(keys_ks, &id).await {
+                for t in [s.switch_at, s.overlap_until] {
+                    if t > now {
+                        next = Some(next.map_or(t, |n| n.min(t)));
+                    }
+                }
+            }
+        }
+        next
+    }
+
     fn matches(&self, did: &str) -> bool {
         let wanted = identity(did);
         wanted == identity(&self.identifier) || wanted == identity(&self.log_did)

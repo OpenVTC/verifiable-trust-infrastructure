@@ -153,6 +153,7 @@ impl Env {
                 )),
                 config: &cfg,
                 did_resolver: &resolver,
+                identity_secrets: None,
                 did_templates_ks: None,
             },
             &super_admin_claims(),

@@ -89,6 +89,9 @@ struct Fixture {
     audit: vta_audit::SharedAuditSink,
     key_engine: crate::keys::engine::KeyEngine,
     resolver: DIDCacheClient,
+    /// The live secrets of this VTA's own identity, where a test has some.
+    identity_secrets:
+        Option<std::sync::Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
 }
 
 impl Fixture {
@@ -115,6 +118,7 @@ impl Fixture {
             ts,
             config,
             resolver,
+            identity_secrets: None,
         }
     }
 
@@ -130,6 +134,7 @@ impl Fixture {
             key_engine: &self.key_engine,
             config: &self.config,
             did_resolver: &self.resolver,
+            identity_secrets: self.identity_secrets.as_deref(),
         }
     }
 
@@ -621,6 +626,18 @@ async fn rotating_this_vtas_own_role_keys_asks_for_a_restart() {
     let host = RecordingHost::default();
     let created = key_role(&f, &host).await;
     f.config.vta_did = Some(created.did.clone());
+    // The VTA's live secrets, as boot loaded them: the attestation and
+    // operational keys under their ids.
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let before = record(&f, &created.did).await;
+    let old_attestation = before.attestation_key_id.clone().unwrap();
+    let old_operational = before.operational_key_id.clone().unwrap();
+    let (live, _task) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+    for id in [&old_attestation, &old_operational] {
+        live.insert(affinidi_secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None))
+            .await;
+    }
+    f.identity_secrets = Some(std::sync::Arc::new(live));
     let rotated = rotate_did_webs_role_keys(
         &f.deps(),
         &crate::test_support::super_admin_claims(),
@@ -633,6 +650,19 @@ async fn rotating_this_vtas_own_role_keys_asks_for_a_restart() {
     .await
     .expect("rotated");
     assert!(rotated.own_identity);
+    // #3244 re-review, VTI-KEY-125: the retired key is out of the live
+    // secrets at once, so no own signer uses it before the restart; the key
+    // not rotated stays.
+    let live = f.identity_secrets.as_ref().unwrap();
+    assert!(
+        live.get_secret(&old_attestation).await.is_none(),
+        "the retired attestation key is not used"
+    );
+    assert!(live.get_secret(&old_operational).await.is_some());
+    assert_eq!(
+        key(&f, &old_attestation).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
 }
 
 /// A did:webs without key roles has no role keys to rotate.

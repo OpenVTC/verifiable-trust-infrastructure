@@ -317,6 +317,7 @@ pub(crate) async fn publish(
         key_engine: deps.key_engine,
         config: &config,
         did_resolver: deps.did_resolver,
+        identity_secrets: None,
         // An update renders no template.
         did_templates_ks: None,
     };

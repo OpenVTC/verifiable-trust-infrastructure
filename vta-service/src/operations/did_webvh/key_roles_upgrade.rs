@@ -82,6 +82,12 @@ pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
 
 const CHANNEL: &str = "trust-task";
 
+/// What a refusal to raise the VTA's own identity says, on the wire and in
+/// the audit row.
+pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is not raised by vta/dids/upgrade while it runs: a raise \
+     retires its level-1 key, which the VTA holds from boot and would go on using \
+     until restart (VTI-KEY-125)";
+
 const NOT_FOUND: &str = "vta/dids:notFound";
 const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
 const PREVIEW_STALE: &str = "vta/dids:previewStale";
@@ -217,6 +223,16 @@ pub async fn upgrade_identity(
             "denied",
             format!("toLevel={to_level} previousKeys={previous} code=permissionDenied"),
         ),
+        Err(KeyRoleUpgradeError::App(AppError::Conflict(m)))
+            if m == OWN_IDENTITY_UPGRADE_REFUSAL =>
+        {
+            (
+                "denied",
+                format!(
+                    "toLevel={to_level} previousKeys={previous} code=taskFailed reason=ownIdentity"
+                ),
+            )
+        }
         Err(KeyRoleUpgradeError::App(e)) => ("failure", format!("toLevel={to_level} error={e}")),
     };
     // A raise replaces the keys that sign the identity's credentials and moves
@@ -435,6 +451,16 @@ async fn upgrade(
     let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
         return Err(not_found(did));
     };
+    // The VTA's own identity holds the keys it loaded at boot for the
+    // process's life; a raise retires its level-1 record whatever
+    // `previousKeys` says (`keep` retires the unbound record of the kept
+    // material), so the VTA would sign with a retired key until restart
+    // (VTI-KEY-125). Refused for every caller, audited.
+    if super::key_roles_rotate::is_own_identity(deps, did, &log_did).await? {
+        return Err(KeyRoleUpgradeError::App(AppError::Conflict(
+            OWN_IDENTITY_UPGRADE_REFUSAL.into(),
+        )));
+    }
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
@@ -674,6 +700,7 @@ async fn kept_key(
             seed_id,
         },
         label: record.label.clone(),
+        switch: None,
     })
 }
 
@@ -706,6 +733,35 @@ async fn preview(
         PreviousKeys::Keep => Some(kept_key(deps, context_id, single).await?),
         _ => None,
     };
+    // Every record of the material the raise takes out or keeps must go with
+    // it, or the key stays usable under another record (VTI-KEY-125,
+    // VTI-KEY-071). One the identity does not hold — another context's, an
+    // imported key, the VTA's own, another identity's — is never retired by
+    // this identity's change: the raise is refused before anything is
+    // minted (#3244 re-review).
+    let removed: Vec<(String, String)> = previous
+        .iter()
+        .filter(|p| {
+            kept.as_ref().is_none_or(|k| {
+                k.public_key_multibase != p.public_key_multibase
+                    || k.fragment()
+                        .ok()
+                        .is_some_and(|f| format!("{did}#{f}") != p.id)
+            })
+        })
+        .map(|p| (p.id.clone(), p.public_key_multibase.clone()))
+        .collect();
+    let scope = crate::operations::dids::role_keys::removal_scope(
+        deps.keys_ks,
+        did,
+        Some(context_id),
+        &removed,
+        kept.as_slice(),
+    )
+    .await?;
+    if !scope.foreign.is_empty() {
+        return Err(crate::operations::dids::role_keys::refuse_foreign(did, &scope.foreign).into());
+    }
     // The level-1 update authority this entry reveals, resolved now so the
     // preview names it and an identity this VTA cannot sign for is refused
     // before anything is minted.
@@ -991,6 +1047,24 @@ async fn apply(
     preview_id: &str,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let digest = digest(request)?;
+    // Again at apply, before anything is signed: a record of the material
+    // the plan removes or keeps that the identity does not hold refuses the
+    // raise (see `preview`).
+    if let Some(plan) = PlanStore::new(deps.plans_ks).get(preview_id).await? {
+        let scope = crate::operations::dids::role_keys::plan_removal_scope(
+            deps.keys_ks,
+            &plan,
+            &head.record.did,
+        )
+        .await?;
+        if !scope.foreign.is_empty() {
+            return Err(crate::operations::dids::role_keys::refuse_foreign(
+                &head.record.did,
+                &scope.foreign,
+            )
+            .into());
+        }
+    }
     let args = ApplyArgs {
         type_uri: request.type_uri,
         did: request.did,

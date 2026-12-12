@@ -270,6 +270,10 @@ const REACH: &[(&str, &[&str])] = &[
         "keys_ks",
         &[
             "vta-service/src/bootstrap_cli.rs",
+            // Key-roles step 9: a collection session is keyed on its keys'
+            // rotation phase and record status, read from `keys`, so it is
+            // rebuilt at a switch or a retirement (VTI-KEY-122, VTI-KEY-125).
+            "vta-service/src/messaging/collector.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/calendar_connectors/mod.rs",
             "vta-service/src/operations/collection.rs",

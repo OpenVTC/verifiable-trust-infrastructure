@@ -230,6 +230,12 @@ pub struct PendingKey {
     /// published, never in a preview (CONVENTIONS §11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// A successor minted for a planned rotation (`keys/rotate`): the
+    /// predecessor it replaces and the schedule the request asked for, from
+    /// which activation writes both keys' [`crate::rotate::KeySchedule`]
+    /// (CONVENTIONS §10.2). `None` for every other key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<crate::rotate::Switch>,
 }
 
 impl PendingKey {

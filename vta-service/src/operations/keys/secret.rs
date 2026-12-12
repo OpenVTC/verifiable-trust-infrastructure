@@ -275,6 +275,11 @@ pub(super) async fn release_key_secret(
             "key `{key_id}` is not active and its private half is not released"
         ))));
     }
+    // Nor one a planned rotation holds out of use (VTI-KEY-122, VTI-KEY-125).
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks, audit, &auth.did, key_id, channel,
+    )
+    .await?;
 
     // A key bound to an `attestation` or `update` role is never exported,
     // whatever the caller's authority and whatever `exportable` says
@@ -590,6 +595,17 @@ pub async fn get_key_secret_internal(
             "key `{key_id}` is not active and is not loaded for use"
         )));
     }
+    // Nor one a planned rotation holds out of use — staged, retiring or
+    // retired (VTI-KEY-122, VTI-KEY-125): the VTA's own signers and the
+    // collected identities' sessions load through here.
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
 
     let (public_key_multibase, private_key_multibase) = match record.origin {
         // Unreachable: the early return above refuses internal keys. Kept as a
@@ -778,6 +794,16 @@ pub async fn get_key_signer_internal<'a>(
             "key `{key_id}` is not active and is not loaded for use"
         )));
     }
+    // As for `get_key_secret_internal`: a key out of force signs nothing,
+    // the VTA's own identity included (VTI-KEY-122, VTI-KEY-125).
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
     if !matches!(record.key_type, KeyType::Ed25519 | KeyType::P256) {
         return Err(AppError::Validation(format!(
             "key `{key_id}` is {:?}; only an Ed25519 or P-256 key signs here",

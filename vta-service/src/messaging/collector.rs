@@ -69,6 +69,13 @@ pub const CONFLICT_BOUND: usize = 5;
 pub const CONFLICT_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// How long a session's websocket may take to open.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a session goes between checks that its keys are still in force,
+/// at most. A rotation's switch and the end of its overlap are on the clock
+/// and are met exactly ([`watch_key_force`]); a retirement off the clock (a
+/// record retired, a change removing the key being published) is seen within
+/// this, and at once where the operation kicks the collector.
+pub const KEY_FORCE_POLL: Duration = Duration::from_secs(1);
 /// Collected documents handled at once, per identifier.
 const MAX_INFLIGHT: usize = 8;
 /// The longest the supervisor waits before retrying an identifier whose
@@ -170,13 +177,16 @@ async fn reconcile(
         .map(|(c, _)| (identity(&c.log_did), c))
         .collect();
 
-    // Close what is no longer ours, or whose identifier changed under it.
+    // Close what is no longer ours, or whose identifier changed under it —
+    // its document, or the rotation phase of one of its keys: a switch is a
+    // schedule, not a document change, and from it the retiring key is used
+    // no more (VTI-KEY-122).
     for held in state.collection.collecting() {
         let stale = match desired.get(&held) {
             None => true,
             Some(c) => {
-                state.collection.session_fingerprint(&held).as_deref()
-                    != Some(c.fingerprint().as_str())
+                let current = c.session_fingerprint(&state.keys_ks, now.timestamp()).await;
+                state.collection.session_fingerprint(&held).as_deref() != Some(current.as_str())
             }
         };
         if stale {
@@ -259,6 +269,12 @@ async fn may_open(state: &AppState, cand: &Candidate) -> Result<bool, vti_common
 /// Open `cand`'s session. Every error after the ATM holds a profile tears it
 /// down, so a failed attempt leaves no socket behind.
 async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaSession>, String> {
+    // Taken before the keys are loaded: a switch passing while they load
+    // leaves the session stale at the next pass, never current with the
+    // wrong keys (VTI-KEY-122).
+    let fingerprint = cand
+        .session_fingerprint(&state.keys_ks, chrono::Utc::now().timestamp())
+        .await;
     let (secrets, signing_id) = engine::collection_secrets(state, cand)
         .await
         .map_err(|e| format!("load the identifier's keys: {e}"))?;
@@ -315,8 +331,16 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
         service,
         #[cfg(feature = "tsp")]
         tsp,
+        cancel: cancel.clone(),
     });
     tokio::spawn(inbound_loop(Arc::clone(&ctx), cancel.clone()));
+    tokio::spawn(watch_key_force(
+        state.clone(),
+        cand.clone(),
+        fingerprint.clone(),
+        cancel.clone(),
+        Some(Arc::clone(&atm)),
+    ));
     tokio::spawn(watch_for_conflict(
         state.clone(),
         cand.clone(),
@@ -326,7 +350,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
     Ok(Arc::new(PersonaSession {
         atm,
         cancel,
-        fingerprint: cand.fingerprint(),
+        fingerprint,
     }))
 }
 
@@ -421,6 +445,23 @@ struct SessionCtx {
     service: Arc<MessagingService>,
     #[cfg(feature = "tsp")]
     tsp: Option<crate::messaging::tsp_transport::TspTransport>,
+    /// The session's token: cancelled when one of its keys leaves force.
+    cancel: CancellationToken,
+}
+
+impl SessionCtx {
+    /// Whether the session was stopped — a key it holds left force
+    /// ([`watch_key_force`]). Checked by a handler already running before it
+    /// signs or encrypts its answer, so nothing in flight answers with a
+    /// retiring key after the switch (VTI-KEY-122).
+    fn stopped(&self) -> bool {
+        if self.cancel.is_cancelled() {
+            debug!(identifier = %self.me.identifier,
+                "a collected session stopped while an answer was being built — not sent");
+            return true;
+        }
+        false
+    }
 }
 
 async fn inbound_loop(ctx: Arc<SessionCtx>, cancel: CancellationToken) {
@@ -489,6 +530,9 @@ async fn handle_didcomm(ctx: &SessionCtx, inbound: Inbound) {
             "a collected DIDComm message that carries no operation — dropped");
         return;
     };
+    if ctx.stopped() {
+        return;
+    }
     let me = ctx.me.identifier.as_str();
     let reply = Message::build(format!("urn:uuid:{}", uuid::Uuid::new_v4()), typ, body)
         .from(me.to_string())
@@ -531,6 +575,9 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     {
         // The transport's own exchange, answered as its specification
         // requires of a recipient — as the persona.
+        if ctx.stopped() {
+            return;
+        }
         let tsp = ctx.atm.tsp();
         let result = match decide_control(*request, *reply_expected) {
             ControlDecision::Accept => tsp
@@ -558,6 +605,9 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     let Some(reply) = answer_collected(&ctx.state, &ctx.me, &sender, &document).await else {
         return;
     };
+    if ctx.stopped() {
+        return;
+    }
     let Some(tsp) = ctx.tsp.as_ref() else {
         return;
     };
@@ -567,6 +617,65 @@ async fn handle_tsp(ctx: &SessionCtx, inbound: Inbound) {
     {
         warn!(identifier = %ctx.me.identifier, recipient = %sender, error = %e,
             "could not send a TSP answer as a collected identifier");
+    }
+}
+
+/// Whether a session built on `fingerprint` must stop at `now`: one of its
+/// keys changed phase or went out of force since it was opened
+/// (VTI-KEY-122, VTI-KEY-125).
+pub(crate) async fn session_out_of_force(
+    keys_ks: &crate::store::KeyspaceHandle,
+    cand: &Candidate,
+    fingerprint: &str,
+    now: i64,
+) -> bool {
+    cand.session_fingerprint(keys_ks, now).await != fingerprint
+}
+
+/// Stop the session the moment one of its keys leaves force: sleep to the
+/// next switch or overlap end of its keys (exactly), or [`KEY_FORCE_POLL`] at
+/// most, and cancel the session — its inbound loop stops answering, so it
+/// signs and encrypts nothing more with the key — then kick the collector to
+/// close its socket and reopen it with the keys in force. The rule is "a
+/// retired key can't be used", and from the switch "the node MUST NOT sign
+/// with the retiring key" (VTI-KEY-122): the collector's own interval would
+/// leave up to 30 s.
+pub(crate) async fn watch_key_force(
+    state: AppState,
+    cand: Candidate,
+    fingerprint: String,
+    cancel: CancellationToken,
+    atm: Option<Arc<ATM>>,
+) {
+    loop {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let boundary = cand
+            .next_key_boundary(&state.keys_ks, now_ms.div_euclid(1000))
+            .await;
+        let wait = boundary
+            .map(|t| Duration::from_millis(u64::try_from(t * 1000 - now_ms).unwrap_or(0)))
+            .map_or(KEY_FORCE_POLL, |d| d.min(KEY_FORCE_POLL));
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        let now = chrono::Utc::now().timestamp();
+        if session_out_of_force(&state.keys_ks, &cand, &fingerprint, now).await {
+            cancel.cancel();
+            warn!(
+                identifier = %cand.identifier,
+                "a key of a collected identifier left force; its session is stopped and reopened"
+            );
+            // Close the socket here too, not only at the collector's next
+            // pass: until it is closed the profile still holds the retiring
+            // keys for the messaging layer's own sends (pickup
+            // acknowledgements).
+            if let Some(atm) = atm {
+                atm.graceful_shutdown().await;
+            }
+            state.collection.kick();
+            return;
+        }
     }
 }
 

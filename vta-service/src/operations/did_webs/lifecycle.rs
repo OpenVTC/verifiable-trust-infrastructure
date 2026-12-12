@@ -911,6 +911,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     // ── Publish, then commit (R2.1) ────────────────────────────────────
     publish(host, &record, &artifacts.keri_cesr).await?;
     let mut rotated = Vec::new();
+    let mut retired_ids: Vec<String> = Vec::new();
     for (role, id, path, key_type, public, key_label, seed_id) in minted {
         keys::save_key_record(
             deps.keys_ks,
@@ -934,13 +935,37 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
                 None
             }
         };
-        if let Some(Some(old)) = retired
-            && let Some(mut old_record) = deps.keys_ks.get::<KeyRecord>(store_key(&old)).await?
-        {
-            old_record.status = KeyStatus::Revoked;
-            deps.keys_ks.insert(store_key(&old), &old_record).await?;
+        if let Some(Some(old)) = retired {
+            if let Some(mut old_record) = deps.keys_ks.get::<KeyRecord>(store_key(&old)).await? {
+                old_record.status = KeyStatus::Revoked;
+                deps.keys_ks.insert(store_key(&old), &old_record).await?;
+            }
+            retired_ids.push(old);
         }
         rotated.push(role.name().to_string());
+    }
+    // This VTA's own identity: its signers (DIDComm, TSP, reply proofs, the
+    // audit checkpoint) hold the keys they loaded at boot and read them from
+    // the live resolver at each use. A retired key is used for nothing
+    // (VTI-KEY-125), so it leaves the resolver now: until the restart loads
+    // the new keys, the VTA signs nothing as itself with that key — a reply it
+    // cannot sign names itself as such — rather than sign with a retired key.
+    let own_identity = deps.config.vta_did.as_deref() == Some(did);
+    if own_identity && !retired_ids.is_empty() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        if let Some(resolver) = deps.identity_secrets {
+            for old in &retired_ids {
+                resolver.remove_secret(old).await;
+            }
+        }
+        tracing::error!(
+            security_alert = true,
+            did,
+            retired = ?retired_ids,
+            "restart required: this VTA's own role keys were rotated; the retired keys were \
+             taken out of its live secrets, so it signs nothing as itself with them, and the \
+             new keys load at restart"
+        );
     }
     record.keri_cesr = artifacts.keri_cesr;
     record.state = state;
@@ -966,7 +991,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         key_agreement_key_id: record.key_agreement_key_id.clone(),
         sequence_number: record.state.sn,
         version_id: version_id(&record.state),
-        own_identity: deps.config.vta_did.as_deref() == Some(did),
+        own_identity,
     })
 }
 

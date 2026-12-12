@@ -105,10 +105,15 @@ pub(super) async fn handle_upgrade(
             );
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
-        Ok(KeyRoleUpgrade::Applied(response)) => match conform(&doc, response) {
-            Ok(r) => success_response(&doc, r),
-            Err(r) => r,
-        },
+        Ok(KeyRoleUpgrade::Applied(response)) => {
+            // The raise retired the level-1 keys: a collected session of the
+            // identity drops them now, not at the collector's next pass.
+            state.collection.kick();
+            match conform(&doc, response) {
+                Ok(r) => success_response(&doc, r),
+                Err(r) => r,
+            }
+        }
         Err(KeyRoleUpgradeError::Refused {
             code,
             message,

@@ -118,6 +118,24 @@ pub enum KeyUseRefusal {
         /// What was asked, as [`KeyUse`] displays it.
         requested: String,
     },
+    /// The key is on one side of a planned rotation that keeps it from use
+    /// now: a `staged` successor before its switch, or a `retiring`
+    /// predecessor after it (VTI-KEY-122; CONVENTIONS §10.2,
+    /// [`crate::rotate::check_schedule`]).
+    #[error(
+        "the `{role}` key of {did} is {state} in a planned rotation that switches at \
+         {switch_at}, and is not used for this"
+    )]
+    NotInUse {
+        /// The key's role.
+        role: String,
+        /// The identity it serves.
+        did: String,
+        /// `staged` or `retiring`.
+        state: &'static str,
+        /// The switch, RFC 3339.
+        switch_at: String,
+    },
     /// The custodian record could not be read, or names a role this build
     /// does not register: the key may be used for nothing (VTI-KEY-074).
     #[error("the key is bound to an identity by a record this VTA cannot read; it is not used")]

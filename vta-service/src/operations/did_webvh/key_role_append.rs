@@ -1204,9 +1204,41 @@ pub async fn apply_for(
             // request, and only the request holding it may say what happened.
             // The same request resumes it once the lease has passed. The
             // plans set aside lose their `aside:` marks in the same write.
+            // The keys this entry takes out of the identity are out of force
+            // from here, before it is published: a crash between publishing
+            // and retiring their records then leaves them refused, never
+            // usable (R2.1, fail-safe; `role_keys::RETIRE_PENDING_PREFIX`).
+            crate::operations::dids::role_keys::mark_pending_retirements(deps.keys_ks, &plan, did)
+                .await?;
             let claimed = match plans.set_prepared_past(claimed, value, &set_aside).await {
                 Ok(c) => c,
                 Err(e) => {
+                    // Not held by this attempt, so not published by it: its
+                    // keys stay in force — unless the plan, read again, holds
+                    // a signed entry another attempt of the same request
+                    // held (this one stalled past the lease): the marks are
+                    // then that attempt's too, and stay (#3244 re-review).
+                    // A mark that cannot be lifted keeps them refused (safe)
+                    // until the plan is resolved.
+                    let held_elsewhere = match plans.get(&plan.preview_id).await {
+                        Ok(Some(p)) => p.holds_signed_entry(),
+                        Ok(None) => false,
+                        Err(_) => true,
+                    };
+                    if held_elsewhere {
+                        tracing::warn!(preview_id = %plan.preview_id,
+                            "an apply that did not hold its entry leaves the pending retirements \
+                             to the attempt that did");
+                    } else if let Err(lift) =
+                        crate::operations::dids::role_keys::clear_pending_retirements(
+                            deps.keys_ks,
+                            &plan.preview_id,
+                        )
+                        .await
+                    {
+                        tracing::warn!(preview_id = %plan.preview_id, error = %lift,
+                            "the pending retirements of an entry never held could not be lifted");
+                    }
                     // Every plan is attempted; one that cannot be put back is
                     // kept, alerted, and put back by the reconciler.
                     if let Err(undo) = super::key_role_reconcile::undo_set_aside(

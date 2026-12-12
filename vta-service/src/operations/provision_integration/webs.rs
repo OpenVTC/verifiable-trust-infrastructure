@@ -178,6 +178,7 @@ pub(super) async fn mint<W: WebsHostSource>(
         key_engine: &state.key_engine,
         config: &config,
         did_resolver,
+        identity_secrets: None,
     };
 
     let mut params = CreateDidWebsParams::new(context, server_id.clone());

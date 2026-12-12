@@ -201,9 +201,31 @@ pub async fn derive_record_key_offline(
         Some(ctx) => get_context(contexts_ks, ctx).await?.map(|c| c.base_path),
         None => None,
     };
-    custody::authorize_record_derivation(record, base.as_deref())?
-        .load(keys_ks, engine)
-        .await
+    let authorized = custody::authorize_record_derivation(record, base.as_deref())?;
+    // Offline too, a key out of force is derived for no one — `vta keys
+    // secrets <id>` named explicitly included (VTI-KEY-122, VTI-KEY-125). The
+    // operator holds the seed, but this door does not print what the rule
+    // says cannot be used. No audit sink offline: logged, and refused.
+    let out = if record.status != vta_sdk::keys::KeyStatus::Active {
+        Some(format!(
+            "key `{}` has been retired or revoked and is used for nothing",
+            record.key_id
+        ))
+    } else {
+        key_out_of_force(keys_ks, &record.key_id).await
+    };
+    if let Some(reason) = out {
+        error!(
+            security_alert = true,
+            key_id = %record.key_id,
+            reason = %reason,
+            "an offline derivation of a key out of force was refused"
+        );
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    authorized.load(keys_ks, engine).await
 }
 
 /// Rule 6 against a base path key custody itself read.
@@ -231,6 +253,18 @@ async fn derive_with_base(
             return Err(v.into());
         }
     };
+    // A retired or revoked key, or one a rotation holds out of use, is not
+    // derived for anyone (VTI-KEY-122, VTI-KEY-125): every derived key's
+    // material passes here, whatever door asked for it. The record in hand is
+    // read as well as the stored one, so neither a stale copy nor one not yet
+    // stored passes.
+    if record.status != vta_sdk::keys::KeyStatus::Active {
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}key `{}` has been retired or revoked and is used for nothing",
+            record.key_id
+        )));
+    }
+    require_key_in_force(keys_ks, audit_sink, actor, &record.key_id, channel).await?;
     authorized.load(keys_ks, engine).await
 }
 
@@ -756,6 +790,12 @@ const KEY_ROLE_REFUSAL_PREFIX: &str = "key role: ";
 /// `update` key only its own identity's history, a `messaging` key nothing.
 /// A custodian record this VTA cannot read refuses every use, and so does a
 /// failure to read one: the store's error is returned, never "unbound".
+/// A key on either side of a planned rotation is also held to its schedule
+/// ([`vta_key_roles::rotate::check_schedule`]): a `staged` successor is used
+/// for nothing before its switch, and a `retiring` or `retired` predecessor is
+/// used for nothing from it, a `messaging` key included (VTI-KEY-122,
+/// VTI-KEY-125). Any key whose record is retired or revoked is refused too,
+/// bound or not ([`require_key_in_force`]).
 ///
 /// Called in the **operation**, before any key material is loaded, by every
 /// door that signs with a stored key — the signing oracle's chokepoint
@@ -801,20 +841,24 @@ pub async fn require_key_use(
         )));
     }
     let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
-        return Ok(());
+        // Outside the role model, but a retired or revoked key is still used
+        // for nothing (VTI-KEY-125).
+        return require_key_in_force(keys_ks, audit_sink, actor, key_id, channel).await;
     };
-    let Err(refusal) = vta_key_roles::key_use::check_use(&binding, requested) else {
-        return Ok(());
+    let refusal = match vta_key_roles::key_use::check_use(&binding, requested) {
+        Err(refusal) => refusal.to_string(),
+        // The role permits the use; the key may still be out of force: its
+        // record retired or revoked, or a planned rotation holding it out of
+        // use — a `staged` successor before its switch, a `retiring`
+        // predecessor from it, a `retired` one from its `overlapUntil`
+        // (VTI-KEY-122, VTI-KEY-125; CONVENTIONS §10.2). A schedule or record
+        // that cannot be read refuses, never passes (VTI-KEY-074).
+        Ok(()) => match key_out_of_force(keys_ks, key_id).await {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
     };
-    Err(refuse_key_use(
-        audit_sink,
-        actor,
-        key_id,
-        &binding,
-        &refusal.to_string(),
-        channel,
-    )
-    .await)
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &refusal, channel).await)
 }
 
 /// [`require_key_use`] for a door that serves key-role identities only: an
@@ -1100,6 +1144,109 @@ pub async fn require_raise_key_use(
 }
 
 /// Audit and alert a refused use of a bound key, and build the refusal.
+/// Whether `key_id` is still in force: a key that has been retired or revoked
+/// is used for nothing, at any door (VTI-KEY-122, VTI-KEY-125).
+///
+/// Refused, audited [`KEY_ROLE_USE_REFUSED_ACTION`] with `security_alert`:
+///
+/// - a key whose record is not `active` — retired by a rotation, by
+///   `keys/retire`, by an upgrade's `previousKeys: retire | revoke`, or
+///   revoked outright;
+/// - a key a planned rotation holds out of use at `now`: a `staged` successor
+///   before its switch, a `retiring` predecessor from it, and a `retired` one
+///   from its `overlapUntil` — whether or not the entry retiring it has been
+///   published yet;
+/// - a key whose schedule cannot be read (VTI-KEY-074).
+///
+/// A key with no record is not this check's to refuse: the door that would
+/// load it fails on the missing record. Called by [`require_key_use`], by the
+/// derivation every derived key goes through ([`derive_record_key`] and its
+/// siblings) and by the internal-authority loaders, so a door cannot reach key
+/// material of a key out of force by skipping the role gate.
+pub async fn require_key_in_force(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let reason = match key_out_of_force(keys_ks, key_id).await {
+        None => return Ok(()),
+        Some(reason) => reason,
+    };
+    error!(
+        audit = true,
+        security_alert = true,
+        actor,
+        key_id,
+        channel,
+        reason = %reason,
+        "a key out of force was refused a use",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        KEY_ROLE_USE_REFUSED_ACTION,
+        actor,
+        Some(key_id),
+        "denied",
+        Some(channel),
+        None,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Forbidden(format!(
+        "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+    )))
+}
+
+/// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
+pub(crate) async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    match keys_ks
+        .get::<KeyRecord>(crate::keys::store_key(key_id))
+        .await
+    {
+        Ok(Some(record)) if record.status != vta_sdk::keys::KeyStatus::Active => {
+            return Some(format!(
+                "key `{key_id}` has been retired or revoked and is used for nothing"
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Some(format!(
+                "the record of key `{key_id}` cannot be read; the key is not used while it stands"
+            ));
+        }
+    }
+    // A signed entry removing the key is being published: out of force from
+    // before its publication, so no crash leaves it usable (R2.1).
+    match crate::operations::dids::role_keys::retirement_pending(keys_ks, key_id).await {
+        Ok(false) => {}
+        Ok(true) => {
+            return Some(format!(
+                "key `{key_id}` is being retired by a change being published, and is used for \
+                 nothing"
+            ));
+        }
+        Err(_) => {
+            return Some(format!(
+                "whether key `{key_id}` is being retired cannot be read; the key is not used \
+                 while it stands"
+            ));
+        }
+    }
+    match crate::operations::dids::role_keys::schedule(keys_ks, key_id).await {
+        Ok(None) => None,
+        Ok(Some(schedule)) => vta_key_roles::rotate::check_schedule(
+            &schedule,
+            vta_key_roles::key_use::KeyUse::GeneralSigning,
+            chrono::Utc::now().timestamp(),
+        )
+        .err()
+        .map(|refusal| refusal.to_string()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
 async fn refuse_key_use(
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,

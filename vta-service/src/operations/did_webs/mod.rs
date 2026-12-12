@@ -75,6 +75,12 @@ pub struct WebsDeps<'a> {
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a AppConfig,
     pub did_resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    /// The live secrets this VTA signs and decrypts as itself with (DIDComm,
+    /// TSP, reply proofs, audit checkpoints), loaded at boot. A rotation of
+    /// its own role keys takes the retired key out of it, so nothing signs
+    /// with that key until the restart loads the new ones (VTI-KEY-125).
+    /// `None` where there is no running service (setup, offline).
+    pub identity_secrets: Option<&'a affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
 }
 
 impl<'a> WebsDeps<'a> {
@@ -95,6 +101,7 @@ impl<'a> WebsDeps<'a> {
             key_engine: &s.key_engine,
             config,
             did_resolver,
+            identity_secrets: s.secrets_resolver.as_deref(),
         }
     }
 }

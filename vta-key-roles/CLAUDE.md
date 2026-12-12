@@ -65,6 +65,16 @@ The method-neutral, pure part of the key-roles work
   than repairs: level 2 only, a head that does not round-trip through the
   renderer, `update` / `authenticator` (`notApplicableToRole`), an algorithm
   the role does not take (`unsupportedKeyType`, never substituted).
+- **Rotation** (`rotate`): `vta/dids/keys/rotate`'s pure rules. Phase 1
+  publishes successors beside their predecessors (`stage_successors`, over
+  `add_key`); the switch is a `KeySchedule`, never a log entry, fixed at
+  `activatesAt` but never inside the cache horizon (publication plus the longer
+  of `ttl` and 24 h, VTI-KEY-134). `check_schedule` is the second half of the
+  use gate: a `staged` key is used for nothing, nor a `retiring` one
+  (VTI-KEY-122) — a `messaging` key included, because the session that would
+  decrypt with it also encrypts with it. A successor keeps
+  its predecessor's algorithm unless one is named (VTI-KEY-184). Phase 4
+  (auto-retire) is not built: it is step 10's entry.
 - **Update** (`update`): `check_non_key_change` is `vta/dids/update`'s rule
   that a proposed document leaves every key member — `verificationMethod`,
   each relationship, `keyRoles`, `keyAssurance` and their `@context` terms —
