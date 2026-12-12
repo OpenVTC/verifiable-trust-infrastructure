@@ -312,6 +312,25 @@ fn forward_taken(answer: &affinidi_messaging_sdk::transports::SendMessageRespons
     )
 }
 
+/// A frame `to` cannot unpack: an anoncrypted DIDComm message, which a
+/// listener's SDK refuses by policy, reports on its unprocessable channel and
+/// deletes. Returns its id and the packed JWE.
+#[cfg(feature = "transport-harness")]
+async fn unreadable_frame(atm: &affinidi_tdk::messaging::ATM, to: &str) -> (String, String) {
+    let msg = affinidi_tdk::didcomm::Message::build(
+        uuid::Uuid::new_v4().to_string(),
+        "https://example.org/unreadable/1.0".to_string(),
+        serde_json::json!({}),
+    )
+    .to(to.to_string())
+    .finalize();
+    let (jwe, _) = atm
+        .pack_encrypted(&msg, to, None, None)
+        .await
+        .expect("anoncrypt pack");
+    (msg.id, jwe)
+}
+
 /// The stub hosting service's answer to one request document.
 async fn stub_host_answer(
     doc: &serde_json::Value,
@@ -1260,9 +1279,109 @@ impl MockVta {
     /// (`unprocessable_seen: 2` of 3 in CI).
     #[cfg(feature = "transport-harness")]
     pub async fn send_unreadable_frames(&self, to: &str, n: usize) {
+        let (atm, profile) = self.mediator_sender(false).await;
+        for _ in 0..n {
+            let (id, jwe) = unreadable_frame(&atm, to).await;
+            self.forward_from(&atm, &profile, to, &id, &jwe).await;
+        }
+        atm.graceful_shutdown().await;
+    }
+
+    /// Put one frame `to` cannot unpack (as
+    /// [`send_unreadable_frames`](Self::send_unreadable_frames) sends) straight
+    /// into its inbox in the embedded mediator's store, **without** the live
+    /// push the mediator makes when it receives a message — a push the mediator
+    /// could not queue, as far as `to` can tell. Nothing brings it to `to`
+    /// until something asks the mediator to deliver the inbox again.
+    #[cfg(feature = "transport-harness")]
+    pub async fn store_unreadable_frame_unpushed(&self, to: &str) {
+        use sha2::{Digest, Sha256};
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("store_unreadable_frame_unpushed() requires start_with_transports()");
+        let (atm, _profile) = self.mediator_sender(false).await;
+        let (_id, jwe) = unreadable_frame(&atm, to).await;
+        atm.graceful_shutdown().await;
+        let expires_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_secs()
+            + 3_600;
+        t.mediator
+            .store()
+            .store_message(
+                "vta-test-support",
+                &jwe,
+                &hex::encode(Sha256::digest(to.as_bytes())),
+                None,
+                expires_at,
+                100,
+            )
+            .await
+            .expect("store the frame in the mediator's inbox for `to`");
+    }
+
+    /// Send `to` the message a mediator sends when it could not queue a live
+    /// push to `to`'s socket: an unthreaded Message Pickup 3.0 `status`,
+    /// authcrypted **from the mediator's DID**, reporting `message_count`
+    /// messages waiting for `to`.
+    ///
+    /// The embedded mediator sends this only when its socket's send queue is
+    /// full, which a test cannot arrange deterministically, so the test signs
+    /// as the mediator with its keys ([`mediator_secrets`]) and has the
+    /// mediator deliver it live like any message. To `to` it is
+    /// indistinguishable from the mediator's own: the same type, body, sender
+    /// and authentication.
+    ///
+    /// Returns once the mediator has stored it for `to`.
+    ///
+    /// [`mediator_secrets`]: affinidi_messaging_test_mediator::TestMediatorHandle::mediator_secrets
+    #[cfg(feature = "transport-harness")]
+    pub async fn send_mediator_resync_signal(&self, to: &str, message_count: u64) {
+        use affinidi_tdk::didcomm::Message;
+
+        let t = self
+            .transports
+            .as_ref()
+            .expect("send_mediator_resync_signal() requires start_with_transports()");
+        let (atm, profile) = self.mediator_sender(true).await;
+        let status = Message::build(
+            uuid::Uuid::new_v4().to_string(),
+            vti_common::inbox::PICKUP_STATUS_TYPE.to_string(),
+            serde_json::json!({
+                "recipient_did": to,
+                "message_count": message_count,
+                "live_delivery": true,
+            }),
+        )
+        .from(t.mediator_did.clone())
+        .to(to.to_string())
+        .finalize();
+        let (jwe, _) = atm
+            .pack_encrypted(&status, to, Some(&t.mediator_did), None)
+            .await
+            .expect("authcrypt the status as the mediator");
+        self.forward_from(&atm, &profile, to, &status.id, &jwe)
+            .await;
+        atm.graceful_shutdown().await;
+    }
+
+    /// A fresh account on the embedded mediator that sends over REST (no
+    /// websocket: the POST is answered once the mediator has stored the
+    /// message). With `as_mediator`, its resolver also holds the mediator's
+    /// own keys, so it can pack a message from the mediator's DID.
+    #[cfg(feature = "transport-harness")]
+    async fn mediator_sender(
+        &self,
+        as_mediator: bool,
+    ) -> (
+        affinidi_tdk::messaging::ATM,
+        Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+    ) {
         use affinidi_tdk::common::TDKSharedState;
         use affinidi_tdk::common::config::TDKConfig;
-        use affinidi_tdk::didcomm::Message;
         use affinidi_tdk::messaging::ATM;
         use affinidi_tdk::messaging::config::ATMConfig;
         use affinidi_tdk::messaging::profiles::ATMProfile;
@@ -1271,7 +1390,7 @@ impl MockVta {
         let t = self
             .transports
             .as_ref()
-            .expect("send_unreadable_frames() requires start_with_transports()");
+            .expect("sending through the embedded mediator requires start_with_transports()");
         let (did, secrets) = vta_service::operations::did_peer::mint_did_peer_with_services(
             vta_service::operations::did_peer::mediator_did_didcomm_service(
                 &t.mediator_did,
@@ -1291,6 +1410,11 @@ impl MockVta {
         for s in secrets {
             tdk.secrets_resolver().insert(s).await;
         }
+        if as_mediator {
+            tdk.secrets_resolver()
+                .insert_vec(t.mediator.mediator_secrets())
+                .await;
+        }
         let atm = ATM::new(
             ATMConfig::builder().build().expect("ATM config"),
             Arc::new(tdk),
@@ -1300,46 +1424,46 @@ impl MockVta {
         let profile = ATMProfile::new(&atm, None, did, Some(t.mediator_did.clone()))
             .await
             .expect("sender profile");
-        // No websocket: with none, the SDK sends over REST, and the POST is
-        // answered once the mediator has stored the message.
         let profile = atm
             .profile_add(&profile, false)
             .await
             .expect("register the sender profile");
+        (atm, profile)
+    }
 
-        let vta_did = to.to_string();
-        for _ in 0..n {
-            let msg = Message::build(
-                uuid::Uuid::new_v4().to_string(),
-                "https://example.org/unreadable/1.0".to_string(),
-                serde_json::json!({}),
+    /// Forward `jwe` to `to` through the embedded mediator from `profile`, and
+    /// check the mediator stored it.
+    #[cfg(feature = "transport-harness")]
+    async fn forward_from(
+        &self,
+        atm: &affinidi_tdk::messaging::ATM,
+        profile: &Arc<affinidi_tdk::messaging::profiles::ATMProfile>,
+        to: &str,
+        id: &str,
+        jwe: &str,
+    ) {
+        let t = self
+            .transports
+            .as_ref()
+            .expect("sending through the embedded mediator requires start_with_transports()");
+        let answer = atm
+            .forward_and_send_message(
+                profile,
+                false,
+                jwe,
+                Some(id),
+                &t.mediator_did,
+                to,
+                None,
+                None,
+                false,
             )
-            .to(vta_did.clone())
-            .finalize();
-            let (jwe, _) = atm
-                .pack_encrypted(&msg, &vta_did, None, None)
-                .await
-                .expect("anoncrypt pack");
-            let answer = atm
-                .forward_and_send_message(
-                    &profile,
-                    false,
-                    &jwe,
-                    Some(&msg.id),
-                    &t.mediator_did,
-                    &vta_did,
-                    None,
-                    None,
-                    false,
-                )
-                .await
-                .expect("forward_and_send_message");
-            assert!(
-                forward_taken(&answer),
-                "the mediator stored the frame for {vta_did}: {answer:?}"
-            );
-        }
-        atm.graceful_shutdown().await;
+            .await
+            .expect("forward_and_send_message");
+        assert!(
+            forward_taken(&answer),
+            "the mediator stored the frame for {to}: {answer:?}"
+        );
     }
 
     /// A second VTA-shaped identity on the embedded mediator — a `did:peer`

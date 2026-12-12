@@ -44,10 +44,11 @@ use vta_sdk::protocols;
 const TRUST_PING_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping";
 #[cfg(feature = "didcomm")]
 const TRUST_PONG_TYPE: &str = "https://didcomm.org/trust-ping/2.0/ping-response";
-/// The high-frequency message-pickup status heartbeat (was the framework's
-/// `MESSAGE_PICKUP_STATUS_TYPE`, routed to `ignore_handler`). Dispatched as a
-/// silent no-op.
-pub(crate) const MESSAGE_PICKUP_STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+/// The message-pickup status (was the framework's `MESSAGE_PICKUP_STATUS_TYPE`,
+/// routed to `ignore_handler`). Dispatched as a silent no-op: the one status
+/// that means anything here — the mediator's resync signal — is handed to the
+/// inbox watch before dispatch (`service::handle_didcomm`).
+pub(crate) const MESSAGE_PICKUP_STATUS_TYPE: &str = vti_common::inbox::PICKUP_STATUS_TYPE;
 
 /// Shared state injected into all DIDComm handlers via `Extension<Arc<VtaState>>`.
 #[derive(Clone)]
@@ -300,7 +301,8 @@ pub async fn dispatch(
     let t = msg.typ.clone();
     let t = t.as_str();
 
-    // Message-pickup status heartbeat: silent no-op (was `ignore_handler`).
+    // Message-pickup status: silent no-op (was `ignore_handler`). The
+    // mediator's resync signal was already handed to the inbox watch.
     if t == MESSAGE_PICKUP_STATUS_TYPE {
         return None;
     }

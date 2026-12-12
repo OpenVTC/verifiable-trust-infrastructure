@@ -203,6 +203,9 @@ struct Live {
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
     transport: Arc<DidCommTransport>,
+    /// This session's inbox watch, which the dispatcher hands the mediator's
+    /// resync signal.
+    inbox: InboxWatch,
 }
 
 /// Why a session ended.
@@ -383,6 +386,7 @@ async fn connect(session: &IdentitySession, shared: &Shared) -> Result<Live, Str
             atm,
             profile,
             transport: Arc::new(transport),
+            inbox: InboxWatch::new(),
         }),
         Err(e) => {
             atm.graceful_shutdown().await;
@@ -448,7 +452,7 @@ async fn serve(
         live.atm.clone(),
         live.profile.clone(),
         Some(live.transport.connection_state()),
-        InboxWatch::new(),
+        live.inbox.clone(),
         governor.clone(),
     ));
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_INBOUND));
@@ -671,9 +675,25 @@ async fn handle_tsp(
 }
 
 /// A DIDComm frame: only a Trust-Task binding envelope is a request. A
-/// problem report, a ping or a pickup status is not answered.
+/// problem report, a ping or a pickup status is not answered — though the
+/// mediator's resync signal, a pickup status, is handed to the inbox watch.
 async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, sender: &str) {
     let Some((thread, document)) = didcomm_request(&frame.message.payload) else {
+        if let Ok(msg) = serde_json::from_slice::<Message>(&frame.message.payload)
+            && live.inbox.note_mediator_status(
+                &msg.typ,
+                msg.thid.as_deref(),
+                &msg.body,
+                Some(sender),
+                &live.profile,
+            )
+        {
+            debug!(
+                identity = %identity.name(),
+                "the mediator reports messages it could not push; asking for redelivery"
+            );
+            return;
+        }
         debug!(identity = %identity.name(), %sender, "DIDComm message is not a Trust-Task envelope — not answered");
         return;
     };

@@ -24,6 +24,16 @@
 //!   is one the node cannot collect, and asking again every 30 s forever only
 //!   re-pushes it. The interval backs off to [`MAX_REDELIVERY_BACKOFF`] and the
 //!   condition is reported once.
+//! - The mediator's own **resync signal** is acted on at once. When it cannot
+//!   queue a live push to this node's socket, the mediator sends an unsolicited
+//!   Message Pickup 3.0 `status` reporting how much is waiting. The SDK passes
+//!   it to the application, which used to drop it, so the message waited for
+//!   the next check above — 30 to 60 s. A node's inbound dispatcher now hands
+//!   it to [`InboxWatch::note_mediator_status`], which, for a status from the
+//!   configured mediator that reports messages waiting, asks the watch to
+//!   request redelivery straight away (no more often than every
+//!   [`RESYNC_MIN_INTERVAL`]).
+//!   Its content is a hint, never trusted beyond "go and look".
 //! - [`InboxHealth`] carries the messaging SDK's own view of the receive side
 //!   ([`ReceiveLegHealth`]: last data frame, frames held for the application,
 //!   a stalled consumer, its probe, and the frames it could not unpack), so a
@@ -60,7 +70,7 @@ use affinidi_tdk::messaging::protocols::message_pickup::{
     MessagePickupStatusReply, UnprocessableMessage,
 };
 use serde::Serialize;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 
 // ─── inbox watch ─────────────────────────────────────────────────────────
@@ -206,6 +216,20 @@ pub struct InboxWatch {
     /// Bumped on every write to `inner` and on attaching `receive`, so
     /// [`wait_until`](Self::wait_until) wakes on a change rather than polling.
     changes: Arc<watch::Sender<u64>>,
+    /// Redelivery owed on the mediator's resync signal, taken by
+    /// [`run_inbox_watch`].
+    resync: Arc<ResyncRequest>,
+}
+
+/// A redelivery request raised by [`InboxWatch::note_mediator_status`].
+///
+/// A flag plus a wake-up rather than a queue: however many statuses arrive
+/// before the watch acts, they are one request, so a mediator that sends many
+/// costs one redelivery, not one each.
+#[derive(Default)]
+struct ResyncRequest {
+    owed: std::sync::atomic::AtomicBool,
+    wake: Notify,
 }
 
 impl Default for InboxWatch {
@@ -214,6 +238,7 @@ impl Default for InboxWatch {
             inner: Arc::default(),
             receive: Arc::default(),
             changes: Arc::new(watch::Sender::new(0)),
+            resync: Arc::default(),
         }
     }
 }
@@ -287,6 +312,133 @@ impl InboxWatch {
     fn update(&self, f: impl FnOnce(&mut InboxHealth)) {
         f(&mut self.inner.lock().expect("inbox health mutex"));
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Hand an inbound Message Pickup 3.0 `status` to the watch. If it is the
+    /// mediator's resync signal ([`is_resync_signal`]) — unsolicited, proven
+    /// to come from `profile`'s own mediator, reporting messages waiting for
+    /// `profile`'s DID — [`run_inbox_watch`] asks for redelivery now rather
+    /// than at its next check. Returns whether it was.
+    ///
+    /// `authenticated_sender` is the sender the transport proved (authcrypt),
+    /// never the plaintext `from`. Nothing in the status is acted on beyond
+    /// that: redelivery is the same request the periodic check makes, its
+    /// cost is bounded by [`RESYNC_MIN_INTERVAL`], and any number of signals
+    /// before the watch acts are one request.
+    pub fn note_mediator_status(
+        &self,
+        message_type: &str,
+        thid: Option<&str>,
+        body: &serde_json::Value,
+        authenticated_sender: Option<&str>,
+        profile: &ATMProfile,
+    ) -> bool {
+        let Ok((own_did, mediator_did)) = profile.dids() else {
+            return false;
+        };
+        if !is_resync_signal(
+            message_type,
+            thid,
+            body,
+            authenticated_sender,
+            own_did,
+            mediator_did,
+        ) {
+            return false;
+        }
+        self.request_redelivery();
+        true
+    }
+
+    /// Ask [`run_inbox_watch`] to request redelivery of the inbox as soon as
+    /// [`RESYNC_MIN_INTERVAL`] allows. Requests made before it acts coalesce.
+    fn request_redelivery(&self) {
+        self.resync
+            .owed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.resync.wake.notify_one();
+    }
+
+    /// Whether a redelivery is owed, without taking it.
+    fn redelivery_owed(&self) -> bool {
+        self.resync.owed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take the owed redelivery, if any.
+    fn take_redelivery_request(&self) -> bool {
+        self.resync
+            .owed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Wait for [`request_redelivery`](Self::request_redelivery). A request
+    /// made while nobody waits is kept for the next wait.
+    async fn redelivery_requested(&self) {
+        self.resync.wake.notified().await;
+    }
+}
+
+// ─── the mediator's resync signal ────────────────────────────────────────
+
+/// The Message Pickup 3.0 `status` message type.
+pub const PICKUP_STATUS_TYPE: &str = "https://didcomm.org/messagepickup/3.0/status";
+
+/// The least time between two redelivery requests made on the mediator's
+/// resync signal. A redelivery re-pushes the whole stored inbox, and the
+/// mediator sends the signal again whenever a push (redelivery's included)
+/// cannot be queued, so on a congested socket the two could otherwise chase
+/// each other. Matches the mediator's own floor between resync signals.
+pub const RESYNC_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether an inbound DIDComm message is the mediator's **resync signal**: the
+/// unsolicited Message Pickup 3.0 `status` a mediator (0.52 onward) sends when
+/// it could not queue a live push to this socket, reporting how many messages
+/// wait in the inbox.
+///
+/// All of these must hold — anything else is a status this node has no reason
+/// to act on, and is left alone:
+///
+/// - the type is [`PICKUP_STATUS_TYPE`] and it has no `thid`: an answer to a
+///   request of ours (a status request, a live-delivery change) is threaded,
+///   and acting on one would answer our own redelivery request with another;
+/// - the sender the transport **authenticated** is `mediator_did`, the mediator
+///   this profile is registered with (compared without a key fragment). A
+///   status from anyone else, or anonymous, is not the mediator speaking;
+/// - `message_count` is a number above zero;
+/// - `recipient_did`, if present, is `own_did`: a status about another inbox
+///   (a mux member's) says nothing about this one.
+///
+/// Even then it is a hint: the count is not trusted, only taken as "go and
+/// look", and looking is the redelivery the periodic check would ask for.
+pub fn is_resync_signal(
+    message_type: &str,
+    thid: Option<&str>,
+    body: &serde_json::Value,
+    authenticated_sender: Option<&str>,
+    own_did: &str,
+    mediator_did: &str,
+) -> bool {
+    if message_type != PICKUP_STATUS_TYPE || thid.is_some() {
+        return false;
+    }
+    let Some(sender) = authenticated_sender else {
+        return false;
+    };
+    let sender = sender.split('#').next().unwrap_or(sender);
+    if sender != mediator_did {
+        return false;
+    }
+    let waiting = body
+        .get("message_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if waiting == 0 {
+        return false;
+    }
+    match body.get("recipient_did") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(did)) => did == own_did,
+        Some(_) => false,
     }
 }
 
@@ -666,11 +818,11 @@ fn unix_now() -> u64 {
 /// re-enables live delivery, which redelivers the inbox by itself).
 ///
 /// Each check sends a Message Pickup 3.0 status request on the profile's
-/// socket. A backlog live delivery missed is asked for again with
-/// live-delivery-change `true`, which makes the mediator redeliver the stored
-/// inbox down the live stream, so every redelivered message takes the one
-/// inbound path (`DidCommTransport` → `MessagingService` → dispatch → ack) —
-/// no second socket, no delivery request bypassing the delivery layer's ack.
+/// socket. A backlog live delivery missed is asked for again
+/// ([`redeliver_inbox`]), which makes the mediator redeliver the stored inbox
+/// down the live stream, so every redelivered message takes the one inbound
+/// path (`DidCommTransport` → `MessagingService` → dispatch → ack) — no second
+/// socket, no delivery request bypassing the delivery layer's ack.
 ///
 /// Once [`UNANSWERED_ALARM`] requests in a row go unanswered while connected,
 /// the receive leg is not delivering, and `reconnects` says what to do about
@@ -680,6 +832,12 @@ fn unix_now() -> u64 {
 /// reconnect has not helped or the transport would not take the request —
 /// return [`WatchExit::NotDelivering`] so the caller rebuilds the session.
 /// Under [`Escalation::Never`] it never returns.
+///
+/// Between checks it acts on the mediator's resync signal, handed to `health`
+/// by the node's inbound dispatcher ([`InboxWatch::note_mediator_status`]):
+/// a message the mediator could not push live is asked for again at once,
+/// not at the next check, and such requests are at least
+/// [`RESYNC_MIN_INTERVAL`] apart however many signals arrive.
 ///
 /// The SDK's receive-side view ([`ATMProfile::receive_health`]) is attached
 /// to `health` here, so it is reported alongside.
@@ -699,8 +857,16 @@ pub async fn run_inbox_watch(
     tick.tick().await;
     let mut catch_up = CatchUp::default();
     let alias = profile.inner.alias.clone();
+    let mut last_resync: Option<tokio::time::Instant> = None;
     loop {
-        tick.tick().await;
+        let resync = tokio::select! {
+            _ = tick.tick() => false,
+            () = health.redelivery_requested() => true,
+        };
+        if resync {
+            redeliver_on_resync(&atm, &profile, conn.as_ref(), &health, &mut last_resync).await;
+            continue;
+        }
         if conn
             .as_ref()
             .is_some_and(|c| *c.borrow() != ConnState::Connected)
@@ -868,11 +1034,7 @@ pub async fn run_inbox_watch(
                         );
                     }
                 }
-                if let Err(e) = atm
-                    .message_pickup()
-                    .toggle_live_delivery(&profile, true)
-                    .await
-                {
+                if let Err(e) = redeliver_inbox(&atm, &profile).await {
                     warn!(
                         profile = %alias,
                         error = %e,
@@ -882,6 +1044,70 @@ pub async fn run_inbox_watch(
             }
         }
     }
+}
+
+/// Act on the mediator's resync signal: ask for redelivery of the inbox, no
+/// sooner than [`RESYNC_MIN_INTERVAL`] after the last time this did.
+///
+/// Signals arriving while it waits out the interval, or while the request is
+/// on its way, are folded into this one: the flag is taken only once the wait
+/// is over, just before the request goes. A socket that is not connected is
+/// left alone — its reconnect re-registers for live delivery, which redelivers
+/// the inbox by itself.
+async fn redeliver_on_resync(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    conn: Option<&watch::Receiver<ConnState>>,
+    health: &InboxWatch,
+    last: &mut Option<tokio::time::Instant>,
+) {
+    // A wake-up left over from signals already folded into the last request.
+    if !health.redelivery_owed() {
+        return;
+    }
+    if let Some(due) = last.map(|at| at + RESYNC_MIN_INTERVAL) {
+        tokio::time::sleep_until(due).await;
+    }
+    if !health.take_redelivery_request() {
+        return;
+    }
+    if conn.is_some_and(|c| *c.borrow() != ConnState::Connected) {
+        return;
+    }
+    *last = Some(tokio::time::Instant::now());
+    debug!(
+        profile = %profile.inner.alias,
+        "the mediator reports messages it could not push live; asking for redelivery"
+    );
+    if let Err(e) = redeliver_inbox(atm, profile).await {
+        warn!(
+            profile = %profile.inner.alias,
+            error = %e,
+            "could not ask the mediator to redeliver on its resync signal; the next check will"
+        );
+    }
+}
+
+/// Ask the mediator to push `profile`'s stored inbox down the live stream
+/// again: live delivery off, then on.
+///
+/// Turning it on is what redelivers, and only when it was off: a mediator
+/// (0.52 onward) ignores a live-delivery change to `true` on a socket already
+/// live — "a client repeating it must not be able to re-dump its inbox each
+/// time" — so `true` alone, which is what this watch sent until now, asked for
+/// nothing. Both changes go down the one socket in order; a message that
+/// arrives between them is stored rather than pushed, and the redelivery that
+/// follows includes it. Redelivery is at-least-once: a message already
+/// received is seen again and deleted as usual.
+///
+/// If the second change cannot be sent, live delivery stays off until the
+/// next check asks again or the socket reconnects (which turns it on), so
+/// that failure is the caller's to report.
+async fn redeliver_inbox(atm: &ATM, profile: &Arc<ATMProfile>) -> Result<(), ATMError> {
+    let pickup = atm.message_pickup();
+    pickup.toggle_live_delivery(profile, false).await?;
+    pickup.toggle_live_delivery(profile, true).await?;
+    Ok(())
 }
 
 // ─── unprocessable frames ────────────────────────────────────────────────
@@ -1504,5 +1730,100 @@ mod tests {
         assert!(peers.record_refusal("did:key:a", t + UNCOLLECTED_WINDOW + Duration::from_secs(1)));
         assert!(peers.record_accepted("did:key:a"));
         assert!(!peers.is_marked("did:key:a", t + UNCOLLECTED_WINDOW + Duration::from_secs(2)));
+    }
+
+    // ─── the mediator's resync signal ────────────────────────────────────
+
+    const MEDIATOR: &str = "did:peer:2.mediator";
+    const ME: &str = "did:peer:2.me";
+
+    fn resync(thid: Option<&str>, body: serde_json::Value, sender: Option<&str>) -> bool {
+        is_resync_signal(PICKUP_STATUS_TYPE, thid, &body, sender, ME, MEDIATOR)
+    }
+
+    #[test]
+    fn the_mediators_unsolicited_status_with_messages_waiting_is_a_resync() {
+        // Exactly what mediator 0.60 sends after a dropped live push.
+        let body = serde_json::json!({
+            "recipient_did": ME, "message_count": 1, "live_delivery": true
+        });
+        assert!(resync(None, body.clone(), Some(MEDIATOR)));
+        assert!(
+            resync(None, body, Some(&format!("{MEDIATOR}#key-2"))),
+            "the sender is compared as a DID, without the key that authcrypted"
+        );
+        assert!(
+            resync(
+                None,
+                serde_json::json!({"message_count": 3}),
+                Some(MEDIATOR)
+            ),
+            "a status that names no inbox is about the socket's own"
+        );
+    }
+
+    #[test]
+    fn a_status_is_a_resync_only_from_the_configured_mediator() {
+        let body = serde_json::json!({"recipient_did": ME, "message_count": 1});
+        assert!(!resync(None, body.clone(), None), "anonymous");
+        assert!(
+            !resync(None, body.clone(), Some("did:peer:2.someone")),
+            "a peer"
+        );
+        assert!(
+            !resync(None, body, Some("did:peer:2.mediatorx")),
+            "a DID the mediator's is a prefix of"
+        );
+    }
+
+    #[test]
+    fn a_threaded_or_empty_or_foreign_status_is_not_a_resync() {
+        let waiting = serde_json::json!({"recipient_did": ME, "message_count": 1});
+        assert!(
+            !resync(Some("our-request"), waiting, Some(MEDIATOR)),
+            "an answer to a request of ours, a live-delivery change included"
+        );
+        for body in [
+            serde_json::json!({"recipient_did": ME, "message_count": 0}),
+            serde_json::json!({"recipient_did": ME}),
+            serde_json::json!({"recipient_did": ME, "message_count": "5"}),
+            serde_json::json!({"recipient_did": ME, "message_count": -1}),
+            serde_json::json!({"recipient_did": "did:peer:2.member", "message_count": 1}),
+            serde_json::json!({"recipient_did": 7, "message_count": 1}),
+            serde_json::json!([1]),
+        ] {
+            assert!(!resync(None, body.clone(), Some(MEDIATOR)), "{body}");
+        }
+        assert!(!is_resync_signal(
+            "https://didcomm.org/messagepickup/3.0/status-request",
+            None,
+            &serde_json::json!({"message_count": 1}),
+            Some(MEDIATOR),
+            ME,
+            MEDIATOR,
+        ));
+    }
+
+    #[tokio::test]
+    async fn resync_requests_coalesce_into_one() {
+        let watch = InboxWatch::new();
+        assert!(!watch.take_redelivery_request(), "nothing owed at first");
+        for _ in 0..50 {
+            watch.request_redelivery();
+        }
+        // Raised before anyone waited: the wake-up is kept, not lost.
+        tokio::time::timeout(Duration::from_secs(5), watch.redelivery_requested())
+            .await
+            .expect("a request made before the wait wakes it");
+        assert!(watch.take_redelivery_request(), "fifty requests are one");
+        assert!(!watch.take_redelivery_request());
+        assert!(!watch.redelivery_owed());
+    }
+
+    #[test]
+    fn a_clone_shares_the_resync_request() {
+        let watch = InboxWatch::new();
+        watch.clone().request_redelivery();
+        assert!(watch.take_redelivery_request());
     }
 }
