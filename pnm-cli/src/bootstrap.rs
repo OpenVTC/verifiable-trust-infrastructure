@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use vta_sdk::sealed_transfer::SealedPayloadV1;
 use vta_sdk::tee_bootstrap::{FirstBootAck, FirstBootClaim, FirstBootClaimInfo};
 
+use zeroize::Zeroizing;
+
 use crate::auth;
 use crate::config;
 
@@ -912,7 +914,8 @@ pub async fn run_connect(
                     "The claim on {target_vta_did} was already accepted by an earlier run; \
                      resuming the hand-over."
                 );
-                return finish_connect(&slug, &claim, &target_vta_did, &base_url).await;
+                return finish_connect(&slug, &claim, &target_vta_did, &base_url, Resume::Yes)
+                    .await;
             }
             eprintln!(
                 "This VTA's first-boot claim is already used. If its claim DID is no longer \
@@ -1006,7 +1009,7 @@ pub async fn run_connect(
     }
     crate::config::save_config(pnm_config)?;
 
-    finish_connect(&slug, &claim, &target_vta_did, &base_url).await
+    finish_connect(&slug, &claim, &target_vta_did, &base_url, Resume::No).await
 }
 
 /// The hand-over and the summary — shared by a fresh connect and a resumed one.
@@ -1015,8 +1018,9 @@ async fn finish_connect(
     claim: &crate::bootstrap_claim::ClaimKey,
     vta_did: &str,
     base_url: &str,
+    resume: Resume,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let admin_did = hand_over_claim(slug, claim, vta_did, base_url).await?;
+    let admin_did = hand_over_claim(slug, claim, vta_did, base_url, resume).await?;
     println!();
     println!("Bootstrap complete.");
     println!("  VTA slug:   {slug}");
@@ -1033,47 +1037,138 @@ fn pending_hand_over(pnm_config: &crate::config::PnmConfig, slug: &str, vta_did:
     pnm_config.vtas.get(slug).and_then(|v| v.vta_did.as_deref()) == Some(vta_did)
 }
 
+/// Whether [`hand_over_claim`] continues an interrupted run (the VTA answered
+/// 410 and this machine recorded an attested acknowledgement) or follows an
+/// acknowledgement received just now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Yes,
+    No,
+}
+
+/// Where the long-term key is staged until the hand-over is verified: bound to
+/// the claim it is the successor for, not to the slug, so that a key this
+/// machine holds for some other reason can never be taken for it (VTI-CLT-036).
+fn handover_keyring_key(claim_did: &str) -> String {
+    format!("bootstrap-handover:{claim_did}")
+}
+
+/// The long-term key staged by an earlier, interrupted run of this hand-over,
+/// if it may be reused.
+///
+/// Only on a resume: an acknowledgement received just now means the carve-out
+/// was free, so no earlier run of this claim can have committed, and a key
+/// found in place is not this hand-over's (#3248: a key found in place was a
+/// revoked one, and the VTA re-enrolled it). On a resume the key staged under
+/// the claim is the one; a session left under the slug by an older pnm is
+/// considered only when it is for this VTA and is not the claim key itself,
+/// and — like every reuse — is accepted only once the VTA shows the entry it
+/// holds was written by this claim's hand-off ([`check_handed_over`]).
+fn reusable_successor(
+    resume: Resume,
+    bound: Option<vta_sdk::session::SessionInfo>,
+    legacy: Option<vta_sdk::session::SessionInfo>,
+    claim_did: &str,
+    vta_did: &str,
+) -> Option<vta_sdk::session::SessionInfo> {
+    if resume == Resume::No {
+        return None;
+    }
+    let for_this = |s: &vta_sdk::session::SessionInfo| {
+        s.vta_did.as_deref() == Some(vta_did) && s.client_did != claim_did
+    };
+    bound.filter(for_this).or_else(|| legacy.filter(for_this))
+}
+
+/// The evidence a hand-over completed: the VTA's entry for the long-term DID
+/// exists, is an administrator's, and was written by this claim's hand-off.
+/// Authenticating as the long-term DID alone proves only that *some* entry
+/// exists for it — one left by an earlier enrolment would pass, and the claim
+/// key would be destroyed with the bootstrap entry never handed over.
+fn check_handed_over(
+    entry: &vta_sdk::client::AclEntryResponse,
+    claim_did: &str,
+    admin_did: &str,
+) -> Result<(), String> {
+    if entry.did != admin_did {
+        return Err(format!(
+            "the VTA answered for {} when asked for {admin_did}",
+            entry.did
+        ));
+    }
+    if entry.created_by != claim_did {
+        return Err(format!(
+            "the VTA's entry for {admin_did} was written by {}, not by this claim's hand-off \
+             ({claim_did}): it is not the entry this command hands over",
+            if entry.created_by.is_empty() {
+                "an unnamed writer"
+            } else {
+                entry.created_by.as_str()
+            }
+        ));
+    }
+    if entry.role != "admin" {
+        return Err(format!(
+            "the VTA's entry for {admin_did} has role {}, not admin",
+            entry.role
+        ));
+    }
+    Ok(())
+}
+
 /// Hand the claim DID's bootstrap entry over to a long-term did:key minted
 /// here, then destroy the claim key. Returns the long-term DID.
 ///
-/// Ordering (VTI-CLT-033 – VTI-CLT-035):
+/// Ordering (VTI-CLT-033 – VTI-CLT-036):
 ///
-/// 1. **Mint and persist** the long-term key as this slug's session *before*
-///    anything is committed. If a previous run already staged one for this
-///    VTA, reuse it — it may be the DID a lost-response commit already
-///    enrolled. Persisting first closes the window VTI-CLT-033 is about: at
-///    the commit the replacement key is already durable.
+/// 1. **Mint and persist** the long-term key *before* anything is committed,
+///    staged under the claim it succeeds ([`handover_keyring_key`]). Only a
+///    resumed run reuses a staged key ([`reusable_successor`]) — it may be the
+///    DID a lost-response commit already enrolled. Persisting first closes the
+///    window VTI-CLT-033 is about: at the commit the replacement key is
+///    already durable.
 /// 2. **Commit**: authenticated as the claim DID, `acl/grant` with the
 ///    hand-off rollover (VTI-ACL-054 – VTI-ACL-057). Not `acl/swap-key`: a
 ///    rotation preserves expiry exactly (VTI-CLT-029), so rotating off the
 ///    expiring bootstrap entry would leave the VTA's only administrator
 ///    expiring with it. The rollover writes the successor bounded by the
 ///    first-boot authority instead — a permanent unrestricted admin.
-/// 3. **Confirm** by authenticating as the long-term DID. This, not the
-///    grant's answer, is the evidence: a retried grant after a lost response
-///    is refused (the claim DID no longer has an entry) although the commit
-///    happened.
-/// 4. **Destroy** the claim key (VTI-CLT-034).
+/// 3. **Confirm** by authenticating as the long-term DID and reading its
+///    entry back: it must be an admin entry written by the claim DID
+///    ([`check_handed_over`]). This, not the grant's answer, is the evidence:
+///    a retried grant after a lost response is refused (the claim DID no
+///    longer has an entry) although the commit happened.
+/// 4. **Install** the long-term key as this slug's session, and **destroy**
+///    the claim key (VTI-CLT-034).
 async fn hand_over_claim(
     slug: &str,
     claim: &crate::bootstrap_claim::ClaimKey,
     vta_did: &str,
     base_url: &str,
+    resume: Resume,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let keyring_key = crate::config::vta_keyring_key(slug);
+    let staging_key = handover_keyring_key(&claim.did);
 
     // 1. Stage the long-term key.
-    let staged = auth::loaded_session(&keyring_key)
-        .filter(|s| s.vta_did.as_deref() == Some(vta_did) && s.client_did != claim.did);
-    let admin_did = match staged {
-        Some(s) => s.client_did,
+    let staged = reusable_successor(
+        resume,
+        auth::loaded_session(&staging_key),
+        auth::loaded_session(&keyring_key),
+        &claim.did,
+        vta_did,
+    );
+    let (admin_did, admin_key) = match staged {
+        Some(s) => (s.client_did, Zeroizing::new(s.private_key_multibase)),
         None => {
             let (did, private_key_multibase) =
                 vta_cli_common::local_keygen::generate_unbound_admin_did_key();
-            auth::store_session(&keyring_key, &did, &private_key_multibase, vta_did)?;
-            did
+            (did, Zeroizing::new(private_key_multibase))
         }
     };
+    // Re-stored even when reused, so a key found under the slug by an older
+    // pnm is from now on bound to this claim.
+    auth::store_session(&staging_key, &admin_did, &admin_key, vta_did)?;
 
     // 2. Commit, as the claim DID.
     let committed = async {
@@ -1109,25 +1204,33 @@ async fn hand_over_claim(
     }
     .await;
 
-    // 3. Confirm as the long-term DID, whatever the commit reported.
-    match auth::ensure_authenticated(base_url, &keyring_key).await {
-        Ok(_) => {}
-        Err(confirm) => {
-            let cause = match committed {
-                Err(e) => e.to_string(),
-                Ok(()) => confirm.to_string(),
-            };
-            return Err(format!(
-                "the VTA enrolled the claim DID, but handing its entry over to the long-term \
-                 DID {admin_did} did not complete: {cause}\n\n\
-                 The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
-                 the bootstrap entry expires to resume the hand-over."
-            )
-            .into());
-        }
+    // 3. Confirm as the long-term DID, whatever the commit reported, and read
+    //    back the entry the hand-off wrote.
+    let confirmed = async {
+        let client = auth::authenticated_client(base_url, &staging_key).await?;
+        let entry = client.get_acl(&admin_did).await?;
+        check_handed_over(&entry, &claim.did, &admin_did)?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Err(confirm) = confirmed {
+        let cause = match committed {
+            Err(e) => e.to_string(),
+            Ok(()) => confirm.to_string(),
+        };
+        return Err(format!(
+            "the VTA enrolled the claim DID, but handing its entry over to the long-term \
+             DID {admin_did} did not complete: {cause}\n\n\
+             The claim key is kept. Re-run the same `pnm bootstrap connect` command before \
+             the bootstrap entry expires to resume the hand-over."
+        )
+        .into());
     }
 
-    // 4. The claim DID has no standing left; its key goes (VTI-CLT-034).
+    // 4. The long-term key becomes this slug's session; the claim DID has no
+    //    standing left, and its key goes (VTI-CLT-034).
+    auth::store_session(&keyring_key, &admin_did, &admin_key, vta_did)?;
+    auth::store().logout(&staging_key);
     crate::bootstrap_claim::discard_after_claim(claim);
     Ok(admin_did)
 }
@@ -1487,6 +1590,108 @@ mod tests {
             .to_string();
         assert!(error.contains(did));
         assert!(error.contains("--vta-url"));
+    }
+
+    // ── the hand-over's successor key (VTI-CLT-036, #3248 class) ────────
+
+    const ADMIN_DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+
+    fn session(client_did: &str, vta_did: &str) -> vta_sdk::session::SessionInfo {
+        vta_sdk::session::SessionInfo {
+            client_did: client_did.into(),
+            vta_did: Some(vta_did.into()),
+            private_key_multibase: "z-not-a-real-key".into(),
+        }
+    }
+
+    /// A fresh acknowledgement means no earlier run of this claim committed:
+    /// whatever key sits under the slug or the claim is not this hand-over's,
+    /// and a new one is minted.
+    #[test]
+    fn a_fresh_hand_over_never_reuses_a_key_found_in_place() {
+        use super::{Resume, reusable_successor};
+        assert!(
+            reusable_successor(
+                Resume::No,
+                Some(session(ADMIN_DID, VTA_DID)),
+                Some(session(ADMIN_DID, VTA_DID)),
+                CLAIM_DID,
+                VTA_DID,
+            )
+            .is_none()
+        );
+    }
+
+    /// A resume reuses the key staged for this claim first, an older pnm's
+    /// slug session only for this VTA, and never the claim key itself.
+    #[test]
+    fn a_resumed_hand_over_reuses_only_a_key_staged_for_this_vta() {
+        use super::{Resume, reusable_successor};
+        let other = "did:key:z6MkOther";
+        let pick = |bound, legacy| {
+            reusable_successor(Resume::Yes, bound, legacy, CLAIM_DID, VTA_DID).map(|s| s.client_did)
+        };
+        assert_eq!(
+            pick(
+                Some(session(ADMIN_DID, VTA_DID)),
+                Some(session(other, VTA_DID))
+            )
+            .as_deref(),
+            Some(ADMIN_DID)
+        );
+        assert_eq!(
+            pick(None, Some(session(other, VTA_DID))).as_deref(),
+            Some(other)
+        );
+        assert_eq!(
+            pick(None, Some(session(other, "did:webvh:x:elsewhere"))),
+            None
+        );
+        assert_eq!(pick(Some(session(CLAIM_DID, VTA_DID)), None), None);
+        assert_eq!(pick(None, None), None);
+    }
+
+    fn entry(subject: &str, role: &str, created_by: &str) -> vta_sdk::client::AclEntryResponse {
+        serde_json::from_value(serde_json::json!({
+            "subject": subject,
+            "role": role,
+            "scopes": [],
+            "createdAt": "2026-12-12T00:00:00Z",
+            "createdBy": created_by,
+        }))
+        .expect("an AclEntry")
+    }
+
+    /// The hand-over is complete only when the long-term DID's entry is an
+    /// admin entry the claim's hand-off wrote. An entry some earlier
+    /// enrolment left for the same key authenticates just as well, and would
+    /// otherwise be reported as success with the claim key destroyed.
+    #[test]
+    fn a_hand_over_is_confirmed_only_by_the_entry_this_claim_wrote() {
+        use super::check_handed_over;
+        assert!(
+            check_handed_over(&entry(ADMIN_DID, "admin", CLAIM_DID), CLAIM_DID, ADMIN_DID).is_ok()
+        );
+        let foreign = check_handed_over(
+            &entry(ADMIN_DID, "admin", "did:key:z6MkSomeOtherAdmin"),
+            CLAIM_DID,
+            ADMIN_DID,
+        )
+        .unwrap_err();
+        assert!(foreign.contains("not by this claim"), "{foreign}");
+        assert!(check_handed_over(&entry(ADMIN_DID, "admin", ""), CLAIM_DID, ADMIN_DID).is_err());
+        assert!(
+            check_handed_over(&entry(ADMIN_DID, "reader", CLAIM_DID), CLAIM_DID, ADMIN_DID)
+                .is_err()
+        );
+        assert!(
+            check_handed_over(
+                &entry("did:key:z6MkElse", "admin", CLAIM_DID),
+                CLAIM_DID,
+                ADMIN_DID
+            )
+            .is_err()
+        );
     }
 
     #[test]
