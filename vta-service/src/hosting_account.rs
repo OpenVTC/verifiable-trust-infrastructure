@@ -2,7 +2,7 @@
 //! (`did-management/account/*`).
 //!
 //! A VTA that registered its own DID with a third-party host as a stranger
-//! (setup's `[vta_did.hosting]`, `account/register/0.1`) holds that DID under
+//! (setup's `[vta_did.hosting]`, `account/register`) holds that DID under
 //! the domain's self-registration terms. Among them is an inactivity
 //! lifecycle: an account that shows no activity is disabled — its DIDs answer
 //! 404 — and, after a grace period, purged. This module keeps the account

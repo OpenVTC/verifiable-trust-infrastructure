@@ -52,7 +52,7 @@ pub struct RegisterDidWithServerParams {
     /// register call at a specific one. Defaults to the host's
     /// caller-default → system-default chain when omitted.
     pub domain: Option<String>,
-    /// Register as a stranger to the host (`account/register/0.1`) instead of
+    /// Register as a stranger to the host (`account/register/0.2`, or 0.1 at an older host) instead of
     /// as a DID owner it already knows (`did/register/0.1`): the invite that
     /// admits this VTA. Requires `domain`, and refuses `force` — a stranger
     /// has no standing to take anyone's slot. On success this VTA is an owner
