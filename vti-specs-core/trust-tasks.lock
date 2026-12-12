@@ -1398,7 +1398,13 @@ digest = "sha256:a4feb50eecfa5d1f934f8a0683d229bf56b053ca910e9527034a926f8883a7e
 slug = "persona/binding/get"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/persona/binding/get/1.0"
-digest = "sha256:893a8187400e05418af0b5e82b87508206abe6429b9544a2f13aafa2a97bf195"
+digest = "sha256:32f65fd42e557b12acfd43395507687713e993e27b8068d4726785394871e1c3"
+
+[[task]]
+slug = "persona/binding/get"
+version = "1.1"
+type_uri = "https://trusttasks.org/spec/persona/binding/get/1.1"
+digest = "sha256:a03f875d3a7e63ce79272a460169007dca8e8775c6ee2f9211f845f4839db388"
 
 [[task]]
 slug = "persona/binding/list"
@@ -1410,7 +1416,13 @@ digest = "sha256:cd6696310d2a6684a0dbfad929d0be49dde43564787b5b31a1180f99971989f
 slug = "persona/binding/set"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/persona/binding/set/1.0"
-digest = "sha256:8d1229105b1b60b31793d35f4def96b6cd5af448ebe1896a054203dbf9874f9f"
+digest = "sha256:882e60236068e4e9005558f4cda0602df937bc4362b6deff4d7965af8b91dd80"
+
+[[task]]
+slug = "persona/binding/set"
+version = "1.1"
+type_uri = "https://trusttasks.org/spec/persona/binding/set/1.1"
+digest = "sha256:2bfb00213227539ab8f26079e5b5e998082dae8c62a690478f089005ded5bc9c"
 
 [[task]]
 slug = "persona/claim-types/list"
@@ -1464,7 +1476,13 @@ digest = "sha256:50ccf7c2910f4b50f26a8cd5afb7c2ad8483ea97cde7a199ad809c669f257c2
 slug = "persona/contact/put"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/persona/contact/put/1.2"
-digest = "sha256:47a74473d6fff87c1bf9e961b0852fd7305588c0cc8dc2034338dca315acb10a"
+digest = "sha256:27c84ab98ffeb54cb9905f2324b099c55c3322654acb16cc59285974a744f356"
+
+[[task]]
+slug = "persona/contact/put"
+version = "1.3"
+type_uri = "https://trusttasks.org/spec/persona/contact/put/1.3"
+digest = "sha256:468a1e21433dbbaa1f699682d272d1794ad669ba4df08afa615ac79af47c23de"
 
 [[task]]
 slug = "persona/correlation/analyze"
@@ -1476,7 +1494,13 @@ digest = "sha256:e70ea4a32fa195f518c062f66a745a2f03a4cb05d62f05ae8d07f6c063f28ef
 slug = "persona/disclosure/history"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/persona/disclosure/history/1.0"
-digest = "sha256:3579a4995e5d333eab808b82b39d20cc8522ff691898b03d65e5d793a5137719"
+digest = "sha256:651e76589c45886bd01f2f2a337c5e5612d6173d5029c4c08b2c97ebca22c3d3"
+
+[[task]]
+slug = "persona/disclosure/history"
+version = "1.1"
+type_uri = "https://trusttasks.org/spec/persona/disclosure/history/1.1"
+digest = "sha256:9dca3ec74c9ead1515790fb2e80e0ce2aa43b69ccbdedfab060495a0776eb962"
 
 [[task]]
 slug = "persona/disclosure/present"
@@ -1488,13 +1512,25 @@ digest = "sha256:9deb22225b8693cad1a09a0430585348e69711e22c64d9ad72d5bd606696a8d
 slug = "persona/disclosure/preview"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/persona/disclosure/preview/1.0"
-digest = "sha256:f73b2df04f24e8b2c73ab295d6745c59b876afc5be93cffb48d04037f84e245c"
+digest = "sha256:5ec72eedc727b6b5498ad8c8523949f10d7b037389deb1214d99f4ed9938f919"
+
+[[task]]
+slug = "persona/disclosure/preview"
+version = "1.1"
+type_uri = "https://trusttasks.org/spec/persona/disclosure/preview/1.1"
+digest = "sha256:2ad7303ceb9381ddbd855804420c5612a9c3f6c213729bc92785f61a35e49275"
 
 [[task]]
 slug = "persona/local/binding/set"
 version = "1.0"
 type_uri = "https://trusttasks.org/spec/persona/local/binding/set/1.0"
-digest = "sha256:1d2684b83a2b1825e230394f8a09da96ad7295abf1786f5eaa4b1bcc23e86250"
+digest = "sha256:5da458c58f14245bbd5d96b9dcd6fd092e27b569e7db77ccec4ee3def5d5ecc9"
+
+[[task]]
+slug = "persona/local/binding/set"
+version = "1.1"
+type_uri = "https://trusttasks.org/spec/persona/local/binding/set/1.1"
+digest = "sha256:48e03504be972b0e3967e48fa2adbe976bd53b8a41726996c44f7558d7a7b7a7"
 
 [[task]]
 slug = "persona/local/profile/delete"
@@ -1524,7 +1560,13 @@ digest = "sha256:1a9b3f12ef61d0d77d4bd0eba92733c7bd511e253a76b4cd93ce23433a88423
 slug = "persona/profile/compose"
 version = "1.1"
 type_uri = "https://trusttasks.org/spec/persona/profile/compose/1.1"
-digest = "sha256:f423876290a5884cd825ed9b2434bc1b94a1f8f077b26a975ebcd278e399ce1d"
+digest = "sha256:36525e7f01e6d0c606a7b4e690176a290f0a4e2e229fa565a64951bb8327cc90"
+
+[[task]]
+slug = "persona/profile/compose"
+version = "1.2"
+type_uri = "https://trusttasks.org/spec/persona/profile/compose/1.2"
+digest = "sha256:50f023b31c282fffff487fc43d3d08ac54a36676289e9b7afdc077d30fb2faef"
 
 [[task]]
 slug = "persona/profile/delete"

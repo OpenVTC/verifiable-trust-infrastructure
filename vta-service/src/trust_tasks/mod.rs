@@ -3991,6 +3991,10 @@ dispatch_table! {
     // Values arrive in new claims; the response is identifiers and counts.
     vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_1 => persona::handle_profile_compose
         [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_COMPOSE_1_2 => persona::handle_profile_compose
+        [ Mutating None false ],
     // Clears every binding to a face and marks it retired; reversible, and
     // nothing is removed. Identifiers only.
     vta_sdk::trust_tasks::TASK_PERSONA_PROFILE_RETIRE_1_0 => persona::handle_profile_retire
@@ -4026,15 +4030,27 @@ dispatch_table! {
     // projection into a context — a push across the trust boundary.
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_SET_1_0 => persona::handle_binding_set
         [ Mutating Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_BINDING_SET_1_1 => persona::handle_binding_set
+        [ Mutating Metadata false ],
     // Context-callable and deliberately thin: whether bound, the label, a
     // claim count. Never contents.
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_GET_1_0 => persona::handle_binding_get
+        [ None Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_BINDING_GET_1_1 => persona::handle_binding_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_PERSONA_BINDING_LIST_1_0 => persona::handle_binding_list
         [ None Metadata false ],
     // Contacts are a third party's disclosed data held for the holder.
     // With the holder's own annotations, and their lists. Never sent anywhere.
     vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_PUT_1_2 => persona::handle_contact_put
+        [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_PUT_1_3 => persona::handle_contact_put
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_PERSONA_CONTACT_GET_1_1 => persona::handle_contact_get
         [ None Metadata false ],
@@ -4054,11 +4070,19 @@ dispatch_table! {
     // caller must not have.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_0 => persona::handle_disclosure_history
         [ None Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_HISTORY_1_1 => persona::handle_disclosure_history
+        [ None Metadata false ],
     // Two calls that cannot be collapsed: present consumes a single-use token
     // only preview can mint. preview is Mutating despite looking like a read,
     // because that token is durable state — and it is what makes the summary
     // unskippable.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_0 => persona::handle_disclosure_preview
+        [ Mutating Metadata false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PREVIEW_1_1 => persona::handle_disclosure_preview
         [ Mutating Metadata false ],
     // The only task in the family that releases personal data to a third party.
     vta_sdk::trust_tasks::TASK_PERSONA_DISCLOSURE_PRESENT_1_0 => persona::handle_disclosure_present
@@ -4082,6 +4106,10 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0 => persona::handle_local_profile_delete
         [ Destructive None false ],
     vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_0 => persona::handle_local_binding_set
+        [ Mutating None false ],
+    // The same task, a DID member admitting 4,096 characters (an ML-DSA
+    // `did:key`); extends its predecessor, so the same handler and class.
+    vta_sdk::trust_tasks::TASK_PERSONA_LOCAL_BINDING_SET_1_1 => persona::handle_local_binding_set
         [ Mutating None false ],
     // ─── Config slice ────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_CONFIG_SHOW_0_1 => config::handle_get

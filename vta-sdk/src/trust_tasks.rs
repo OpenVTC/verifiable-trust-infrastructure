@@ -1663,6 +1663,12 @@ pub const TASK_PERSONA_ATTRIBUTE_PROMOTE_1_1: &str =
 pub const TASK_PERSONA_PROFILE_COMPOSE_1_1: &str =
     "https://trusttasks.org/spec/persona/profile/compose/1.1";
 
+/// `spec/persona/profile/compose/1.2` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_PROFILE_COMPOSE_1_2: &str =
+    "https://trusttasks.org/spec/persona/profile/compose/1.2";
+
 /// `spec/persona/profile/retire/1.0`
 pub const TASK_PERSONA_PROFILE_RETIRE_1_0: &str =
     "https://trusttasks.org/spec/persona/profile/retire/1.0";
@@ -1710,9 +1716,21 @@ pub const TASK_PERSONA_WORLD_DELETE_1_0: &str =
 pub const TASK_PERSONA_BINDING_SET_1_0: &str =
     "https://trusttasks.org/spec/persona/binding/set/1.0";
 
+/// `spec/persona/binding/set/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_BINDING_SET_1_1: &str =
+    "https://trusttasks.org/spec/persona/binding/set/1.1";
+
 /// `spec/persona/binding/get/1.0`
 pub const TASK_PERSONA_BINDING_GET_1_0: &str =
     "https://trusttasks.org/spec/persona/binding/get/1.0";
+
+/// `spec/persona/binding/get/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_BINDING_GET_1_1: &str =
+    "https://trusttasks.org/spec/persona/binding/get/1.1";
 
 /// `spec/persona/binding/list/1.0`
 pub const TASK_PERSONA_BINDING_LIST_1_0: &str =
@@ -1725,6 +1743,12 @@ pub const TASK_PERSONA_CONTACT_DELETE_1_0: &str =
 /// `spec/persona/contact/put/1.2`
 pub const TASK_PERSONA_CONTACT_PUT_1_2: &str =
     "https://trusttasks.org/spec/persona/contact/put/1.2";
+
+/// `spec/persona/contact/put/1.3` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_CONTACT_PUT_1_3: &str =
+    "https://trusttasks.org/spec/persona/contact/put/1.3";
 
 /// `spec/persona/contact/get/1.1`
 pub const TASK_PERSONA_CONTACT_GET_1_1: &str =
@@ -1754,6 +1778,12 @@ pub const TASK_PERSONA_CONTACT_LISTS_DELETE_1_0: &str =
 pub const TASK_PERSONA_DISCLOSURE_PREVIEW_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/preview/1.0";
 
+/// `spec/persona/disclosure/preview/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_DISCLOSURE_PREVIEW_1_1: &str =
+    "https://trusttasks.org/spec/persona/disclosure/preview/1.1";
+
 /// `spec/persona/disclosure/present/1.0`
 pub const TASK_PERSONA_DISCLOSURE_PRESENT_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/present/1.0";
@@ -1761,6 +1791,12 @@ pub const TASK_PERSONA_DISCLOSURE_PRESENT_1_0: &str =
 /// `spec/persona/disclosure/history/1.0`
 pub const TASK_PERSONA_DISCLOSURE_HISTORY_1_0: &str =
     "https://trusttasks.org/spec/persona/disclosure/history/1.0";
+
+/// `spec/persona/disclosure/history/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_DISCLOSURE_HISTORY_1_1: &str =
+    "https://trusttasks.org/spec/persona/disclosure/history/1.1";
 
 /// `spec/persona/correlation/analyze/1.2` — where the holder's identities
 /// link. Each finding names its plain-language cause `reason` (1.1's `why`).
@@ -1794,6 +1830,12 @@ pub const TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0: &str =
 /// `spec/persona/local/binding/set/1.0`
 pub const TASK_PERSONA_LOCAL_BINDING_SET_1_0: &str =
     "https://trusttasks.org/spec/persona/local/binding/set/1.0";
+
+/// `spec/persona/local/binding/set/1.1` — extends its predecessor: a DID member admits
+/// 4,096 characters, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1552).
+pub const TASK_PERSONA_LOCAL_BINDING_SET_1_1: &str =
+    "https://trusttasks.org/spec/persona/local/binding/set/1.1";
 
 // ─── Application-state slice (spec/vta/app-state/*) ──────────────────────
 //
@@ -4321,6 +4363,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_ATTRIBUTE_PURGE_VERSION_1_0,
     TASK_PERSONA_ATTRIBUTE_PROMOTE_1_1,
     TASK_PERSONA_PROFILE_COMPOSE_1_1,
+    TASK_PERSONA_PROFILE_COMPOSE_1_2,
     TASK_PERSONA_PROFILE_RETIRE_1_0,
     TASK_PERSONA_PROFILE_REINSTATE_1_0,
     TASK_PERSONA_PROFILE_USAGE_1_0,
@@ -4333,10 +4376,13 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_WORLD_LIST_1_0,
     TASK_PERSONA_WORLD_DELETE_1_0,
     TASK_PERSONA_BINDING_SET_1_0,
+    TASK_PERSONA_BINDING_SET_1_1,
     TASK_PERSONA_BINDING_GET_1_0,
+    TASK_PERSONA_BINDING_GET_1_1,
     TASK_PERSONA_BINDING_LIST_1_0,
     TASK_PERSONA_CONTACT_DELETE_1_0,
     TASK_PERSONA_CONTACT_PUT_1_2,
+    TASK_PERSONA_CONTACT_PUT_1_3,
     TASK_PERSONA_CONTACT_GET_1_1,
     TASK_PERSONA_CONTACT_LIST_1_1,
     TASK_PERSONA_CONTACT_LISTS_PUT_1_1,
@@ -4344,8 +4390,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_CONTACT_LISTS_SHOW_1_0,
     TASK_PERSONA_CONTACT_LISTS_DELETE_1_0,
     TASK_PERSONA_DISCLOSURE_PREVIEW_1_0,
+    TASK_PERSONA_DISCLOSURE_PREVIEW_1_1,
     TASK_PERSONA_DISCLOSURE_PRESENT_1_0,
     TASK_PERSONA_DISCLOSURE_HISTORY_1_0,
+    TASK_PERSONA_DISCLOSURE_HISTORY_1_1,
     TASK_PERSONA_CORRELATION_ANALYZE_1_2,
     TASK_PERSONA_RENDERERS_LIST_1_0,
     TASK_PERSONA_CLAIM_TYPES_LIST_1_0,
@@ -4354,6 +4402,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PERSONA_LOCAL_PROFILE_LIST_1_0,
     TASK_PERSONA_LOCAL_PROFILE_DELETE_1_0,
     TASK_PERSONA_LOCAL_BINDING_SET_1_0,
+    TASK_PERSONA_LOCAL_BINDING_SET_1_1,
     // Policy slice (spec/policy/*)
     TASK_POLICY_LIST_0_3,
     TASK_POLICY_GET_0_1,
