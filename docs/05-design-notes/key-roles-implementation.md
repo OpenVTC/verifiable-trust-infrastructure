@@ -408,9 +408,65 @@ say so in the record.
 **Deferred to 8c:** `keys/add` and `upgrade` over the same append (each only
 decides its `EntryChange` and the keys it mints beside the successor); witness
 collection for key-role entries; resuming a stuck `Applying` plan at boot or
-from a sweeper rather than only by the caller resending; `keys/list` showing a
+from a sweeper rather than only by the caller resending (done in 8c-ii); `keys/list` showing a
 pending plan's keys and `rotations` (an update records the movement of the
 update key in the log, which `includeHistory` can now read).
+
+**Step 8c-ii, as built (a stalled change: the reconciler and the operator
+escape).** A plan left `Applying` held the identity until its own request was
+resent; a caller that never resends wedged the identity, and VTI-KEY-182
+requires that a revocation for compromise not be blocked by a pending change.
+`operations::did_webvh::key_role_reconcile` adds two ways out. Neither signs
+anything: an entry, if the plan holds one, was signed under the approval the
+plan carries and is the only entry either will publish.
+
+- **The reconciler** (in the service, spawned at start: first pass after 30 s,
+  then every minute). Each identity plan claimed longer ago than
+  `APPLY_LEASE_SECS` is taken over (`PlanStore::take_over`: a compare-and-set
+  re-stamping the claim, under the identity's `DID_UPDATE_LOCKS` entry, so a
+  live apply finishes first and a resending request and the reconciler cannot
+  both win) and settled: no held entry → released with its approval (nothing
+  signed, nothing published); local head = the entry → commit (idempotent) and
+  activate; local head = the base and self-published → commit and activate
+  (the entry never left the VTA); hosted and the host serves the entry →
+  commit and activate; the host serves the base → publish the same full log
+  again, at most `REPUBLISH_ATTEMPTS` (5) times **in all**, the applying
+  request's own attempts included; no answer → wait; any other head, local or
+  hosted → left, `security_alert`. Audited `did.keys.reconcile`. A caller's
+  resend after the reconciler completed the change is `previewStale`; it reads
+  the result with `keys/list`.
+- **What is recorded** (`obs:<previewId>` in `dids_plans`,
+  `plans::Observation`): every publish attempt — the apply's and the
+  reconciler's — counted **before** it is sent, so a crash after the send
+  still counts it; and the last version the host was read serving, with when.
+  Dropped with the plan; the sweep drops orphans.
+- **The operator escape** (offline, VTA stopped): `vta key-roles plans list`,
+  and `vta key-roles plans discard <previewId> --reason …`. `discardable`
+  refuses within the lease, when the identity's local history holds the entry
+  (it is completed by starting the VTA, never discarded), when the local head
+  is neither base nor entry, and — hosted — unless a read of the host serving
+  the **base** was recorded at least `DISCARD_QUIESCENCE_SECS` (600) after the
+  last publish attempt; a host serving the entry or anything else refuses too.
+  Self-published needs only the local head at the base. Since the reconciler
+  reads before it sends, that evidence exists only once its attempts are
+  spent. The discard is one compare-and-set (`Plan::discard`: `Aborted`,
+  `AbortReason::Discarded`, the held entry forgotten), then the audit row
+  (`did.keys.discard`, actor break-glass, with base, entry, caller, attempts,
+  host head and reason; the discard is undone if the row cannot be written),
+  a `security_alert` log, then `key_custody::destroy_pending_role_keys` (the
+  successor the entry committed to included) and the plan dropped. A crash
+  after the compare-and-set leaves an ordinary aborted plan the sweep reaps.
+- **Residual risk (R1.1), accepted and stated.** A publish sent through a
+  messaging transport may be delivered after any read-back. If one landed
+  after the quiescence window and the discard, the host would serve an entry
+  committing to a destroyed successor, and the identity could not change
+  again. The window, the reconciler's attempts before it and the operator's
+  decision are the mitigations; the residual is that of any hosted did:webvh
+  entry. **For step 10:** a revocation for compromise must not wait on a
+  pending change (VTI-KEY-182). A merely `Pending` plan is superseded; an
+  in-flight one may already be published and cannot be — the revocation is
+  built on whichever head it settles to, which the reconciler now bounds in
+  time, and the operator escape ends when the host does not take it.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

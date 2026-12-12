@@ -2,12 +2,15 @@
 //! — the `dids_plans` keyspace, over the pure model in
 //! [`vta_key_roles::plan`].
 //!
-//! Two record families:
+//! Three record families:
 //!
 //! - `plan:<previewId>` — one [`Plan`];
 //! - `open:<subject>\0<caller>\0<role>` — the `previewId` of the one
 //!   outstanding plan of that subject, role and caller (§6.1: a VTA SHOULD
 //!   hold at most one).
+//! - `obs:<previewId>` — an [`Observation`] of a claimed identity plan's
+//!   publication, for the reconciler and the operator escape
+//!   (`operations::did_webvh::key_role_reconcile`).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is
@@ -39,6 +42,30 @@ const OPEN_PREFIX: &str = "open:";
 /// it is reported as a conflict. Contention on one plan is two or three
 /// requests at most; this is a bound, not a tuning knob.
 const ATTEMPTS: usize = 4;
+
+const OBS_PREFIX: &str = "obs:";
+
+fn obs_key(preview_id: &str) -> String {
+    format!("{OBS_PREFIX}{preview_id}")
+}
+
+/// What was recorded of a claimed identity plan's publication: each attempt to
+/// send its signed entry to the host, counted **before** it is sent, and the
+/// last version the host was read serving. The evidence the operator escape
+/// (`operations::did_webvh::key_role_reconcile::discardable`) reads; dropped
+/// with the plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Observation {
+    /// Publish attempts, in all — the applying request's and the reconciler's.
+    pub publish_attempts: u32,
+    /// Unix seconds of the last attempt.
+    pub last_publish_at: Option<i64>,
+    /// The version the host was last read serving.
+    pub host_version_id: Option<String>,
+    /// Unix seconds of that read.
+    pub host_read_at: Option<i64>,
+}
 
 fn plan_key(preview_id: &str) -> String {
     format!("{PLAN_PREFIX}{preview_id}")
@@ -400,6 +427,157 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
+    /// Every identity plan claimed at least `lease_secs` before `now` — whose
+    /// applying request has stopped, or should have (the reconciler,
+    /// `operations::did_webvh::key_role_reconcile`).
+    pub async fn stalled(&self, now: i64, lease_secs: i64) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && matches!(plan.subject, PlanSubject::Identity { .. })
+                && matches!(plan.state, PlanState::Applying { since }
+                    if now.saturating_sub(since) >= lease_secs)
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Take over a stalled claim — one at least `lease_secs` old — for the
+    /// reconciler, as [`Self::resume`] does for the same request: the claim is
+    /// re-stamped by compare-and-set, so of a resuming request and the
+    /// reconciler one wins. `None` when the plan is gone, not claimed, or
+    /// claimed within the lease.
+    pub async fn take_over(
+        &self,
+        preview_id: &str,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<Option<ClaimedPlan>, AppError> {
+        let Some((mut plan, raw)) = self.get_raw(preview_id).await? else {
+            return Ok(None);
+        };
+        match plan.state {
+            PlanState::Applying { since } if now.saturating_sub(since) >= lease_secs => {}
+            _ => return Ok(None),
+        }
+        if plan.resume_apply(now).is_err() {
+            return Ok(None);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(preview_id), raw);
+        batch.insert(plan_key(preview_id), &plan)?;
+        if !self.ks.apply_batch(batch).await?.is_applied() {
+            return Ok(None);
+        }
+        let raw = serde_json::to_vec(&plan).map_err(AppError::from)?;
+        Ok(Some(ClaimedPlan { plan, raw }))
+    }
+
+    /// Set aside `plan`, as read, unapplied and its held entry forgotten
+    /// ([`Plan::discard`]) — the operator escape's one write. `None` when the
+    /// plan changed since it was read. Returns the plan as discarded and the
+    /// bytes it replaced, for [`Self::restore`].
+    pub async fn discard(
+        &self,
+        plan: &Plan,
+        now: i64,
+    ) -> Result<Option<(Plan, Vec<u8>)>, AppError> {
+        let Some((current, raw)) = self.get_raw(&plan.preview_id).await? else {
+            return Ok(None);
+        };
+        if &current != plan {
+            return Ok(None);
+        }
+        let mut discarded = current;
+        if discarded.discard(now).is_err() {
+            return Ok(None);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw.clone());
+        batch.insert(plan_key(&plan.preview_id), &discarded)?;
+        if !self.ks.apply_batch(batch).await?.is_applied() {
+            return Ok(None);
+        }
+        Ok(Some((discarded, raw)))
+    }
+
+    /// Put back a plan [`Self::discard`] set aside, if nothing changed it
+    /// since: a discard whose audit row could not be written does not happen.
+    pub async fn restore(&self, discarded: &Plan, before: &[u8]) -> Result<(), AppError> {
+        let key = plan_key(&discarded.preview_id);
+        let mut batch = Batch::new();
+        batch.require_unchanged(
+            key.clone(),
+            serde_json::to_vec(discarded).map_err(AppError::from)?,
+        );
+        batch.insert_raw(key, before.to_vec());
+        if self.ks.apply_batch(batch).await?.is_applied() {
+            Ok(())
+        } else {
+            Err(AppError::Conflict(
+                "the discarded plan changed before it could be put back".into(),
+            ))
+        }
+    }
+
+    /// Drop the plan `preview_id` if it is set aside, once its pending keys
+    /// are destroyed, with the outstanding-plan rows still naming it. `false`
+    /// when it is gone or not set aside.
+    pub async fn reap_aborted(&self, preview_id: &str) -> Result<bool, AppError> {
+        let Some((plan, raw)) = self.get_raw(preview_id).await? else {
+            return Ok(false);
+        };
+        if !matches!(plan.state, PlanState::Aborted { .. }) {
+            return Ok(false);
+        }
+        self.reap(Reapable { plan, raw }).await
+    }
+
+    /// What the reconciler recorded of `preview_id`'s publication; empty when
+    /// nothing was.
+    pub async fn observation(&self, preview_id: &str) -> Result<Observation, AppError> {
+        Ok(self.ks.get(obs_key(preview_id)).await?.unwrap_or_default())
+    }
+
+    /// Record `obs` for `preview_id`.
+    pub async fn observe(&self, preview_id: &str, obs: &Observation) -> Result<(), AppError> {
+        self.ks.insert(obs_key(preview_id), obs).await
+    }
+
+    /// Count one more publish attempt of `preview_id`'s entry, at `now`,
+    /// **before** it is sent; the observation as recorded.
+    pub async fn record_publish_attempt(
+        &self,
+        preview_id: &str,
+        now: i64,
+    ) -> Result<Observation, AppError> {
+        let mut obs = self.observation(preview_id).await?;
+        obs.publish_attempts = obs.publish_attempts.saturating_add(1);
+        obs.last_publish_at = Some(now);
+        self.observe(preview_id, &obs).await?;
+        Ok(obs)
+    }
+
+    /// Forget what was recorded of `preview_id`'s publication.
+    pub async fn forget_observation(&self, preview_id: &str) -> Result<(), AppError> {
+        self.ks.remove(obs_key(preview_id)).await
+    }
+
+    /// Drop every observation whose plan is gone.
+    async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
+        let mut dropped = 0;
+        for key in self.ks.prefix_keys(OBS_PREFIX.as_bytes().to_vec()).await? {
+            let id = String::from_utf8_lossy(&key[OBS_PREFIX.len()..]).into_owned();
+            if self.ks.get_raw(plan_key(&id)).await?.is_none() {
+                self.ks.remove(key).await?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
     /// Hold `prepared` — the artefact a claimed plan's apply is about to
     /// publish — in the claimed plan, so an apply interrupted after it
     /// publishes resumes with the same artefact rather than computing a second
@@ -498,6 +676,7 @@ pub async fn sweep(
     for key in due.unreadable {
         store.remove_unreadable(key).await?;
     }
+    store.drop_orphaned_observations().await?;
     for reapable in due.reapable {
         let id = reapable.plan.preview_id.clone();
         if let Err(e) = crate::operations::key_custody::destroy_pending_role_keys(

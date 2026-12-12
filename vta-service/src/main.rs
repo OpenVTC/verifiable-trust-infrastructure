@@ -41,6 +41,8 @@ mod did_peer;
 #[cfg(feature = "setup")]
 mod did_webvh;
 mod import_did;
+#[cfg(feature = "webvh")]
+mod key_roles_cli;
 mod keys_cli;
 mod services_cli;
 #[cfg(feature = "setup")]
@@ -168,6 +170,19 @@ enum Commands {
     Approvals {
         #[command(subcommand)]
         command: ApprovalsCommands,
+    },
+    /// Key-role identities (offline break-glass): changes stalled while they
+    /// were being applied.
+    ///
+    /// A change whose entry its host never took holds the identity against
+    /// every other change. The running VTA republishes it; once its attempts
+    /// are spent, only an operator sets it aside, and only on recorded
+    /// evidence that the host still serves the version it was built on.
+    /// Daemon must be stopped; not available in TEE.
+    #[cfg(feature = "webvh")]
+    KeyRoles {
+        #[command(subcommand)]
+        command: KeyRolesCommands,
     },
     /// Inspect and remove stored policy modules (offline break-glass).
     ///
@@ -1373,6 +1388,33 @@ enum ConfigCommands {
     },
 }
 
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRolesCommands {
+    /// The preview plans of key-role identities.
+    Plans {
+        #[command(subcommand)]
+        command: KeyRolePlansCommands,
+    },
+}
+
+#[cfg(feature = "webvh")]
+#[derive(Subcommand)]
+enum KeyRolePlansCommands {
+    /// Every change to an existing identity that is being applied, with what
+    /// was recorded of its host.
+    List,
+    /// Set aside one stalled change and destroy its pending keys — refused
+    /// unless the evidence shows its entry was never taken (audited).
+    Discard {
+        /// The change's `previewId` (`vta key-roles plans list`).
+        preview_id: String,
+        /// Why, for the audit row.
+        #[arg(long)]
+        reason: String,
+    },
+}
+
 /// `vta approvals …` — the offline break-glass over the declarative rules.
 ///
 /// Read-mostly by design. There is no offline `require`: adding a gate is never
@@ -1943,6 +1985,21 @@ async fn main() {
                          deletes every rule and approver set. The old name still works."
                     );
                     approvals_cli::run_delete_all(cli.config).await
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webvh")]
+        Some(Commands::KeyRoles {
+            command: KeyRolesCommands::Plans { command },
+        }) => {
+            let result = match command {
+                KeyRolePlansCommands::List => key_roles_cli::run_list(cli.config).await,
+                KeyRolePlansCommands::Discard { preview_id, reason } => {
+                    key_roles_cli::run_discard(cli.config, preview_id, reason).await
                 }
             };
             if let Err(e) = result {
@@ -3366,6 +3423,33 @@ mod removal_verb_tests {
             };
             assert!(yes, "vault wipe {flag} did not set yes");
         }
+    }
+
+    /// The key-role escape parses, and a discard needs a reason for its audit
+    /// row.
+    #[cfg(feature = "webvh")]
+    #[test]
+    fn key_roles_plans_discard_parses_and_needs_a_reason() {
+        let cli = Cli::try_parse_from([
+            "vta",
+            "key-roles",
+            "plans",
+            "discard",
+            "pv_abc",
+            "--reason",
+            "host gone",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::KeyRoles {
+                command: KeyRolesCommands::Plans {
+                    command: KeyRolePlansCommands::Discard { .. }
+                }
+            })
+        ));
+        assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "discard", "pv_abc"]).is_err());
+        assert!(Cli::try_parse_from(["vta", "key-roles", "plans", "list"]).is_ok());
     }
 
     /// `delete-all` is the name; `disable` stays reachable (hidden) and

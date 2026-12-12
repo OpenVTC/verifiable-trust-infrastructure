@@ -1689,6 +1689,18 @@ pub async fn run_with(
         #[cfg(feature = "webvh")]
         crate::hosting_account::spawn(app_state.clone(), shutdown_rx.clone());
 
+        // A change to a key-role identity whose request stopped while it was
+        // being applied is finished by the service once the apply lease has
+        // passed — its own signed entry published again, nothing signed — or
+        // handed back if it signed nothing (R2.1; VTI-KEY-182: a stalled
+        // change must not hold the identity indefinitely). Shortly after start,
+        // then every minute (`operations::did_webvh::key_role_reconcile`).
+        #[cfg(feature = "webvh")]
+        crate::operations::did_webvh::key_role_reconcile::spawn(
+            app_state.clone(),
+            shutdown_rx.clone(),
+        );
+
         // The DID of a DID-hosting node this VTA manages gets the services
         // wallet sign-in needs when its document lacks them: shortly after
         // start and about daily, unless `[dids] did_host_sign_in_services` is

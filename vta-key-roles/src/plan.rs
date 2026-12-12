@@ -187,6 +187,9 @@ pub enum AbortReason {
     Superseded,
     /// The caller, or the VTA, withdrew it.
     Withdrawn,
+    /// An operator set aside a change being applied whose entry its host never
+    /// took ([`Plan::discard`]).
+    Discarded,
 }
 
 /// Where a plan is in its life.
@@ -549,6 +552,24 @@ impl Plan {
             return Err(TransitionRefusal::NotPending);
         }
         self.state = PlanState::Aborted { at: now, reason };
+        Ok(())
+    }
+
+    /// Set aside a claimed plan whose entry its host never took — the
+    /// operator escape of `vta-service` (`key_role_reconcile::discard`), which
+    /// decides that from evidence before calling this. The held entry is
+    /// forgotten with the plan, so the sweep reaps it and destroys its pending
+    /// keys, the successor the entry committed to included. Refused for any
+    /// plan not being applied.
+    pub fn discard(&mut self, now: i64) -> Result<(), TransitionRefusal> {
+        if !matches!(self.state, PlanState::Applying { .. }) {
+            return Err(TransitionRefusal::NotPending);
+        }
+        self.prepared = None;
+        self.state = PlanState::Aborted {
+            at: now,
+            reason: AbortReason::Discarded,
+        };
         Ok(())
     }
 

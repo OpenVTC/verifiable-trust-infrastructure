@@ -513,7 +513,7 @@ async fn sign_entry(
     })
 }
 
-fn with_newline(log: &str) -> String {
+pub(super) fn with_newline(log: &str) -> String {
     let mut s = log.trim_end().to_string();
     s.push('\n');
     s
@@ -684,6 +684,12 @@ pub async fn apply(
     if hosted {
         let published = webvh_store::get_published_version(deps.webvh_ks, did).await?;
         if published.as_deref() != Some(entry.version_id.as_str()) {
+            // Counted before it is sent, so a crash after the send still
+            // counts it: the operator escape reads the last attempt's time
+            // (`key_role_reconcile::discardable`).
+            plans
+                .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
+                .await?;
             match publish(deps, &head.record, &full_log).await {
                 Ok(()) => {}
                 // A failed or timed-out send is no proof the publish was
@@ -709,6 +715,11 @@ pub async fn apply(
         Err(ActivateError::Store(e)) => return Err(e.into()),
         Err(e) => return Err(AppError::Internal(e.to_string()).into()),
     }
+    // Spent: what was recorded of its publication goes too (the sweep drops
+    // any row this leaves).
+    if let Err(e) = plans.forget_observation(&plan.preview_id).await {
+        tracing::warn!(preview_id = %plan.preview_id, error = %e, "a spent plan's observation was not dropped");
+    }
     super::refresh_resolver_doc_from_log(deps.did_resolver, did, &full_log, channel).await;
     Ok(Appended {
         entry,
@@ -726,7 +737,7 @@ pub async fn apply(
 /// rule installed — are superseded, so no live handle names a key-role
 /// identity's update key once it has changed. `pre_rotation_count` is the
 /// single-key path's setting and is left as it is.
-async fn commit_local(
+pub(super) async fn commit_local(
     deps: &AppendDeps<'_>,
     head: &IdentityHead,
     entry: &PreparedEntry,
@@ -751,7 +762,7 @@ async fn commit_local(
     webvh_keys::supersede_keys_for_version(deps.keys_ks, &record.scid, &entry.base_version_id).await
 }
 
-async fn publish(
+pub(super) async fn publish(
     deps: &AppendDeps<'_>,
     record: &WebvhDidRecord,
     full_log: &str,
@@ -762,7 +773,7 @@ async fn publish(
         .await
 }
 
-async fn host_head(
+pub(super) async fn host_head(
     deps: &AppendDeps<'_>,
     record: &WebvhDidRecord,
 ) -> Result<Option<String>, AppError> {
