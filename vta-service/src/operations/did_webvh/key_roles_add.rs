@@ -698,6 +698,9 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleAddError {
              seconds to resume"
         ))
         .into(),
+        // Only a raise is checked against its preview this way; the plan is
+        // set aside, so it is stale.
+        ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
         ApplyError::App(e) => e.into(),
     }
 }

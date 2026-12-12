@@ -49,8 +49,19 @@ const ATTEMPTS: usize = 4;
 const OBS_PREFIX: &str = "obs:";
 const QUARANTINE_PREFIX: &str = "quarantine:";
 
+/// `aside:<previewId>` → the `previewId` of the revocation for compromise
+/// that quarantined it, while that revocation's entry is not yet held
+/// ([`PlanStore::quarantine_aside`]). A quarantined plan holding one is owed
+/// an undo: its keys are never destroyed, and the reconciler puts it back
+/// (#3242 re-review).
+const ASIDE_PREFIX: &str = "aside:";
+
 fn quarantine_key(preview_id: &str) -> String {
     format!("{QUARANTINE_PREFIX}{preview_id}")
+}
+
+fn aside_key(preview_id: &str) -> String {
+    format!("{ASIDE_PREFIX}{preview_id}")
 }
 
 fn obs_key(preview_id: &str) -> String {
@@ -201,6 +212,27 @@ impl<'a> PlanStore<'a> {
         now: i64,
         ttl_secs: i64,
     ) -> Result<Plan, PreviewError> {
+        self.preview_with_id_for(draft, preview_id, prepared, now, ttl_secs, false)
+            .await
+    }
+
+    /// [`Self::preview_with_id`]; `past_in_flight` holds the new plan even
+    /// while an earlier plan of the same caller and role is being applied,
+    /// rather than refusing with [`PreviewError::RotationInProgress`]. Only a
+    /// revocation for compromise asks for it: it is never blocked by a pending
+    /// change, which it supersedes (VTI-KEY-182). The earlier plan is left as
+    /// it is — a plan being applied is never aborted here — and is set aside
+    /// when the revocation is applied
+    /// (`key_role_reconcile::set_aside_for_compromise`).
+    pub async fn preview_with_id_for(
+        &self,
+        draft: PlanDraft,
+        preview_id: String,
+        prepared: Option<serde_json::Value>,
+        now: i64,
+        ttl_secs: i64,
+        past_in_flight: bool,
+    ) -> Result<Plan, PreviewError> {
         let mut plan = Plan::new(draft, preview_id, now, ttl_secs);
         plan.prepared = prepared;
         let encoded = serde_json::to_vec(&plan).map_err(AppError::from)?;
@@ -221,7 +253,8 @@ impl<'a> PlanStore<'a> {
                         if !superseded.contains_key(&held_id)
                             && let Some((old, raw)) = self.get_raw(&held_id).await?
                         {
-                            if matches!(old.state, PlanState::Applying { .. })
+                            if !past_in_flight
+                                && matches!(old.state, PlanState::Applying { .. })
                                 && !old.is_expired(now)
                             {
                                 return Err(PreviewError::RotationInProgress);
@@ -346,6 +379,25 @@ impl<'a> PlanStore<'a> {
         batch.insert(plan_key(&plan.preview_id), &plan)?;
         self.ks.apply_batch(batch).await?;
         Ok(())
+    }
+
+    /// Set a claimed plan aside unapplied — one that signed nothing, whose
+    /// apply found it cannot be applied as previewed and must not be retried
+    /// (a raise that did not match its preview: its key's one admission is
+    /// spent). Aborted ([`AbortReason::Withdrawn`]), so no request spends it
+    /// and the sweep destroys its pending keys. A plan [holding a signed
+    /// entry](Plan::holds_signed_entry) is never set aside here: it may be
+    /// published. `false` when it changed under the claimant.
+    pub async fn set_aside(&self, claimed: ClaimedPlan, now: i64) -> Result<bool, AppError> {
+        let ClaimedPlan { mut plan, raw } = claimed;
+        if plan.release().is_err() || plan.abort(AbortReason::Withdrawn, now).is_err() {
+            return Ok(false);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw);
+        batch.insert(plan_key(&plan.preview_id), &plan)?;
+        self.unindex(&plan, &mut batch).await?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
     /// Record the answer to the step-up bound to `preview_id`: an approval
@@ -512,6 +564,21 @@ impl<'a> PlanStore<'a> {
     /// late can still be adopted (R1.1). `false` when the plan changed since
     /// it was read.
     pub async fn quarantine(&self, plan: &Plan) -> Result<bool, AppError> {
+        self.quarantine_with(plan, None).await
+    }
+
+    /// [`Self::quarantine`] for the revocation for compromise `own`, whose
+    /// entry is signed but not yet held: in the same compare-and-set, the plan
+    /// is marked as set aside for it (`aside:`). The mark is dropped only by
+    /// the revocation holding its entry ([`Self::set_prepared_past`]) or by the
+    /// plan being put back ([`Self::unquarantine`]); while it stands the
+    /// plan's keys are never destroyed and the reconciler puts the plan back,
+    /// so a set-aside whose undo failed is not lost (#3242 re-review).
+    pub async fn quarantine_aside(&self, plan: &Plan, own: &str) -> Result<bool, AppError> {
+        self.quarantine_with(plan, Some(own)).await
+    }
+
+    async fn quarantine_with(&self, plan: &Plan, own: Option<&str>) -> Result<bool, AppError> {
         let Some((current, raw)) = self.get_raw(&plan.preview_id).await? else {
             return Ok(false);
         };
@@ -523,12 +590,21 @@ impl<'a> PlanStore<'a> {
         batch.remove(plan_key(&plan.preview_id));
         batch.require_absent(quarantine_key(&plan.preview_id));
         batch.insert_raw(quarantine_key(&plan.preview_id), raw);
+        if let Some(own) = own {
+            batch.insert_raw(aside_key(&plan.preview_id), own.as_bytes().to_vec());
+        }
         self.unindex(plan, &mut batch).await?;
         Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
-    /// Undo [`Self::quarantine`] when nothing changed since: a discard whose
-    /// audit row could not be written does not happen.
+    /// Undo [`Self::quarantine`] when nothing changed since — a discard whose
+    /// audit row could not be written, or a set-aside for a revocation that
+    /// did not go ahead, does not happen — exactly: the plan back in `plan:`
+    /// as it was, each outstanding-plan row the quarantine removed put back (a
+    /// row now naming another plan, which superseded it, is left), and its
+    /// `aside:` mark dropped. Called with the identity's update lock held, so
+    /// a row absent now is one the quarantine removed. Its observation was
+    /// never dropped ([`Self::drop_orphaned_observations`]).
     pub async fn unquarantine(&self, plan: &Plan) -> Result<(), AppError> {
         let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
         let mut batch = Batch::new();
@@ -536,6 +612,14 @@ impl<'a> PlanStore<'a> {
         batch.remove(quarantine_key(&plan.preview_id));
         batch.require_absent(plan_key(&plan.preview_id));
         batch.insert_raw(plan_key(&plan.preview_id), raw);
+        batch.remove(aside_key(&plan.preview_id));
+        for role in &plan.roles {
+            let index = open_key(plan, role);
+            if self.ks.get_raw(index.clone()).await?.is_none() {
+                batch.require_absent(index.clone());
+                batch.insert_raw(index, plan.preview_id.as_bytes().to_vec());
+            }
+        }
         if self.ks.apply_batch(batch).await?.is_applied() {
             Ok(())
         } else {
@@ -543,6 +627,43 @@ impl<'a> PlanStore<'a> {
                 "the quarantined plan changed before it could be put back".into(),
             ))
         }
+    }
+
+    /// The quarantined plan `preview_id`, as it is now.
+    pub async fn get_quarantined(&self, preview_id: &str) -> Result<Option<Plan>, AppError> {
+        Ok(self
+            .ks
+            .get_raw(quarantine_key(preview_id))
+            .await?
+            .and_then(|raw| serde_json::from_slice::<Plan>(&raw).ok()))
+    }
+
+    /// The revocation for compromise the quarantined plan `preview_id` was
+    /// set aside for, while that revocation's entry is not held
+    /// ([`Self::quarantine_aside`]).
+    pub async fn set_aside_for(&self, preview_id: &str) -> Result<Option<String>, AppError> {
+        Ok(self
+            .ks
+            .get_raw(aside_key(preview_id))
+            .await?
+            .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Drop the `aside:` marks of `set_aside`: the revocation they were set
+    /// aside for holds its entry ([`Self::set_prepared_past`] does this for a
+    /// revocation that has just signed). A mark left by a failure here only
+    /// has the reconciler put its plan back, where it is judged as any plan
+    /// in flight.
+    pub async fn clear_set_aside(&self, set_aside: &[Plan]) -> Result<(), AppError> {
+        if set_aside.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Batch::new();
+        for aside in set_aside {
+            batch.remove(aside_key(&aside.preview_id));
+        }
+        self.ks.apply_batch(batch).await?;
+        Ok(())
     }
 
     /// Every quarantined plan.
@@ -568,6 +689,7 @@ impl<'a> PlanStore<'a> {
         batch.remove(quarantine_key(&plan.preview_id));
         batch.require_absent(plan_key(&plan.preview_id));
         batch.insert(plan_key(&plan.preview_id), &adopted)?;
+        batch.remove(aside_key(&plan.preview_id));
         Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
@@ -578,6 +700,7 @@ impl<'a> PlanStore<'a> {
         let mut batch = Batch::new();
         batch.require_unchanged(quarantine_key(&plan.preview_id), raw);
         batch.remove(quarantine_key(&plan.preview_id));
+        batch.remove(aside_key(&plan.preview_id));
         Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
@@ -611,13 +734,20 @@ impl<'a> PlanStore<'a> {
         self.ks.remove(obs_key(preview_id)).await
     }
 
-    /// Drop every observation whose plan is gone.
-    async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
+    /// Drop every observation whose plan is gone: neither in `plan:` nor
+    /// quarantined. This runs without the identity's update lock, so each is
+    /// dropped in one compare-and-set on both rows being absent. A plan moving
+    /// between them (set aside, put back) keeps what was recorded of it
+    /// (#3242 re-review).
+    pub(crate) async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
         let mut dropped = 0;
         for key in self.ks.prefix_keys(OBS_PREFIX.as_bytes().to_vec()).await? {
             let id = String::from_utf8_lossy(&key[OBS_PREFIX.len()..]).into_owned();
-            if self.ks.get_raw(plan_key(&id)).await?.is_none() {
-                self.ks.remove(key).await?;
+            let mut batch = Batch::new();
+            batch.require_absent(plan_key(&id));
+            batch.require_absent(quarantine_key(&id));
+            batch.remove(key);
+            if self.ks.apply_batch(batch).await?.is_applied() {
                 dropped += 1;
             }
         }
@@ -634,11 +764,28 @@ impl<'a> PlanStore<'a> {
         claimed: ClaimedPlan,
         prepared: serde_json::Value,
     ) -> Result<ClaimedPlan, AppError> {
+        self.set_prepared_past(claimed, prepared, &[]).await
+    }
+
+    /// [`Self::set_prepared`] for a revocation for compromise that set
+    /// `set_aside` aside ([`Self::quarantine_aside`]). In the same
+    /// compare-and-set, their `aside:` marks are dropped: the revocation's
+    /// entry is held, so they stay set aside for the quarantine rules to
+    /// judge.
+    pub async fn set_prepared_past(
+        &self,
+        claimed: ClaimedPlan,
+        prepared: serde_json::Value,
+        set_aside: &[Plan],
+    ) -> Result<ClaimedPlan, AppError> {
         let ClaimedPlan { mut plan, raw } = claimed;
         plan.prepared = Some(prepared);
         let mut batch = Batch::new();
         batch.require_unchanged(plan_key(&plan.preview_id), raw);
         batch.insert(plan_key(&plan.preview_id), &plan)?;
+        for aside in set_aside {
+            batch.remove(aside_key(&aside.preview_id));
+        }
         if !self.ks.apply_batch(batch).await?.is_applied() {
             return Err(AppError::Conflict(
                 "the claimed plan changed while it was being applied".into(),

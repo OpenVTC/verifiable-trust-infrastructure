@@ -1283,10 +1283,12 @@ async fn a_published_or_committed_entry_is_never_discarded() {
         discardable(&plan, Some(&head), &served(&entry_version), now, false),
         Err(DiscardRefusal::EntryCommitted(entry_version.clone()))
     );
-    assert!(matches!(
+    // A host serving neither the base nor the entry is the exit of its own
+    // stuck state (#3240): the plan is quarantined, its keys kept.
+    assert_eq!(
         discardable(&plan, Some(&head), &served("9-QmElsewhere"), now, false),
-        Err(DiscardRefusal::Diverged(_))
-    ));
+        Ok(())
+    );
     let mut committed = head.clone();
     committed.version_id = entry_version.clone();
     assert_eq!(
@@ -1629,4 +1631,788 @@ async fn an_unreadable_quarantined_entry_is_audited_once_per_realert() {
     skew.advance(reconcile::REALERT_SECS);
     reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
     assert_eq!(rows().await, 2, "and again after REALERT_SECS");
+}
+
+// ---- A revocation for compromise past a stuck plan (#3240, VTI-KEY-182) ----
+
+use crate::operations::did_webvh::key_role_append::{
+    self as append, ApplyArgs, ApplyOutcome, ChangePurpose, EntryAuthority, EntryChange,
+};
+
+/// What step 10's `keys/revoke` builds on: a change applied as a revocation
+/// for compromise ([`ChangePurpose::CompromiseRevocation`]), previewed past
+/// every plan in flight and applied past them, setting them aside. Its entry
+/// changes the document (service `n`) and moves the update authority, as
+/// every entry does.
+async fn compromise_change(
+    h: &H,
+    did: &str,
+    n: u32,
+) -> Result<append::Appended, append::ApplyError> {
+    compromise_change_on(h, did, n, None).await
+}
+
+/// [`compromise_change`], previewed on `base` rather than the head when
+/// given — as a revocation the identity has moved past since its preview.
+async fn compromise_change_on(
+    h: &H,
+    did: &str,
+    n: u32,
+    base: Option<&str>,
+) -> Result<append::Appended, append::ApplyError> {
+    use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
+    use vta_sdk::key_assurance::KeyAssuranceLevel;
+    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(h, &config);
+    let auth = h.admin();
+    let mut head = h.head(did).await;
+    if let Some(base) = base {
+        head.version_id = base.to_string();
+    }
+    let successor = append::mint_successor(&deps, &auth, CONTEXT, KeyAssuranceLevel::RoleSeparated)
+        .await
+        .map_err(|e| append::ApplyError::App(AppError::Internal(format!("{e:?}"))))?;
+    let document = with_service(head.document.clone(), did, n);
+    let digest = format!("compromise-{n}");
+    let plan = h
+        .plans()
+        .preview_with_id_for(
+            PlanDraft {
+                type_uri: UPDATE.to_string(),
+                subject: PlanSubject::Identity {
+                    did: did.to_string(),
+                },
+                caller: h.admin.clone(),
+                roles: vec![IdentityKeyRole::Update],
+                assurance_level: KeyAssuranceLevel::RoleSeparated,
+                request_digest: digest.clone(),
+                base_version_id: Some(head.version_id.clone()),
+                identity_keys: vec![],
+                preview: json!({ "document": document }),
+                pending_keys: vec![successor],
+            },
+            new_preview_id(),
+            None,
+            chrono::Utc::now().timestamp(),
+            600,
+            // Held past a plan in flight, as a revocation's preview is.
+            true,
+        )
+        .await
+        .map_err(|e| append::ApplyError::App(AppError::Internal(e.to_string())))?;
+    let outcome = append::claim_and_append_for(
+        &deps,
+        &auth,
+        ApplyArgs {
+            type_uri: UPDATE,
+            did,
+            preview_id: &plan.preview_id,
+            request_digest: &digest,
+            head_version_id: &head.version_id,
+            step_up: false,
+            authority: EntryAuthority::RoleKey,
+        },
+        ChangePurpose::CompromiseRevocation,
+        move |_| {
+            Ok(EntryChange {
+                document: Some(document),
+            })
+        },
+        "test",
+    )
+    .await?;
+    match outcome {
+        ApplyOutcome::Applied { appended, .. } => Ok(appended),
+        other => panic!("not applied: {other:?}"),
+    }
+}
+
+/// The update successor a plan holds.
+fn successor_key(plan: &vta_key_roles::plan::Plan) -> String {
+    plan.pending_keys
+        .iter()
+        .find(|k| k.role == "update")
+        .unwrap()
+        .public_key_multibase
+        .clone()
+}
+
+/// Nothing forked: the identity's local log verifies, numbers its entries
+/// 1, 2, 3 … with none skipped or repeated, and does not hold `stuck` (the
+/// set-aside plan's entry); its host names the same head.
+async fn assert_linear(h: &H, did: &str, stuck: Option<&str>) {
+    let head = h.head(did).await;
+    let ids: Vec<String> = head
+        .log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["versionId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        assert!(id.starts_with(&format!("{}-", i + 1)), "{ids:?}");
+    }
+    if let Some(stuck) = stuck {
+        assert!(!ids.iter().any(|id| id == stuck), "{ids:?}");
+    }
+    if let Some(host) = &h.host {
+        assert_eq!(
+            host.served_version(&head.record.mnemonic).as_deref(),
+            Some(head.version_id.as_str())
+        );
+    }
+}
+
+/// Write the raw `plan:<previewId>` row through `edit`.
+async fn edit_plan(h: &H, preview_id: &str, edit: impl FnOnce(&mut Value)) {
+    let key = format!("plan:{preview_id}");
+    let raw = h
+        .state
+        .dids_plans_ks
+        .get_raw(key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut plan: Value = serde_json::from_slice(&raw).unwrap();
+    edit(&mut plan);
+    h.state
+        .dids_plans_ks
+        .insert_raw(key, serde_json::to_vec(&plan).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn destroyed(h: &H, key: &str) -> bool {
+    h.audit_text()
+        .await
+        .contains(&format!("publicKeyMultibase={key}"))
+}
+
+/// #3240 state 1, VTI-KEY-182: a host that names a version which is neither
+/// the stuck change's base nor its entry — a lying or broken host can do so
+/// whenever it likes — holds routine changes, but not a revocation for
+/// compromise. The revocation sets the stuck change aside, quarantined with
+/// its keys, and publishes. Those keys are destroyed only once the host is
+/// read serving exactly the local log: a host serving the stuck entry's log
+/// instead keeps them.
+#[tokio::test]
+async fn a_compromise_revocation_proceeds_past_a_host_serving_another_version_vti_key_182() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let base_log = h.head(&did).await.log;
+    let record = h.head(&did).await.record;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let entry = plan.prepared.clone().unwrap();
+    let entry_version = entry["versionId"].as_str().unwrap().to_string();
+    let successor = successor_key(&plan);
+    h.host()
+        .serve_version_late(&record.mnemonic, "9-QmElsewhere");
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    skew.advance(600);
+    assert_eq!(
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
+        vec![(
+            stuck.clone(),
+            reconcile::Reconciled::Diverged {
+                head: "host:9-QmElsewhere".into()
+            }
+        )]
+    );
+    // A routine change is still held by it.
+    let mut dry = h.change(&did, 2).await;
+    dry["dryRun"] = json!(true);
+    assert_ne!(h.call(dry).await["payload"]["outcome"], "preview");
+
+    let appended = compromise_change(&h, &did, 3).await.expect("not blocked");
+    assert_eq!(appended.entry.base_version_id, at);
+    assert_eq!(h.head(&did).await.version_id, appended.entry.version_id);
+    assert_linear(&h, &did, Some(&entry_version)).await;
+    assert!(h.plans().get(&stuck).await.unwrap().is_none());
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+    let audit = h.audit_text().await;
+    assert!(
+        audit.contains(&format!(
+            "previewId={stuck} reason=compromiseRevocation supersededBy="
+        )),
+        "{audit}"
+    );
+    assert!(
+        !destroyed(&h, &successor).await,
+        "quarantined, not destroyed"
+    );
+
+    // A hostile host serving the stuck entry's log: its keys are kept.
+    h.host().serve_log(
+        &record.mnemonic,
+        &format!(
+            "{}\n{}\n",
+            base_log.trim_end(),
+            entry["logEntry"].as_str().unwrap()
+        ),
+    );
+    skew.advance(60);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert!(done.is_empty(), "{done:?}");
+    assert!(
+        !destroyed(&h, &successor).await,
+        "the host's log commits to it"
+    );
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+
+    // Serving exactly the local log: superseded, and its keys destroyed.
+    h.host()
+        .serve_log(&record.mnemonic, &h.head(&did).await.log);
+    skew.advance(60);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert!(
+        matches!(done.as_slice(), [(id, reconcile::Reconciled::Superseded { .. })] if *id == stuck),
+        "{done:?}"
+    );
+    assert!(destroyed(&h, &successor).await);
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    // And the identity changes again, routinely.
+    let mut payload = h.change(&did, 4).await;
+    payload["expectedVersionId"] = json!(appended.entry.version_id);
+    h.update(UPDATE, payload).await;
+    assert_linear(&h, &did, Some(&entry_version)).await;
+}
+
+/// #3240 state 2, VTI-KEY-182: a stuck change built on a version this VTA's
+/// log no longer holds (a restore took the log back). The reconciler records
+/// what the host serves. A revocation for compromise goes ahead past it once
+/// the host is read serving exactly the local log; while the host serves any
+/// other log the local one may be behind what was published, and the
+/// revocation is refused with nothing signed rather than fork it.
+#[tokio::test]
+async fn a_compromise_revocation_proceeds_past_a_plan_whose_base_is_missing_vti_key_182() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let record = h.head(&did).await.record;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let successor = successor_key(&plan);
+    let entry_version = plan.prepared.as_ref().unwrap()["versionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    edit_plan(&h, &stuck, |p| {
+        p["baseVersionId"] = json!("9-QmRestored");
+        p["prepared"]["baseVersionId"] = json!("9-QmRestored");
+    })
+    .await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    skew.advance(600);
+    assert_eq!(
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
+        vec![(
+            stuck.clone(),
+            reconcile::Reconciled::Diverged { head: at.clone() }
+        )]
+    );
+    let obs = h.plans().observation(&stuck).await.unwrap();
+    assert_eq!(
+        obs.host_version_id.as_deref(),
+        Some(at.as_str()),
+        "recorded"
+    );
+
+    // The host serves another log: refused, nothing signed or set aside.
+    h.host()
+        .serve_log(&record.mnemonic, "{\"versionId\":\"9-QmAhead\"}\n");
+    let signed = signatures(&h).await;
+    let refused = compromise_change(&h, &did, 3).await;
+    assert!(
+        matches!(refused, Err(append::ApplyError::App(AppError::Conflict(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(signatures(&h).await, signed, "nothing was signed");
+    assert_eq!(h.head(&did).await.version_id, at);
+    assert!(h.plans().get(&stuck).await.unwrap().is_some());
+
+    // The host serves exactly the local log: it goes ahead.
+    h.host()
+        .serve_log(&record.mnemonic, &h.head(&did).await.log);
+    let appended = compromise_change(&h, &did, 4).await.expect("not blocked");
+    assert_eq!(appended.entry.base_version_id, at);
+    assert_linear(&h, &did, Some(&entry_version)).await;
+    assert!(h.plans().get(&stuck).await.unwrap().is_none());
+    // Its base is in no log here, so it is never "moved past": kept, with
+    // its keys, holding nothing.
+    for _ in 0..2 {
+        skew.advance(600);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+    assert!(!destroyed(&h, &successor).await);
+}
+
+/// #3240 state 3, VTI-KEY-182: a claimed change whose held entry this build
+/// cannot read. The reconciler no longer errors on it every pass: it reports
+/// it `Unreadable`, alerted, with what the host serves recorded. A revocation
+/// for compromise goes ahead past it; the stuck change is quarantined, and its
+/// keys are kept — its entry may still land.
+#[tokio::test]
+async fn a_compromise_revocation_proceeds_past_an_unreadable_entry_vti_key_182() {
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let successor = successor_key(&h.plans().get(&stuck).await.unwrap().unwrap());
+    edit_plan(&h, &stuck, |p| {
+        p["prepared"] = json!({ "unreadable": true })
+    })
+    .await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    skew.advance(600);
+    assert_eq!(
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap(),
+        vec![(
+            stuck.clone(),
+            reconcile::Reconciled::Unreadable {
+                host_version_id: Some(at.clone())
+            }
+        )]
+    );
+    assert!(h.audit_text().await.contains(&format!(
+        "previewId={stuck} outcome=unreadable hostVersionId={at}"
+    )));
+    let mut dry = h.change(&did, 2).await;
+    dry["dryRun"] = json!(true);
+    assert_ne!(h.call(dry).await["payload"]["outcome"], "preview");
+
+    let appended = compromise_change(&h, &did, 3).await.expect("not blocked");
+    assert_eq!(appended.entry.base_version_id, at);
+    assert_linear(&h, &did, None).await;
+    assert!(h.plans().get(&stuck).await.unwrap().is_none());
+    for _ in 0..2 {
+        skew.advance(600);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    assert_eq!(h.plans().quarantined().await.unwrap().len(), 1);
+    assert!(!destroyed(&h, &successor).await, "kept: it may still land");
+}
+
+/// #3240: each stuck state has an operator exit (`vta key-roles plans
+/// discard`), on the evidence the module docs state, and the reconciler
+/// records that evidence. Self-published, none needs a host.
+#[tokio::test]
+async fn each_stuck_state_has_an_operator_exit_3240() {
+    use reconcile::{DiscardRefusal, Observation, discardable};
+    let h = H::hosted().await;
+    let (did, at) = h.create().await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let mut plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    plan.state = vta_key_roles::plan::PlanState::Applying { since: 0 };
+    let entry_version = plan.prepared.as_ref().unwrap()["versionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let head = h.head(&did).await;
+    let now = chrono::Utc::now().timestamp();
+    let served = |v: &str| Observation {
+        publish_attempts: 1,
+        last_publish_at: Some(0),
+        host_version_id: Some(v.to_string()),
+        host_read_at: Some(now),
+        alerted_at: None,
+    };
+    // 1. The host serves another version.
+    assert_eq!(
+        discardable(&plan, Some(&head), &served("9-QmElsewhere"), now, false),
+        Ok(())
+    );
+    // 2. The base is missing from the local log (or ahead of it).
+    let mut behind = plan.clone();
+    behind.base_version_id = Some("9-QmRestored".into());
+    behind.prepared.as_mut().unwrap()["baseVersionId"] = json!("9-QmRestored");
+    assert_eq!(
+        discardable(&behind, Some(&head), &served(&at), now, false),
+        Ok(())
+    );
+    assert!(matches!(
+        discardable(&behind, Some(&head), &Observation::default(), now, false),
+        Err(DiscardRefusal::NoHostEvidence(_))
+    ));
+    assert_eq!(
+        discardable(&behind, Some(&head), &served(&entry_version), now, false),
+        Err(DiscardRefusal::EntryCommitted(entry_version.clone()))
+    );
+    // 3. The held entry is unreadable: only the host serving exactly the
+    // local head is evidence.
+    let mut unreadable = plan.clone();
+    unreadable.prepared = Some(json!({ "unreadable": true }));
+    assert_eq!(
+        discardable(&unreadable, Some(&head), &served(&at), now, false),
+        Ok(())
+    );
+    assert!(matches!(
+        discardable(
+            &unreadable,
+            Some(&head),
+            &served("9-QmElsewhere"),
+            now,
+            false
+        ),
+        Err(DiscardRefusal::NoHostEvidence(_))
+    ));
+    let mut unrecorded = served(&at);
+    unrecorded.last_publish_at = None;
+    assert!(matches!(
+        discardable(&unreadable, Some(&head), &unrecorded, now, false),
+        Err(DiscardRefusal::NoHostEvidence(_))
+    ));
+    // What can be read of it still counts: its entry in the local history.
+    let mut half = plan.clone();
+    half.prepared = Some(json!({ "versionId": at, "unknownMember": 1 }));
+    assert_eq!(
+        discardable(&half, Some(&head), &served(&at), now, false),
+        Err(DiscardRefusal::EntryCommitted(at.clone()))
+    );
+    // Self-published: no host to read.
+    let mut self_published = head.clone();
+    self_published.record.server_id = "serverless".into();
+    for p in [&behind, &unreadable] {
+        assert_eq!(
+            discardable(
+                p,
+                Some(&self_published),
+                &Observation::default(),
+                now,
+                false
+            ),
+            Ok(())
+        );
+    }
+
+    // End to end for the unreadable entry: the reconciler records the read,
+    // and the discard quarantines it.
+    edit_plan(&h, &stuck, |p| {
+        p["prepared"] = json!({ "unreadable": true })
+    })
+    .await;
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    skew.advance(reconcile::DISCARD_QUIESCENCE_SECS + 1);
+    reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    skew.advance(crate::operations::did_webvh::key_roles::APPLY_LEASE_SECS);
+    let discarded = reconcile::discard(
+        &stores(&h),
+        &stuck,
+        "operator",
+        "unreadable entry",
+        skew.now(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(discarded, reconcile::Discarded::Quarantined(_)));
+    // The identity changes again, routinely.
+    let mut payload = h.change(&did, 2).await;
+    payload["expectedVersionId"] = json!(at);
+    h.update(UPDATE, payload).await;
+}
+
+/// #3242 review: a revocation for compromise that is refused sets nothing
+/// aside. Refused as `VersionMovedPast` — the identity moved past the version
+/// it was previewed on — it leaves the stuck change in flight, not
+/// quarantined, its keys intact through the reconciler's passes.
+#[tokio::test]
+async fn a_refused_compromise_revocation_sets_nothing_aside() {
+    let h = H::hosted().await;
+    let (did, first) = h.create().await;
+    let mut payload = h.change(&did, 1).await;
+    payload["expectedVersionId"] = json!(first);
+    h.update(UPDATE, payload).await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    let successor = successor_key(&h.plans().get(&stuck).await.unwrap().unwrap());
+
+    let refused = compromise_change_on(&h, &did, 5, Some(&first)).await;
+    assert!(
+        matches!(
+            refused,
+            Err(append::ApplyError::Stale(
+                vta_key_roles::plan::StaleReason::VersionMovedPast
+            ))
+        ),
+        "{refused:?}"
+    );
+    let still = h.plans().get(&stuck).await.unwrap().expect("not set aside");
+    assert!(still.holds_signed_entry());
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+    assert!(
+        !h.audit_text().await.contains("reason=compromiseRevocation"),
+        "nothing was set aside"
+    );
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    for _ in 0..2 {
+        skew.advance(600);
+        reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    }
+    assert!(!destroyed(&h, &successor).await, "its keys are intact");
+}
+
+/// #3242 review: a change in flight whose entry is already in the local log,
+/// but not at its head, is committed here: it is never quarantined (it would
+/// be kept for ever, its keys never activated). The revocation is refused,
+/// setting nothing aside.
+#[tokio::test]
+async fn a_change_whose_entry_the_log_holds_is_never_set_aside() {
+    let h = H::hosted().await;
+    let (did, first) = h.create().await;
+    let mut payload = h.change(&did, 1).await;
+    payload["expectedVersionId"] = json!(first);
+    h.update(UPDATE, payload).await;
+    let (_, stuck) = stalled_with_entry(&h, &did, 1).await;
+    // Its entry, as far as it can be read, is the identity's first version.
+    edit_plan(&h, &stuck, |p| p["prepared"]["versionId"] = json!(first)).await;
+    let signed = signatures(&h).await;
+    let refused = compromise_change(&h, &did, 5).await;
+    assert!(
+        matches!(refused, Err(append::ApplyError::App(AppError::Conflict(_)))),
+        "{refused:?}"
+    );
+    assert_eq!(signatures(&h).await, signed, "nothing was signed");
+    assert!(h.plans().get(&stuck).await.unwrap().is_some());
+    assert!(h.plans().quarantined().await.unwrap().is_empty());
+}
+
+// ---- #3242 re-review: the set-aside's undo, and the stale copy ----
+
+/// A change claimed for `did` that signed nothing — the plan the quarantine
+/// rules would destroy the keys of (`(_, None)`) — as its `previewId`.
+async fn claimed_unsigned(h: &H, did: &str, at: &str) -> String {
+    let apply = h.approved(h.change(did, 1).await).await;
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    let digest = request_digest(UPDATE, &apply).unwrap();
+    h.plans()
+        .claim(
+            &preview_id,
+            &ApplyRequest {
+                type_uri: UPDATE,
+                caller: &h.admin,
+                request_digest: &digest,
+                current_version_id: Some(at),
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+    preview_id
+}
+
+/// The outstanding-plan rows (`open:`), as stored.
+async fn open_rows(h: &H) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut rows = Vec::new();
+    for key in h
+        .state
+        .dids_plans_ks
+        .prefix_keys(b"open:".to_vec())
+        .await
+        .unwrap()
+    {
+        let value = h.state.dids_plans_ks.get_raw(key.clone()).await.unwrap();
+        rows.push((key, value));
+    }
+    rows
+}
+
+/// An audit trail that refuses every write and, as it does, occupies `jam`
+/// with a row no build reads as a plan: the storage failure that keeps a
+/// quarantined plan from being put back.
+struct Jamming {
+    ks: vti_common::store::KeyspaceHandle,
+    jam: String,
+}
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for Jamming {
+    async fn record(
+        &self,
+        _entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), AppError> {
+        self.ks
+            .insert_raw(self.jam.clone(), b"jammed".to_vec())
+            .await?;
+        Err(AppError::Internal("audit down".into()))
+    }
+}
+
+/// #3242 re-review: a set-aside whose audit row cannot be written is undone;
+/// a plan the undo cannot put back is kept quarantined, marked as set aside
+/// for the revocation, and its keys are never destroyed — though it signed
+/// nothing, the case the quarantine rules otherwise destroy at once. The
+/// reconciler keeps it while it still cannot be put back, and puts it back,
+/// exactly as it was, once it can.
+#[tokio::test]
+async fn a_set_aside_the_undo_cannot_put_back_keeps_its_keys_until_the_reconciler_does() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let successor = successor_key(&plan);
+    let rows = open_rows(&h).await;
+    assert!(!rows.is_empty());
+    let own = "pv_revocation_not_held_000";
+
+    let config = h.state.config.read().await.clone();
+    let sink: vta_audit::SharedAuditSink = std::sync::Arc::new(Jamming {
+        ks: h.state.dids_plans_ks.clone(),
+        jam: format!("plan:{stuck}"),
+    });
+    let mut deps = deps_of(&h, &config);
+    deps.audit = &sink;
+    let head = h.head(&did).await;
+    let clearance = reconcile::prepare_for_compromise(&deps, &head, own)
+        .await
+        .unwrap();
+    let refused =
+        reconcile::set_aside_for_compromise(&deps, &head, own, &h.admin, "test", clearance).await;
+    assert!(
+        matches!(&refused, Err(AppError::Internal(m)) if m.contains(&stuck)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        h.plans().set_aside_for(&stuck).await.unwrap().as_deref(),
+        Some(own),
+        "kept, marked as owed an undo"
+    );
+    assert_eq!(
+        h.plans().get_quarantined(&stuck).await.unwrap().as_ref(),
+        Some(&plan)
+    );
+
+    // Still jammed: kept with its keys, pass after pass.
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let clock = skew.clock();
+    for _ in 0..2 {
+        skew.advance(600);
+        let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+        assert!(done.is_empty(), "{done:?}");
+    }
+    assert!(!destroyed(&h, &successor).await, "never destroyed");
+
+    // Unjammed: put back, as it was.
+    h.state
+        .dids_plans_ks
+        .remove(format!("plan:{stuck}"))
+        .await
+        .unwrap();
+    skew.advance(600);
+    let done = reconcile::reconcile_stalled(&deps, &clock).await.unwrap();
+    assert_eq!(
+        done.first(),
+        Some(&(
+            stuck.clone(),
+            reconcile::Reconciled::Restored {
+                superseded_by: own.into()
+            }
+        )),
+        "{done:?}"
+    );
+    assert!(h.plans().get_quarantined(&stuck).await.unwrap().is_none());
+    assert!(h.plans().set_aside_for(&stuck).await.unwrap().is_none());
+    assert!(!destroyed(&h, &successor).await);
+    assert_eq!(
+        open_rows(&h).await,
+        rows,
+        "its outstanding-plan rows are back"
+    );
+}
+
+/// #3242 re-review: a set-aside the revocation's own undo puts back is exact
+/// — the plan, its outstanding-plan rows, and what was recorded of it.
+#[tokio::test]
+async fn an_undone_set_aside_puts_the_plan_back_exactly() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let rows = open_rows(&h).await;
+    let now = chrono::Utc::now().timestamp();
+    let obs = h.plans().record_publish_attempt(&stuck, now).await.unwrap();
+    let own = "pv_revocation_not_held_001";
+
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let head = h.head(&did).await;
+    let clearance = reconcile::prepare_for_compromise(&deps, &head, own)
+        .await
+        .unwrap();
+    let set_aside =
+        reconcile::set_aside_for_compromise(&deps, &head, own, &h.admin, "test", clearance)
+            .await
+            .unwrap();
+    assert_eq!(set_aside, vec![plan.clone()]);
+    assert!(open_rows(&h).await.is_empty(), "unindexed while set aside");
+    // The sweep, which runs without the lock, keeps what was recorded of a
+    // quarantined plan.
+    crate::operations::dids::plans::sweep(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.audit_sink,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.plans().observation(&stuck).await.unwrap(), obs);
+
+    reconcile::undo_set_aside(&deps, &h.plans(), &set_aside, &did, own, &h.admin, "test")
+        .await
+        .unwrap();
+    assert_eq!(h.plans().get(&stuck).await.unwrap().as_ref(), Some(&plan));
+    assert_eq!(open_rows(&h).await, rows);
+    assert_eq!(h.plans().observation(&stuck).await.unwrap(), obs);
+    assert!(h.plans().set_aside_for(&stuck).await.unwrap().is_none());
+    // A routine change is held by it again (`rotationInProgress`).
+    let mut dry = h.change(&did, 2).await;
+    dry["dryRun"] = json!(true);
+    assert_ne!(h.call(dry).await["payload"]["outcome"], "preview");
+}
+
+/// #3242 re-review: the reconciler lists the quarantined plans before it
+/// takes an identity's update lock. A plan put back in between — an undone
+/// set-aside or discard — is judged as it is under the lock, not from the
+/// copy listed: it is not quarantined, and nothing of it is destroyed.
+#[tokio::test]
+async fn a_quarantined_plan_put_back_before_the_lock_is_not_destroyed() {
+    let h = H::new().await;
+    let (did, at) = h.create().await;
+    let stuck = claimed_unsigned(&h, &did, &at).await;
+    let plan = h.plans().get(&stuck).await.unwrap().unwrap();
+    let successor = successor_key(&plan);
+    assert!(h.plans().quarantine(&plan).await.unwrap());
+    let listed = h.plans().quarantined().await.unwrap();
+    assert_eq!(listed, vec![plan.clone()]);
+    // Put back while the reconciler waited for the lock.
+    h.plans().unquarantine(&plan).await.unwrap();
+
+    let config = h.state.config.read().await.clone();
+    let deps = deps_of(&h, &config);
+    let skew = Skew::default();
+    let settled = reconcile::settle_quarantined(&deps, &listed[0], &skew.clock())
+        .await
+        .unwrap();
+    assert_eq!(settled, None);
+    assert!(!destroyed(&h, &successor).await, "its keys are intact");
+    assert_eq!(h.plans().get(&stuck).await.unwrap().as_ref(), Some(&plan));
 }

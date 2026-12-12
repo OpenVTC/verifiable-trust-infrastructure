@@ -1400,4 +1400,209 @@ async fn a_raise_must_match_its_preview() {
     for (what, e) in cases {
         assert!(raise_matches_preview(&plan, &head, &e).is_err(), "{what}");
     }
+    // #3241: any parameter the preview does not show is refused, not ignored.
+    for (member, value) in [
+        ("deactivated", json!(true)),
+        ("witness", json!({ "threshold": 1, "witnesses": [] })),
+        ("watchers", json!(["https://watcher.example/"])),
+        ("ttl", json!(60)),
+        ("portable", json!(true)),
+    ] {
+        let mut e = entry(document.clone(), json!([commitment]), json!([revealed]));
+        let mut line: Value = serde_json::from_str(&e.log_entry).unwrap();
+        line["parameters"][member] = value;
+        e.log_entry = line.to_string();
+        let refused = raise_matches_preview(&plan, &head, &e);
+        assert!(
+            refused.as_ref().is_err_and(|why| why.contains(member)),
+            "{member}: {refused:?}"
+        );
+    }
+}
+
+// ---- A revocation for compromise past a stuck change (#3240, VTI-KEY-182) ----
+
+/// VTI-KEY-182: a raise that revokes the replaced keys for compromise is a
+/// revocation for compromise, and no pending change blocks it. Here the
+/// stuck change is a claimed raise whose held entry this build cannot read:
+/// a routine raise is still `rotationInProgress`, and the compromise raise is
+/// previewed past it (the same caller's, same roles), applied, and sets it
+/// aside — quarantined, audited.
+#[tokio::test]
+async fn a_compromise_raise_proceeds_past_a_stuck_change_vti_key_182() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let stuck = claimed_upgrade_plan(&h, &did).await;
+    let key = format!("plan:{stuck}");
+    let raw = h
+        .state
+        .dids_plans_ks
+        .get_raw(key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut plan: Value = serde_json::from_slice(&raw).unwrap();
+    plan["prepared"] = json!({ "unreadable": true });
+    h.state
+        .dids_plans_ks
+        .insert_raw(key, serde_json::to_vec(&plan).unwrap())
+        .await
+        .unwrap();
+
+    let b = h
+        .call(
+            &sa,
+            UPGRADE,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire", "dryRun": true }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:rotationInProgress", "{b}");
+
+    let applied = h
+        .raise(
+            &sa,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "revoke",
+                    "compromisedSince": "2026-01-01T00:00:00Z" }),
+        )
+        .await;
+    assert_eq!(applied["assuranceLevel"], 2);
+    let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
+    assert!(plans.get(&stuck).await.unwrap().is_none());
+    assert_eq!(
+        plans
+            .quarantined()
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.preview_id.clone())
+            .collect::<Vec<_>>(),
+        vec![stuck.clone()]
+    );
+    assert!(
+        h.audit_text()
+            .await
+            .contains(&format!("previewId={stuck} reason=compromiseRevocation"))
+    );
+}
+
+// ---- A raise that does not match its preview (#3241) ----
+
+/// #3241, VTI-KEY-180: a signed raise whose entry is not its preview's is
+/// neither held nor published, and its plan is set aside rather than released
+/// — the level-1 key's one admission is spent on it — with a refusal naming
+/// the recovery: rotate the level-1 key, then preview again. Resending the
+/// request is `previewStale`, not a retry for nothing.
+#[tokio::test]
+async fn a_raise_that_does_not_match_its_preview_is_set_aside_3241() {
+    use crate::operations::did_webvh::key_role_append::{
+        ApplyArgs, ApplyError, EntryAuthority, EntryChange, claim_and_append,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let before = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+    let b = h.call(&sa, UPGRADE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    let held = h.call(&sa, UPGRADE, apply.clone()).await;
+    h.approve(&sa, &held).await;
+
+    let config = h.state.config.read().await.clone();
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
+    let digest = vta_key_roles::plan::request_digest(UPGRADE, &apply).unwrap();
+    let out = claim_and_append(
+        &deps,
+        &sa.auth,
+        ApplyArgs {
+            type_uri: UPGRADE,
+            did: &did,
+            preview_id: &preview_id,
+            request_digest: &digest,
+            head_version_id: &before.version_id,
+            step_up: true,
+            authority: EntryAuthority::RaiseFromLevelOne,
+        },
+        // Not the document the approver was shown.
+        |plan| {
+            let mut doc = plan.preview["document"].clone();
+            doc["alsoKnownAs"] = json!(["https://elsewhere.example/"]);
+            Ok(EntryChange {
+                document: Some(doc),
+            })
+        },
+        "test",
+    )
+    .await;
+    let why = match out {
+        Err(ApplyError::PreviewMismatch(why)) => why,
+        other => panic!("not refused as a mismatch: {other:?}"),
+    };
+    assert!(why.contains("set aside"), "{why}");
+    assert!(why.contains("vta/webvh/dids/rotate-keys"), "{why}");
+    assert!(why.contains("preview the upgrade again"), "{why}");
+    let plan = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks)
+        .get(&preview_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(plan.state, vta_key_roles::plan::PlanState::Aborted { .. }),
+        "{:?}",
+        plan.state
+    );
+    assert!(plan.prepared.is_none(), "nothing held");
+    let after = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    assert_eq!(after.version_id, before.version_id, "nothing published");
+    // The same request again: stale, not refused at the key's door.
+    let again = h.call(&sa, UPGRADE, apply).await;
+    assert_eq!(code(&again), "vta/dids:previewStale", "{again}");
+}
+
+/// #3242 review: a compromise raise refused at the raise door — the level-1
+/// key's one admission already spent — sets nothing aside: the stuck change
+/// stays in flight, not quarantined, and nothing is audited as superseded.
+#[tokio::test]
+async fn a_compromise_raise_refused_at_the_door_sets_nothing_aside() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    let key = level_one_key(&h, &did).await;
+    admit(&h, &did, &key)
+        .await
+        .expect("the one admission, spent");
+    let stuck = claimed_upgrade_plan(&h, &did).await;
+    let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
+
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "revoke",
+                          "compromisedSince": "2026-01-01T00:00:00Z" });
+    let b = h.call(&sa, UPGRADE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = h.call(&sa, UPGRADE, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let refused = h.call(&sa, UPGRADE, apply).await;
+    // The raise door's own refusal — not one before the set-aside's checks,
+    // which would leave this test passing vacuously (#3242 re-review).
+    assert_eq!(code(&refused), "permissionDenied", "{refused}");
+    assert!(
+        refused["payload"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("key role:")),
+        "{refused}"
+    );
+
+    let plan = plans.get(&stuck).await.unwrap().expect("not set aside");
+    assert!(matches!(
+        plan.state,
+        vta_key_roles::plan::PlanState::Applying { .. }
+    ));
+    assert!(plans.quarantined().await.unwrap().is_empty());
+    assert!(
+        !h.audit_text().await.contains("reason=compromiseRevocation"),
+        "nothing was set aside"
+    );
 }
