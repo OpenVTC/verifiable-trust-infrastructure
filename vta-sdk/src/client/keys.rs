@@ -34,8 +34,8 @@ fn key_body(key: KeyRef<'_>) -> serde_json::Value {
 }
 
 /// Refuse a `keys/sign-document` answer whose proof is not in the
-/// `proofValue` base its cryptosuite fixes (`keys/sign-document/0.4`,
-/// *Conformance*: a producer **MUST** refuse one). 0.4's schema admits `z` and
+/// `proofValue` base its cryptosuite fixes (`keys/sign-document/0.4` and 0.5,
+/// *Conformance*: a producer **MUST** refuse one). Their schemas admit `z` and
 /// `u` under every suite, so the schema check the response already passed does
 /// not catch a proof in the wrong one.
 #[cfg(feature = "client")]
@@ -431,12 +431,14 @@ impl VtaClient {
         .await
     }
 
-    /// `keys/sign-document/0.4` — a Data Integrity proof over `document` from a
+    /// `keys/sign-document/0.5` — a Data Integrity proof over `document` from a
     /// key that never leaves the VTA, made as the DID the document names in
     /// `issuer` or `controller`, under the suite the key decides:
     /// `eddsa-jcs-2022` (Ed25519), `mldsa44-jcs-2024` / `mldsa65-jcs-2024`
     /// (ML-DSA-44 / -65, `proofValue` base64url) or `mldsa87-jcs-2024`
-    /// (ML-DSA-87). A VTA that predates 0.4 is asked 0.3, then 0.2.
+    /// (ML-DSA-87). The signer may be a DID of up to 4,096 characters, so an
+    /// ML-DSA-65 or -87 key's own `did:key` signs. A VTA that predates 0.5 is
+    /// asked 0.4 (signer DIDs of up to 2,048 characters), then 0.3, then 0.2.
     /// `proof_purpose` is `assertionMethod` when `None`.
     ///
     /// A proof whose `proofValue` is not in the base its suite fixes is
@@ -464,24 +466,32 @@ impl VtaClient {
         // whole.
         serde_json::from_value::<SignDocumentPayload>(body.clone())
             .map_err(|e| VtaError::Validation(format!("keys/sign-document request: {e}")))?;
-        // `keys/sign-document/0.4` also signs with an ML-DSA-44 or -65 key
+        // `keys/sign-document/0.5` admits a signer DID of up to 4,096
+        // characters, 0.4 also signs with an ML-DSA-44 or -65 key
         // (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`), 0.3 with an ML-DSA-87 one
         // (`mldsa87-jcs-2024`); the request is the same at each, so a VTA that
-        // predates a version is asked the one before it.
+        // predates a version is asked the one before it. An earlier version's
+        // response is a 0.5 one too: each only narrows what 0.5 admits.
         let response: crate::protocols::key_management::sign_document::SignDocumentResponse =
             match self
-                .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, body.clone(), 30)
+                .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5, body.clone(), 30)
                 .await
             {
-                Err(VtaError::UnsupportedTaskType { .. }) => {
-                    self.rpc_tt_or_earlier(
-                        trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
-                        trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
-                        body,
-                        30,
-                    )
-                    .await?
-                }
+                Err(VtaError::UnsupportedTaskType { .. }) => match self
+                    .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, body.clone(), 30)
+                    .await
+                {
+                    Err(VtaError::UnsupportedTaskType { .. }) => {
+                        self.rpc_tt_or_earlier(
+                            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+                            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
+                            body,
+                            30,
+                        )
+                        .await?
+                    }
+                    other => other?,
+                },
                 other => other?,
             };
         check_document_proof_base(&response)?;

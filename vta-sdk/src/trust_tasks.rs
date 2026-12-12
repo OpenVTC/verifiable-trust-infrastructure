@@ -531,9 +531,19 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str =
 /// without padding (`u`). Each suite fixes its base, and a proof in the other
 /// is refused (VTI-KEY-222 asks a proof per published ML-DSA attestation key
 /// algorithm). Not declared to extend 0.3: widening `proofValue` is not an
-/// addition.
+/// addition. A signer DID over the 2,048 characters its `signerDid` admits is
+/// refused `failedPrecondition` before signing.
+#[allow(deprecated)] // superseded by 0.5, still served
 pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str =
     <vti_specs::keys::sign_document::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `keys/sign-document/0.5` — `keys/sign-document/0.4` (which it extends), with
+/// `signerDid` admitting 4,096 characters instead of 2,048, so an ML-DSA-65 or
+/// ML-DSA-87 key's own `did:key` (at most 3,552 characters) may sign. A signer
+/// DID over 4,096 characters is still refused `failedPrecondition` before
+/// signing.
+pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str =
+    <vti_specs::keys::sign_document::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
@@ -3890,6 +3900,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_JWS_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_4,
+    TASK_KEYS_SIGN_DOCUMENT_0_5,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,

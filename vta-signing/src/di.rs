@@ -128,7 +128,8 @@ pub enum DocumentSuites {
     /// these versions fix for every proof, so neither ML-DSA-44 nor ML-DSA-65
     /// has a suite here.
     Through0_3,
-    /// `keys/sign-document/0.4`: 0.3's two, `mldsa44-jcs-2024` and
+    /// `keys/sign-document/0.4` and `0.5` (which extends 0.4 and changes only
+    /// the `signerDid` bound): 0.3's two, `mldsa44-jcs-2024` and
     /// `mldsa65-jcs-2024`.
     From0_4,
 }

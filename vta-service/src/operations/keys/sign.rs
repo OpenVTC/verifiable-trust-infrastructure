@@ -541,9 +541,9 @@ pub enum ProtocolSignRefusal {
     /// `active`.
     KeyNotActive(String),
     /// `keys/sign-document:failedPrecondition` — the signer DID is longer than
-    /// the 2,048 characters the response's `signerDid` admits (an ML-DSA
-    /// `did:key`), refused before anything is signed (`keys/sign-document/0.3`
-    /// item 6).
+    /// the response's `signerDid` admits at the version asked (2,048 characters
+    /// through 0.4, which an ML-DSA-65 or -87 `did:key` exceeds; 4,096 at 0.5),
+    /// refused before anything is signed (`keys/sign-document` item 6).
     SignerDidTooLong(String),
     /// `…:keyTypeUnsupported`, with the key's type.
     KeyTypeUnsupported(KeyType),
@@ -846,20 +846,31 @@ pub struct SignedDocument {
 /// (`keys/sign-document` item 10).
 pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 
-/// The `maxLength` of `keys/sign-document`'s response `signerDid`. A longer
-/// signer DID — a `did:key` encoding an ML-DSA key — is refused before signing
-/// (`keys/sign-document/0.3` item 6); `signer_did_bound_is_the_pinned_schemas`
-/// holds it to the pinned bundles.
-pub(crate) const SIGNER_DID_MAX_CHARS: usize = 2048;
+/// The `maxLength` of `keys/sign-document/0.5`'s response `signerDid`: 4,096
+/// characters, which every `did:key` of a key type that signs a document fits
+/// (an ML-DSA-87 one, the longest, is at most 3,552). A longer signer DID is
+/// refused before signing (item 6); `signer_did_bounds_are_the_pinned_schemas`
+/// holds it to the pinned bundle.
+pub(crate) const SIGNER_DID_MAX_CHARS: usize = 4096;
 
-/// `keys/sign-document/0.1` – `0.4`: a Data Integrity proof over a JSON
+/// The `maxLength` of `signerDid` in `keys/sign-document/0.1` – `0.4`'s
+/// responses: 2,048 characters, which an ML-DSA-65 or -87 key's own `did:key`
+/// exceeds. A request at one of those versions with a longer signer DID is
+/// still refused `failedPrecondition` before signing — never answered with a
+/// `signerDid` its schema cannot carry.
+pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
+
+/// `keys/sign-document/0.1` – `0.5`: a Data Integrity proof over a JSON
 /// document — `eddsa-jcs-2022` for an Ed25519 key, at `0.3` (`vocabulary`)
-/// `mldsa87-jcs-2024` for an ML-DSA-87 one, and at `0.4` (`suites`)
+/// `mldsa87-jcs-2024` for an ML-DSA-87 one, and from `0.4` (`suites`)
 /// `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for an ML-DSA-44 / -65 one, their
 /// `proofValue` base64url: the key decides the suite — from a key that never
 /// leaves the VTA, made **only as the DID
 /// the document names** in `issuer` or `controller`, and only for a
-/// relationship that DID's document grants the key.
+/// relationship that DID's document grants the key. The signer DID may be at
+/// most `signer_did_max_chars` long — the version's `signerDid` bound
+/// (`SIGNER_DID_MAX_CHARS` at 0.5, `SIGNER_DID_MAX_CHARS_THROUGH_0_4`
+/// before).
 ///
 /// The checks run in the specification's order — the document's own before the
 /// key is looked up, the key's DID document after — so no refusal says
@@ -902,6 +913,7 @@ pub async fn sign_document(
     domain: Option<&str>,
     vocabulary: KeysVocabulary,
     suites: vta_signing::di::DocumentSuites,
+    signer_did_max_chars: usize,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
@@ -930,17 +942,18 @@ pub async fn sign_document(
     // Items 3 – 4: the document alone.
     let signer = document_signer(document)?;
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
-    // response can name (item 6, failedPrecondition, before any signing); and
+    // version's response can name (item 6, failedPrecondition, before any
+    // signing: 4,096 characters at 0.5, 2,048 before); and
     // a key whose suite this version defines (item 7): Ed25519 signs
     // `eddsa-jcs-2022`, at 0.3 ML-DSA-87 signs `mldsa87-jcs-2024`, and at 0.4
     // ML-DSA-44 / -65 sign `mldsa44-jcs-2024` / `mldsa65-jcs-2024` (`suites`).
     // The key alone decides the suite; the version, whether it may answer.
     let (record, algorithm, _) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
-    if signer.chars().count() > SIGNER_DID_MAX_CHARS {
+    if signer.chars().count() > signer_did_max_chars {
         return Err(ProtocolSignRefusal::SignerDidTooLong(format!(
-            "the signer DID is {} characters, longer than the {SIGNER_DID_MAX_CHARS} a \
-             keys/sign-document response admits; sign as a DID whose identifier does not \
-             carry the key, such as a did:webvh",
+            "the signer DID is {} characters, longer than the {signer_did_max_chars} this \
+             version's keys/sign-document response admits; ask keys/sign-document/0.5, or \
+             sign as a DID whose identifier does not carry the key, such as a did:webvh",
             signer.chars().count()
         )));
     }
