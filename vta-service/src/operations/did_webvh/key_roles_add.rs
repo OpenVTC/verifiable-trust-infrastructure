@@ -1,5 +1,5 @@
-//! `vta/dids/keys/add/1.1` and `1.2` under the did:webvh profile (key-roles
-//! plan, step 8c; `vta/dids/keys/add/1.2`, *Conformance*; CONVENTIONS §2,
+//! `vta/dids/keys/add/1.1`, `1.2` and `1.3` under the did:webvh profile
+//! (key-roles plan, step 8c; `vta/dids/keys/add/1.3`, *Conformance*; CONVENTIONS §2,
 //! §6, §7, §12, §14).
 //!
 //! A key joins the `attestation`, `operational` or `messaging` role of a
@@ -38,7 +38,10 @@
 //! **Versions.** 1.2 speaks `vta/dids/_shared/0.3`, whose `KeyType` has
 //! `mldsa87`; 1.1 speaks 0.2, which has not, so a 1.1 request for one is
 //! `vta/dids:unsupportedKeyType` — refused, never answered with a type its
-//! response cannot name. The quorum CONVENTIONS §6.5 recommends for an
+//! response cannot name. 1.3 is 1.2 declaring the two family codes this task
+//! reaches, `methodNotEligible` and `assuranceLevelMismatch`; a 1.1 or 1.2
+//! caller is sent the code its version declares for the same refusal
+//! ([`as_declared`]). The quorum CONVENTIONS §6.5 recommends for an
 //! `attestation` key (SHOULD, two) is the approvals floor of step 12.
 //!
 //! Every outcome is audited `did.keys.add` — applied, held, or refused with
@@ -97,7 +100,11 @@ pub enum KeyRoleAdd {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum KeyRoleAddError {
-    /// A code `vta/dids/keys/add` declares.
+    /// A `vta/dids` family code, as the requested version of
+    /// `vta/dids/keys/add` sends it: one it declares. A code only 1.3
+    /// declares (`methodNotEligible`, `assuranceLevelMismatch`) reaches a
+    /// 1.1 or 1.2 caller as the code that version declares for the same
+    /// refusal ([`as_declared`]).
     Refused {
         code: &'static str,
         message: String,
@@ -174,7 +181,7 @@ fn not_found(did: &str) -> KeyRoleAddError {
     )
 }
 
-/// `vta/dids/keys/add/1.1` or `1.2` for `auth`. `raw` has already been read
+/// `vta/dids/keys/add/1.1`, `1.2` or `1.3` for `auth`. `raw` has already been read
 /// against the task's schema.
 pub async fn add_key_role_key(
     deps: &AppendDeps<'_>,
@@ -184,7 +191,9 @@ pub async fn add_key_role_key(
     raw: &Value,
 ) -> Result<KeyRoleAdd, KeyRoleAddError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
-    let outcome = add(deps, stores, auth, type_uri, did, raw).await;
+    let outcome = add(deps, stores, auth, type_uri, did, raw)
+        .await
+        .map_err(|e| as_declared(type_uri, e));
     let role = raw.get("role").and_then(Value::as_str).unwrap_or("");
     let key_type = raw.get("keyType").and_then(Value::as_str).unwrap_or("");
     let (result, detail) = match &outcome {
@@ -237,6 +246,42 @@ pub async fn add_key_role_key(
     )
     .await;
     outcome
+}
+
+/// `e` as `type_uri`'s version declares it (CONVENTIONS §17: a task sends
+/// only the family codes it declares).
+///
+/// 1.3 declares every code this operation reaches. 1.1 and 1.2 do not
+/// declare two of them, and each has a declared code that states the same
+/// refusal honestly:
+///
+/// - `methodNotEligible` (a held identity under a method with no key-role
+///   profile, such as did:key) is `notKeyRoleIdentity`: such an identity was
+///   not, and cannot be, created with key roles. `details.missing` belongs to
+///   the undeclared code and is dropped.
+/// - `assuranceLevelMismatch` (a level-3 identity: this VTA would derive the
+///   key, a lower level) is `unsupportedKeyType`, which 1.1 and 1.2 declare
+///   for a key that "cannot be minted for the role's custody" — exactly
+///   this VTA's position at level 3, and the code `create` sends for a
+///   level-3 request.
+///
+/// The audit row records the code sent.
+fn as_declared(type_uri: &str, e: KeyRoleAddError) -> KeyRoleAddError {
+    let older = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2;
+    match e {
+        KeyRoleAddError::Refused { code, message, .. }
+            if older && code == vta_key_roles::METHOD_NOT_ELIGIBLE =>
+        {
+            refused(vta_key_roles::NOT_KEY_ROLE_IDENTITY, message)
+        }
+        KeyRoleAddError::Refused { code, message, .. }
+            if older && code == ASSURANCE_LEVEL_MISMATCH =>
+        {
+            refused(vta_key_roles::UNSUPPORTED_KEY_TYPE, message)
+        }
+        e => e,
+    }
 }
 
 /// The request, read.
