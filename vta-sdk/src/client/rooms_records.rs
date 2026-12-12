@@ -37,11 +37,11 @@ use crate::trust_tasks;
 
 #[allow(deprecated)] // act/0.11: still served and sent; 0.12 adds only rooms/watch
 use vti_specs::rooms::keys::act::v0_11 as act;
-use vti_specs::rooms::keys::{browse::v0_6 as browse, read::v0_2 as read};
+use vti_specs::rooms::keys::{browse::v0_7 as browse, read::v0_2 as read};
 
 /// The order a browse lists a room in (`rooms/_shared/0.2` `ListOrder`): `oldestFirst`,
 /// the default, or `newestFirst`, which reads the room's head first.
-pub use vti_specs::rooms::keys::browse::v0_6::ListOrder as RoomListOrder;
+pub use vti_specs::rooms::keys::browse::v0_7::ListOrder as RoomListOrder;
 
 /// Round-trip timeout (seconds) for one record or a listing: one host request at the VTA, a
 /// trace to check, possibly a repair.
@@ -211,7 +211,7 @@ pub fn check_record_members(
 }
 
 impl VtaClient {
-    /// `rooms/keys/browse/0.6` — the room's records at `host_did`, metadata only, read as the
+    /// `rooms/keys/browse/0.7` — the room's records at `host_did`, metadata only, read as the
     /// member and checked against what the host committed to. Rows are `RecordMetadataV3` as
     /// the host's `rooms/records/list` served them: `createdAt`, `bodyStoredAt`,
     /// `createdBy` (`open` and `attributed`) and `kind` (`open`), absent where the host
@@ -220,7 +220,9 @@ impl VtaClient {
     /// `complete: false` with the `nextCursor` to pass back as [`RoomBrowse::cursor`]. With
     /// [`RoomBrowse::before_version`] only records below it are listed — "load older".
     ///
-    /// A VTA that does not serve 0.6 is asked browse/0.5 — only for a browse that
+    /// 0.7 is 0.6 with its DID members admitting 4,096 characters (trust-tasks-tf #1552); a
+    /// VTA that does not serve it is asked browse/0.6, the same request. A VTA that does not
+    /// serve 0.6 either is asked browse/0.5 — only for a browse that
     /// [`RoomBrowse::needs_v0_6`] says does not need it, since it would list without the
     /// bound. A host that serves no `rooms/records/list/0.8` answers a browse naming
     /// `before_version` `hostRefused`. A VTA that does not serve 0.5 either is asked
@@ -263,8 +265,8 @@ impl VtaClient {
             v0_6["beforeVersion"] = json!(b);
         }
         let mut value = self
-            .dispatch_trust_task(
-                trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_6,
+            .dispatch_rooms_1552(
+                trust_tasks::TASK_ROOMS_KEYS_BROWSE_0_7,
                 v0_6,
                 ROOM_READ_TIMEOUT,
             )

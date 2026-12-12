@@ -786,10 +786,12 @@ When adding a flow, add it here and a line to the root index.
   (`HostCall::settle_refused_list`): only `listInvalid`/`entryNotPermitted`/
   `sequenceConflict` discard the list (and only while still held); the request is then
   refused and never goes on to its own work — `earlierRemovalRefused` at `remove/0.4`,
-  `add/0.3` and `renew/0.2` (trust-tasks-tf #824), the only versions served. A pending
+  `add/0.3` and `renew/0.2` (trust-tasks-tf #824) and at their #1552 successors
+  `remove/0.5`, `add/0.4` and `renew/0.3` (the same handlers), the only versions served;
+  its `details.member` is bounded as the asked version bounds it (2,048 / 4,096). A pending
   removal with no list (a private room's) is settled by item 8.3 alone. `AdvanceCodes`:
-  every version stages `hostUnreachable`; `add/0.3` / `renew/0.2` give `hostRefused`
-  `{code, reason}`, only `remove/0.4` gives it `{stage, code}`.
+  every version stages `hostUnreachable`; `add/0.3`/`0.4` and `renew/0.2`/`0.3` give
+  `hostRefused` `{code, reason}`, only `remove/0.4`/`0.5` gives it `{stage, code}`.
 - **Code**: `vti-rooms/src/{revocation,revocation_tasks,authz}.rs`,
   `vti-rooms-dtg/src/lib.rs` (`verify_room_signed`, `credential_facts`),
   `vti-rooms-host/src/files.rs` (`handle_revocations`, the held transfer steps),
@@ -1125,7 +1127,23 @@ When adding a flow, add it here and a line to the root index.
   `pnm rooms records {prune,retention}`, `pnm rooms prune`.
 - **Docs**: `docs/02-vta/data-rooms.md` (§9, §10.4, §10.5).
 
-### Watching rooms for a client (`rooms/keys/watch/0.1` + `0.2`, `rooms/keys/changed/0.1`)
+### Post-quantum member DIDs in `rooms/*` (trust-tasks-tf #1552)
+- **What**: every `rooms/keys/*` and `rooms/owner/*` task the VTA serves with a DID member
+  has a version admitting 4,096 characters (`act/0.13`, `browse/0.7`, `label/0.2`,
+  `list/0.4`, `profile/{read,write}/0.2`, `read/0.4`, `read-marker/set/0.2`, `watch/0.3`,
+  `owner/group/{create/0.2,add/0.4,remove/0.5,renew/0.3}`, `owner/revoke/0.2`; sent:
+  `changed/0.2`, `read-marker/moved/0.2`), served by its predecessor's handler, which reads
+  the newest types.
+- **Invariants to preserve**: the older version keeps 2,048: the spine's schema check holds
+  its request, and what the VTA puts in a response itself is held by
+  `trust_tasks::room_did_bound` — `act` refuses a longer principal before signing,
+  `list/0.2`/`0.3` leave such an entry out, the notices go at 0.2 only when the DIDs do not
+  fit 0.1. Never answer an older version with a DID its schema cannot carry. The SDK asks
+  the newest first and the predecessor of a VTA without it (`dispatch_rooms_1552`).
+- **Code**: `vta-service/src/trust_tasks/room_did_bound.rs`, the `room_*` handlers,
+  `vta_sdk::client::rooms` (`before_1552`).
+
+### Watching rooms for a client (`rooms/keys/watch/0.1` – `0.3`, `rooms/keys/changed/0.1` + `0.2`)
 - **What**: a wallet with no member keys and no address asks its VTA to watch up to 64
   rooms at one host (trust-tasks-tf #1040). The VTA arms `rooms/watch/0.1` at the host per
   room as the member (presentation narrowed to `read`, member-signed, as `act/0.12`
@@ -1218,7 +1236,7 @@ When adding a flow, add it here and a line to the root index.
   `vta-cli-common/src/commands/acl.rs` (`cmd_acl_rooms`).
 - **Docs**: `docs/02-vta/data-rooms.md` (§7, *Rooms*).
 
-### A member's read marker (`rooms/keys/read-marker/*/0.1`, `rooms/keys/list/0.3`)
+### A member's read marker (`rooms/keys/read-marker/*/0.1` + `0.2`, `rooms/keys/list/0.3` + `0.4`)
 - **What**: the VTA keeps, per room and member, where the member has seen the conversation
   to (`version`, the host's `createdAt`), so every device agrees on unread (trust-tasks-tf
   #1086). `set` merges forward only (greater version, then later `createdAt` as an instant,

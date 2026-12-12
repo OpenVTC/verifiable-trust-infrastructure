@@ -77,7 +77,9 @@ pub const REMOVAL_NOTICE: &str = "Removal ends access to what is written from no
      nothing the member already read, and their authority credential is not revoked: a host \
      honours it until it expires, though on a sealed room it opens nothing written after this.";
 
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const OWNER_GROUP_REMOVE: &str = <owner_remove::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 const OWNER_REVOKE: &str = <owner_revoke::Payload as Payload>::TYPE_URI;
 
 /// What a removal at `vtc/rooms/community/members/remove/0.2` does not do, per tier — the
@@ -139,6 +141,7 @@ fn shape<R: serde::de::DeserializeOwned>(task: &str, answer: &Value) -> Result<R
 ///
 /// A host that did not accept the withdrawal is a refusal or an unknown outcome — never a
 /// removal.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 pub async fn remove_member(
     holder: &KeyHolder,
     room: &OwnedRoom,
@@ -221,6 +224,7 @@ pub async fn remove_member(
 /// refusal; one whose delivery the host did not confirm is an unknown outcome
 /// ([`HolderError::Unavailable`]): only a host that answered with the list's head enforces it
 /// (`rooms/owner/revoke` item 5).
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 pub async fn revoke_at_host(
     holder: &KeyHolder,
     room: &OwnedRoom,
@@ -303,6 +307,7 @@ fn rfc3339(t: DateTime<Utc>) -> String {
 /// advance past, and removed is what is true. A host that did not answer the VTA, or an
 /// answer that cannot be read, is [`HolderError::Unavailable`]: the outcome is unknown and
 /// the VTA settles its own pending advance on the next request.
+#[allow(deprecated)] // still asked at the version before trust-tasks-tf #1552: the community's own DID fits it, and any community VTA serves it
 pub async fn remove_from_group(
     holder: &KeyHolder,
     room_id: &str,

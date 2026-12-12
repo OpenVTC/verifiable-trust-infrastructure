@@ -326,14 +326,14 @@ pub async fn check_statement(
 }
 
 /// Whether `profile` meets `RoomProfile`'s JSON Schema, checked inside the one payload that
-/// carries it whole, `rooms/keys/profile/write/0.1`'s.
+/// carries it whole, `rooms/keys/profile/write/0.2`'s.
 pub fn profile_meets_its_schema(profile: &Value) -> bool {
     let probe = serde_json::json!({
         "roomId": "did:example:room",
         "host": "did:example:host",
         "profile": profile,
     });
-    vta_sdk::schema_cache::check_payload::<vti_specs::rooms::keys::profile::write::v0_1::Payload>(
+    vta_sdk::schema_cache::check_payload::<vti_specs::rooms::keys::profile::write::v0_2::Payload>(
         &probe,
     )
     .is_ok()

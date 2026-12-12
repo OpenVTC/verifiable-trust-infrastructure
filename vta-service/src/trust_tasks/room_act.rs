@@ -344,10 +344,30 @@ pub(super) async fn handle_act_v0_12(
     .await
 }
 
+/// `rooms/keys/act/0.13`: 0.12, its `principal` and the completed document's `issuer`
+/// admitting a 4,096-character DID (trust-tasks-tf #1552) — the one version that acts as a
+/// member whose DID is an ML-DSA-65 or -87 `did:key`. Same table as 0.12.
+pub(super) async fn handle_act_v0_13(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    handle_act(
+        state,
+        auth,
+        doc,
+        room_act::actable_0_12,
+        room_act::is_community_type_0_10,
+    )
+    .await
+}
+
 /// One `rooms/keys/act` request, against the closed table of the version it names
 /// (Recipient item 1). 0.11 extends 0.10, which extends 0.9 and 0.8 — the same request,
-/// response and error codes — so all are read and answered as 0.11's types; only the tables
-/// differ.
+/// response and error codes — so all are read and answered as 0.13's types; only the tables
+/// differ, and the bound on the principal's DID: 2,048 characters before 0.13, 4,096 at it
+/// (trust-tasks-tf #1552). A principal longer than the version admits is refused before
+/// anything is signed as it, never answered with what the version's schema cannot carry.
 async fn handle_act(
     state: &AppState,
     auth: &AuthClaims,
@@ -355,7 +375,26 @@ async fn handle_act(
     actable: fn(&str) -> Option<Option<&'static str>>,
     community: fn(&str) -> bool,
 ) -> TrustTaskOutcome {
-    use vti_specs::rooms::keys::act::v0_12 as spec;
+    use vti_specs::rooms::keys::act::v0_13 as spec;
+
+    let principal_max = if doc.type_uri.to_string().split('#').next()
+        == Some(vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13)
+    {
+        super::room_did_bound::ROOM_DID_MAX_CHARS
+    } else {
+        super::room_did_bound::ROOM_DID_MAX_CHARS_BEFORE_1552
+    };
+    let too_long = |did: &str| {
+        (!super::room_did_bound::fits(did, principal_max)).then(|| {
+            super::room_did_bound::refuse_too_long(
+                &doc,
+                "member to act as",
+                did,
+                principal_max,
+                vta_sdk::trust_tasks::TASK_ROOMS_KEYS_ACT_0_13,
+            )
+        })
+    };
 
     if let Err(r) = super::helpers::require_capability(
         state,
@@ -521,6 +560,9 @@ async fn handle_act(
             if let Err(r) = admit_as(delegate, auth, &doc, &principal.did) {
                 return r;
             }
+            if let Some(r) = too_long(&principal.did) {
+                return r;
+            }
 
             // Item 4: exactly the table's action, and only if the member holds it.
             if let Some(action) = action {
@@ -567,6 +609,9 @@ async fn handle_act(
             if let Err(r) = admit_as(delegate, auth, &doc, &named) {
                 return r;
             }
+            if let Some(r) = too_long(&named) {
+                return r;
+            }
             if crate::operations::persona::persona_key_for(
                 crate::operations::persona::PersonaStores::from_state(state),
                 auth,
@@ -603,6 +648,10 @@ async fn handle_act(
         .as_str()
         .unwrap_or_default()
         .to_string();
+    // An offer's issuer is checked here, once completed: never answered beyond the bound.
+    if let Some(r) = too_long(&principal) {
+        return r;
+    }
 
     // The type and room, never the payload (spec *Retention*). At 0.2 the row's resource
     // is the subject — the member item 2 resolved, whom the completed document names as
@@ -660,7 +709,7 @@ async fn complete_offer(
     room_id: Option<&str>,
     document: Value,
 ) -> Result<room_act::Completed, TrustTaskOutcome> {
-    use vti_specs::rooms::keys::act::v0_12::error_codes as codes;
+    use vti_specs::rooms::keys::act::v0_13::error_codes as codes;
 
     // Item 2b: the named `issuer`, never one picked for the caller — not the only persona
     // held, not one inferred from the offer.
@@ -1343,7 +1392,7 @@ mod tests {
                 "{out}"
             );
             assert!(out["payload"].get("expiresAt").is_none(), "{out}");
-            serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+            serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
                 out["payload"].clone(),
             )
             .expect("a 0.3 response");
@@ -1419,7 +1468,7 @@ mod tests {
                 completed["proof"]["proofPurpose"], "authentication",
                 "{out}"
             );
-            serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+            serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
                 out["payload"].clone(),
             )
             .expect("a 0.8 response");
@@ -1569,7 +1618,7 @@ mod tests {
             "{out}"
         );
         assert!(out["payload"].get("expiresAt").is_none(), "{out}");
-        serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+        serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
             out["payload"].clone(),
         )
         .expect("a 0.4 response");
@@ -1647,7 +1696,7 @@ mod tests {
             out["type"].as_str().is_some_and(|t| t.starts_with(ACT_0_8)),
             "{out}"
         );
-        serde_json::from_value::<vti_specs::rooms::keys::act::v0_12::Response>(
+        serde_json::from_value::<vti_specs::rooms::keys::act::v0_13::Response>(
             out["payload"].clone(),
         )
         .expect("a 0.2 response");

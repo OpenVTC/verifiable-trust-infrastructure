@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vta_sdk::client::VtaClient;
 use vta_sdk::client::loopback::LoopbackSink;
 use vta_sdk::error::VtaError;
-use vta_sdk::trust_tasks::{TASK_ROOMS_KEYS_LIST_0_3, TASK_ROOMS_KEYS_PROFILE_READ_0_1};
+use vta_sdk::trust_tasks::{TASK_ROOMS_KEYS_LIST_0_4, TASK_ROOMS_KEYS_PROFILE_READ_0_2};
 
 const ROOM: &str = "did:webvh:Qm:example.com:rooms:northwind";
 const HOST: &str = "did:web:host.example";
@@ -36,13 +36,13 @@ impl Vta {
 impl LoopbackSink for Vta {
     fn dispatch(&self, type_uri: &str, _payload: &Value) -> Result<Value, VtaError> {
         self.seen.lock().unwrap().push(type_uri.to_string());
-        if type_uri == TASK_ROOMS_KEYS_LIST_0_3 {
+        if type_uri == TASK_ROOMS_KEYS_LIST_0_4 {
             let epoch = *self.epoch.lock().unwrap();
             return Ok(json!({ "rooms": [{
                 "roomId": ROOM, "member": MEMBER, "epoch": epoch, "earliestReadableEpoch": 1,
             }] }));
         }
-        if type_uri == TASK_ROOMS_KEYS_PROFILE_READ_0_1 {
+        if type_uri == TASK_ROOMS_KEYS_PROFILE_READ_0_2 {
             let mut profile = json!({ "name": "Northwind" });
             if !self.listed.is_null() {
                 profile["recordMembers"] = self.listed.clone();
@@ -109,7 +109,7 @@ async fn the_sdk_gate_allows_a_listed_member_once_per_epoch() {
         .await
         .unwrap();
     assert_eq!(
-        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_1),
+        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_2),
         0,
         "nothing to check"
     );
@@ -124,7 +124,7 @@ async fn the_sdk_gate_allows_a_listed_member_once_per_epoch() {
         .await
         .unwrap();
     assert_eq!(
-        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_1),
+        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_2),
         1,
         "relied on within the epoch"
     );
@@ -135,7 +135,7 @@ async fn the_sdk_gate_allows_a_listed_member_once_per_epoch() {
         .await
         .unwrap();
     assert_eq!(
-        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_1),
+        sink.sent(TASK_ROOMS_KEYS_PROFILE_READ_0_2),
         2,
         "read again once the room's epoch moved"
     );

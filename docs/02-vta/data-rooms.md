@@ -2686,22 +2686,23 @@ and `vtc-service` — the same tasks and versions on both:
 | `rooms/keys/open/0.2` | `roomOpen` capability |
 | `rooms/keys/file-key/0.2` | `roomOpen` capability |
 | `rooms/keys/seal/0.2`, `0.3` | `roomOpen` capability; `signAsPrincipal` refused to a delegate unless the body's `author` is the delegate's own DID. 0.3 accepts `kind`, `inReplyTo`, `writtenAt`, `editedAt` and a file's `width`, `height` and `preview`, which 0.2 refuses `bodyInvalid` |
-| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12` | `roomPresent` capability; refused to a delegate unless it names its own DID as `issuer`. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread |
+| `rooms/keys/act/0.8`, `0.9`, `0.10`, `0.11`, `0.12`, `0.13` | `roomPresent` capability; refused to a delegate unless it names its own DID as `issuer`. 0.10 adds `vtc/rooms/memberships/list/0.2` to the community types; 0.11 adds `rooms/records/put/0.5`, `rooms/records/list/0.6` and `rooms/records/get/0.3`; 0.12 adds `rooms/watch/0.1` (`read`), its `address`, `sinceVersion` and `leaseSeconds` passed through unread; 0.13 is 0.12 with `principal` admitting a 4,096-character DID, and before 0.13 a principal longer than 2,048 characters is refused before anything is signed |
 | `rooms/keys/watch/0.1` | `roomPresent` capability + acting as `member` (`memberNotPrincipal` otherwise); refused to a delegate unless `member` is its own DID. Up to 64 rooms at one host, one outcome each; each armed with its own `rooms/watch/0.1`, presentation and `did:peer` address; bounds 64 per member, 64 per client, 256 in all |
-| `rooms/keys/watch/0.2` | as 0.1, and `live: true`: each room armed with `rooms/watch/0.2` live, every signal passed on, the address kept across renewals; a switch one-shot ↔ live arms a new address first and cancels the old after; the host's `liveNotPermitted` is `hostRefused`, never a fallback to one-shot |
+| `rooms/keys/watch/0.2`, `0.3` | as 0.1, and `live: true`: each room armed with `rooms/watch/0.2` live, every signal passed on, the address kept across renewals; a switch one-shot ↔ live arms a new address first and cancels the old after; the host's `liveNotPermitted` is `hostRefused`, never a fallback to one-shot. 0.3 is 0.2 with `member` and `host` admitting a 4,096-character DID |
 | `rooms/keys/list/0.2` | `roomOpen` capability; a delegate is listed nothing, and `personal` only with `includePersonal` |
 | `rooms/keys/list/0.3` | as 0.2; `includePersonal` also adds each entry's `readMarker` |
-| `rooms/keys/label/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate |
-| `rooms/keys/read-marker/set/0.1` | `roomOpen` capability + acting as `member`; refused to a delegate. Forward only unless `rewind`; never audited or logged. A move sends `rooms/keys/read-marker/moved/0.1` to the member's other watching clients (coalesced, 3 s) |
-| `rooms/keys/profile/read/0.1` | `roomOpen` capability; reads at the host as the persona, presenting its `read` |
-| `rooms/keys/profile/write/0.1` | `roomOpen` capability; refused to a delegate unless the member it writes as (named, or the one it may act as) is its own DID. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
-| `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared |
-| `rooms/keys/read/0.1`, `0.2` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
+| `rooms/keys/list/0.4` | as 0.3, each entry's `member` admitting a 4,096-character DID; 0.2 and 0.3 leave out an entry whose member is longer than 2,048 characters |
+| `rooms/keys/label/0.1`, `0.2` | `roomOpen` capability + acting as `member`; refused to a delegate |
+| `rooms/keys/read-marker/set/0.1`, `0.2` | `roomOpen` capability + acting as `member`; refused to a delegate. Forward only unless `rewind`; never audited or logged. A move sends `rooms/keys/read-marker/moved` to the member's other watching clients (coalesced, 3 s): 0.1 while the member fits its 2,048 characters, 0.2 otherwise |
+| `rooms/keys/profile/read/0.1`, `0.2` | `roomOpen` capability; reads at the host as the persona, presenting its `read` |
+| `rooms/keys/profile/write/0.1`, `0.2` | `roomOpen` capability; refused to a delegate unless the member it writes as (named, or the one it may act as) is its own DID. The persona's `write` and `curate` or `admin` (`noAuthority` before the host); clearing takes `curate` |
+| `rooms/keys/browse/0.3`, `0.4`, `0.5`, `0.6`, `0.7` | `roomOpen` capability; passes the host's `lastPrune` through. 0.4 lists with `rooms/records/list/0.6` (else 0.5) and passes its `RecordMetadataV3` rows through as served: `createdAt`, `bodyStoredAt`, `createdBy` (`open`, `attributed`), `kind` (`open`). 0.5 lists with list/0.7, passing `order` through, stops at `maxPages`, and answers `nextCursor` exactly when `complete` is false; `newestFirst` at a host without list/0.7 is `hostRefused`. 0.6 lists with list/0.8 (else 0.7), passing `beforeVersion` through; `beforeVersion` at a host without list/0.8 is `hostRefused`, and a listing bounded by it is never compared. 0.7 is 0.6 with its DID members admitting 4,096 characters |
+| `rooms/keys/read/0.1`, `0.2`, `0.3`, `0.4` | `roomOpen` capability. 0.2 fetches with `rooms/records/get/0.3` (else 0.2) and passes `createdAt`, `createdBy` and `bodyStoredAt` through; `keys` reads up to 32 records, each answered on its own in `results` (`notAttempted` past 512 KiB of answers or 15 s), repairing once per batch |
 | `rooms/keys/chain/0.2` | `roomOpen` capability, the member's own client only (a delegate is `permissionDenied` unless the member is its own DID); keeps rungs, raises no floor (a 0.2 `epochFloor` carries no authority), and reports the floor held |
 | `rooms/keys/chain/0.3` | as 0.2; raises the floor only on a verified `epochFloorAuthority` (the room admin's prune request) |
 | `rooms/keys/backfill/0.2`, `0.3` | `roomOpen` capability; fetches with `rooms/epoch/chain/0.3` (0.2 at a host without it), raises the floor only on a verified authority, and reports the floor held |
 | `rooms/keys/present/0.2` | `roomPresent` capability + acting in the persona's context |
-| `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed/0.1` when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
+| `rooms/changed/0.1` | none — a host's one-way signal to a watch's address, from a sender with no ACL entry. At a `rooms/keys/watch` address, passed on once as `rooms/keys/changed` (0.1 while its member and host fit 2,048 characters, else 0.2) when the transport proved the watch's host and it names the watch's room; anything else, and anything at the VTA's own DID, dropped and answered with nothing |
 
 **Owner tasks** (`https://trusttasks.org/spec/rooms/owner/…`), served by
 `vta-service` — the room's own key, used without it leaving the VTA. The family
@@ -2716,12 +2717,23 @@ hosts as the owner:
 | `rooms/owner/issue-membership/0.1` | a VMC — the room's statement that a DID is a member | same |
 | `rooms/owner/issue-authority/0.2` | a VAC chain root; `validUntil` required | same |
 | `rooms/owner/register/0.2` | nothing — asks this VTA to call `rooms/create` on a host, signing **as the owner** (your persona: a DID it holds the key for, in a context you act in), not as the room or the agent; 0.2 reports the room's revocation list there (`inForce` / `pending` / `refused`) | same, plus a resolver |
-| `rooms/owner/group/create/0.1` | founds the room's MLS group with the owner's persona as its only leaf; never over an existing one (`alreadyExists`) | `credentialWrite` + control of the room's key (`noSigningKey`), checked without signing |
-| `rooms/owner/group/add/0.3` | admits a member's KeyPackage, advancing the room at its host first, and returns the Welcome (§6) | `credentialWrite` + the room's group on this VTA (`noGroup`) + an `admin` grant naming a persona you act as (`noAuthority`), presented at the host |
-| `rooms/owner/group/remove/0.4` | on `attributed`, withdraws the member's credentials at the host, then drops their leaf, host first; on `private`, the leaf alone (`withdrawn: false`). 0.3 is not served | same as `add`, plus control of the room's key when `signingKeyId` names one |
-| `rooms/owner/group/renew/0.2` | renews a sealed room with a commit that changes no membership, host first (§10.1) | same as `add` |
-| `rooms/owner/revoke/0.1` | the room's next revocation list, signed as the room, kept, and delivered to every host named (§6) | `credentialWrite` + control of the room's key + an `admin` grant naming a persona you act as |
+| `rooms/owner/group/create/0.1`, `0.2` | founds the room's MLS group with the owner's persona as its only leaf; never over an existing one (`alreadyExists`) | `credentialWrite` + control of the room's key (`noSigningKey`), checked without signing |
+| `rooms/owner/group/add/0.3`, `0.4` | admits a member's KeyPackage, advancing the room at its host first, and returns the Welcome (§6) | `credentialWrite` + the room's group on this VTA (`noGroup`) + an `admin` grant naming a persona you act as (`noAuthority`), presented at the host |
+| `rooms/owner/group/remove/0.4`, `0.5` | on `attributed`, withdraws the member's credentials at the host, then drops their leaf, host first; on `private`, the leaf alone (`withdrawn: false`). 0.3 is not served | same as `add`, plus control of the room's key when `signingKeyId` names one |
+| `rooms/owner/group/renew/0.2`, `0.3` | renews a sealed room with a commit that changes no membership, host first (§10.1) | same as `add` |
+| `rooms/owner/revoke/0.1`, `0.2` | the room's next revocation list, signed as the room, kept, and delivered to every host named (§6) | `credentialWrite` + control of the room's key + an `admin` grant naming a persona you act as |
 | `rooms/owner/anchor/0.1` | publishes the room's epoch authenticator and head as a `RoomEpochAnchor` entry in its witnessed `did:webvh` log (§10.1); a room DID with no witnesses is refused | `credentialWrite` + the owner persona's `read`, presented at the host + the room's DID managed by this VTA in a context you act in |
+
+**Post-quantum member DIDs** (trust-tasks-tf #1552). The versions above whose
+number rose last — `keys/{act/0.13, browse/0.7, changed/0.2, label/0.2, list/0.4,
+profile/{read,write}/0.2, read/0.4, read-marker/{set,moved}/0.2, watch/0.3}` and
+`owner/{group/{create/0.2, add/0.4, remove/0.5, renew/0.3}, revoke/0.2}` — are their
+predecessors with every DID member admitting 4,096 characters rather than 2,048, so an
+ML-DSA-65 or -87 `did:key` (up to 3,552) can be a member, host, principal or subject.
+Both versions are served by the same handler; the older one is held to its own bounds —
+a request by the schema check, a member the VTA resolves or lists by
+`trust_tasks::room_did_bound` — and is never answered with a DID it cannot carry. The
+SDK asks the newer version first and the older of a VTA that does not serve it.
 
 **Constants**
 

@@ -132,31 +132,37 @@ digest = "sha256:715e5e5abe79612d3e79d35875e04d7ea7e825ec56869dae557bb973ced6f5d
 slug = "rooms/keys/act"
 version = "0.8"
 type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.8"
-digest = "sha256:ec19900dcf600a4ece1a1f1b34ba758bcc7f6657022a27685e32259755552802"
+digest = "sha256:d6d4b05649cbaaee6804c0557c6bb6267bd35f213b8d2f478d723e6ad6697c3d"
 
 [[task]]
 slug = "rooms/keys/act"
 version = "0.9"
 type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.9"
-digest = "sha256:5519ac80a1e3039ee6c4b0ea1d338eaadb04bf2085ec0b2fa2f91944cd9cebb2"
+digest = "sha256:891d27414dd046ffbcaf519aa5300d5871206b9480f2b98a759b3323225a1464"
 
 [[task]]
 slug = "rooms/keys/act"
 version = "0.10"
 type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.10"
-digest = "sha256:d52ccda6dfa60124e1385f288b26063df43a20f7fb8cd6fab0de6268a9fb8366"
+digest = "sha256:643d78b373bc0c60d828684baa2e15b93ffc22f484e4947cde4276c970917483"
 
 [[task]]
 slug = "rooms/keys/act"
 version = "0.11"
 type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.11"
-digest = "sha256:133bd5ea9afe43f8b951668625b48ea5c1631ac0ee4dfa22287107476af99f6b"
+digest = "sha256:5dc0357f908723a0c662cbddd8f20d1ef90d91aa44f40f4730f15aeec76c477c"
 
 [[task]]
 slug = "rooms/keys/act"
 version = "0.12"
 type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.12"
-digest = "sha256:141ebd143b837a6855974f4bb1b8bbfaf0148c1423c5e406a55f8bf5f02578f3"
+digest = "sha256:440f5c2a3a369bf8ddd0a0575b0c2a8ea694119503aa120960379d5e4931ba1b"
+
+[[task]]
+slug = "rooms/keys/act"
+version = "0.13"
+type_uri = "https://trusttasks.org/spec/rooms/keys/act/0.13"
+digest = "sha256:3d40cdaee8bd8cbcf601c8467243adfccdee7e5cdb87681b17187dda9c169c6a"
 
 [[task]]
 slug = "rooms/keys/backfill"
@@ -174,25 +180,31 @@ digest = "sha256:26a33fc61eda99af15eda5beb2184023717797ebdd2dbe8079987cae230165a
 slug = "rooms/keys/browse"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/rooms/keys/browse/0.3"
-digest = "sha256:315b1e1147657ba518b07d4c8074cb63a461a7d5a83ca73a67f9ac65b977a0cd"
+digest = "sha256:851581f74883c4a39a7ac66b63eec037887372912b490f5b497faf0104ec4f96"
 
 [[task]]
 slug = "rooms/keys/browse"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/rooms/keys/browse/0.4"
-digest = "sha256:e0b202b2b94bcc79dbf2145352dab2122d1e485acdf820813559d8b335dd89e0"
+digest = "sha256:36ddef9b4e3c3d58d1d27e518068aa0902cf9c235816ab16d294ce61ace0a211"
 
 [[task]]
 slug = "rooms/keys/browse"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/rooms/keys/browse/0.5"
-digest = "sha256:7eb45d56a7741e823aefa05c7bf0badb44079c68c3846a6154f5489768724283"
+digest = "sha256:852f4d0489b86f773c773654b5a1dcd11e57c35514f1ea8f53e1b2a6b0b62649"
 
 [[task]]
 slug = "rooms/keys/browse"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/rooms/keys/browse/0.6"
-digest = "sha256:8aef12d3ed24cef86f974b62c841ed3763ecf57e48b397613d01e5185cbb6e42"
+digest = "sha256:3238060f7c763d5a6fdabda4b4efbbc598820d23c689bc83f12027ae3c665620"
+
+[[task]]
+slug = "rooms/keys/browse"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/rooms/keys/browse/0.7"
+digest = "sha256:2968957bb6465188aa5584dc424cc04323ef1f4a3647c0f040299482f799803a"
 
 [[task]]
 slug = "rooms/keys/chain"
@@ -210,7 +222,13 @@ digest = "sha256:a18ef6537c70cdfec927857557394448ca1e1826490fc91aa6e202afea3df2e
 slug = "rooms/keys/changed"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/changed/0.1"
-digest = "sha256:24741473019bbc75007f2581a0ed4e349b5574728d85b11e20207e6799483f51"
+digest = "sha256:038239c7a16292ea80f387fc5b5a6714004bf6d1cfc03afda12a9d5b1a105032"
+
+[[task]]
+slug = "rooms/keys/changed"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/changed/0.2"
+digest = "sha256:6d8ff3d3adefa15bf39b7fb5a6c6f3607b63872ac454c6fca325c17813bde034"
 
 [[task]]
 slug = "rooms/keys/commit"
@@ -240,19 +258,31 @@ digest = "sha256:ce2863acdcb0af95758bd7fd59f019609582b6aec733838b0a6fe6487d1bfc9
 slug = "rooms/keys/label"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/label/0.1"
-digest = "sha256:0dd92a7b8427393045c26b0f661f4b9824659443d1e5306790b3e7d78c8d9fae"
+digest = "sha256:9cc188e59937f659eb434d18a99afb3b18007e5407208c2f4b7b1f6f10c0918c"
+
+[[task]]
+slug = "rooms/keys/label"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/label/0.2"
+digest = "sha256:a8a185641e3b25ee21ef5e7ea3db4386c4d75fb976bd00e29baea4bb78ecddfb"
 
 [[task]]
 slug = "rooms/keys/list"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/rooms/keys/list/0.2"
-digest = "sha256:c915ffa42a8b5e7c8a3197bc8e8882a795cbdb3dad5c3e0a0016effcd6b73e73"
+digest = "sha256:b92f8abe1de1b1619905c4367a1998bf1c03d18d6d5cfffadd2bece287f3587e"
 
 [[task]]
 slug = "rooms/keys/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/rooms/keys/list/0.3"
-digest = "sha256:b76008408ad9e64b5683e230ff21b9c7d19b1bacc57f46a25d1260dafb7b3d8d"
+digest = "sha256:6c5819e01a01c98b81b56e45f2f0daabadbc82b0f7884b36f010955827567ee9"
+
+[[task]]
+slug = "rooms/keys/list"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/rooms/keys/list/0.4"
+digest = "sha256:3ff139a48762dd38fc2e087da5ae8fd64094e81c5c3cf28f1d04eaacb679147e"
 
 [[task]]
 slug = "rooms/keys/open"
@@ -282,43 +312,73 @@ digest = "sha256:46a0470b2b8f1023c85bf2c8fbec45548df58ac64e86503ac4a32168525bb97
 slug = "rooms/keys/profile/read"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/profile/read/0.1"
-digest = "sha256:b3b354f45cbbf7b9c7e788e4cc9142022d2b2e7a4587ad7a91113e490f499127"
+digest = "sha256:533c0502a990023c1e2ce97e9f2d0d9fdd31a972f2568c9bb8fa28be7e033b13"
+
+[[task]]
+slug = "rooms/keys/profile/read"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/profile/read/0.2"
+digest = "sha256:572f474c3470e2b4c9aa6446edf44d86c174dbadbce2a1d54ee6c70c80aad87f"
 
 [[task]]
 slug = "rooms/keys/profile/write"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/profile/write/0.1"
-digest = "sha256:fb0f648fd2c330515d94bc3ef15f0552c2f40f7499122035e61690e4265974bc"
+digest = "sha256:6a6e67faf78a25e2700f124eaf9a357d96cee3fb832d20aa9fd3afe97d0592ba"
+
+[[task]]
+slug = "rooms/keys/profile/write"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/profile/write/0.2"
+digest = "sha256:5bd2f96815fb427bb64a4a44f236d01331f3b3e1b0827ee88d7621bbf0e06840"
 
 [[task]]
 slug = "rooms/keys/read"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/read/0.1"
-digest = "sha256:8996fd9cb9c13d0c152e777abdbc38719a245ae071c7b3342419cd48a93c9200"
+digest = "sha256:c1afe143a9a4bc79d7506cb1b9b6c3983276d505561ba44b71a9da66c77050b2"
 
 [[task]]
 slug = "rooms/keys/read"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/rooms/keys/read/0.2"
-digest = "sha256:969861342d033916c92aa2232e765e5f98e3b8b842985590f046d09d2c9543bf"
+digest = "sha256:156a1699b1169ef449449b50ec6a6abc3c3634559438b587c3493cdbe2dca13b"
 
 [[task]]
 slug = "rooms/keys/read"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/rooms/keys/read/0.3"
-digest = "sha256:ef81d9cc26ddcb0fc1daadff6a745a13ce9d59af42a6274bfe53efb5b35c60bc"
+digest = "sha256:bd3ca767cbce05096f6ba86ffbe69de4f16666d9208d3303856d277a0bce3c1a"
+
+[[task]]
+slug = "rooms/keys/read"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/rooms/keys/read/0.4"
+digest = "sha256:4dcefcb7a64132e6ce352ab7e556b2301f81f4809861e4951297da96f37b16b3"
 
 [[task]]
 slug = "rooms/keys/read-marker/moved"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/read-marker/moved/0.1"
-digest = "sha256:c29f719234528b0dbbaaa1538724d9c12ea63e9cef7e1eabd1cb85424e9d0813"
+digest = "sha256:a06c0e358c83ad2b98a238b3d272fd329426f6cfad6f9e9c2d3c083582941a00"
+
+[[task]]
+slug = "rooms/keys/read-marker/moved"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/read-marker/moved/0.2"
+digest = "sha256:b89eb88b3fe28dd135149b539b802861baf8b2f2b719243127b03c7e56f655fa"
 
 [[task]]
 slug = "rooms/keys/read-marker/set"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/read-marker/set/0.1"
-digest = "sha256:fa398ab0a470560b13e3d71f35e288383dcc6f4dddd853f0f1dac900659ddbdf"
+digest = "sha256:f0b03949fe9d9d6dc4fabe8831a114cd521639724c033aff719bf7addd87c06f"
+
+[[task]]
+slug = "rooms/keys/read-marker/set"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/keys/read-marker/set/0.2"
+digest = "sha256:3a8372df10cbd1b1222c471c5a38cebdae71c0bf302abfcbab49929d5974d4ca"
 
 [[task]]
 slug = "rooms/keys/seal"
@@ -336,13 +396,19 @@ digest = "sha256:51c040522e644204b435e52a30e3e6f44444103b9cccaf695ca975c4ab2edd3
 slug = "rooms/keys/watch"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/keys/watch/0.1"
-digest = "sha256:d807b3ff55e2fc87bcefdf2fb7cff47775c75d849668287e05b76b24f737b18a"
+digest = "sha256:ef9806dab157054bf8b5199dd0a881c7be4c0c0f6c056c8b1b810c4e24d670b1"
 
 [[task]]
 slug = "rooms/keys/watch"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/rooms/keys/watch/0.2"
-digest = "sha256:9e1734ba9708f9c20f4e67ebdb952b0d3f3bb8abaf2b1fedc641682047766238"
+digest = "sha256:2eb355a62d95dbd8c80275729c2677b4d7ca966817cc93760f14dc2f0f5fe994"
+
+[[task]]
+slug = "rooms/keys/watch"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/rooms/keys/watch/0.3"
+digest = "sha256:adf963ff4c8b862f20733b6e6e146a4bd962fc7aeb2d6800bde4541f7fe27057"
 
 [[task]]
 slug = "rooms/keys/welcome"
@@ -366,31 +432,55 @@ digest = "sha256:87164d731ec35b51090f55faddb6aa3f38cc9f85e71a1f51df302f098ae3590
 slug = "rooms/owner/group/add"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/rooms/owner/group/add/0.3"
-digest = "sha256:1c6007f9b618a3f33102615fc233c1b39fe950642984e24314bb206ccf5472d9"
+digest = "sha256:bef886af016cf887f5eece7af45e5f7fa48fc3c4f3067669ab6f3e87f817be6b"
+
+[[task]]
+slug = "rooms/owner/group/add"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/rooms/owner/group/add/0.4"
+digest = "sha256:5eed1555790b599c68c7d0519b1c5e006d71fcc7f744e393152896e4ef7eab5f"
 
 [[task]]
 slug = "rooms/owner/group/create"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/owner/group/create/0.1"
-digest = "sha256:09dd2f6926669bb675b81c3672efdf96640995b5184a51672e767ec04270ee7c"
+digest = "sha256:aa0c3dfe7b40aa9db0d8d662724572e17321a5f5f9efa9b7949046adacea4498"
+
+[[task]]
+slug = "rooms/owner/group/create"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/owner/group/create/0.2"
+digest = "sha256:2ccc1a0c9fce9dd587d740502376cc9ef20c01c9d4f3a6e2cb7151e50074a78d"
 
 [[task]]
 slug = "rooms/owner/group/remove"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/rooms/owner/group/remove/0.3"
-digest = "sha256:1ea1c6e6bb8c7ea3701478bdedaab528985414a41a27d1c048f05f0e305707c6"
+digest = "sha256:fda578e1d12b4f6db4c6ae5452a9149f82e565d76a2a3b7225ddc9b7a1ad53ff"
 
 [[task]]
 slug = "rooms/owner/group/remove"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/rooms/owner/group/remove/0.4"
-digest = "sha256:f26b10bc9cdb5056e15883c85640c898223f091633d7cc735a51725fe5193bae"
+digest = "sha256:d07756897b34a3ad998f2a3b57d32579f057ecb74286cfd08869c41b257bc604"
+
+[[task]]
+slug = "rooms/owner/group/remove"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/rooms/owner/group/remove/0.5"
+digest = "sha256:2305c44a96eabf60c88384b1429d89ee9eaa7dcd6b1ffe33681711a4c0cc3ef7"
 
 [[task]]
 slug = "rooms/owner/group/renew"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/rooms/owner/group/renew/0.2"
-digest = "sha256:18808c0683773a1595a3f4b392d44cab7ecd9adfba9c625ef2193af96a69be48"
+digest = "sha256:0692edd0ee16a5aa0351f58ad809afa77a8ed05bc48c73beda1849cd387b2e0d"
+
+[[task]]
+slug = "rooms/owner/group/renew"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/rooms/owner/group/renew/0.3"
+digest = "sha256:f3fb6e1d5ed7190487c2febde36eb00376216b621f4d7427fe07faa528e87475"
 
 [[task]]
 slug = "rooms/owner/invite"
@@ -432,7 +522,13 @@ digest = "sha256:def471954c4847b44b9339b3ed93ff5fec1246695f59996b27798e195925ecc
 slug = "rooms/owner/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/rooms/owner/revoke/0.1"
-digest = "sha256:ef4edcdf49dea49fd8ecbb9ee0701268bcbc6541de1d20708903576a2c3ac523"
+digest = "sha256:b9ba3a695919c9e487d15d1031dcb63a130e4c4870199b7b117534fcca6a39da"
+
+[[task]]
+slug = "rooms/owner/revoke"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/rooms/owner/revoke/0.2"
+digest = "sha256:c881e43bf452a6e360efab272b393d303c576caabe3ab91cdcddf2e7ecc5c5e9"
 
 [[task]]
 slug = "rooms/owner/transfer"

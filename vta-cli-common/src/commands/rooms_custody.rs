@@ -799,7 +799,7 @@ pub async fn cmd_rooms_keys_list(client: &VtaClient) -> CmdResult {
 /// `rooms keys list --host-did` — [`cmd_rooms_keys_list`], with each room's own name read
 /// from that host (`rooms/keys/profile/read`), as the member each entry is held as.
 pub async fn cmd_rooms_keys_list_named(client: &VtaClient, host_did: Option<&str>) -> CmdResult {
-    let list = client.room_list_v0_3(true).await?;
+    let list = client.room_list_v0_4(true).await?;
     if crate::render::is_json_output() {
         crate::render::print_json(&list.rooms)?;
         return Ok(());
@@ -1347,7 +1347,7 @@ mod tests {
             current
         );
         // The result is a profile the SDK sends.
-        serde_json::from_value::<vti_specs::rooms::keys::profile::write::v0_1::RoomProfile>(set)
+        serde_json::from_value::<vti_specs::rooms::keys::profile::write::v0_2::RoomProfile>(set)
             .expect("a RoomProfile");
     }
 

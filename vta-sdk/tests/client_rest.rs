@@ -2635,11 +2635,17 @@ async fn mount_unsupported(
         .await
 }
 
-/// A VTA that does not serve `rooms/keys/list/0.3` is asked at 0.2, with the same request,
-/// and its answer read as 0.3's without `readMarker`.
+/// A VTA that serves neither `rooms/keys/list/0.4` nor 0.3 is asked at 0.2, with the same
+/// request, and its answer read as 0.4's without `readMarker`.
 #[tokio::test]
 async fn room_list_falls_back_to_0_2_at_a_vta_without_0_3() {
     let server = MockServer::start().await;
+    let _v4 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/keys/list/0.4",
+        1,
+    )
+    .await;
     let _v3 = mount_unsupported(
         &server,
         "https://trusttasks.org/spec/rooms/keys/list/0.3",
@@ -2751,13 +2757,32 @@ async fn room_act_never_falls_back_to_a_superseded_version() {
     }
 }
 
-/// The owner's group tasks go at their current version only: a VTA that does not serve it
-/// is reported as such, never asked at a superseded version.
+/// The owner's group tasks go at their current version, and at the one trust-tasks-tf
+/// #1552 superseded — the same task with 2,048-character DIDs — of a VTA without it; never
+/// further back. A VTA serving neither is reported as such.
 #[tokio::test]
 async fn room_group_tasks_never_fall_back_to_a_superseded_version() {
     let server = MockServer::start().await;
     let room = "did:webvh:example.com:rooms:northwind";
     let member = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _add_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/add/0.4",
+        1,
+    )
+    .await;
+    let _renew_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/renew/0.3",
+        1,
+    )
+    .await;
+    let _remove_new = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/rooms/owner/group/remove/0.5",
+        1,
+    )
+    .await;
     let _add = mount_unsupported(
         &server,
         "https://trusttasks.org/spec/rooms/owner/group/add/0.3",
@@ -2826,7 +2851,7 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
     let _add = Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(
-            "https://trusttasks.org/spec/rooms/owner/group/add/0.3",
+            "https://trusttasks.org/spec/rooms/owner/group/add/0.4",
         ))
         .respond_with(refusal("rooms/owner/group/add:earlierRemovalRefused").await)
         .expect(1)
@@ -2835,7 +2860,7 @@ async fn an_earlier_removal_refused_is_final_and_never_falls_back() {
     let _renew = Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(task_type(
-            "https://trusttasks.org/spec/rooms/owner/group/renew/0.2",
+            "https://trusttasks.org/spec/rooms/owner/group/renew/0.3",
         ))
         .respond_with(refusal("rooms/owner/group/renew:earlierRemovalRefused").await)
         .expect(1)
@@ -2908,7 +2933,7 @@ async fn room_owner_register_never_falls_back_to_0_1() {
 // ── rooms/keys/list 0.2 ──────────────────────────────────────────────
 
 /// `include_personal` is the request's `includePersonal`, and only when asked; the list
-/// is asked at 0.3.
+/// is asked at 0.4 (trust-tasks-tf #1552).
 #[tokio::test]
 async fn room_list_asks_for_labels_only_when_told() {
     let server = MockServer::start().await;
@@ -2916,7 +2941,7 @@ async fn room_list_asks_for_labels_only_when_told() {
     let seen = asked.clone();
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
-        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.3"))
+        .and(task_type("https://trusttasks.org/spec/rooms/keys/list/0.4"))
         .and(move |req: &wiremock::Request| {
             if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
                 seen.lock().unwrap().push(v["payload"].clone());
