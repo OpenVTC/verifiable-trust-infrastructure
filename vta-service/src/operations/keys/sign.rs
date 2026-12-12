@@ -852,10 +852,12 @@ pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::m
 /// holds it to the pinned bundles.
 pub(crate) const SIGNER_DID_MAX_CHARS: usize = 2048;
 
-/// `keys/sign-document/0.1` – `0.3`: a Data Integrity proof over a JSON
-/// document — `eddsa-jcs-2022` for an Ed25519 key and, at `0.3`
-/// (`vocabulary`), `mldsa87-jcs-2024` for an ML-DSA-87 one: the key decides the
-/// suite — from a key that never leaves the VTA, made **only as the DID
+/// `keys/sign-document/0.1` – `0.4`: a Data Integrity proof over a JSON
+/// document — `eddsa-jcs-2022` for an Ed25519 key, at `0.3` (`vocabulary`)
+/// `mldsa87-jcs-2024` for an ML-DSA-87 one, and at `0.4` (`suites`)
+/// `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for an ML-DSA-44 / -65 one, their
+/// `proofValue` base64url: the key decides the suite — from a key that never
+/// leaves the VTA, made **only as the DID
 /// the document names** in `issuer` or `controller`, and only for a
 /// relationship that DID's document grants the key.
 ///
@@ -866,7 +868,8 @@ pub(crate) const SIGNER_DID_MAX_CHARS: usize = 2048;
 /// a `did:peer`'s derived from it, a `did:webvh` this VTA minted read from its
 /// own log, and anything else resolved. The VTA builds the proof configuration and the hash
 /// data itself ([`crate::operations::sign_formats`]) and signs those bytes (64
-/// for `eddsa-jcs-2022`, 128 for `mldsa87-jcs-2024`) as
+/// for `eddsa-jcs-2022` and `mldsa44-jcs-2024`, 96 for `mldsa65-jcs-2024`, 128
+/// for `mldsa87-jcs-2024`) as
 /// [`SigningDomain::ProtocolDefined`] through the same chokepoint as
 /// `keys/sign`, so scope, the context's signing policy and its daily quota
 /// apply. The audit row names the signer, the method, the purpose, the
@@ -898,13 +901,13 @@ pub async fn sign_document(
     challenge: Option<&str>,
     domain: Option<&str>,
     vocabulary: KeysVocabulary,
+    suites: vta_signing::di::DocumentSuites,
     channel: &str,
 ) -> Result<SignedDocument, ProtocolSignRefusal> {
     use crate::operations::sign_formats::{
         FormatRefusal, did_key_methods, document_signer, signer_methods,
     };
     use sha2::{Digest, Sha256};
-    use vta_signing::di::Cryptosuite;
 
     // Items 1 – 2.
     ensure_may_protocol_sign(
@@ -929,8 +932,9 @@ pub async fn sign_document(
     // Items 5 – 7: the key — in scope and active (item 5); a signer DID the
     // response can name (item 6, failedPrecondition, before any signing); and
     // a key whose suite this version defines (item 7): Ed25519 signs
-    // `eddsa-jcs-2022`, and at 0.3 ML-DSA-87 signs `mldsa87-jcs-2024`. The key
-    // alone decides the suite.
+    // `eddsa-jcs-2022`, at 0.3 ML-DSA-87 signs `mldsa87-jcs-2024`, and at 0.4
+    // ML-DSA-44 / -65 sign `mldsa44-jcs-2024` / `mldsa65-jcs-2024` (`suites`).
+    // The key alone decides the suite; the version, whether it may answer.
     let (record, algorithm, _) = protocol_signing_key(keys_ks, auth, key_id, vocabulary).await?;
     if signer.chars().count() > SIGNER_DID_MAX_CHARS {
         return Err(ProtocolSignRefusal::SignerDidTooLong(format!(
@@ -940,7 +944,7 @@ pub async fn sign_document(
             signer.chars().count()
         )));
     }
-    let Some(suite) = Cryptosuite::for_algorithm(algorithm.core()) else {
+    let Some(suite) = suites.for_algorithm(algorithm.core()) else {
         return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
     };
     let key = vta_signing::PublicKey::from_did_key(&record.public_key)

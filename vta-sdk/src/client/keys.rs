@@ -33,6 +33,21 @@ fn key_body(key: KeyRef<'_>) -> serde_json::Value {
     body
 }
 
+/// Refuse a `keys/sign-document` answer whose proof is not in the
+/// `proofValue` base its cryptosuite fixes (`keys/sign-document/0.4`,
+/// *Conformance*: a producer **MUST** refuse one). 0.4's schema admits `z` and
+/// `u` under every suite, so the schema check the response already passed does
+/// not catch a proof in the wrong one.
+#[cfg(feature = "client")]
+fn check_document_proof_base(
+    response: &crate::protocols::key_management::sign_document::SignDocumentResponse,
+) -> Result<(), VtaError> {
+    let proof = serde_json::to_value(&response.proof)
+        .map_err(|e| VtaError::Protocol(format!("keys/sign-document proof: {e}")))?;
+    vta_signing::di::check_proof_value_base(&proof)
+        .map_err(|e| VtaError::Protocol(format!("keys/sign-document returned a proof: {e}")))
+}
+
 #[cfg(feature = "client")]
 impl VtaClient {
     /// Ask `current` — a `keys/*` version over `keys/_shared/0.3`, the first to
@@ -416,10 +431,17 @@ impl VtaClient {
         .await
     }
 
-    /// `keys/sign-document/0.1` — an `eddsa-jcs-2022` Data Integrity proof over
-    /// `document` from a key that never leaves the VTA, made as the DID the
-    /// document names in `issuer` or `controller`. `proof_purpose` is
-    /// `assertionMethod` when `None`.
+    /// `keys/sign-document/0.4` — a Data Integrity proof over `document` from a
+    /// key that never leaves the VTA, made as the DID the document names in
+    /// `issuer` or `controller`, under the suite the key decides:
+    /// `eddsa-jcs-2022` (Ed25519), `mldsa44-jcs-2024` / `mldsa65-jcs-2024`
+    /// (ML-DSA-44 / -65, `proofValue` base64url) or `mldsa87-jcs-2024`
+    /// (ML-DSA-87). A VTA that predates 0.4 is asked 0.3, then 0.2.
+    /// `proof_purpose` is `assertionMethod` when `None`.
+    ///
+    /// A proof whose `proofValue` is not in the base its suite fixes is
+    /// refused ([`VtaError::Protocol`]), as the specification requires of a
+    /// producer.
     ///
     /// Use the returned `document` exactly as it is: the proof covers every
     /// member sent. Needs the `sign-document` capability; `sign` does not
@@ -442,15 +464,28 @@ impl VtaClient {
         // whole.
         serde_json::from_value::<SignDocumentPayload>(body.clone())
             .map_err(|e| VtaError::Validation(format!("keys/sign-document request: {e}")))?;
-        // `keys/sign-document/0.3` also signs with an ML-DSA-87 key
-        // (`mldsa87-jcs-2024`); the request is the same at 0.2.
-        self.rpc_tt_or_earlier(
-            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
-            trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
-            body,
-            30,
-        )
-        .await
+        // `keys/sign-document/0.4` also signs with an ML-DSA-44 or -65 key
+        // (`mldsa44-jcs-2024`, `mldsa65-jcs-2024`), 0.3 with an ML-DSA-87 one
+        // (`mldsa87-jcs-2024`); the request is the same at each, so a VTA that
+        // predates a version is asked the one before it.
+        let response: crate::protocols::key_management::sign_document::SignDocumentResponse =
+            match self
+                .rpc_tt(trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, body.clone(), 30)
+                .await
+            {
+                Err(VtaError::UnsupportedTaskType { .. }) => {
+                    self.rpc_tt_or_earlier(
+                        trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
+                        trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_2,
+                        body,
+                        30,
+                    )
+                    .await?
+                }
+                other => other?,
+            };
+        check_document_proof_base(&response)?;
+        Ok(response)
     }
 
     /// `keys/sign-csr/0.1` — a PKCS#10 certificate signing request (PEM) for a

@@ -1,10 +1,22 @@
 //! `keys/sign-document`: a Data Integrity proof over a JSON document, under the
 //! cryptosuite the key decides — `eddsa-jcs-2022` for an Ed25519 key,
+//! `mldsa44-jcs-2024` / `mldsa65-jcs-2024` for an ML-DSA-44 / -65 one and
 //! `mldsa87-jcs-2024` for an ML-DSA-87 one.
 //!
 //! The signer builds the proof configuration and the hash data itself, so the
 //! bytes it signs are two digests the cryptosuite defines as its own domain
 //! separation, never bytes a caller chose.
+//!
+//! Each suite fixes the multibase base of its `proofValue`
+//! ([`Cryptosuite::proof_value_base`]): base58btc (`z`) for `eddsa-jcs-2022`
+//! and `mldsa87-jcs-2024`, base64url without padding (`u`) for the two W3C
+//! Quantum-Resistant suites. `keys/sign-document/0.4`'s schema admits either
+//! base for every suite, so the base is held here: [`finish_document`] writes
+//! the suite's, and [`verify_document`] refuses any other.
+//!
+//! Which suites a request may be answered with depends on the version of the
+//! task it arrived at ([`DocumentSuites`]): 0.3 defines no ML-DSA-44 or -65
+//! suite, so a door at 0.3 still refuses those keys.
 //!
 //! As for a JWS, the proof is made in phases so the VTA (which signs through its
 //! gates) and a service that holds its key build the same bytes:
@@ -12,7 +24,7 @@
 //! [`sign_document`] is the three in one call.
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::canonical::{canonicalize, check_i_json};
 use crate::{Algorithm, FormatRefusal, PublicKey, SignError, Signer, VerifyError};
@@ -29,6 +41,14 @@ pub enum Cryptosuite {
     /// Quantum-Resistant Cryptosuites gives a category 5 suite. `proofValue`
     /// is base58btc, as for `eddsa-jcs-2022`.
     MlDsa87Jcs2024,
+    /// `mldsa44-jcs-2024` (W3C Quantum-Resistant Cryptosuites): ML-DSA-44 over
+    /// SHA-256 digests of the JCS forms; `proofValue` base64url without
+    /// padding (`u`). `keys/sign-document/0.4`.
+    MlDsa44Jcs2024,
+    /// `mldsa65-jcs-2024` (W3C Quantum-Resistant Cryptosuites): ML-DSA-65 over
+    /// SHA-384 digests of the JCS forms; `proofValue` base64url without
+    /// padding (`u`). `keys/sign-document/0.4`.
+    MlDsa65Jcs2024,
 }
 
 impl Cryptosuite {
@@ -37,6 +57,8 @@ impl Cryptosuite {
         match self {
             Self::EddsaJcs2022 => "eddsa-jcs-2022",
             Self::MlDsa87Jcs2024 => "mldsa87-jcs-2024",
+            Self::MlDsa44Jcs2024 => "mldsa44-jcs-2024",
+            Self::MlDsa65Jcs2024 => "mldsa65-jcs-2024",
         }
     }
 
@@ -45,14 +67,20 @@ impl Cryptosuite {
         match name {
             "eddsa-jcs-2022" => Some(Self::EddsaJcs2022),
             "mldsa87-jcs-2024" => Some(Self::MlDsa87Jcs2024),
+            "mldsa44-jcs-2024" => Some(Self::MlDsa44Jcs2024),
+            "mldsa65-jcs-2024" => Some(Self::MlDsa65Jcs2024),
             _ => None,
         }
     }
 
-    /// The suite a key signing with `algorithm` makes, if any.
+    /// The suite a key signing with `algorithm` makes, if any: each algorithm
+    /// has at most one. Whether a given version of `keys/sign-document` may
+    /// answer with it is [`DocumentSuites::for_algorithm`]'s question.
     pub fn for_algorithm(algorithm: Algorithm) -> Option<Self> {
         match algorithm {
             Algorithm::EdDsa => Some(Self::EddsaJcs2022),
+            Algorithm::MlDsa44 => Some(Self::MlDsa44Jcs2024),
+            Algorithm::MlDsa65 => Some(Self::MlDsa65Jcs2024),
             Algorithm::MlDsa87 => Some(Self::MlDsa87Jcs2024),
             _ => None,
         }
@@ -62,7 +90,64 @@ impl Cryptosuite {
     pub fn algorithm(self) -> Algorithm {
         match self {
             Self::EddsaJcs2022 => Algorithm::EdDsa,
+            Self::MlDsa44Jcs2024 => Algorithm::MlDsa44,
+            Self::MlDsa65Jcs2024 => Algorithm::MlDsa65,
             Self::MlDsa87Jcs2024 => Algorithm::MlDsa87,
+        }
+    }
+
+    /// The multibase base the suite's `proofValue` is written in, and the only
+    /// one a proof under it is read in: base58btc (`z`) for `eddsa-jcs-2022`
+    /// and `mldsa87-jcs-2024`, base64url without padding (`u`) for
+    /// `mldsa44-jcs-2024` and `mldsa65-jcs-2024`, as W3C Quantum-Resistant
+    /// Cryptosuites writes every suite it defines (`keys/sign-document/0.4`,
+    /// *Cryptosuite*).
+    pub fn proof_value_base(self) -> multibase::Base {
+        match self {
+            Self::EddsaJcs2022 | Self::MlDsa87Jcs2024 => multibase::Base::Base58Btc,
+            Self::MlDsa44Jcs2024 | Self::MlDsa65Jcs2024 => multibase::Base::Base64Url,
+        }
+    }
+
+    /// `proofValue` for `signature` under this suite: multibase, in the
+    /// suite's own base.
+    pub fn encode_proof_value(self, signature: &[u8]) -> String {
+        multibase::encode(self.proof_value_base(), signature)
+    }
+}
+
+/// The cryptosuites a version of `keys/sign-document` defines, and so the ones
+/// a request at that version may be answered with. The key still decides the
+/// suite; the version decides whether that suite is one it can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DocumentSuites {
+    /// `keys/sign-document/0.1` – `0.3`: `eddsa-jcs-2022` and
+    /// `mldsa87-jcs-2024` (0.3; an earlier version's key vocabulary does not
+    /// name an ML-DSA-87 key at all). Both write `proofValue` base58btc, which
+    /// these versions fix for every proof, so neither ML-DSA-44 nor ML-DSA-65
+    /// has a suite here.
+    Through0_3,
+    /// `keys/sign-document/0.4`: 0.3's two, `mldsa44-jcs-2024` and
+    /// `mldsa65-jcs-2024`.
+    From0_4,
+}
+
+impl DocumentSuites {
+    /// The suite a key signing with `algorithm` makes, if this version defines
+    /// it.
+    pub fn for_algorithm(self, algorithm: Algorithm) -> Option<Cryptosuite> {
+        Cryptosuite::for_algorithm(algorithm).filter(|suite| self.admits(*suite))
+    }
+
+    /// Whether this version defines `suite`.
+    pub fn admits(self, suite: Cryptosuite) -> bool {
+        match self {
+            Self::Through0_3 => matches!(
+                suite,
+                Cryptosuite::EddsaJcs2022 | Cryptosuite::MlDsa87Jcs2024
+            ),
+            Self::From0_4 => true,
         }
     }
 }
@@ -126,14 +211,21 @@ pub fn eddsa_jcs_2022_hash_data(document: &Value, config: &Value) -> Result<[u8;
 }
 
 /// `suite`'s hash data: `H(JCS(config)) || H(JCS(document))`, with SHA-256 for
-/// `eddsa-jcs-2022` (64 bytes) and SHA-512 for `mldsa87-jcs-2024` (128 bytes).
+/// `eddsa-jcs-2022` and `mldsa44-jcs-2024` (64 bytes), SHA-384 for
+/// `mldsa65-jcs-2024` (96 bytes) and SHA-512 for `mldsa87-jcs-2024` (128
+/// bytes).
 pub fn hash_data(suite: Cryptosuite, document: &Value, config: &Value) -> Result<Vec<u8>, String> {
     let config = canonicalize(config)?;
     let document = canonicalize(document)?;
     Ok(match suite {
-        Cryptosuite::EddsaJcs2022 => [
+        Cryptosuite::EddsaJcs2022 | Cryptosuite::MlDsa44Jcs2024 => [
             Sha256::digest(config.as_bytes()).as_slice(),
             Sha256::digest(document.as_bytes()).as_slice(),
+        ]
+        .concat(),
+        Cryptosuite::MlDsa65Jcs2024 => [
+            Sha384::digest(config.as_bytes()).as_slice(),
+            Sha384::digest(document.as_bytes()).as_slice(),
         ]
         .concat(),
         Cryptosuite::MlDsa87Jcs2024 => [
@@ -144,10 +236,30 @@ pub fn hash_data(suite: Cryptosuite, document: &Value, config: &Value) -> Result
     })
 }
 
-/// The finished proof: `config` with `proofValue` set to `signature`, as the
-/// multibase base58btc string both suites carry.
-pub fn finish_proof(mut config: Value, signature: &[u8]) -> Value {
-    config["proofValue"] = multibase::encode(multibase::Base::Base58Btc, signature).into();
+/// The finished proof: `config` with `proofValue` set to `signature`, in the
+/// multibase base of the suite `config` names ([`Cryptosuite::proof_value_base`]).
+///
+/// A configuration naming no suite this crate implements gets base58btc, the
+/// base of every suite but the two W3C Quantum-Resistant ones.
+pub fn finish_proof(config: Value, signature: &[u8]) -> Value {
+    let suite = config
+        .get("cryptosuite")
+        .and_then(Value::as_str)
+        .and_then(Cryptosuite::from_name);
+    match suite {
+        Some(suite) => finish_proof_in(suite, config, signature),
+        None => {
+            let mut config = config;
+            config["proofValue"] = multibase::encode(multibase::Base::Base58Btc, signature).into();
+            config
+        }
+    }
+}
+
+/// The finished proof under `suite`: `config` with `proofValue` set to
+/// `signature` in `suite`'s base.
+pub fn finish_proof_in(suite: Cryptosuite, mut config: Value, signature: &[u8]) -> Value {
+    config["proofValue"] = suite.encode_proof_value(signature).into();
     config
 }
 
@@ -162,7 +274,8 @@ pub struct DocumentSigningInput {
 }
 
 impl DocumentSigningInput {
-    /// The bytes to sign: 64 for `eddsa-jcs-2022`, 128 for `mldsa87-jcs-2024`.
+    /// The bytes to sign: 64 for `eddsa-jcs-2022` and `mldsa44-jcs-2024`, 96
+    /// for `mldsa65-jcs-2024`, 128 for `mldsa87-jcs-2024`.
     pub fn bytes(&self) -> &[u8] {
         &self.hash_data
     }
@@ -230,18 +343,25 @@ pub fn prepare_document(
 /// so a document is copied once between preparing and finishing, not twice.
 pub fn finish_document(input: DocumentSigningInput, signature: &[u8]) -> Secured {
     let DocumentSigningInput {
+        suite,
         mut document,
         config,
         ..
     } = input;
-    let proof = finish_proof(config, signature);
+    let proof = finish_proof_in(suite, config, signature);
     document["proof"] = proof.clone();
     Secured { document, proof }
 }
 
-/// A proof over `document` by `signer`, under the suite its key decides:
-/// `eddsa-jcs-2022` for Ed25519, `mldsa87-jcs-2024` for ML-DSA-87.
+/// A proof over `document` by `signer`, under the suite its key decides
+/// ([`Cryptosuite::for_algorithm`]): `eddsa-jcs-2022` for Ed25519,
+/// `mldsa44-jcs-2024`, `mldsa65-jcs-2024` or `mldsa87-jcs-2024` for ML-DSA —
+/// if `suites`, the version of `keys/sign-document` being answered, defines
+/// it. A key whose suite that version does not define is
+/// [`SignError::NoCryptosuite`], so a signer answering 0.3 can never put a
+/// base64url ML-DSA-44 / -65 proof in its answer.
 pub fn sign_document(
+    suites: DocumentSuites,
     signer: &dyn Signer,
     document: &Value,
     verification_method: &str,
@@ -250,7 +370,7 @@ pub fn sign_document(
     challenge: Option<&str>,
     domain: Option<&str>,
 ) -> Result<Secured, SignError> {
-    let Some(suite) = Cryptosuite::for_algorithm(signer.algorithm()) else {
+    let Some(suite) = suites.for_algorithm(signer.algorithm()) else {
         return Err(SignError::NoCryptosuite(signer.algorithm()));
     };
     let input = prepare_document(
@@ -286,7 +406,8 @@ pub fn verify_document(secured: &Value, key: &PublicKey) -> Result<(), VerifyErr
         .and_then(Cryptosuite::from_name)
     else {
         return Err(malformed(
-            "the proof is not an eddsa-jcs-2022 or mldsa87-jcs-2024 proof",
+            "the proof is not an eddsa-jcs-2022, mldsa44-jcs-2024, mldsa65-jcs-2024 or \
+             mldsa87-jcs-2024 proof",
         ));
     };
     if key.algorithm() != suite.algorithm() {
@@ -295,17 +416,7 @@ pub fn verify_document(secured: &Value, key: &PublicKey) -> Result<(), VerifyErr
             got: suite.name().to_string(),
         });
     }
-    let proof_value = proof
-        .get("proofValue")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("the proof has no proofValue"))?;
-    // Both suites carry the signature as base58btc (`z`), and only that: a
-    // proof whose value is the same bytes in another base is not one.
-    let (base, signature) =
-        multibase::decode(proof_value).map_err(|_| malformed("the proofValue is not multibase"))?;
-    if base != multibase::Base::Base58Btc {
-        return Err(malformed("the proofValue is not base58btc multibase"));
-    }
+    let signature = proof_value_signature(suite, proof.get("proofValue"))?;
     let mut options = proof.clone();
     options.remove("proofValue");
     let mut unsecured = secured.clone();
@@ -315,6 +426,51 @@ pub fn verify_document(secured: &Value, key: &PublicKey) -> Result<(), VerifyErr
     let hash_data = hash_data(suite, &unsecured, &Value::Object(options))
         .map_err(|_| malformed("the document cannot be canonicalised"))?;
     key.verify(&hash_data, &signature)
+}
+
+/// Check that `proof`'s `proofValue` is in the base its `cryptosuite` fixes
+/// ([`Cryptosuite::proof_value_base`]), without verifying the signature.
+///
+/// `keys/sign-document/0.4`'s schema admits base58btc and base64url for every
+/// suite, so a schema-valid answer may still carry a proof in the wrong base;
+/// a producer, and any verifier, refuses one (*Conformance*). A proof naming a
+/// suite this crate does not implement is malformed.
+pub fn check_proof_value_base(proof: &Value) -> Result<(), VerifyError> {
+    let Some(suite) = proof
+        .get("cryptosuite")
+        .and_then(Value::as_str)
+        .and_then(Cryptosuite::from_name)
+    else {
+        return Err(VerifyError::Malformed(
+            "the proof names no cryptosuite this crate implements".to_string(),
+        ));
+    };
+    proof_value_signature(suite, proof.get("proofValue")).map(|_| ())
+}
+
+/// The signature `proof_value` carries, read only in `suite`'s base: a proof
+/// whose value is the same bytes in another base is not a proof under that
+/// suite, and decoding it anyway would make the base the signer's choice.
+fn proof_value_signature(
+    suite: Cryptosuite,
+    proof_value: Option<&Value>,
+) -> Result<Vec<u8>, VerifyError> {
+    let proof_value = proof_value
+        .and_then(Value::as_str)
+        .ok_or_else(|| VerifyError::Malformed("the proof has no proofValue".to_string()))?;
+    let (base, signature) = multibase::decode(proof_value)
+        .map_err(|_| VerifyError::Malformed("the proofValue is not multibase".to_string()))?;
+    if base != suite.proof_value_base() {
+        let wanted = match suite.proof_value_base() {
+            multibase::Base::Base58Btc => "base58btc (z)",
+            _ => "base64url without padding (u)",
+        };
+        return Err(VerifyError::Malformed(format!(
+            "the proofValue is not in the base {} fixes, {wanted}",
+            suite.name()
+        )));
+    }
+    Ok(signature)
 }
 
 #[cfg(test)]
@@ -337,6 +493,7 @@ mod tests {
 
     fn sign(secret: &SigningSecret) -> Secured {
         sign_document(
+            DocumentSuites::From0_4,
             secret,
             &document(),
             VM,
@@ -468,6 +625,7 @@ mod tests {
     fn a_challenge_and_a_domain_are_signed_and_cannot_be_dropped_or_swapped() {
         let secret = SigningSecret::ed25519([4; 32]);
         let secured = sign_document(
+            DocumentSuites::From0_4,
             &secret,
             &document(),
             VM,
@@ -546,14 +704,39 @@ mod tests {
         let ml65 = SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa65, &[6; 32]).unwrap();
 
         assert_eq!(
-            sign_document(&p256, &document(), VM, "assertionMethod", "t", None, None),
+            sign_document(
+                DocumentSuites::From0_4,
+                &p256,
+                &document(),
+                VM,
+                "assertionMethod",
+                "t",
+                None,
+                None
+            ),
             Err(SignError::NoCryptosuite(Algorithm::Es256))
         );
-        // `keys/sign-document/0.3` defines no ML-DSA-65 suite (nor admits
-        // `mldsa44-jcs-2024`, whose W3C proofValue is base64url).
+        // Answering 0.3, the one-call signer refuses the key rather than make
+        // a proof 0.3 cannot carry.
         assert_eq!(
-            sign_document(&ml65, &document(), VM, "assertionMethod", "t", None, None),
+            sign_document(
+                DocumentSuites::Through0_3,
+                &ml65,
+                &document(),
+                VM,
+                "assertionMethod",
+                "t",
+                None,
+                None
+            ),
             Err(SignError::NoCryptosuite(Algorithm::MlDsa65))
+        );
+        // The key has a suite, but `keys/sign-document/0.3` does not define
+        // it: 0.3 fixes every proofValue as base58btc, which ML-DSA-65's W3C
+        // suite does not use.
+        assert_eq!(
+            DocumentSuites::Through0_3.for_algorithm(ml65.algorithm()),
+            None
         );
         assert!(matches!(
             verify_document(
@@ -698,15 +881,183 @@ mod tests {
     fn the_key_decides_the_suite() {
         for (algorithm, suite) in [
             (Algorithm::EdDsa, Some(Cryptosuite::EddsaJcs2022)),
+            (Algorithm::MlDsa44, Some(Cryptosuite::MlDsa44Jcs2024)),
+            (Algorithm::MlDsa65, Some(Cryptosuite::MlDsa65Jcs2024)),
             (Algorithm::MlDsa87, Some(Cryptosuite::MlDsa87Jcs2024)),
             (Algorithm::Es256, None),
         ] {
             assert_eq!(Cryptosuite::for_algorithm(algorithm), suite);
+            assert_eq!(DocumentSuites::From0_4.for_algorithm(algorithm), suite);
             if let Some(suite) = suite {
                 assert_eq!(suite.algorithm(), algorithm);
                 assert_eq!(Cryptosuite::from_name(suite.name()), Some(suite));
             }
         }
-        assert_eq!(Cryptosuite::from_name("mldsa44-jcs-2024"), None);
+        // No RDFC suite, ever: this crate canonicalises with RFC 8785 only.
+        for name in ["mldsa44-rdfc-2024", "mldsa65-rdfc-2024", "eddsa-rdfc-2022"] {
+            assert_eq!(Cryptosuite::from_name(name), None, "{name}");
+        }
+    }
+
+    /// `keys/sign-document/0.3` defines `eddsa-jcs-2022` and
+    /// `mldsa87-jcs-2024` only; 0.4 adds the two W3C ML-DSA suites.
+    #[test]
+    fn a_version_answers_only_with_the_suites_it_defines() {
+        for (algorithm, through_0_3) in [
+            (Algorithm::EdDsa, Some(Cryptosuite::EddsaJcs2022)),
+            (Algorithm::MlDsa87, Some(Cryptosuite::MlDsa87Jcs2024)),
+            (Algorithm::MlDsa44, None),
+            (Algorithm::MlDsa65, None),
+            (Algorithm::Es256, None),
+        ] {
+            assert_eq!(
+                DocumentSuites::Through0_3.for_algorithm(algorithm),
+                through_0_3,
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    /// The base is the suite's: `z` for `eddsa-jcs-2022` and
+    /// `mldsa87-jcs-2024`, `u` (base64url, no padding) for the W3C ML-DSA
+    /// suites.
+    #[test]
+    fn each_suite_fixes_its_proof_value_base() {
+        for (suite, base, prefix) in [
+            (Cryptosuite::EddsaJcs2022, multibase::Base::Base58Btc, 'z'),
+            (Cryptosuite::MlDsa87Jcs2024, multibase::Base::Base58Btc, 'z'),
+            (Cryptosuite::MlDsa44Jcs2024, multibase::Base::Base64Url, 'u'),
+            (Cryptosuite::MlDsa65Jcs2024, multibase::Base::Base64Url, 'u'),
+        ] {
+            assert_eq!(suite.proof_value_base(), base, "{suite:?}");
+            // 0xfb 0xff: two bytes whose base64 is `-_8` in the URL alphabet
+            // and `+/8` in the standard one, unpadded either way.
+            let encoded = suite.encode_proof_value(&[0xfb, 0xff]);
+            assert!(encoded.starts_with(prefix), "{suite:?}: {encoded}");
+            if prefix == 'u' {
+                assert_eq!(encoded, "u-_8");
+            }
+        }
+    }
+
+    fn ml_dsa(algorithm: Algorithm) -> SigningSecret {
+        SigningSecret::ml_dsa_from_seed(algorithm, &[7; 32]).unwrap()
+    }
+
+    /// ML-DSA-44 and ML-DSA-65 sign their W3C suites: the hash data is two
+    /// digests of the suite's hash, the proofValue is `u`, the phases and the
+    /// one call agree, and the proof verifies.
+    #[test]
+    fn ml_dsa_44_and_65_keys_sign_their_w3c_suites() {
+        for (algorithm, suite, digest_len) in [
+            (Algorithm::MlDsa44, Cryptosuite::MlDsa44Jcs2024, 32),
+            (Algorithm::MlDsa65, Cryptosuite::MlDsa65Jcs2024, 48),
+        ] {
+            let secret = ml_dsa(algorithm);
+            let input = prepare_document(
+                suite,
+                &document(),
+                VM,
+                "assertionMethod",
+                "2026-11-11T00:00:00Z",
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(input.bytes().len(), 2 * digest_len, "{suite:?}");
+            let config = canonicalize(input.config()).unwrap();
+            let doc = canonicalize(&document()).unwrap();
+            let expected: Vec<u8> = match suite {
+                Cryptosuite::MlDsa44Jcs2024 => [
+                    Sha256::digest(config.as_bytes()).to_vec(),
+                    Sha256::digest(doc.as_bytes()).to_vec(),
+                ]
+                .concat(),
+                _ => [
+                    Sha384::digest(config.as_bytes()).to_vec(),
+                    Sha384::digest(doc.as_bytes()).to_vec(),
+                ]
+                .concat(),
+            };
+            assert_eq!(input.bytes(), expected.as_slice(), "{suite:?}");
+
+            let in_phases = {
+                let signature = secret.sign_message(input.bytes());
+                finish_document(input, &signature)
+            };
+            let one_call = sign(&secret);
+            assert_eq!(in_phases, one_call, "{suite:?}");
+            assert_eq!(one_call.proof["cryptosuite"], suite.name());
+            let proof_value = one_call.proof["proofValue"].as_str().unwrap();
+            assert!(proof_value.starts_with('u'), "{suite:?}");
+            assert!(!proof_value.contains(['=', '+', '/']), "{suite:?}");
+            assert_eq!(
+                verify_document(&one_call.document, &secret.public_key()),
+                Ok(())
+            );
+            assert_eq!(check_proof_value_base(&one_call.proof), Ok(()));
+        }
+    }
+
+    /// A proof in a base its suite does not fix is malformed, under every
+    /// suite and in both directions: the same signature bytes re-encoded `z`
+    /// under an ML-DSA-44 / -65 suite, or `u` under `eddsa-jcs-2022` /
+    /// `mldsa87-jcs-2024` (`keys/sign-document/0.4`, *Conformance*).
+    #[test]
+    fn a_proof_value_in_the_other_base_is_refused_under_every_suite() {
+        for secret in [
+            SigningSecret::ed25519([4; 32]),
+            ml_dsa(Algorithm::MlDsa44),
+            ml_dsa(Algorithm::MlDsa65),
+            ml_dsa(Algorithm::MlDsa87),
+        ] {
+            let mut secured = sign(&secret).document;
+            let (base, signature) =
+                multibase::decode(secured["proof"]["proofValue"].as_str().unwrap()).unwrap();
+            let other = if base == multibase::Base::Base58Btc {
+                multibase::Base::Base64Url
+            } else {
+                multibase::Base::Base58Btc
+            };
+            secured["proof"]["proofValue"] = multibase::encode(other, &signature).into();
+            assert!(
+                matches!(
+                    verify_document(&secured, &secret.public_key()),
+                    Err(VerifyError::Malformed(_))
+                ),
+                "{:?}",
+                secret.algorithm()
+            );
+            assert!(matches!(
+                check_proof_value_base(&secured["proof"]),
+                Err(VerifyError::Malformed(_))
+            ));
+        }
+    }
+
+    /// The `mldsa44-jcs-2024` reference vector (affinidi-data-integrity's
+    /// `tests/fixtures/mldsa44-jcs-2024.json` as affinidi-tdk-rs #1231 rewrites
+    /// it for 0.10.2, `proofValue` `u`; head 834fe11b, SHA-256 113461ff…;
+    /// seed 0x02 × 32): the same configuration, document and seed give the
+    /// same proof, byte for byte, and the proof verifies.
+    #[test]
+    fn an_mldsa44_jcs_2024_proof_reproduces_the_reference_vector() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/mldsa44-jcs-2024.json")).unwrap();
+        let seed = hex::decode(fixture["seed_hex"].as_str().unwrap()).unwrap();
+        let secret = SigningSecret::ml_dsa_from_seed(Algorithm::MlDsa44, &seed).unwrap();
+        let expected = &fixture["expected_proof"];
+        let mut config = expected.clone();
+        config.as_object_mut().unwrap().remove("proofValue");
+        let document = &fixture["document"];
+
+        let hash_data = hash_data(Cryptosuite::MlDsa44Jcs2024, document, &config).unwrap();
+        assert_eq!(hash_data.len(), 64);
+        let proof = finish_proof(config, &secret.sign_message(&hash_data));
+
+        assert_eq!(&proof, expected);
+        let mut secured = document.clone();
+        secured["proof"] = proof;
+        assert_eq!(verify_document(&secured, &secret.public_key()), Ok(()));
     }
 }
