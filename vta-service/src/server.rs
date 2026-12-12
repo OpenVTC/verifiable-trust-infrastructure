@@ -4275,7 +4275,9 @@ impl MessagingConnect {
         // while it removes them from every holder: the new session never
         // authenticates, encrypts or signs with a key retired meanwhile
         // (VTI-KEY-122, VTI-KEY-125; #3253 review).
-        let own_secrets = crate::operations::did_webs::OWN_SECRETS_LOCK.lock().await;
+        let own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
+            .lock()
+            .await;
 
         // Collect secrets using the VM IDs from init_auth (correct for both
         // did:key and did:webvh — avoids hardcoding #key-0/#key-1 fragments).

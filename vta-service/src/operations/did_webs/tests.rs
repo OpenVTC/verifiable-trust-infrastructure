@@ -136,7 +136,7 @@ impl Fixture {
             identity_secrets: self
                 .identity_secrets
                 .as_ref()
-                .map(|v| v as &dyn super::OwnSecretHolders),
+                .map(|v| v as &dyn crate::operations::own_identity::OwnSecretHolders),
         }
     }
 
@@ -1807,7 +1807,7 @@ struct InstalledHolders(
     std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
 );
 
-impl super::OwnSecretHolders for InstalledHolders {
+impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
     fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
         self.0.lock().unwrap().clone()
     }
@@ -1840,7 +1840,9 @@ async fn a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
 
     // The connect: it holds the lock while it copies the secrets and builds
     // its session.
-    let connecting = super::OWN_SECRETS_LOCK.lock().await;
+    let connecting = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
     let (session, _t2) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
     session.insert(secret(&old_operational)).await;
 
