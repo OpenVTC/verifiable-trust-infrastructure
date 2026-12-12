@@ -621,19 +621,39 @@ pnm bootstrap open --bundle mediator-prod-handoff.armor \
     --expect-digest <sha256-hex> --out admin-credential.json
 ```
 
-which checks that the grant names this request's own key, stages a
-fresh long-term `did:key` in `--out`, signs in as the request key, and
-rolls the provisional entry over to the long-term key (`acl/grant` with
-the hand-off rollover, VTI-CLT-017, VTI-ACL-055 – 057). The successor
-acts in the same context, keeps the label, and is bounded by the
-granter's authority and expiry rather than the provisional entry's —
-the reason this is a rollover, not `acl/swap-key`, which keeps an
-expiry exactly (VTI-CLT-029). `pnm` then confirms by signing in as the
-long-term key and deletes the request seed (VTI-CLT-034). An
-interrupted take-up is resumed by running the same command again
-before the entry lapses (VTI-CLT-035). A provisional entry that is never
-taken up — an undelivered bundle, or a crash between the ACL write and
-the bundle write — lapses by itself.
+which checks that the grant names this request's own key, mints a
+fresh long-term `did:key` and keeps it in `pnm`'s bootstrap secret
+store beside the request seed, bound to the bundle id
+(`bootstrap-secrets/<bundle_id>.successor.key`, 0600; VTI-CLT-033),
+signs in as the request key, and rolls the provisional entry over to
+the long-term key (`acl/grant` with the hand-off rollover, VTI-CLT-017,
+VTI-ACL-055 – 057). The successor acts in the same context, keeps the
+label, and is bounded by the granter's authority and expiry rather than
+the provisional entry's — the reason this is a rollover, not
+`acl/swap-key`, which keeps an expiry exactly (VTI-CLT-029). `pnm` then
+confirms, whatever the rollover answered: it signs in as the long-term
+key and, as that key, checks that it is an admin of the context and
+that the request key's entry is gone (VTI-CLT-031). Only then does it
+write `--out` and delete the staged key and the request seed
+(VTI-CLT-034), and report success.
+
+An interrupted take-up is resumed by running the same command again
+before the entry lapses (VTI-CLT-035): the request seed and the staged
+key are kept on any failure, and the retry uses that same key — to the
+same `--out` path or another one. If the rollover went through but
+`--out` could not be written, `pnm` says so, names the new admin DID,
+and the retry writes it.
+
+`--out` must not exist. The take-up never uses a key it finds in an
+existing file — a credential left by an earlier provisioning, still an
+admin or since revoked, is not this grant's, and rolling the grant over
+to it would re-enrol it (#3248). An existing `--out` is refused before
+anything is sent, unless it holds exactly the staged key (this take-up
+wrote it and was stopped before cleaning up); `--force` replaces it,
+once the take-up has succeeded, with the staged or a freshly minted
+key. A provisional entry that is never taken up — an undelivered
+bundle, or a crash between the ACL write and the bundle write — lapses
+by itself.
 
 The take-up needs the VTA running and reachable at its public URL.
 Confirm the recipient's `did:key` with them over a channel other than

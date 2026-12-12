@@ -339,9 +339,18 @@ async fn vti_clt_017_the_grant_carries_no_private_key_and_is_taken_up_by_rollove
     )
     .expect("verify grant");
     let out = dir.path().join("credential.json");
-    let successor = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &out)
-        .await
-        .expect("take up");
+    let successor =
+        vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect("take up");
+    assert!(
+        !secret.exists(),
+        "the request seed is consumed (VTI-CLT-034)"
+    );
+    assert!(
+        verified.pending_successor_did().unwrap().is_none(),
+        "the staged long-term key is removed once written"
+    );
 
     assert_ne!(successor, client_did);
     assert!(
@@ -544,4 +553,284 @@ async fn an_undeclared_request_gets_a_minted_key_and_grant_refuses_it() {
             .await
             .is_none()
     );
+}
+
+// ── #3248: a take-up resumes only with the key it minted for this grant ──
+
+/// Reprovision `CONTEXT` for a fresh request under `dir`, with `opts`.
+async fn reprovisioned(
+    client: &VtaClient,
+    dir: &std::path::Path,
+    opts: ReprovisionOptions,
+) -> vta_cli_common::sealed_consumer::CreatedRequest {
+    let (created, recipient) = request_recipient(dir);
+    cmd_context_reprovision(client, CONTEXT, opts, recipient)
+        .await
+        .expect("reprovision");
+    created
+}
+
+/// The grant bundle `contexts reprovision` emitted for `created`, made again
+/// (the command writes its armor to stdout), naming `vta_url` as the place to
+/// take it up; opened and verified as `pnm bootstrap open --out` does.
+async fn verified_grant(
+    mock: &MockVta,
+    dir: &std::path::Path,
+    created: &vta_cli_common::sealed_consumer::CreatedRequest,
+    vta_url: &str,
+) -> (
+    vta_cli_common::sealed_consumer::VerifiedContextAdminGrant,
+    std::path::PathBuf,
+) {
+    let recipient =
+        SealedRecipient::from_json_str(&serde_json::to_string(&created.request).unwrap()).unwrap();
+    let grant = vta_sdk::context_provision::ContextAdminGrantBundle::new(
+        CONTEXT,
+        "App",
+        mock.vta_did(),
+        created.request.client_did.clone(),
+        now() + 3600,
+    )
+    .with_vta_url(Some(vta_url.to_string()))
+    .with_label(Some(REPROVISION_ADMIN_LABEL.to_string()));
+    let sealed = vta_cli_common::sealed_producer::seal_context_admin_grant(grant, &recipient)
+        .await
+        .expect("seal");
+    let bundle_path = dir.join(format!("bundle-{}.armor", now_nanos()));
+    std::fs::write(&bundle_path, &sealed.sealed.armored).unwrap();
+    let (opened, secret) = vta_cli_common::sealed_consumer::open_armored_bundle_keeping_secret(
+        &bundle_path,
+        dir,
+        Some(&sealed.sealed.digest),
+        false,
+    )
+    .expect("open");
+    let verified = vta_cli_common::sealed_consumer::verify_context_admin_grant(
+        opened,
+        Some(&sealed.sealed.digest),
+        None,
+        &secret,
+    )
+    .expect("verify grant");
+    (verified, secret)
+}
+
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// Take up `created`'s grant into a new credential file under `dir`; returns
+/// the long-term DID and the file.
+async fn taken_up(
+    mock: &MockVta,
+    dir: &std::path::Path,
+    created: &vta_cli_common::sealed_consumer::CreatedRequest,
+) -> (String, std::path::PathBuf) {
+    let (verified, _) = verified_grant(mock, dir, created, mock.base_url()).await;
+    let out = dir.join("first-credential.json");
+    let did = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &out, false)
+        .await
+        .expect("take up");
+    (did, out)
+}
+
+/// A URL nothing listens on: a take-up against it fails before the commit,
+/// as one does when the VTA is stopped.
+fn dead_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// #3248, VTI-CLT-035 (the issue's first and second rows): a take-up
+/// interrupted before the commit keeps the request seed and the long-term key
+/// it minted — in the secret store, not in `--out`, which is not written — and
+/// the retry resumes with that same key.
+#[tokio::test]
+async fn vti_clt_035_an_interrupted_take_up_resumes_with_the_key_it_minted() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let created = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let request_did = created.request.client_did.clone();
+    let out = dir.path().join("credential.json");
+
+    let (stopped, secret) = verified_grant(&mock, dir.path(), &created, &dead_url()).await;
+    let err = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&stopped, &out, false)
+        .await
+        .expect_err("the VTA is not there");
+    assert!(
+        err.to_string().contains("Run the same command again"),
+        "{err}"
+    );
+    assert!(secret.exists(), "the request seed is kept on a failure");
+    assert!(!out.exists(), "--out is written only after the take-up");
+    let pending = stopped
+        .pending_successor_did()
+        .unwrap()
+        .expect("the minted key is kept for the retry");
+    assert!(
+        entry_of(&client, &request_did).await.is_some(),
+        "nothing was committed"
+    );
+
+    let (verified, _) = verified_grant(&mock, dir.path(), &created, mock.base_url()).await;
+    let did = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &out, false)
+        .await
+        .expect("the retry completes");
+    assert_eq!(did, pending, "the retry resumes with the same key");
+    assert!(entry_of(&client, &request_did).await.is_none());
+    assert!(entry_of(&client, &did).await.is_some());
+    let written: vta_sdk::credentials::CredentialBundle =
+        serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(written.did, did);
+    assert!(!secret.exists());
+    assert!(verified.pending_successor_did().unwrap().is_none());
+}
+
+/// #3248, VTI-CLT-033: a take-up that committed but could not write `--out`
+/// says the grant was taken up and by which key, keeps that key and the
+/// request seed, and a retry to a writable path writes that same key.
+#[tokio::test]
+async fn vti_clt_033_a_take_up_that_committed_but_could_not_write_resumes() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let created = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let request_did = created.request.client_did.clone();
+
+    let (verified, secret) = verified_grant(&mock, dir.path(), &created, mock.base_url()).await;
+    let unwritable = dir.path().join("no-such-dir").join("credential.json");
+    let err =
+        vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &unwritable, false)
+            .await
+            .expect_err("the credential cannot be written");
+    let pending = verified.pending_successor_did().unwrap().expect("key kept");
+    assert!(err.to_string().contains("was taken up"), "{err}");
+    assert!(err.to_string().contains(&pending), "{err}");
+    assert!(secret.exists(), "the request seed is kept until success");
+    assert!(entry_of(&client, &request_did).await.is_none());
+    assert!(entry_of(&client, &pending).await.is_some());
+
+    let out = dir.path().join("credential.json");
+    let did = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &out, false)
+        .await
+        .expect("the retry writes the credential");
+    assert_eq!(did, pending);
+    let written: vta_sdk::credentials::CredentialBundle =
+        serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(written.did, did);
+    assert!(!secret.exists());
+}
+
+/// #3248 (the issue's third row): `--out` holds a credential from an earlier
+/// provisioning whose key is still an admin. The take-up refuses before
+/// sending anything: the file is unchanged, the provisional entry and the
+/// request seed are kept, and no success is reported.
+#[tokio::test]
+async fn a_live_admin_credential_at_out_is_refused_and_nothing_is_sent() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let (old_admin, file) = taken_up(&mock, dir.path(), &first).await;
+    let before = std::fs::read(&file).unwrap();
+
+    let second = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let (verified, secret) = verified_grant(&mock, dir.path(), &second, mock.base_url()).await;
+    let err = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &file, false)
+        .await
+        .expect_err("an existing --out is refused");
+    let msg = err.to_string();
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(msg.contains("--force"), "{msg}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        before,
+        "the file is untouched"
+    );
+    assert!(secret.exists(), "the request seed is kept");
+    assert!(
+        verified.pending_successor_did().unwrap().is_none(),
+        "nothing was minted"
+    );
+    assert!(
+        entry_of(&client, &second.request.client_did)
+            .await
+            .is_some_and(|e| e.handoff()),
+        "the provisional entry is untouched"
+    );
+    assert!(entry_of(&client, &old_admin).await.is_some());
+}
+
+/// #3248 (the issue's last row): `--out` holds a credential whose key was
+/// revoked by `--revoke-previous`. The take-up never rolls the grant over to
+/// that key: without `--force` it refuses; with `--force` it mints a fresh
+/// key, replaces the file, and the revocation stands.
+#[tokio::test]
+async fn a_revoked_credential_at_out_is_never_reenrolled() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let (revoked, file) = taken_up(&mock, dir.path(), &first).await;
+
+    let mut opts = ReprovisionOptions::new();
+    opts.previous = PreviousAdmins::Revoke;
+    let second = reprovisioned(&client, dir.path(), opts).await;
+    assert!(
+        entry_of(&client, &revoked).await.is_none(),
+        "--revoke-previous removed the earlier admin"
+    );
+    let request_did = second.request.client_did.clone();
+    let (verified, secret) = verified_grant(&mock, dir.path(), &second, mock.base_url()).await;
+
+    let err = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &file, false)
+        .await
+        .expect_err("refused without --force");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(entry_of(&client, &revoked).await.is_none());
+    assert!(entry_of(&client, &request_did).await.is_some());
+    assert!(secret.exists());
+
+    let did = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &file, true)
+        .await
+        .expect("--force takes the grant up with a fresh key");
+    assert_ne!(did, revoked, "never the file's key");
+    assert!(
+        entry_of(&client, &revoked).await.is_none(),
+        "the revocation stands"
+    );
+    assert!(entry_of(&client, &request_did).await.is_none());
+    let entry = entry_of(&client, &did).await.expect("the fresh key");
+    assert_eq!(entry.role, "admin");
+    assert_eq!(entry.allowed_contexts, vec![CONTEXT.to_string()]);
+    let written: vta_sdk::credentials::CredentialBundle =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written.did, did, "--force replaced the file");
+    assert!(!secret.exists());
+}
+
+/// #3248: `--force` over a live admin's credential also mints a fresh key, and
+/// the earlier admin keeps its own entry.
+#[tokio::test]
+async fn force_over_a_live_admin_credential_mints_a_fresh_key() {
+    let (mock, client) = setup().await;
+    let dir = tempfile::tempdir().unwrap();
+    let first = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let (old_admin, file) = taken_up(&mock, dir.path(), &first).await;
+
+    let second = reprovisioned(&client, dir.path(), ReprovisionOptions::new()).await;
+    let (verified, _) = verified_grant(&mock, dir.path(), &second, mock.base_url()).await;
+    let did = vta_cli_common::sealed_consumer::take_up_context_admin_grant(&verified, &file, true)
+        .await
+        .expect("take up");
+    assert_ne!(did, old_admin);
+    assert!(
+        entry_of(&client, &second.request.client_did)
+            .await
+            .is_none()
+    );
+    assert!(entry_of(&client, &did).await.is_some());
+    assert!(entry_of(&client, &old_admin).await.is_some());
 }

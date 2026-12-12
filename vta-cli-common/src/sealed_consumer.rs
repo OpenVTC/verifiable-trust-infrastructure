@@ -797,6 +797,82 @@ pub struct VerifiedContextAdminGrant {
     pub grant: vta_sdk::context_provision::ContextAdminGrantBundle,
     /// The request key, as a credential for the provisional entry.
     request_credential: CredentialBundle,
+    /// Where the request seed is kept. The take-up removes it only once it
+    /// has succeeded (VTI-CLT-034).
+    request_secret: PathBuf,
+    /// The bundle id the request seed is stored under. The long-term key a
+    /// take-up mints is kept under it too, so a retry resumes with that key
+    /// and no other (#3248).
+    bundle_id_hex: String,
+}
+
+impl VerifiedContextAdminGrant {
+    /// Where the long-term key a take-up of this grant minted is kept until
+    /// the take-up has succeeded: in the bootstrap secret store, beside the
+    /// request seed, under the same bundle id. Never in `--out`, whose
+    /// contents this host did not necessarily write.
+    fn pending_successor_path(&self) -> PathBuf {
+        let dir = self
+            .request_secret
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        dir.join(format!("{}.successor.key", self.bundle_id_hex))
+    }
+
+    /// The long-term key an earlier, unfinished take-up of this grant minted,
+    /// as a credential for the grant's VTA. `None` when there is none.
+    fn pending_successor(&self) -> Result<Option<CredentialBundle>, Box<dyn std::error::Error>> {
+        let path = self.pending_successor_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let seed = zeroize::Zeroizing::new(read_secret(&path).map_err(|e| {
+            format!(
+                "the long-term key an earlier take-up of this grant minted, kept at {}, cannot \
+                 be read: {e}",
+                path.display()
+            )
+        })?);
+        Ok(Some(credential_from_seed(&seed, &self.grant)?))
+    }
+
+    /// The DID of the long-term key an unfinished take-up of this grant
+    /// minted, if there is one: what a retry resumes with.
+    pub fn pending_successor_did(&self) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        Ok(self.pending_successor()?.map(|c| c.did))
+    }
+
+    /// Mint the long-term key and keep it under this grant's bundle id before
+    /// anything is committed with it (VTI-CLT-022, VTI-CLT-033). Written to a
+    /// temporary name and renamed, so a crash never leaves half a key.
+    fn mint_pending_successor(&self) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+        let (seed, _) = vta_sdk::sealed_transfer::generate_ed25519_keypair();
+        let path = self.pending_successor_path();
+        let tmp = path.with_extension("key.tmp");
+        write_secret(&tmp, &seed)?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("keep the new long-term key at {}: {e}", path.display())
+        })?;
+        credential_from_seed(&seed, &self.grant)
+    }
+}
+
+/// An Ed25519 seed as a credential for the grant's VTA.
+fn credential_from_seed(
+    seed: &[u8; 32],
+    grant: &vta_sdk::context_provision::ContextAdminGrantBundle,
+) -> Result<CredentialBundle, Box<dyn std::error::Error>> {
+    let seed_multibase =
+        zeroize::Zeroizing::new(multibase::encode(multibase::Base::Base58Btc, seed));
+    let (credential, _) = CredentialBundle::from_ed25519_seed_multibase(
+        &seed_multibase,
+        &grant.vta_did,
+        grant.vta_url.as_deref(),
+    )
+    .map_err(|e| format!("decode a stored seed: {e}"))?;
+    Ok(credential)
 }
 
 /// Written by hand so the request key never reaches a log.
@@ -821,6 +897,7 @@ pub fn verify_context_admin_grant(
     request_secret: &Path,
 ) -> Result<VerifiedContextAdminGrant, Box<dyn std::error::Error>> {
     check_anchor(&opened, expect_digest, expected_vta_did)?;
+    let bundle_id_hex = opened.bundle_id_hex;
     let SealedPayloadV1::ContextAdminGrant(grant) = opened.payload else {
         return Err("this sealed payload is not a context admin grant".into());
     };
@@ -854,6 +931,8 @@ pub fn verify_context_admin_grant(
     Ok(VerifiedContextAdminGrant {
         grant,
         request_credential,
+        request_secret: request_secret.to_path_buf(),
+        bundle_id_hex,
     })
 }
 
@@ -864,23 +943,36 @@ pub fn verify_context_admin_grant(
 ///
 /// The same order as `pnm bootstrap connect`'s hand-over:
 ///
-/// 1. **Stage** the long-term key in `out` before anything is committed, so
-///    it is durable at the commit (VTI-CLT-033). A credential already there
-///    for the same VTA and another DID is reused: it may be the one a commit
-///    whose answer was lost already enrolled.
+/// 1. **Stage** the long-term key before anything is committed, so it is
+///    durable at the commit (VTI-CLT-033). It is kept in the bootstrap secret
+///    store beside the request seed, bound to this grant's bundle id — not in
+///    `out`. A key an earlier, unfinished take-up of *this* grant staged
+///    there is reused: it may be the one a commit whose answer was lost
+///    already enrolled. Nothing else is ever adopted: a credential found at
+///    `out` was not necessarily minted for this grant, and rolling the grant
+///    over to it could re-enrol a revoked key (#3248).
 /// 2. **Commit**, signed in as the request key: `acl/grant` exercising the
 ///    hand-off. Not `acl/swap-key`, which keeps the provisional expiry
 ///    exactly (VTI-CLT-029); the rollover bounds the successor by the
 ///    granter instead. The label is kept, so a later reprovision finds it.
-/// 3. **Confirm** by signing in as the long-term key, whatever the commit
-///    answered.
+/// 3. **Confirm**, whatever the commit answered: sign in as the long-term key,
+///    and as it check that it is an admin of the grant's context and that the
+///    request key's provisional entry is gone (VTI-CLT-031).
+/// 4. **Persist** the credential to `out`, then remove the staged key and the
+///    request seed (VTI-CLT-034).
 ///
-/// The caller removes the request seed once this returns `Ok`
-/// (VTI-CLT-034); on an error it is kept, so the same command resumes while
-/// the provisional entry lives (VTI-CLT-035).
+/// `out` must not exist, unless it holds exactly the staged key (an earlier
+/// run of this take-up wrote it and was stopped before cleaning up), or
+/// `force` is set. `force` only permits replacing the file: the key written is
+/// still the staged or a freshly minted one, never the file's. The check is
+/// made before anything is sent.
+///
+/// On any error the request seed and the staged key are kept, so the same
+/// command resumes while the provisional entry lives (VTI-CLT-035).
 pub async fn take_up_context_admin_grant(
     verified: &VerifiedContextAdminGrant,
     out: &Path,
+    force: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let grant = &verified.grant;
     let base_url = grant.vta_url.as_deref().ok_or_else(|| {
@@ -892,21 +984,37 @@ pub async fn take_up_context_admin_grant(
         )
     })?;
 
-    // 1. Stage the long-term key.
-    let staged = fs::read(out)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<CredentialBundle>(&b).ok())
-        .filter(|c| c.vta_did == grant.vta_did && c.did != grant.admin_did);
-    let successor = match staged {
-        Some(c) => c,
-        None => {
-            let (c, _) = crate::local_keygen::generate_admin_did_key(
-                grant.vta_did.clone(),
-                grant.vta_url.clone(),
-            );
-            write_credential_file(out, &c)?;
-            c
+    // 0. Never take over a credential file this take-up did not write.
+    let pending = verified.pending_successor()?;
+    let out_holds_pending = match fs::read(out) {
+        Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let ours = pending.as_ref().is_some_and(|p| {
+                serde_json::from_slice::<CredentialBundle>(&bytes).is_ok_and(|c| {
+                    c.did == p.did && c.private_key_multibase == p.private_key_multibase
+                })
+            });
+            if !ours && !force {
+                return Err(format!(
+                    "{} already exists, and it is not a credential this take-up wrote; refusing \
+                     to overwrite it. Its key is never used to take a grant up: a new long-term \
+                     key is minted for this grant. Give --out a path that does not exist (and \
+                     move the file into place afterwards), or pass --force to replace it. \
+                     Nothing was sent to the VTA.",
+                    out.display()
+                )
+                .into());
+            }
+            ours
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("read {}: {e}", out.display()).into()),
+    };
+
+    // 1. Stage the long-term key.
+    let successor = match pending {
+        Some(c) => c,
+        None => verified.mint_pending_successor()?,
     };
 
     // 2. Commit, as the request key.
@@ -945,30 +1053,97 @@ pub async fn take_up_context_admin_grant(
     }
     .await;
 
-    // 3. Confirm as the long-term key, whatever the commit reported.
-    if let Err(confirm) = vta_sdk::session::challenge_response(
+    // 3. Confirm, whatever the commit reported.
+    if let Err(confirm) = confirm_take_up(verified, base_url, &successor).await {
+        let cause = match committed {
+            Err(e) => format!("{e} (and then: {confirm})"),
+            Ok(()) => confirm.to_string(),
+        };
+        return Err(format!(
+            "taking up the grant of context '{}' did not complete: {cause}\n\n\
+             The request key and the new long-term key ({}) are kept. Run the same command \
+             again before {} to resume. If the VTA says the request key has no entry, the grant \
+             has lapsed or was revoked: ask the operator to reprovision.",
+            grant.context_id,
+            successor.did,
+            crate::duration::format_local_time(grant.expires_at),
+        )
+        .into());
+    }
+
+    // 4. Persist, then clean up. Taken up, but not yet written: the staged
+    // key is the only copy of the admin's key, so nothing is removed.
+    let written = if out_holds_pending || force {
+        write_credential_file(out, &successor)
+    } else {
+        write_new_credential_file(out, &successor)
+    };
+    if let Err(e) = written {
+        return Err(format!(
+            "the grant of context '{}' was taken up: its admin is now {}. But its credential \
+             could not be written: {e}\n\nThe key is kept in pnm's bootstrap secret store. Run \
+             the same command again with an --out path that can be written, to write it.",
+            grant.context_id, successor.did,
+        )
+        .into());
+    }
+    consume_secret(&verified.pending_successor_path());
+    consume_secret(&verified.request_secret);
+    Ok(successor.did)
+}
+
+/// Step 3 of [`take_up_context_admin_grant`]: the take-up is complete only
+/// when the long-term key signs in, holds an admin entry acting in the grant's
+/// context, and the request key's provisional entry is gone (VTI-CLT-031).
+///
+/// A fresh key that signs in can only have been enrolled by this grant's
+/// rollover (nobody else holds it), and a rollover removes the marked entry
+/// atomically (VTI-ACL-056); the entries are read back all the same, so a
+/// success is reported only on what the VTA shows.
+async fn confirm_take_up(
+    verified: &VerifiedContextAdminGrant,
+    base_url: &str,
+    successor: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let grant = &verified.grant;
+    let token = vta_sdk::session::challenge_response(
         base_url,
         &successor.did,
         &successor.private_key_multibase,
         &grant.vta_did,
     )
-    .await
-    {
-        let cause = match committed {
-            Err(e) => e.to_string(),
-            Ok(()) => confirm.to_string(),
-        };
+    .await?;
+    let client = vta_sdk::client::VtaClient::authenticated(
+        base_url,
+        vta_sdk::client::ClientIdentity {
+            client_did: successor.did.clone(),
+            private_key_multibase: successor.private_key_multibase.clone(),
+            vta_did: grant.vta_did.clone(),
+            verification_method: None,
+        },
+        token.access_token,
+    )
+    .await;
+    let own = client.get_acl(&successor.did).await?;
+    if own.role != "admin" || !own.allowed_contexts.iter().any(|c| c == &grant.context_id) {
         return Err(format!(
-            "taking up the grant of context '{}' did not complete: {cause}\n\n\
-             The request key is kept. Run the same command again before {} to resume. If the \
-             VTA says the request key has no entry, the grant has lapsed or was revoked: ask \
-             the operator to reprovision.",
-            grant.context_id,
-            crate::duration::format_local_time(grant.expires_at),
+            "{} signs in, but its entry is role '{}' acting in {:?}, not an admin of context '{}'",
+            successor.did, own.role, own.allowed_contexts, grant.context_id
         )
         .into());
     }
-    Ok(successor.did)
+    match client.get_acl(&verified.request_credential.did).await {
+        Err(vta_sdk::error::VtaError::NotFound(_)) => Ok(()),
+        Ok(_) => Err(format!(
+            "the request key's provisional entry ({}) is still there",
+            verified.request_credential.did
+        )
+        .into()),
+        Err(e) => Err(format!(
+            "could not check that the request key's provisional entry is gone: {e}"
+        )
+        .into()),
+    }
 }
 
 /// Serialize a [`CredentialBundle`] to `path`, owner-readable only.
@@ -980,10 +1155,32 @@ pub fn write_credential_file(
     path: &Path,
     bundle: &CredentialBundle,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_credential(path, bundle, false)
+}
+
+/// [`write_credential_file`], refusing a path that already exists — checked
+/// by the create itself, so a file appearing in the meantime is not
+/// overwritten.
+pub fn write_new_credential_file(
+    path: &Path,
+    bundle: &CredentialBundle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    write_credential(path, bundle, true)
+}
+
+fn write_credential(
+    path: &Path,
+    bundle: &CredentialBundle,
+    create_new: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let json = zeroize::Zeroizing::new(serde_json::to_vec_pretty(bundle)?);
 
     let mut opts = fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    if create_new {
+        opts.create_new(true).write(true);
+    } else {
+        opts.create(true).write(true).truncate(true);
+    }
     // Open at 0600 so the private key is never briefly world-readable
     // between create and chmod.
     #[cfg(unix)]
@@ -1608,6 +1805,127 @@ mod tests {
         fs::write(&path, sealed.armored.as_bytes()).unwrap();
         let opened = open_armored_bundle(&path, &tmp, Some(&sealed.digest), false).unwrap();
         assert!(opened.kem_key.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A verified grant for a request seed kept under `dir`, to be taken up at
+    /// `vta_url`. Built directly: these tests are about the take-up's local
+    /// checks, not the bundle.
+    fn grant_for(dir: &Path, vta_url: &str) -> VerifiedContextAdminGrant {
+        let secrets = secrets_dir(dir).unwrap();
+        let bundle_id_hex = "00112233445566778899aabbccddeeff".to_string();
+        let request_secret = secrets.join(format!("{bundle_id_hex}.v2.key"));
+        let (seed, _) = vta_sdk::sealed_transfer::generate_ed25519_keypair();
+        write_secret(&request_secret, &seed).unwrap();
+        let mut grant = vta_sdk::context_provision::ContextAdminGrantBundle::new(
+            "app",
+            "App",
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+            "unused",
+            u64::MAX,
+        );
+        grant.vta_url = Some(vta_url.to_string());
+        let request_credential = credential_from_seed(&seed, &grant).unwrap();
+        grant.admin_did = request_credential.did.clone();
+        VerifiedContextAdminGrant {
+            grant,
+            request_credential,
+            request_secret,
+            bundle_id_hex,
+        }
+    }
+
+    /// A URL nothing listens on.
+    fn dead_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// #3248: the staged key is bound to the bundle id and kept beside the
+    /// request seed, owner-only, and survives a failed take-up.
+    #[tokio::test]
+    async fn the_staged_key_is_bound_to_the_bundle_and_kept_on_failure() {
+        let tmp = tmp_dir();
+        let verified = grant_for(&tmp, &dead_url());
+        let out = tmp.join("credential.json");
+        assert!(verified.pending_successor_did().unwrap().is_none());
+
+        take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        let path = verified.pending_successor_path();
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            "00112233445566778899aabbccddeeff.successor.key"
+        );
+        assert_eq!(path.parent(), verified.request_secret.parent());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let first = verified.pending_successor_did().unwrap().expect("staged");
+        assert!(verified.request_secret.exists(), "the request seed is kept");
+        assert!(!out.exists(), "--out is not written before the take-up");
+
+        // A second failed attempt reuses it rather than minting another.
+        take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(verified.pending_successor_did().unwrap(), Some(first));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// #3248: an `--out` holding exactly the staged key — written by this
+    /// take-up, which was stopped before cleaning up — is not a foreign file:
+    /// the take-up goes on (here to the network, which is absent). Any other
+    /// content at `--out` is refused before anything is sent or minted.
+    #[tokio::test]
+    async fn only_the_staged_key_at_out_is_taken_as_this_take_ups_own() {
+        let tmp = tmp_dir();
+        let verified = grant_for(&tmp, &dead_url());
+        let out = tmp.join("credential.json");
+
+        // Foreign content: refused, nothing minted.
+        let (foreign, _) = crate::local_keygen::generate_admin_did_key(
+            verified.grant.vta_did.clone(),
+            verified.grant.vta_url.clone(),
+        );
+        write_credential_file(&out, &foreign).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("a foreign file is refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(err.to_string().contains("Nothing was sent"), "{err}");
+        assert!(verified.pending_successor_did().unwrap().is_none());
+
+        // Stage a key (a failed attempt to a fresh path), then put exactly
+        // that key at `--out`: the guard lets it through.
+        let other = tmp.join("other.json");
+        take_up_context_admin_grant(&verified, &other, false)
+            .await
+            .expect_err("nothing listens");
+        let staged = verified.pending_successor().unwrap().expect("staged");
+        write_credential_file(&out, &staged).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("nothing listens");
+        assert!(
+            err.to_string().contains("did not complete"),
+            "past the guard: {err}"
+        );
+
+        // The same DID with another private key is not the staged key.
+        let mut forged = staged.clone();
+        forged.private_key_multibase = foreign.private_key_multibase.clone();
+        write_credential_file(&out, &forged).unwrap();
+        let err = take_up_context_admin_grant(&verified, &out, false)
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains("already exists"), "{err}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
