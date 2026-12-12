@@ -1463,6 +1463,20 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"open:",
             segments: &[Segment::hidden_rest()],
         },
+        // `obs:<previewId>`: what was recorded of a claimed identity plan's
+        // publication (`key_role_reconcile`).
+        Family {
+            name: "obs",
+            head: b"obs:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `quarantine:<previewId>`: a discarded plan kept with its keys until
+        // its identity has moved on (`key_role_reconcile`).
+        Family {
+            name: "quarantine",
+            head: b"quarantine:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

@@ -2,12 +2,18 @@
 //! — the `dids_plans` keyspace, over the pure model in
 //! [`vta_key_roles::plan`].
 //!
-//! Two record families:
+//! Four record families:
 //!
 //! - `plan:<previewId>` — one [`Plan`];
 //! - `open:<subject>\0<caller>\0<role>` — the `previewId` of the one
 //!   outstanding plan of that subject, role and caller (§6.1: a VTA SHOULD
 //!   hold at most one).
+//! - `obs:<previewId>` — an [`Observation`] of a claimed identity plan's
+//!   publication, for the reconciler and the operator escape
+//!   (`operations::did_webvh::key_role_reconcile`).
+//! - `quarantine:<previewId>` — a stalled plan an operator discarded, kept
+//!   with its entry and keys until its identity has provably moved on
+//!   ([`PlanStore::quarantine`]).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is
@@ -39,6 +45,39 @@ const OPEN_PREFIX: &str = "open:";
 /// it is reported as a conflict. Contention on one plan is two or three
 /// requests at most; this is a bound, not a tuning knob.
 const ATTEMPTS: usize = 4;
+
+const OBS_PREFIX: &str = "obs:";
+const QUARANTINE_PREFIX: &str = "quarantine:";
+
+fn quarantine_key(preview_id: &str) -> String {
+    format!("{QUARANTINE_PREFIX}{preview_id}")
+}
+
+fn obs_key(preview_id: &str) -> String {
+    format!("{OBS_PREFIX}{preview_id}")
+}
+
+/// What was recorded of a claimed identity plan's publication: each attempt to
+/// send its signed entry to the host, counted **before** it is sent, and the
+/// last version the host was read serving. The evidence the operator escape
+/// (`operations::did_webvh::key_role_reconcile::discardable`) reads; dropped
+/// with the plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Observation {
+    /// Publish attempts, in all — the applying request's and the reconciler's.
+    pub publish_attempts: u32,
+    /// Unix seconds of the last attempt.
+    pub last_publish_at: Option<i64>,
+    /// The version the host was last read serving.
+    pub host_version_id: Option<String>,
+    /// Unix seconds of that read.
+    pub host_read_at: Option<i64>,
+    /// Unix seconds of the last alert raised for the plan being stuck, so a
+    /// stuck plan alerts once and then rarely, not on every pass.
+    #[serde(default)]
+    pub alerted_at: Option<i64>,
+}
 
 fn plan_key(preview_id: &str) -> String {
     format!("{PLAN_PREFIX}{preview_id}")
@@ -415,6 +454,176 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
+    /// Every identity plan claimed at least `lease_secs` before `now` — whose
+    /// applying request has stopped, or should have (the reconciler,
+    /// `operations::did_webvh::key_role_reconcile`).
+    pub async fn stalled(&self, now: i64, lease_secs: i64) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && matches!(plan.subject, PlanSubject::Identity { .. })
+                && matches!(plan.state, PlanState::Applying { since }
+                    if now.saturating_sub(since) >= lease_secs)
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Take over a stalled claim — one at least `lease_secs` old — for the
+    /// reconciler, as [`Self::resume`] does for the same request: the claim is
+    /// re-stamped by compare-and-set, so of a resuming request and the
+    /// reconciler one wins. `None` when the plan is gone, not claimed, or
+    /// claimed within the lease.
+    pub async fn take_over(
+        &self,
+        preview_id: &str,
+        now: i64,
+        lease_secs: i64,
+    ) -> Result<Option<ClaimedPlan>, AppError> {
+        let Some((mut plan, raw)) = self.get_raw(preview_id).await? else {
+            return Ok(None);
+        };
+        match plan.state {
+            PlanState::Applying { since } if now.saturating_sub(since) >= lease_secs => {}
+            _ => return Ok(None),
+        }
+        if plan.resume_apply(now).is_err() {
+            return Ok(None);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(preview_id), raw);
+        batch.insert(plan_key(preview_id), &plan)?;
+        if !self.ks.apply_batch(batch).await?.is_applied() {
+            return Ok(None);
+        }
+        let raw = serde_json::to_vec(&plan).map_err(AppError::from)?;
+        Ok(Some(ClaimedPlan { plan, raw }))
+    }
+
+    /// Quarantine `plan`, as read: move it from `plan:` to `quarantine:` with
+    /// its held entry and pending keys intact, and drop its outstanding-plan
+    /// rows — the operator escape's one write. A quarantined plan holds the
+    /// identity against nothing and is never signed with, published or
+    /// activated, but its keys — the successor its entry commits to included —
+    /// are kept until the identity has provably moved on
+    /// ([`Self::quarantined`]; `key_role_reconcile`), so an entry that lands
+    /// late can still be adopted (R1.1). `false` when the plan changed since
+    /// it was read.
+    pub async fn quarantine(&self, plan: &Plan) -> Result<bool, AppError> {
+        let Some((current, raw)) = self.get_raw(&plan.preview_id).await? else {
+            return Ok(false);
+        };
+        if &current != plan {
+            return Ok(false);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw.clone());
+        batch.remove(plan_key(&plan.preview_id));
+        batch.require_absent(quarantine_key(&plan.preview_id));
+        batch.insert_raw(quarantine_key(&plan.preview_id), raw);
+        self.unindex(plan, &mut batch).await?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
+    }
+
+    /// Undo [`Self::quarantine`] when nothing changed since: a discard whose
+    /// audit row could not be written does not happen.
+    pub async fn unquarantine(&self, plan: &Plan) -> Result<(), AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
+        let mut batch = Batch::new();
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw.clone());
+        batch.remove(quarantine_key(&plan.preview_id));
+        batch.require_absent(plan_key(&plan.preview_id));
+        batch.insert_raw(plan_key(&plan.preview_id), raw);
+        if self.ks.apply_batch(batch).await?.is_applied() {
+            Ok(())
+        } else {
+            Err(AppError::Conflict(
+                "the quarantined plan changed before it could be put back".into(),
+            ))
+        }
+    }
+
+    /// Every quarantined plan.
+    pub async fn quarantined(&self) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(QUARANTINE_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw) {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Adopt a quarantined plan whose entry its host serves after all: back
+    /// to `plan:`, claimed as of `since`, holding its entry, for the
+    /// reconciler to commit and activate. `false` when it changed.
+    pub async fn adopt(&self, plan: &Plan, since: i64) -> Result<bool, AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
+        let mut adopted = plan.clone();
+        adopted.state = PlanState::Applying { since };
+        let mut batch = Batch::new();
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw);
+        batch.remove(quarantine_key(&plan.preview_id));
+        batch.require_absent(plan_key(&plan.preview_id));
+        batch.insert(plan_key(&plan.preview_id), &adopted)?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
+    }
+
+    /// Drop a quarantined plan once its keys are destroyed. `false` when it
+    /// changed.
+    pub async fn drop_quarantined(&self, plan: &Plan) -> Result<bool, AppError> {
+        let raw = serde_json::to_vec(plan).map_err(AppError::from)?;
+        let mut batch = Batch::new();
+        batch.require_unchanged(quarantine_key(&plan.preview_id), raw);
+        batch.remove(quarantine_key(&plan.preview_id));
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
+    }
+
+    /// What the reconciler recorded of `preview_id`'s publication; empty when
+    /// nothing was.
+    pub async fn observation(&self, preview_id: &str) -> Result<Observation, AppError> {
+        Ok(self.ks.get(obs_key(preview_id)).await?.unwrap_or_default())
+    }
+
+    /// Record `obs` for `preview_id`.
+    pub async fn observe(&self, preview_id: &str, obs: &Observation) -> Result<(), AppError> {
+        self.ks.insert(obs_key(preview_id), obs).await
+    }
+
+    /// Count one more publish attempt of `preview_id`'s entry, at `now`,
+    /// **before** it is sent; the observation as recorded.
+    pub async fn record_publish_attempt(
+        &self,
+        preview_id: &str,
+        now: i64,
+    ) -> Result<Observation, AppError> {
+        let mut obs = self.observation(preview_id).await?;
+        obs.publish_attempts = obs.publish_attempts.saturating_add(1);
+        obs.last_publish_at = Some(now);
+        self.observe(preview_id, &obs).await?;
+        Ok(obs)
+    }
+
+    /// Forget what was recorded of `preview_id`'s publication.
+    pub async fn forget_observation(&self, preview_id: &str) -> Result<(), AppError> {
+        self.ks.remove(obs_key(preview_id)).await
+    }
+
+    /// Drop every observation whose plan is gone.
+    async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
+        let mut dropped = 0;
+        for key in self.ks.prefix_keys(OBS_PREFIX.as_bytes().to_vec()).await? {
+            let id = String::from_utf8_lossy(&key[OBS_PREFIX.len()..]).into_owned();
+            if self.ks.get_raw(plan_key(&id)).await?.is_none() {
+                self.ks.remove(key).await?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
     /// Hold `prepared` — the artefact a claimed plan's apply is about to
     /// publish — in the claimed plan, so an apply interrupted after it
     /// publishes resumes with the same artefact rather than computing a second
@@ -513,6 +722,7 @@ pub async fn sweep(
     for key in due.unreadable {
         store.remove_unreadable(key).await?;
     }
+    store.drop_orphaned_observations().await?;
     for reapable in due.reapable {
         let id = reapable.plan.preview_id.clone();
         if let Err(e) = crate::operations::key_custody::destroy_pending_role_keys(
