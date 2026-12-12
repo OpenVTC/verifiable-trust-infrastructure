@@ -201,6 +201,27 @@ impl<'a> PlanStore<'a> {
         now: i64,
         ttl_secs: i64,
     ) -> Result<Plan, PreviewError> {
+        self.preview_with_id_for(draft, preview_id, prepared, now, ttl_secs, false)
+            .await
+    }
+
+    /// [`Self::preview_with_id`]; `past_in_flight` holds the new plan even
+    /// while an earlier plan of the same caller and role is being applied,
+    /// rather than refusing with [`PreviewError::RotationInProgress`]. Only a
+    /// revocation for compromise asks for it: it is never blocked by a pending
+    /// change, which it supersedes (VTI-KEY-182). The earlier plan is left as
+    /// it is — a plan being applied is never aborted here — and is set aside
+    /// when the revocation is applied
+    /// (`key_role_reconcile::set_aside_for_compromise`).
+    pub async fn preview_with_id_for(
+        &self,
+        draft: PlanDraft,
+        preview_id: String,
+        prepared: Option<serde_json::Value>,
+        now: i64,
+        ttl_secs: i64,
+        past_in_flight: bool,
+    ) -> Result<Plan, PreviewError> {
         let mut plan = Plan::new(draft, preview_id, now, ttl_secs);
         plan.prepared = prepared;
         let encoded = serde_json::to_vec(&plan).map_err(AppError::from)?;
@@ -221,7 +242,8 @@ impl<'a> PlanStore<'a> {
                         if !superseded.contains_key(&held_id)
                             && let Some((old, raw)) = self.get_raw(&held_id).await?
                         {
-                            if matches!(old.state, PlanState::Applying { .. })
+                            if !past_in_flight
+                                && matches!(old.state, PlanState::Applying { .. })
                                 && !old.is_expired(now)
                             {
                                 return Err(PreviewError::RotationInProgress);
@@ -346,6 +368,25 @@ impl<'a> PlanStore<'a> {
         batch.insert(plan_key(&plan.preview_id), &plan)?;
         self.ks.apply_batch(batch).await?;
         Ok(())
+    }
+
+    /// Set a claimed plan aside unapplied — one that signed nothing, whose
+    /// apply found it cannot be applied as previewed and must not be retried
+    /// (a raise that did not match its preview: its key's one admission is
+    /// spent). Aborted ([`AbortReason::Withdrawn`]), so no request spends it
+    /// and the sweep destroys its pending keys. A plan [holding a signed
+    /// entry](Plan::holds_signed_entry) is never set aside here: it may be
+    /// published. `false` when it changed under the claimant.
+    pub async fn set_aside(&self, claimed: ClaimedPlan, now: i64) -> Result<bool, AppError> {
+        let ClaimedPlan { mut plan, raw } = claimed;
+        if plan.release().is_err() || plan.abort(AbortReason::Withdrawn, now).is_err() {
+            return Ok(false);
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw);
+        batch.insert(plan_key(&plan.preview_id), &plan)?;
+        self.unindex(&plan, &mut batch).await?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
     /// Record the answer to the step-up bound to `preview_id`: an approval

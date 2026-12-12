@@ -10,10 +10,12 @@
 //! - `list` shows every change to an existing identity that is being applied,
 //!   with what the reconciler recorded of its host.
 //! - `discard <previewId>` sets one aside — only on the evidence
-//!   `operations::did_webvh::key_role_reconcile::discardable` requires: the
-//!   identity's local head is the change's base, and (hosted) a publish
-//!   attempt is recorded and the host was read serving that base long enough
-//!   after it. Never one whose entry the identity's history holds. The plan is
+//!   `operations::did_webvh::key_role_reconcile::discardable` requires
+//!   (hosted: a publish attempt is recorded, and the host was read long
+//!   enough after it serving anything but the change's entry — exactly the
+//!   local head, for an entry this build cannot read; the running VTA's
+//!   reconciler records the read for each stuck state, #3240). Never one
+//!   whose entry the identity's history holds. The plan is
 //!   **quarantined**, not destroyed: its entry and keys — the committed update
 //!   successor included — are kept, unusable, so the running VTA adopts the
 //!   entry if it lands late after all, and destroys the keys only once the
@@ -57,12 +59,13 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        let entry = plan
-            .prepared
-            .as_ref()
-            .and_then(|p| p.get("versionId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("none (nothing signed)");
+        let entry = match plan.prepared.as_ref() {
+            None => "none (nothing signed)",
+            Some(p) => p
+                .get("versionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("signed, but unreadable by this build"),
+        };
         let obs = plans.observation(&plan.preview_id).await?;
         println!(
             "{}\n  identity:   {did}\n  task:       {}\n  caller:     {}\n  claimed:    {since}\n  \

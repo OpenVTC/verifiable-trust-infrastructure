@@ -29,7 +29,9 @@
 //! | yes | the base | the entry | commit and activate |
 //! | yes | the base | the base | publish the same full log again while fewer than [`REPUBLISH_ATTEMPTS`] attempts are recorded; confirmed → commit and activate |
 //! | yes | the base | no answer | wait; nothing known |
-//! | yes | neither | — | left, `security_alert`: an operator reconciles the log |
+//! | yes | past the base, onto another entry | — | superseded once the host is read serving exactly the local log; otherwise left |
+//! | yes | neither (behind the base, or the base missing) | — | the host is read and recorded; left, `security_alert` |
+//! | unreadable | — | — | the host is read and recorded; left, `security_alert` |
 //!
 //! Each host read and each publish attempt is recorded beside the plan
 //! ([`Observation`], `obs:<previewId>` in `dids_plans`), the attempt
@@ -43,20 +45,49 @@
 //! ## The operator escape (offline, `vta key-roles plans discard`)
 //!
 //! When the reconciler cannot finish a change — the host keeps serving the
-//! base version and refusing the entry — an operator, with the VTA stopped,
-//! may set the plan aside through [`discard`] (`key_roles_cli`). It never
-//! discards a plan whose entry the identity's history holds. For a plan
-//! holding a signed entry, [`discardable`] requires:
+//! base version and refusing the entry, or one of the stuck states below — an
+//! operator, with the VTA stopped, may set the plan aside through [`discard`]
+//! (`key_roles_cli`). It never discards a plan whose entry the identity's
+//! history holds. For a plan holding a signed entry, [`discardable`] requires:
 //!
-//! - the local head is the plan's base (the entry is not committed here);
+//! - the entry is not committed here (not the local head, nor anywhere in the
+//!   local log);
 //! - self-published: nothing more — a self-published entry leaves the VTA only
 //!   in the reply to the request that committed it;
 //! - hosted: a recorded publish attempt, and a recorded read of the host
-//!   serving the **base** taken at least [`DISCARD_QUIESCENCE_SECS`] after it.
-//!   An entry signed before attempts were recorded has none, and is refused.
+//!   serving a version other than the entry — the **base**, or any other —
+//!   taken at least [`DISCARD_QUIESCENCE_SECS`] after it. An entry signed
+//!   before attempts were recorded has none, and is refused.
 //!
 //! A plan whose identity this VTA no longer holds is discarded only with an
 //! explicit `--identity-missing`, audited: there is no identity to fork.
+//!
+//! Each stuck state has this exit, on this evidence (#3240):
+//!
+//! | state | what [`discardable`] needs, hosted |
+//! |---|---|
+//! | the host serves a version that is neither the base nor the entry | a read of the host serving anything but the entry, [`DISCARD_QUIESCENCE_SECS`] after the last attempt |
+//! | the local head is behind the base, or the base is missing | the same; the reconciler records the read |
+//! | the held entry is unreadable | a read of the host serving exactly the local head's version, [`DISCARD_QUIESCENCE_SECS`] after the last attempt; the reconciler records it |
+//!
+//! Self-published, none of them needs more than the plan being out of its
+//! lease. A plan whose entry the local log holds is never discarded.
+//!
+//! ## A revocation for compromise (VTI-KEY-182)
+//!
+//! A revocation for compromise is never blocked by a pending change, which it
+//! supersedes. Its apply, once approved and under the identity's update lock,
+//! calls [`set_aside_for_compromise`] before it signs: every other plan in
+//! flight for the identity is quarantined as a discard would quarantine it —
+//! entry and keys kept, audited `did.keys.discard` with
+//! `reason=compromiseRevocation`, `security_alert` — and the quarantine rules
+//! below then decide its keys. A plan whose entry the local log already holds
+//! is completed instead. No evidence of the host is needed: nothing is
+//! destroyed, and nothing the identity's history holds is set aside. One
+//! guard: a plan whose base the local log no longer holds (a restore, say)
+//! means this VTA's log may be behind its published history, and an entry
+//! built on it could fork that history; the revocation goes ahead only when
+//! the host is read serving exactly the local log.
 //!
 //! ## Quarantine, not destruction (R1.1)
 //!
@@ -76,13 +107,16 @@
 //! - the identity's local head moved past the base to a different entry —
 //!   which, hosted, is committed only once the host confirmed it, so the host
 //!   took another entry at that version and the quarantined one can never be
-//!   served: **superseded**, its keys destroyed through `key_custody` and the
-//!   row dropped;
+//!   served — and, hosted, the host is read serving exactly the local log:
+//!   **superseded**, its keys destroyed through `key_custody` and the row
+//!   dropped. Keys a log the host serves commits to are never destroyed: a
+//!   host serving any other log, or none, keeps them (#3240);
 //! - the identity is no longer held: its keys destroyed;
 //! - otherwise: kept.
 
 use std::time::Duration;
 
+use serde_json::Value;
 use tracing::{error, info, warn};
 use vta_key_roles::plan::{Plan, PlanState, PlanSubject};
 use vta_key_roles::role_keys::PendingMaterial;
@@ -111,8 +145,9 @@ pub const PASS_EVERY: Duration = Duration::from_secs(60);
 /// resend still publishes (and records its attempt).
 pub const REPUBLISH_ATTEMPTS: u32 = 5;
 
-/// How long after the last publish attempt a read of the host serving the
-/// base version counts as evidence the entry did not land (R1.1).
+/// How long after the last publish attempt a read of the host serving a
+/// version other than the entry counts as evidence the entry did not land
+/// (R1.1).
 pub const DISCARD_QUIESCENCE_SECS: i64 = 600;
 
 /// How long a stuck or diverged plan stays quiet after an alert.
@@ -153,6 +188,13 @@ pub enum Reconciled {
     /// The identity's local or hosted head is neither the plan's base nor its
     /// entry: left for an operator, with a `security_alert`.
     Diverged { head: String },
+    /// The plan's held entry cannot be read by this build: left with its keys
+    /// for an operator, with a `security_alert` — and, hosted, what the host
+    /// serves recorded, the evidence [`discardable`] needs (#3240).
+    Unreadable {
+        /// What the host served, when it answered.
+        host_version_id: Option<String>,
+    },
     /// A quarantined plan whose entry its host serves after all: adopted and
     /// completed.
     Adopted { version_id: String },
@@ -177,7 +219,7 @@ impl Reconciled {
             | Self::Adopted { .. }
             | Self::Superseded { .. } => "success",
             Self::Waiting { .. } => "pending",
-            Self::Diverged { .. } => "failure",
+            Self::Diverged { .. } | Self::Unreadable { .. } => "failure",
         }
     }
 
@@ -193,6 +235,10 @@ impl Reconciled {
                 host_version_id.as_deref().unwrap_or("unknown")
             ),
             Self::Diverged { head } => format!("outcome=diverged head={head}"),
+            Self::Unreadable { host_version_id } => format!(
+                "outcome=unreadable hostVersionId={}",
+                host_version_id.as_deref().unwrap_or("unknown")
+            ),
             Self::Adopted { version_id } => format!("outcome=adopted versionId={version_id}"),
             Self::Superseded { base, entry, head } => {
                 format!("outcome=superseded base={base} entry={entry} head={head}")
@@ -203,7 +249,7 @@ impl Reconciled {
     /// Whether the plan is stuck where only an operator moves it on.
     fn is_stuck(&self) -> bool {
         match self {
-            Self::Diverged { .. } => true,
+            Self::Diverged { .. } | Self::Unreadable { .. } => true,
             Self::Waiting { attempts, .. } => *attempts >= REPUBLISH_ATTEMPTS,
             _ => false,
         }
@@ -329,8 +375,10 @@ async fn report(
             preview_id,
             outcome = %outcome.detail(),
             "a key-role change is stuck: its identity is at neither its base nor its entry, \
-             or its host did not take its entry after every attempt; it holds the identity \
-             until an operator discards it (`vta key-roles plans discard`)"
+             its held entry cannot be read, or its host did not take its entry after every \
+             attempt; it holds the identity against routine changes until an operator \
+             discards it (`vta key-roles plans discard`). A revocation for compromise is not \
+             held by it (VTI-KEY-182)"
         );
     }
     vta_audit::record_with_detail_best_effort(
@@ -361,9 +409,19 @@ async fn settle(
         plans.release(claimed).await?;
         return Ok(Reconciled::Released);
     };
-    let entry: PreparedEntry = serde_json::from_value(prepared).map_err(|e| {
-        AppError::Internal(format!("the plan's prepared entry cannot be read: {e}"))
-    })?;
+    let entry: PreparedEntry = match serde_json::from_value(prepared) {
+        Ok(e) => e,
+        Err(e) => {
+            // Not an error on every pass: the plan is stuck, and what the host
+            // serves is recorded for the operator's exit (#3240).
+            warn!(did, preview_id = %preview_id, error = %e, "a claimed plan's held entry cannot be read");
+            let host_version_id = match read_head(deps.webvh_ks, did).await? {
+                Some(head) => observe_host(deps, plans, &preview_id, &head, clock).await?,
+                None => None,
+            };
+            return Ok(Reconciled::Unreadable { host_version_id });
+        }
+    };
     let Some(head) = read_head(deps.webvh_ks, did).await? else {
         return Ok(Reconciled::Diverged {
             head: "absent".into(),
@@ -378,6 +436,9 @@ async fn settle(
         if moved_past(&head, &entry) {
             return supersede_claimed(deps, plans, claimed, &head, &entry).await;
         }
+        // Behind the base, or the base missing: recorded, for the
+        // operator's exit (#3240).
+        observe_host(deps, plans, &preview_id, &head, clock).await?;
         return Ok(Reconciled::Diverged {
             head: head.version_id,
         });
@@ -478,6 +539,63 @@ async fn complete(
     })
 }
 
+/// Read the head `head`'s host names and record it beside the plan, stamped
+/// when it answered: the evidence [`discardable`] reads. Self-published, or
+/// no answer: nothing is recorded.
+async fn observe_host(
+    deps: &AppendDeps<'_>,
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+    head: &IdentityHead,
+    clock: Clock<'_>,
+) -> Result<Option<String>, AppError> {
+    if head.record.server_id == "serverless" {
+        return Ok(None);
+    }
+    let Ok(Some(v)) = host_head(deps, &head.record).await else {
+        return Ok(None);
+    };
+    let mut obs = plans.observation(preview_id).await?;
+    obs.host_version_id = Some(v.clone());
+    obs.host_read_at = Some(clock());
+    plans.observe(preview_id, &obs).await?;
+    Ok(Some(v))
+}
+
+/// The `versionId` of each entry of `log`, in order; `None` when a line
+/// cannot be read.
+fn version_ids(log: &str) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    for line in log.lines().filter(|l| !l.trim().is_empty()) {
+        let v = serde_json::from_str::<Value>(line).ok()?;
+        ids.push(v.get("versionId")?.as_str()?.to_string());
+    }
+    Some(ids)
+}
+
+/// The `versionId` of a held entry, read as far as it can be: from the entry,
+/// or, from one this build cannot parse, its `versionId` member alone.
+fn held_version(prepared: &Value) -> Option<String> {
+    serde_json::from_value::<PreparedEntry>(prepared.clone())
+        .map(|e| e.version_id)
+        .ok()
+        .or_else(|| {
+            prepared
+                .get("versionId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
+/// Whether the plan's pending keys may be destroyed now that `head` has moved
+/// past its base: never while a log `head`'s host serves may commit to them.
+/// Hosted, only when the host is read serving exactly the local log, which
+/// does not hold the plan's entry ([`host_serves`]); self-published, the local
+/// log is the record.
+async fn host_released(deps: &AppendDeps<'_>, head: &IdentityHead) -> bool {
+    head.record.server_id == "serverless" || host_serves(deps, head, &head.log).await
+}
+
 /// Whether the identity's local head has moved past `entry`'s base onto a
 /// different entry: the base is an entry of the head's own verified log, a
 /// later entry follows it, and `entry` is not among them. Hosted entries are
@@ -486,16 +604,9 @@ async fn complete(
 /// the head behind it, a line that cannot be read, or `entry` itself in the
 /// log — is not "moved past", and the plan is left as it was.
 fn moved_past(head: &IdentityHead, entry: &PreparedEntry) -> bool {
-    let mut ids = Vec::new();
-    for line in head.log.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            return false;
-        };
-        let Some(id) = v.get("versionId").and_then(serde_json::Value::as_str) else {
-            return false;
-        };
-        ids.push(id.to_string());
-    }
+    let Some(ids) = version_ids(&head.log) else {
+        return false;
+    };
     if ids.contains(&entry.version_id) {
         return false;
     }
@@ -518,6 +629,14 @@ async fn supersede_claimed(
     entry: &PreparedEntry,
 ) -> Result<Reconciled, AppError> {
     let plan = claimed.plan().clone();
+    // Never destroy keys a log the host serves commits to (#3240): a host
+    // serving any log but the local one keeps them, and leaves the plan for an
+    // operator.
+    if !host_released(deps, head).await {
+        return Ok(Reconciled::Diverged {
+            head: head.version_id.clone(),
+        });
+    }
     if !plans.quarantine(&plan).await? {
         // Changed under us: the next pass judges it again.
         return Ok(Reconciled::Diverged {
@@ -637,8 +756,10 @@ async fn settle_quarantined(
                 false
             } else if head.version_id != entry.base_version_id {
                 // A different entry is committed past the base: the host can
-                // never serve this one. Behind the base, or off it, is kept.
-                moved_past(head, entry)
+                // never serve this one — once it is read serving the local
+                // log, which does not hold it (#3240). Behind the base, or
+                // off it, is kept.
+                moved_past(head, entry) && host_released(deps, head).await
             } else if head.record.server_id == "serverless" {
                 false
             } else {
@@ -776,8 +897,10 @@ pub enum DiscardRefusal {
     IdentityMissing,
     #[error(
         "there is no evidence the host does not serve the entry: {0}. Start the VTA and let \
-         the reconciler read the host; discard once it has recorded the host serving the base \
-         version at least {DISCARD_QUIESCENCE_SECS} seconds after the last publish attempt"
+         the reconciler read the host; discard once it has recorded the host serving a version \
+         other than the entry (exactly this VTA's head, for an entry it cannot read) at least \
+         {DISCARD_QUIESCENCE_SECS} seconds after the last publish attempt. A revocation for \
+         compromise does not wait for this (VTI-KEY-182)"
     )]
     NoHostEvidence(String),
 }
@@ -808,9 +931,11 @@ pub fn discardable(
         // Nothing was signed: nothing can have been published.
         return Ok(());
     };
-    let entry: PreparedEntry = serde_json::from_value(prepared.clone()).map_err(|e| {
-        DiscardRefusal::NoHostEvidence(format!("the held entry is unreadable: {e}"))
-    })?;
+    // An entry this build cannot read is judged by what can be read of it —
+    // its `versionId`, if that — and by the host serving the local head
+    // (#3240).
+    let readable = serde_json::from_value::<PreparedEntry>(prepared.clone()).is_ok();
+    let entry_version = held_version(prepared);
     let Some(head) = head else {
         return if identity_missing {
             Ok(())
@@ -818,13 +943,15 @@ pub fn discardable(
             Err(DiscardRefusal::IdentityMissing)
         };
     };
-    if head.version_id == entry.version_id {
-        return Err(DiscardRefusal::EntryCommitted(entry.version_id));
-    }
-    if head.version_id != entry.base_version_id {
-        return Err(DiscardRefusal::Diverged(head.version_id.clone()));
+    // Never one whose entry the local history holds, at its head or anywhere.
+    if let Some(v) = &entry_version
+        && (head.version_id == *v || version_ids(&head.log).is_some_and(|ids| ids.contains(v)))
+    {
+        return Err(DiscardRefusal::EntryCommitted(v.clone()));
     }
     if head.record.server_id == "serverless" {
+        // A self-published entry leaves the VTA only in the reply to the
+        // request that committed it, and it is not committed here.
         return Ok(());
     }
     let (Some(served), Some(read_at)) = (&obs.host_version_id, obs.host_read_at) else {
@@ -832,11 +959,20 @@ pub fn discardable(
             "no read of the host is recorded".into(),
         ));
     };
-    if served == &entry.version_id {
-        return Err(DiscardRefusal::EntryCommitted(entry.version_id));
+    if entry_version.as_ref() == Some(served) {
+        return Err(DiscardRefusal::EntryCommitted(served.clone()));
     }
-    if served != &entry.base_version_id {
-        return Err(DiscardRefusal::Diverged(format!("host:{served}")));
+    // A host serving the base, or any version but the entry — a hostile or
+    // broken one included — is evidence the entry did not land, once read
+    // long enough after the last attempt: the plan is quarantined, its keys
+    // kept, and adopted if the host serves its entry after all. Of an entry
+    // that cannot be read, only the host serving exactly the local head is.
+    if !readable && served != &head.version_id {
+        return Err(DiscardRefusal::NoHostEvidence(format!(
+            "the held entry cannot be read, and the host was last read serving {served}, not \
+             this VTA's head {}: it may be serving that entry",
+            head.version_id
+        )));
     }
     // An entry signed before attempts were recorded may have been sent at any
     // time: no window can be measured from an attempt nobody recorded.
@@ -853,6 +989,26 @@ pub fn discardable(
         )));
     }
     Ok(())
+}
+
+/// Each pending key's handle — its path, never its material — so the audit
+/// row says what would derive it again.
+fn pending_key_paths(plan: &Plan) -> String {
+    plan.pending_keys
+        .iter()
+        .map(|k| match &k.material {
+            PendingMaterial::Derived {
+                context_id,
+                derivation_path,
+                seed_id,
+            } => format!(
+                "{}:{}={context_id}/{derivation_path}@seed{seed_id}",
+                k.role, k.public_key_multibase
+            ),
+            other => format!("{}:{}={other:?}", k.role, k.public_key_multibase),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// What [`discard`] could not do.
@@ -921,28 +1077,9 @@ pub async fn discard(
     let entry_version = plan
         .prepared
         .as_ref()
-        .and_then(|p| p.get("versionId"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("none")
-        .to_string();
-    // Each pending key's handle — its path, never its material — so the
-    // record says what would derive it again.
-    let paths = plan
-        .pending_keys
-        .iter()
-        .map(|k| match &k.material {
-            PendingMaterial::Derived {
-                context_id,
-                derivation_path,
-                seed_id,
-            } => format!(
-                "{}:{}={context_id}/{derivation_path}@seed{seed_id}",
-                k.role, k.public_key_multibase
-            ),
-            other => format!("{}:{}={other:?}", k.role, k.public_key_multibase),
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+        .and_then(held_version)
+        .unwrap_or_else(|| "none".into());
+    let paths = pending_key_paths(&plan);
     // One compare-and-set: the plan, its entry and its keys move to
     // quarantine. From here it holds the identity against nothing.
     if !plans.quarantine(&plan).await? {
@@ -998,4 +1135,140 @@ pub async fn discard(
     }
     plans.forget_observation(preview_id).await?;
     Ok(Discarded::Quarantined(Box::new(plan)))
+}
+
+/// Set aside every plan in flight for `head`'s identity but `own` — the
+/// revocation for compromise being applied — so it is not blocked by them
+/// (VTI-KEY-182; see the module docs). Called by the revocation's apply with
+/// the identity's update lock held, once its approval is given. `caller` is
+/// the revocation's, and is recorded.
+///
+/// Each plan is quarantined with its entry and keys, as an operator's discard
+/// would, and audited `did.keys.discard` (`reason=compromiseRevocation`,
+/// `supersededBy=<own>`), `security_alert`; an unwritten audit row undoes it
+/// and refuses the revocation. A plan whose entry the local log holds is
+/// completed rather than set aside. Refused — nothing set aside, nothing
+/// signed — when a plan's base is missing from the local log and the host is
+/// not read serving exactly that log: an entry built on it could fork the
+/// identity's published history.
+pub async fn set_aside_for_compromise(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    own: &str,
+    caller: &str,
+    channel: &str,
+) -> Result<Vec<String>, AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let did = head.record.did.clone();
+    let found: Vec<Plan> = plans
+        .in_flight_for(&PlanSubject::Identity { did: did.clone() })
+        .await?
+        .into_iter()
+        .filter(|p| p.preview_id != own)
+        .collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A base this VTA built on and no longer holds: its log may be behind
+    // what it published (a restore). Building on it is safe only if the host
+    // serves exactly this log.
+    let ids = version_ids(&head.log).unwrap_or_default();
+    if let Some(stale) = found
+        .iter()
+        .find(|p| p.base_version_id.as_ref().is_some_and(|b| !ids.contains(b)))
+    {
+        let hosted = head.record.server_id != "serverless";
+        if !(hosted && host_serves(deps, head, &head.log).await) {
+            error!(
+                security_alert = true,
+                did = %did,
+                in_flight = %stale.preview_id,
+                base = stale.base_version_id.as_deref().unwrap_or(""),
+                head = %head.version_id,
+                "a revocation for compromise was refused: a change in flight was built on a \
+                 version this VTA's log no longer holds, so the log may be behind what was \
+                 published, and an entry built on it could fork the identity"
+            );
+            return Err(AppError::Conflict(format!(
+                "{did}'s log here is at {}, and a change in flight was built on {}, which it no \
+                 longer holds: this VTA's log may be behind the identity's published history \
+                 (a restore?), and an entry built on it could fork that history. {}",
+                head.version_id,
+                stale.base_version_id.as_deref().unwrap_or("?"),
+                if hosted {
+                    "Its host does not serve exactly this log; bring the log here up to the \
+                     host's before revoking"
+                } else {
+                    "It is self-published, so the published log cannot be read here; bring \
+                     the log here up to the published one before revoking"
+                }
+            )));
+        }
+    }
+    let mut set_aside = Vec::new();
+    for plan in found {
+        let readable = plan
+            .prepared
+            .clone()
+            .and_then(|p| serde_json::from_value::<PreparedEntry>(p).ok());
+        // Committed here after all (the apply died before activating):
+        // finish it, as the reconciler would, rather than set it aside.
+        if let Some(entry) = &readable
+            && entry.version_id == head.version_id
+            && let Some(claimed) = plans.take_over(&plan.preview_id, system_clock(), 0).await?
+        {
+            complete(deps, &plans, claimed, head, entry, &head.log).await?;
+            continue;
+        }
+        if !plans.quarantine(&plan).await? {
+            return Err(AppError::Conflict(format!(
+                "a change in flight for {did} changed while it was being set aside; send the \
+                 revocation again"
+            )));
+        }
+        let entry_version = plan
+            .prepared
+            .as_ref()
+            .and_then(held_version)
+            .unwrap_or_else(|| "none".into());
+        if let Err(e) = vta_audit::record_with_detail(
+            deps.audit,
+            DISCARD_ACTION,
+            caller,
+            Some(&did),
+            "success",
+            Some(channel),
+            None,
+            Some(&format!(
+                "previewId={} reason=compromiseRevocation supersededBy={own} entry={entry_version} \
+                 base={} caller={} pendingKeys=[{}]",
+                plan.preview_id,
+                plan.base_version_id.as_deref().unwrap_or(""),
+                plan.caller,
+                pending_key_paths(&plan),
+            )),
+        )
+        .await
+        {
+            // Unaudited, it does not happen.
+            plans.unquarantine(&plan).await?;
+            return Err(AppError::Internal(format!(
+                "a change in flight for {did} was not set aside: its audit row could not be \
+                 written ({e})"
+            )));
+        }
+        plans.forget_observation(&plan.preview_id).await?;
+        error!(
+            security_alert = true,
+            did = %did,
+            preview_id = %plan.preview_id,
+            entry = %entry_version,
+            superseded_by = own,
+            actor = caller,
+            "a key-role change in flight was set aside for a revocation for compromise \
+             (VTI-KEY-182); quarantined with its keys"
+        );
+        set_aside.push(plan.preview_id);
+    }
+    Ok(set_aside)
 }

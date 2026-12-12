@@ -66,8 +66,8 @@ use vta_sdk::keys::KeyOrigin;
 use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
-    self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryAuthority, EntryChange,
-    IdentityHead, commitment_of, read_head, refuse_in_flight,
+    self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,
+    EntryChange, IdentityHead, commitment_of, read_head, refuse_in_flight_for,
 };
 use super::key_roles::{APPLY_LEASE_SECS, derived_protection, role_key_view};
 use crate::auth::AuthClaims;
@@ -251,6 +251,19 @@ enum PreviousKeys {
     Retire,
     Revoke(DateTime<Utc>),
     Keep,
+}
+
+impl Request<'_> {
+    /// A raise that revokes the replaced keys for compromise
+    /// (`previousKeys: revoke` with `compromisedSince`) is a revocation for
+    /// compromise: no pending change blocks it, which it supersedes
+    /// (VTI-KEY-182).
+    fn purpose(&self) -> ChangePurpose {
+        match self.previous {
+            PreviousKeys::Revoke(_) => ChangePurpose::CompromiseRevocation,
+            PreviousKeys::Retire | PreviousKeys::Keep => ChangePurpose::Routine,
+        }
+    }
 }
 
 /// The request, read.
@@ -676,7 +689,7 @@ async fn preview(
     let did = &head.record.did;
     let to = request.to_level;
     let plans = PlanStore::new(deps.plans_ks);
-    refuse_in_flight(&plans, did, &auth.did, None)
+    refuse_in_flight_for(&plans, did, &auth.did, None, request.purpose())
         .await
         .map_err(in_progress)?;
     let previous = previous_keys(&head.document, did)?;
@@ -927,7 +940,14 @@ async fn preview(
         pending_keys: minted,
     };
     match plans
-        .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
+        .preview_with_id_for(
+            draft,
+            preview_id.clone(),
+            None,
+            now,
+            DEFAULT_PLAN_TTL_SECS,
+            request.purpose() == ChangePurpose::CompromiseRevocation,
+        )
         .await
     {
         Ok(_) => {}
@@ -988,14 +1008,22 @@ async fn apply(
             "the plan holds no document to publish".into(),
         )),
     };
-    let (plan, appended) =
-        match key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await {
-            Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
-                return Ok(KeyRoleUpgrade::AwaitingStepUp(plan));
-            }
-            Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
-            Err(e) => return Err(apply_error(e, request.did)),
-        };
+    let (plan, appended) = match key_role_append::claim_and_append_for(
+        deps,
+        auth,
+        args,
+        request.purpose(),
+        change,
+        CHANNEL,
+    )
+    .await
+    {
+        Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
+            return Ok(KeyRoleUpgrade::AwaitingStepUp(plan));
+        }
+        Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
+        Err(e) => return Err(apply_error(e, request.did)),
+    };
     let did = &appended.entry.did;
     let level = KeyAssuranceLevel::from_number(u64::from(plan.assurance_level))
         .unwrap_or(KeyAssuranceLevel::RoleSeparated);
@@ -1046,6 +1074,9 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleUpgradeError {
              seconds to resume"
         ))
         .into(),
+        // The plan is set aside and cannot be applied again: stale, with the
+        // recovery named (#3241).
+        ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
         ApplyError::App(e) => e.into(),
     }
 }

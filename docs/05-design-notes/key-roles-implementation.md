@@ -542,11 +542,9 @@ plan carries and is the only entry either will publish.
   the host confirmed it, so the quarantined entry can never be served →
   **superseded**, keys destroyed through `key_custody`, row dropped; otherwise
   kept. **For step 10:** a revocation for compromise must not wait on a
-  pending change (VTI-KEY-182). A merely `Pending` plan is superseded; an
-  in-flight one may already be published and cannot be — the revocation is
-  built on whichever head it settles to, which the reconciler bounds in time,
-  and the operator escape ends when the host does not take it, without
-  stranding the identity if it does after all.
+  pending change (VTI-KEY-182). A merely `Pending` plan is superseded, and
+  an in-flight one is set aside when the revocation is applied (step 8c-iv,
+  below).
 - **A claimed plan the identity moved past is superseded (#3237).**
   A quarantined plan holds nothing, so a change B can be built on the same
   base. If the quarantined entry then lands late and is adopted, B's base is
@@ -590,6 +588,118 @@ plan carries and is the only entry either will publish.
   records only public keys. Either way the keys were never published or
   activated, which is why this is acceptable. Do not rely on this kind of
   destruction where key destruction is a requirement (compare VTI-KEY-125).
+
+**Step 8c-iv, as built (#3240: a stuck plan never blocks a revocation for
+compromise).** Three states of a claimed plan holding a signed entry were
+left `Diverged` (or erred on every pass), and both `refuse_in_flight` and
+`discardable` refused while they stood, so a revocation for compromise waited
+on them, against VTI-KEY-182:
+
+1. the local head is the base, and the host names a version that is neither
+   the base nor the entry. A lying or broken host can cause this whenever it
+   likes;
+2. the local head is behind the base, or the base is missing from the local
+   log (after a restore, say);
+3. the held entry cannot be read by this build.
+
+**Design: shape (a) — the revocation supersedes the stuck plan**, with an
+audited operator exit for each state as well. A revocation removes authority
+and cannot gain any (the specification's rationale for VTI-KEY-182), so it
+takes no evidence about the stuck plan: it sets it aside, and the quarantine
+rules decide the plan's keys afterwards.
+
+- **Who asks.** A change carries a `key_role_append::ChangePurpose`: `Routine`,
+  or `CompromiseRevocation`. Today the latter is `vta/dids/upgrade` with
+  `previousKeys: revoke` (its `compromisedSince` is the compromise). Step 10's
+  `keys/revoke` will pass it too, through `claim_and_append_for`.
+- **Preview.** `refuse_in_flight_for` lets the revocation through (the plans it
+  passes are logged), and `PlanStore::preview_with_id_for(.., past_in_flight)`
+  holds it even beside an applying plan of the same caller and role (no
+  `rotationInProgress`). Nothing is set aside at preview: it has no approval.
+- **Apply.** Once its one approval is given (VTI-KEY-182 allows no more), and
+  under the identity's update lock, `apply_for` calls
+  `key_role_reconcile::set_aside_for_compromise` before it signs. That
+  function treats every other plan in flight for the identity this way:
+  - **its entry is the local head** (the apply died before activating): it is
+    completed, as the reconciler would complete it;
+  - **otherwise:** it is quarantined with its entry and keys, as a discard
+    would quarantine it. It is audited `did.keys.discard` with
+    `reason=compromiseRevocation supersededBy=<previewId>`, the caller, and
+    each pending key's path, and logged with `security_alert`. If the audit
+    row cannot be written, the quarantine is undone and the revocation is
+    refused.
+
+  Nothing more is needed from the host, because nothing is destroyed. The
+  quarantine rules then decide: adopted if the host serves the entry exactly
+  while the local head is still its base; superseded once the identity has
+  moved past it; otherwise kept, holding nothing. A no-entry plan is
+  destroyed on the next pass, since nothing was signed.
+- **The one guard: a base the local log no longer holds (state 2).** The
+  stuck plan was built on a version this VTA once held. If its log no longer
+  holds that version, the log may be behind what was published (a restore),
+  and the update key the local head committed may already be revealed by a
+  published entry. A revocation built on it would then be a second entry at
+  one version, signed by one key: a fork. So in that case the revocation goes
+  ahead only when the host is read serving **exactly** the local log
+  (`served_log`, the #3239 exact-log compare). Otherwise it is refused before
+  anything is signed or set aside (`Conflict`, `security_alert`), naming the
+  cause: the log here must first be brought up to the published one. It is
+  refused because of the stale log, not because of the pending change. Any
+  change built on that log would fork, plan or no plan. A self-published
+  identity in this state is refused for the same reason: its published log
+  cannot be read here.
+- **Never destroy keys a log the host serves commits to.** A superseded plan's
+  keys are destroyed only when its identity has moved past its base, and,
+  hosted, only once the host is read serving exactly the local log, which does
+  not hold the plan's entry. This applies to a quarantined plan
+  (`settle_quarantined`) and to a claimed one (`supersede_claimed`) alike. A
+  host serving any other log, or none, leaves the keys where they are: kept in
+  quarantine, or the claimed plan reported `Diverged`. Without this, a host
+  that accepted the revocation's log but served the stuck entry's would have
+  had the keys that entry commits to destroyed.
+- **The reconciler gathers the exits' evidence.** In state 2, and for an
+  unreadable entry (state 3, now `Reconciled::Unreadable` rather than an
+  error on every pass), it reads the host's head and records it beside the
+  plan. Both are alerted as stuck, once and then at most every
+  `REALERT_SECS`. State 1 was already recorded.
+- **The operator exit per state (`discardable`, offline).** Each exit is a
+  quarantine, so keys are kept and a late landing is adopted. Self-published
+  identities need nothing beyond the lease. Hosted ones need the following,
+  always with a recorded publish attempt and a host read taken
+  `DISCARD_QUIESCENCE_SECS` after it:
+  1. a read of the host serving any version but the entry;
+  2. the same;
+  3. a read of the host serving exactly the local head. An entry nobody can
+     read might be any version after it.
+
+  A plan whose entry the local log holds, at its head or anywhere in it, is
+  never discarded. For an unreadable entry, the plan's `versionId`, read on
+  its own, still counts for this.
+- **Limits.**
+  - A level-1 identity whose stuck change is itself a signed raise has spent
+    that key's one admission (`KeyUse::RaiseEntry`). The compromise raise sets
+    the stuck change aside, and is then refused at the raise door, which names
+    the recovery: a level-1 rotation (no longer held by the stuck change),
+    then a new raise.
+  - A quarantined plan whose base is missing from the local log is never
+    "moved past", so its keys stay quarantined, holding nothing.
+- **Tests.** In `trust_tasks::dids_update`, one per state:
+  `a_compromise_revocation_proceeds_past_*` shows the revocation is applied,
+  the log stays linear, the stuck entry is in no log, and the keys survive a
+  host serving the stuck entry's log. `each_stuck_state_has_an_operator_exit_3240`
+  covers the exits. In `dids_upgrade`, `a_compromise_raise_proceeds_past_a_stuck_change_vti_key_182`
+  covers the served task end to end.
+
+**Two refinements of the raise binding (#3241).** A signed raise that does
+not match its preview is now set aside (`PlanStore::set_aside`: aborted, so
+the sweep destroys its keys), not released: the level-1 key's admission is
+spent, so a resend could only be refused at the door. The refusal is
+`previewStale`, and names the recovery: rotate the level-1 key with
+`vta/webvh/dids/rotate-keys`, then preview again. A resend is `previewStale`.
+`raise_matches_preview` now also refuses any `parameters` member other than
+`nextKeyHashes` and `updateKeys` (`deactivated`, `witness`, `watchers`, `ttl`,
+`portable`, …). Until now that held only because this VTA builds the entry
+(VTI-KEY-180).
 
 **Step 8c-iii, as built (`upgrade`: a raise from level 1 to level 2).**
 `vta/dids/upgrade/1.1` and `1.2` are served by one handler

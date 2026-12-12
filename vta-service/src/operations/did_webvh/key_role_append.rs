@@ -93,6 +93,18 @@
 //! role"). The single-key update path, which would sign around all of this,
 //! refuses a key-role identity outright (`update::run_update`).
 //!
+//! **One exception: a revocation for compromise**
+//! ([`ChangePurpose::CompromiseRevocation`]). It is never blocked by a pending
+//! change, which it supersedes (VTI-KEY-182): its preview is held past a plan
+//! in flight, and its apply — once its one approval is given, under the
+//! identity's update lock — first sets every such plan aside
+//! (`key_role_reconcile::set_aside_for_compromise`): quarantined with its
+//! entry and keys, audited, `security_alert`. Nothing it does can fork the
+//! log: its own entry is committed only once the host takes it, a quarantined
+//! entry the host serves after all is adopted rather than destroyed, and a
+//! plan whose base this VTA's log no longer holds is set aside only when the
+//! host is read serving exactly the local log.
+//!
 //! A self-published identity (`selfPublish`) has no hosting service: the
 //! caller publishes the returned entry, and until it does resolvers see the
 //! previous version. The local log is then the record, committed as a hosted
@@ -431,6 +443,22 @@ pub struct Appended {
     pub self_publish: bool,
 }
 
+/// Why a change to a key-role identity is made, as far as other changes in
+/// flight are concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ChangePurpose {
+    /// Every change but one: refused while another change to the identity is
+    /// in flight ([`refuse_in_flight`]).
+    #[default]
+    Routine,
+    /// A revocation for compromise: never blocked by a pending, staged or
+    /// overlapping change, which it supersedes (VTI-KEY-182). Each plan in
+    /// flight is set aside when it is applied
+    /// (`key_role_reconcile::set_aside_for_compromise`).
+    CompromiseRevocation,
+}
+
 /// Why [`apply`] did not append.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -445,6 +473,11 @@ pub enum AppendError {
     /// landed. The plan stays claimed: the same request resumes it after the
     /// apply lease.
     PublishUnconfirmed(AppError),
+    /// A signed raise did not match its preview (VTI-KEY-180): nothing was
+    /// held or published, and the plan was set aside rather than released —
+    /// the level-1 key's one admission is spent, so applying it again could
+    /// only be refused. The message names the recovery.
+    PreviewMismatch(String),
     /// Anything else. A failure before the publish released the plan; one
     /// after it left the plan claimed for a resume.
     App(AppError),
@@ -732,6 +765,20 @@ pub(crate) fn raise_matches_preview(
     let successor = successor_of(plan).map_err(|e| e.to_string())?;
     let commitment = commitment_of(&successor.public_key_multibase).map_err(|e| e.to_string())?;
     let params = signed.get("parameters").cloned().unwrap_or(Value::Null);
+    // Every member is one the preview shows, and nothing else: a
+    // `deactivated`, `witness`, `watchers`, `ttl` or any other parameter the
+    // approver was not shown is refused, not ignored (VTI-KEY-180).
+    let Some(members) = params.as_object() else {
+        return Err("it has no parameters object".into());
+    };
+    if let Some(extra) = members
+        .keys()
+        .find(|k| !RAISE_PARAMETERS.contains(&k.as_str()))
+    {
+        return Err(format!(
+            "its parameters change `{extra}`, which the preview does not show"
+        ));
+    }
     if params.get("nextKeyHashes") != Some(&serde_json::json!([commitment])) {
         return Err("it does not commit exactly the plan's successor".into());
     }
@@ -746,6 +793,11 @@ pub(crate) fn raise_matches_preview(
     }
     Ok(())
 }
+
+/// The method parameters a raise's entry may carry: the successor it commits
+/// and, under pre-rotation, the update key it reveals. Every other member
+/// changes something its preview does not show (VTI-KEY-180).
+const RAISE_PARAMETERS: [&str; 2] = ["nextKeyHashes", "updateKeys"];
 
 pub(super) fn with_newline(log: &str) -> String {
     let mut s = log.trim_end().to_string();
@@ -774,6 +826,39 @@ pub async fn refuse_in_flight(
     caller: &str,
     own: Option<&str>,
 ) -> Result<(), String> {
+    refuse_in_flight_for(plans, did, caller, own, ChangePurpose::Routine).await
+}
+
+/// [`refuse_in_flight`] for a change made for `purpose`. A revocation for
+/// compromise is never refused for a plan in flight (VTI-KEY-182): those it
+/// finds are named in the operator's log, and set aside when it is applied
+/// (`key_role_reconcile::set_aside_for_compromise`), never at its preview,
+/// which has no approval yet.
+pub async fn refuse_in_flight_for(
+    plans: &PlanStore<'_>,
+    did: &str,
+    caller: &str,
+    own: Option<&str>,
+    purpose: ChangePurpose,
+) -> Result<(), String> {
+    if purpose == ChangePurpose::CompromiseRevocation {
+        let subject = PlanSubject::Identity {
+            did: did.to_string(),
+        };
+        if let Ok(found) = plans.in_flight_for(&subject).await {
+            for p in found.iter().filter(|p| Some(p.preview_id.as_str()) != own) {
+                tracing::warn!(
+                    did,
+                    in_flight = %p.preview_id,
+                    held_by = %p.caller,
+                    revoking = caller,
+                    "a revocation for compromise goes ahead past a change in flight, which it \
+                     sets aside when it is applied (VTI-KEY-182)"
+                );
+            }
+        }
+        return Ok(());
+    }
     let subject = PlanSubject::Identity {
         did: did.to_string(),
     };
@@ -821,6 +906,30 @@ pub async fn apply(
     authority: EntryAuthority,
     channel: &str,
 ) -> Result<Appended, AppendError> {
+    apply_for(
+        deps,
+        auth,
+        claimed,
+        change,
+        authority,
+        ChangePurpose::Routine,
+        channel,
+    )
+    .await
+}
+
+/// [`apply`] for a change made for `purpose`: a revocation for compromise
+/// first sets aside every other plan in flight for the identity, under its
+/// update lock ([`ChangePurpose::CompromiseRevocation`]).
+pub async fn apply_for(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    claimed: ClaimedPlan,
+    change: &EntryChange,
+    authority: EntryAuthority,
+    purpose: ChangePurpose,
+    channel: &str,
+) -> Result<Appended, AppendError> {
     let plans = PlanStore::new(deps.plans_ks);
     let plan = claimed.plan().clone();
     let PlanSubject::Identity { did } = &plan.subject else {
@@ -833,7 +942,9 @@ pub async fn apply(
     // level-1 update paths take the same lock.
     let _guard = DID_UPDATE_LOCKS.acquire(did).await;
 
-    if let Err(why) = refuse_in_flight(&plans, did, &auth.did, Some(&plan.preview_id)).await {
+    if let Err(why) =
+        refuse_in_flight_for(&plans, did, &auth.did, Some(&plan.preview_id), purpose).await
+    {
         plans.release(claimed).await?;
         return Err(AppendError::OtherChangeInFlight(why));
     }
@@ -841,6 +952,19 @@ pub async fn apply(
         plans.release(claimed).await?;
         return Err(AppError::NotFound(format!("{did} is no longer held here")).into());
     };
+    if purpose == ChangePurpose::CompromiseRevocation
+        && let Err(e) = super::key_role_reconcile::set_aside_for_compromise(
+            deps,
+            &head,
+            &plan.preview_id,
+            &auth.did,
+            channel,
+        )
+        .await
+    {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
 
     let prepared: Option<PreparedEntry> = match plan.prepared.clone() {
         None => None,
@@ -934,13 +1058,22 @@ pub async fn apply(
                     )),
                 )
                 .await;
-                plans.release(claimed).await?;
-                return Err(AppError::Internal(format!(
-                    "the signed raise of {} does not match its preview ({why}); nothing was \
-                     published",
-                    entry.did
-                ))
-                .into());
+                // Set aside, not released: the level-1 key's one admission is
+                // spent on this signature, so the same request could only be
+                // refused again (#3241).
+                if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                    tracing::warn!(
+                        preview_id = %plan.preview_id,
+                        "a raise that did not match its preview changed before it was set aside"
+                    );
+                }
+                return Err(AppendError::PreviewMismatch(format!(
+                    "the signed raise of {did} does not match its preview ({why}); nothing was \
+                     published, and the plan is set aside. Its level-1 update key was admitted \
+                     for it, and is admitted once: rotate {did}'s level-1 update key with \
+                     vta/webvh/dids/rotate-keys, then preview the upgrade again",
+                    did = entry.did
+                )));
             }
             let value = serde_json::to_value(&entry).map_err(AppError::from)?;
             // Held before it is published (R2.1). If it cannot be held,
@@ -1052,6 +1185,9 @@ pub enum ApplyError {
     /// The publish was not confirmed; the plan stays claimed, holding its
     /// entry, for the same request to resume.
     Unconfirmed(AppError),
+    /// A signed raise did not match its preview; the plan is set aside
+    /// ([`AppendError::PreviewMismatch`]). The message names the recovery.
+    PreviewMismatch(String),
     /// Anything else.
     App(AppError),
 }
@@ -1074,6 +1210,23 @@ pub async fn claim_and_append<F>(
     deps: &AppendDeps<'_>,
     auth: &AuthClaims,
     args: ApplyArgs<'_>,
+    change: F,
+    channel: &str,
+) -> Result<ApplyOutcome, ApplyError>
+where
+    F: FnOnce(&Plan) -> Result<EntryChange, AppError>,
+{
+    claim_and_append_for(deps, auth, args, ChangePurpose::Routine, change, channel).await
+}
+
+/// [`claim_and_append`] for a change made for `purpose`
+/// ([`ChangePurpose::CompromiseRevocation`]: applied past every other plan in
+/// flight, which it sets aside).
+pub async fn claim_and_append_for<F>(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    args: ApplyArgs<'_>,
+    purpose: ChangePurpose,
     change: F,
     channel: &str,
 ) -> Result<ApplyOutcome, ApplyError>
@@ -1158,7 +1311,17 @@ where
             return Err(e.into());
         }
     };
-    match apply(deps, auth, claimed, &change, args.authority, channel).await {
+    match apply_for(
+        deps,
+        auth,
+        claimed,
+        &change,
+        args.authority,
+        purpose,
+        channel,
+    )
+    .await
+    {
         Ok(appended) => Ok(ApplyOutcome::Applied {
             plan: Box::new(plan),
             appended,
@@ -1174,6 +1337,7 @@ where
             );
             Err(ApplyError::Unconfirmed(e))
         }
+        Err(AppendError::PreviewMismatch(why)) => Err(ApplyError::PreviewMismatch(why)),
         Err(AppendError::App(e)) => Err(ApplyError::App(e)),
     }
 }
