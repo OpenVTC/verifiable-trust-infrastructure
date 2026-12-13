@@ -1046,6 +1046,17 @@ async fn preview(
                 "an earlier change of yours to {did} is being applied; wait for it to finish"
             )));
         }
+        Err(PreviewError::RevocationPending) if request.mode == Mode::Scheduled => {
+            return Err(KeyRoleRetireError::Wait(format!(
+                "a revocation for compromise of a key of {did} awaits its step-up"
+            )));
+        }
+        Err(PreviewError::RevocationPending) => {
+            return Err(AppError::Conflict(
+                "a revocation for compromise of a key of this identity awaits its step-up; approve it, or let it lapse, then preview this change again".into(),
+            )
+            .into());
+        }
         Err(PreviewError::Outstanding) => {
             return Err(KeyRoleRetireError::Wait(format!(
                 "another change of the initiator's to {did} is outstanding"

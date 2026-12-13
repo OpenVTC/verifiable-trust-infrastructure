@@ -19,8 +19,16 @@
 //!   (`role_keys::mark_pending_retirements`), and retired with the change.
 //!   Revoked means refused for every use, at every door, never to return.
 //! - **Never blocked** (VTI-KEY-182, §6.4): the preview is held past any plan
-//!   in flight, and the apply sets every such plan aside
-//!   (`key_role_reconcile::set_aside_for_compromise`). A planned rotation the
+//!   in flight, and the apply sets aside every plan being applied — claimed,
+//!   or holding a signed entry (`key_role_reconcile::set_aside_for_compromise`).
+//!   A pending preview of the same caller is superseded at the preview; one of
+//!   another caller goes stale when the revocation moves the head. A routine
+//!   preview never supersedes a pending revocation (#3279 review, L5).
+//! - **Whoever else holds the material** (#3279 review, M1): every active
+//!   record of the revoked key's material — another context's, an imported
+//!   one, another identity's — is out of force from the mark and revoked in
+//!   the activating batch, each alerted and audited naming its context.
+//!   Refusing would let the key's holder veto its revocation by importing it. A planned rotation the
 //!   key is on is aborted in the batch that activates the revocation
 //!   (`role_keys::end_schedules`): a revoked successor's schedule never
 //!   outlives it, and the staged successor of a revoked predecessor leaves the
@@ -56,9 +64,9 @@
 //! each role, loaded at boot, and does not follow a change to its own keys.
 //!
 //! Every outcome is audited `did.keys.revoke` — applied, held, or refused with
-//! its code — every refusal and every applied revocation alerted
-//! (`security_alert`), and a stored preview `did.keys.preview`. No key
-//! material is in any response, plan or audit row.
+//! its code, and the request's `reason`, bounded — every refusal and every
+//! applied revocation alerted (`security_alert`) once, and a stored preview
+//! `did.keys.preview`. No key material is in any response, plan or audit row.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -273,11 +281,12 @@ fn audit_row(
 ) -> Option<(&'static str, String)> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str).unwrap_or("");
     let head = format!(
-        "role={} verificationMethod={} scope={} compromisedSince={}",
-        seen.role,
-        s("verificationMethod"),
-        s("scope"),
-        s("compromisedSince")
+        "role={} verificationMethod={} scope={} compromisedSince={} reason={}",
+        bounded(&seen.role, 32),
+        bounded(s("verificationMethod"), 160),
+        bounded(s("scope"), 16),
+        bounded(s("compromisedSince"), 40),
+        bounded(s("reason"), REASON_AUDIT_CHARS),
     );
     Some(match outcome {
         Ok(KeyRoleRevoke::Applied(r)) => (
@@ -305,6 +314,24 @@ fn audit_row(
         ),
         Err(KeyRoleRevokeError::App(e)) => ("failure", format!("{head} error={e}")),
     })
+}
+
+/// The most of a request's `reason` an audit row carries (CONVENTIONS §12):
+/// the operator's words for the audit trail, not a channel for anything else.
+const REASON_AUDIT_CHARS: usize = 200;
+
+/// `value` as an audit row carries a member the caller wrote (#3279 review,
+/// N4, L9): control characters dropped, so no row is split or forged, and at
+/// most `max` characters, the middle elided.
+fn bounded(value: &str, max: usize) -> String {
+    let clean: Vec<char> = value.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() <= max {
+        return clean.into_iter().collect();
+    }
+    let keep = max.saturating_sub(1) / 2;
+    let head: String = clean[..keep].iter().collect();
+    let tail: String = clean[clean.len() - keep..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 /// What the audit row of a request names, learnt as it is read.
@@ -465,13 +492,7 @@ async fn revoke(
             verification_method: request.verification_method.is_some(),
             replacement: request.replacement.is_some(),
             scope: request.scope.is_some(),
-            recovery: [
-                "recoveryCommitment",
-                "thresholdRecoveryCommitment",
-                "recoveryProof",
-            ]
-            .iter()
-            .any(|k| raw.get(*k).is_some()),
+            recovery: recovery_members(raw),
         },
     )?;
     // §9.2, *Conformance* item 2: never later than the request.
@@ -502,6 +523,9 @@ async fn revoke(
     }
     if let Some(scope) = request.scope {
         check_scope(scope, level)?;
+        // §9.4: a recovery member is the boundary revocation's, never
+        // dropped beside `scope: key` (#3279 review, L6).
+        vta_key_roles::revoke::check_recovery_members(scope, recovery_members(raw), level)?;
     }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not
@@ -551,8 +575,41 @@ async fn revoke(
             ),
         ));
     }
-    let target = match &resuming {
-        Some(plan) => target_of_plan(deps, plan, &head).await?,
+    // An apply publishes its plan's document, so it states the plan's
+    // change: approval latency can carry a staged successor past its switch,
+    // and the entry still retires it as the approver was shown (#3279 review,
+    // L2). Judged afresh only where no plan of this caller for this request
+    // is held (a preview, or an apply the claim then refuses).
+    let applying = match (&resuming, request.preview_id.filter(|_| !request.dry_run)) {
+        (None, Some(preview_id)) => {
+            let wanted = digest(&request)?;
+            PlanStore::new(deps.plans_ks)
+                .get(preview_id)
+                .await?
+                .filter(|p| {
+                    p.type_uri == type_uri && p.caller == auth.did && p.request_digest == wanted
+                })
+        }
+        _ => None,
+    };
+    let target = match resuming.as_ref().or(applying.as_ref()) {
+        Some(plan) => {
+            let planned = target_of_plan(deps, plan, &head).await?;
+            if resuming.is_none()
+                && let (Ok(Target::Key { retire: now, .. }), Target::Key { retire: then, .. }) =
+                    (judge(deps, &request, &head).await, &planned)
+                && now.as_ref().map(|k| &k.verification_method)
+                    != then.as_ref().map(|k| &k.verification_method)
+            {
+                tracing::warn!(
+                    did,
+                    preview_id = %plan.preview_id,
+                    "the rotation the revoked key is on moved since the preview; the entry \
+                     publishes the change the approver was shown"
+                );
+            }
+            planned
+        }
         None => judge(deps, &request, &head).await?,
     };
     if let Target::Key { key, .. } = &target
@@ -587,6 +644,17 @@ async fn revoke(
         held: !request.dry_run && step_up(role, level),
         response,
     })
+}
+
+/// Whether the request carries a recovery member.
+fn recovery_members(raw: &Value) -> bool {
+    [
+        "recoveryCommitment",
+        "thresholdRecoveryCommitment",
+        "recoveryProof",
+    ]
+    .iter()
+    .any(|k| raw.get(*k).is_some())
 }
 
 /// CONVENTIONS §6.5: a revocation is held for a bound step-up (MUST), never
@@ -663,13 +731,16 @@ async fn judge(
         }
         _ => None,
     };
-    let in_rotation = schedule.as_ref().map(|s| s.counterpart.as_str());
+    // The staged successor leaving with the change never counts; the other
+    // keys count by whether they are in force — a predecessor before its
+    // switch is, and is given back; one past it is not (#3279 review, N2).
+    let leaving = retire.as_ref().map(|r| r.verification_method.as_str());
     let mut remaining = 0;
     for other in role_keys(&head.document, key.role)
         .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
     {
         if other.verification_method == key.verification_method
-            || Some(other.verification_method.as_str()) == in_rotation
+            || Some(other.verification_method.as_str()) == leaving
         {
             continue;
         }
@@ -718,10 +789,11 @@ async fn target_of_plan(
             .find(|r| r.public_key == committed)
             .ok_or_else(|| AppError::Internal("the plan's update successor is not held".into()))?;
         return Ok(Target::Update {
-            exposed: revoked["publicKeyMultibase"]
-                .as_str()
-                .map(|k| vec![k.to_string()])
-                .unwrap_or_default(),
+            exposed: changes
+                .iter()
+                .filter(|c| c["op"] == "revokeKey" && c["role"] == "update")
+                .filter_map(|c| c["publicKeyMultibase"].as_str().map(str::to_string))
+                .collect(),
             committed: record,
         });
     }
@@ -745,13 +817,52 @@ async fn target_of_plan(
         Some(c) => Some(key_of(c)?),
         None => None,
     };
-    let schedule = schedule(deps.keys_ks, &key.verification_method).await?;
+    let schedule = schedule(deps.keys_ks, &key.verification_method)
+        .await?
+        .filter(|s| s.did == head.record.did);
     Ok(Target::Key {
         key,
         schedule,
         retire,
         remaining: 1,
     })
+}
+
+/// The material `target` revokes, decoded: never the staged successor it only
+/// retires.
+fn revoked_materials(target: &Target) -> std::collections::HashSet<Vec<u8>> {
+    let keys: Vec<&str> = match target {
+        Target::Key { key, .. } => vec![key.public_key_multibase.as_str()],
+        Target::Update { exposed, .. } => exposed.iter().map(String::as_str).collect(),
+    };
+    keys.into_iter()
+        .filter_map(crate::operations::dids::role_keys::material)
+        .collect()
+}
+
+/// The `(verificationMethod, publicKeyMultibase)` of what `target` revokes.
+fn revoked_keys(target: &Target) -> Vec<(String, String)> {
+    match target {
+        Target::Key { key, .. } => vec![(
+            key.verification_method.clone(),
+            key.public_key_multibase.clone(),
+        )],
+        Target::Update { exposed, .. } => {
+            exposed.iter().map(|k| (String::new(), k.clone())).collect()
+        }
+    }
+}
+
+/// `keyId@context` of each record, for an audit row; `-` for none.
+fn foreign_list(records: &[KeyRecord]) -> String {
+    if records.is_empty() {
+        return "-".into();
+    }
+    records
+        .iter()
+        .map(|r| format!("{}@{}", r.key_id, r.context_id.as_deref().unwrap_or("-")))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn rfc3339(secs: i64) -> String {
@@ -882,11 +993,24 @@ async fn preview(
             exposed.iter().map(|k| (String::new(), k.clone())).collect()
         }
     };
-    // Every record of the key goes with it; one another context, the VTA or
-    // another identity holds refuses the change before anything is minted.
-    let scope = removal_scope(deps.keys_ks, did, Some(context_id), &removed, &[]).await?;
+    // Every record of the key goes with it. One of the revoked material that
+    // another context, an import or another identity holds is revoked with it
+    // (#3279 review, M1): refusing would hand the key's holder a veto. One of
+    // what the change only retires (the staged successor) still refuses it.
+    let mut scope = removal_scope(deps.keys_ks, did, Some(context_id), &removed, &[]).await?;
+    let also_revoked = scope.take_compromised(&revoked_materials(target));
     if let Some(refusal) = scope.refusal(did) {
         return Err(refusal.into());
+    }
+    for record in &also_revoked {
+        tracing::error!(
+            security_alert = true,
+            did,
+            key_id = %record.key_id,
+            context_id = record.context_id.as_deref().unwrap_or("-"),
+            "another record holds the material of a key revoked for compromise; the revocation \
+             revokes it too"
+        );
     }
 
     let (replace, replacement_type) = match target {
@@ -1129,7 +1253,7 @@ async fn preview(
                 "an earlier change of yours to {did} is being applied; wait for it to finish"
             )));
         }
-        Err(PreviewError::Outstanding) => {
+        Err(PreviewError::Outstanding | PreviewError::RevocationPending) => {
             return Err(AppError::Internal(
                 "a preview that supersedes was refused as one that does not".into(),
             )
@@ -1147,7 +1271,8 @@ async fn preview(
         Some(context_id),
         Some(&format!(
             "task={} previewId={preview_id} baseVersionId={} role={} revokes={} \
-             compromisedSince={} replacement={} reveals={} commits={commitment}",
+             compromisedSince={} replacement={} reveals={} commits={commitment} \
+             alsoRevokes={}",
             vta_key_roles::plan::bare(request.type_uri),
             head.version_id,
             request.role,
@@ -1162,7 +1287,8 @@ async fn preview(
                 .join(","),
             compromised.to_rfc3339_opts(SecondsFormat::Secs, true),
             replace,
-            committed.public_key
+            committed.public_key,
+            foreign_list(&also_revoked),
         )),
     )
     .await;
@@ -1193,6 +1319,15 @@ async fn apply(
         step_up: step_up(request.role, level),
         authority: key_role_append::EntryAuthority::RoleKey,
     };
+    // The records of the revoked material no identity's own, read before the
+    // change: each the activating batch revokes is audited after it (M1).
+    let foreign = crate::operations::dids::role_keys::compromised_foreign(
+        deps.keys_ks,
+        &head.record.did,
+        seen.context_id.as_deref(),
+        &revoked_keys(target),
+    )
+    .await?;
     let change = |plan: &Plan| match plan.preview.get("document") {
         Some(doc) if doc.is_object() => Ok(EntryChange {
             document: Some(doc.clone()),
@@ -1306,13 +1441,43 @@ async fn apply(
         keys.push(view);
     }
     response["keys"] = json!(keys);
-    tracing::warn!(
-        security_alert = true,
-        did = %request.did,
-        version = %version,
-        role = %request.role,
-        "a key of a key-role identity was revoked for compromise"
-    );
+    // The applied revocation itself is alerted once, by
+    // `revoke_key_role_key` (#3279 review, N3).
+    for record in foreign {
+        let now: Option<KeyRecord> = deps
+            .keys_ks
+            .get(crate::keys::store_key(&record.key_id))
+            .await
+            .ok()
+            .flatten();
+        if !now.is_some_and(|r| r.status == vta_sdk::keys::KeyStatus::Revoked) {
+            continue;
+        }
+        let detail = format!(
+            "foreignRecord={} context={} revokedWith={} newVersionId={version} previewId={preview_id}",
+            record.key_id,
+            record.context_id.as_deref().unwrap_or("-"),
+            request.did,
+        );
+        tracing::error!(
+            security_alert = true,
+            actor = %auth.did,
+            detail = %detail,
+            "a record of key material revoked for compromise, held outside the identity, was \
+             revoked with it"
+        );
+        vta_audit::record_with_detail_best_effort(
+            deps.audit,
+            DID_KEYS_REVOKE_ACTION,
+            &auth.did,
+            Some(&record.key_id),
+            "success",
+            Some(CHANNEL),
+            record.context_id.as_deref(),
+            Some(&detail),
+        )
+        .await;
+    }
     Ok(KeyRoleRevoke::Applied(response))
 }
 

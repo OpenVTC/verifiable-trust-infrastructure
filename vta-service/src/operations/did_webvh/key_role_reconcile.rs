@@ -329,8 +329,19 @@ pub fn spawn(
             // configuration lock is not held across that.
             let config = state.config.read().await.clone();
             let deps = AppendDeps::from_app_state(&state, &config, resolver);
-            if let Err(e) = reconcile_stalled(&deps, &system_clock).await {
-                warn!(error = %e, "the key-role change reconciler could not read the plans");
+            match reconcile_stalled(&deps, &system_clock).await {
+                Ok(done) => {
+                    // A completed change may have revoked or retired a key a
+                    // collected session holds (#3279 review, L7).
+                    if done.iter().any(|(_, r)| {
+                        matches!(r, Reconciled::Completed { .. } | Reconciled::Adopted { .. })
+                    }) {
+                        state.collection.kick();
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "the key-role change reconciler could not read the plans")
+                }
             }
             // Then the predecessors whose overlap has ended (CONVENTIONS
             // §10.2 phase 4): after the stalled plans are settled, so one an
@@ -627,8 +638,28 @@ async fn settle(
         // before holding its entry) are lifted first: the keys are still the
         // identity's. A crash between the two leaves the plan claimed, and
         // the next pass lifts them again.
-        crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &preview_id)
+        //
+        // Not for a revocation for compromise (#3279 review, L1): it was
+        // authorized, and from then the key is used for nothing
+        // (*Conformance* item 1). Its marks are kept and alerted; resending
+        // the request finishes it, and if the plan lapses instead the marks
+        // are orphans the identity still lists, which only an operator lifts
+        // (`resolve_orphaned_marks`).
+        if crate::operations::dids::role_keys::is_compromise_plan(claimed.plan()) {
+            error!(
+                security_alert = true,
+                did,
+                preview_id = %preview_id,
+                "an approved revocation for compromise stopped before its entry was held; its \
+                 keys stay out of force. Send the same request again to finish it"
+            );
+        } else {
+            crate::operations::dids::role_keys::clear_pending_retirements(
+                deps.keys_ks,
+                &preview_id,
+            )
             .await?;
+        }
         plans.release(claimed).await?;
         return Ok(Reconciled::Released);
     };

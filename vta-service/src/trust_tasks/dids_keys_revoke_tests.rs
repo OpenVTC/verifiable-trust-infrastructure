@@ -279,11 +279,15 @@ async fn a_compromise_revocation_is_never_refused_by_the_late_abort_guard() {
             json!({ "did": did, "role": "operational", "verificationMethod": new, "compromisedSince": SINCE }),
         )
         .await;
-        assert_eq!(
-            ops(&preview["preview"]),
-            ["revokeKey", "addKey", "rotateUpdateKey", "commitUpdateKey"],
-            "past_switch={past_switch}: the rotation's keys never count"
-        );
+        // Before the switch the predecessor is given back and serves, so no
+        // replacement is minted; past it the predecessor is out of use and
+        // one is (#3279 review, N2).
+        let want: &[&str] = if past_switch {
+            &["revokeKey", "addKey", "rotateUpdateKey", "commitUpdateKey"]
+        } else {
+            &["revokeKey", "rotateUpdateKey", "commitUpdateKey"]
+        };
+        assert_eq!(ops(&preview["preview"]), want, "past_switch={past_switch}");
         assert_eq!(applied["rotation"]["state"], "aborted", "{past_switch}");
         assert!(!has_schedule(&h, &new).await, "{past_switch}");
         assert!(!in_force(&h, &new).await, "{past_switch}");
@@ -291,18 +295,20 @@ async fn a_compromise_revocation_is_never_refused_by_the_late_abort_guard() {
         assert_eq!(method(&doc, &new).unwrap()["revoked"], SINCE);
         // Before the switch the predecessor was never left: given back.
         assert_eq!(in_force(&h, &old).await, !past_switch, "{past_switch}");
-        assert!(
+        assert_eq!(
             role_ids(&doc, "operational")
                 .iter()
                 .any(|id| id != &old && id != &new),
-            "{past_switch}: a replacement"
+            past_switch,
+            "{past_switch}: a replacement only when the predecessor is out of use"
         );
     }
 }
 
-/// VTI-KEY-182, CONVENTIONS §6.4: a pending rotation never blocks a
-/// revocation — awaiting its approval, or being applied — which supersedes it:
-/// the superseded plan is set aside, and resending it is `previewStale`.
+/// VTI-KEY-182, CONVENTIONS §6.4: a rotation being applied — approved and
+/// claimed — never blocks a revocation, which sets it aside: resending it is
+/// `previewStale`. (A pending preview of the same caller is superseded at the
+/// revocation's preview; another caller's goes stale when the head moves.)
 #[tokio::test]
 async fn vti_key_182_a_pending_rotation_never_blocks_a_revocation() {
     let h = H::new().await;
@@ -359,6 +365,23 @@ async fn conventions_9_4_scope_key_moves_the_update_authority() {
     let committed = append::committed_update_key(&h.state.keys_ks, &head)
         .await
         .unwrap();
+    // The exposed routine keys' records, active before the revocation.
+    let mut exposed_before = Vec::new();
+    for (_, r) in
+        crate::operations::dids::role_keys::bindings_for(&h.state.keys_ks, &head.record.did)
+            .await
+            .unwrap()
+    {
+        let r = r.unwrap();
+        if exposed.contains(&r.public_key) {
+            assert_eq!(r.status, vta_sdk::keys::KeyStatus::Active, "{}", r.key_id);
+            exposed_before.push(r.key_id);
+        }
+    }
+    assert!(
+        !exposed_before.is_empty(),
+        "the exposed update key has a record"
+    );
     let (preview, applied) = revoke(
         &h,
         &sa,
@@ -377,6 +400,7 @@ async fn conventions_9_4_scope_key_moves_the_update_authority() {
     assert_eq!(after.active_update_keys, vec![committed.public_key.clone()]);
     assert_eq!(after.document, head.document, "the document is unchanged");
     assert_eq!(applied["keys"][0]["state"], "revoked");
+    let mut matched = 0;
     for (_, r) in
         crate::operations::dids::role_keys::bindings_for(&h.state.keys_ks, &after.record.did)
             .await
@@ -384,9 +408,19 @@ async fn conventions_9_4_scope_key_moves_the_update_authority() {
     {
         let r = r.unwrap();
         if exposed.contains(&r.public_key) {
+            matched += 1;
+            assert!(
+                exposed_before.iter().any(|k| k == &r.key_id),
+                "{} was active before",
+                r.key_id
+            );
             assert_eq!(r.status, vta_sdk::keys::KeyStatus::Revoked, "{}", r.key_id);
         }
     }
+    assert!(
+        matched >= 1,
+        "at least one exposed record was found and revoked"
+    );
 }
 
 /// CONVENTIONS §9.4: `scope: key` with no sound committed successor is
@@ -547,4 +581,547 @@ async fn vti_key_123_a_collection_session_drops_the_revoked_key() {
     let (secrets, signing) = collection_secrets(&h.state, &cand).await.unwrap();
     assert_ne!(signing.as_deref(), Some(first.as_str()));
     assert!(!secrets.iter().any(|s| s.id == first), "never loaded");
+}
+
+/// Preview and hold `payload`, and approve its step-up: the apply request,
+/// ready to send, and the held answer.
+async fn approved(h: &H, caller: &Caller, payload: Value) -> (Value, Value) {
+    let b = call_revoke(h, caller, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_revoke(h, caller, apply.clone()).await;
+    h.approve(caller, &held).await;
+    (apply, held)
+}
+
+/// #3279 review, M1 (VTI-KEY-182, VTI-KEY-125, *Conformance* items 1 and 6):
+/// whoever holds the compromised key cannot veto its revocation by importing
+/// it elsewhere. A record of the material in another context — an import the
+/// attacker made — is revoked with the change, alerted and audited naming its
+/// context; both records end `Revoked`. A routine retirement is still refused
+/// by such a record (`a_change_never_retires_a_key_that_is_not_the_identitys_own`).
+#[tokio::test]
+async fn vti_key_182_another_record_of_the_material_never_vetoes_its_revocation() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let stolen = added_operational(&h, &sa, &did).await;
+    let own = record(&h, &stolen).await;
+    // What `keys/import` left before this build refused it: an active,
+    // unbound record of the material in another context.
+    let mut planted = own.clone();
+    planted.key_id = "imported-by-the-thief".into();
+    planted.origin = vta_sdk::keys::KeyOrigin::Imported;
+    planted.context_id = Some("elsewhere".into());
+    planted.derivation_path = String::new();
+    planted.status = vta_sdk::keys::KeyStatus::Active;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&planted.key_id), &planted)
+        .await
+        .unwrap();
+    let (_, applied) = revoke(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "operational", "verificationMethod": stolen, "compromisedSince": SINCE }),
+    )
+    .await;
+    assert_eq!(applied["outcome"], "applied");
+    for id in [stolen.as_str(), "imported-by-the-thief"] {
+        assert_eq!(
+            record(&h, id).await.status,
+            vta_sdk::keys::KeyStatus::Revoked,
+            "{id}"
+        );
+        assert!(!in_force(&h, id).await, "{id}");
+    }
+    let audit = h.audit_text().await;
+    assert!(
+        audit.contains("foreignRecord=imported-by-the-thief"),
+        "{audit}"
+    );
+    assert!(audit.contains("context=elsewhere"), "{audit}");
+    assert!(
+        audit.contains("alsoRevokes=imported-by-the-thief@elsewhere"),
+        "{audit}"
+    );
+}
+
+/// #3279 review, M1 (VTI-KEY-071): `keys/import` of the material of a
+/// key-role identity's active role key is refused and audited — the import
+/// that would have vetoed a revocation, closed at the door.
+#[tokio::test]
+async fn importing_a_role_keys_material_is_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let secret = [0x3cu8; 32];
+    let first = import(&h, vta_keys::KeyType::Ed25519, &secret, "imported-first")
+        .await
+        .expect("imported");
+    // Bind it to the identity's role, as if the VTA had minted it there.
+    let (mut binding, _) = crate::operations::dids::role_keys::bindings_for(
+        &h.state.keys_ks,
+        &h.head(&did).await.record.did,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    binding.key_id = first.clone();
+    h.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}{first}",
+                crate::operations::dids::role_keys::BINDING_PREFIX
+            ),
+            &binding,
+        )
+        .await
+        .unwrap();
+    let again = import(&h, vta_keys::KeyType::Ed25519, &secret, "imported-again").await;
+    assert!(
+        matches!(&again, Err(vti_common::error::AppError::Conflict(m)) if m.contains("VTI-KEY-071")),
+        "{again:?}"
+    );
+    assert!(h.audit_text().await.contains("VTI-KEY-071"));
+    import(
+        &h,
+        vta_keys::KeyType::Ed25519,
+        &[0x4du8; 32],
+        "imported-other",
+    )
+    .await
+    .expect("material no role key holds still imports");
+}
+
+/// #3279 review, S1, L8 (*Consent/purpose*, CONVENTIONS §6.2): the step-up
+/// words state the compromise time — the one the document publishes, or for
+/// an `update` key the request's, floored to seconds — and the re-issue
+/// obligation, within `approve-request`'s 500 characters even for a DID near
+/// the 1000-byte limit.
+#[tokio::test]
+async fn the_step_up_words_state_the_compromise_time_within_500_characters() {
+    use crate::trust_tasks::dids_keys_revoke::step_up_reason;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let att = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
+    let payload = json!({
+        "did": did, "role": "attestation", "verificationMethod": att,
+        "compromisedSince": SINCE, "replacement": {},
+    });
+    let b = call_revoke(&h, &sa, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_revoke(&h, &sa, apply.clone()).await;
+    let reason = held["payload"]["expects"][0]["hint"]["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.contains(SINCE), "{reason}");
+    assert!(reason.contains("Re-sign every status list"), "{reason}");
+    assert!(!reason.contains("the stated time"), "{reason}");
+
+    let plan = h
+        .plans()
+        .get(apply["previewId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    // An `update` key's time comes from the request, floored to seconds.
+    let mut update = plan.clone();
+    update.preview["changes"] = json!([{ "op": "revokeKey", "role": "update" }]);
+    let words = step_up_reason(&update, &did, Some("2026-01-01T00:00:00.75+02:00"));
+    assert!(words.contains("2025-12-31T22:00:00Z"), "{words}");
+
+    // Near the DID limit, with fractional seconds: fitted, nothing dropped
+    // that the approver must see.
+    let long_did = format!("did:webvh:{}:example.com", "Q".repeat(960));
+    let mut long = plan.clone();
+    long.preview["changes"][0]["verificationMethod"] = json!(format!("{long_did}#key-9"));
+    long.preview["document"] = json!({});
+    for requested in ["2026-01-01T00:00:00.123456789Z", SINCE] {
+        let words = step_up_reason(&long, &long_did, Some(requested));
+        assert!(
+            words.chars().count() <= 500,
+            "{} chars: {words}",
+            words.chars().count()
+        );
+        assert!(words.contains("2026-01-01T00:00:00Z"), "{words}");
+        assert!(words.contains("Re-sign every status list"), "{words}");
+    }
+}
+
+/// #3279 review, L2 (VTI-KEY-180): approved after the switch moved past, the
+/// apply publishes the plan's change — the staged successor retired as the
+/// approver was shown — and its response lists that `retireKey`.
+#[tokio::test]
+async fn an_apply_past_the_switch_states_the_retirement_its_entry_published() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (old, new, rotation_id, switch) = rotated(&h, &sa, &did).await;
+    let (apply, _) = approved(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "operational", "verificationMethod": old, "compromisedSince": SINCE }),
+    )
+    .await;
+    // The approval came late: the switch has passed.
+    let now = chrono::Utc::now().timestamp();
+    h.advance(&rotation_id, switch - now + 5).await;
+    let b = call_revoke(&h, &sa, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let keys = b["payload"]["keys"].as_array().unwrap();
+    assert!(
+        keys.iter()
+            .any(|k| k["state"] == "retired" && k["verificationMethod"] == new.as_str()),
+        "{b}"
+    );
+    assert_eq!(b["payload"]["rotation"]["state"], "aborted", "{b}");
+    assert!(method(&h.head(&did).await.document, &new).is_none());
+}
+
+/// #3279 review, L5 (VTI-KEY-182): a routine preview never cancels a
+/// revocation awaiting its step-up; the revocation, approved, still applies.
+#[tokio::test]
+async fn a_routine_preview_never_cancels_a_pending_revocation() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let payload = json!({ "did": did, "role": "operational", "verificationMethod": added, "compromisedSince": SINCE });
+    let b = call_revoke(&h, &sa, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_revoke(&h, &sa, apply.clone()).await;
+    let routine = h
+        .call(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    assert!(
+        routine.to_string().contains("awaits its step-up"),
+        "{routine}"
+    );
+    h.approve(&sa, &held).await;
+    let b = call_revoke(&h, &sa, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+}
+
+/// #3279 review, L6 (CONVENTIONS §9.4): a recovery member beside `scope: key`
+/// is refused, never dropped — at level 2, `assuranceLevelMismatch`.
+#[tokio::test]
+async fn a_recovery_member_beside_scope_key_is_refused() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let b = dry(
+        &h,
+        &sa,
+        json!({
+            "did": did, "role": "update", "scope": "key", "compromisedSince": SINCE,
+            "recoveryCommitment": recovery_commitment(),
+        }),
+    )
+    .await;
+    assert_eq!(code(&b), "vta/dids:assuranceLevelMismatch", "{b}");
+}
+
+/// #3279 review, L1 (*Conformance* item 1): an approved revocation that
+/// stopped between its marks and holding its entry keeps its keys out of
+/// force when the reconciler hands the plan back — a routine change's marks
+/// are lifted (`a_released_or_reaped_plan_lifts_its_pending_retirements`).
+#[tokio::test]
+async fn a_released_compromise_revocation_keeps_its_keys_out_of_force() {
+    use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let claimed = claimed_removal(&h, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, true)
+        .await
+        .unwrap();
+    let preview_id = claimed.plan().preview_id.clone();
+    drop(claimed);
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let r =
+        crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            r,
+            Some(crate::operations::did_webvh::key_role_reconcile::Reconciled::Released)
+        ),
+        "{r:?}"
+    );
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == &added),
+        "the mark is kept"
+    );
+    assert!(!in_force(&h, &added).await);
+}
+
+/// The 1.2 *Authorization* section, #3271 review: the caller's authority is
+/// judged before anything about the key is read — a non-admin naming a key
+/// that does not exist is `permissionDenied`, not `keyNotFound` — and an
+/// admin of another context does not learn the identity exists (`notFound`).
+#[tokio::test]
+async fn authority_is_judged_before_the_key_is_looked_up() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let missing = format!("{did}#no-such-key");
+    let payload = json!({ "did": did, "role": "operational", "verificationMethod": missing, "compromisedSince": SINCE });
+    let mut reader = Caller::context_admin();
+    reader.auth = auth_as(&reader.auth.did, Role::Reader, &[CONTEXT]);
+    let b = dry(&h, &reader, payload.clone()).await;
+    assert_eq!(code(&b), "permissionDenied", "{b}");
+    let mut other = Caller::context_admin();
+    other.auth = auth_as(&other.auth.did, Role::Admin, &["another-context"]);
+    let b = dry(&h, &other, payload.clone()).await;
+    assert_eq!(code(&b), "vta/dids:notFound", "{b}");
+    let b = dry(&h, &sa, payload).await;
+    assert_eq!(code(&b), "vta/dids:keyNotFound", "{b}");
+}
+
+/// No key material in a revocation's preview, plan, response or audit row:
+/// the replacement's private half, in every encoding it could leak in.
+#[tokio::test]
+async fn no_key_material_in_a_revocations_preview_plan_response_or_audit() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let only = role_ids(&h.head(&did).await.document, "operational")[0].clone();
+    let payload = json!({ "did": did, "role": "operational", "verificationMethod": only, "compromisedSince": SINCE });
+    let b = call_revoke(&h, &sa, payload.clone()).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plan_text = String::from_utf8_lossy(
+        &h.state
+            .dids_plans_ks
+            .get_raw(format!("plan:{preview_id}"))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .into_owned();
+    let (preview, applied) = revoke(&h, &sa, payload).await;
+    let replacement = role_ids(&h.head(&did).await.document, "operational")[0].clone();
+    let mut secrets = Vec::new();
+    for id in [only.as_str(), replacement.as_str()] {
+        let mut r = record(&h, id).await;
+        r.status = vta_sdk::keys::KeyStatus::Active; // read the revoked one too
+        let key = crate::operations::key_custody::derive_record_key(
+            &h.state.contexts_ks,
+            &h.state.keys_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            "test",
+            &r,
+            "test",
+        )
+        .await;
+        if let Ok(key) = key {
+            secrets.push(*key.ed25519_signing_key_bytes().unwrap());
+        }
+    }
+    assert!(!secrets.is_empty(), "the replacement's secret is read");
+    let audit = h.audit_text().await;
+    for secret in &secrets {
+        let encodings = [
+            hex::encode(secret),
+            multibase::encode(Base::Base58Btc, secret)[1..].to_string(),
+            {
+                use base64::Engine;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
+            },
+            {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(secret)
+            },
+        ];
+        for (what, text) in [
+            ("held", b.to_string()),
+            ("preview", preview.to_string()),
+            ("applied", applied.to_string()),
+            ("plan", plan_text.clone()),
+            ("audit", audit.clone()),
+        ] {
+            for e in &encodings {
+                assert!(!text.contains(e.as_str()), "{what} leaks a key");
+            }
+            assert!(!text.contains("privateKey"), "{what}");
+        }
+    }
+}
+
+/// R2.1: a revocation whose host did not confirm its entry is resumed by the
+/// same request once its lease has passed, and answered from the plan's own
+/// change (`target_of_plan`): the key was out of force throughout.
+#[tokio::test]
+async fn an_unconfirmed_revocation_is_resumed_from_its_plan() {
+    let mut h = H::new().await;
+    let host = super::retire::hosted(&mut h).await;
+    let sa = Caller::super_admin();
+    let did = super::retire::create_hosted(&h, &sa).await;
+    let only = role_ids(&h.head(&did).await.document, "operational")[0].clone();
+    let (apply, _) = approved(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "operational", "verificationMethod": only, "compromisedSince": SINCE }),
+    )
+    .await;
+    host.fail_next_publishes(1);
+    let b = call_revoke(&h, &sa, apply.clone()).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let plan = h
+        .plans()
+        .get(apply["previewId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plan.holds_signed_entry());
+    assert!(
+        !in_force(&h, &only).await,
+        "out of force before the publish"
+    );
+    super::retire::lapse_lease(&h, &apply).await;
+    let b = call_revoke(&h, &sa, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let keys = b["payload"]["keys"].as_array().unwrap();
+    assert!(
+        keys.iter()
+            .any(|k| k["state"] == "revoked" && k["verificationMethod"] == only.as_str()),
+        "{b}"
+    );
+    assert!(
+        keys.iter().any(|k| k["state"] == "active"),
+        "the replacement: {b}"
+    );
+    assert_eq!(
+        record(&h, &only).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// VTI-KEY-123 for `messaging`: a revoked messaging key decrypts nothing and
+/// is used for nothing at any door.
+#[tokio::test]
+async fn a_revoked_messaging_key_decrypts_nothing() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let msg = role_ids(&h.head(&did).await.document, "messaging")[0].clone();
+    assert!(h.may(&msg, KeyUse::IdentityMessaging { did: &did }).await);
+    let (_, applied) = revoke(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "messaging", "verificationMethod": msg, "compromisedSince": SINCE }),
+    )
+    .await;
+    assert_eq!(applied["keys"][0]["state"], "revoked");
+    assert!(!h.may(&msg, KeyUse::IdentityMessaging { did: &did }).await);
+    every_door_refuses(&h, &sa, &did, &msg).await;
+}
+
+/// An attestation revocation applied (not a dry run): revoked with its
+/// compromise time, the re-issue warning previewed, a replacement on request,
+/// and the key used for nothing — no artefact is signed with it again.
+#[tokio::test]
+async fn an_attestation_revocation_applies() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let att = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
+    let (preview, applied) = revoke(
+        &h,
+        &sa,
+        json!({
+            "did": did, "role": "attestation", "verificationMethod": att,
+            "compromisedSince": SINCE, "replacement": {},
+        }),
+    )
+    .await;
+    assert!(
+        preview["preview"]["warnings"]
+            .to_string()
+            .contains("attestationReissuanceRequired")
+    );
+    assert_eq!(applied["outcome"], "applied");
+    let doc = h.head(&did).await.document;
+    assert_eq!(method(&doc, &att).unwrap()["revoked"], SINCE);
+    let ids = role_ids(&doc, "attestation");
+    assert!(!ids.contains(&att) && !ids.is_empty(), "replaced");
+    assert!(!h.may(&att, KeyUse::AttestationArtefact { did: &did }).await);
+    every_door_refuses(&h, &sa, &did, &att).await;
+}
+
+/// 1.1 speaks `vta/dids/_shared/0.2`, whose `KeyType` cannot name `mldsa87`:
+/// an mldsa87 replacement is refused by its schema (`malformedRequest`), and
+/// an mldsa87 key it cannot name is refused revoking, naming 1.2 — which
+/// revokes it.
+#[tokio::test]
+async fn revoke_1_1_cannot_name_mldsa87() {
+    #[allow(deprecated)]
+    const REVOKE_1_1: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let call_1_1 = |payload: Value| async {
+        body(
+            &crate::trust_tasks::dids_keys_revoke::handle_keys_revoke(
+                &h.state,
+                &sa.auth,
+                doc_with(&sa.auth.did, REVOKE_1_1, payload),
+            )
+            .await,
+        )
+    };
+    let att = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
+    let b = call_1_1(json!({
+        "did": did, "role": "attestation", "verificationMethod": att,
+        "compromisedSince": SINCE, "replacement": { "keyType": "mldsa87" },
+        "dryRun": true,
+    }))
+    .await;
+    assert_eq!(code(&b), "malformedRequest", "{b}");
+    assert!(b.to_string().contains("mldsa87"), "{b}");
+
+    let added = h
+        .add(
+            &sa,
+            json!({ "did": did, "role": "attestation", "keyType": "mldsa87" }),
+        )
+        .await;
+    let pq = added["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload = json!({
+        "did": did, "role": "attestation", "verificationMethod": pq,
+        "compromisedSince": SINCE, "dryRun": true,
+    });
+    let b = call_1_1(payload.clone()).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("vta/dids/keys/revoke/1.2"), "{b}");
+    let b = dry(&h, &sa, payload).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "1.2 revokes it: {b}");
 }

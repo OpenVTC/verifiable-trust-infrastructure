@@ -351,6 +351,21 @@ async fn decide(
                 ))
             }
         }
+        Disposition::RequireConsent if never_waits_on_a_quorum(type_uri) => {
+            // CONVENTIONS §6.5, VTI-KEY-182: a revocation for compromise is
+            // held for a bound step-up, which its handler always demands, and
+            // never for a quorum — not even one an operator's rule asks for
+            // (#3279 review, S2). The rule is clamped to that step-up,
+            // alerted so the operator sees the rule was not honoured.
+            tracing::warn!(
+                security_alert = true,
+                actor = %auth.did,
+                type_uri,
+                "a policy asked for consent to a revocation for compromise; it waits on no \
+                 quorum, and is held for its plan-bound step-up instead (CONVENTIONS §6.5)"
+            );
+            None
+        }
         Disposition::RequireConsent => {
             consent_gate(
                 state,
@@ -363,6 +378,19 @@ async fn decide(
             .await
         }
     }
+}
+
+/// The tasks a `requireConsent` decision never holds for a quorum: a
+/// revocation for compromise (`vta/dids/keys/revoke/*`; CONVENTIONS §6.5, "a
+/// quorum MUST NOT be required"; *Conformance* item 6). Each is held for its
+/// plan-bound step-up by its own handler, whatever the policy says.
+#[allow(deprecated)] // 1.1 is still served
+pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
+    matches!(
+        type_uri,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
+            | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+    )
 }
 
 /// Members of the named approver set, resolved **row-first**.
@@ -1826,6 +1854,52 @@ mod tests {
     }
 
     const REQUIRE_CONSENT_MIN_TWO: &str = "package vta.policy\nimport rego.v1\ndecision := {\"decision\": \"requireConsent\", \"requireConsent\": {\"approverSet\": \"ops\", \"minApprovals\": 2}}";
+
+    /// CONVENTIONS §6.5 ("a quorum MUST NOT be required"), VTI-KEY-182,
+    /// *Conformance* item 6 (#3279 review, S2): an operator's rule asking for
+    /// two approvers never makes a revocation for compromise wait on a quorum;
+    /// it goes to its handler, which holds it for its plan-bound step-up. Any
+    /// other task still waits.
+    const REQUIRE_TWO_APPROVERS: &str = "package vta.policy\nimport rego.v1\ndecision := {\"decision\": \"requireConsent\", \"requireConsent\": {\"approverSet\": \"ops\", \"minApprovals\": 2, \"excludeRequester\": false}}";
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn a_policy_never_makes_a_compromise_revocation_wait_on_a_quorum() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let auth = crate::test_support::super_admin_claims();
+        {
+            let mut cfg = state.config.write().await;
+            cfg.policy.enforcement = true;
+            cfg.policy
+                .approver_sets
+                .insert("ops".into(), vec!["did:key:zA".into(), "did:key:zB".into()]);
+        }
+        crate::policy::storage::store_policy(
+            &state.policy_ks,
+            &module("consent", 0, REQUIRE_TWO_APPROVERS),
+        )
+        .await
+        .unwrap();
+        for uri in [
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
+        ] {
+            let d = doc(uri);
+            if let Some(o) = policy_gate(&state, &auth, uri, &d, &mut Vec::new()).await {
+                panic!(
+                    "{uri} waits on no quorum: {}",
+                    String::from_utf8_lossy(&o.body)
+                );
+            }
+        }
+        let d = doc(UNGATED_URI);
+        assert!(
+            policy_gate(&state, &auth, UNGATED_URI, &d, &mut Vec::new())
+                .await
+                .is_some(),
+            "another task still waits for its approvers"
+        );
+    }
 
     /// A grant approved for one task URI must not authorize a *different* task
     /// URI that happens to carry an identical payload. The approver only ever

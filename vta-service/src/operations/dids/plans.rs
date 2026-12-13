@@ -29,6 +29,7 @@
 //! until then the store is reached by the bound step-up's answer
 //! (`trust_tasks::step_up`) and the sweep.
 
+use crate::operations::dids::role_keys::is_compromise_plan;
 use std::collections::BTreeMap;
 
 use vta_key_roles::plan::{
@@ -115,6 +116,12 @@ pub enum PreviewError {
     /// and the preview never supersedes one.
     #[error("another change to this role is outstanding")]
     Outstanding,
+    /// A routine preview met an outstanding revocation for compromise of the
+    /// same caller for the same subject and a role it takes: it never
+    /// supersedes one, which would cancel the revocation while its step-up is
+    /// awaited (VTI-KEY-182; #3279 review, L5).
+    #[error("a revocation for compromise of a key of this identity awaits its step-up")]
+    RevocationPending,
     /// The store.
     #[error(transparent)]
     Store(#[from] AppError),
@@ -307,6 +314,14 @@ impl<'a> PlanStore<'a> {
                                 && !old.is_expired(now)
                             {
                                 return Err(PreviewError::RotationInProgress);
+                            }
+                            // A routine preview never cancels a revocation
+                            // for compromise awaiting its step-up (L5).
+                            if old.is_outstanding(now)
+                                && is_compromise_plan(&old)
+                                && !is_compromise_plan(&plan)
+                            {
+                                return Err(PreviewError::RevocationPending);
                             }
                             if !supersede
                                 && old.is_outstanding(now)

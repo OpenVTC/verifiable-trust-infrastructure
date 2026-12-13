@@ -436,7 +436,7 @@ const HOST_ID: &str = "stub-host";
 
 /// Register the stub DID hosting service as [`HOST_ID`], its DID resolvable,
 /// so identities created with it are published there.
-async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
+pub(super) async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
     let host = vta_test_support::StubWebvhHost::start().await;
     let doc: affinidi_tdk::did_common::Document = serde_json::from_value(
         vta_test_support::StubWebvhHost::server_did_document(host.base_url()),
@@ -458,7 +458,7 @@ async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
 }
 
 /// A level-2 key-role identity published on the stub hosting service.
-async fn create_hosted(h: &H, caller: &Caller) -> String {
+pub(super) async fn create_hosted(h: &H, caller: &Caller) -> String {
     let call = |payload: Value| async {
         body(
             &crate::trust_tasks::dids_create::handle_create(
@@ -554,7 +554,7 @@ async fn abort_left_unconfirmed(
 
 /// Let the apply lease of the plan `apply` names lapse, so the same request
 /// resumes it.
-async fn lapse_lease(h: &H, apply: &Value) {
+pub(super) async fn lapse_lease(h: &H, apply: &Value) {
     let preview_id = apply["previewId"].as_str().unwrap();
     let mut lapsed = h.plans().get(preview_id).await.unwrap().unwrap();
     lapsed.state = vta_key_roles::plan::PlanState::Applying {

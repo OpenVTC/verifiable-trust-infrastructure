@@ -201,6 +201,33 @@ pub fn check_scope(scope: Scope, level: KeyAssuranceLevel) -> Result<(), RevokeE
     Ok(())
 }
 
+/// §9.4: a recovery member (`recoveryCommitment`,
+/// `thresholdRecoveryCommitment`, `recoveryProof`) belongs to `scope:
+/// boundary`, never dropped beside `scope: key` (#3279 review, L6). Below
+/// level 3 there is no recovery key for it to name — `assuranceLevelMismatch`,
+/// as a rotation answers a commitment there; at level 3 it is not what
+/// `scope: key` takes — `notApplicableToRole`.
+pub fn check_recovery_members(
+    scope: Scope,
+    recovery: bool,
+    level: KeyAssuranceLevel,
+) -> Result<(), RevokeError> {
+    if scope != Scope::Key || !recovery {
+        return Ok(());
+    }
+    if level != KeyAssuranceLevel::Recoverable {
+        return Err(RevokeError::AssuranceLevelMismatch(format!(
+            "a recovery member names a recovery key, which a level-{} identity has not; \
+             `scope: key` takes none (CONVENTIONS §9.4)",
+            level.number()
+        )));
+    }
+    Err(RevokeError::NotApplicableToRole(
+        "a recovery member is for `scope: boundary`; `scope: key` takes none (CONVENTIONS §9.4)"
+            .into(),
+    ))
+}
+
 /// §9.3: a replacement is minted when the caller asks, or when the role would
 /// otherwise have no key in use (`remaining`, counted by the caller from what
 /// the VTA uses now, every key of the revoked key's rotation left out).

@@ -255,11 +255,21 @@ pub async fn mark_pending_retirements(
     {
         return Err(AppError::Conflict("injected: the mark is refused".into()));
     }
-    let scope = plan_removal_scope(keys_ks, plan, did).await?;
+    let mut scope = plan_removal_scope(keys_ks, plan, did).await?;
+    // A revocation for compromise takes every active record of the revoked
+    // material with it, whoever holds it: refusing would hand the key's
+    // holder a veto over its own revocation — import it anywhere and the
+    // revocation stops — and leaving it would leave the key usable (#3279
+    // review, M1; VTI-KEY-182, VTI-KEY-125).
+    let compromised = if compromise {
+        scope.take_compromised(&plan_revoked_materials(plan))
+    } else {
+        Vec::new()
+    };
     if let Some(refusal) = scope.refusal(did) {
         return Err(refusal);
     }
-    if scope.retire.is_empty() {
+    if scope.retire.is_empty() && compromised.is_empty() {
         return Ok(());
     }
     let marked_at = Utc::now().timestamp();
@@ -275,6 +285,14 @@ pub async fn mark_pending_retirements(
     };
     let mut batch = Batch::new();
     for (_, _, record) in &scope.retire {
+        batch.insert(retire_pending_key(&record.key_id), &mark)?;
+    }
+    for record in &compromised {
+        alert_foreign(
+            record,
+            did,
+            "out of force with the revocation for compromise of that material, and revoked with it",
+        );
         batch.insert(retire_pending_key(&record.key_id), &mark)?;
     }
     keys_ks.apply_batch(batch).await?;
@@ -706,7 +724,15 @@ async fn activation_batch(
     // Every record of the material the change took out, or binds, goes with
     // it. A foreign holder was refused before the entry was published; one
     // met now (it appeared since) is alerted and left: the change is durable.
-    let scope = plan_removal_scope(keys_ks, &plan, did).await?;
+    let mut scope = plan_removal_scope(keys_ks, &plan, did).await?;
+    // A revocation for compromise revokes every active record of the revoked
+    // material in this batch, whoever holds it (#3279 review, M1): marked out
+    // of force before the entry was held, revoked with it.
+    let compromised = if is_compromise_plan(&plan) {
+        scope.take_compromised(&plan_revoked_materials(&plan))
+    } else {
+        Vec::new()
+    };
     for record in &scope.foreign {
         alert_foreign(record, did, "met after the change was published");
     }
@@ -722,6 +748,27 @@ async fn activation_batch(
         );
     }
     let mut retired_ids = std::collections::HashSet::new();
+    for record in compromised {
+        let record_key = crate::keys::store_key(&record.key_id);
+        let Some(raw) = keys_ks.get_raw(record_key.clone()).await? else {
+            continue;
+        };
+        let Ok(mut stored) = serde_json::from_slice::<KeyRecord>(&raw) else {
+            continue;
+        };
+        if stored.status != KeyStatus::Active || stored.public_key != record.public_key {
+            continue;
+        }
+        alert_foreign(
+            &stored,
+            did,
+            "revoked with the revocation for compromise of that material",
+        );
+        stored.status = KeyStatus::Revoked;
+        stored.updated_at = now;
+        batch.require_unchanged(record_key.clone(), raw.to_vec());
+        batch.insert(record_key, &stored)?;
+    }
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
@@ -1013,6 +1060,22 @@ pub struct RemovalScope {
 }
 
 impl RemovalScope {
+    /// Take out of [`Self::foreign`] the records of `revoked` material — the
+    /// keys a revocation for compromise revokes — and return them: such a
+    /// change revokes them with it rather than being refused by them (#3279
+    /// review, M1). The records of material it only retires or binds stay,
+    /// and still refuse it.
+    pub fn take_compromised(
+        &mut self,
+        revoked: &std::collections::HashSet<Vec<u8>>,
+    ) -> Vec<KeyRecord> {
+        let (taken, kept) = std::mem::take(&mut self.foreign)
+            .into_iter()
+            .partition(|r| material(&r.public_key).is_some_and(|m| revoked.contains(&m)));
+        self.foreign = kept;
+        taken
+    }
+
     /// The refusal of a change this scope cannot be applied under, if any:
     /// [`refuse_foreign`] (alerted) for a foreign record, otherwise
     /// [`refuse_shared_secret`] for another role key of the identity holding
@@ -1239,6 +1302,78 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
             }
         })
         .collect()
+}
+
+/// Whether `plan` is a revocation for compromise: its change revokes a key
+/// (`revokeKey`), which only `vta/dids/keys/revoke` and `vta/dids/upgrade`'s
+/// `previousKeys: revoke` plan. The plan is the VTA's own, bound by its digest.
+pub(crate) fn is_compromise_plan(plan: &Plan) -> bool {
+    plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["op"] == "revokeKey")
+}
+
+/// The material each `revokeKey` of `plan` revokes, decoded.
+fn plan_revoked_materials(plan: &Plan) -> std::collections::HashSet<Vec<u8>> {
+    plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["op"] == "revokeKey")
+        .filter_map(|c| c["publicKeyMultibase"].as_str().and_then(material))
+        .collect()
+}
+
+/// The active records of the `revoked` keys' material (each
+/// `(verificationMethod, publicKeyMultibase)`) that `did` does not hold —
+/// another context's, an imported one, another identity's — which a
+/// revocation for compromise revokes with it (#3279 review, M1).
+pub async fn compromised_foreign(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+    context: Option<&str>,
+    revoked: &[(String, String)],
+) -> Result<Vec<KeyRecord>, AppError> {
+    let materials = revoked.iter().filter_map(|(_, pk)| material(pk)).collect();
+    Ok(removal_scope(keys_ks, did, context, revoked, &[])
+        .await?
+        .take_compromised(&materials))
+}
+
+/// An active record bound to a key-role identity's role that holds the
+/// material `public_key` names, if any: a key serves one role of one identity,
+/// and its material is reused by no other record (VTI-KEY-071). A custodian
+/// record this build cannot read refuses, as it does everywhere
+/// ([`binding_for_public_key`]).
+pub async fn bound_record_of_material(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<Option<KeyRecord>, AppError> {
+    let Some(wanted) = material(public_key) else {
+        return Ok(None);
+    };
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            return Err(AppError::Internal(
+                "a custodian record cannot be read; no key material is admitted while it stands"
+                    .into(),
+            ));
+        };
+        let Some(record) = keys_ks
+            .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+            .await?
+        else {
+            continue;
+        };
+        if record.status == KeyStatus::Active
+            && material(&record.public_key).as_ref() == Some(&wanted)
+        {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
 }
 
 /// [`removal_scope`] of the change `plan` holds for `did`.

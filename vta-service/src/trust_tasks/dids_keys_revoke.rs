@@ -63,46 +63,87 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 
 /// What the step-up asks a human to approve, in words (CONVENTIONS §6.2;
 /// `vta/dids/keys/revoke/1.2`, *Consent/purpose*): the identity, the role and
-/// the operation; that verifiers will refuse what the key signed from the
-/// compromise time; a replacement, if one is minted; and, for an attestation
-/// key, what must be re-issued. `approve-request/0.6` caps it at 500
-/// characters.
-pub(crate) fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str) -> String {
+/// the operation; the compromise time from which verifiers will refuse what
+/// the key signed; a replacement, if one is minted; and, for an attestation
+/// key, what must be re-issued. Fitted to `approve-request/0.6`'s 500
+/// characters ([`super::dids_step_up::fit_reason`]), the compromise time and
+/// the re-issue obligation never dropped (#3279 review, S1, L8).
+///
+/// The compromise time is the one the plan's document publishes — the revoked
+/// method's `revoked` — and, for an `update` key, which the document does not
+/// list, the request's `compromisedSince`, which the plan's digest binds
+/// (this hold is answered only for the request the plan was previewed for),
+/// floored to whole seconds as the document's is.
+pub(crate) fn step_up_reason(
+    plan: &vta_key_roles::plan::Plan,
+    did: &str,
+    requested_since: Option<&str>,
+) -> String {
     let changes = plan.preview["changes"].as_array();
     let find = |op: &str| changes.and_then(|c| c.iter().find(|c| c["op"] == op));
     let revoked = find("revokeKey");
     let role = revoked.and_then(|c| c["role"].as_str()).unwrap_or("");
-    let since = plan.preview["keys"]
-        .as_array()
-        .and_then(|k| k.iter().find(|k| k["state"] == "revoked"))
-        .and_then(|k| k["compromisedSince"].as_str())
-        .unwrap_or("the stated time");
-    if role == "update" {
-        return format!(
-            "Revoke the exposed update key of {did} for compromise since {since}: the authority \
-             moves at once to its committed successor and a fresh one is committed"
-        );
-    }
     let vm = revoked
         .and_then(|c| c["verificationMethod"].as_str())
         .unwrap_or("the key");
-    let mut words = format!(
-        "Revoke the {role} key {vm} of {did} for compromise: verifiers will refuse what it signed \
-         from {since}, with no overlap"
-    );
-    if find("retireKey").is_some() {
-        words.push_str("; its rotation is aborted and the staged successor never used");
-    }
-    if find("addKey").is_some() {
-        words.push_str("; a replacement is published, active at once");
-    }
-    if role == "attestation" {
-        words.push_str(
-            ". Re-sign every status list now and re-issue every credential it signed still in \
-             force",
+    let published = plan.preview["document"]["verificationMethod"]
+        .as_array()
+        .and_then(|m| {
+            m.iter().find(|m| {
+                let id = m["id"].as_str().unwrap_or_default();
+                id == vm || (id.starts_with('#') && vm.ends_with(id))
+            })
+        })
+        .and_then(|m| m["revoked"].as_str())
+        .map(str::to_string);
+    let since = published
+        .or_else(|| {
+            requested_since
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| {
+                    t.with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+        })
+        .unwrap_or_else(|| "the stated time".to_string());
+    let base = plan.base_version_id.as_deref().unwrap_or("?");
+    super::dids_step_up::fit_reason(base, |f| {
+        let did = f.id(did);
+        let at = f.base().map_or(String::new(), |b| format!(" after {b}"));
+        if role == "update" {
+            return format!(
+                "Revoke the exposed update key of {did} for compromise since {since}: the \
+                 authority moves at once{at} to its committed successor and a fresh one is \
+                 committed"
+            );
+        }
+        let vm = f.id(vm);
+        let mut words = format!(
+            "Revoke the {role} key {vm} of {did} for compromise since {since}: verifiers will \
+             refuse what it signed from then, with no overlap"
         );
-    }
-    words
+        if find("retireKey").is_some() {
+            words.push_str(if f.terse() {
+                "; its rotation is aborted"
+            } else {
+                "; its rotation is aborted and the staged successor never used"
+            });
+        }
+        if find("addKey").is_some() {
+            words.push_str(if f.terse() {
+                "; a replacement is published"
+            } else {
+                "; a replacement is published, active at once"
+            });
+        }
+        if role == "attestation" {
+            words.push_str(
+                ". Re-sign every status list now and re-issue every credential it signed still \
+                 in force",
+            );
+        }
+        words
+    })
 }
 
 /// `vta/dids/keys/revoke/1.1` and `1.2`.
@@ -133,6 +174,15 @@ pub(super) async fn handle_keys_revoke(
     )
     .await;
     drop(config);
+    // A collected session of the identity drops the revoked key now: kicked
+    // on every apply that may have marked it out of force — applied, being
+    // applied, unconfirmed — not only on `applied` (#3279 review, L7). A
+    // pass with nothing to drop costs one read.
+    let applying =
+        doc.payload.get("previewId").is_some() && !doc.payload["dryRun"].as_bool().unwrap_or(false);
+    if applying && !matches!(outcome, Ok(KeyRoleRevoke::AwaitingStepUp(_))) {
+        state.collection.kick();
+    }
     match outcome {
         Ok(KeyRoleRevoke::Previewed { response, held }) => match conform(&doc, response) {
             Ok(r) if held => hold_with_preview(&doc, r),
@@ -141,17 +191,13 @@ pub(super) async fn handle_keys_revoke(
         },
         Ok(KeyRoleRevoke::AwaitingStepUp(plan)) => {
             let did = doc.payload["did"].as_str().unwrap_or("the identity");
-            let reason = step_up_reason(&plan, did);
+            let reason = step_up_reason(&plan, did, doc.payload["compromisedSince"].as_str());
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
-        Ok(KeyRoleRevoke::Applied(response)) => {
-            // A collected session of the identity drops the revoked key now.
-            state.collection.kick();
-            match conform(&doc, response) {
-                Ok(r) => success_response(&doc, r),
-                Err(r) => r,
-            }
-        }
+        Ok(KeyRoleRevoke::Applied(response)) => match conform(&doc, response) {
+            Ok(r) => success_response(&doc, r),
+            Err(r) => r,
+        },
         Err(KeyRoleRevokeError::Refused {
             code,
             message,

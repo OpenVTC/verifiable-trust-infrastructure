@@ -1596,6 +1596,53 @@ pub async fn refuse_retired_material(
     Err(AppError::Conflict(reason))
 }
 
+/// Refuse importing key material an active record bound to a key-role
+/// identity's role holds (VTI-KEY-071: a key serves one role of one identity,
+/// its material reused by no other record; #3279 review, M1). Audited as a
+/// custody refusal and logged with `security_alert`; the answer names no
+/// record, which may be another tenant's. A custodian record this build
+/// cannot read refuses (fail closed).
+pub async fn refuse_bound_material(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    public_key: &str,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(holder) =
+        crate::operations::dids::role_keys::bound_record_of_material(keys_ks, public_key).await?
+    else {
+        return Ok(());
+    };
+    let reason = "the imported key is an active role key of a key-role identity held here; a \
+                  key serves one role of one identity, and its material is reused by no other \
+                  record (VTI-KEY-071)";
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %holder.key_id,
+        holder_context = holder.context_id.as_deref().unwrap_or("-"),
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&holder.key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(reason),
+    )
+    .await;
+    Err(AppError::Conflict(reason.into()))
+}
+
 /// Refuse an explicit derivation `path` that is not written in its canonical
 /// form (`m/26'/2'/1'/5'`, not `…/05'` or `…/+5'`): a record names its key's
 /// path one way, so no comparison of it can be led astray by a second

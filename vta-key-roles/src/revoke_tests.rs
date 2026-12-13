@@ -221,3 +221,17 @@ fn conventions_9_3_a_replacement_when_asked_or_the_role_would_be_empty() {
         KeyType::Ed25519
     );
 }
+
+/// §9.4 (#3279 review, L6): a recovery member beside `scope: key` is refused,
+/// never dropped — `assuranceLevelMismatch` below level 3, where there is no
+/// recovery key, and `notApplicableToRole` at level 3; beside `boundary`, or
+/// absent, it passes this check.
+#[test]
+fn a_recovery_member_beside_scope_key_is_refused() {
+    let e = check_recovery_members(Scope::Key, true, KeyAssuranceLevel::RoleSeparated).unwrap_err();
+    assert_eq!(e.code(), Some(crate::role_keys::ASSURANCE_LEVEL_MISMATCH));
+    let e = check_recovery_members(Scope::Key, true, KeyAssuranceLevel::Recoverable).unwrap_err();
+    assert_eq!(e.code(), Some(crate::role_keys::NOT_APPLICABLE_TO_ROLE));
+    assert!(check_recovery_members(Scope::Key, false, KeyAssuranceLevel::RoleSeparated).is_ok());
+    assert!(check_recovery_members(Scope::Boundary, true, KeyAssuranceLevel::Recoverable).is_ok());
+}
