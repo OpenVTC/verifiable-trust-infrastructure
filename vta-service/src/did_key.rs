@@ -196,8 +196,12 @@ fn read_private_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, Box<dyn std
 /// [`keys::imported::store_secret`], exactly like any other imported key, and
 /// the record is marked [`KeyOrigin::Imported`] with no derivation path.
 ///
-/// Idempotent: `key_id` is derived from the key material, so an identical
-/// re-run overwrites the same record with the same value.
+/// Idempotent: `key_id` is derived from the key material, so a re-run finds
+/// the record it wrote and leaves it as it is. It never brings a retired key
+/// back (VTI-KEY-125; #3268 review): a record already at that id that is not
+/// the same active key of this context is refused, as is material a retired,
+/// revoked or retiring record holds or a deleted record's tombstone names, and
+/// the record is written only where none is (compare-and-set).
 async fn import_ed25519_did_key(
     cs: &CliStore,
     keys_ks: &crate::store::KeyspaceHandle,
@@ -211,6 +215,53 @@ async fn import_ed25519_did_key(
 
     let (did, key_id, multibase_pubkey) = ed25519_did_key_ids(&key_bytes);
     let private_key_multibase = keys::encode_private_multibase(&KeyType::Ed25519, &*key_bytes);
+
+    // A record already at this id: the same key, active, in this context, is a
+    // re-run and is kept as it is; anything else — above all a revoked one — is
+    // refused, never overwritten as `active`.
+    if let Some(raw) = keys_ks.get_raw(keys::store_key(&key_id)).await? {
+        let existing: Option<KeyRecord> = serde_json::from_slice(&raw).ok();
+        let same_active = existing.as_ref().is_some_and(|r| {
+            r.status == KeyStatus::Active
+                && r.public_key == multibase_pubkey
+                && r.context_id.as_deref() == Some(context_id)
+        });
+        if !same_active {
+            tracing::error!(
+                security_alert = true,
+                key_id = %key_id,
+                "offline did:key import refused: a record of this key that is not active in \
+                 this context already exists"
+            );
+            return Err(format!(
+                "{key_id} is already recorded on this VTA and is not an active key of context \
+                 `{context_id}` (a retired or revoked key is used for nothing); nothing was \
+                 written"
+            )
+            .into());
+        }
+        eprintln!("{key_id} is already imported; left as it is");
+        return Ok((did, private_key_multibase));
+    }
+    if let Some(holder) = crate::operations::key_custody::retired_material_holder(
+        keys_ks,
+        &multibase_pubkey,
+        &KeyType::Ed25519,
+    )
+    .await?
+    {
+        tracing::error!(
+            security_alert = true,
+            key_id = %key_id,
+            holder = %holder,
+            "offline did:key import refused: the key material is retired"
+        );
+        return Err(format!(
+            "this key is key `{holder}`'s, which has been retired, revoked or deleted (or is \
+             being retired); a retired key is used for nothing, so it is not imported"
+        )
+        .into());
+    }
 
     let now = Utc::now();
     let record = KeyRecord {
@@ -236,7 +287,19 @@ async fn import_ed25519_did_key(
     engine
         .store_imported_secret(&imported_ks, keys_ks, &key_id, "ed25519", &*key_bytes)
         .await?;
-    keys_ks.insert(keys::store_key(&key_id), &record).await?;
+    // Only where no record is: one written since the check above is never
+    // overwritten. The secret just stored is this key's own (the id is the
+    // material), so it is the same bytes either way.
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_absent(keys::store_key(&key_id));
+    batch.insert(keys::store_key(&key_id), &record)?;
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(format!(
+            "{key_id} was recorded by something else while it was imported; nothing was \
+             overwritten — run the command again"
+        )
+        .into());
+    }
 
     eprintln!("Imported external Ed25519 signing key as {key_id}");
     Ok((did, private_key_multibase))
@@ -275,6 +338,76 @@ mod tests {
         // A different key yields a different DID.
         let (did_other, _, _) = ed25519_did_key_ids(&[9u8; 32]);
         assert_ne!(did, did_other);
+    }
+
+    /// #3268 re-review, S-A (VTI-KEY-125): re-running the offline import of a
+    /// `did:key` that has since been revoked is refused and leaves it revoked;
+    /// re-running it while it is active is a no-op; and material a deleted
+    /// record's tombstone names is not imported under a fresh id.
+    #[tokio::test]
+    async fn the_offline_did_key_import_never_brings_a_revoked_key_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().join("store"),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let cs = CliStore::from_store(store, None).unwrap();
+        let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+        let engine = keys::engine::KeyEngine::new(std::sync::Arc::new(
+            crate::test_support::TestSeedStore(vec![5u8; 64]),
+        ));
+        let key_file = dir.path().join("key.hex");
+        std::fs::write(&key_file, hex::encode([0x21u8; 32])).unwrap();
+        let run = || {
+            import_ed25519_did_key(
+                &cs,
+                &keys_ks,
+                &engine,
+                "ctx",
+                "persona",
+                KeyPurpose::DidKeyIdentity,
+                &key_file,
+            )
+        };
+
+        run().await.expect("first import");
+        let (_, key_id, _) = ed25519_did_key_ids(&[0x21u8; 32]);
+        run().await.expect("an active re-run is a no-op");
+
+        let mut r: KeyRecord = keys_ks
+            .get(keys::store_key(&key_id))
+            .await
+            .unwrap()
+            .unwrap();
+        r.status = KeyStatus::Revoked;
+        keys_ks.insert(keys::store_key(&key_id), &r).await.unwrap();
+        assert!(
+            run().await.is_err(),
+            "a revoked did:key is not imported again"
+        );
+        let after: KeyRecord = keys_ks
+            .get(keys::store_key(&key_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, KeyStatus::Revoked, "and stays revoked");
+
+        // Deleted with a tombstone: still refused.
+        crate::operations::key_custody::delete_key_record(&keys_ks, &key_id)
+            .await
+            .unwrap();
+        assert!(
+            run().await.is_err(),
+            "a tombstoned did:key is not imported again"
+        );
+        assert!(
+            keys_ks
+                .get_raw(keys::store_key(&key_id))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

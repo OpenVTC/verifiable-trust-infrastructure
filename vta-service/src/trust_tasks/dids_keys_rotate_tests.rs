@@ -3039,6 +3039,54 @@ async fn an_import_undo_never_erases_a_concurrent_change() {
     );
 }
 
+/// #3268 re-review, low 1 (VTI-KEY-125): a rename racing the undo of an
+/// import of retired material does not leave the material in force under its
+/// new name — the record now holding the import is revoked.
+#[tokio::test]
+async fn an_import_renamed_during_its_undo_is_revoked_under_its_new_name() {
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let secret = [0x15u8; 32];
+    let other = import(&h, vta_keys::KeyType::Ed25519, &secret, "held-elsewhere-3")
+        .await
+        .expect("imported");
+    let recheck = test_hooks::arm("import-recheck", "late-import-3");
+    let undo = test_hooks::arm("import-undo", "late-import-3");
+    let race = async {
+        recheck.reached.notified().await;
+        revoke_directly(&h, &other).await;
+        recheck.go.notify_one();
+        undo.reached.notified().await;
+        let mut moved = record(&h, "late-import-3").await;
+        moved.key_id = "renamed-meanwhile".into();
+        assert!(
+            h.state
+                .keys_ks
+                .swap(
+                    crate::keys::store_key("late-import-3"),
+                    crate::keys::store_key("renamed-meanwhile"),
+                    &moved,
+                )
+                .await
+                .unwrap()
+        );
+        undo.go.notify_one();
+    };
+    let (out, ()) = tokio::join!(
+        import(&h, vta_keys::KeyType::Ed25519, &secret, "late-import-3"),
+        race
+    );
+    assert!(
+        matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+        "{out:?}"
+    );
+    assert_eq!(
+        record(&h, "renamed-meanwhile").await.status,
+        vta_sdk::keys::KeyStatus::Revoked,
+        "the renamed import is revoked, not left in force"
+    );
+}
+
 /// Retire the record of `key_id`, optionally rewriting its public key as a
 /// record written before #1743 spelled it.
 async fn retire_record(h: &H, key_id: &str, public_key: Option<String>) {

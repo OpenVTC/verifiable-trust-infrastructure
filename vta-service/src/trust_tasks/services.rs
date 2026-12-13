@@ -93,7 +93,8 @@ async fn live_didcomm_prover(
 
 /// The most each network stage of the first-enable handshake may take while
 /// it holds `OWN_SECRETS_LOCK`, whatever `handshakeTimeoutSeconds` asks for:
-/// two stages and a bounded teardown keep the hold near a minute.
+/// with resolution, the ACL setup and a bounded teardown, the hold stays
+/// about 55-60 s at worst.
 #[cfg(feature = "didcomm")]
 const FIRST_ENABLE_STAGE_CAP: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -147,13 +148,16 @@ async fn run_first_enable_handshake(
     //
     // Bounded (#3268 review): `handshakeTimeoutSeconds` has no maximum in the
     // pinned `vta/services/enable` schema, and it bounds each of the
-    // handshake's two network stages (the websocket, the trust-ping), so the
-    // lock — which every reconnect and a committed own rotation wait on — is
-    // held for a multiple of it. It is capped here, in code, at
-    // `FIRST_ENABLE_STAGE_CAP` per stage, keeping the whole hold, teardown
-    // included (`graceful_shutdown` is bounded), near a minute. An outer
-    // timeout would not do: dropping the handshake's future skips its
-    // explicit teardown and leaves the transient session running.
+    // handshake's two caller-timed network stages (the websocket, the
+    // trust-ping), so the lock — which every reconnect and a committed own
+    // rotation wait on — would be held for a multiple of it. It is capped
+    // here, in code, at `FIRST_ENABLE_STAGE_CAP` per stage. The whole hold is
+    // then the mediator's DID resolution (the resolver's own network bound),
+    // the websocket (at most 20 s), the ACL setup (`acl_setup`'s fixed 10 s),
+    // the trust-ping (at most 20 s) and the bounded `graceful_shutdown`:
+    // about 55-60 s at worst. An outer timeout would not do: dropping the
+    // handshake's future skips its explicit teardown and leaves the
+    // transient session running.
     let timeout = timeout.min(FIRST_ENABLE_STAGE_CAP);
     let _own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
         .lock()

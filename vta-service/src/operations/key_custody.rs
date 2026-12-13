@@ -1363,17 +1363,44 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
         let parsed = raw
             .as_ref()
             .map(|raw| serde_json::from_slice::<KeyRecord>(raw));
-        if let Some(Err(e)) = &parsed {
-            // Nothing to tombstone it by: no path, no material. The record is
-            // unusable as it stands (no door reads it), so it is still deleted,
-            // loudly (#3268 review).
-            error!(
-                security_alert = true,
-                key_id,
-                error = %e,
-                "a key record that cannot be read is deleted without a tombstone; if it named \
-                 key material, that material is not refused to a later import"
-            );
+        if let (Some(Err(e)), Some(raw)) = (&parsed, &raw) {
+            // Not a whole record, but its public key may still be read: if so,
+            // its material is tombstoned (#3268 review). Otherwise there is
+            // nothing to tombstone it by; the record is unusable as it stands
+            // (no door reads it), so it is still deleted, loudly.
+            let loose = serde_json::from_slice::<serde_json::Value>(raw).ok();
+            let public_key = loose
+                .as_ref()
+                .and_then(|v| v["public_key"].as_str().or(v["publicKey"].as_str()))
+                .map(str::to_string);
+            let key_type = loose.as_ref().and_then(|v| {
+                serde_json::from_value::<vta_sdk::keys::KeyType>(
+                    v.get("key_type").or(v.get("keyType")).cloned()?,
+                )
+                .ok()
+            });
+            let material = public_key
+                .as_deref()
+                .and_then(|pk| materials_of(pk, key_type.as_ref()).into_iter().next());
+            match (material, public_key) {
+                (Some(material), Some(public_key)) => {
+                    batch.insert(
+                        format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(&material)),
+                        &serde_json::json!({
+                            "keyId": key_id,
+                            "publicKey": public_key,
+                            "keyType": key_type,
+                        }),
+                    )?;
+                }
+                _ => error!(
+                    security_alert = true,
+                    key_id,
+                    error = %e,
+                    "a key record that cannot be read is deleted without a tombstone; if it \
+                     named key material, that material is not refused to a later import"
+                ),
+            }
         }
         if let Some(Ok(record)) = &parsed {
             let tombstone = serde_json::json!({
@@ -1478,6 +1505,48 @@ fn tombstone_materials(value: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
     Some((key_id, materials))
 }
 
+/// The key whose retirement makes `public_key`'s material unusable, if any: a
+/// record of the material out of force (retired, revoked, retiring, or
+/// unreadable as to its force), or a deleted record's tombstone (either
+/// prefix). Both sides are expanded ([`materials_of`]): an Ed25519 key and the
+/// X25519 key converted from it are one secret, and a raw pre-#1743 key reads
+/// by its type. The lookup behind [`refuse_retired_material`], also used by
+/// the offline `did:key` import, which has no caller to audit (#3268 review).
+pub async fn retired_material_holder(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+) -> Result<Option<String>, AppError> {
+    let targets = materials_of(public_key, Some(key_type));
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if !share_material(
+            &materials_of(&record.public_key, Some(&record.key_type)),
+            &targets,
+        ) {
+            continue;
+        }
+        if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
+            return Ok(Some(record.key_id));
+        }
+    }
+    for prefix in [RETIRED_PATH_PREFIX, RETIRED_MATERIAL_PREFIX] {
+        for (_, value) in keys_ks.prefix_iter_raw(prefix).await? {
+            if let Some((key_id, materials)) = tombstone_materials(&value)
+                && share_material(&materials, &targets)
+            {
+                return Ok(Some(key_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Refuse an import (`keys/import`) of key material a retired, revoked or
 /// retiring record holds, or a deleted record's tombstone names — or the
 /// X25519 key converted from such an Ed25519 key, or the Ed25519 key such an
@@ -1495,42 +1564,7 @@ pub async fn refuse_retired_material(
     audit_sink: &vta_audit::SharedAuditSink,
     channel: &str,
 ) -> Result<(), AppError> {
-    // The imported key expanded too: an imported Ed25519 key is refused when
-    // a retired X25519 record holds the key converted from it, as an imported
-    // X25519 key is when a retired Ed25519 record converts to it.
-    let targets = materials_of(public_key, Some(key_type));
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let mut holder: Option<String> = None;
-    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
-        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
-            continue;
-        };
-        if !share_material(
-            &materials_of(&record.public_key, Some(&record.key_type)),
-            &targets,
-        ) {
-            continue;
-        }
-        if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
-            holder = Some(record.key_id);
-            break;
-        }
-    }
-    for prefix in [RETIRED_PATH_PREFIX, RETIRED_MATERIAL_PREFIX] {
-        if holder.is_some() {
-            break;
-        }
-        for (_, value) in keys_ks.prefix_iter_raw(prefix).await? {
-            if let Some((key_id, materials)) = tombstone_materials(&value)
-                && share_material(&materials, &targets)
-            {
-                holder = Some(key_id);
-                break;
-            }
-        }
-    }
+    let holder = retired_material_holder(keys_ks, public_key, key_type).await?;
     let Some(key_id) = holder else {
         return Ok(());
     };

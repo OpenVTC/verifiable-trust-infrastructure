@@ -278,7 +278,31 @@ async fn commit_staged(
         successor.updated_at = now;
         let mut batch = vti_common::store::Batch::new();
         batch.require_unchanged(store_key(&record.next_key_id), raw.to_vec());
-        batch.insert(store_key(&staged.signing_key_id), &successor)?;
+        match keys_ks.get_raw(store_key(&staged.signing_key_id)).await? {
+            // Nothing at the signing id: the move lands there, only while it
+            // stays empty.
+            None => {
+                batch.require_absent(store_key(&staged.signing_key_id));
+                batch.insert(store_key(&staged.signing_key_id), &successor)?;
+            }
+            // A record of this same key already there (an interrupted commit
+            // from before the move was one write): kept as it stands, and only
+            // the next-key record goes.
+            Some(sitting)
+                if serde_json::from_slice::<KeyRecord>(&sitting)
+                    .is_ok_and(|r| r.public_key == successor.public_key) =>
+            {
+                batch.require_unchanged(store_key(&staged.signing_key_id), sitting.to_vec());
+            }
+            Some(_) => {
+                return Err(AppError::Conflict(format!(
+                    "{} is already held by another key; the rotation of {} is not committed \
+                     over it",
+                    staged.signing_key_id, record.did
+                ))
+                .into());
+            }
+        }
         batch.remove(store_key(&record.next_key_id));
         if !keys_ks.apply_batch(batch).await?.is_applied() {
             return Err(AppError::Conflict(format!(

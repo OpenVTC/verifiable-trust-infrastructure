@@ -1094,9 +1094,16 @@ in `retry_safety`.
   check runs again once the imported record is stored, and if a retirement
   landed in between the import is undone — the record removed only while it
   is the one the import wrote, then its secret — and refused whatever the
-  undo meets; a record changed meanwhile is left and alerted
+  undo meets; a record changed meanwhile is never removed blind, but whatever
+  record now holds the import (followed by material and creation time, so a
+  rename is caught) is revoked compare-and-set, and alerted
   (`an_import_retired_between_its_checks_is_undone`,
-  `an_import_undo_never_erases_a_concurrent_change`). A retirement landing
+  `an_import_undo_never_erases_a_concurrent_change`,
+  `an_import_renamed_during_its_undo_is_revoked_under_its_new_name`). The
+  offline `did:key` import (`--private-key-file`) holds the same rule:
+  it refuses a record already at the key's id that is not the same active key
+  of the context, and retired material, and writes only where no record is
+  (`the_offline_did_key_import_never_brings_a_revoked_key_back`). A retirement landing
   after that meets the imported record as a foreign active record of its
   material (below). A record that cannot be read, or whose public key does
   not decode, is deleted without a tombstone, with `security_alert`: there is
@@ -1262,7 +1269,8 @@ in `retry_safety`.
   successor could not be derived is left out, with `security_alert`
   (`an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session`).
   The swap runs whatever the promotion of the records returns (the boot
-  recovery finishes a failed one;
+  recovery finishes a failed one, and meanwhile each method record still
+  holding a replaced key is revoked compare-and-set, best effort;
   `a_failed_promotion_still_swaps_the_vtas_own_live_secrets`). It runs at the
   local commit, before the entry is published to a host: until the publish
   lands, a peer resolving the old document encrypts to the replaced
@@ -1274,9 +1282,10 @@ in `retry_safety`.
   it next reconnects; forcing a reconnect at the swap is not done yet.
   The first-enable DIDComm handshake's short-lived session, which no holder
   list reaches, holds the lock from its copy of the secrets until it ends,
-  with each of its two network stages capped at 20 s in code
-  (`handshakeTimeoutSeconds` has no maximum in the pinned schema), so the
-  hold stays near a minute. Until the restart loads the new keys, the VTA signs, encrypts
+  with each of its two caller-timed network stages capped at 20 s in code
+  (`handshakeTimeoutSeconds` has no maximum in the pinned schema); with the
+  mediator's resolution, the fixed 10 s ACL setup and the bounded teardown the
+  hold is about 55-60 s at worst. Until the restart loads the new keys, the VTA signs, encrypts
   and decrypts nothing as itself with them: a reply it cannot sign names
   itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
   closed — rather than use a retired key

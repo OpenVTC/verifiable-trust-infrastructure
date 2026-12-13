@@ -188,9 +188,18 @@ pub async fn realign_did_key_records(
             .get_raw(keys::store_key(&updated.key_id))
             .await?
             .map(|r| r.to_vec());
-        let sitting = raw
-            .as_deref()
-            .and_then(|r| serde_json::from_slice::<KeyRecord>(r).ok());
+        let sitting = match raw.as_deref() {
+            None => None,
+            Some(r) => Some(serde_json::from_slice::<KeyRecord>(r).map_err(|_| {
+                // A record that cannot be read could be anything: never
+                // written over (#3268 review).
+                AppError::Conflict(format!(
+                    "{} holds a record that cannot be read; this repair does not write over \
+                     it, and nothing was changed",
+                    updated.key_id
+                ))
+            })?),
+        };
         if let Some(sitting) = &sitting
             && sitting.public_key != updated.public_key
             && !vacating.contains(sitting.key_id.as_str())

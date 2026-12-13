@@ -345,6 +345,9 @@ pub async fn rotate_did_webvh_keys(
                 if let Some((holders, secrets)) = own_identity {
                     install_own_identity(&*holders, &rotated, secrets).await;
                 }
+                if promoted.is_err() {
+                    revoke_unpromoted_predecessors(&keys_ks, &rotated).await;
+                }
                 promoted
             })
         })
@@ -732,6 +735,46 @@ async fn promote(
             .await;
     }
     Ok(())
+}
+
+/// After a failed promotion (#3268 review): each method record still holding
+/// the key the committed entry replaced is revoked, conditional on it as read,
+/// so the replaced key is not left `active` until the boot recovery runs
+/// (VTI-KEY-125). Best effort — a record already promoted, or changed
+/// meanwhile, is left; the recovery, which copies the record it replaces into
+/// history whatever its status, finishes the rest.
+async fn revoke_unpromoted_predecessors(keys_ks: &KeyspaceHandle, rotated: &[Rotated]) {
+    for r in rotated {
+        let Some(previous) = &r.previous else {
+            continue;
+        };
+        let Ok(Some(current)) = keys_ks.get::<KeyRecord>(store_key(&r.vm_id)).await else {
+            continue;
+        };
+        if current.public_key != previous.public_key || current.status != KeyStatus::Active {
+            continue;
+        }
+        let revoked = match crate::operations::key_custody::record_as_read(keys_ks, &current).await
+        {
+            Ok(as_read) => {
+                let mut next = current.clone();
+                next.status = KeyStatus::Revoked;
+                next.updated_at = Utc::now();
+                crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
+                    .await
+                    .is_ok()
+            }
+            Err(_) => false,
+        };
+        tracing::error!(
+            security_alert = true,
+            vm_id = %r.vm_id,
+            revoked,
+            "a rotation committed but its records were not promoted; the replaced key's record \
+             was {}revoked until the boot recovery promotes its successor",
+            if revoked { "" } else { "NOT " }
+        );
+    }
 }
 
 /// The record for a rotated key: `active` once promoted, `revoked` (inert)

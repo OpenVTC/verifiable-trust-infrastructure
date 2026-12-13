@@ -587,33 +587,31 @@ pub async fn import_key(
 
 /// Undo an import whose material turned out to be retired (#3268 review):
 /// the record is removed only while it is exactly the one this import wrote,
-/// then the secret it names. A record changed meanwhile — revoked, or moved by
-/// a rename — is left as it is and alerted: removing it blind could erase a
-/// concurrent revocation or another key's record. Errors are logged, never
+/// then the secret it names. A record changed meanwhile is never removed blind
+/// — that could erase a concurrent revocation or another key's record — but
+/// it is not left `active` either: whatever record now holds this import
+/// (found by its material and creation time, so a rename is followed) is
+/// revoked, conditional on it as read, and alerted. Errors are logged, never
 /// returned: the caller always answers with the refusal.
 async fn undo_import(keys_ks: &KeyspaceHandle, imported_ks: &KeyspaceHandle, record: &KeyRecord) {
     let key_id = record.key_id.as_str();
-    let as_read = match crate::operations::key_custody::record_as_read(keys_ks, record).await {
-        Ok(raw) => raw,
-        Err(e) => {
-            tracing::error!(
-                security_alert = true,
-                key_id,
-                error = %e,
-                "an import of retired key material changed before it could be undone; its \
-                 record is left for an operator"
-            );
-            return;
+    let removed = match crate::operations::key_custody::record_as_read(keys_ks, record).await {
+        Ok(as_read) => {
+            #[cfg(test)]
+            crate::operations::key_custody::test_hooks::pause("import-undo", key_id).await;
+            let store_key = keys::store_key(key_id);
+            let mut batch = vti_common::store::Batch::new();
+            batch.require_unchanged(store_key.clone(), as_read);
+            batch.remove(store_key);
+            keys_ks
+                .apply_batch(batch)
+                .await
+                .map(|outcome| outcome.is_applied())
         }
+        Err(_) => Ok(false),
     };
-    #[cfg(test)]
-    crate::operations::key_custody::test_hooks::pause("import-undo", key_id).await;
-    let store_key = keys::store_key(key_id);
-    let mut batch = vti_common::store::Batch::new();
-    batch.require_unchanged(store_key.clone(), as_read);
-    batch.remove(store_key);
-    match keys_ks.apply_batch(batch).await {
-        Ok(outcome) if outcome.is_applied() => {
+    match removed {
+        Ok(true) => {
             if let Err(e) = imported::delete_secret(imported_ks, key_id).await {
                 tracing::error!(
                     security_alert = true,
@@ -624,18 +622,84 @@ async fn undo_import(keys_ks: &KeyspaceHandle, imported_ks: &KeyspaceHandle, rec
                 );
             }
         }
-        Ok(_) => tracing::error!(
+        Ok(false) => revoke_moved_import(keys_ks, record).await,
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                key_id,
+                error = %e,
+                "an import of retired key material could not be undone"
+            );
+            revoke_moved_import(keys_ks, record).await;
+        }
+    }
+}
+
+/// The import's record changed before it could be undone (renamed, relabelled,
+/// revoked): revoke whatever active record now holds it, conditional on that
+/// record as read, so the retired material is never left in force
+/// (VTI-KEY-125). Up to three attempts per record against further changes.
+async fn revoke_moved_import(keys_ks: &KeyspaceHandle, imported: &KeyRecord) {
+    let pairs = match keys_ks.prefix_iter_raw("key:").await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                key_id = %imported.key_id,
+                error = %e,
+                "an import of retired key material changed before it could be undone and its \
+                 records could not be read; revoke it by hand"
+            );
+            return;
+        }
+    };
+    for (_, raw) in pairs {
+        let Ok(found) = serde_json::from_slice::<KeyRecord>(&raw) else {
+            continue;
+        };
+        if found.public_key != imported.public_key
+            || found.created_at != imported.created_at
+            || found.status != KeyStatus::Active
+        {
+            continue;
+        }
+        let mut revoked = false;
+        for _ in 0..3 {
+            let Ok(Some(current)) = keys_ks
+                .get::<KeyRecord>(keys::store_key(&found.key_id))
+                .await
+            else {
+                break;
+            };
+            if current.status != KeyStatus::Active {
+                revoked = true;
+                break;
+            }
+            let Ok(as_read) =
+                crate::operations::key_custody::record_as_read(keys_ks, &current).await
+            else {
+                continue;
+            };
+            let mut next = current.clone();
+            next.status = KeyStatus::Revoked;
+            next.updated_at = Utc::now();
+            if crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
+                .await
+                .is_ok()
+            {
+                revoked = true;
+                break;
+            }
+        }
+        tracing::error!(
             security_alert = true,
-            key_id,
-            "an import of retired key material changed before it could be undone; its record \
-             is left for an operator"
-        ),
-        Err(e) => tracing::error!(
-            security_alert = true,
-            key_id,
-            error = %e,
-            "an import of retired key material could not be undone"
-        ),
+            key_id = %found.key_id,
+            imported_as = %imported.key_id,
+            revoked,
+            "an import of retired key material changed before it could be undone; the record \
+             now holding it was revoked{}",
+            if revoked { "" } else { " — NOT: revoke it by hand" }
+        );
     }
 }
 
@@ -1128,9 +1192,18 @@ pub async fn revoke_key(
 
     // Secure deletion for imported keys: destroy the encrypted secret. The
     // record is already revoked, so a failure here leaves a secret no door
-    // releases.
-    if record.origin == KeyOrigin::Imported {
-        imported::delete_secret(imported_ks, key_id).await?;
+    // releases — alerted, and the revocation still answered and audited as
+    // done: it is, and a retry would only meet "already revoked" (#3268
+    // review).
+    if record.origin == KeyOrigin::Imported
+        && let Err(e) = imported::delete_secret(imported_ks, key_id).await
+    {
+        tracing::error!(
+            security_alert = true,
+            key_id = %key_id,
+            error = %e,
+            "key revoked, but its imported secret could not be destroyed; no door releases it"
+        );
     }
 
     info!(channel, key_id = %key_id, "key revoked");
