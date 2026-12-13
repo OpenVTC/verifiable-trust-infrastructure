@@ -1212,11 +1212,13 @@ impl TrustRegistryClient for MessagingRegistryClient {
         match self.select().await? {
             Protocol::Rest => self.rest()?.health().await,
             protocol => {
-                // A read-only `record/query` round trip. It needs no proof and
-                // no admin ACL, so it works on a registry that would refuse our
-                // writes — but unlike an HTTP GET of a static document it
-                // exercises the whole path we actually depend on: mediator,
-                // transport, dispatcher, storage.
+                // A read-only `record/query` round trip under this community's
+                // own authority. The registry gates it as it gates writes (a
+                // proof, an admin, an `authority_id`), so a query naming no
+                // authority is refused as malformed and lands in its audit log
+                // as a failure on every tick. Unlike an HTTP GET of a static
+                // document it exercises the whole path we actually depend on:
+                // mediator, transport, dispatcher, storage.
                 //
                 // A correlated reply proves liveness, **including a rejection**
                 // — the registry read our document, routed it, and refused it.
@@ -1235,13 +1237,18 @@ impl TrustRegistryClient for MessagingRegistryClient {
                 //
                 // Still re-falsifiable: upgrade the registry and the next tick
                 // flips back to active on its own.
-                let payload = json!({ "limit": 1 });
+                //
+                // With no authority configured the probe still goes out without
+                // one: the registry's refusal is still a correlated reply.
+                let (new, old) = match self.authority_did.as_deref() {
+                    Some(authority) => (
+                        json!({ "authorityId": authority, "limit": 1 }),
+                        json!({ "authority_id": authority, "limit": 1 }),
+                    ),
+                    None => (json!({ "limit": 1 }), json!({ "limit": 1 })),
+                };
                 let probe = self
-                    .round_trip_versioned(
-                        (RECORD_QUERY_0_3, payload.clone()),
-                        (RECORD_QUERY, payload),
-                        protocol,
-                    )
+                    .round_trip_versioned((RECORD_QUERY_0_3, new), (RECORD_QUERY, old), protocol)
                     .await
                     .map(|(reply, _)| reply);
                 match probe {
