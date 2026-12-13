@@ -1216,6 +1216,7 @@ pub async fn apply_for(
                 deps.keys_ks,
                 &plan,
                 did,
+                compromise,
             )
             .await
             {

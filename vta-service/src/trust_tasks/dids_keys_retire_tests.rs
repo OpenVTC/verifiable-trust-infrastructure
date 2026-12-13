@@ -827,7 +827,7 @@ async fn a_late_abort_is_refused_at_the_mark() {
         switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
     )
     .await;
-    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did, false)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("too soon"), "{e}");
@@ -836,7 +836,7 @@ async fn a_late_abort_is_refused_at_the_mark() {
     // Marked past the switch: the predecessor is retiring, no other key of
     // the role is in use (VTI-KEY-122).
     h.advance(rotation_id, ABORT_BEFORE_SWITCH_SECS).await;
-    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did, false)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("no key in use"), "{e}");

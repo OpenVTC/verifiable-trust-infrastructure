@@ -239,10 +239,16 @@ pub async fn lift_pending_retirement(
 /// retirement itself ([`plan_removal_scope`]); a change whose material a
 /// foreign record holds is refused here, before it is published, as it was
 /// at preview.
+///
+/// `compromise` is the change's purpose: a revocation for compromise is never
+/// refused by the timing guard of a routine abort ([`refuse_late_abort`];
+/// VTI-KEY-182, #3275 review N3/L4). Its rotation is aborted outright, and a
+/// role it would leave empty was given a replacement at preview.
 pub async fn mark_pending_retirements(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
     did: &str,
+    compromise: bool,
 ) -> Result<(), AppError> {
     let scope = plan_removal_scope(keys_ks, plan, did).await?;
     if let Some(refusal) = scope.refusal(did) {
@@ -254,7 +260,9 @@ pub async fn mark_pending_retirements(
     let marked_at = Utc::now().timestamp();
     #[cfg(test)]
     let marked_at = marked_at.saturating_add(mark_clock_skew(&plan.preview_id));
-    refuse_late_abort(keys_ks, plan, did, marked_at).await?;
+    if !compromise {
+        refuse_late_abort(keys_ks, plan, did, marked_at).await?;
+    }
     let mark = RetirementMark {
         preview_id: plan.preview_id.clone(),
         did: did.to_string(),
@@ -310,10 +318,10 @@ pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
 /// A plan that takes out no successor is not affected. Nothing is written.
 ///
 /// Never for a revocation for compromise (`ChangePurpose::CompromiseRevocation`):
-/// it is never blocked (VTI-KEY-182). No such change reaches this today — the
-/// level-1 upgrade, the only one, has no schedules to read — but step 10c's
-/// revocation of a staged or overlapping successor must not inherit the check
-/// (#3275 review, L4).
+/// it is never blocked (VTI-KEY-182), so [`mark_pending_retirements`] skips
+/// this for one (#3275 review, L4): `vta/dids/keys/revoke` of a staged or
+/// overlapping successor aborts its rotation however near or past the switch,
+/// and mints a replacement where the role would be left with no key in use.
 async fn refuse_late_abort(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
@@ -839,8 +847,15 @@ async fn end_schedules(
     now: i64,
     batch: &mut Batch,
 ) -> Result<(), ActivateError> {
+    let mut ended = std::collections::HashSet::new();
     for (key_id, _) in plan_removals(plan) {
+        if key_id.is_empty() {
+            continue;
+        }
         let row = schedule_key(&key_id);
+        if ended.contains(&row) {
+            continue;
+        }
         let Some(raw) = keys_ks.get_raw(row.clone()).await? else {
             continue;
         };
@@ -863,7 +878,8 @@ async fn end_schedules(
             );
         if out_of_force {
             batch.require_unchanged(row.clone(), raw.to_vec());
-            batch.remove(row);
+            batch.remove(row.clone());
+            ended.insert(row);
         } else {
             tracing::error!(
                 security_alert = true,
@@ -899,12 +915,16 @@ async fn end_schedules(
             continue;
         }
         let other = schedule_key(&s.counterpart);
+        if ended.contains(&other) {
+            continue;
+        }
         if let Some(other_raw) = keys_ks.get_raw(other.clone()).await?
             && serde_json::from_slice::<KeySchedule>(&other_raw)
                 .is_ok_and(|o| o.rotation_id == s.rotation_id && o.did == did)
         {
             batch.require_unchanged(other.clone(), other_raw.to_vec());
-            batch.remove(other);
+            batch.remove(other.clone());
+            ended.insert(other);
         }
     }
     Ok(())
@@ -1188,7 +1208,9 @@ pub async fn removal_scope(
 }
 
 /// The `(verificationMethod, publicKeyMultibase)` of each `retireKey` and
-/// `revokeKey` of `plan`'s previewed changes.
+/// `revokeKey` of `plan`'s previewed changes. An `update` key, which the
+/// document does not list, has an empty verification method: its records are
+/// found by their material (`vta/dids/keys/revoke` with `scope: key`).
 fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
     plan.preview["changes"]
         .as_array()
@@ -1196,13 +1218,14 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
         .flatten()
         .filter(|c| matches!(c["op"].as_str(), Some("retireKey" | "revokeKey")))
         .filter_map(|c| {
-            Some((
-                c["verificationMethod"].as_str()?.to_string(),
-                c["publicKeyMultibase"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ))
+            match (
+                c["verificationMethod"].as_str(),
+                c["publicKeyMultibase"].as_str(),
+            ) {
+                (Some(vm), pk) => Some((vm.to_string(), pk.unwrap_or_default().to_string())),
+                (None, Some(pk)) if c["role"] == "update" => Some((String::new(), pk.to_string())),
+                _ => None,
+            }
         })
         .collect()
 }

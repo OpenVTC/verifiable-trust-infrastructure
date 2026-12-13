@@ -1675,7 +1675,7 @@ async fn a_key_being_retired_is_out_of_force_before_the_entry_is_published() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     // The process dies here: the entry is published, the record still
@@ -2114,7 +2114,7 @@ async fn orphaned_pending_retirements_are_resolved() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     assert!(!h.may(&own_id, KeyUse::GeneralSigning).await);
@@ -2187,7 +2187,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     let preview_id = claimed.plan().preview_id.clone();
@@ -2221,7 +2221,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     h.plans().release(claimed).await.unwrap();
@@ -3203,3 +3203,7 @@ async fn a_deleted_imported_keys_material_is_never_imported_again() {
 // `vta/dids/keys/retire` (key-roles step 10) shares this harness.
 #[path = "dids_keys_retire_tests.rs"]
 mod retire;
+
+// `vta/dids/keys/revoke` (key-roles step 10c) shares this harness.
+#[path = "dids_keys_revoke_tests.rs"]
+mod revoke;

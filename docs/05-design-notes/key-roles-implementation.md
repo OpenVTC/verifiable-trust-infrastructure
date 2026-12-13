@@ -1401,7 +1401,8 @@ the same entry made by the VTA on the initiator's authority (built: *Step
 `claim_and_append_for`, the emergency replacement, `scope: key` for `update`,
 `scope: boundary` refused `assuranceLevelMismatch` below level 3), which ends
 every schedule its key is on in the activating batch so a staged successor of
-a revoked key never activates (VTI-KEY-182, §6.4 `aborted`); **10d** forcing
+a revoked key never activates (VTI-KEY-182, §6.4 `aborted`) (built: *Step
+10c, as built*); **10d** forcing
 the live mediator session to reconnect after an own-identity key swap (the
 follow-up of #3268 below), if it fits safely.
 
@@ -1724,6 +1725,85 @@ records `autoRetire` (absent in the request reads as true) and its
   the pure rule in `vta_key_roles::rotate`'s tests
   (`vti_key_125_auto_retire_is_due_for_the_predecessor_from_overlap_until`,
   `a_schedule_without_an_initiator_still_reads`).
+
+**Step 10c, as built (`vta/dids/keys/revoke/1.1` and `1.2`).**
+`operations::did_webvh::key_roles_revoke` over the shared append for
+`ChangePurpose::CompromiseRevocation`, and the pure half in
+`vta_key_roles::revoke`; dispatched as `trust_tasks::dids_keys_revoke`.
+
+- **The encoding** (CONVENTIONS §9.1, VTI-KEY-121, VTI-KEY-126, VTI-KEY-127).
+  The method leaves its relationship and `keyRoles` and stays in
+  `verificationMethod` with `revoked: compromisedSince`. The renderer already
+  carried revoked methods, so later changes keep them. A key that is already
+  revoked is in no role, so revoking it again is `keyNotFound`. A
+  `compromisedSince` later than the request's `issuedAt` is
+  `compromiseTimeInFuture`.
+- **No overlap, never blocked** (VTI-KEY-123, VTI-KEY-182).
+  - The preview is held past any plan in flight
+    (`preview_with_id_for(.., true)`). The apply goes through
+    `claim_and_append_for` for compromise, which sets every other plan in
+    flight aside: one awaiting approval, one being applied, a staged one, or
+    one in its overlap.
+  - The key's records are out of force from the approved apply's mark, before
+    the entry is published. `mark_pending_retirements` now takes the change's
+    purpose, and skips `refuse_late_abort` for a compromise revocation (#3275
+    review N3/L4). Test:
+    `a_compromise_revocation_is_never_refused_by_the_late_abort_guard`, run
+    within the margin before the switch and past the switch.
+- **Rotations it supersedes** are recorded `aborted` (§6.4), in the batch
+  that activates the revocation (`end_schedules`, which now ends each row
+  once per batch).
+  - Revoking a staged successor gives the predecessor back if the successor
+    was never usable.
+  - Revoking a predecessor before its switch takes its staged successor out
+    of the document in the same change (`retireKey`), so the successor never
+    activates.
+  - Revoking a successor past the switch leaves the predecessor `retiring`,
+    as an abort does.
+- **Emergency replacement** (§9.3).
+  - A key is minted when the caller asks (`replacement`), or when no other
+    key of the role is in use. The keys of the revoked key's rotation are
+    never counted, so a timing change between preview and apply cannot leave
+    the role empty.
+  - The replacement is minted at a fresh path (`mint_pending`), never the
+    revoked key's, with the asked or the revoked key's algorithm. It is
+    published `active` at once.
+- **`update`** (§9.4).
+  - `scope: key` records the exposed routine keys revoked. Those are the
+    head's update keys in force, which the document does not list, so the
+    plan's `revokeKey` has no verification method and `plan_removals` finds
+    their records by material. The authority moves to the committed routine
+    successor and a fresh one is committed. The document is unchanged.
+  - With no sound committed successor (no record, or one out of force) the
+    request is `noSoundSuccessor`.
+  - `scope: boundary` below level 3 is `assuranceLevelMismatch`, naming
+    deactivation and a successor identity.
+  - A level-3 identity is refused for every request, as rotation refuses it
+    (no role-key KEK, and no recovery path yet).
+- **Authorization** (*Authorization*, §6.5): `update` needs the super-admin
+  role. The other roles need context `admin`, attestation included:
+  revocation is deliberately easier to reach than addition. A bound step-up
+  is always required (`KeyChange::Revoke`), and a quorum never is.
+- **Own identity.** Refused with `taskFailed`, alerted and audited
+  `reason=ownIdentity`, as `keys/rotate` and `keys/retire` refuse it. The
+  VTA signs as itself with keys loaded at boot and does not follow a change
+  to them. The refusal tells the operator to take the VTA out of service and
+  provision a successor. Step 10d (forcing the live session to follow an
+  own-identity key swap) is what would lift this.
+- **Sessions.** The handler kicks the collector. A collected session's
+  fingerprint is keyed on the keys in force, so it is stale at the
+  revocation, and the rebuilt one never loads the revoked key
+  (`vti_key_123_a_collection_session_drops_the_revoked_key`). Every door
+  refuses the key (`every_door_refuses`).
+- **Not reported: `followUp`** (*Conformance* item 7, VTI-KEY-133). As for
+  `vta/dids/upgrade` (8c-iii), the signing record cannot count what a
+  revoked attestation key signed. The preview warns
+  `attestationReissuanceRequired`, and the step-up words name the
+  obligation. *To record in Appendix F alongside 8c-iii's.*
+- **Audit.** Every outcome is audited `did.keys.revoke`, with the role, the
+  key or scope, `compromisedSince`, whether a key was replaced, and the
+  aborted rotation. Every applied revocation and every refusal is alerted
+  `security_alert`.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

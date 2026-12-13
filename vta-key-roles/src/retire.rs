@@ -117,7 +117,7 @@ pub struct PublishedRoleKey {
 
 /// `vm` (absolute, or `#fragment` relative to the document's `id`) resolved
 /// against `document`.
-fn absolute(document: &Value, vm: &str) -> Option<String> {
+pub(crate) fn absolute(document: &Value, vm: &str) -> Option<String> {
     let did = document.get("id").and_then(Value::as_str)?;
     Some(if vm.starts_with('#') {
         format!("{did}{vm}")

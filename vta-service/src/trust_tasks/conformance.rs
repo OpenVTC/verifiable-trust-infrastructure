@@ -7933,6 +7933,126 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/revoke/1.1 and 1.2: a key revoked (step 10c) ─
+    //
+    // The applied responses — an operational key revoked with an emergency
+    // replacement, aborting the rotation it was on (1.2), and the update
+    // authority moved past an exposed routine key (1.1) — in the shapes
+    // `operations::did_webvh::key_roles_revoke` builds them; the
+    // `trust_tasks::dids_keys_revoke` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |never: bool| {
+            json!({
+                "exportable": false,
+                "neverExportable": never,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+            })
+        };
+        let request = json!({
+            "did": DID,
+            "role": "operational",
+            "verificationMethod": format!("{DID}#z6MkOld"),
+            "compromisedSince": "2026-11-19T00:00:00Z",
+            "previewId": "pv_5566778899aabbccddee",
+            "reason": "Service host intrusion detected",
+        });
+        let mut active = custody(false);
+        active["keyId"] = json!(format!("{DID}#z6MkNew"));
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "revoked",
+                "publicKeyMultibase": "z6MkOld",
+                "verificationMethod": format!("{DID}#z6MkOld"),
+                "compromisedSince": "2026-11-19T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["assertionMethod"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": active,
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "operational",
+                "kind": "planned",
+                "state": "aborted",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "4-QmEntry",
+                "endedAt": "2026-12-16T12:00:00Z",
+                "cacheHorizonAt": "2026-12-14T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": false,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkStaged")],
+                "initiatedBy": "did:key:z6MkAdmin",
+            },
+        });
+        let update_request = json!({
+            "did": DID,
+            "role": "update",
+            "scope": "key",
+            "compromisedSince": "2026-11-19T00:00:00Z",
+        });
+        let update_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "revoked",
+                "publicKeyMultibase": "z6MkExposed",
+                "compromisedSince": "2026-11-19T00:00:00Z",
+                "relationships": [],
+                "updateKeyClass": "routine",
+                "custody": custody(true),
+            }, {
+                "role": "update",
+                "keyType": "ed25519",
+                "state": "committed",
+                "commitment": "QmNextHash",
+                "updateKeyClass": "routine",
+                "custody": custody(true),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_1::Payload,
+                specs::vta::dids::keys::revoke::v1_1::Response,
+                update_request,
+                update_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_2::Payload,
+                specs::vta::dids::keys::revoke::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── vta/dids/upgrade/1.1 and 1.2: a raise from level 1 (step 8c-iii) ─
     //
     // The preview and the applied response, in the shapes
