@@ -2,6 +2,84 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.80.0...pnm-cli-v0.81.0) — 2026-12-13
+
+
+### Fixed
+
+- **pnm**: Bind the bootstrap connect successor key to its claim and verify the hand-over ([#3264](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3264))
+
+* fix(pnm): bind the bootstrap connect successor key to its claim and verify the hand-over
+
+  `pnm bootstrap connect` -> `hand_over_claim` reused whatever long-term key
+  sat in the OS keyring under `vta:<slug>` for the same VTA DID, on every run
+  and not only on a resume, and treated "can authenticate as it" as proof
+  that the hand-off happened. Both are the #3248 class:
+
+  - A key found in place (an earlier enrolment, a revoked admin of a VTA
+    restored under the same DID) was offered as the hand-off successor. A
+    revoked one could be re-enrolled; that is now also refused server-side.
+  - If that key still had a live entry, the rollover failed with a conflict
+    but authenticating as the key succeeded, so connect reported success,
+    destroyed the claim key and left the expiring bootstrap entry not handed
+    over.
+
+  Now (VTI-CLT-033 - VTI-CLT-036):
+  - The successor is staged under `bootstrap-handover:<claim DID>`, bound to
+    the claim. A fresh acknowledgement always mints a new key; only a resumed
+    run (410 after an attested ack) reuses the staged key, or an older pnm's
+    slug session for this VTA.
+  - The hand-over is confirmed by authenticating as the new key and reading
+    its entry back: it must be an admin entry `createdBy` the claim DID.
+    Otherwise the claim key is kept and the operator told to resume.
+  - Only then is the key installed as the slug's session and the staging
+    entry removed.
+
+- **pnm-cli**: Take a context admin grant up only with a key minted for it ([#3249](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3249))
+
+`pnm bootstrap open --out <file>` taking up a no-key context admin grant
+  wrote <file> before contacting the VTA so an interrupted take-up could
+  resume with the same key, but a later run reused the key in any existing
+  <file> for the same VTA without checking it had been minted for this
+  grant. With a credential left from an earlier provisioning still an
+  admin, the rollover was refused as a conflict, yet signing in as that key
+  succeeded, so the take-up reported success, deleted the request seed and
+  left the provisional entry. With a credential whose key had been revoked
+  by --revoke-previous, the rollover re-enrolled the revoked key.
+
+  The take-up now:
+
+  - stages the long-term key in pnm's bootstrap secret store, beside the
+    request seed and bound to the bundle id
+    (<bundle_id>.successor.key, 0600), before the commit (VTI-CLT-033), and
+    resumes only with that key (VTI-CLT-035). A key found in --out is never
+    used.
+  - refuses an --out that already exists before anything is sent or
+    minted, unless it holds exactly the staged key (this take-up wrote it
+    and was stopped before cleaning up) or --force is given. --force only
+    permits replacing the file, once the take-up has succeeded; the key is
+    still the staged or a freshly minted one.
+  - confirms whatever the commit answered: signs in as the long-term key
+    and, as it, checks that it is an admin of the grant's context and that
+    the request key's provisional entry is gone (VTI-CLT-031), and reports
+    success only then.
+  - writes --out only after that (create-new unless --force), then removes
+    the staged key and the request seed (VTI-CLT-034). Every failure keeps
+    both; a rollover that went through but whose credential could not be
+    written says so and names the new admin, and the retry writes it.
+
+  Breaking for vta-cli-common: take_up_context_admin_grant takes a force
+  flag and removes the request seed itself, and VerifiedContextAdminGrant
+  gains pending_successor_did. write_new_credential_file is added.
+
+  The VTA already refuses a rollover to a subject that holds an entry
+  (TargetExists, a conflict). Refusing one to a revoked subject would need
+  the node to remember removed subjects, which the specification does not
+  provide for (revocation is removal of the entry); that is left as a
+  specification follow-up rather than new wire behaviour.
+
+
+
 ## [0.80.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.79.0...pnm-cli-v0.80.0) — 2026-12-12
 
 

@@ -2,6 +2,117 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.84.0...vti-common-v0.85.0) — 2026-12-13
+
+
+### Added
+
+- **acl**: Keep a revocation record and refuse to re-enrol a revoked subject ([#3263](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3263))
+
+Revoking an ACL entry used to delete the row and nothing else, so the same
+  DID could be enrolled again by any path that writes an entry. That is how
+  #3248 happened: `pnm bootstrap open --out` reused a revoked key as the
+  hand-off successor and `exercise_handoff` re-enrolled it.
+
+  Revocation now writes a durable record (VTI-ACL-083 - VTI-ACL-089, spec
+  trustoverip/dtgwg-vti-spec#186) under `acl-revoked:<DID>` in the ACL
+  keyspace, in the same batch that removes the entry:
+
+  - Scope: the contexts the revoked entry reached (act scope joined with
+    approve scope; `all` when either is unrestricted, or when a non-admin
+    entry names no context). Overlap is segment-aware in both directions. A
+    second revocation widens the record.
+  - Refusal: create, move (rotation, hand-off successor) and a widening update
+    whose reach overlaps the record are refused with `AppError::SubjectRevoked`
+    (403, REST `error: subjectRevoked`), audited as `refused`. A subject with a
+    live entry is still a conflict. An unreadable record refuses (fail closed).
+  - Only revocation writes a record: rollover, rotation, expiry, context
+    deletion and an undo of one's own write do not.
+  - Lift: offline `vta acl lift-revocation <did> --reason ...`, sealed like
+    the other writes, audited before it commits, and writing no entry.
+    `vta acl revoked` lists records. The offline delete writes the record too
+    and its undo restores both.
+  - Wire: the pinned acl/grant 0.3, acl/update 0.3 and acl/swap-key 0.1 answer
+    `permissionDenied` with `details.reason: "subjectRevoked"`. The SDK reads
+    that, the REST body, and a future `<slug>:subjectRevoked` code as
+    `VtaError::SubjectRevoked`, with a suggested fix.
+
+  Behaviour change for operators: after `acl delete` / `acl/revoke`, granting
+  the same DID again in the same scope is refused until the record is lifted.
+  `AppError` and `VtaError` are `#[non_exhaustive]`, so the new variants are
+  additive.
+
+  Blocked on the Trust Tasks release of trustoverip/dtgwg-trust-tasks-tf#1554:
+  pinning acl/grant 0.4, acl/update 0.4, acl/swap-key 0.2 (declared
+  `subjectRevoked` codes) and acl/lift-revocation 0.1 (the online lift).
+
+- **dids**: Serve vta/dids/{get,resolve}/0.2 for 4,096-character DIDs ([#3255](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3255))
+
+* fix(sdk): resolve post-quantum did:keys through the workspace resolver
+
+  No ML-DSA did:key resolved through any resolver the workspace builds, for
+  two reasons:
+
+  - the cache SDK's default `max_did_size_in_bytes` is 1,000, and an ML-DSA
+    did:key is 1,804 (ML-DSA-44), 2,678 (-65) or 3,552 (-87) characters, so it
+    was refused before parsing;
+  - affinidi-did-common 0.6.2's did:key document builder refused the ML-DSA
+    codecs ("Unsupported key codec"); 0.6.3 builds the single-key document
+    (no keyAgreement).
+
+
+
+### Fixed
+
+- **common**: Admit 4,096-character DIDs (post-quantum did:key) ([#3266](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3266))
+
+* fix(common): admit 4,096-character DIDs (post-quantum did:key)
+
+- **vti-common**: Collect a missed live push on the mediator's resync signal ([#3245](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3245))
+
+When the mediator cannot queue a live push to a connected socket it keeps
+  the message in the inbox and sends the socket an unthreaded Message Pickup
+  3.0 `status` reporting how many messages wait (mediator 0.52 onward,
+  `deliver_live` -> `resync`). The messaging SDK hands it to the application,
+  and the VTA's router, the VTC's dispatcher and the host-session services
+  (witness, voting) all dropped it, so the message waited for the inbox
+  watch.
+
+  The inbox watch could not collect it either. It asked for redelivery by
+  sending live-delivery-change `true`, and the mediator redelivers the
+  stored inbox only when live delivery turns on: a `true` on a socket already
+  live is ignored ("a client repeating it must not be able to re-dump its
+  inbox each time"). So the VTI-50 catch-up asked for nothing, logged the
+  backlog as frames this node cannot unpack, and a missed push waited for
+  the next socket reconnect.
+
+  - `redeliver_inbox` turns live delivery off and then on, on the one
+    socket, which is what makes the mediator push the stored inbox again.
+    Used by the periodic catch-up and by the resync path.
+  - `InboxWatch::note_mediator_status` takes an inbound pickup status and,
+    when `is_resync_signal` holds, asks `run_inbox_watch` to redeliver now.
+    The signal is a hint only: it must be unthreaded (a threaded status
+    answers a request of ours, the live-delivery change included), its
+    transport-authenticated sender must be the profile's own configured
+    mediator, `message_count` must be above zero and `recipient_did`, if
+    present, must be this node's DID. Nothing else in it is used.
+  - Requests coalesce (a flag and a wake-up, not a queue) and redeliveries on
+    the signal are at least `RESYNC_MIN_INTERVAL` (5 s) apart, matching the
+    mediator's own floor, so a burst of signals costs one redelivery and a
+    congested socket cannot make the two chase each other.
+  - Wired into the VTA (`messaging::service::handle_didcomm`), the VTC
+    (`messaging::dispatch`) and `host_session`.
+
+  Measured in the harness (`vta-test-support/tests/inbox_resync.rs`): a frame
+  stored without its live push is collected about 6 ms after the resync
+  signal. With the signal still dropped but redelivery fixed, the periodic
+  check took 30 s; with the old redelivery it was not collected in 150 s.
+
+  Follow-up for the messaging SDK: act on the unsolicited status in the
+  websocket transport itself, so every SDK user collects a missed push.
+
+
+
 ## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.83.0...vti-common-v0.84.0) — 2026-12-12
 
 

@@ -2,6 +2,120 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.12.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.11.0...vti-specs-core-v0.12.0) — 2026-12-13
+
+
+### Added
+
+- **webvh**: Self-register with did-management/account/register/0.2 ([#3262](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3262))
+
+* feat(webvh): self-register with did-management/account/register/0.2
+
+  Pins did-management/account/register/0.2 (trust-tasks-tf #1552, under
+  #1541): 0.1 with the request document cap raised from 64 KiB to 96 KiB and
+  a HostingVoucher's DIDs and verificationMethod bounded at 4,096 / 8,192
+  characters, so a log whose keys are ML-DSA, and the VTA's ML-DSA-signed
+  request, fit.
+
+  The VTA now asks 0.2 first. A host that answers `unsupportedType` ran
+  nothing, so the same payload is asked once at 0.1 (narrower bounds, so
+  anything 0.1 cannot carry is refused locally as any schema refusal is). 0.1's
+  answer is read as 0.2's, whose schema it fits. `WebvhHostClient::call_via`
+  is split so the reply can be inspected before a refusal is mapped.
+
+  The stub host serves both versions, refuses 0.2 `unsupportedType` for one
+  invite to stand in for a host that predates it, and now signs its refusals
+  as it signs its answers, so the client reads them as the host's own
+  (before, the wrong-invite 403 came from the unsigned-refusal guard rather
+  than from `admissionRefused`).
+
+- **git-ns**: Serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters ([#3260](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3260))
+
+* feat(git-ns)!: serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters
+
+- **auth**: Serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552) ([#3259](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3259))
+
+* feat(auth)!: serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552)
+
+  Pins auth/_shared 0.4 and auth/step-up/approver/_shared 0.2 with the task
+  versions that raise subject, identity-DID, principal, sessionKey and audience
+  bounds from 2,048 to 4,096 characters, so an ML-DSA-87 did:key (about 3,550
+  characters) fits: signing-key enroll 0.3, authorize 0.2, list 0.2;
+  authenticate 0.4; oob prove 0.5, redeem 0.4; revoke-session 0.3; step-up
+  approver attest, enroll, list, redeem/start, redeem/finish, revoke 0.2 and
+  invite 0.3.
+
+  Each new version is served wherever its predecessor is, and the predecessor
+  stays served under its own bounds (targeted #[allow(deprecated)]):
+
+  - VTA: authenticate 0.3 and 0.4 on the pre-session door, each payload read
+    by its own generated type (AuthenticateRequest); revoke-session 0.2 and 0.3
+    on the spine; TASK_* constants, retry_safety, ALL_URIS, REST_ROUTED_URIS,
+    the rate-limit bucket and the conformance table.
+  - VTC: authenticate 0.3/0.4 (spine and REST sniff), revoke-session 0.2/0.3,
+    signing-key enroll/list at both versions (authorize 0.1 or 0.2 accepted in
+    an enrolment), and every step-up approver task at both versions. An earlier
+    version's request is read under its own schema; its answer is checked
+    against its own response schema and refused taskFailed when it cannot carry
+    it. Invite 0.3 requires an https:// URL of at most 2,048 characters.
+  - SDK: sign_authenticate_doc emits 0.4 (sign_authenticate_doc_v0_3 added);
+    auth_light redeems at 0.4 and, on a first 401 or unsupported answer (what a
+    VTA before 0.4 gives), once more at 0.3; revoke_sessions sends 0.3 with a
+    0.2 fallback. vta-mobile-core builds 0.4 / 0.3 and adds the _v0_3 / _v0_2
+    builders.
+
+  oob prove 0.5 and redeem 0.4 are pinned only: their predecessors are not
+  served here yet.
+
+- **persona**: Serve the persona versions that admit a post-quantum DID (trust-tasks-tf #1552) ([#3256](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3256))
+
+Pin and serve the persona task versions trust-tasks-tf #1552 published. Each
+  extends its predecessor with DID members of up to 4,096 characters rather than
+  2,048, so an ML-DSA-65 or -87 did:key fits: binding/get 1.1, binding/set 1.1,
+  local/binding/set 1.1, profile/compose 1.2, disclosure/preview 1.1,
+  disclosure/history 1.1 and contact/put 1.3.
+
+  The VTA serves each beside its predecessor, on the same handler and class. A
+  request asked at the predecessor is parsed with the predecessor's generated
+  type first, so it still refuses a DID over 2,048 characters. The handler then
+  works on the newer type, and authorizes under the URI the caller asked for.
+  The schemas differ only in the request's DID maxLength; the responses are
+  unchanged, so an older version is never answered with what its schema cannot
+  carry. The predecessors stay pinned and served, with targeted
+  allow(deprecated) where their generated modules are named.
+
+  vta-sdk asks each new version first, and its predecessor of a VTA that does
+  not serve it (dispatch_newest_or). pnm/cnm compose through profile/compose
+  1.2. Breaking: VtaClient::persona_profile_compose takes and returns
+  profile/compose 1.2's generated Payload and Response.
+
+  TASK_* constants and ALL_URIS, retry_safety, the Reach table, dispatch rows,
+  conformance rows and error_code_census cover the new versions.
+
+- **signing**: Keys/sign-document 0.5 admits ML-DSA-65 and ML-DSA-87 did:key signers ([#3247](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3247))
+
+Pins and serves https://trusttasks.org/spec/keys/sign-document/0.5
+  (trustoverip/dtgwg-trust-tasks-tf#1539). 0.5 extends 0.4 with one change:
+  $defs/Did.maxLength (signerDid) goes from 2,048 to 4,096 characters, so an
+  ML-DSA-65 or ML-DSA-87 key's own did:key (at most 3,552 characters) may be
+  the signer. 0.4 is now superseded; 0.1 - 0.4 stay pinned and served.
+
+  - vti-specs-core pins 0.5 (trust-tasks update; the 0.1 - 0.4 bundles now
+    name 0.5 as their superseder).
+  - The signerDid bound is per version: operations::keys::SIGNER_DID_MAX_CHARS
+    is 4,096 (0.5) and SIGNER_DID_MAX_CHARS_THROUGH_0_4 is 2,048. A request at
+    0.1 - 0.4 whose signer DID exceeds that version's bound is still refused
+    failedPrecondition before anything is signed.
+  - vta_sdk::protocols::key_management::sign_document re-exports 0.5's
+    generated Payload and Response; VtaClient::sign_document asks 0.5, then
+    0.4, 0.3, 0.2 of a VTA that predates each.
+  - TASK_KEYS_SIGN_DOCUMENT_0_5 is in ALL_URIS, classified ReadOnly in
+    retry_safety, dispatched by the same handler (its own row), named under
+    owner namespaces and keys/_shared/0.3, with a conformance row whose
+    signer is an ML-DSA-65 did:key.
+
+
+
 ## [0.11.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.10.1...vti-specs-core-v0.11.0) — 2026-12-12
 
 
