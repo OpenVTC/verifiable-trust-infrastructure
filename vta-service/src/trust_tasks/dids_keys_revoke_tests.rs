@@ -1293,3 +1293,108 @@ async fn revoke_1_1_cannot_name_mldsa87() {
     let b = dry(&h, &sa, payload).await;
     assert_eq!(b["payload"]["outcome"], "preview", "1.2 revokes it: {b}");
 }
+
+/// #3279 third review, S1 (*Conformance* item 1): the break-glass offline
+/// lift checks every plan holding a mark, not only the first. A mark whose
+/// first claim (P1) is an orphan, joined by a live revocation (P2), is
+/// refused; once P2 is gone too, the whole orphaned mark is lifted — and
+/// only while it is as read.
+#[tokio::test]
+async fn the_offline_lift_refuses_while_any_plan_holding_the_mark_exists() {
+    use crate::operations::dids::role_keys::{
+        OfflineLiftRefusal, lift_orphaned_mark, mark_pending_retirements, orphaned_mark,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let p1 = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk.clone())]).await;
+    mark_pending_retirements(&h.state.keys_ks, p1.plan(), &log_did, false)
+        .await
+        .unwrap();
+    let p2 = claimed_removal_as(&h, REVOKE, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, p2.plan(), &log_did, true)
+        .await
+        .unwrap();
+    let gone = |id: String| {
+        let ks = h.state.dids_plans_ks.clone();
+        async move { ks.remove(format!("plan:{id}")).await.unwrap() }
+    };
+    gone(p1.plan().preview_id.clone()).await;
+    let plans = h.plans();
+    let r = orphaned_mark(&h.state.keys_ks, &plans, &added)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, Err(OfflineLiftRefusal::PlanExists(id)) if *id == p2.plan().preview_id),
+        "{r:?}"
+    );
+    assert!(!in_force(&h, &added).await);
+    gone(p2.plan().preview_id.clone()).await;
+    let orphan = orphaned_mark(&h.state.keys_ks, &plans, &added)
+        .await
+        .unwrap()
+        .expect("every claim is an orphan");
+    assert_eq!(orphan.mark.as_ref().unwrap().owners().len(), 2);
+    assert!(
+        lift_orphaned_mark(&h.state.keys_ks, &added, &orphan)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !lift_orphaned_mark(&h.state.keys_ks, &added, &orphan)
+            .await
+            .unwrap(),
+        "compare-and-set: the row changed"
+    );
+}
+
+/// #3279 third review, L1 (*Conformance* item 1): an upgrade's
+/// `previousKeys: revoke` that stops between its marks and holding its entry
+/// keeps its keys out of force, as `vta/dids/keys/revoke` does: `settle`
+/// keys on the change (`revokeKey`), not the task.
+#[tokio::test]
+async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
+    use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let claimed = claimed_removal(&h, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, true)
+        .await
+        .unwrap();
+    let preview_id = claimed.plan().preview_id.clone();
+    drop(claimed);
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let r =
+        crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            r,
+            Some(crate::operations::did_webvh::key_role_reconcile::Reconciled::Released)
+        ),
+        "{r:?}"
+    );
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == &added),
+        "the mark is kept"
+    );
+    assert!(!in_force(&h, &added).await);
+}

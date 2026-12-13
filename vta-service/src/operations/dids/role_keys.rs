@@ -312,6 +312,69 @@ pub async fn resolve_mark(
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
 }
 
+/// Why [`orphaned_mark`] will not let a mark be lifted offline.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OfflineLiftRefusal {
+    /// No pending retirement holds the key.
+    Absent,
+    /// A plan that holds the key still exists, and settles its own claim.
+    PlanExists(String),
+}
+
+/// A pending retirement every claim of which is an orphan, as read: what
+/// [`lift_orphaned_mark`] lifts, compare-and-set.
+#[derive(Debug)]
+pub struct OrphanedMark {
+    raw: Vec<u8>,
+    /// The mark, `None` if this build cannot read it.
+    pub mark: Option<RetirementMark>,
+}
+
+/// The pending retirement of `key_id`, if no plan that holds it still exists
+/// (the break-glass `vta key-roles marks lift`). Every owner is checked, not
+/// only the first: a key a live plan also holds — a revocation for compromise
+/// in flight, or kept by `settle` — stays out of force (#3279 third review,
+/// S1). A mark this build cannot read names no plan, and may be lifted.
+pub async fn orphaned_mark(
+    keys_ks: &KeyspaceHandle,
+    plans: &PlanStore<'_>,
+    key_id: &str,
+) -> Result<Result<OrphanedMark, OfflineLiftRefusal>, AppError> {
+    let Some(raw) = keys_ks.get_raw(retire_pending_key(key_id)).await? else {
+        return Ok(Err(OfflineLiftRefusal::Absent));
+    };
+    let mark = serde_json::from_slice::<RetirementMark>(&raw).ok();
+    if let Some(m) = &mark {
+        for owner in m.owners() {
+            if plans.get(&owner.preview_id).await?.is_some()
+                || plans.get_quarantined(&owner.preview_id).await?.is_some()
+            {
+                return Ok(Err(OfflineLiftRefusal::PlanExists(owner.preview_id)));
+            }
+        }
+    }
+    Ok(Ok(OrphanedMark {
+        raw: raw.to_vec(),
+        mark,
+    }))
+}
+
+/// Lift `orphan` — every claim on it an orphan — only while the row is as
+/// [`orphaned_mark`] read it: a claim a plan added meanwhile is never lifted
+/// with it. `false` when it changed, and nothing is written.
+pub async fn lift_orphaned_mark(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    orphan: &OrphanedMark,
+) -> Result<bool, AppError> {
+    let key = retire_pending_key(key_id);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), orphan.raw.clone());
+    batch.remove(key);
+    Ok(keys_ks.apply_batch(batch).await?.is_applied())
+}
+
 /// Lift the pending retirement of `key_id`, whatever it names.
 pub async fn lift_pending_retirement(
     keys_ks: &KeyspaceHandle,
@@ -352,7 +415,7 @@ pub async fn mark_pending_retirements(
     // minted. An upgrade's `previousKeys: revoke` names level-1 methods that
     // may have come from anywhere, and is still refused by a foreign record
     // (#3279 re-review, R3).
-    let compromised = if compromise && is_compromise_plan(plan) {
+    let compromised = if compromise && takes_foreign_records(plan) {
         scope
             .take_compromised(keys_ks, did, &plan_revoked_keys(plan))
             .await?
@@ -903,7 +966,7 @@ async fn activation_batch(
     // A revocation for compromise revokes every active record of the revoked
     // material in this batch, whoever holds it (#3279 review, M1): marked out
     // of force before the entry was held, revoked with it.
-    let compromised = if is_compromise_plan(&plan) {
+    let compromised = if takes_foreign_records(&plan) {
         scope
             .take_compromised(keys_ks, did, &plan_revoked_keys(&plan))
             .await?
@@ -1531,15 +1594,31 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether `plan` is a `vta/dids/keys/revoke` plan: a revocation for
-/// compromise of a key-role identity's key, which this VTA minted. Not
-/// `vta/dids/upgrade`'s `previousKeys: revoke`, whose level-1 methods may have
-/// come from anywhere: it keeps the routine refusal of a foreign record and
-/// the routine lifting of its marks (#3279 re-review, R3).
+/// Whether `plan` is a revocation for compromise: its change revokes a key
+/// (`revokeKey`) — `vta/dids/keys/revoke`, or `vta/dids/upgrade`'s
+/// `previousKeys: revoke`. Its marks are kept when it stops before its entry
+/// is held, and a routine preview never supersedes it: from its approval the
+/// key is used for nothing (*Conformance* item 1; #3279 third review, L1).
+/// The plan is the VTA's own, bound by its digest.
 pub(crate) fn is_compromise_plan(plan: &Plan) -> bool {
-    vta_key_roles::plan::bare(&plan.type_uri)
-        .rsplit_once('/')
-        .is_some_and(|(task, _)| task.ends_with("/vta/dids/keys/revoke"))
+    plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["op"] == "revokeKey")
+}
+
+/// Whether `plan` is a `vta/dids/keys/revoke` plan, whose revocation takes
+/// every record of the revoked material, whoever holds it
+/// ([`RemovalScope::take_compromised`]). Only it: it revokes a key-role
+/// identity's key, which this VTA minted, where `vta/dids/upgrade`'s
+/// `previousKeys: revoke` names level-1 methods that may have come from
+/// anywhere, and keeps the routine refusal of a foreign record (#3279
+/// re-review, R3).
+pub(crate) fn takes_foreign_records(plan: &Plan) -> bool {
+    let task = vta_key_roles::plan::bare(&plan.type_uri);
+    task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
 }
 
 /// The `publicKeyMultibase` of each `revokeKey` of `plan`.

@@ -677,7 +677,9 @@ async fn settle(
         // identity's. A crash between the two leaves the plan claimed, and
         // the next pass lifts them again.
         //
-        // Not for a revocation for compromise (#3279 review, L1): it was
+        // Not for a revocation for compromise — `vta/dids/keys/revoke` or an
+        // upgrade's `previousKeys: revoke`, keyed on the change, not the task
+        // (#3279 review, L1; third review, L1): it was
         // authorized, and from then the key is used for nothing
         // (*Conformance* item 1). Its marks are kept and alerted; resending
         // the request finishes it, and if the plan lapses instead the marks

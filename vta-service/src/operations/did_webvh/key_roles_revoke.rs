@@ -1343,12 +1343,9 @@ async fn apply(
             // this caller's never supersedes it (`RevocationPending`); a dry
             // run never asked for one does not block them (#3279 re-review,
             // R6).
-            let plans = PlanStore::new(deps.plans_ks);
-            let mut obs = plans.observation(&plan.preview_id).await?;
-            if obs.step_up_held_at.is_none() {
-                obs.step_up_held_at = Some(Utc::now().timestamp());
-                plans.observe(&plan.preview_id, &obs).await?;
-            }
+            PlanStore::new(deps.plans_ks)
+                .mark_step_up_held(&plan.preview_id, Utc::now().timestamp())
+                .await?;
             return Ok(KeyRoleRevoke::AwaitingStepUp(plan));
         }
         Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),

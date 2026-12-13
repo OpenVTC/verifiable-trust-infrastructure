@@ -796,6 +796,38 @@ impl<'a> PlanStore<'a> {
         Ok(self.ks.get(obs_key(preview_id)).await?.unwrap_or_default())
     }
 
+    /// Record, once, when `preview_id`'s bound step-up was first asked for
+    /// ([`Observation::step_up_held_at`]), compare-and-set against the
+    /// observation as read, so a concurrent writer's fields are never lost.
+    pub async fn mark_step_up_held(&self, preview_id: &str, now: i64) -> Result<(), AppError> {
+        for _ in 0..3 {
+            let key = obs_key(preview_id);
+            let raw = self.ks.get_raw(key.clone()).await?;
+            let mut obs: Observation = match &raw {
+                Some(r) => serde_json::from_slice(r).map_err(AppError::from)?,
+                None => Observation::default(),
+            };
+            if obs.step_up_held_at.is_some() {
+                return Ok(());
+            }
+            obs.step_up_held_at = Some(now);
+            let mut batch = Batch::new();
+            match raw {
+                Some(r) => batch.require_unchanged(key.clone(), r.to_vec()),
+                None => batch.require_absent(key.clone()),
+            };
+            batch.insert(key, &obs)?;
+            if self.ks.apply_batch(batch).await?.is_applied() {
+                return Ok(());
+            }
+        }
+        Err(AppError::Conflict(
+            "the plan's observation changed while its step-up was recorded; send the request \
+             again"
+                .into(),
+        ))
+    }
+
     /// Record `obs` for `preview_id`.
     pub async fn observe(&self, preview_id: &str, obs: &Observation) -> Result<(), AppError> {
         self.ks.insert(obs_key(preview_id), obs).await

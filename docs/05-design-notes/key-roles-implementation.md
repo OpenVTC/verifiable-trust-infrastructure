@@ -1819,7 +1819,10 @@ records `autoRetire` (absent in the request reads as true) and its
     (#3279 re-review, R7). Each plan holding a key out of force has its own
     claim on the mark (`RetirementMark::also`), written compare-and-set; a
     plan's activation, release or orphan resolution gives up only its own
-    claim, and the key is back in force only when no plan holds it.
+    claim, and the key is back in force only when no plan holds it. The
+    break-glass `vta key-roles marks lift` lists every claim, refuses while
+    any claim's plan exists, and lifts the orphaned mark compare-and-set
+    against the row as read (#3279 third review, S1).
   - The key's records are out of force from the approved apply's mark, before
     the entry is published. `mark_pending_retirements` now takes the change's
     purpose, and skips `refuse_late_abort` for a compromise revocation (#3275
@@ -1900,7 +1903,9 @@ records `autoRetire` (absent in the request reads as true) and its
   `internalError` (#3281 review, L2).
 - **A crash between the mark and the held entry** (#3279 review, L1). The
   reconciler's `settle` hands back a plan that holds no entry and lifts its
-  marks — except a revocation for compromise's: it was authorized, and from
+  marks — except a revocation for compromise's (any change that revokes a
+  key, `vta/dids/upgrade`'s `previousKeys: revoke` included; #3279 third
+  review, L1): it was authorized, and from
   then the key is used for nothing (*Conformance* item 1). Its marks are
   kept and alerted; resending the request finishes it — or, once the plan
   has lapsed, previewing the revocation again — and a lapsed plan's marks
