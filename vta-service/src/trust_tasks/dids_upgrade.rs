@@ -61,6 +61,22 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
     })
 }
 
+/// What the step-up asks a human to approve, in words (CONVENTIONS §6.2),
+/// fitted to `approve-request`'s 500 characters (#3278 review, M1).
+pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
+    let did = doc.payload["did"].as_str().unwrap_or("the identity");
+    super::dids_step_up::fit_reason(base, |f| {
+        format!(
+            "Raise {} to key assurance level 2: new keys for every role, the single key settled \
+             as asked, and the update authority moved to a level-2 key, from the version \
+             published {}. A level is never lowered",
+            f.id(did),
+            f.base()
+                .map_or("next".to_string(), |b| format!("after {b}"))
+        )
+    })
+}
+
 /// `vta/dids/upgrade/1.1` and `1.2`.
 pub(super) async fn handle_upgrade(
     state: &AppState,
@@ -96,13 +112,7 @@ pub(super) async fn handle_upgrade(
             Err(r) => r,
         },
         Ok(KeyRoleUpgrade::AwaitingStepUp(plan)) => {
-            let did = doc.payload["did"].as_str().unwrap_or("the identity");
-            let reason = format!(
-                "Raise {did} to key assurance level 2: new keys for every role, the single key \
-                 settled as asked, and the update authority moved to a level-2 key, from the \
-                 version published after {}. A level is never lowered",
-                plan.base_version_id.as_deref().unwrap_or("?")
-            );
+            let reason = step_up_reason(&doc, plan.base_version_id.as_deref().unwrap_or("?"));
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
         Ok(KeyRoleUpgrade::Applied(response)) => {

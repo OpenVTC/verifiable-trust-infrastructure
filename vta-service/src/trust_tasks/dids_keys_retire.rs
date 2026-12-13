@@ -65,7 +65,7 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 /// identity, the role and the operation, and what it does to the key — never
 /// used again, but, at level 2, derived from the seed and so not destroyed
 /// (see `key_roles_retire`): an approver is told no more than is done.
-fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: &str) -> String {
+pub(super) fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: &str) -> String {
     let change = plan.preview["changes"]
         .as_array()
         .and_then(|c| c.iter().find(|c| c["op"] == "retireKey"));
@@ -73,22 +73,29 @@ fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: &str) -> St
     let vm = change
         .and_then(|c| c["verificationMethod"].as_str())
         .unwrap_or("the key");
-    match role {
-        "attestation" => format!(
-            "Retire the attestation key {vm} of {did}: it leaves the identity after {base} and \
-             this VTA never signs with it again; every credential and status list it signed \
-             stays valid. It is derived from this VTA's seed, so it is retired, not destroyed"
-        ),
-        "messaging" => format!(
-            "Retire the messaging key {vm} of {did}: it leaves the identity after {base} and \
-             this VTA never decrypts with it again, so a message encrypted to it afterwards is \
-             not read. It is derived from this VTA's seed, so it is retired, not destroyed"
-        ),
-        role => format!(
-            "Retire the {role} key {vm} of {did}: it leaves the identity after {base} and is \
-             never used again; the identity's update key moves to its committed successor"
-        ),
-    }
+    // Fitted to `approve-request`'s 500 characters (#3278 review, M1).
+    super::dids_step_up::fit_reason(base, |f| {
+        let (vm, did) = (f.id(vm), f.id(did));
+        let after = f
+            .base()
+            .map_or("next".to_string(), |b| format!("after {b}"));
+        match role {
+            "attestation" => format!(
+                "Retire the attestation key {vm} of {did}: it leaves the identity {after} and \
+                 this VTA never signs with it again; every credential and status list it signed \
+                 stays valid. It is derived from this VTA's seed, so it is retired, not destroyed"
+            ),
+            "messaging" => format!(
+                "Retire the messaging key {vm} of {did}: it leaves the identity {after} and \
+                 this VTA never decrypts with it again, so a message encrypted to it afterwards \
+                 is not read. It is derived from this VTA's seed, so it is retired, not destroyed"
+            ),
+            role => format!(
+                "Retire the {role} key {vm} of {did}: it leaves the identity {after} and is \
+                 never used again; the identity's update key moves to its committed successor"
+            ),
+        }
+    })
 }
 
 /// `vta/dids/keys/retire/1.1` and `1.2`.

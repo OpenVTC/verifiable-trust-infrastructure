@@ -239,10 +239,79 @@ pub fn request_for(s: &KeySchedule) -> Value {
 /// that changes every pass (an error's text; #3275 re-review, L-c).
 struct Judged {
     outcome: AutoRetired,
-    class: &'static str,
+    class: ReportClass,
 }
 
-fn refused(class: &'static str, code: &str, reason: impl Into<String>) -> Judged {
+/// The stable class an outcome is reported under (#3275 re-review, L-c),
+/// never its words. An operation's error is classed by its variant, so a
+/// transient store error never silences a later conflict refusal or a fault
+/// (#3278 review, S1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportClass {
+    /// Retired.
+    Applied,
+    /// Waits for the next pass.
+    Deferred,
+    /// The schedule records no initiator.
+    NoInitiator,
+    /// The initiator holds no ACL entry.
+    NoAclEntry,
+    /// The identity is no longer held.
+    IdentityGone,
+    /// The initiator's authority no longer reaches the identity or role.
+    OutOfReach,
+    /// The policy asks for an approval a scheduled retirement cannot give.
+    PolicyApproval,
+    /// The policy denies it.
+    PolicyDenied,
+    /// The policy could not be evaluated (fail closed).
+    PolicyUnavailable,
+    /// A family code of `vta/dids/keys/retire`.
+    Family,
+    /// The VTA's own identity.
+    OwnIdentity,
+    /// A conflict refusal (`AppError::Conflict`): a foreign record, a shared
+    /// secret, another change.
+    Conflict,
+    /// A fault of this VTA's own (`AppError::Internal` and the like): a
+    /// due-row mismatch, a preview that named no plan.
+    Fault,
+    /// The store, or anything else an operation failed with.
+    Store,
+}
+
+impl ReportClass {
+    /// The class of an operation's error, by its variant.
+    pub(crate) fn of(e: &AppError) -> Self {
+        match e {
+            AppError::Conflict(_) => Self::Conflict,
+            AppError::Internal(_) => Self::Fault,
+            _ => Self::Store,
+        }
+    }
+
+    /// Its name in the dedup key.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Deferred => "deferred",
+            Self::NoInitiator => "noInitiator",
+            Self::NoAclEntry => "noAclEntry",
+            Self::IdentityGone => "identityGone",
+            Self::OutOfReach => "outOfReach",
+            Self::PolicyApproval => "policyApproval",
+            Self::PolicyDenied => "policyDenied",
+            Self::PolicyUnavailable => "policyUnavailable",
+            Self::Family => "family",
+            Self::OwnIdentity => "ownIdentity",
+            Self::Conflict => "conflict",
+            Self::Fault => "fault",
+            Self::Store => "store",
+        }
+    }
+}
+
+fn refused(class: ReportClass, code: &str, reason: impl Into<String>) -> Judged {
     Judged {
         outcome: AutoRetired::Refused {
             code: code.to_string(),
@@ -252,7 +321,7 @@ fn refused(class: &'static str, code: &str, reason: impl Into<String>) -> Judged
     }
 }
 
-fn withheld(class: &'static str, code: &str, reason: impl Into<String>) -> Judged {
+fn withheld(class: ReportClass, code: &str, reason: impl Into<String>) -> Judged {
     Judged {
         outcome: AutoRetired::Withheld {
             code: code.to_string(),
@@ -265,7 +334,7 @@ fn withheld(class: &'static str, code: &str, reason: impl Into<String>) -> Judge
 fn deferred(why: impl Into<String>) -> Judged {
     Judged {
         outcome: AutoRetired::Deferred(why.into()),
-        class: "deferred",
+        class: ReportClass::Deferred,
     }
 }
 
@@ -291,12 +360,12 @@ async fn policy(state: &AppState, auth: &AuthClaims, raw: &Value) -> Option<Judg
     match decide_scheduled(state, auth, type_uri, raw).await {
         Ok(()) => None,
         Err(ScheduledRefusal::Denied(why)) => Some(refused(
-            "policyDenied",
+            ReportClass::PolicyDenied,
             "permissionDenied",
             format!("the VTA's policy denies the retirement on the initiator's authority: {why}"),
         )),
         Err(ScheduledRefusal::NeedsApproval(what)) => Some(withheld(
-            "policyApproval",
+            ReportClass::PolicyApproval,
             "permissionDenied",
             format!(
                 "the VTA's policy answers `{what}` for the retirement, which a retirement the \
@@ -305,7 +374,7 @@ async fn policy(state: &AppState, auth: &AuthClaims, raw: &Value) -> Option<Judg
             ),
         )),
         Err(ScheduledRefusal::Unavailable) => Some(refused(
-            "policyUnavailable",
+            ReportClass::PolicyUnavailable,
             "permissionDenied",
             "the VTA's policy could not be evaluated for the retirement (fail closed)",
         )),
@@ -387,7 +456,7 @@ async fn attempt(
 ) -> Judged {
     let Some(initiator) = s.initiated_by.as_deref() else {
         return withheld(
-            "noInitiator",
+            ReportClass::NoInitiator,
             "permissionDenied",
             "the rotation's schedule records no initiator (written by an earlier build), so the \
              VTA has no authority to retire the predecessor on; retire it by request \
@@ -396,7 +465,7 @@ async fn attempt(
     };
     let Some(auth) = initiator_claims(deps, initiator).await else {
         return withheld(
-            "noAclEntry",
+            ReportClass::NoAclEntry,
             "permissionDenied",
             format!(
                 "the rotation's initiator {initiator} no longer holds an ACL entry here; the VTA \
@@ -409,12 +478,12 @@ async fn attempt(
         Ok(Some(h)) => h.version_id,
         Ok(None) => {
             return withheld(
-                "identityGone",
+                ReportClass::IdentityGone,
                 "vta/dids:notFound",
                 format!("{} is no longer held here", s.did),
             );
         }
-        Err(e) => return refused("internal", "taskFailed", e.to_string()),
+        Err(e) => return refused(ReportClass::of(&e), "taskFailed", e.to_string()),
     };
     let mut raw = request_for(s);
     if let Some(r) = policy(state, &auth, &raw).await {
@@ -423,7 +492,13 @@ async fn attempt(
     let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2;
     let digest = match request_digest(type_uri, &raw) {
         Ok(d) => d,
-        Err(e) => return refused("internal", "taskFailed", format!("request digest: {e}")),
+        Err(e) => {
+            return refused(
+                ReportClass::Fault,
+                "taskFailed",
+                format!("request digest: {e}"),
+            );
+        }
     };
 
     let plans = PlanStore::new(deps.plans_ks);
@@ -432,7 +507,7 @@ async fn attempt(
         Ok(f) => f,
         Err(e) => {
             return refused(
-                "internal",
+                ReportClass::of(&e),
                 "taskFailed",
                 format!("read the plans of {}: {e}", s.did),
             );
@@ -454,7 +529,7 @@ async fn attempt(
                         Some(id) => id.to_string(),
                         None => {
                             return refused(
-                                "internal",
+                                ReportClass::Fault,
                                 "taskFailed",
                                 "the preview names no previewId",
                             );
@@ -463,7 +538,7 @@ async fn attempt(
                 }
                 Ok(_) => {
                     return refused(
-                        "internal",
+                        ReportClass::Fault,
                         "taskFailed",
                         "the scheduled preview was not a preview",
                     );
@@ -480,7 +555,7 @@ async fn attempt(
         Ok(f) => f,
         Err(e) => {
             return refused(
-                "internal",
+                ReportClass::of(&e),
                 "taskFailed",
                 format!("read the plans of {}: {e}", s.did),
             );
@@ -500,7 +575,7 @@ async fn attempt(
     // The initiator's authority and the rules, read again for the apply.
     let Some(auth) = initiator_claims(deps, initiator).await else {
         return withheld(
-            "noAclEntry",
+            ReportClass::NoAclEntry,
             "permissionDenied",
             format!("the rotation's initiator {initiator} no longer holds an ACL entry here"),
         );
@@ -518,10 +593,10 @@ async fn attempt(
                     .unwrap_or_default()
                     .to_string(),
             },
-            class: "applied",
+            class: ReportClass::Applied,
         },
         Ok(_) => refused(
-            "internal",
+            ReportClass::Fault,
             "taskFailed",
             "the scheduled retirement was held; it asks for no step-up",
         ),
@@ -536,23 +611,27 @@ fn classify(e: KeyRoleRetireError) -> Judged {
         // The initiator's live authority does not reach the identity or the
         // role's cell: narrowed, or never held but under a consent grant's
         // delegated authority (module docs).
-        KeyRoleRetireError::Denied(reason) => withheld("outOfReach", "permissionDenied", reason),
+        KeyRoleRetireError::Denied(reason) => {
+            withheld(ReportClass::OutOfReach, "permissionDenied", reason)
+        }
         // The identity is held (its head was read before the handler ran),
         // so `notFound` here is §7's answer to an identity outside the
         // initiator's reach: their authority again, not a fault.
         KeyRoleRetireError::Refused { code, message, .. } if code == "vta/dids:notFound" => {
-            withheld("outOfReach", code, message)
+            withheld(ReportClass::OutOfReach, code, message)
         }
         // A family code names its refusal; the words may carry key ids.
-        KeyRoleRetireError::Refused { code, message, .. } => refused("family", code, message),
+        KeyRoleRetireError::Refused { code, message, .. } => {
+            refused(ReportClass::Family, code, message)
+        }
         KeyRoleRetireError::OwnIdentity => refused(
-            "ownIdentity",
+            ReportClass::OwnIdentity,
             "taskFailed",
             key_roles_retire::OWN_IDENTITY_REFUSAL,
         ),
-        KeyRoleRetireError::App(e) => refused("internal", "taskFailed", e.to_string()),
+        KeyRoleRetireError::App(e) => refused(ReportClass::of(&e), "taskFailed", e.to_string()),
         #[allow(unreachable_patterns)]
-        _ => refused("internal", "taskFailed", "refused"),
+        _ => refused(ReportClass::Fault, "taskFailed", "refused"),
     }
 }
 
@@ -633,8 +712,9 @@ pub(crate) async fn report(
     deps: &AppendDeps<'_>,
     s: &KeySchedule,
     outcome: &AutoRetired,
-    class: &str,
+    class: ReportClass,
 ) {
+    let class = class.as_str();
     let actor = s.initiated_by.as_deref().unwrap_or("unknown");
     let now = chrono::Utc::now().timestamp();
     let key = s.key_id.as_str();

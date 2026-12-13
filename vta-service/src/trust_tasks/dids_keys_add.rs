@@ -71,6 +71,24 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
     })
 }
 
+/// What the step-up asks a human to approve, in words (CONVENTIONS §6.2),
+/// fitted to `approve-request`'s 500 characters (#3278 review, M1).
+pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
+    let did = doc.payload["did"].as_str().unwrap_or("the identity");
+    let role = doc.payload["role"].as_str().unwrap_or("a");
+    let key_type = doc.payload["keyType"].as_str().unwrap_or("new");
+    super::dids_step_up::fit_reason(base, |f| {
+        format!(
+            "Add a {key_type} key to the {role} role of {}: it will speak for the identity from \
+             the version published {}, and the identity's update key moves to the key \
+             committed there, committing a fresh one",
+            f.id(did),
+            f.base()
+                .map_or("next".to_string(), |b| format!("after {b}"))
+        )
+    })
+}
+
 /// `vta/dids/keys/add/1.1`, `1.2` and `1.3`.
 pub(super) async fn handle_keys_add(
     state: &AppState,
@@ -105,15 +123,7 @@ pub(super) async fn handle_keys_add(
             Err(r) => r,
         },
         Ok(KeyRoleAdd::AwaitingStepUp(plan)) => {
-            let did = doc.payload["did"].as_str().unwrap_or("the identity");
-            let role = doc.payload["role"].as_str().unwrap_or("a");
-            let key_type = doc.payload["keyType"].as_str().unwrap_or("new");
-            let reason = format!(
-                "Add a {key_type} key to the {role} role of {did}: it will speak for the \
-                 identity from the version published after {}, and the identity's update key \
-                 moves to the key committed there, committing a fresh one",
-                plan.base_version_id.as_deref().unwrap_or("?")
-            );
+            let reason = step_up_reason(&doc, plan.base_version_id.as_deref().unwrap_or("?"));
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
         Ok(KeyRoleAdd::Applied(response)) => match conform(&doc, response) {
