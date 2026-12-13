@@ -245,22 +245,99 @@ pub async fn mark_pending_retirements(
     did: &str,
 ) -> Result<(), AppError> {
     let scope = plan_removal_scope(keys_ks, plan, did).await?;
-    if !scope.foreign.is_empty() {
-        return Err(refuse_foreign(did, &scope.foreign));
+    if let Some(refusal) = scope.refusal(did) {
+        return Err(refusal);
     }
     if scope.retire.is_empty() {
         return Ok(());
     }
+    let marked_at = Utc::now().timestamp();
+    refuse_late_abort(keys_ks, plan, did, marked_at).await?;
     let mark = RetirementMark {
         preview_id: plan.preview_id.clone(),
         did: did.to_string(),
-        marked_at: Some(Utc::now().timestamp()),
+        marked_at: Some(marked_at),
     };
     let mut batch = Batch::new();
     for (_, _, record) in &scope.retire {
         batch.insert(retire_pending_key(&record.key_id), &mark)?;
     }
     keys_ks.apply_batch(batch).await?;
+    Ok(())
+}
+
+/// How long before a rotation's switch an abort must be marked
+/// ([`refuse_late_abort`]): the successor must go out of force while it is
+/// still `staged`, so the predecessor is given back however late the entry is
+/// published ([`end_schedules`], which needs the mark [`MARK_SLACK_SECS`]
+/// before the switch). `vta/dids/keys/retire` applies the same margin when it
+/// judges the request (`key_roles_retire::ABORT_BEFORE_SWITCH_SECS`).
+pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
+
+/// Refuse to mark the retirement of a rotation's successor that is about to
+/// switch in, or has switched in, while the role would be left with no key in
+/// use — re-checked here, just before the mark is written at `marked_at`,
+/// since the request judged it before its apply waited on the identity's
+/// lock, signed and read what it needed (#3272 review).
+///
+/// - Before the switch, at least [`ABORT_BEFORE_SWITCH_SECS`] must remain:
+///   nearer, the mark could land within [`MARK_SLACK_SECS`] of the switch
+///   (or past it) and the abort would keep the predecessor out of use.
+/// - At or past the switch, the predecessor is `retiring` and stays so
+///   (VTI-KEY-122), so another key of the role must still be in use
+///   (`vta/dids:wouldEmptyRole`, which the request checks too): one bound to
+///   the identity's role, in force, and not taken out by this plan.
+///
+/// A plan that takes out no successor is not affected. Nothing is written.
+async fn refuse_late_abort(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    marked_at: i64,
+) -> Result<(), AppError> {
+    let removed: std::collections::HashSet<String> =
+        plan_removals(plan).into_iter().map(|(id, _)| id).collect();
+    for key_id in &removed {
+        let Some(s) = schedule(keys_ks, key_id).await? else {
+            continue;
+        };
+        if s.did != did || s.side != ScheduleSide::Successor {
+            continue;
+        }
+        if marked_at < s.switch_at {
+            if s.switch_at - marked_at < ABORT_BEFORE_SWITCH_SECS {
+                return Err(AppError::Conflict(format!(
+                    "the rotation {} switches to {key_id} in {} seconds, too soon to abort it \
+                     before the switch; nothing was published. Send the request again after the \
+                     switch, when the role must keep another key in use",
+                    s.rotation_id,
+                    s.switch_at - marked_at
+                )));
+            }
+            continue;
+        }
+        let mut in_use = false;
+        for (bound, _) in bindings_for(keys_ks, did).await? {
+            if removed.contains(&bound.key_id) || bound.role != s.role {
+                continue;
+            }
+            if key_custody::key_out_of_force(keys_ks, &bound.key_id)
+                .await
+                .is_none()
+            {
+                in_use = true;
+                break;
+            }
+        }
+        if !in_use {
+            return Err(AppError::Conflict(format!(
+                "the rotation {} has switched to {key_id}, so its predecessor is retiring and \
+                 never used again (VTI-KEY-122); retiring {key_id} now would leave {did}'s `{}` \
+                 role with no key in use. Nothing was published",
+                s.rotation_id, s.role
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -586,7 +663,7 @@ async fn activation_batch(
     // it. A foreign holder was refused before the entry was published; one
     // met now (it appeared since) is alerted and left: the change is durable.
     let scope = plan_removal_scope(keys_ks, &plan, did).await?;
-    for record in &scope.foreign {
+    for record in scope.foreign.iter().chain(&scope.shared_secret) {
         alert_foreign(record, did, "met after the change was published");
     }
     let mut retired_ids = std::collections::HashSet::new();
@@ -670,6 +747,9 @@ async fn schedule_switch(
         switch_at,
         overlap_until: switch.effective_overlap_until(switch_at),
         auto_retire: switch.auto_retire,
+        // The authority the VTA retires the predecessor on at `overlapUntil`
+        // (CONVENTIONS §7, §12; `key_roles_auto_retire`).
+        initiated_by: Some(plan.caller.clone()),
     };
     let successor_row = schedule_key(successor_id);
     batch.require_absent(successor_row.clone());
@@ -855,8 +935,30 @@ pub struct RemovalScope {
     pub retire: Vec<(Vec<u8>, Vec<u8>, KeyRecord)>,
     /// Active records of that material the identity does not hold: another
     /// context's, an imported one, the VTA's own, another identity's. A
-    /// change with any is refused before it is published.
+    /// change with any is refused before it is published, alerted.
     pub foreign: Vec<KeyRecord>,
+    /// Another role key of this same identity at the derivation path of a key
+    /// the change takes out — the same secret, which the change leaves in the
+    /// document. Refused before it is published, like `foreign`, but it
+    /// reaches no key the identity does not hold, so it is not alerted
+    /// (#3272 review).
+    pub shared_secret: Vec<KeyRecord>,
+}
+
+impl RemovalScope {
+    /// The refusal of a change this scope cannot be applied under, if any:
+    /// [`refuse_foreign`] (alerted) for a foreign record, otherwise
+    /// [`refuse_shared_secret`] for another role key of the identity holding
+    /// the secret of a key the change takes out.
+    pub fn refusal(&self, did: &str) -> Option<AppError> {
+        if !self.foreign.is_empty() {
+            Some(refuse_foreign(did, &self.foreign))
+        } else if !self.shared_secret.is_empty() {
+            Some(refuse_shared_secret(did, &self.shared_secret))
+        } else {
+            None
+        }
+    }
 }
 
 /// The key material a `publicKeyMultibase` names: its decoded bytes (the
@@ -1036,9 +1138,10 @@ pub async fn removal_scope(
                 // key the change takes out, which the change does not take
                 // out itself: retiring it would leave a document naming a key
                 // the VTA refuses, and leaving it would leave the secret
-                // usable (VTI-KEY-125). Refused with the rest; the VTA never
-                // derives two role keys at one path (#3271 review).
-                Some(_) => scope.foreign.push(record),
+                // usable (VTI-KEY-125). Refused, on its own: the VTA never
+                // derives two role keys at one path (#3271 review), and it is
+                // the identity's own key, not another's (#3272 review).
+                Some(_) => scope.shared_secret.push(record),
                 None => scope.retire.push((raw_key, value, record)),
             }
         } else if named {
@@ -1098,6 +1201,28 @@ pub fn refuse_foreign(did: &str, foreign: &[KeyRecord]) -> AppError {
          leaving it would leave the key usable, so the change is refused and nothing is \
          published. Remove the method naming that key from {did}'s document, or revoke the \
          other record, and preview again",
+    ))
+}
+
+/// The refusal of a change taking out a key whose secret another role key of
+/// the same identity holds ([`RemovalScope::shared_secret`]): the VTA never
+/// derives two role keys at one path, so this is an inconsistency of the
+/// identity's own records, not a reach into another's — refused, logged, not
+/// alerted. Names the records: they are the identity's own.
+pub fn refuse_shared_secret(did: &str, shared: &[KeyRecord]) -> AppError {
+    let ids: Vec<&str> = shared.iter().map(|r| r.key_id.as_str()).collect();
+    tracing::warn!(
+        did,
+        records = ?ids,
+        "a change to an identity takes out a key whose secret another of its own role keys holds; refused"
+    );
+    AppError::Conflict(format!(
+        "{did}'s change takes out a key whose secret another of {did}'s own role keys also holds \
+         ({}), at the same derivation path. Retiring that key with the change would leave a \
+         document naming a key this VTA refuses, and leaving it would leave the secret usable \
+         (VTI-KEY-125), so the change is refused and nothing is published. Take both keys out \
+         in one change, or the other key first, and preview again",
+        ids.join(", ")
     ))
 }
 

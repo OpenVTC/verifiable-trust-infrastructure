@@ -90,7 +90,7 @@ use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::dids::plans::{PlanStore, PreviewError};
 use crate::operations::dids::role_keys::{
-    MintError, bindings_for, mint_pending, refuse_foreign, removal_scope, schedule,
+    MintError, bindings_for, mint_pending, removal_scope, schedule,
 };
 use crate::operations::dids::{self, DidStores};
 use crate::operations::key_custody::key_out_of_force;
@@ -211,6 +211,33 @@ pub(crate) const OWN_IDENTITY_REFUSAL: &str = "the VTA's own identity is not cha
      the VTA signs as itself with the first key of each role, loaded at boot, and does not yet \
      follow a change to its own keys (VTI-KEY-122, VTI-KEY-125)";
 
+/// Who asks for a retirement: a caller's request, or the VTA itself at a
+/// rotation's `overlapUntil`, on the initiator's authority
+/// ([`super::key_roles_auto_retire`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `vta/dids/keys/retire`, as a caller sent it.
+    ByRequest,
+    /// CONVENTIONS §10.2 phase 4: the predecessor of a rotation that asked
+    /// for `autoRetire`, retired by the VTA once its overlap has ended. The
+    /// rotation's own approval bound `autoRetire` (it is part of the previewed
+    /// request), so no second step-up is asked for; the initiator's authority
+    /// over the role is checked afresh, as for a request.
+    Scheduled,
+}
+
+impl Mode {
+    fn channel(self) -> &'static str {
+        match self {
+            Self::ByRequest => CHANNEL,
+            Self::Scheduled => SCHEDULED_CHANNEL,
+        }
+    }
+}
+
+/// The audit channel of a retirement the VTA made on schedule.
+pub(crate) const SCHEDULED_CHANNEL: &str = "scheduled";
+
 /// `vta/dids/keys/retire/1.1` or `1.2` for `auth`. `raw` has already been
 /// read against the task's schema.
 pub async fn retire_key_role_key(
@@ -221,21 +248,93 @@ pub async fn retire_key_role_key(
     raw: &Value,
 ) -> Result<KeyRoleRetire, KeyRoleRetireError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
+    let mut seen = Seen::of(raw);
+    let outcome = retire(
+        deps,
+        stores,
+        auth,
+        type_uri,
+        did,
+        raw,
+        Mode::ByRequest,
+        &mut seen,
+    )
+    .await;
+    if let Some((result, detail)) = audit_row(&outcome, &seen, raw) {
+        if matches!(outcome, Err(KeyRoleRetireError::OwnIdentity)) {
+            tracing::warn!(
+                security_alert = true,
+                actor = %auth.did,
+                did,
+                "a retirement of a key of the VTA's own identity was refused"
+            );
+        }
+        // A refused attestation change is the row an incident review reads
+        // first (CONVENTIONS §12).
+        if result == "denied" && seen.role == "attestation" {
+            tracing::warn!(
+                security_alert = true,
+                actor = %auth.did,
+                did,
+                detail = %detail,
+                "a retirement of an attestation key was refused"
+            );
+        }
+        vta_audit::record_with_detail_best_effort(
+            deps.audit,
+            DID_KEYS_RETIRE_ACTION,
+            &auth.did,
+            Some(did),
+            result,
+            Some(CHANNEL),
+            seen.context_id.as_deref(),
+            Some(&detail),
+        )
+        .await;
+    }
+    outcome
+}
+
+/// The retirement `raw` names (a `vta/dids/keys/retire/1.2` payload), made by
+/// the VTA on schedule for the rotation's initiator `auth`
+/// ([`Mode::Scheduled`]). Not audited here: the caller audits it as
+/// `did.keys.autoRetire` ([`audit_row`]).
+pub(crate) async fn retire_scheduled(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    raw: &Value,
+) -> (Result<KeyRoleRetire, KeyRoleRetireError>, Seen) {
+    let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
+    let mut seen = Seen::of(raw);
+    let outcome = retire(
+        deps,
+        stores,
+        auth,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2,
+        did,
+        raw,
+        Mode::Scheduled,
+        &mut seen,
+    )
+    .await;
+    (outcome, seen)
+}
+
+/// The audit row's result and detail for `outcome`; `None` for a dry run or
+/// a stored preview, which changes nothing (its plan is audited
+/// `did.keys.preview`).
+pub(crate) fn audit_row(
+    outcome: &Result<KeyRoleRetire, KeyRoleRetireError>,
+    seen: &Seen,
+    raw: &Value,
+) -> Option<(&'static str, String)> {
     let vm = raw
         .get("verificationMethod")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut seen = Seen {
-        role: raw
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        context_id: None,
-    };
-    let outcome = retire(deps, stores, auth, type_uri, did, raw, &mut seen).await;
     let role = &seen.role;
-    let (result, detail) = match &outcome {
+    Some(match outcome {
         Ok(KeyRoleRetire::Applied(r)) => (
             "success",
             format!(
@@ -260,7 +359,7 @@ pub async fn retire_key_role_key(
             format!("role={role} verificationMethod={vm} held for the plan-bound step-up"),
         ),
         // A dry run changes nothing; its plan is audited `did.keys.preview`.
-        Ok(_) => return outcome,
+        Ok(_) => return None,
         Err(KeyRoleRetireError::Refused { code, .. }) => (
             "denied",
             format!("role={role} verificationMethod={vm} code={code}"),
@@ -273,46 +372,15 @@ pub async fn retire_key_role_key(
             "denied",
             format!("role={role} verificationMethod={vm} code=malformedRequest"),
         ),
-        Err(KeyRoleRetireError::OwnIdentity) => {
-            tracing::warn!(
-                security_alert = true,
-                actor = %auth.did,
-                did,
-                "a retirement of a key of the VTA's own identity was refused"
-            );
-            (
-                "denied",
-                format!("role={role} verificationMethod={vm} code=taskFailed reason=ownIdentity"),
-            )
-        }
+        Err(KeyRoleRetireError::OwnIdentity) => (
+            "denied",
+            format!("role={role} verificationMethod={vm} code=taskFailed reason=ownIdentity"),
+        ),
         Err(KeyRoleRetireError::App(e)) => (
             "failure",
             format!("role={role} verificationMethod={vm} error={e}"),
         ),
-    };
-    // A refused attestation change is the row an incident review reads first
-    // (CONVENTIONS §12).
-    if result == "denied" && role == "attestation" {
-        tracing::warn!(
-            security_alert = true,
-            actor = %auth.did,
-            did,
-            detail = %detail,
-            "a retirement of an attestation key was refused"
-        );
-    }
-    vta_audit::record_with_detail_best_effort(
-        deps.audit,
-        DID_KEYS_RETIRE_ACTION,
-        &auth.did,
-        Some(did),
-        result,
-        Some(CHANNEL),
-        seen.context_id.as_deref(),
-        Some(&detail),
-    )
-    .await;
-    outcome
+    })
 }
 
 /// The request, read.
@@ -326,12 +394,24 @@ struct Request<'a> {
     dry_run: bool,
     preview_id: Option<&'a str>,
     expected_version_id: Option<&'a str>,
+    mode: Mode,
+}
+
+impl Request<'_> {
+    /// Whether this request's plan is held for a step-up bound to it: a
+    /// request's, at `role` and `level` (CONVENTIONS §6.5); never a scheduled
+    /// retirement's, whose rotation was approved with `autoRetire`.
+    fn step_up(&self, role: IdentityKeyRole, level: KeyAssuranceLevel) -> bool {
+        self.mode == Mode::ByRequest
+            && requires_bound_step_up(KeyChange::AddRotateRetire(role), level)
+    }
 }
 
 fn read_request<'a>(
     raw: &'a Value,
     type_uri: &'a str,
     did: &'a str,
+    mode: Mode,
 ) -> Result<Request<'a>, KeyRoleRetireError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let role = match raw.get("role") {
@@ -351,6 +431,7 @@ fn read_request<'a>(
         dry_run: raw.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         preview_id: s("previewId"),
         expected_version_id: s("expectedVersionId"),
+        mode,
     })
 }
 
@@ -369,8 +450,10 @@ struct Target {
 /// predecessor is given back however late the entry is then published
 /// (`role_keys::end_schedules`). Closer to the switch than this, the request
 /// is refused; once the switch has passed it is an abort after it, which needs
-/// another key of the role in use (`wouldEmptyRole`).
-pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
+/// another key of the role in use (`wouldEmptyRole`). Judged here, and again
+/// just before the pending retirement is marked
+/// (`role_keys::mark_pending_retirements`, #3272 review).
+pub use crate::operations::dids::role_keys::ABORT_BEFORE_SWITCH_SECS;
 
 /// Find the key the request names: published in a role of the identity, a
 /// role the task retires, and the stated one if a role is stated. Nothing
@@ -494,10 +577,23 @@ async fn target_of_plan(deps: &AppendDeps<'_>, plan: &Plan) -> Result<Target, Ke
 }
 
 /// What the audit row of a request names, learnt as it is read.
-#[derive(Default)]
-struct Seen {
-    role: String,
-    context_id: Option<String>,
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    pub(crate) role: String,
+    pub(crate) context_id: Option<String>,
+}
+
+impl Seen {
+    fn of(raw: &Value) -> Self {
+        Self {
+            role: raw
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            context_id: None,
+        }
+    }
 }
 
 /// Whether `auth` may retire a key of `role` of an identity in `context_id`
@@ -522,6 +618,7 @@ fn denied(role: IdentityKeyRole, did: &str, context_id: &str) -> KeyRoleRetireEr
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn retire(
     deps: &AppendDeps<'_>,
     stores: DidStores<'_>,
@@ -529,6 +626,7 @@ async fn retire(
     type_uri: &str,
     did: &str,
     raw: &Value,
+    mode: Mode,
     seen: &mut Seen,
 ) -> Result<KeyRoleRetire, KeyRoleRetireError> {
     // §7: held and reachable, or `notFound` — the two answered alike.
@@ -539,7 +637,7 @@ async fn retire(
         return Err(not_found(did));
     };
     seen.context_id = Some(context_id.clone());
-    let request = read_request(raw, type_uri, did)?;
+    let request = read_request(raw, type_uri, did, mode)?;
     // The caller's authority comes before anything about the key — where it
     // is, its rotation, its role's other keys — is read (#3271 review): over
     // the stated role, or, with none stated, over the least a retirement
@@ -665,7 +763,7 @@ async fn retire(
     )
     .await?;
     Ok(KeyRoleRetire::Previewed {
-        held: !request.dry_run && requires_bound_step_up(KeyChange::AddRotateRetire(role), level),
+        held: !request.dry_run && request.step_up(role, level),
         response,
     })
 }
@@ -762,8 +860,8 @@ async fn preview(
         &[],
     )
     .await?;
-    if !scope.foreign.is_empty() {
-        return Err(refuse_foreign(did, &scope.foreign).into());
+    if let Some(refusal) = scope.refusal(did) {
+        return Err(refusal.into());
     }
     let committed = committed_update_key(deps.keys_ks, head).await?;
     let minted = mint_pending(
@@ -881,7 +979,7 @@ async fn preview(
         &auth.did,
         Some(did),
         "success",
-        Some(CHANNEL),
+        Some(request.mode.channel()),
         Some(context_id),
         Some(&format!(
             "task={} previewId={preview_id} baseVersionId={} role={} retires={} \
@@ -920,7 +1018,7 @@ async fn apply(
         preview_id,
         request_digest: &digest,
         head_version_id: &head.version_id,
-        step_up: requires_bound_step_up(KeyChange::AddRotateRetire(role), level),
+        step_up: request.step_up(role, level),
         authority: key_role_append::EntryAuthority::RoleKey,
     };
     let change = |plan: &Plan| match plan.preview.get("document") {
@@ -931,14 +1029,16 @@ async fn apply(
             "the plan holds no document to publish".into(),
         )),
     };
-    let appended = match key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await
-    {
-        Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
-            return Ok(KeyRoleRetire::AwaitingStepUp(plan));
-        }
-        Ok(ApplyOutcome::Applied { appended, .. }) => appended,
-        Err(e) => return Err(apply_error(e, request.did)),
-    };
+    let appended =
+        match key_role_append::claim_and_append(deps, auth, args, change, request.mode.channel())
+            .await
+        {
+            Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
+                return Ok(KeyRoleRetire::AwaitingStepUp(plan));
+            }
+            Ok(ApplyOutcome::Applied { appended, .. }) => appended,
+            Err(e) => return Err(apply_error(e, request.did)),
+        };
     let version = &appended.entry.version_id;
     let protection = derived_protection(deps.config);
     let key = &target.key;

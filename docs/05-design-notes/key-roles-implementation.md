@@ -1357,15 +1357,13 @@ in `retry_safety`.
   stored preview `did.keys.preview`. No response, plan, schedule or audit row
   carries key material; a test derives the successor's private half and
   searches all four for it.
-- **Not yet (phase 4, VTI-KEY-125).** Retiring the predecessor at
-  `overlapUntil` (`autoRetire`, `did.keys.autoRetire`), and destroying a
-  retired attestation key, is a second log entry the VTA makes on the
-  initiator's authority. It lands with `keys/retire` (step 10), which ends an
-  overlap by request and builds the same entry. Until then a retiring
-  predecessor stays published, in its relationship, and is used for nothing
-  (from `overlapUntil` it is `retired` in the gate, VTI-KEY-125, though still
-  published); its schedule records `autoRetire` and `overlapUntil` for step 10 to act on. This
-  is an open gap against CONVENTIONS §10.2 phase 4, not a silent behaviour: the
+- **Phase 4 (VTI-KEY-125).** Retiring the predecessor at `overlapUntil` is
+  a second log entry: by request with `keys/retire` (10a), or, when the
+  rotation recorded `autoRetire`, by the VTA itself on the initiator's
+  authority (`did.keys.autoRetire`, 10b — see *Step 10b, as built*). Between
+  `overlapUntil` and that entry the predecessor stays published and is used
+  for nothing (`retired` in the gate). Destroying a retired attestation key is
+  not done at level 2 (a derived key; see 10a's *Not destroyed*). The
   response states the schedule, and `keys/list`'s custody projection reads
   the key `retiring` (with `retireAfter`) and its successor `staged` (with
   `activatesAt`) from the schedules; the public projection lists both as
@@ -1397,7 +1395,8 @@ in `retry_safety`.
 change purposes (routine, and compromise), and the step's other work hangs off
 one or the other. It is four PRs: **10a** `vta/dids/keys/retire` by request
 (this section); **10b** auto-retire at `overlapUntil` (`did.keys.autoRetire`),
-the same entry made by the VTA on the initiator's authority; **10c**
+the same entry made by the VTA on the initiator's authority (built: *Step
+10b, as built*); **10c**
 `vta/dids/keys/revoke` (`ChangePurpose::CompromiseRevocation` through
 `claim_and_append_for`, the emergency replacement, `scope: key` for `update`,
 `scope: boundary` refused `assuranceLevelMismatch` below level 3), which ends
@@ -1527,10 +1526,10 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
 - **API.** `RetirementMark` gains `marked_at` (serde `markedAt`, optional):
   a new field of a public struct in a published crate, so the change is
   marked breaking.
-- **Not yet:** auto-retire (10b) — until it lands a predecessor past
-  `overlapUntil` stays published and is `retired` in the gate only, and its
-  schedule row stays (it no longer holds the role); the history still records
-  no rotation (`includeHistory` answers `rotations: []`).
+- **Not yet:** the history still records no rotation (`includeHistory`
+  answers `rotations: []`). Auto-retire landed in 10b (below); a predecessor
+  of a rotation with `autoRetire: false` stays published past `overlapUntil`,
+  `retired` in the gate, until it is retired by request.
 - **Tests** (`trust_tasks::dids_keys_rotate::tests::retire`):
   `vti_key_125_a_retired_key_leaves_the_identity_and_is_used_for_nothing`
   (and `every_door_refuses`),
@@ -1549,6 +1548,109 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
   `an_ml_dsa_87_key_is_retired_by_1_2_and_refused_by_1_1`,
   `a_role_key_of_the_same_secret_refuses_the_retirement`; and the pure rules
   in `vta_key_roles::retire`'s tests.
+
+**Step 10b, as built (auto-retire at `overlapUntil`).**
+`operations::did_webvh::key_roles_auto_retire`. When a rotation's schedule
+records `autoRetire` (absent in the request reads as true) and its
+`overlapUntil` has passed (`KeySchedule::auto_retire_due`, pure, in
+`vta_key_roles::rotate`), the VTA makes the predecessor's retirement itself.
+
+- **One code path.** It is `keys/retire/1.2` of the predecessor, made through
+  the same operation (`key_roles_retire::retire_scheduled`, `Mode::Scheduled`):
+  the same preview and plan, the same judgement at preview and again at apply
+  (`decide` completes the rotation; `wouldEmptyRole`), the same append,
+  activation, record retirement and `end_schedules`. The request is fixed by
+  the schedule row (`request_for`: `did`, `verificationMethod`, `role`,
+  `rotationId`, a fixed `reason`), so its digest is the same every pass. What
+  differs: no bound step-up is asked for — the rotation's own approved preview
+  carried `autoRetire`, so the approver saw that the VTA would retire the
+  predecessor at `overlapUntil` (as a quorum's final apply needs none,
+  CONVENTIONS §6.4) — and it is audited `did.keys.autoRetire` on channel
+  `scheduled` rather than `did.keys.retire`.
+- **On whose authority** (CONVENTIONS §12: the actor of a scheduled action is
+  "the initiator whose authorization it acts under"; §7: the cells are never
+  granted to "a service acting under its own authority"). The schedule row now
+  records the initiator (`KeySchedule::initiated_by`, the rotation plan's
+  caller, written at activation). Each pass reads the initiator's ACL entry
+  live (`check_acl_entry`: present, not expired) and acts with exactly that
+  role and act scope, and the retirement then passes every check a request of
+  theirs would — the identity in their reach (`notFound` otherwise), the
+  role's cell (`attestation` a super-admin's). **Fail closed:** with no
+  initiator recorded (a row an earlier build wrote), or the initiator's entry
+  removed, narrowed below the cell or expired, nothing is retired. The
+  predecessor stays published and `retired` in the gate (used for nothing),
+  and the refusal is audited `did.keys.autoRetire` `denied` with
+  `security_alert`, then at most daily (in memory, so again after a restart)
+  while it stands. The way out is a request by someone holding the cell
+  (`keys/retire` completes the rotation) or the initiator's authority
+  restored, after which the next pass retires it.
+- **Where the trigger lives.** In the key-role reconciler's pass
+  (`key_role_reconcile::spawn`), after it settles the stalled plans: 30 s after
+  start — the catch-up for every overlap that ended while the VTA was down —
+  then every 60 s. Not a sweeper of its own: that would be a second loop over
+  the same plans, racing the reconciler, which is what finishes an
+  interrupted scheduled retirement. Not from a caller's request either
+  ("when the identity is next touched"): the use gate already refuses the key
+  from `overlapUntil` at every door whoever touches the identity, so only
+  publication lags, by at most a pass; and a log append made inside another
+  caller's request, on a third party's authority, would hold the identity
+  against the change that caller asked for.
+- **Never past another change.** A pass that finds any other plan of the
+  identity in flight, or outstanding (a preview awaiting its step-up), defers;
+  it never supersedes another caller's plan or moves the head under it. Its
+  own plan, left pending at the current head by a pass that stopped, is
+  applied; one computed against an older head is superseded by a fresh
+  preview (one outstanding plan per identity, role and caller).
+- **Resumable (R2.1).** The plan is the anchor. Dies before the plan is
+  stored: re-planned next pass. Pending: applied next pass, judged afresh.
+  Claimed or holding its signed entry: the predecessor is out of force already
+  (its pending retirement), the pass defers, and the reconciler settles the
+  plan once the lease has passed (publishes the same entry, commits,
+  activates). After activation the rows are gone and nothing is due, so a
+  second pass is a no-op.
+- **Never resurrects.** Only a predecessor in the `retired` state is taken
+  out; completion ends the successor's row only past the switch and only for
+  this rotation (a successor that is now the predecessor of a later rotation
+  keeps that row), and a retired record is never made active again.
+- **The VTA's own identity** is refused exactly as 10a refuses it.
+- **Also from #3272's review.** The abort margin
+  (`ABORT_BEFORE_SWITCH_SECS`, now `role_keys::ABORT_BEFORE_SWITCH_SECS`,
+  re-exported where it was) is checked again just before the pending
+  retirement is marked (`role_keys::mark_pending_retirements`,
+  `refuse_late_abort`): `marked_at` is read after the apply has waited on the
+  identity's lock and signed, so a stall could otherwise mark an abort late
+  and leave the role with no key in use. Before the switch the margin must
+  still remain; past it, another key of the role must still be in use. A
+  refusal there hands the plan back (a raise's is set aside) and puts back any
+  plans set aside for it; nothing is held or published. A same-identity
+  same-path record (another role key of the identity holding the secret of
+  the key taken out) is now its own refusal
+  (`RemovalScope::shared_secret`, `refuse_shared_secret`), naming the
+  identity's own keys and logged without `security_alert`; the foreign
+  refusal keeps its alert.
+- **API.** `KeySchedule` gains `initiated_by` (serde `initiatedBy`,
+  optional) and `RemovalScope` gains `shared_secret`: new fields of public
+  structs in published crates, so the change is marked breaking. Both
+  `KeySchedule` and `RetirementMark` are `deny_unknown_fields`: an older build
+  reading a row this one wrote refuses it (fails closed — a key whose schedule
+  cannot be read is used for nothing, and one unreadable row refuses every
+  rotation), so rolling back past this build, or past #3272 for
+  `RetirementMark::marked_at`, is unsupported.
+- **Tests** (`trust_tasks::dids_keys_rotate::tests::retire`):
+  `vti_key_125_auto_retire_retires_the_predecessor_at_overlap_until`,
+  `auto_retire_false_is_left_for_a_request`,
+  `auto_retire_fails_closed_without_the_initiators_authority` (no entry, a
+  context administrator for an attestation key, expired, then restored),
+  `a_schedule_without_an_initiator_is_not_auto_retired`,
+  `an_outstanding_change_defers_the_auto_retire`,
+  `a_pending_auto_retire_plan_is_applied_by_the_next_pass`,
+  `an_unconfirmed_auto_retire_is_finished_by_the_reconciler`,
+  `an_abort_previewed_early_and_applied_inside_the_margin_is_refused`,
+  `a_late_abort_is_refused_at_the_mark`, and
+  `a_role_key_of_the_same_secret_refuses_the_retirement` (its own message);
+  the pure rule in `vta_key_roles::rotate`'s tests
+  (`vti_key_125_auto_retire_is_due_for_the_predecessor_from_overlap_until`,
+  `a_schedule_without_an_initiator_still_reads`).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

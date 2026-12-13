@@ -16,7 +16,9 @@
 //! ## The reconciler (in the service, no caller)
 //!
 //! [`spawn`] runs [`reconcile_stalled`] shortly after start and every
-//! [`PASS_EVERY`]. It takes over each identity plan claimed longer ago than
+//! [`PASS_EVERY`] — and, after it, retires the predecessors whose rotation
+//! asked for `autoRetire` and whose overlap has ended
+//! (`super::key_roles_auto_retire`). It takes over each identity plan claimed longer ago than
 //! the apply lease ([`PlanStore::take_over`], a compare-and-set, under the
 //! identity's update lock, so a live apply is never overtaken) and settles it
 //! against the identity's local head and, for a hosted identity, the host's:
@@ -329,6 +331,26 @@ pub fn spawn(
             let deps = AppendDeps::from_app_state(&state, &config, resolver);
             if let Err(e) = reconcile_stalled(&deps, &system_clock).await {
                 warn!(error = %e, "the key-role change reconciler could not read the plans");
+            }
+            // Then the predecessors whose overlap has ended (CONVENTIONS
+            // §10.2 phase 4): after the stalled plans are settled, so one an
+            // earlier pass left half-applied is finished before another is
+            // planned (`key_roles_auto_retire`).
+            match super::key_roles_auto_retire::auto_retire_due(
+                &deps,
+                crate::operations::dids::DidStores::from_state(&state),
+            )
+            .await
+            {
+                Ok(done) => {
+                    if done.iter().any(|(_, r)| {
+                        matches!(r, super::key_roles_auto_retire::AutoRetired::Applied { .. })
+                    }) {
+                        // A collected session of the identity drops the key.
+                        state.collection.kick();
+                    }
+                }
+                Err(e) => warn!(error = %e, "the scheduled retirements could not be read"),
             }
         }
     })
