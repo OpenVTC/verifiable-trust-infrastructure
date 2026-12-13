@@ -213,11 +213,12 @@ export function repoPathError(value: string): string | null {
 // pct-encoded. A DID, not a DID URL: no path, query or `#fragment` — every
 // field this checks names a party (a subject, an owner, a recipient), and the
 // VTC checks it the same way (`vta_sdk::identifier::validate_did_core`). The
-// bound is `git-ns/_shared`'s `Did` `maxLength`, 2,048, which the VTC's schema
-// check holds every git-ns request to.
+// bound is the Trust Task convention's 4,096 (`git-ns/_shared/0.7`'s `Did`
+// `maxLength`), so a post-quantum `did:key` fits; the VTC's schema check still
+// holds a request at an older version to that version's bound.
 const IDCHAR = "(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})";
 const DID_RE = new RegExp(`^did:[a-z0-9]+:(?:${IDCHAR}*:)*${IDCHAR}+$`);
-const MAX_DID = 2048;
+const MAX_DID = 4096;
 
 export function didError(value: string): string | null {
   const v = value.trim();

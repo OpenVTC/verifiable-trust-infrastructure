@@ -577,7 +577,7 @@ describe("didError — DID Core syntax", () => {
       // checks it).
       "did:web:example.com#key-1",
       "did:webvh:QmBob:bob.dev#key-0",
-      `did:key:${"a".repeat(2048)}`,
+      `did:key:${"a".repeat(4096)}`,
     ]) {
       expect(didError(bad)).not.toBeNull();
     }

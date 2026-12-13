@@ -450,7 +450,8 @@ qrcode = { workspace = true }
 # they hold.
 vti-webauthn = { path = "../vti-webauthn", features = ["test-store"] }
 # An ML-DSA-87 `did:key` (3,552 characters at most) for the git-ns versions
-# whose DIDs admit 4,096 characters (trust-tasks-tf #1544).
+# whose DIDs admit 4,096 characters (trust-tasks-tf #1544), and for the
+# DID-length tests (`tests/it/admin_passkeys.rs`).
 vta-signing = { path = "../vta-signing" }
 trust-tasks-rs = { workspace = true }
 # Signs ES256K holder signatures in tests; the service only verifies them,
@@ -471,9 +472,6 @@ vtc-service = { path = ".", features = ["test-support", "transport-harness"] }
 # `tsp`: `tests/git_ns_vtc_client.rs` drives the git-ns calls over TSP too.
 vtc-client = { path = "../vtc-client", features = ["tsp"] }
 tempfile = { workspace = true }
-# Mints an ML-DSA-87 `did:key` for the DID-length tests (`tests/it/admin_passkeys.rs`).
-# Already in the build through `vta-sdk`.
-vta-signing = { path = "../vta-signing" }
 # The voting service itself (`publish = false`, so path-only and stripped from the published
 # package): `tests/it/election_tasks.rs` runs a real ballot box on the harness's mediator and
 # registers, reads and certifies through the community's production link to it.

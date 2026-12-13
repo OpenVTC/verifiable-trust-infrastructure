@@ -485,25 +485,10 @@ pub(crate) fn signing_key(keyring_key: &str) -> CliResult<(String, HolderKey)> {
 /// A DID argument, checked as DID-core has it before anything is signed:
 /// what the VTC would refuse, and what could not be pasted safely, is caught
 /// here with the reason.
-///
-/// The length is `git-ns/_shared`'s `Did` bound, 2,048 characters, which every
-/// pinned `git-ns/*` version states — tighter than the general 4,096
-/// [`validate_did_core`](vta_sdk::identifier::validate_did_core) admits, so the
-/// VTC's schema check would refuse what lies between.
 pub(crate) fn did_arg(label: &str, value: &str) -> CliResult<String> {
     vta_sdk::identifier::validate_did_core(label, value)?;
-    if value.len() > GIT_NS_DID_MAX_CHARS {
-        return Err(format!(
-            "{label} is {} characters; a git-ns DID is at most {GIT_NS_DID_MAX_CHARS}",
-            value.len()
-        )
-        .into());
-    }
     Ok(value.to_string())
 }
-
-/// `git-ns/_shared`'s `Did` `maxLength` (see [`did_arg`]).
-const GIT_NS_DID_MAX_CHARS: usize = 2_048;
 
 /// `s` as one shell word that sh, bash, zsh and fish all read back as `s`:
 /// unchanged when it holds nothing a shell interprets and does not start with
@@ -2317,12 +2302,13 @@ mod tests {
         assert!(did_arg("--subject", "did:webvh:QmScid:acme-vtc.example:bob").is_ok());
     }
 
-    /// A git-ns DID is held to its schema's 2,048, not the general 4,096.
+    /// A post-quantum DID fits: the git-ns versions `vtc-client` sends
+    /// (`git-ns/_shared/0.7`) admit 4,096 characters, the general rule.
     #[test]
-    fn a_did_argument_is_held_to_the_git_ns_bound() {
+    fn a_did_argument_admits_a_post_quantum_length() {
         let at = format!(
             "did:key:z{}",
-            "a".repeat(GIT_NS_DID_MAX_CHARS - "did:key:z".len())
+            "a".repeat(vta_sdk::identifier::MAX_DID_LEN - "did:key:z".len())
         );
         assert!(did_arg("--subject", &at).is_ok());
         assert!(did_arg("--subject", &format!("{at}a")).is_err());
