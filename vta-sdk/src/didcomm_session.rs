@@ -1150,6 +1150,15 @@ impl DIDCommSession {
         #[cfg(feature = "tsp")]
         self.tsp.demux.clear().await;
 
+        // Stop reading before the socket goes. The delivery layer's forwarder
+        // polls this profile's inbound stream; removing the profile under it
+        // makes the messaging SDK warn twice ("WebSocket channel not set",
+        // "inbound stream ending") on every orderly shutdown, which reads as a
+        // fault in the host's log (a registry's or mediator's boot-time
+        // `integration::startup`, for one). Removing the transport aborts the
+        // forwarder first. Idempotent, like the detach below.
+        self.service.remove_transport("default");
+
         // Stop *this* identity's socket and evict its keys. Idempotent, so
         // calling `shutdown()` on several clones is safe.
         self.identity.detach().await;
