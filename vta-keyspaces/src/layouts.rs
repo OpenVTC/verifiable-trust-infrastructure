@@ -255,6 +255,13 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"acl:",
             segments: &[Segment::hidden_rest()],
         },
+        // `acl-revoked:<DID>` — a revoked subject's revocation record
+        // (VTI-ACL-083).
+        Family {
+            name: "acl_revoked",
+            head: b"acl-revoked:",
+            segments: &[Segment::hidden_rest()],
+        },
         Family {
             name: "sealed",
             head: b"vta:sealed",

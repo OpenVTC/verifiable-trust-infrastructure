@@ -1,5 +1,5 @@
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::audit::{self, audit};
 use vta_sdk::protocols::acl_management::{
@@ -889,6 +889,43 @@ pub async fn exercise_handoff(
     Ok(to_result_body(&entry))
 }
 
+/// Audit a write a revocation record refused (VTI-ACL-086, VTI-AUD-003) and
+/// pass the result through. The refusal is the one the spec requires to be
+/// distinguishable from a refusal of the caller's authority, so it is logged
+/// as a security event: a revoked key being offered again is either a tool
+/// reusing a stale credential or someone holding a key that was taken away.
+async fn audit_revoked_refusal<T>(
+    audit: &vta_audit::SharedAuditSink,
+    action: &str,
+    actor: &str,
+    subject: &str,
+    channel: &str,
+    result: Result<T, AppError>,
+) -> Result<T, AppError> {
+    if let Err(AppError::SubjectRevoked(_)) = &result {
+        warn!(
+            security_alert = true,
+            channel,
+            actor,
+            subject,
+            action,
+            "refused: the subject was revoked within this scope (VTI-ACL-086)"
+        );
+        audit::record_with_detail_best_effort(
+            audit,
+            action,
+            actor,
+            Some(subject),
+            "refused",
+            Some(channel),
+            None,
+            Some("subject revoked within this scope (VTI-ACL-086)"),
+        )
+        .await;
+    }
+    result
+}
+
 /// Whether the caller carries `cap`: its ACL entry's effective set, or — with no
 /// entry — its role's.
 ///
@@ -1156,10 +1193,18 @@ pub async fn create_acl(
     // write let a create land after the caller was demoted or revoked, bounded
     // by authority it no longer held, and let two creates of one DID both pass
     // the absence check (VTI-B173).
-    match vti_common::acl::create_acl_entry_if_absent(
-        acl_ks,
-        &entry,
-        me_bytes.map(|b| (auth.did.as_str(), b)),
+    match audit_revoked_refusal(
+        audit,
+        "acl.create",
+        &auth.did,
+        did,
+        channel,
+        vti_common::acl::create_acl_entry_if_absent(
+            acl_ks,
+            &entry,
+            me_bytes.map(|b| (auth.did.as_str(), b)),
+        )
+        .await,
     )
     .await?
     {
@@ -1522,7 +1567,16 @@ async fn update_acl(
         let bound = me_bytes.map(|bytes| (auth.did.as_str(), bytes));
         #[cfg(test)]
         write_hook::run().await;
-        if vti_common::acl::replace_acl_entry_if_unchanged(acl_ks, expected, &entry, bound).await? {
+        if audit_revoked_refusal(
+            audit,
+            "acl.update",
+            &auth.did,
+            did,
+            channel,
+            vti_common::acl::replace_acl_entry_if_unchanged(acl_ks, expected, &entry, bound).await,
+        )
+        .await?
+        {
             break (entry, purposes_narrowed);
         }
         if !retry.another() {
@@ -1770,7 +1824,13 @@ pub async fn delete_acl(
         let bound = caller_bytes.map(|bytes| (auth.did.as_str(), bytes));
         #[cfg(test)]
         write_hook::run().await;
-        if vti_common::acl::delete_acl_entry_if_unchanged(acl_ks, did, expected, bound).await? {
+        // A revocation (VTI-ACL-083): the entry goes and the subject's
+        // revocation record is written or widened in the same batch, so the
+        // DID cannot be enrolled again in the scope it reached — by a grant, a
+        // rotation or a hand-off — until an administrator lifts the record.
+        if vti_common::acl::revoke_acl_entry_if_unchanged(acl_ks, did, expected, bound, &auth.did)
+            .await?
+        {
             break;
         }
         if !retry.another() {
@@ -1778,14 +1838,15 @@ pub async fn delete_acl(
         }
     }
 
-    info!(channel, caller = %auth.did, did = %did, "ACL entry deleted");
+    info!(channel, caller = %auth.did, did = %did, "ACL entry revoked; revocation record written");
     audit!(
         "acl.delete",
         actor = &auth.did,
         resource = did,
         outcome = "success"
     );
-    audit::record_best_effort(
+    // VTI-AUD-001: the record's writing is audited with the removal.
+    audit::record_with_detail_best_effort(
         audit,
         "acl.delete",
         &auth.did,
@@ -1793,6 +1854,7 @@ pub async fn delete_acl(
         "success",
         Some(channel),
         None,
+        Some("revoked; revocation record written (VTI-ACL-083)"),
     )
     .await;
     Ok(())
@@ -1931,7 +1993,15 @@ pub async fn swap_acl_to(
     // the new DID still has none. Two writes let a concurrent rotation, revoke
     // or update land between the read and the move — a revoked entry was
     // re-created under the new DID, or two rotations both moved it.
-    match vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await?
+    match audit_revoked_refusal(
+        audit,
+        "acl.swap",
+        &auth.did,
+        &new_did,
+        channel,
+        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, old_bytes, &entry).await,
+    )
+    .await?
     {
         crate::store::MoveOutcome::Moved => {}
         crate::store::MoveOutcome::SourceMissing => {
@@ -5472,5 +5542,211 @@ mod tests {
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
         assert!(get_acl_entry(&acl_ks, &subject).await.unwrap().is_none());
         assert!(get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().is_some());
+    }
+
+    // ── revocation records (VTI-ACL-083 – VTI-ACL-089, #3248) ──────────
+
+    const REVOKED_ADMIN: &str = "did:key:zRevokedContextAdmin";
+
+    /// The granter enrols `REVOKED_ADMIN` as an admin of `ctx-h`, then revokes
+    /// it — what `pnm bootstrap open --revoke-previous` does to the previous
+    /// context administrator. Returns the granter's claims.
+    async fn enrol_then_revoke(
+        acl_ks: &KeyspaceHandle,
+        audit: &vta_audit::SharedAuditSink,
+        keys_ks: &KeyspaceHandle,
+        contexts_ks: &KeyspaceHandle,
+    ) -> AuthClaims {
+        let granter = seeded(acl_ks, super_admin(GRANTER)).await;
+        create_acl(
+            acl_ks,
+            audit,
+            keys_ks,
+            contexts_ks,
+            &granter,
+            CreateAclParams {
+                did: REVOKED_ADMIN.into(),
+                role: Role::Admin,
+                allowed_contexts: vec!["ctx-h".into()],
+                ..Default::default()
+            },
+            "test",
+        )
+        .await
+        .expect("enrol");
+        delete_acl(acl_ks, audit, &granter, REVOKED_ADMIN, "test")
+            .await
+            .expect("revoke");
+        granter
+    }
+
+    async fn audit_outcomes(store: &Store, action: &str) -> Vec<String> {
+        let rows = store.keyspace(crate::keyspaces::AUDIT).unwrap();
+        rows.prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
+            .filter(|e| e["action"] == action)
+            .map(|e| e["outcome"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// VTI-ACL-083: the revoke operation writes the record, naming the
+    /// revoker and the scope the entry reached.
+    #[tokio::test]
+    async fn vti_acl_083_revoking_an_entry_writes_its_revocation_record() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        enrol_then_revoke(&acl_ks, &audit, &keys_ks_of(&store), &contexts_ks).await;
+        assert!(
+            get_acl_entry(&acl_ks, REVOKED_ADMIN)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let record = vti_common::acl::get_revocation_record(&acl_ks, REVOKED_ADMIN)
+            .await
+            .unwrap()
+            .expect("a revocation leaves a record");
+        assert_eq!(
+            record.scope,
+            vti_common::acl::Reach::Contexts(["ctx-h".to_string()].into())
+        );
+        assert_eq!(record.revocations[0].revoked_by, GRANTER);
+    }
+
+    /// #3248, server side (VTI-ACL-086): a hand-off whose successor is a
+    /// revoked key is refused, audited, and leaves the marked entry and its
+    /// marker authoritative. A fresh successor then rolls over as before.
+    #[tokio::test]
+    async fn vti_acl_086_a_hand_off_to_a_revoked_successor_is_refused() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let keys_ks = keys_ks_of(&store);
+        enrol_then_revoke(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+
+        let err = exercise_handoff(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &eph,
+            successor(REVOKED_ADMIN, &["ctx-h"]),
+            "test",
+            Some("ctx-h"),
+        )
+        .await
+        .expect_err("a revoked successor");
+        assert!(matches!(err, AppError::SubjectRevoked(_)), "got {err:?}");
+        assert!(
+            get_acl_entry(&acl_ks, REVOKED_ADMIN)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let marked = get_acl_entry(&acl_ks, EPHEMERAL).await.unwrap().unwrap();
+        assert!(marked.handoff.is_some(), "the marker is not spent");
+        assert!(
+            audit_outcomes(&store, "acl.handoff")
+                .await
+                .contains(&"failure".to_string())
+        );
+
+        exercise_handoff(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &eph,
+            successor("did:key:zFreshSuccessor", &["ctx-h"]),
+            "test",
+            Some("ctx-h"),
+        )
+        .await
+        .expect("a freshly minted successor");
+    }
+
+    /// The live-entry refusal is unchanged: a successor that holds an entry is
+    /// still a conflict, not a revocation.
+    #[tokio::test]
+    async fn a_hand_off_to_a_live_subject_is_still_a_conflict() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h"]).await;
+        let keys_ks = keys_ks_of(&store);
+        let eph = marked_ephemeral(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+        store_acl_entry(
+            &acl_ks,
+            &AclEntry::new("did:key:zLiveAdmin", Role::Admin, GRANTER)
+                .with_contexts(vec!["ctx-h".into()]),
+        )
+        .await
+        .unwrap();
+        let err = exercise_handoff(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &eph,
+            successor("did:key:zLiveAdmin", &["ctx-h"]),
+            "test",
+            Some("ctx-h"),
+        )
+        .await
+        .expect_err("a live successor");
+        assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+    }
+
+    /// VTI-ACL-086 through the grant: refused, audited as refused, nothing
+    /// written. The same subject in an unrelated context is not barred.
+    #[tokio::test]
+    async fn vti_acl_086_a_grant_to_a_revoked_subject_is_refused_and_audited() {
+        let (store, acl_ks, audit, contexts_ks, _dir) = fresh_store().await;
+        seed_contexts(&contexts_ks, &["ctx-h", "ctx-other"]).await;
+        let keys_ks = keys_ks_of(&store);
+        let granter = enrol_then_revoke(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
+
+        let grant = |ctx: &str| CreateAclParams {
+            did: REVOKED_ADMIN.into(),
+            role: Role::Admin,
+            allowed_contexts: vec![ctx.into()],
+            ..Default::default()
+        };
+        let err = create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &granter,
+            grant("ctx-h"),
+            "test",
+        )
+        .await
+        .expect_err("re-enrolment in the revoked scope");
+        assert!(matches!(err, AppError::SubjectRevoked(_)), "got {err:?}");
+        assert!(
+            get_acl_entry(&acl_ks, REVOKED_ADMIN)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            audit_outcomes(&store, "acl.create")
+                .await
+                .contains(&"refused".to_string())
+        );
+
+        create_acl(
+            &acl_ks,
+            &audit,
+            &keys_ks,
+            &contexts_ks,
+            &granter,
+            grant("ctx-other"),
+            "test",
+        )
+        .await
+        .expect("an unrelated context is not barred");
     }
 }

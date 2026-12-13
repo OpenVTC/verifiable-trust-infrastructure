@@ -188,6 +188,41 @@ would be a lie. Entries the caller cannot read at all still conflate to
 The act axis is unchanged — an unrestricted (super-admin) entry still does not
 surface to a context admin merely by being unrestricted.
 
+## Revocation records: what a revoked subject is barred from
+
+Revoking an entry (`acl/revoke`, the online delete, `vta acl delete`) used to
+remove the row and nothing else, so the same DID could be enrolled again by
+any path that writes an entry — a grant, a rotation, a hand-off. That is how
+#3248 happened: a client reused a revoked key as a hand-off successor and the
+VTA re-enrolled it. The specification now requires a durable **revocation
+record** (VTI-ACL-083 – VTI-ACL-089); `vti_common::acl::revocation` holds it,
+under `acl-revoked:<DID>` in the ACL keyspace, written in the same batch that
+removes the entry.
+
+- **Scope, not the whole VTA.** A record bars the subject from the contexts the
+  revoked entry *reached* — its act scope joined with its approve scope
+  (`Reach::of_entry`). It is `all` when either scope is unrestricted, and for
+  a non-admin entry that names no context (fail closed: an entry whose reach
+  cannot be stated reaches everything). Overlap is segment-aware, in both
+  directions: a record for `acme/eng` bars `acme/eng/team-a` and `acme`, not
+  `acme/engineering`. A second revocation widens the record; nothing narrows it.
+- **What is refused** with `subjectRevoked` (an `AppError::SubjectRevoked`, 403):
+  creating an entry for the subject whose reach overlaps the record, moving an
+  entry onto it (rotation, hand-off successor), and an update that widens an
+  entry back into the record. An update within the entry's existing reach is
+  not refused. A subject with a live entry is still a conflict (`Exists`,
+  `TargetExists`), never `subjectRevoked`. An unreadable record refuses.
+- **Only a revocation writes one.** A rotation, a hand-off, expiry, context
+  deletion and an undo of one's own write remove entries without revoking.
+- **Lifting** is a separate, admin-only act whose act scope covers the whole
+  record, audited before it commits, writing no entry: offline,
+  `vta acl lift-revocation <did> --reason ...`; `vta acl revoked` lists the
+  records. The online lift task (`acl/lift-revocation/0.1`) and the declared
+  `<slug>:subjectRevoked` codes (`acl/grant/0.4`, `acl/update/0.4`,
+  `acl/swap-key/0.2`) wait on their Trust Task release; until then a pinned
+  0.3 / 0.1 answers `permissionDenied` with `details.reason: "subjectRevoked"`,
+  which the SDK reads as `VtaError::SubjectRevoked`.
+
 ## What this does *not* change
 
 Both conflations `ActScope` was introduced to make resolvable have since been
