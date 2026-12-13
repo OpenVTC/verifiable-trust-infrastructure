@@ -11642,7 +11642,7 @@ dependencies = [
 
 [[package]]
 name = "vta-audit"
-version = "0.56.1"
+version = "0.57.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -11663,7 +11663,7 @@ dependencies = [
 
 [[package]]
 name = "vta-backup"
-version = "0.61.1"
+version = "0.62.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -11722,7 +11722,7 @@ dependencies = [
 
 [[package]]
 name = "vta-config"
-version = "0.61.1"
+version = "0.62.0"
 dependencies = [
  "affinidi-crypto",
  "ipnetwork",
@@ -11757,7 +11757,7 @@ dependencies = [
 
 [[package]]
 name = "vta-external"
-version = "0.45.1"
+version = "0.46.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -11812,7 +11812,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp-client"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "async-trait",
@@ -11850,7 +11850,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keys"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
@@ -11955,7 +11955,7 @@ dependencies = [
 
 [[package]]
 name = "vta-persona"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -11976,7 +11976,7 @@ dependencies = [
 
 [[package]]
 name = "vta-policy"
-version = "0.57.1"
+version = "0.58.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12203,7 +12203,7 @@ dependencies = [
 
 [[package]]
 name = "vta-support"
-version = "0.59.1"
+version = "0.60.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.23.1",
@@ -12228,7 +12228,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sweepers"
-version = "0.57.1"
+version = "0.58.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -12243,7 +12243,7 @@ dependencies = [
 
 [[package]]
 name = "vta-tee"
-version = "0.61.1"
+version = "0.62.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -12282,7 +12282,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -12313,7 +12313,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.60.1"
+version = "0.61.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12347,7 +12347,7 @@ dependencies = [
 
 [[package]]
 name = "vta-webvh"
-version = "0.58.1"
+version = "0.59.0"
 dependencies = [
  "chrono",
  "serde",
@@ -12662,7 +12662,7 @@ dependencies = [
 
 [[package]]
 name = "vti-oob-server"
-version = "0.27.1"
+version = "0.28.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12688,7 +12688,7 @@ dependencies = [
 
 [[package]]
 name = "vti-passkey"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -12713,7 +12713,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms"
-version = "0.55.1"
+version = "0.56.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -12745,7 +12745,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-dtg"
-version = "0.57.1"
+version = "0.58.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -12768,7 +12768,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-host"
-version = "0.20.1"
+version = "0.21.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12809,7 +12809,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.57.1"
+version = "0.58.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -12844,7 +12844,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs"
-version = "0.28.1"
+version = "0.29.0"
 dependencies = [
  "trust-tasks-rs",
  "vti-specs-core",
@@ -12905,7 +12905,7 @@ dependencies = [
 
 [[package]]
 name = "vti-trust-task-server"
-version = "0.30.1"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12931,7 +12931,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vetting-pcs"
-version = "0.42.1"
+version = "0.43.0"
 dependencies = [
  "ark-serialize",
  "chrono",
@@ -12952,7 +12952,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.38.0"
+version = "0.39.0"
 dependencies = [
  "ark-serialize",
  "chacha20poly1305 0.11.0",
@@ -13010,7 +13010,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vtn"
-version = "0.29.1"
+version = "0.30.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
