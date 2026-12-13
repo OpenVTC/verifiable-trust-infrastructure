@@ -722,7 +722,12 @@ pub(super) async fn handle_dids_rotate_keys(
         &log_did,
         options,
         vta_did.as_deref(),
-        state.secrets_resolver.as_deref(),
+        // Every holder of the VTA's own secrets, read when the rotation
+        // installs its keys (the live messaging session among them).
+        Some(std::sync::Arc::new(state.clone())
+            as std::sync::Arc<
+                dyn operations::own_identity::OwnSecretHolders,
+            >),
         TRANSPORT_TRUST_TASK,
     )
     .await

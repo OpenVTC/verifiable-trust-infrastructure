@@ -265,20 +265,63 @@ async fn commit_staged(
     let now = Utc::now();
     // The installed successor becomes the signing key, under its VM id.
     if staged.signing_key_id != record.next_key_id
-        && let Some(mut successor) = keys_ks
-            .get::<KeyRecord>(store_key(&record.next_key_id))
-            .await?
+        && let Some(raw) = keys_ks.get_raw(store_key(&record.next_key_id)).await?
     {
+        let mut successor: KeyRecord = serde_json::from_slice(&raw).map_err(AppError::from)?;
         successor.key_id = staged.signing_key_id.clone();
         // The committed next key is now the identity's signing method, no
-        // longer its update authority (VTI-KEY-021).
+        // longer its update authority (VTI-KEY-021). Its status is carried as
+        // it stands — never set `active`: a revocation of it that landed
+        // meanwhile stays (VTI-KEY-125) — and the move is conditional on the
+        // record as read, in one write (#3268 review).
         successor.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        successor.status = KeyStatus::Active;
         successor.updated_at = now;
-        keys_ks
-            .insert(store_key(&staged.signing_key_id), &successor)
-            .await?;
-        keys_ks.remove(store_key(&record.next_key_id)).await?;
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(store_key(&record.next_key_id), raw.to_vec());
+        match keys_ks.get_raw(store_key(&staged.signing_key_id)).await? {
+            // Nothing at the signing id: the move lands there, only while it
+            // stays empty.
+            None => {
+                batch.require_absent(store_key(&staged.signing_key_id));
+                batch.insert(store_key(&staged.signing_key_id), &successor)?;
+            }
+            // A record of this same key already there (an interrupted commit
+            // from before the move was one write). The more restrictive status
+            // wins (VTI-KEY-125; #3268 review): if the next-key record was
+            // revoked or retired since, the successor — carrying that status —
+            // replaces the sitting copy, so the material stays recorded and
+            // refused at the signing id; otherwise the sitting copy is kept.
+            // Either way only the next-key record goes, and the material is
+            // still held by a record, so no tombstone is owed.
+            Some(sitting)
+                if serde_json::from_slice::<KeyRecord>(&sitting)
+                    .is_ok_and(|r| r.public_key == successor.public_key) =>
+            {
+                let sitting_active = serde_json::from_slice::<KeyRecord>(&sitting)
+                    .is_ok_and(|r| r.status == KeyStatus::Active);
+                batch.require_unchanged(store_key(&staged.signing_key_id), sitting.to_vec());
+                if successor.status != KeyStatus::Active && sitting_active {
+                    batch.insert(store_key(&staged.signing_key_id), &successor)?;
+                }
+            }
+            Some(_) => {
+                return Err(AppError::Conflict(format!(
+                    "{} is already held by another key; the rotation of {} is not committed \
+                     over it",
+                    staged.signing_key_id, record.did
+                ))
+                .into());
+            }
+        }
+        batch.remove(store_key(&record.next_key_id));
+        if !keys_ks.apply_batch(batch).await?.is_applied() {
+            return Err(AppError::Conflict(format!(
+                "the committed next key of {} changed while its rotation was committed; run \
+                 the commit again",
+                record.did
+            ))
+            .into());
+        }
     }
     if let Some(mut retired) = keys_ks
         .get::<KeyRecord>(store_key(&staged.retired_key_id))
@@ -934,23 +977,13 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         })
         .collect();
     if own_identity && !out_of_use.is_empty() {
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
         if let Some(holders) = deps.identity_secrets {
             // Under the lock a connect holds from its copy of the secrets to
             // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect in
             // progress is waited for, and its session is then among the
             // holders. Read twice regardless, and `connect_once` drops after
             // installing any key the shared resolver lost: belts.
-            let _serialised = crate::operations::own_identity::OWN_SECRETS_LOCK
-                .lock()
-                .await;
-            for _ in 0..2 {
-                for resolver in holders.holders() {
-                    for old in &out_of_use {
-                        resolver.remove_secret(old).await;
-                    }
-                }
-            }
+            crate::operations::own_identity::replace_own_secrets(holders, &out_of_use, &[]).await;
         }
         tracing::error!(
             security_alert = true,

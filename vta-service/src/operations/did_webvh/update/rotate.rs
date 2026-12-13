@@ -113,7 +113,7 @@ pub async fn rotate_did_webvh_keys(
     scid: &str,
     opts: RotateDidWebvhKeysOptions,
     vta_did: Option<&str>,
-    identity_secrets: Option<&affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+    identity_secrets: Option<std::sync::Arc<dyn crate::operations::own_identity::OwnSecretHolders>>,
     channel: &str,
 ) -> Result<UpdateDidWebvhResult, UpdateDidWebvhError> {
     // 1. Load record + log.
@@ -281,15 +281,19 @@ pub async fn rotate_did_webvh_keys(
 
     // 5. What must follow the commit, owned so it can outlive this request:
     //    promote the records and, for the VTA's own DID, swap the new keys into
-    //    the live secrets resolver, so DIDComm and TSP decrypt what peers
+    //    every holder of its live secrets — the shared resolver and the live
+    //    messaging session's own copy — so DIDComm and TSP decrypt what peers
     //    encrypt to the new key-agreement key and sign with the new signing key
     //    from this moment (VTI-KEY-122: from the first use of the new key, never
-    //    sign with the retiring one). Waiting for a restart left the VTA unable
-    //    to read anything sent to it after the rotation published.
+    //    sign with the retiring one; VTI-KEY-125: the replaced key is used for
+    //    nothing). Waiting for a restart left the VTA unable to read anything
+    //    sent to it after the rotation published, and swapping the shared
+    //    resolver alone left the session on the retired keys until it
+    //    reconnected (#3253 review).
     let own_identity = if vta_did == Some(record.did.as_str()) {
         match identity_secrets {
-            Some(resolver) => Some((
-                resolver.clone(),
+            Some(holders) => Some((
+                holders,
                 own_identity_secrets(deps.keys_ks, engine, seed_id, &context.base_path, &rotated)
                     .await,
             )),
@@ -312,7 +316,7 @@ pub async fn rotate_did_webvh_keys(
         let context_id = record.context_id.clone();
         Box::new(move || {
             Box::pin(async move {
-                promote(
+                let promoted = promote(
                     &keys_ks,
                     &rotated,
                     &prior_version_id,
@@ -320,11 +324,31 @@ pub async fn rotate_did_webvh_keys(
                     &context_id,
                     seed_id,
                 )
-                .await?;
-                if let Some((resolver, secrets)) = own_identity {
-                    install_own_identity(&resolver, secrets).await;
+                .await;
+                #[cfg(test)]
+                let promoted = match rotated.first() {
+                    Some(r)
+                        if crate::operations::key_custody::test_hooks::should_fail(
+                            "promote",
+                            r.vm_id.split('#').next().unwrap_or_default(),
+                        ) =>
+                    {
+                        Err(UpdateDidWebvhError::Persistence("injected".into()))
+                    }
+                    _ => promoted,
+                };
+                // Whatever the promotion returned: the entry publishing the
+                // new keys is committed, so the replaced ones leave every
+                // holder now. A failed promotion is finished by the boot
+                // recovery; returning before the swap left the live session
+                // on the retired keys until a restart (#3268 review).
+                if let Some((holders, secrets)) = own_identity {
+                    install_own_identity(&*holders, &rotated, secrets).await;
                 }
-                Ok(())
+                if promoted.is_err() {
+                    revoke_unpromoted_predecessors(&keys_ks, &rotated).await;
+                }
+                promoted
             })
         })
     };
@@ -424,11 +448,7 @@ async fn own_identity_secrets(
     let mut secrets = Vec::new();
     for r in rotated {
         let secret = match r.key_type {
-            KeyType::Ed25519
-            | KeyType::X25519
-            | KeyType::MlDsa44
-            | KeyType::MlDsa65
-            | KeyType::MlDsa87 => {
+            ref t if resolver_holds(t) => {
                 crate::keys::custody::derive_secret_in_base(
                     keys_ks,
                     engine,
@@ -463,16 +483,44 @@ async fn own_identity_secrets(
     secrets
 }
 
-/// Replace the VTA's live secrets with the rotated ones.
+/// Whether the live secrets resolver holds keys of this type: the ones a
+/// messaging session signs, authcrypts or decrypts with.
+fn resolver_holds(key_type: &KeyType) -> bool {
+    matches!(
+        key_type,
+        KeyType::Ed25519 | KeyType::X25519 | KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+    )
+}
+
+/// Replace the VTA's live secrets with the rotated ones, in every holder.
+///
+/// Every rotated method's id leaves every holder first — so a key whose
+/// successor could not be derived (logged by [`own_identity_secrets`]) is
+/// gone rather than left signing under its id — and the successors are then
+/// installed under the same ids, all under
+/// [`crate::operations::own_identity::OWN_SECRETS_LOCK`]: a messaging connect
+/// racing the rotation either copies the new keys or is installed first and
+/// reached here (VTI-KEY-122, VTI-KEY-125).
 async fn install_own_identity(
-    resolver: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+    holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    rotated: &[Rotated],
     secrets: Vec<Secret>,
 ) {
-    use affinidi_tdk::secrets_resolver::SecretsResolver;
-    for secret in secrets {
-        let vm_id = secret.id.clone();
-        resolver.insert(secret).await;
-        tracing::info!(vm_id = %vm_id, "live secret replaced after rotation");
+    let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
+    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets).await;
+    let installed: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
+    for r in rotated {
+        let id = &r.vm_id;
+        if installed.contains(&id.as_str()) {
+            tracing::info!(vm_id = %id, "live secret replaced after rotation");
+        } else if resolver_holds(&r.key_type) {
+            tracing::error!(
+                security_alert = true,
+                vm_id = %id,
+                "a rotated key of this VTA's own DID was taken out of its live secrets with no \
+                 successor loaded; restart the VTA to load it"
+            );
+        }
     }
 }
 
@@ -687,6 +735,46 @@ async fn promote(
             .await;
     }
     Ok(())
+}
+
+/// After a failed promotion (#3268 review): each method record still holding
+/// the key the committed entry replaced is revoked, conditional on it as read,
+/// so the replaced key is not left `active` until the boot recovery runs
+/// (VTI-KEY-125). Best effort — a record already promoted, or changed
+/// meanwhile, is left; the recovery, which copies the record it replaces into
+/// history whatever its status, finishes the rest.
+async fn revoke_unpromoted_predecessors(keys_ks: &KeyspaceHandle, rotated: &[Rotated]) {
+    for r in rotated {
+        let Some(previous) = &r.previous else {
+            continue;
+        };
+        let Ok(Some(current)) = keys_ks.get::<KeyRecord>(store_key(&r.vm_id)).await else {
+            continue;
+        };
+        if current.public_key != previous.public_key || current.status != KeyStatus::Active {
+            continue;
+        }
+        let revoked = match crate::operations::key_custody::record_as_read(keys_ks, &current).await
+        {
+            Ok(as_read) => {
+                let mut next = current.clone();
+                next.status = KeyStatus::Revoked;
+                next.updated_at = Utc::now();
+                crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
+                    .await
+                    .is_ok()
+            }
+            Err(_) => false,
+        };
+        tracing::error!(
+            security_alert = true,
+            vm_id = %r.vm_id,
+            revoked,
+            "a rotation committed but its records were not promoted; the replaced key's record \
+             was {}revoked until the boot recovery promotes its successor",
+            if revoked { "" } else { "NOT " }
+        );
+    }
 }
 
 /// The record for a rotated key: `active` once promoted, `revoked` (inert)

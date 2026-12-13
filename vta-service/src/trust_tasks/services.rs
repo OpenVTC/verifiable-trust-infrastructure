@@ -91,6 +91,13 @@ async fn live_didcomm_prover(
     .await
 }
 
+/// The most each network stage of the first-enable handshake may take while
+/// it holds `OWN_SECRETS_LOCK`, whatever `handshakeTimeoutSeconds` asks for:
+/// with resolution, the ACL setup and a bounded teardown, the hold stays
+/// about 55-60 s at worst.
+#[cfg(feature = "didcomm")]
+const FIRST_ENABLE_STAGE_CAP: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(feature = "didcomm")]
 async fn run_first_enable_handshake(
     state: &AppState,
@@ -130,6 +137,31 @@ async fn run_first_enable_handshake(
         .clone()
         .ok_or_else(|| missing("VTA DID"))?;
 
+    // Held from the copy of this VTA's own secrets until the transient
+    // session is gone, as `connect_once` holds it until its session is
+    // installed (VTI-KEY-122, VTI-KEY-125; #3253 review). The transient
+    // session is in no `OwnSecretHolders` list, so a rotation of the VTA's
+    // own keys could never take a retired key out of it: it waits instead.
+    // Nothing below takes the lock (`run_transient_handshake` builds its own
+    // ATM and never reaches `connect_once` or a rotation), so this cannot
+    // deadlock.
+    //
+    // Bounded (#3268 review): `handshakeTimeoutSeconds` has no maximum in the
+    // pinned `vta/services/enable` schema, and it bounds each of the
+    // handshake's two caller-timed network stages (the websocket, the
+    // trust-ping), so the lock — which every reconnect and a committed own
+    // rotation wait on — would be held for a multiple of it. It is capped
+    // here, in code, at `FIRST_ENABLE_STAGE_CAP` per stage. The whole hold is
+    // then the mediator's DID resolution (the resolver's own network bound),
+    // the websocket (at most 20 s), the ACL setup (`acl_setup`'s fixed 10 s),
+    // the trust-ping (at most 20 s) and the bounded `graceful_shutdown`:
+    // about 55-60 s at worst. An outer timeout would not do: dropping the
+    // handshake's future skips its explicit teardown and leaves the
+    // transient session running.
+    let timeout = timeout.min(FIRST_ENABLE_STAGE_CAP);
+    let _own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
     let mut secrets = Vec::with_capacity(2);
     if let Some(secret) = secrets_resolver.get_secret(signing_vm_id).await {
         secrets.push(secret);

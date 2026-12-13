@@ -3067,7 +3067,7 @@ mod pre_rotation_e2e_tests {
             &scid,
             RotateDidWebvhKeysOptions::default(),
             Some(&did),
-            Some(&live),
+            Some(Arc::new(vec![live.clone()])),
             "test",
         )
         .await
@@ -3090,6 +3090,186 @@ mod pre_rotation_e2e_tests {
                 record.public_key,
                 "{id}: the live secret is the rotated key"
             );
+        }
+    }
+
+    /// #3268 review, S2 (VTI-KEY-122, VTI-KEY-125): when the promotion after
+    /// an own-DID rotation's commit fails, the replaced keys still leave every
+    /// holder and the successors are installed — the entry publishing them is
+    /// committed, and the boot recovery finishes the records. Returning before
+    /// the swap left the live session on the retired keys until a restart.
+    #[tokio::test]
+    async fn a_failed_promotion_still_swaps_the_vtas_own_live_secrets() {
+        use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
+        let ctx_id = "ctx-rotate-self-promote-fails";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let ids: Vec<String> = ["#key-0", "#key-1"]
+            .iter()
+            .map(|f| format!("{did}{f}"))
+            .collect();
+        let (live, _t) = ThreadedSecretsResolver::new(None).await;
+        let mut old = Vec::new();
+        for id in &ids {
+            let secret =
+                affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None);
+            old.push(secret.get_public_keymultibase().unwrap());
+            live.insert(secret).await;
+        }
+        crate::operations::key_custody::test_hooks::fail("promote", &did);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![live.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the promotion failed");
+        for (id, old) in ids.iter().zip(&old) {
+            let held = live
+                .get_secret(id)
+                .await
+                .unwrap_or_else(|| panic!("{id}: its successor is installed"));
+            assert_ne!(
+                &held.get_public_keymultibase().unwrap(),
+                old,
+                "{id}: the retired key left the live secrets"
+            );
+        }
+    }
+
+    /// Holders that change while a test runs, as the bridge's installed
+    /// session does on a reconnect.
+    struct InstalledHolders(
+        std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+    );
+
+    impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
+        fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// #3253 review, VTI-KEY-122 / VTI-KEY-125: a `webvh/dids/rotate-keys` of
+    /// the VTA's own DID that commits while a messaging connect is between
+    /// copying the secrets and installing its session waits for the connect
+    /// (`OWN_SECRETS_LOCK`), then reaches the installed session: once the
+    /// rotation returns, neither the shared resolver nor the session holds
+    /// the retired `#key-0` / `#key-1`, and both hold the successors under the
+    /// same ids.
+    #[tokio::test]
+    async fn an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
+        use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
+        let ctx_id = "ctx-rotate-self-race";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let ids: Vec<String> = ["#key-0", "#key-1"]
+            .iter()
+            .map(|f| format!("{did}{f}"))
+            .collect();
+        let public_of = |id: String| {
+            let ks = ts.keys_ks.clone();
+            async move {
+                ks.get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(&id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .public_key
+            }
+        };
+        let old_public = public_of(ids[0].clone()).await;
+
+        // The live secrets as boot loaded them, standing for the retired
+        // keys, in the shared resolver and in the session being connected.
+        let old_secrets: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None)
+            })
+            .collect();
+        let (shared, _t1) = ThreadedSecretsResolver::new(None).await;
+        let (session, _t2) = ThreadedSecretsResolver::new(None).await;
+        for s in &old_secrets {
+            shared.insert(s.clone()).await;
+            session.insert(s.clone()).await;
+        }
+        let installed = Arc::new(InstalledHolders(std::sync::Mutex::new(vec![
+            shared.clone(),
+        ])));
+
+        // The connect: it holds the lock while it copies the secrets and
+        // builds its session.
+        let connecting = crate::operations::own_identity::OWN_SECRETS_LOCK
+            .lock()
+            .await;
+        sleep(VERSION_TIME_GAP).await;
+        let rotation = rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(installed.clone()),
+            "test",
+        );
+        let connect = async {
+            // The rotation has committed and promoted its records, and now
+            // waits on the lock: it has installed nothing yet.
+            for _ in 0..500 {
+                if public_of(ids[0].clone()).await != old_public {
+                    break;
+                }
+                sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_ne!(public_of(ids[0].clone()).await, old_public, "promoted");
+            sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(
+                shared
+                    .get_secret(&ids[0])
+                    .await
+                    .unwrap()
+                    .get_public_keymultibase()
+                    .unwrap(),
+                old_secrets[0].get_public_keymultibase().unwrap(),
+                "the rotation waits for the connect in progress"
+            );
+            // The session is installed (`set_messaging`), then the lock
+            // released.
+            installed.0.lock().unwrap().push(session.clone());
+            drop(connecting);
+        };
+        let (rotated, ()) = tokio::join!(rotation, connect);
+        rotated.expect("rotate own DID");
+
+        for (id, old) in ids.iter().zip(&old_secrets) {
+            let new_public = public_of(id.clone()).await;
+            for (holder, name) in [(&shared, "shared"), (&session, "session")] {
+                let live = holder
+                    .get_secret(id)
+                    .await
+                    .unwrap_or_else(|| panic!("{name}: {id} holds its successor"));
+                let live_public = live.get_public_keymultibase().unwrap();
+                assert_ne!(
+                    live_public,
+                    old.get_public_keymultibase().unwrap(),
+                    "{name}: {id} no longer holds the retired key"
+                );
+                assert_eq!(live_public, new_public, "{name}: {id} is the rotated key");
+            }
         }
     }
 

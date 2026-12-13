@@ -96,6 +96,9 @@ pub async fn realign_did_key_records(
     // Held until the whole plan is known, so a conflict on the last method does
     // not leave the first three moved.
     let mut plan: Vec<(String, KeyRecord)> = Vec::new();
+    // Each moving record's stored bytes as read, for the conditional write
+    // below (#3268 review).
+    let mut sources: Vec<(String, Vec<u8>)> = Vec::new();
 
     for method in methods {
         let Some(vm_id) = method.get("id").and_then(serde_json::Value::as_str) else {
@@ -134,6 +137,10 @@ pub async fn realign_did_key_records(
             continue;
         }
 
+        sources.push((
+            held.key_id.clone(),
+            crate::operations::key_custody::record_as_read(keys_ks, &held).await?,
+        ));
         moved.push(RealignedKey {
             from: held.key_id.clone(),
             to: vm_id.to_string(),
@@ -173,10 +180,27 @@ pub async fn realign_did_key_records(
     // this function's decision to take.
     let vacating: std::collections::HashSet<&str> =
         plan.iter().map(|(from, _)| from.as_str()).collect();
+    // What sits at each destination not itself moving, as read: the write is
+    // conditional on it too (absent stays absent, a record stays unchanged).
+    let mut occupants: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     for (_, updated) in &plan {
-        if let Some(sitting) = keys_ks
-            .get::<KeyRecord>(keys::store_key(&updated.key_id))
+        let raw = keys_ks
+            .get_raw(keys::store_key(&updated.key_id))
             .await?
+            .map(|r| r.to_vec());
+        let sitting = match raw.as_deref() {
+            None => None,
+            Some(r) => Some(serde_json::from_slice::<KeyRecord>(r).map_err(|_| {
+                // A record that cannot be read could be anything: never
+                // written over (#3268 review).
+                AppError::Conflict(format!(
+                    "{} holds a record that cannot be read; this repair does not write over \
+                     it, and nothing was changed",
+                    updated.key_id
+                ))
+            })?),
+        };
+        if let Some(sitting) = &sitting
             && sitting.public_key != updated.public_key
             && !vacating.contains(sitting.key_id.as_str())
         {
@@ -185,6 +209,9 @@ pub async fn realign_did_key_records(
                  nothing was changed",
                 updated.key_id, sitting.key_id
             )));
+        }
+        if !vacating.contains(updated.key_id.as_str()) {
+            occupants.push((updated.key_id.clone(), raw));
         }
     }
 
@@ -206,18 +233,42 @@ pub async fn realign_did_key_records(
     // way it is a *duplicate* record, which the next run collapses, rather than
     // a key with no record at all — and private key material whose record is
     // gone is material nothing can find again.
+    //
+    // One batch, conditional on every moving record and every destination as
+    // read (#3268 review): a revocation, retirement or rename landing since
+    // they were read fails the whole repair with nothing written, rather than
+    // being overwritten by an `active` copy under `{did}#key-N` (VTI-KEY-125).
+    // Atomic, so the crash window above no longer arises either.
     let destinations: std::collections::HashSet<String> =
         plan.iter().map(|(_, r)| r.key_id.clone()).collect();
-    for (from, updated) in &plan {
-        keys_ks
-            .insert(keys::store_key(&updated.key_id), updated)
-            .await?;
-        info!(channel, did = %did, old_id = %from, new_id = %updated.key_id, "key record realigned");
+    #[cfg(test)]
+    crate::operations::key_custody::test_hooks::pause("realign", did).await;
+    let mut batch = vti_common::store::Batch::new();
+    for (from, raw) in &sources {
+        batch.require_unchanged(keys::store_key(from), raw.clone());
+    }
+    for (to, raw) in &occupants {
+        match raw {
+            Some(raw) => batch.require_unchanged(keys::store_key(to), raw.clone()),
+            None => batch.require_absent(keys::store_key(to)),
+        };
+    }
+    for (_, updated) in &plan {
+        batch.insert(keys::store_key(&updated.key_id), updated)?;
     }
     for (from, _) in &plan {
         if !destinations.contains(from) {
-            keys_ks.remove(keys::store_key(from)).await?;
+            batch.remove(keys::store_key(from));
         }
+    }
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "a key record of {did} changed while it was being realigned; nothing was changed, \
+             try again"
+        )));
+    }
+    for (from, updated) in &plan {
+        info!(channel, did = %did, old_id = %from, new_id = %updated.key_id, "key record realigned");
     }
 
     for (_, updated) in plan {
@@ -451,6 +502,47 @@ mod tests {
         // And the old names are gone rather than duplicated — two records for
         // one key is the same ambiguity wearing different clothes.
         assert!(held(&ts.keys_ks, &format!("{did}#key-0")).await.is_none());
+    }
+
+    /// #3268 review, S1 (VTI-KEY-125): a revocation landing between the
+    /// repair's read of a record and its write fails the whole repair with
+    /// nothing written. It used to write an `active` copy under the
+    /// document's method id, putting the revoked key back in use.
+    #[tokio::test]
+    async fn a_revocation_during_the_repair_is_never_overwritten() {
+        let ts = crate::test_support::open_test_store().await;
+        let (did, _, _) = published_room_did(&ts.keys_ks, &ts.webvh_ks).await;
+        let key0 = format!("{did}#key-0");
+        let pause = crate::operations::key_custody::test_hooks::arm("realign", &did);
+        let keys_ks = ts.keys_ks.clone();
+        let revoke = async {
+            pause.reached.notified().await;
+            let mut r = held(&keys_ks, &key0).await.expect("held");
+            r.status = KeyStatus::Revoked;
+            keys_ks.insert(keys::store_key(&key0), &r).await.unwrap();
+            pause.go.notify_one();
+        };
+        let auth = admin_of("rooms");
+        let realign = realign_did_key_records(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            &ts.audit,
+            &auth,
+            &did,
+            false,
+            "test",
+        );
+        let (result, ()) = tokio::join!(realign, revoke);
+        assert!(matches!(result, Err(AppError::Conflict(_))), "{result:?}");
+        assert_eq!(
+            held(&ts.keys_ks, &key0).await.expect("still held").status,
+            KeyStatus::Revoked,
+            "the revocation stands"
+        );
+        assert!(
+            held(&ts.keys_ks, &format!("{did}#key-2")).await.is_none(),
+            "nothing was written"
+        );
     }
 
     /// The case that motivated this being an agent-side repair at all: a key

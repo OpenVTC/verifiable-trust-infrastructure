@@ -1478,16 +1478,22 @@ async fn purge_context_resources(
     let preview = collect_context_resources(ks.keys, ks.acl, ks.did_templates, context_id).await?;
 
     for key_id in &preview.keys {
-        // The material first, then the record that names it. An imported
-        // key's wrapped secret and an internal key's material are stored
-        // under the key id; left behind, they outlive the only record that
-        // says what they are. `revoke_key` destroys an imported secret the same
-        // way. Both removals are no-ops for a key of the other origins.
+        // The record first, with its tombstone (its derivation path, or an
+        // imported or internal key's material), so the key is never derived
+        // or imported again (VTI-KEY-125). It is the one step that can be
+        // refused — `Conflict`, a record that kept changing while it was
+        // deleted — and it writes nothing when it is: this key is left whole
+        // (record and material), every key before it fully deleted, and a
+        // second purge finds the rest (#3253 review). The material went first
+        // before, so a refusal left a record naming a secret already gone.
+        crate::operations::key_custody::delete_key_record(ks.keys, key_id).await?;
+        // Then the material the record named. An imported key's wrapped
+        // secret and an internal key's material are stored under the key id;
+        // left behind, they would outlive the only record that says what they
+        // are. `revoke_key` destroys an imported secret the same way. Both
+        // removals are no-ops for a key of the other origins.
         vta_keys::imported::delete_secret(ks.imported, key_id).await?;
         vta_keys::internal::delete(ks.internal, key_id).await?;
-        // The record goes with a tombstone of its derivation path, so the
-        // key is never derived again at an explicit path (VTI-KEY-125).
-        crate::operations::key_custody::delete_key_record(ks.keys, key_id).await?;
     }
     // No DID deletion here. The subtree's `did:webvh` DIDs are deleted by
     // `delete_context` through the full webvh path *before* this runs, so by
@@ -3168,6 +3174,58 @@ mod tests {
             .expect("the purged key's path is tombstoned");
         assert_eq!(tombstone["keyId"], "acme-key");
         assert_eq!(tombstone["publicKey"], SEEDED_PUBLIC_KEY);
+    }
+
+    /// #3253 re-review: an imported key purged with its context leaves a
+    /// tombstone of its material (it has no derivation path), so it is never
+    /// imported again (VTI-KEY-125).
+    #[tokio::test]
+    async fn a_purged_contexts_imported_key_material_is_tombstoned() {
+        let ks = fresh_keyspaces();
+        seed(&ks.contexts, "acme", None).await;
+        let public = vta_sdk::did_key::ed25519_multibase_pubkey(&[7u8; 32]);
+        let record = vta_sdk::keys::KeyRecord {
+            owner: None,
+            owner_handle: None,
+            key_id: "acme-imported".to_string(),
+            derivation_path: String::new(),
+            key_type: vta_sdk::keys::KeyType::Ed25519,
+            status: vta_sdk::keys::KeyStatus::Active,
+            public_key: public.clone(),
+            label: None,
+            context_id: Some("acme".to_string()),
+            seed_id: None,
+            exportable: None,
+            origin: vta_sdk::keys::KeyOrigin::Imported,
+            purpose: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        ks.keys
+            .insert(crate::keys::store_key("acme-imported"), &record)
+            .await
+            .unwrap();
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("cascade delete");
+        let tombstones = ks
+            .keys
+            .prefix_iter_raw(crate::operations::key_custody::RETIRED_MATERIAL_PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(tombstones.len(), 1, "one tombstone, keyed by material");
+        let tombstone: serde_json::Value = serde_json::from_slice(&tombstones[0].1).unwrap();
+        assert_eq!(tombstone["keyId"], "acme-imported");
+        assert_eq!(tombstone["publicKey"], public);
     }
 
     #[tokio::test]

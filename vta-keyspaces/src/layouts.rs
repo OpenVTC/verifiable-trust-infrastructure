@@ -88,6 +88,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retired_path:",
             segments: &[Segment::hidden_rest()],
         },
+        // `retired_material:<hex of the multicodec key material>` → the key
+        // id, public key and type of an imported or internal key whose record
+        // was deleted with its identity or context: its material stays
+        // refused to `keys/import` (VTI-KEY-125). Scanned whole on an import.
+        Family {
+            name: "retired_material",
+            head: b"retired_material:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
         // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
         Family {

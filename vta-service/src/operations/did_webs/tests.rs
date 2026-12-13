@@ -1039,6 +1039,84 @@ async fn a_rotation_the_host_did_not_take_is_resumed_not_repeated() {
     assert_eq!(after.state, pending.state);
 }
 
+/// #3268 third review (VTI-KEY-125): an interrupted commit from before the
+/// next key's move was one write left an `active` copy at the signing id; the
+/// next-key record was revoked since. Committing again keeps the more
+/// restrictive status: the signing id ends `revoked`, never `active`.
+#[tokio::test]
+async fn a_resumed_commit_keeps_a_revocation_of_the_next_key() {
+    use crate::keys::store_key;
+    use vta_sdk::keys::{KeyRecord, KeyStatus};
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let c = created(&f, &host).await;
+    let before = record(&f, &c.did).await;
+
+    host.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    rotate_did_webs_keys(
+        &f.deps(),
+        &admin_claims_for_context("acme"),
+        &c.did,
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the host is down");
+    let pending = record(&f, &c.did).await.staged.clone().expect("staged");
+
+    // The old two-write commit's first write: an active copy at the signing id.
+    let mut next: KeyRecord =
+        f.ts.keys_ks
+            .get(store_key(&before.next_key_id))
+            .await
+            .unwrap()
+            .unwrap();
+    let mut copy = next.clone();
+    copy.key_id = pending.signing_key_id.clone();
+    copy.status = KeyStatus::Active;
+    f.ts.keys_ks
+        .insert(store_key(&pending.signing_key_id), &copy)
+        .await
+        .unwrap();
+    // Then the next-key record is revoked.
+    next.status = KeyStatus::Revoked;
+    f.ts.keys_ks
+        .insert(store_key(&before.next_key_id), &next)
+        .await
+        .unwrap();
+
+    host.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    rotate_did_webs_keys(
+        &f.deps(),
+        &admin_claims_for_context("acme"),
+        &c.did,
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("resumed");
+    let at_signing: KeyRecord =
+        f.ts.keys_ks
+            .get(store_key(&pending.signing_key_id))
+            .await
+            .unwrap()
+            .expect("the material stays recorded");
+    assert_eq!(
+        at_signing.status,
+        KeyStatus::Revoked,
+        "the revocation is kept"
+    );
+    assert!(
+        f.ts.keys_ks
+            .get_raw(store_key(&before.next_key_id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
     let f = Fixture::new().await;
