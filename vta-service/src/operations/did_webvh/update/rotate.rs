@@ -316,7 +316,7 @@ pub async fn rotate_did_webvh_keys(
         let context_id = record.context_id.clone();
         Box::new(move || {
             Box::pin(async move {
-                promote(
+                let promoted = promote(
                     &keys_ks,
                     &rotated,
                     &prior_version_id,
@@ -324,12 +324,28 @@ pub async fn rotate_did_webvh_keys(
                     &context_id,
                     seed_id,
                 )
-                .await?;
+                .await;
+                #[cfg(test)]
+                let promoted = match rotated.first() {
+                    Some(r)
+                        if crate::operations::key_custody::test_hooks::should_fail(
+                            "promote",
+                            r.vm_id.split('#').next().unwrap_or_default(),
+                        ) =>
+                    {
+                        Err(UpdateDidWebvhError::Persistence("injected".into()))
+                    }
+                    _ => promoted,
+                };
+                // Whatever the promotion returned: the entry publishing the
+                // new keys is committed, so the replaced ones leave every
+                // holder now. A failed promotion is finished by the boot
+                // recovery; returning before the swap left the live session
+                // on the retired keys until a restart (#3268 review).
                 if let Some((holders, secrets)) = own_identity {
-                    let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
-                    install_own_identity(&*holders, &retired, secrets).await;
+                    install_own_identity(&*holders, &rotated, secrets).await;
                 }
-                Ok(())
+                promoted
             })
         })
     };
@@ -429,11 +445,7 @@ async fn own_identity_secrets(
     let mut secrets = Vec::new();
     for r in rotated {
         let secret = match r.key_type {
-            KeyType::Ed25519
-            | KeyType::X25519
-            | KeyType::MlDsa44
-            | KeyType::MlDsa65
-            | KeyType::MlDsa87 => {
+            ref t if resolver_holds(t) => {
                 crate::keys::custody::derive_secret_in_base(
                     keys_ks,
                     engine,
@@ -468,6 +480,15 @@ async fn own_identity_secrets(
     secrets
 }
 
+/// Whether the live secrets resolver holds keys of this type: the ones a
+/// messaging session signs, authcrypts or decrypts with.
+fn resolver_holds(key_type: &KeyType) -> bool {
+    matches!(
+        key_type,
+        KeyType::Ed25519 | KeyType::X25519 | KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87
+    )
+}
+
 /// Replace the VTA's live secrets with the rotated ones, in every holder.
 ///
 /// Every rotated method's id leaves every holder first — so a key whose
@@ -479,15 +500,17 @@ async fn own_identity_secrets(
 /// reached here (VTI-KEY-122, VTI-KEY-125).
 async fn install_own_identity(
     holders: &dyn crate::operations::own_identity::OwnSecretHolders,
-    retired: &[String],
+    rotated: &[Rotated],
     secrets: Vec<Secret>,
 ) {
-    crate::operations::own_identity::replace_own_secrets(holders, retired, &secrets).await;
+    let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
+    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets).await;
     let installed: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
-    for id in retired {
+    for r in rotated {
+        let id = &r.vm_id;
         if installed.contains(&id.as_str()) {
             tracing::info!(vm_id = %id, "live secret replaced after rotation");
-        } else {
+        } else if resolver_holds(&r.key_type) {
             tracing::error!(
                 security_alert = true,
                 vm_id = %id,

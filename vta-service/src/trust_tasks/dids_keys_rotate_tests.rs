@@ -2850,6 +2850,195 @@ async fn importing_a_retired_keys_material_is_refused() {
     .expect("fresh material imports");
 }
 
+/// Revoke `key_id`'s record directly, as a concurrent retirement would.
+async fn revoke_directly(h: &H, key_id: &str) {
+    let mut r = record(h, key_id).await;
+    r.status = vta_sdk::keys::KeyStatus::Revoked;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(key_id), &r)
+        .await
+        .unwrap();
+}
+
+/// #3268 review, M1 (VTI-KEY-125): a revocation landing while
+/// `keys/set-exportability` runs its checks is never overwritten by its stale
+/// `active` copy — the write is conditional on the record as read.
+#[tokio::test]
+async fn a_revocation_during_set_exportability_is_never_overwritten() {
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let id = import(
+        &h,
+        vta_keys::KeyType::Ed25519,
+        &[0x11u8; 32],
+        "exportability-race",
+    )
+    .await
+    .expect("imported");
+    let pause = test_hooks::arm("set-exportability", &id);
+    let sa = crate::test_support::super_admin_claims();
+    let set = crate::operations::keys::set_key_exportability(
+        &h.state.keys_ks,
+        &h.state.sessions_ks,
+        &h.state.audit_sink,
+        &sa,
+        &id,
+        false,
+        "test",
+    );
+    let revoke = async {
+        pause.reached.notified().await;
+        revoke_directly(&h, &id).await;
+        pause.go.notify_one();
+    };
+    let (out, ()) = tokio::join!(set, revoke);
+    assert!(out.is_err(), "the stale write is refused: {out:?}");
+    assert_eq!(
+        record(&h, &id).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// #3268 review, S4: `keys/revoke` writes `revoked` before it destroys an
+/// imported secret. When its conditional write loses to a concurrent change,
+/// nothing is destroyed — the record and its secret are as they were — and a
+/// retry revokes it.
+#[tokio::test]
+async fn a_revoke_that_loses_its_race_destroys_nothing() {
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let id = import(&h, vta_keys::KeyType::Ed25519, &[0x12u8; 32], "revoke-race")
+        .await
+        .expect("imported");
+    let sa = crate::test_support::super_admin_claims();
+    let revoke_once = || {
+        crate::operations::keys::revoke_key(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.audit_sink,
+            &sa,
+            &id,
+            None,
+            "test",
+        )
+    };
+    let pause = test_hooks::arm("revoke", &id);
+    let edit = async {
+        pause.reached.notified().await;
+        let mut r = record(&h, &id).await;
+        r.label = Some("relabelled meanwhile".into());
+        h.state
+            .keys_ks
+            .insert(crate::keys::store_key(&id), &r)
+            .await
+            .unwrap();
+        pause.go.notify_one();
+    };
+    let (out, ()) = tokio::join!(revoke_once(), edit);
+    assert!(out.is_err(), "the revocation lost its race: {out:?}");
+    assert_eq!(
+        record(&h, &id).await.status,
+        vta_sdk::keys::KeyStatus::Active
+    );
+    assert!(
+        h.state
+            .imported_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .any(|(k, _)| String::from_utf8_lossy(k).ends_with(&id)),
+        "the secret is not destroyed for a revocation that did not happen"
+    );
+    revoke_once().await.expect("a retry revokes it");
+    assert_eq!(
+        record(&h, &id).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
+/// #3268 review, L1: an import whose material is retired between its two
+/// checks is undone — record and secret — and answered with the refusal.
+#[tokio::test]
+async fn an_import_retired_between_its_checks_is_undone() {
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let secret = [0x13u8; 32];
+    let other = import(&h, vta_keys::KeyType::Ed25519, &secret, "held-elsewhere")
+        .await
+        .expect("imported");
+    let pause = test_hooks::arm("import-recheck", "late-import");
+    let retire = async {
+        pause.reached.notified().await;
+        revoke_directly(&h, &other).await;
+        pause.go.notify_one();
+    };
+    let (out, ()) = tokio::join!(
+        import(&h, vta_keys::KeyType::Ed25519, &secret, "late-import"),
+        retire
+    );
+    assert!(
+        matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+        "{out:?}"
+    );
+    assert!(
+        h.state
+            .keys_ks
+            .get_raw(crate::keys::store_key("late-import"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the import's record is undone"
+    );
+    assert!(
+        !h.state
+            .imported_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .any(|(k, _)| String::from_utf8_lossy(k).ends_with("late-import")),
+        "and its secret"
+    );
+}
+
+/// #3268 review, L1: the undo removes only the record the import wrote. A
+/// concurrent revocation of it lands first and is kept, never erased, and the
+/// import still answers with the refusal.
+#[tokio::test]
+async fn an_import_undo_never_erases_a_concurrent_change() {
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let secret = [0x14u8; 32];
+    let other = import(&h, vta_keys::KeyType::Ed25519, &secret, "held-elsewhere-2")
+        .await
+        .expect("imported");
+    let recheck = test_hooks::arm("import-recheck", "late-import-2");
+    let undo = test_hooks::arm("import-undo", "late-import-2");
+    let race = async {
+        recheck.reached.notified().await;
+        revoke_directly(&h, &other).await;
+        recheck.go.notify_one();
+        undo.reached.notified().await;
+        revoke_directly(&h, "late-import-2").await;
+        undo.go.notify_one();
+    };
+    let (out, ()) = tokio::join!(
+        import(&h, vta_keys::KeyType::Ed25519, &secret, "late-import-2"),
+        race
+    );
+    assert!(
+        matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+        "{out:?}"
+    );
+    assert_eq!(
+        record(&h, "late-import-2").await.status,
+        vta_sdk::keys::KeyStatus::Revoked,
+        "the concurrent revocation is kept"
+    );
+}
+
 /// Retire the record of `key_id`, optionally rewriting its public key as a
 /// record written before #1743 spelled it.
 async fn retire_record(h: &H, key_id: &str, public_key: Option<String>) {

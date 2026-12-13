@@ -3093,6 +3093,60 @@ mod pre_rotation_e2e_tests {
         }
     }
 
+    /// #3268 review, S2 (VTI-KEY-122, VTI-KEY-125): when the promotion after
+    /// an own-DID rotation's commit fails, the replaced keys still leave every
+    /// holder and the successors are installed — the entry publishing them is
+    /// committed, and the boot recovery finishes the records. Returning before
+    /// the swap left the live session on the retired keys until a restart.
+    #[tokio::test]
+    async fn a_failed_promotion_still_swaps_the_vtas_own_live_secrets() {
+        use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
+        let ctx_id = "ctx-rotate-self-promote-fails";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let ids: Vec<String> = ["#key-0", "#key-1"]
+            .iter()
+            .map(|f| format!("{did}{f}"))
+            .collect();
+        let (live, _t) = ThreadedSecretsResolver::new(None).await;
+        let mut old = Vec::new();
+        for id in &ids {
+            let secret =
+                affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None);
+            old.push(secret.get_public_keymultibase().unwrap());
+            live.insert(secret).await;
+        }
+        crate::operations::key_custody::test_hooks::fail("promote", &did);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![live.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the promotion failed");
+        for (id, old) in ids.iter().zip(&old) {
+            let held = live
+                .get_secret(id)
+                .await
+                .unwrap_or_else(|| panic!("{id}: its successor is installed"));
+            assert_ne!(
+                &held.get_public_keymultibase().unwrap(),
+                old,
+                "{id}: the retired key left the live secrets"
+            );
+        }
+    }
+
     /// Holders that change while a test runs, as the bridge's installed
     /// session does on a reconnect.
     struct InstalledHolders(

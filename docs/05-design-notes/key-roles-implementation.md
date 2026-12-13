@@ -1089,10 +1089,22 @@ in `retry_safety`.
   converted from it, and a pre-#1743 record's raw, unprefixed 32-byte key is
   read by its `key_type` as that type's multicodec material
   (`importing_the_ed25519_key_of_a_retired_converted_x25519_key_is_refused`,
-  `a_pre_1743_raw_key_is_compared_by_its_records_type`). The check runs again
-  once the imported record is stored, undoing the import (secret first) if a
-  retirement landed in between; one landing after that meets the imported
-  record as a foreign active record of its material (below).
+  `a_pre_1743_raw_key_is_compared_by_its_records_type`); a tombstone written
+  before tombstones recorded `keyType` has a raw key read as either type. The
+  check runs again once the imported record is stored, and if a retirement
+  landed in between the import is undone — the record removed only while it
+  is the one the import wrote, then its secret — and refused whatever the
+  undo meets; a record changed meanwhile is left and alerted
+  (`an_import_retired_between_its_checks_is_undone`,
+  `an_import_undo_never_erases_a_concurrent_change`). A retirement landing
+  after that meets the imported record as a foreign active record of its
+  material (below). A record that cannot be read, or whose public key does
+  not decode, is deleted without a tombstone, with `security_alert`: there is
+  nothing to tombstone it by. **Restore is an exception** to VTI-KEY-125:
+  restoring a backup taken before a deletion brings back neither its
+  tombstones nor anything that refuses the deleted key's path or material
+  (and may bring back the record itself); recorded here rather than
+  silently.
   Those are retired. Any other
   active record of the material — another context's, an imported key, the
   VTA's own, another identity's bound key — is **foreign**: a document names
@@ -1107,11 +1119,22 @@ in `retry_safety`.
   `a_change_never_retires_a_key_that_is_not_the_identitys_own`). A concurrent
   label edit or rename fails the batch's compare-and-set; the batch is
   rebuilt from fresh reads, up to three attempts, rather than stalling the
-  plan with its keys still `active`. The other side holds too: `keys/rename`
-  moves a record, and `keys/revoke` rewrites it, only while it is exactly as
-  they read it, so neither carries a stale `active` copy over a retirement
-  that landed meanwhile, nor writes a revocation under an id a rename has
-  just left. **For step 10:** `removal_scope` skips a
+  plan with its keys still `active`. The other side holds too: every write of a key
+  record that was read first is conditional on it being exactly as read
+  (`key_custody::record_as_read` / `rewrite_record_as_read`, or a batch with
+  the same `require_unchanged`) — `keys/rename`, `keys/revoke` (which writes
+  `revoked` before it destroys an imported secret, so a lost race destroys
+  nothing), `keys/set-exportability`, `webvh/dids/realign-keys` (one batch over
+  the whole plan) and a `did:webs` rotation's commit of its next key (which
+  carries the key's status as it stands, never forcing `active`). None of
+  them carries a stale `active` copy over a retirement that landed meanwhile,
+  nor writes under an id a rename has just left
+  (`a_revocation_during_set_exportability_is_never_overwritten`,
+  `a_revoke_that_loses_its_race_destroys_nothing`,
+  `a_revocation_during_the_repair_is_never_overwritten`). Writes that set
+  only `revoked` (a promotion's history record, `did:webs`'s retired key) or
+  create a fresh record are not read-modify-writes of a live record and stay
+  as they are. **For step 10:** `removal_scope` skips a
   record bound to the identity even when the change names it by id — right
   for the upgrade, whose bound keys are its own pending ones — so `keys/retire`
   and `keys/revoke`, which retire a bound key, must retire it themselves
@@ -1238,8 +1261,22 @@ in `retry_safety`.
   replaced keys at once rather than at its next reconnect; a key whose
   successor could not be derived is left out, with `security_alert`
   (`an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session`).
+  The swap runs whatever the promotion of the records returns (the boot
+  recovery finishes a failed one;
+  `a_failed_promotion_still_swaps_the_vtas_own_live_secrets`). It runs at the
+  local commit, before the entry is published to a host: until the publish
+  lands, a peer resolving the old document encrypts to the replaced
+  key-agreement key, which the VTA no longer decrypts with, and verifies
+  against the replaced signing key, which no longer signs — availability given
+  up across the publish, the remote-first trade-off made in the key's favour.
+  **Follow-up:** the swap changes the secrets the live session holds but not
+  its mediator connection, which stays authenticated by the replaced key until
+  it next reconnects; forcing a reconnect at the swap is not done yet.
   The first-enable DIDComm handshake's short-lived session, which no holder
-  list reaches, holds the lock from its copy of the secrets until it ends. Until the restart loads the new keys, the VTA signs, encrypts
+  list reaches, holds the lock from its copy of the secrets until it ends,
+  with each of its two network stages capped at 20 s in code
+  (`handshakeTimeoutSeconds` has no maximum in the pinned schema), so the
+  hold stays near a minute. Until the restart loads the new keys, the VTA signs, encrypts
   and decrypts nothing as itself with them: a reply it cannot sign names
   itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
   closed — rather than use a retired key

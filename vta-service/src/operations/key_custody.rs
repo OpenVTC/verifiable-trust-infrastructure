@@ -1209,6 +1209,109 @@ pub(crate) fn same_derivation_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// Test-only seams to hold a key-record write at the point between its read
+/// and its conditional write, or to fail a step, so a test can land a
+/// concurrent change exactly there (#3268 review). Keyed by point and key (or
+/// DID), so tests running in parallel never meet each other's.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    /// A held write: `reached` fires when the code arrives, and it waits for
+    /// `go`.
+    #[derive(Default)]
+    pub(crate) struct Pause {
+        pub(crate) reached: Notify,
+        pub(crate) go: Notify,
+    }
+
+    static PAUSES: LazyLock<Mutex<HashMap<String, Arc<Pause>>>> = LazyLock::new(Default::default);
+    static FAILS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+    /// Hold the next arrival at `point` for `key`.
+    pub(crate) fn arm(point: &str, key: &str) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        PAUSES
+            .lock()
+            .unwrap()
+            .insert(format!("{point}|{key}"), pause.clone());
+        pause
+    }
+
+    /// Fail the next arrival at `point` for `key`.
+    pub(crate) fn fail(point: &str, key: &str) {
+        FAILS.lock().unwrap().insert(format!("{point}|{key}"));
+    }
+
+    pub(crate) async fn pause(point: &str, key: &str) {
+        let armed = PAUSES.lock().unwrap().remove(&format!("{point}|{key}"));
+        if let Some(pause) = armed {
+            pause.reached.notify_one();
+            pause.go.notified().await;
+        }
+    }
+
+    pub(crate) fn should_fail(point: &str, key: &str) -> bool {
+        FAILS.lock().unwrap().remove(&format!("{point}|{key}"))
+    }
+}
+
+/// The stored bytes of `record`, a key record just read, for a write
+/// conditional on it staying exactly as read. A record that changed (or was
+/// moved or deleted) between the two reads is a `Conflict` to retry, never a
+/// write over the change.
+///
+/// Every write of a key record that was read first goes through this and
+/// [`rewrite_record_as_read`] (or a batch with the same `require_unchanged`):
+/// a blind write of a record read before a retirement landed would put it back
+/// `active`, and one written under the key's old id after a rename would leave
+/// a second record of it — and a retired key is used for nothing
+/// (VTI-KEY-125; #3268 review).
+pub(crate) async fn record_as_read(
+    keys_ks: &KeyspaceHandle,
+    record: &KeyRecord,
+) -> Result<Vec<u8>, AppError> {
+    let changed = || {
+        AppError::Conflict(format!(
+            "key {} changed while this request read it; try again",
+            record.key_id
+        ))
+    };
+    let raw = keys_ks
+        .get_raw(crate::keys::store_key(&record.key_id))
+        .await?
+        .ok_or_else(changed)?;
+    let stored: KeyRecord = serde_json::from_slice(&raw).map_err(|_| changed())?;
+    if serde_json::to_value(&stored).ok() != serde_json::to_value(record).ok() {
+        return Err(changed());
+    }
+    Ok(raw.to_vec())
+}
+
+/// Write `record` back under its own id, only while that row still holds
+/// `as_read` (from [`record_as_read`]); a `Conflict` to retry otherwise, with
+/// nothing written.
+pub(crate) async fn rewrite_record_as_read(
+    keys_ks: &KeyspaceHandle,
+    as_read: Vec<u8>,
+    record: &KeyRecord,
+) -> Result<(), AppError> {
+    let store_key = crate::keys::store_key(&record.key_id);
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(store_key.clone(), as_read);
+    batch.insert(store_key, record)?;
+    if keys_ks.apply_batch(batch).await?.is_applied() {
+        Ok(())
+    } else {
+        Err(AppError::Conflict(format!(
+            "key {} changed while it was being updated; try again",
+            record.key_id
+        )))
+    }
+}
+
 /// The `keys` keyspace prefix of a retired derivation path's tombstone:
 /// `retired_path:<canonical path>` → `{"keyId": …}`, the key whose record was
 /// deleted. Left where a record of a derived key is deleted with its
@@ -1257,9 +1360,22 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
                 batch.require_absent(store_key.clone());
             }
         }
-        if let Some(raw) = &raw
-            && let Ok(record) = serde_json::from_slice::<KeyRecord>(raw)
-        {
+        let parsed = raw
+            .as_ref()
+            .map(|raw| serde_json::from_slice::<KeyRecord>(raw));
+        if let Some(Err(e)) = &parsed {
+            // Nothing to tombstone it by: no path, no material. The record is
+            // unusable as it stands (no door reads it), so it is still deleted,
+            // loudly (#3268 review).
+            error!(
+                security_alert = true,
+                key_id,
+                error = %e,
+                "a key record that cannot be read is deleted without a tombstone; if it named \
+                 key material, that material is not refused to a later import"
+            );
+        }
+        if let Some(Ok(record)) = &parsed {
             let tombstone = serde_json::json!({
                 "keyId": key_id,
                 "publicKey": record.public_key,
@@ -1276,6 +1392,13 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
                     format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(material)),
                     &tombstone,
                 )?;
+            } else {
+                error!(
+                    security_alert = true,
+                    key_id,
+                    "a key record whose public key does not decode is deleted without a \
+                     tombstone; its material is not refused to a later import"
+                );
             }
         }
         batch.remove(store_key.clone());
@@ -1330,9 +1453,27 @@ fn share_material(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
 /// expanded. A tombstone written before `keyType` was recorded reads as
 /// untyped.
 fn tombstone_materials(value: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
+    use vta_sdk::keys::KeyType;
     let t = serde_json::from_slice::<serde_json::Value>(value).ok()?;
-    let key_type = serde_json::from_value::<vta_sdk::keys::KeyType>(t["keyType"].clone()).ok();
-    let materials = materials_of(t["publicKey"].as_str()?, key_type.as_ref());
+    let key_type = serde_json::from_value::<KeyType>(t["keyType"].clone()).ok();
+    let public_key = t["publicKey"].as_str()?;
+    let materials = match key_type {
+        Some(ref key_type) => materials_of(public_key, Some(key_type)),
+        // Written before tombstones recorded the type (#3268 review): a raw
+        // 32-byte key there is read as either type, so whichever it was, its
+        // prefixed forms are refused.
+        None => {
+            let mut all = materials_of(public_key, None);
+            for t in [KeyType::Ed25519, KeyType::X25519] {
+                for m in materials_of(public_key, Some(&t)) {
+                    if !all.contains(&m) {
+                        all.push(m);
+                    }
+                }
+            }
+            all
+        }
+    };
     let key_id = t["keyId"].as_str().unwrap_or("(a deleted key)").to_string();
     Some((key_id, materials))
 }

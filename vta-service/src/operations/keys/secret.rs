@@ -462,6 +462,10 @@ pub async fn set_key_exportability(
     let stored_id = record.key_id.clone();
     let key_id = stored_id.as_str();
     auth.require_admin()?;
+    // The write below is conditional on these bytes: a revocation, retirement
+    // or rename landing during the checks that follow is never overwritten
+    // with this stale `active` copy (VTI-KEY-125; #3268 review).
+    let as_read = crate::operations::key_custody::record_as_read(keys_ks, &record).await?;
 
     // An internal key has no export surface at all, so `exportable: true` is
     // asking for something no authority can grant. Refused as a precondition
@@ -507,7 +511,9 @@ pub async fn set_key_exportability(
 
     record.exportable = Some(exportable);
     record.updated_at = chrono::Utc::now();
-    keys_ks.insert(keys::store_key(key_id), &record).await?;
+    #[cfg(test)]
+    crate::operations::key_custody::test_hooks::pause("set-exportability", key_id).await;
+    crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &record).await?;
 
     audit!(
         "key.set_exportability",

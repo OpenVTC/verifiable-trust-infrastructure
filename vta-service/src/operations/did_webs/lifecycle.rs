@@ -265,20 +265,29 @@ async fn commit_staged(
     let now = Utc::now();
     // The installed successor becomes the signing key, under its VM id.
     if staged.signing_key_id != record.next_key_id
-        && let Some(mut successor) = keys_ks
-            .get::<KeyRecord>(store_key(&record.next_key_id))
-            .await?
+        && let Some(raw) = keys_ks.get_raw(store_key(&record.next_key_id)).await?
     {
+        let mut successor: KeyRecord = serde_json::from_slice(&raw).map_err(AppError::from)?;
         successor.key_id = staged.signing_key_id.clone();
         // The committed next key is now the identity's signing method, no
-        // longer its update authority (VTI-KEY-021).
+        // longer its update authority (VTI-KEY-021). Its status is carried as
+        // it stands — never set `active`: a revocation of it that landed
+        // meanwhile stays (VTI-KEY-125) — and the move is conditional on the
+        // record as read, in one write (#3268 review).
         successor.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        successor.status = KeyStatus::Active;
         successor.updated_at = now;
-        keys_ks
-            .insert(store_key(&staged.signing_key_id), &successor)
-            .await?;
-        keys_ks.remove(store_key(&record.next_key_id)).await?;
+        let mut batch = vti_common::store::Batch::new();
+        batch.require_unchanged(store_key(&record.next_key_id), raw.to_vec());
+        batch.insert(store_key(&staged.signing_key_id), &successor)?;
+        batch.remove(store_key(&record.next_key_id));
+        if !keys_ks.apply_batch(batch).await?.is_applied() {
+            return Err(AppError::Conflict(format!(
+                "the committed next key of {} changed while its rotation was committed; run \
+                 the commit again",
+                record.did
+            ))
+            .into());
+        }
     }
     if let Some(mut retired) = keys_ks
         .get::<KeyRecord>(store_key(&staged.retired_key_id))
