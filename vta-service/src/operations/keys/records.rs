@@ -233,6 +233,9 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            // The retired-path check first: it compares parsed paths, so a
+            // re-spelled retired path is refused and audited as the custody
+            // refusal it is, not merely as malformed (#3253 review).
             crate::operations::key_custody::refuse_retired_path(
                 keys_ks,
                 auth,
@@ -242,6 +245,7 @@ pub async fn create_key(
                 channel,
             )
             .await?;
+            crate::operations::key_custody::require_canonical_path(&path)?;
             path
         }
         _ => {
@@ -429,6 +433,22 @@ pub async fn import_key(
             )));
         }
     };
+
+    // A retired key's material is used for nothing, imported or not
+    // (VTI-KEY-125, #3253 review).
+    if let Err(e) = crate::operations::key_custody::refuse_retired_material(
+        keys_ks,
+        auth,
+        &public_key,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        private_bytes.zeroize();
+        return Err(e);
+    }
 
     let now = Utc::now();
     let name = params

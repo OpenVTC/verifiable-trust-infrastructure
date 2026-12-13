@@ -1485,7 +1485,9 @@ async fn purge_context_resources(
         // way. Both removals are no-ops for a key of the other origins.
         vta_keys::imported::delete_secret(ks.imported, key_id).await?;
         vta_keys::internal::delete(ks.internal, key_id).await?;
-        ks.keys.remove(crate::keys::store_key(key_id)).await?;
+        // The record goes with a tombstone of its derivation path, so the
+        // key is never derived again at an explicit path (VTI-KEY-125).
+        crate::operations::key_custody::delete_key_record(ks.keys, key_id).await?;
     }
     // No DID deletion here. The subtree's `did:webvh` DIDs are deleted by
     // `delete_context` through the full webvh path *before* this runs, so by
@@ -3126,6 +3128,46 @@ mod tests {
         assert_eq!(context_rows(&ks, "acme2").await, everything);
         assert!(everything.contains(&"quota counter"), "{everything:?}");
         assert!(everything.contains(&"pcs voter casts"), "{everything:?}");
+    }
+
+    /// #3253 review: purging a context leaves a tombstone of each derived
+    /// key's derivation path it deletes, so the key is never derived again at
+    /// an explicit path (VTI-KEY-125).
+    #[tokio::test]
+    async fn a_purged_contexts_key_paths_are_tombstoned() {
+        let ks = fresh_keyspaces();
+        seed(&ks.contexts, "acme", None).await;
+        seed_key(&ks.keys, "acme-key", Some("acme")).await;
+        delete_context(
+            &ks.as_ks(),
+            &super_admin(),
+            "acme",
+            true,
+            "t",
+            None,
+            #[cfg(feature = "hcp")]
+            &ks.hcp(),
+        )
+        .await
+        .expect("cascade delete");
+        assert!(
+            ks.keys
+                .get_raw(crate::keys::store_key("acme-key"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let tombstone: serde_json::Value = ks
+            .keys
+            .get(format!(
+                "{}m/26'/2'/1'/0",
+                crate::operations::key_custody::RETIRED_PATH_PREFIX
+            ))
+            .await
+            .unwrap()
+            .expect("the purged key's path is tombstoned");
+        assert_eq!(tombstone["keyId"], "acme-key");
+        assert_eq!(tombstone["publicKey"], SEEDED_PUBLIC_KEY);
     }
 
     #[tokio::test]

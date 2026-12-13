@@ -2081,7 +2081,7 @@ async fn a_raise_is_refused_while_another_context_holds_the_level_one_key() {
 /// between marking and holding (the plan claimed, nothing signed) is lifted
 /// when the reconciler hands the plan back; one whose plan is gone — reaped,
 /// or a restore that brought the `keys` keyspace without `dids_plans` — is
-/// resolved: lifted while the identity still lists the key, its record
+/// resolved: kept while the identity still lists the key, its record
 /// retired once it does not.
 #[tokio::test]
 async fn orphaned_pending_retirements_are_resolved() {
@@ -2112,12 +2112,20 @@ async fn orphaned_pending_retirements_are_resolved() {
         .remove(format!("plan:{preview_id}"))
         .await
         .unwrap();
+    // #3252 review: the identity still lists it, but nothing the VTA reads
+    // says the removing entry is not out — kept, the key still refused,
+    // until an operator lifts it.
     let resolved = orphans(&h).await;
-    assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Lifted)]);
+    assert_eq!(resolved, vec![(own_id.clone(), MarkResolution::Kept)]);
     assert!(
-        h.may(&own_id, KeyUse::GeneralSigning).await,
-        "the identity still lists it: in force again"
+        !h.may(&own_id, KeyUse::GeneralSigning).await,
+        "a listed key's orphaned mark is never lifted automatically"
     );
+    assert_eq!(orphans(&h).await, resolved, "and kept on every pass");
+    crate::operations::dids::role_keys::lift_pending_retirement(&h.state.keys_ks, &own_id)
+        .await
+        .unwrap();
+    assert!(h.may(&own_id, KeyUse::GeneralSigning).await);
 
     // A mark whose key the identity no longer lists (a restore of a backup
     // taken while its entry was being published): the record is retired.
@@ -2485,5 +2493,347 @@ async fn a_new_key_is_never_made_at_a_retired_keys_path() {
             out.map(|r| r.key_id)
         );
     }
-    assert!(h.audit_text().await.contains("retired or revoked"));
+    assert!(h.audit_text().await.contains("retired, revoked or deleted"));
+}
+
+/// `path` with its last index re-spelled by `spell` (the digits in, the
+/// spelling out), as the path parser still reads it.
+fn respelled(path: &str, spell: impl Fn(&str) -> String) -> String {
+    let (head, last) = path.rsplit_once('/').unwrap();
+    let digits = last.trim_end_matches('\'');
+    let hardened = if last.ends_with('\'') { "'" } else { "" };
+    format!("{head}/{}{hardened}", spell(digits))
+}
+
+/// #3252 review, should-fix 1, and #3253 review: `05'`, `+5'` and `005'`
+/// derive the same key as `5'`. The retired-path check compares parsed paths
+/// and runs first, so a re-spelled retired path is refused as the custody
+/// refusal it is, audited with `security_alert`; a non-canonical path to no
+/// retired key is refused as malformed.
+#[tokio::test]
+async fn a_retired_keys_path_is_refused_however_it_is_spelled() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, [mykey, _]) = level_one_from_named_keys(&h).await;
+    raise_with(&h, &sa, &did, "retire").await;
+    let retired = record(&h, &mykey).await;
+    assert_eq!(retired.status, vta_sdk::keys::KeyStatus::Revoked);
+    for spelling in [
+        respelled(&retired.derivation_path, |d| format!("0{d}")),
+        respelled(&retired.derivation_path, |d| format!("+{d}")),
+        respelled(&retired.derivation_path, |d| format!("00{d}")),
+    ] {
+        assert!(
+            crate::operations::key_custody::same_derivation_path(
+                &spelling,
+                &retired.derivation_path
+            ),
+            "{spelling}"
+        );
+        for key_type in [vta_keys::KeyType::Ed25519, vta_keys::KeyType::X25519] {
+            let out = crate::operations::keys::create_key(
+                &h.state.keys_ks,
+                &h.state.internal_ks,
+                &h.state.contexts_ks,
+                &h.state.key_engine,
+                &h.state.audit_sink,
+                &h.state.acl_ks,
+                &crate::test_support::super_admin_claims(),
+                crate::operations::keys::CreateKeyParams {
+                    owner_handle: None,
+                    key_type,
+                    internal: false,
+                    derivation_path: Some(spelling.clone()),
+                    key_id: Some("respelled".into()),
+                    mnemonic: None,
+                    label: None,
+                    context_id: Some(CONTEXT.into()),
+                },
+                "test",
+            )
+            .await;
+            assert!(
+                matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+                "{spelling}: {:?}",
+                out.map(|r| r.key_id)
+            );
+        }
+        // The check itself compares parsed paths: a record stored under any
+        // spelling is met.
+        let refused = crate::operations::key_custody::refuse_retired_path(
+            &h.state.keys_ks,
+            &crate::test_support::super_admin_claims(),
+            &spelling,
+            Some(CONTEXT),
+            &h.state.audit_sink,
+            "test",
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(vti_common::error::AppError::Conflict(_))),
+            "{spelling}"
+        );
+    }
+    let audit = h.audit_text().await;
+    assert!(audit.contains("retired, revoked or deleted"), "{audit}");
+
+    // A non-canonical path no retired key holds: malformed.
+    let fresh = respelled(&retired.derivation_path, |d| {
+        format!("0{}", d.parse::<u32>().unwrap() + 1000)
+    });
+    let out = crate::operations::keys::create_key(
+        &h.state.keys_ks,
+        &h.state.internal_ks,
+        &h.state.contexts_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+        &h.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        crate::operations::keys::CreateKeyParams {
+            owner_handle: None,
+            key_type: vta_keys::KeyType::Ed25519,
+            internal: false,
+            derivation_path: Some(fresh.clone()),
+            key_id: Some("fresh".into()),
+            mnemonic: None,
+            label: None,
+            context_id: Some(CONTEXT.into()),
+        },
+        "test",
+    )
+    .await;
+    assert!(
+        matches!(out, Err(vti_common::error::AppError::Validation(_))),
+        "{fresh}: {:?}",
+        out.map(|r| r.key_id)
+    );
+}
+
+/// #3252 review, low 6: deleting a derived key's record with its identity or
+/// context leaves a tombstone of its path, so the key is never derived again
+/// at that path, whatever its type.
+#[tokio::test]
+async fn a_deleted_keys_path_stays_refused() {
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, key0_record) = first_key(&h, &did).await;
+    crate::operations::key_custody::delete_key_record(&h.state.keys_ks, &key0)
+        .await
+        .unwrap();
+    assert!(
+        h.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&key0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for key_type in [vta_keys::KeyType::Ed25519, vta_keys::KeyType::X25519] {
+        let out = crate::operations::keys::create_key(
+            &h.state.keys_ks,
+            &h.state.internal_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &h.state.acl_ks,
+            &crate::test_support::super_admin_claims(),
+            crate::operations::keys::CreateKeyParams {
+                owner_handle: None,
+                key_type,
+                internal: false,
+                derivation_path: Some(key0_record.derivation_path.clone()),
+                key_id: Some("revived".into()),
+                mnemonic: None,
+                label: None,
+                context_id: Some(CONTEXT.into()),
+            },
+            "test",
+        )
+        .await;
+        assert!(
+            matches!(out, Err(vti_common::error::AppError::Conflict(_))),
+            "{:?}",
+            out.map(|r| r.key_id)
+        );
+    }
+}
+
+/// #3252 review, low 5: a record with no seed generation (`None`, read as
+/// generation 0 when its key is derived) and one stamped `Some(0)` at the
+/// same path hold one secret — the X25519 record at a legacy Ed25519 key's
+/// path is retired with it.
+#[tokio::test]
+async fn a_legacy_records_seed_generation_is_generation_zero() {
+    use crate::operations::dids::role_keys::removal_scope;
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, mut key0_record) = first_key(&h, &did).await;
+    assert_eq!(key0_record.seed_id.unwrap_or(0), 0, "the fixture's seed");
+    // The identity's key, a legacy record with no generation.
+    key0_record.seed_id = None;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&key0), &key0_record)
+        .await
+        .unwrap();
+    // An X25519 record at its path, stamped generation 0.
+    let converted = "converted-x25519-g0".to_string();
+    let x_pub = multibase::encode(
+        multibase::Base::Base58Btc,
+        [&[0xec, 0x01][..], &[9u8; 32][..]].concat(),
+    );
+    plant_record(&h, &key0_record, &converted, Some(CONTEXT), &x_pub).await;
+    let mut r = record(&h, &converted).await;
+    r.key_type = vta_sdk::keys::KeyType::X25519;
+    r.seed_id = Some(0);
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&converted), &r)
+        .await
+        .unwrap();
+    let scope = removal_scope(
+        &h.state.keys_ks,
+        &did,
+        Some(CONTEXT),
+        &[(key0.clone(), key0_record.public_key.clone())],
+        &[],
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = scope
+        .retire
+        .iter()
+        .map(|(_, _, r)| r.key_id.clone())
+        .collect();
+    assert!(ids.contains(&converted), "{ids:?}");
+}
+
+/// #3253 review: deleting a `did:webvh` leaves a tombstone of each derived
+/// key's derivation path it deletes.
+#[tokio::test]
+async fn a_deleted_identitys_key_paths_are_tombstoned() {
+    let h = H::new().await;
+    let did = h.level_one().await;
+    let (key0, key0_record) = first_key(&h, &did).await;
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(&h.state, resolver);
+    crate::operations::did_webvh::delete_did_webvh(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        &did,
+        None,
+        "test",
+    )
+    .await
+    .expect("deleted");
+    assert!(
+        h.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&key0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tombstone: Value = h
+        .state
+        .keys_ks
+        .get(format!(
+            "{}{}",
+            crate::operations::key_custody::RETIRED_PATH_PREFIX,
+            key0_record.derivation_path
+        ))
+        .await
+        .unwrap()
+        .expect("the deleted identity's key path is tombstoned");
+    assert_eq!(tombstone["keyId"], json!(key0));
+    assert_eq!(tombstone["publicKey"], json!(key0_record.public_key));
+}
+
+async fn import(
+    h: &H,
+    key_type: vta_keys::KeyType,
+    bytes: &[u8],
+    label: &str,
+) -> Result<String, vti_common::error::AppError> {
+    crate::operations::keys::import_key(
+        &h.state.keys_ks,
+        &h.state.imported_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+        &crate::test_support::super_admin_claims(),
+        crate::operations::keys::ImportKeyParams {
+            key_type,
+            private_key_bytes: bytes.to_vec(),
+            label: Some(label.into()),
+            context_id: Some(CONTEXT.into()),
+            owner_handle: None,
+        },
+        "test",
+    )
+    .await
+    .map(|r| r.key_id)
+}
+
+/// #3253 review: `keys/import` of a retired key's material is refused and
+/// audited — as itself, as the X25519 key converted from it, and when only a
+/// deleted record's tombstone remembers it.
+#[tokio::test]
+async fn importing_a_retired_keys_material_is_refused() {
+    let h = H::new().await;
+    let secret = [0x5au8; 32];
+    let first = import(&h, vta_keys::KeyType::Ed25519, &secret, "imported-once")
+        .await
+        .expect("imported");
+    let mut r = record(&h, &first).await;
+    r.status = vta_sdk::keys::KeyStatus::Revoked;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&first), &r)
+        .await
+        .unwrap();
+    let again = import(&h, vta_keys::KeyType::Ed25519, &secret, "imported-again").await;
+    assert!(
+        matches!(again, Err(vti_common::error::AppError::Conflict(_))),
+        "{again:?}"
+    );
+    let x = affinidi_crypto::ed25519::ed25519_private_to_x25519(&secret);
+    let converted = import(&h, vta_keys::KeyType::X25519, &x, "imported-x").await;
+    assert!(
+        matches!(converted, Err(vti_common::error::AppError::Conflict(_))),
+        "{converted:?}"
+    );
+
+    // Only a tombstone remembers the key.
+    let other = [0x6bu8; 32];
+    let public = {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&other);
+        vta_sdk::did_key::ed25519_multibase_pubkey(&sk.verifying_key().to_bytes())
+    };
+    h.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}m/26'/2'/1'/77'",
+                crate::operations::key_custody::RETIRED_PATH_PREFIX
+            ),
+            &json!({ "keyId": "deleted-key", "publicKey": public }),
+        )
+        .await
+        .unwrap();
+    let tombstoned = import(&h, vta_keys::KeyType::Ed25519, &other, "imported-t").await;
+    assert!(
+        matches!(tombstoned, Err(vti_common::error::AppError::Conflict(_))),
+        "{tombstoned:?}"
+    );
+    assert!(h.audit_text().await.contains("retired, revoked or deleted"));
+
+    // Material no retired record holds still imports.
+    import(
+        &h,
+        vta_keys::KeyType::Ed25519,
+        &[0x7cu8; 32],
+        "imported-fresh",
+    )
+    .await
+    .expect("fresh material imports");
 }

@@ -80,37 +80,7 @@ pub struct WebsDeps<'a> {
     /// role keys takes each replaced key out of all of them, so nothing uses
     /// it until the restart loads the new ones (VTI-KEY-122, VTI-KEY-125).
     /// `None` where there is no running service (setup, offline).
-    pub identity_secrets: Option<&'a dyn OwnSecretHolders>,
-}
-
-/// Where a running VTA holds its own identity's secrets.
-pub trait OwnSecretHolders: Send + Sync {
-    /// Every resolver holding them now: the shared one (reply proofs, the
-    /// bridge's document signer, the audit checkpoint) and the live
-    /// messaging session's own copy, which `connect_once` loads from it
-    /// (DIDComm, TSP). Read at the moment of use, so a session that
-    /// reconnected since the request began is the one reached.
-    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>;
-}
-
-impl OwnSecretHolders for crate::server::AppState {
-    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
-        let mut out = Vec::new();
-        if let Some(shared) = &self.secrets_resolver {
-            out.push((**shared).clone());
-        }
-        #[cfg(any(feature = "didcomm", feature = "tsp"))]
-        if let Some(atm) = self.didcomm_bridge.atm() {
-            out.push(atm.get_tdk().secrets_resolver().clone());
-        }
-        out
-    }
-}
-
-impl OwnSecretHolders for Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
-    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
-        self.clone()
-    }
+    pub identity_secrets: Option<&'a dyn crate::operations::own_identity::OwnSecretHolders>,
 }
 
 impl<'a> WebsDeps<'a> {

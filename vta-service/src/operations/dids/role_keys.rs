@@ -728,7 +728,7 @@ pub(crate) fn material(multibase_key: &str) -> Option<Vec<u8>> {
 /// material.
 struct OwnKey {
     path: String,
-    seed_id: Option<u32>,
+    seed_id: u32,
     material: Option<Vec<u8>>,
 }
 
@@ -749,8 +749,9 @@ struct OwnKey {
 /// - A record is the identity's own when it is named under `did`, derived and
 ///   of the identity's context; or when it is **another record of the same
 ///   secret**: derived, of the same context, at the same derivation path as
-///   one of the identity's keys, and either of equal material or of the same
-///   seed generation. That covers the named record `vta/webvh/dids/create`
+///   one of the identity's keys (compared parsed: `05'` is `5'`), and either of
+///   equal material or of the same seed generation (`None` read as 0, as the
+///   seed store reads it). That covers the named record `vta/webvh/dids/create`
 ///   leaves beside the `{did}#key-0` it writes (`signing_key_id`), and an
 ///   X25519 record at an Ed25519 key's path, whose secret is converted from
 ///   it (`vta-keys` `derive_x25519`). Nobody outside a super-admin can plant
@@ -791,7 +792,7 @@ pub async fn removal_scope(
                 seed_id,
             } if context.is_none_or(|c| c == context_id) => Some(OwnKey {
                 path: derivation_path.clone(),
-                seed_id: Some(*seed_id),
+                seed_id: *seed_id,
                 material: material(&k.public_key_multibase),
             }),
             _ => None,
@@ -840,7 +841,7 @@ pub async fn removal_scope(
         if named_for(&record, did, context) {
             own.push(OwnKey {
                 path: record.derivation_path.clone(),
-                seed_id: record.seed_id,
+                seed_id: record.seed_id.unwrap_or(0),
                 material: mat,
             });
             scope.retire.push((raw_key, value, record));
@@ -856,8 +857,11 @@ pub async fn removal_scope(
             && in_context(&record)
             && !record.derivation_path.is_empty()
             && own.iter().any(|k| {
-                k.path == record.derivation_path
-                    && ((k.material.is_some() && k.material == mat) || k.seed_id == record.seed_id)
+                crate::operations::key_custody::same_derivation_path(
+                    &k.path,
+                    &record.derivation_path,
+                ) && ((k.material.is_some() && k.material == mat)
+                    || k.seed_id == record.seed_id.unwrap_or(0))
             });
         if same_secret {
             match binding(keys_ks, &record.key_id).await? {

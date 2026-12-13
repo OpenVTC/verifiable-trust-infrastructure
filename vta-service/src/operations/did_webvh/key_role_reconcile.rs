@@ -344,13 +344,12 @@ pub enum MarkResolution {
     /// The identity's document no longer lists the key: its record is
     /// retired.
     Retired,
-    /// The identity still lists the key, and its host publishes nothing past
-    /// the local head: the mark is lifted.
-    Lifted,
-    /// The identity still lists the key locally, but its host publishes
-    /// something else, or could not be read: the entry that removes the key
-    /// may be out, so the mark stays, refusing the key, and is alerted. `vta
-    /// key-roles marks lift` is the operator's exit.
+    /// The identity's local document still lists the key: the mark stays,
+    /// refusing the key, and is alerted. Nothing the VTA can read tells
+    /// whether the entry removing it is out — a restored head may predate
+    /// it, and a host (or wherever a self-published log was put) may hold it
+    /// and serve the older log — so only an operator lifts it, audited (`vta
+    /// key-roles marks lift`).
     Kept,
 }
 
@@ -362,12 +361,13 @@ pub enum MarkResolution {
 /// - if the identity's document no longer lists the key, or the identity is
 ///   gone, its record is retired — the key was removed, and a removed key is
 ///   used for nothing (VTI-KEY-125);
-/// - if the document lists it, the mark is lifted only when the identity is
-///   self-published or its host is read publishing exactly the local log: a
-///   restore can bring back a head older than an entry the host already
-///   publishes, and that entry may be the one removing the key. Otherwise the
-///   mark is kept and alerted ([`MarkResolution::Kept`]). A hostile host can
-///   at most keep a key refused, never lift past what the local log shows.
+/// - if the document lists it, the mark is **never lifted automatically**,
+///   hosted or self-published: the plan that marked it may have published an
+///   entry removing the key that a restored head predates, and a host can
+///   hold that entry while serving exactly the older log, then publish it
+///   later, validly signed (#3252 review). The mark is kept and alerted
+///   ([`MarkResolution::Kept`]); the decision is the operator's, through the
+///   audited `vta key-roles marks lift`.
 ///
 /// "Lists" means a verification method with the key's own id, or one of the
 /// same material whose own record no role binding holds (a level-1 method
@@ -375,11 +375,11 @@ pub enum MarkResolution {
 /// under the role's id, held by its binding: the named record is then a
 /// second record of the role's key, and is retired (VTI-KEY-071).
 ///
-/// Each mark is spent compare-and-set against the plan it names, so a mark a
-/// later plan wrote meanwhile is never spent for this one. Each resolution
-/// is logged with `security_alert`, and a retirement or lift audited
-/// [`MARK_RESOLVED_ACTION`]. A mark this build cannot read is left, refusing
-/// its key, and alerted.
+/// A mark is spent compare-and-set against the plan it names, so a mark a
+/// later plan wrote meanwhile is never spent for this one. A retirement is
+/// audited [`MARK_RESOLVED_ACTION`]; every resolution is logged with
+/// `security_alert`. A mark this build cannot read is left, refusing its key,
+/// and alerted.
 pub async fn resolve_orphaned_marks(
     deps: &AppendDeps<'_>,
     actor: &str,
@@ -435,42 +435,25 @@ pub async fn resolve_orphaned_marks(
                 }
             }
         }
-        let resolution = match (&head, listed) {
-            (Some(head), true) => {
-                if !host_released(deps, head).await {
-                    error!(
-                        security_alert = true,
-                        key_id = %key_id,
-                        did = %mark.did,
-                        preview_id = %mark.preview_id,
-                        "a pending retirement whose plan is gone is kept: the identity's host \
-                         publishes past its local head, or could not be read, so the entry \
-                         removing the key may be out; the key stays refused until the host \
-                         agrees or an operator lifts it (vta key-roles marks lift)"
-                    );
-                    out.push((key_id, MarkResolution::Kept));
-                    continue;
-                }
-                if !resolve_mark(keys_ks, &key_id, &mark.preview_id, false).await? {
-                    continue;
-                }
-                MarkResolution::Lifted
-            }
-            _ => {
-                if !resolve_mark(keys_ks, &key_id, &mark.preview_id, true).await? {
-                    continue;
-                }
-                MarkResolution::Retired
-            }
-        };
+        if listed {
+            error!(
+                security_alert = true,
+                key_id = %key_id,
+                did = %mark.did,
+                preview_id = %mark.preview_id,
+                "a pending retirement whose plan is gone is kept: the identity still lists the \
+                 key locally, but the entry removing it may already be out, so the key stays \
+                 refused until an operator lifts it (vta key-roles marks lift)"
+            );
+            out.push((key_id, MarkResolution::Kept));
+            continue;
+        }
+        if !resolve_mark(keys_ks, &key_id, &mark.preview_id, true).await? {
+            continue;
+        }
         let detail = format!(
-            "previewId={} did={} resolution={}",
-            mark.preview_id,
-            mark.did,
-            match resolution {
-                MarkResolution::Retired => "retired (the document no longer lists the key)",
-                _ => "lifted (the document lists the key and its host publishes no more)",
-            }
+            "previewId={} did={} resolution=retired (the document no longer lists the key)",
+            mark.preview_id, mark.did,
         );
         warn!(security_alert = true, key_id = %key_id, detail = %detail,
             "a pending retirement whose plan is gone was resolved");
@@ -485,7 +468,7 @@ pub async fn resolve_orphaned_marks(
             Some(&detail),
         )
         .await;
-        out.push((key_id, resolution));
+        out.push((key_id, MarkResolution::Retired));
     }
     Ok(out)
 }

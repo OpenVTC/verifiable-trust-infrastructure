@@ -4270,6 +4270,15 @@ impl MessagingConnect {
             .as_ref()
             .ok_or_else(|| "no secrets resolver available".to_string())?;
 
+        // Held from the copy of this VTA's own secrets until the session is
+        // installed (`set_messaging`), as a rotation of its own keys holds it
+        // while it removes them from every holder: the new session never
+        // authenticates, encrypts or signs with a key retired meanwhile
+        // (VTI-KEY-122, VTI-KEY-125; #3253 review).
+        let own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
+            .lock()
+            .await;
+
         // Collect secrets using the VM IDs from init_auth (correct for both
         // did:key and did:webvh — avoids hardcoding #key-0/#key-1 fragments).
         let mut secrets = Vec::new();
@@ -4308,6 +4317,33 @@ impl MessagingConnect {
             messaging.profile.clone(),
             vta_did.to_string(),
         );
+
+        // A belt to `OWN_SECRETS_LOCK`: read the shared resolver again now
+        // that this session is the installed one; an own id it no longer
+        // holds is a retired key, and leaves this copy too (VTI-KEY-122,
+        // VTI-KEY-125). A rotation after the lock is released reaches this
+        // session through the bridge (`OwnSecretHolders`).
+        {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            let session = messaging.atm.get_tdk().secrets_resolver();
+            for id in [
+                app_state.signing_vm_id.as_deref(),
+                app_state.ka_vm_id.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if sr.get_secret(id).await.is_none() && session.get_secret(id).await.is_some() {
+                    session.remove_secret(id).await;
+                    error!(
+                        security_alert = true,
+                        key_id = id,
+                        "a key retired while the messaging session connected was taken out of it"
+                    );
+                }
+            }
+        }
+        drop(own_secrets);
 
         // Register the config-loaded mediator in the listener registry so the
         // delegated step-up push (buffered through the registry) can reach

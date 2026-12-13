@@ -136,7 +136,7 @@ impl Fixture {
             identity_secrets: self
                 .identity_secrets
                 .as_ref()
-                .map(|v| v as &dyn super::OwnSecretHolders),
+                .map(|v| v as &dyn crate::operations::own_identity::OwnSecretHolders),
         }
     }
 
@@ -1798,5 +1798,90 @@ fn a_publication_is_checked_against_the_hosts_did_id_not_its_url() {
     assert!(
         check_published(&answer(None), did, mnemonic).is_err(),
         "an answer naming no identifier is refused"
+    );
+}
+
+/// Holders that change while a test runs, as the bridge's installed session
+/// does on a reconnect.
+struct InstalledHolders(
+    std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+);
+
+impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
+    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// #3253 review: a rotation of this VTA's own keys that starts while a
+/// messaging connect is between copying the secrets and installing its
+/// session waits for it (`OWN_SECRETS_LOCK`), then reaches the installed
+/// session — so the new session never holds the retired key once the
+/// rotation returns, and holds it at no point after the rotation removes it.
+#[tokio::test]
+async fn a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    f.config.vta_did = Some(created.did.clone());
+    let old_operational = record(&f, &created.did)
+        .await
+        .operational_key_id
+        .clone()
+        .unwrap();
+    let secret =
+        |id: &str| affinidi_secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None);
+    let (shared, _t1) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+    shared.insert(secret(&old_operational)).await;
+    let installed = InstalledHolders(std::sync::Mutex::new(vec![shared.clone()]));
+    let published_before = host.published.lock().unwrap().len();
+
+    // The connect: it holds the lock while it copies the secrets and builds
+    // its session.
+    let connecting = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
+    let (session, _t2) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+    session.insert(secret(&old_operational)).await;
+
+    let mut deps = f.deps();
+    deps.identity_secrets = Some(&installed);
+    let claims = crate::test_support::super_admin_claims();
+    let rotation = rotate_did_webs_role_keys(
+        &deps,
+        &claims,
+        &created.did,
+        &[KeyRole::Operational],
+        None,
+        &host,
+        "test",
+    );
+    let connect = async {
+        // The rotation has published, and now waits on the lock: it has
+        // taken the key out of nothing yet.
+        for _ in 0..200 {
+            if host.published.lock().unwrap().len() > published_before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(host.published.lock().unwrap().len() > published_before);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            shared.get_secret(&old_operational).await.is_some(),
+            "the rotation waits for the connect in progress"
+        );
+        // The session is installed (`set_messaging`), then the lock released.
+        installed.0.lock().unwrap().push(session.clone());
+        drop(connecting);
+    };
+    let (rotated, ()) = tokio::join!(rotation, connect);
+    assert!(rotated.expect("rotated").own_identity);
+    assert!(shared.get_secret(&old_operational).await.is_none());
+    assert!(
+        session.get_secret(&old_operational).await.is_none(),
+        "the session installed during the rotation is reached"
     );
 }

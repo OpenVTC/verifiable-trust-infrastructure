@@ -80,6 +80,14 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retire_pending:",
             segments: &[Segment::hidden_rest()],
         },
+        // `retired_path:<canonical derivation path>` → the key id whose
+        // record was deleted with its identity or context: the path stays
+        // refused to `keys/create` (VTI-KEY-125). Read by exact key.
+        Family {
+            name: "retired_path",
+            head: b"retired_path:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
         // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
         Family {

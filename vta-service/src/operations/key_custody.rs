@@ -1199,12 +1199,187 @@ pub async fn require_key_in_force(
     )))
 }
 
-/// Refuse a new record at an explicit derivation `path` a retired, revoked or
-/// retiring record holds (#3244 fourth review): a key is a function of the
-/// seed and the path, and an X25519 key is converted from the Ed25519 key at
-/// its path (`vta-keys` `derive_x25519`), so a new record there — of either
-/// type — would bring the retired secret back into use (VTI-KEY-125). Audited
+/// Whether two derivation paths derive the same key: compared parsed, never
+/// as strings, since the parser reads `05'` and `+5'` as `5'` (#3252
+/// review). Two strings that do not both parse are the same only if equal.
+pub(crate) fn same_derivation_path(a: &str, b: &str) -> bool {
+    match (custody::parse_path(a), custody::parse_path(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The `keys` keyspace prefix of a retired derivation path's tombstone:
+/// `retired_path:<canonical path>` → `{"keyId": …}`, the key whose record was
+/// deleted. Left where a record of a derived key is deleted with its
+/// identity or context, so [`refuse_retired_path`] still refuses the path
+/// once no record names it (#3252 review). In `keys`, so it is backed up.
+pub const RETIRED_PATH_PREFIX: &str = "retired_path:";
+
+fn retired_path_key(path: &str) -> String {
+    let canonical = custody::parse_path(path)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|_| path.to_string());
+    format!("{RETIRED_PATH_PREFIX}{canonical}")
+}
+
+/// Delete the record of `key_id`, leaving a tombstone of its derivation path
+/// (and its public key, for [`refuse_retired_material`]) when it is a derived
+/// key, in the same write: a key is a function of the seed and its path, so a
+/// deleted identity's or context's key must not be derivable again at an
+/// explicit path, nor imported (VTI-KEY-125). Compare-and-set on the record
+/// as read, so the tombstone always names the path actually deleted, never a
+/// stale one a concurrent rewrite under the same id replaced (#3253 review).
+pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<(), AppError> {
+    let store_key = crate::keys::store_key(key_id);
+    for _ in 0..3 {
+        let raw = keys_ks.get_raw(store_key.clone()).await?;
+        let mut batch = vti_common::store::Batch::new();
+        match &raw {
+            Some(raw) => {
+                batch.require_unchanged(store_key.clone(), raw.to_vec());
+            }
+            None => {
+                batch.require_absent(store_key.clone());
+            }
+        }
+        if let Some(raw) = &raw
+            && let Ok(record) = serde_json::from_slice::<KeyRecord>(raw)
+            && record.origin == vta_sdk::keys::KeyOrigin::Derived
+            && custody::parse_path(&record.derivation_path).is_ok()
+        {
+            batch.insert(
+                retired_path_key(&record.derivation_path),
+                &serde_json::json!({ "keyId": key_id, "publicKey": record.public_key }),
+            )?;
+        }
+        batch.remove(store_key.clone());
+        if keys_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(());
+        }
+    }
+    Err(AppError::Conflict(format!(
+        "the record of key `{key_id}` kept changing while it was being deleted; try again"
+    )))
+}
+
+/// The key material a public key names (multicodec bytes), and, for an
+/// Ed25519 key, the X25519 key converted from it: a secret imported as either
+/// is the same secret.
+fn materials_of(public_key: &str) -> Vec<Vec<u8>> {
+    let Some(m) = crate::operations::dids::role_keys::material(public_key) else {
+        return Vec::new();
+    };
+    let mut out = vec![m.clone()];
+    if m.len() == 34
+        && m[..2] == [0xed, 0x01]
+        && let Ok(ed) = <[u8; 32]>::try_from(&m[2..])
+        && let Ok(x) = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed)
+    {
+        out.push([&[0xec, 0x01][..], &x[..]].concat());
+    }
+    out
+}
+
+/// Refuse an import (`keys/import`) of key material a retired, revoked or
+/// retiring record holds, or a deleted record's tombstone names — or the
+/// X25519 key converted from such an Ed25519 key (#3253 review). An admin who
+/// exported a key before it was retired holds its bytes; importing them would
+/// put the retired secret back in use under a new id (VTI-KEY-125). Audited
 /// as a custody refusal and logged with `security_alert`.
+pub async fn refuse_retired_material(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    public_key: &str,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(target) = crate::operations::dids::role_keys::material(public_key) else {
+        return Ok(());
+    };
+    let mut holder: Option<String> = None;
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if !materials_of(&record.public_key).contains(&target) {
+            continue;
+        }
+        if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
+            holder = Some(record.key_id);
+            break;
+        }
+    }
+    if holder.is_none() {
+        for (_, value) in keys_ks.prefix_iter_raw(RETIRED_PATH_PREFIX).await? {
+            let Ok(t) = serde_json::from_slice::<serde_json::Value>(&value) else {
+                continue;
+            };
+            if t["publicKey"]
+                .as_str()
+                .is_some_and(|pk| materials_of(pk).contains(&target))
+            {
+                holder = Some(t["keyId"].as_str().unwrap_or("(a deleted key)").to_string());
+                break;
+            }
+        }
+    }
+    let Some(key_id) = holder else {
+        return Ok(());
+    };
+    let reason = format!(
+        "the imported key is key `{key_id}`'s, which has been retired, revoked or deleted (or is \
+         being retired); a retired key is used for nothing"
+    );
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %key_id,
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason = %reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Conflict(reason))
+}
+
+/// Refuse an explicit derivation `path` that is not written in its canonical
+/// form (`m/26'/2'/1'/5'`, not `…/05'` or `…/+5'`): a record names its key's
+/// path one way, so no comparison of it can be led astray by a second
+/// spelling (#3252 review). `malformedRequest`, naming the canonical form.
+pub fn require_canonical_path(path: &str) -> Result<(), AppError> {
+    let parsed = custody::parse_path(path).map_err(|e| AppError::Validation(e.to_string()))?;
+    let canonical = parsed.to_string();
+    if canonical != path {
+        return Err(AppError::Validation(format!(
+            "derivationPath `{path}` is not in canonical form: write it as `{canonical}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a new record at an explicit derivation `path` a retired, revoked or
+/// retiring record holds (#3244 fourth review), or that a deleted record's
+/// tombstone holds ([`RETIRED_PATH_PREFIX`], #3252 review): a key is a
+/// function of the seed and the path, and an X25519 key is converted from the
+/// Ed25519 key at its path (`vta-keys` `derive_x25519`), so a new record there
+/// — of either type — would bring the retired secret back into use
+/// (VTI-KEY-125). Paths are compared parsed, so no second spelling of one
+/// gets past ([`same_derivation_path`]). Audited as a custody refusal and
+/// logged with `security_alert`.
 pub async fn refuse_retired_path(
     keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
@@ -1213,47 +1388,60 @@ pub async fn refuse_retired_path(
     audit_sink: &vta_audit::SharedAuditSink,
     channel: &str,
 ) -> Result<(), AppError> {
-    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
-        let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
-            continue;
-        };
-        if record.derivation_path != path {
-            continue;
-        }
-        if key_out_of_force(keys_ks, &record.key_id).await.is_none() {
-            continue;
-        }
-        let reason = format!(
-            "derivation path `{path}` belongs to key `{}`, which has been retired or revoked \
-             (or is being retired); no new key is made from it",
-            record.key_id
+    let mut holder: Option<String> = None;
+    if let Some(raw) = keys_ks.get_raw(retired_path_key(path)).await? {
+        holder = Some(
+            serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v["keyId"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "(a deleted key)".to_string()),
         );
-        error!(
-            audit = true,
-            security_alert = true,
-            actor = %auth.did,
-            key_id = %record.key_id,
-            context_id = context_id.unwrap_or("-"),
-            channel,
-            reason = %reason,
-            "key custody violation refused",
-        );
-        audit::record_with_detail_best_effort(
-            audit_sink,
-            CUSTODY_VIOLATION_ACTION,
-            &auth.did,
-            Some(&record.key_id),
-            "denied",
-            Some(channel),
-            context_id,
-            Some(&reason),
-        )
-        .await;
-        return Err(AppError::Conflict(format!(
-            "{reason}. Omit `derivationPath` and the VTA allocates a fresh one"
-        )));
     }
-    Ok(())
+    if holder.is_none() {
+        for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+            let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+                continue;
+            };
+            if !same_derivation_path(&record.derivation_path, path) {
+                continue;
+            }
+            if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
+                holder = Some(record.key_id);
+                break;
+            }
+        }
+    }
+    let Some(key_id) = holder else {
+        return Ok(());
+    };
+    let reason = format!(
+        "derivation path `{path}` belongs to key `{key_id}`, which has been retired, revoked or \
+         deleted (or is being retired); no new key is made from it"
+    );
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %key_id,
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason = %reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(&reason),
+    )
+    .await;
+    Err(AppError::Conflict(format!(
+        "{reason}. Omit `derivationPath` and the VTA allocates a fresh one"
+    )))
 }
 
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).

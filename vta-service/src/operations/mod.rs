@@ -85,6 +85,9 @@ pub mod keys;
 pub mod memory;
 pub mod notifications;
 pub mod outbound;
+/// The VTA's own identity's live secrets and the lock serialising a
+/// messaging connect with a rotation of its own keys. Never feature-gated.
+pub mod own_identity;
 /// Passkey login — DID-VM-resolved WebAuthn assertion verification.
 /// Drives `vta/auth/passkey-login-{start,finish}/1.0` trust-tasks.
 /// Distinct from [`passkey_vms`] which handles VM *enrolment*.
