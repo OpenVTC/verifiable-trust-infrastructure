@@ -1169,11 +1169,14 @@ jobs:
   # `cancelled`, which reads as though a human cancelled the run. #1575 spent
   # three attempts getting one verdict out of it. Budget the tail, not the mean.
   #
-  # It is now five parallel `Feature combos (<group>)` jobs of ~6-11 minutes
+  # It is now six parallel `Feature combos (<group>)` jobs of ~6-16 minutes
   # each, grouped so the steps of a group share their dependency builds. Every
   # step, command and comment is the same as in the single job; only which job
-  # it runs in changed. The shared preamble (system packages, toolchain, one
-  # build cache, per job) is `.github/actions/feature-combos-setup`.
+  # it runs in changed. (One exception: the VTA's four mediator-backed test
+  # steps are one nextest invocation since 2026-12-13, because their four
+  # feature sets compiled the VTA four times; see `features-mediator-vta`.)
+  # The shared preamble (system packages, toolchain, one build cache, per
+  # job) is `.github/actions/feature-combos-setup`.
   #
   # Each group is gated on its OWN packages: `affects` derives a list from
   # the group's `-p` flags (scripts/ci-feature-combo-pkgs.sh <job-key>), so a
@@ -1190,7 +1193,11 @@ jobs:
   # minutes warm and took 22-30 cold on 2026-10-21, so the 30 minutes this was
   # (~3x the warm time) cancelled the cold runs. 45 is ~1.5x the cold time.
   # Cold runs should now be rare (cache-prune.yml), but a cold cache is still
-  # what the budget has to cover.
+  # what the budget has to cover. (The exception is `features-mediator-vta`,
+  # at 40 from the same rule on its own estimate. `Feature combos
+  # (mediator-backed)` was at 60 from 2026-12-02 after a cold build plus the
+  # HCP harness was cancelled at 45, and still overran it once; it is now
+  # `features-mediator-vta` and `features-mediator-vtc`.)
 
   features-vta-service-builds:
     # The narrowed vta-service builds: one `cargo check` or `clippy` per feature
@@ -1408,23 +1415,157 @@ jobs:
           echo "gzipped:  $(( $(gzip -9 -c "$f" | wc -c) / 1024 )) KB"
           (cd target/npm/vti-rooms-wasm && npm pack --dry-run)
 
-  features-mediator:
-    # Behaviour tests that stand up a real embedded mediator, grouped because
-    # they share the messaging/mediator dependency stack. ~9 min (room-host 3.2,
-    # transport harness 3.5, VTC TSP receive 2.0, registry round trip 0.1).
-    # 60 minutes since 2026-12-02: a cold build plus the HCP harness was
-    # cancelled at 45.
-    name: Feature combos (mediator-backed)
+  features-mediator-vta:
+    # The VTA's behaviour tests that stand up a real embedded mediator:
+    # `vta-service`, `vta-mcp` and `vta-test-support`, all of which build
+    # `vta-service` with its mediator-backed transports.
+    #
+    # Half of what was `Feature combos (mediator-backed)` until 2026-12-13
+    # (the other half is `features-mediator-vtc`). That job ran these as four
+    # `cargo test` steps, each with its own feature set, so the VTA stack was
+    # compiled four times over, one after another: transport harness 10-13.6
+    # min, hcp 6.2-6.5, vta-mcp HCP client 3.4-10.6, vta-test-support 3.3-6,
+    # on three runs where the whole job took ~44 minutes and one was cancelled
+    # at its 60. The time was compiles, not tests. Here they are ONE nextest
+    # invocation over the union of the features, so `vta-service`, `vta-sdk`
+    # and `vti-common` build once (the unit graph: `vta-service` lib 4 builds
+    # -> 1, its test binaries 5 -> 3, `vta-sdk` 3 -> 1).
+    #
+    # Locally the selected tests take ~35 s; the rest is the one build. ~15-20
+    # min expected on a runner, counting the third-party crates it rebuilds
+    # from the shared cache (see `features-mediator-vtc`), ~25 cold. 40
+    # minutes is ~1.5x the cold time (the rule in the Feature combos header).
+    name: Feature combos (mediator-backed VTA)
     needs: [clippy, affects]
-    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator != 'false' }}
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator_vta != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # Restores the cache `features-mediator-vtc` saves, and saves none of its
+      # own; see that job for the sizing.
       - uses: ./.github/actions/feature-combos-setup
+        with:
+          cache-shared-key: features-mediator
+          cache-save: "false"
+
+      # The same pinned, checksum-verified release the Test jobs install; see
+      # the comment on `Install cargo-nextest` in `test` for why it is pinned.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.150
+
+      # What the four steps tested, each clause of FEATURE_TESTS selecting
+      # exactly what one of them selected:
+      #
+      # - `transport-harness` is not a default feature, so `cargo test
+      #   --workspace` never compiles `MockVta::start_with_transports` — the
+      #   harness that exists so an *external* consumer can drive a Trust Task
+      #   over DIDComm/TSP against the real dispatch spine. Left to the default
+      #   job, a refactor breaks it silently and the consumer finds out. It also
+      #   runs a real embedded mediator and a real websocket handshake, so it is
+      #   a behaviour test, not a compile check — run it, don't just build it.
+      #   (Was `cargo test -p vta-service --features transport-harness
+      #   transport_harness_tests`. That module moved to `vta-test-support` in
+      #   #2730, so the filter had matched no vta-service test since — 0 run;
+      #   the step was a 10-13 minute compile. Its tests run in the
+      #   `package(vta-test-support)` clause below.)
+      #
+      # - The Human Context Protocol provider's tests (`hcp`, off by default, so
+      #   no other test step compiles them): the spine's own (`trust_tasks::hcp`)
+      #   and the V0 demo end to end (`hcp_demo`, task A9), which needs
+      #   `MockVta`'s transports — `vta-test-support/transport-harness`, named
+      #   here because a feature cannot reach a path-only dev-dependency. The
+      #   demo compares its transcript with `tests/it/hcp_demo.transcript.golden.txt`.
+      #   (Was `-p vta-service --features hcp,vta-test-support/transport-harness
+      #   --lib --test it -- hcp`: the lib and `it` binaries, names containing
+      #   `hcp`.)
+      #
+      # - `vta-mcp`'s HCP client end to end (`src/hcp_e2e.rs`): over TSP and over
+      #   DIDComm against a real VTA with `hcp` and the embedded mediator, the
+      #   revocation notice received and acknowledged. Feature `hcp-e2e` builds
+      #   the VTA, so no other step compiles it. (Was `-p vta-mcp --features
+      #   hcp-e2e -- hcp_e2e`.)
+      #
+      # - `vta-test-support`'s own harness tests (`transport_harness_tests`,
+      #   `vault_release_didcomm`, `inbox_unprocessable`, …): `transport-harness`
+      #   is not a default feature, so no other step builds them. (Was `-p
+      #   vta-test-support --features transport-harness --tests`: all of them.)
+      #
+      # The union is safe because these features are additive for the selected
+      # tests. The one test that asserts a feature's ABSENCE,
+      # `trust_tasks::hcp_off` (`cfg(not(feature = "hcp"))`), was never selected
+      # (step 2 built with `hcp`, so it did not exist there), and nothing
+      # selected asserts `cfg!(feature = "hcp")` or `transport-harness` either
+      # way. What does change: vta-mcp's and vta-test-support's VTA now has
+      # vta-service's default features as well, the same build the hcp demo
+      # always ran on. A `transport-harness` build WITHOUT `hcp` (what an
+      # external consumer gets) still compiles in `Test (workspace)`, where
+      # `tests/e2e` turns the feature on under `--workspace`.
+      #
+      # Counted with `cargo nextest list` against `cargo test -- --list` on the
+      # old commands when this landed: 228 tests both ways (0 + 186 + 2 + 40),
+      # the same names, none lost.
+      - name: VTA over a real mediator (harness, hcp, vta-mcp HCP client, vta-test-support)
+        env:
+          FEATURE_TESTS: >-
+            package(vta-test-support)
+            | (package(vta-service) & (kind(lib) | binary_id(vta-service::it)) & test(hcp))
+            | (package(vta-mcp) & test(hcp_e2e))
+        run: |
+          cargo nextest run --profile ci --no-fail-fast \
+            -p vta-service -p vta-mcp -p vta-test-support \
+            --features vta-service/transport-harness,vta-service/hcp,vta-test-support/transport-harness,vta-mcp/hcp-e2e \
+            -E "$FEATURE_TESTS"
+
+  features-mediator-vtc:
+    # room-host's and the VTC's behaviour tests that stand up a real embedded
+    # mediator. The other half of what was `Feature combos (mediator-backed)`
+    # until 2026-12-13 (see `features-mediator-vta`). ~16-21 min of steps on
+    # the pre-split timings (room-host 6.6-8.3, VTC TSP receive 9.5-12.9; the
+    # registry round trip and the soak-target check ~0, reusing the TSP
+    # receive step's build).
+    #
+    # Two builds, not one invocation as in the VTA half: one cargo command over
+    # both packages would also build vtc-service's lib and bin unit-test
+    # binaries, which `--test it` skips (cargo's target flags apply to every
+    # `-p`), and would move the shared crates' features away from the soak
+    # workflow's exact command, which the last step must reproduce. Each
+    # package's own steps already share one build.
+    #
+    # 45 minutes, ~1.5x a ~30-minute cold run.
+    name: Feature combos (mediator-backed room-host, VTC)
+    needs: [clippy, affects]
+    if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_mediator_vtc != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ONE build cache for both mediator-backed groups, saved from here and
+      # only restored by `features-mediator-vta`. The repository's caches sat
+      # at ~23.8 of the 25 GB allowance when this was split, with evictions
+      # already sending jobs cold, and the single job's cache was 6.45 GB.
+      # Measured on the third-party artifacts each half builds (2026-12-13):
+      # two caches would be ~7.1 GB together; this half's alone is ~4.3 GB.
+      # This half saves because its set is the larger and covers more of the
+      # other's (88% of the VTA half's units, 67% of its bytes; the other way
+      # round, 66% and 45%) and because it is the longer job, so it is the
+      # one that should start warm. The VTA half rebuilds the rest each run
+      # (~0.9 GB, mostly the mediator stack under a different `tokio`
+      # feature set) and still finishes first. The key, `features-mediator`,
+      # is the one the single job's cache had, so it carries on from it.
+      # rust-cache strips workspace members before saving, and the workflow's
+      # `CARGO_PROFILE_*_DEBUG=line-tables-only` applies here as everywhere.
+      - uses: ./.github/actions/feature-combos-setup
+        with:
+          cache-shared-key: features-mediator
 
       # `room-host`'s mediator listener is behind a non-default feature, so
       # `cargo test --workspace` never compiles it — the same hole the transport
@@ -1433,38 +1574,6 @@ jobs:
       # wrong id, which compiles perfectly.
       - name: room-host didcomm + tsp
         run: cargo test -p room-host --features didcomm --no-fail-fast
-
-      # `transport-harness` is not a default feature, so `cargo test
-      # --workspace` never compiles `MockVta::start_with_transports` — the
-      # harness that exists so an *external* consumer can drive a Trust Task
-      # over DIDComm/TSP against the real dispatch spine. Left to the default
-      # job, a refactor breaks it silently and the consumer finds out. It also
-      # runs a real embedded mediator and a real websocket handshake, so it is
-      # a behaviour test, not a compile check — run it, don't just build it.
-      - name: vta-service mediator-backed transport harness
-        run: cargo test -p vta-service --features transport-harness --no-fail-fast transport_harness_tests
-
-      # The Human Context Protocol provider's tests (`hcp`, off by default, so
-      # no other test step compiles them): the spine's own (`trust_tasks::hcp`)
-      # and the V0 demo end to end (`hcp_demo`, task A9), which needs
-      # `MockVta`'s transports — `vta-test-support/transport-harness`, named
-      # here because a feature cannot reach a path-only dev-dependency. The
-      # demo compares its transcript with `tests/it/hcp_demo.transcript.golden.txt`.
-      - name: vta-service hcp (the spine's tests and the V0 demo over a real mediator)
-        run: cargo test -p vta-service --features hcp,vta-test-support/transport-harness --no-fail-fast --lib --test it -- hcp
-
-      # `vta-mcp`'s HCP client end to end (`src/hcp_e2e.rs`): over TSP and over
-      # DIDComm against a real VTA with `hcp` and the embedded mediator, the
-      # revocation notice received and acknowledged. Feature `hcp-e2e` builds
-      # the VTA, so no other step compiles it.
-      - name: vta-mcp HCP client over a real mediator
-        run: cargo test -p vta-mcp --features hcp-e2e --no-fail-fast -- hcp_e2e
-
-      # `vta-test-support`'s own harness tests (`vault_release_didcomm`,
-      # `inbox_unprocessable`): `transport-harness` is not a default feature, so
-      # no other step builds them.
-      - name: vta-test-support tests over a real mediator
-        run: cargo test -p vta-test-support --features transport-harness --no-fail-fast --tests
 
       # The VTC's TSP **receive** path. `transport-harness` is not a default
       # feature, so `cargo test --workspace` never builds this; and compiling
@@ -1626,7 +1735,8 @@ jobs:
       features_vta_service_tests: ${{ steps.features_vta_service_tests.outputs.run }}
       features_sdk_tee: ${{ steps.features_sdk_tee.outputs.run }}
       features_rooms: ${{ steps.features_rooms.outputs.run }}
-      features_mediator: ${{ steps.features_mediator.outputs.run }}
+      features_mediator_vta: ${{ steps.features_mediator_vta.outputs.run }}
+      features_mediator_vtc: ${{ steps.features_mediator_vtc.outputs.run }}
       msrv: ${{ steps.msrv.outputs.run }}
       rust: ${{ steps.rust.outputs.run }}
       enclave_proxy: ${{ steps.enclave_proxy.outputs.run }}
@@ -1669,7 +1779,7 @@ jobs:
       # if a `--workspace` step ever makes those flags an incomplete account of
       # what the job builds.
       #
-      # Now that it is five `Feature combos (<group>)` jobs, each group gets its
+      # Now that it is six `Feature combos (<group>)` jobs, each group gets its
       # own answer from its own `-p` flags, so a group runs only when its own
       # packages' closure is touched. The argument is the group's JOB KEY. The
       # list is captured in an assignment first so a refusal from the pkgs
@@ -1698,9 +1808,13 @@ jobs:
         run: |
           pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-rooms)
           bash scripts/ci-affects.sh "$pkgs"
-      - id: features_mediator
+      - id: features_mediator_vta
         run: |
-          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-mediator)
+          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-mediator-vta)
+          bash scripts/ci-affects.sh "$pkgs"
+      - id: features_mediator_vtc
+        run: |
+          pkgs=$(bash scripts/ci-feature-combo-pkgs.sh features-mediator-vtc)
           bash scripts/ci-affects.sh "$pkgs"
       # MSRV asks one question: does the tree still build on the declared
       # `rust-version`? On a pull request the things that move that answer
