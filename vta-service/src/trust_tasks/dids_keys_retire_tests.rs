@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use vta_key_roles::key_use::KeyUse;
 
 use super::*;
+use crate::error::AppError;
 use crate::operations::key_custody::key_out_of_force;
+use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";
@@ -1519,7 +1521,7 @@ async fn a_declined_identical_plan_does_not_hold_the_auto_retire() {
 /// nothing, and a retirement clears the record.
 #[tokio::test]
 async fn auto_retire_reports_each_distinct_state() {
-    use crate::operations::did_webvh::key_roles_auto_retire::report;
+    use crate::operations::did_webvh::key_roles_auto_retire::{ReportClass, report};
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, _) = h.create(&sa).await;
@@ -1534,9 +1536,21 @@ async fn auto_retire_reports_each_distinct_state() {
     };
     let rows = || auto_retire_rows(&h, &old);
 
-    report(&deps, &s, &refused("store error at 12:00:01"), "internal").await;
+    report(
+        &deps,
+        &s,
+        &refused("store error at 12:00:01"),
+        ReportClass::Store,
+    )
+    .await;
     assert_eq!(rows().await.len(), 1);
-    report(&deps, &s, &refused("store error at 12:01:01"), "internal").await;
+    report(
+        &deps,
+        &s,
+        &refused("store error at 12:01:01"),
+        ReportClass::Store,
+    )
+    .await;
     assert_eq!(
         rows().await.len(),
         1,
@@ -1546,30 +1560,41 @@ async fn auto_retire_reports_each_distinct_state() {
         &deps,
         &s,
         &AutoRetired::Deferred("waits".into()),
-        "deferred",
+        ReportClass::Deferred,
     )
     .await;
     assert_eq!(rows().await.len(), 1, "a deferral writes nothing");
-    report(&deps, &s, &refused("b"), "ownIdentity").await;
-    assert_eq!(rows().await.len(), 2, "same code, another refusal");
+    // #3278 review, S1: an operation's error is classed by its variant, so a
+    // store error never silences a later conflict (a shared secret) or fault
+    // (a due-row mismatch), though all three answer `taskFailed`.
+    for e in [
+        AppError::Conflict("another role key holds the secret".into()),
+        AppError::Internal("not a predecessor due for retirement".into()),
+    ] {
+        let before = rows().await.len();
+        report(&deps, &s, &refused(&e.to_string()), ReportClass::of(&e)).await;
+        assert_eq!(rows().await.len(), before + 1, "{e}");
+    }
+    report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
+    assert_eq!(rows().await.len(), 4, "same code, another refusal");
     let withheld = AutoRetired::Withheld {
         code: "permissionDenied".into(),
         reason: "w".into(),
     };
-    report(&deps, &s, &withheld, "noAclEntry").await;
-    report(&deps, &s, &withheld, "noAclEntry").await;
-    assert_eq!(rows().await.len(), 3);
+    report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
+    report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
+    assert_eq!(rows().await.len(), 5);
     report(
         &deps,
         &s,
         &AutoRetired::Applied {
             version_id: "v".into(),
         },
-        "applied",
+        ReportClass::Applied,
     )
     .await;
-    report(&deps, &s, &refused("b"), "ownIdentity").await;
-    assert_eq!(rows().await.len(), 5, "cleared by the retirement");
+    report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
+    assert_eq!(rows().await.len(), 7, "cleared by the retirement");
 }
 
 /// #3275 review, S1: the rotation's step-up says, in words, what becomes of
@@ -1618,9 +1643,11 @@ async fn the_rotation_step_up_states_auto_retire_and_overlap_until() {
     assert!(!r.contains("retires the old key itself"), "{r}");
 }
 
-/// #3275 re-review, L-b: a scheduled apply naming a plan its caller has none
-/// of is no race to wait out — the pass applies the `previewId` it has just
-/// made — so it is refused `previewStale`, never deferred.
+/// #3275 re-review, L-b, and #3278 review, L1: a scheduled apply whose plan
+/// is there but not its initiator's — which no pass makes — is refused
+/// `previewStale`; one whose plan is gone (superseded and swept between the
+/// pass reading it and claiming it) is waited out, and the next pass plans
+/// again.
 #[tokio::test]
 async fn a_scheduled_apply_of_an_unknown_plan_is_refused_not_waited_out() {
     use crate::operations::did_webvh::key_roles_auto_retire::request_for;
@@ -1639,7 +1666,193 @@ async fn a_scheduled_apply_of_an_unknown_plan_is_refused_not_waited_out() {
     let (outcome, _) =
         retire_scheduled(&deps, DidStores::from_state(&h.state), &sa.auth, &raw).await;
     assert!(
+        matches!(&outcome, Err(KeyRoleRetireError::Wait(_))),
+        "gone: {outcome:?}"
+    );
+
+    // Another caller's plan for the same retirement.
+    let other = Caller::other_super_admin();
+    let mut theirs = request_for(&s);
+    theirs.as_object_mut().unwrap().remove("rotationId");
+    let b = call_retire(&h, &other, RETIRE, theirs).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    assert!(preview_id.is_string(), "{b}");
+    raw["previewId"] = preview_id;
+    let (outcome, _) =
+        retire_scheduled(&deps, DidStores::from_state(&h.state), &sa.auth, &raw).await;
+    assert!(
         matches!(&outcome, Err(KeyRoleRetireError::Refused { code, .. }) if *code == "vta/dids:previewStale"),
-        "{outcome:?}"
+        "not the initiator's: {outcome:?}"
+    );
+}
+
+/// #3278 review, M1: every step-up reason of the key-roles family fits
+/// `approve-request/0.6`'s 500 characters, whatever the DID (one near the
+/// 1000-byte resolver limit), the version id or the `overlapUntil` (with
+/// fractional seconds and an offset) — and the rotation's `autoRetire` clause,
+/// which the scheduled retirement's skipped step-up rests on, survives.
+#[tokio::test]
+async fn every_key_roles_step_up_reason_fits_approve_request() {
+    use vta_key_roles::plan::{Plan, PlanDraft, PlanSubject};
+    let did = format!(
+        "did:webvh:QmWLSf3dJk5gtJsLPdsvdpN7BRFUCXVu49PeZs5rX39UHE:{}:people",
+        "communities.example.org:".repeat(38)
+    );
+    assert!(did.len() > 900 && did.len() < 1000, "{}", did.len());
+    let base = "999-QmWLSf3dJk5gtJsLPdsvdpN7BRFUCXVu49PeZs5rX39UHE";
+    let until = "2027-01-01T00:00:00.123456789+05:30";
+    let fits = |r: String| {
+        assert!(
+            r.chars().count() <= 500,
+            "{} characters: {r}",
+            r.chars().count()
+        );
+        r
+    };
+    let doc = |payload: Value| doc_with("did:key:z6MkCaller", ROTATE, payload);
+    let rotate = |payload: Value| {
+        fits(crate::trust_tasks::dids_keys_rotate::step_up_reason(
+            &doc(payload),
+            base,
+        ))
+    };
+    for role in ["attestation", "operational", "messaging"] {
+        let r = rotate(json!({ "did": did, "role": role, "overlapUntil": until }));
+        assert!(r.contains("(autoRetire)"), "{r}");
+        assert!(r.contains("unless your access or its policy"), "{r}");
+        let r = rotate(json!({
+            "did": did, "role": role, "overlapUntil": until, "autoRetire": false,
+        }));
+        assert!(r.contains("(autoRetire: false)"), "{r}");
+    }
+    rotate(json!({ "did": did, "role": "update" }));
+    // A short DID keeps every word.
+    let r = rotate(json!({
+        "did": "did:webvh:QmScid:vtc.example", "role": "operational", "overlapUntil": until,
+    }));
+    assert!(r.contains(base) && r.contains(until), "{r}");
+
+    let plan = |op: &str| {
+        Plan::new(
+            PlanDraft {
+                type_uri: RETIRE.into(),
+                subject: PlanSubject::Identity { did: did.clone() },
+                caller: "did:key:z6MkCaller".into(),
+                roles: vec![IdentityKeyRole::Attestation],
+                assurance_level: vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+                request_digest: "d".into(),
+                base_version_id: Some(base.into()),
+                identity_keys: vec![],
+                preview: json!({
+                    "document": { "id": did },
+                    "changes": [{
+                        "op": op,
+                        "role": "attestation",
+                        "verificationMethod": format!("{did}#z6MkOldKeyFragment"),
+                    }],
+                }),
+                pending_keys: vec![],
+            },
+            "pv_0123456789abcdef".into(),
+            0,
+            60,
+        )
+    };
+    fits(crate::trust_tasks::dids_keys_retire::step_up_reason(
+        &plan("retireKey"),
+        &did,
+        base,
+    ));
+    fits(crate::trust_tasks::dids_create::step_up_reason(&plan(
+        "addKey",
+    )));
+    let payload = json!({ "did": did, "role": "operational", "keyType": "ed25519" });
+    fits(crate::trust_tasks::dids_keys_add::step_up_reason(
+        &doc(payload.clone()),
+        base,
+    ));
+    fits(crate::trust_tasks::dids_update::step_up_reason(
+        &doc(payload.clone()),
+        base,
+    ));
+    fits(crate::trust_tasks::dids_upgrade::step_up_reason(
+        &doc(payload),
+        base,
+    ));
+}
+
+/// #3275 re-review N4, #3278 review L2: a raise whose mark is refused, and
+/// whose earlier attempt's marks then cannot be cleared, is still set aside
+/// — its level-1 admission is spent, so it is never applied again — and the
+/// marks stay, keeping their keys refused, until the reconciler resolves them
+/// (fail closed).
+#[tokio::test]
+async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
+    use crate::operations::dids::role_keys::{RetirementMark, retirement_pending};
+    use crate::operations::key_custody::test_hooks;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    let (own_id, _) = first_key(&h, &did).await;
+    let call = |p: Value| {
+        let h = &h;
+        let sa = &sa;
+        async move {
+            body(
+                &crate::trust_tasks::dids_upgrade::handle_upgrade(
+                    &h.state,
+                    &sa.auth,
+                    doc_with(&sa.auth.did, UPGRADE, p),
+                )
+                .await,
+            )
+        }
+    };
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+    let b = call(payload.clone()).await;
+    let preview_id = b["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut apply = payload;
+    apply["previewId"] = json!(preview_id);
+    let held = call(apply.clone()).await;
+    h.approve(&sa, &held).await;
+    // An earlier attempt of this plan died after marking the level-1 key.
+    let log_did = h.head(&did).await.record.did.clone();
+    h.state
+        .keys_ks
+        .insert(
+            format!("retire_pending:{own_id}"),
+            &RetirementMark {
+                preview_id: preview_id.clone(),
+                did: log_did,
+                marked_at: Some(chrono::Utc::now().timestamp()),
+            },
+        )
+        .await
+        .unwrap();
+    test_hooks::fail("mark-retirements", &preview_id);
+    test_hooks::fail("clear-retirements", &preview_id);
+    let version = h.head(&did).await.version_id;
+    let b = call(apply.clone()).await;
+    assert_eq!(code(&b), "internalError", "{b}");
+    assert_eq!(h.head(&did).await.version_id, version, "nothing published");
+    let plan = h.plans().get(&preview_id).await.unwrap().expect("kept");
+    assert!(
+        matches!(plan.state, vta_key_roles::plan::PlanState::Aborted { .. }),
+        "set aside: {:?}",
+        plan.state
+    );
+    assert!(
+        retirement_pending(&h.state.keys_ks, &own_id).await.unwrap(),
+        "the mark stays: the key stays refused"
+    );
+    assert!(!in_force(&h, &own_id).await);
+    let b = call(apply).await;
+    assert_eq!(
+        code(&b),
+        "vta/dids:previewStale",
+        "never applied again: {b}"
     );
 }

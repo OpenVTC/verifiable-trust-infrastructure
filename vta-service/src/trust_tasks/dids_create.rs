@@ -18,6 +18,28 @@ use crate::operations::did_webvh::key_roles::{
     KeyRoleCreate, KeyRoleCreateError, create_key_role_identity,
 };
 
+/// What the step-up asks a human to approve, in words (CONVENTIONS §6.2),
+/// fitted to `approve-request`'s 500 characters (#3278 review, M1).
+pub(super) fn step_up_reason(plan: &vta_key_roles::plan::Plan) -> String {
+    let id = plan.preview["document"]["id"]
+        .as_str()
+        .unwrap_or("a new did:webvh");
+    let roles = plan
+        .roles
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    super::dids_step_up::fit_reason("", |f| {
+        format!(
+            "Create the identity previewed as {}, at key assurance level {}, with fresh keys \
+             for: {roles}",
+            f.id(id),
+            plan.assurance_level
+        )
+    })
+}
+
 /// `vta/dids/create/1.2` and `1.3`.
 pub(super) async fn handle_create(
     state: &AppState,
@@ -47,19 +69,7 @@ pub(super) async fn handle_create(
             held: true,
         }) => hold_with_preview(&doc, response),
         Ok(KeyRoleCreate::AwaitingStepUp(plan)) => {
-            let reason = format!(
-                "Create the identity previewed as {}, at key assurance level {}, with fresh \
-                 keys for: {}",
-                plan.preview["document"]["id"]
-                    .as_str()
-                    .unwrap_or("a new did:webvh"),
-                plan.assurance_level,
-                plan.roles
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            let reason = step_up_reason(&plan);
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
         Ok(KeyRoleCreate::Applied(response)) => success_response(&doc, response),

@@ -74,40 +74,52 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 /// and `overlapUntil` are the applied rotation's (`rotation`), whose
 /// `overlapUntil` is fixed only once the entry is published.
 pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
-    // `auth/step-up/approve-request` caps `reason` at 500 characters, and a
-    // DID and a version id take a third of that: the words are terse.
+    // `auth/step-up/approve-request` caps `reason` at 500 characters; the
+    // fit is measured, never hoped for (#3278 review, M1). The overlap's
+    // end-of-life clause is kept at every stage: it is what the scheduled
+    // retirement's skipped step-up rests on.
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
-    match doc.payload["role"].as_str().unwrap_or("") {
-        "update" => format!(
-            "Rotate the update key of {did}: its change authority moves from the version after \
-             {base} to the successor committed there, and a fresh successor is committed"
-        ),
-        "attestation" => format!(
-            "Rotate the attestation key of {did}: a new key is published after {base} and, from \
-             the cache horizon, signs every credential and status list in place of the old \
-             key. {}",
-            end_of_overlap(&doc.payload)
-        ),
-        role => format!(
-            "Rotate the {role} key of {did}: a new key is published after {base} and replaces \
-             the old key from the cache horizon; the update key moves to its committed \
-             successor. {}",
-            end_of_overlap(&doc.payload)
-        ),
-    }
+    let role = doc.payload["role"].as_str().unwrap_or("");
+    super::dids_step_up::fit_reason(base, |f| {
+        let did = f.id(did);
+        let after = f
+            .base()
+            .map_or("next".to_string(), |b| format!("after {b}"));
+        match role {
+            "update" => format!(
+                "Rotate the update key of {did}: from the version published {after}, its change \
+                 authority moves to the successor committed there, and a fresh successor is \
+                 committed"
+            ),
+            "attestation" => format!(
+                "Rotate the attestation key of {did}: a new key is published {after} and, from \
+                 the cache horizon, signs every credential and status list in place of the old \
+                 key. {}",
+                end_of_overlap(&doc.payload, f.terse())
+            ),
+            role => format!(
+                "Rotate the {role} key of {did}: a new key is published {after} and replaces \
+                 the old key from the cache horizon; the update key moves to its committed \
+                 successor. {}",
+                end_of_overlap(&doc.payload, f.terse())
+            ),
+        }
+    })
 }
 
 /// What becomes of the replaced key when the overlap ends, in words: the
 /// request's `autoRetire` (absent reads as true) and `overlapUntil` (absent:
-/// `DEFAULT_OVERLAP_SECS` after the switch).
-fn end_of_overlap(payload: &Value) -> String {
+/// `DEFAULT_OVERLAP_SECS` after the switch). `terse` leaves the time out,
+/// never the clause.
+fn end_of_overlap(payload: &Value, terse: bool) -> String {
     // The schedule's `overlapUntil` is the requested one, but never before
     // the switch, which publication can move later (`effective_overlap_until`;
     // #3275 re-review, N1).
     let until = match payload["overlapUntil"].as_str() {
-        Some(at) => format!("{at}, or just after the switch if that is later"),
+        _ if terse => String::new(),
+        Some(at) => format!(" ({at}, or just after the switch if that is later)"),
         None => format!(
-            "{} hours after the switch",
+            " ({} hours after the switch)",
             vta_key_roles::rotate::DEFAULT_OVERLAP_SECS / 3600
         ),
     };
@@ -116,12 +128,12 @@ fn end_of_overlap(payload: &Value) -> String {
         // initiator's ACL entry and the VTA's policy are read then
         // (`key_roles_auto_retire`; #3275 re-review, N2).
         format!(
-            "When the overlap ends ({until}) this VTA retires the old key itself, on your \
+            "When the overlap ends{until} this VTA retires the old key itself, on your \
              authority, unless your access or its policy no longer allows it (autoRetire)"
         )
     } else {
         format!(
-            "When the overlap ends ({until}) the old key is used for nothing and stays published \
+            "When the overlap ends{until} the old key is used for nothing and stays published \
              until retired by request (autoRetire: false)"
         )
     }

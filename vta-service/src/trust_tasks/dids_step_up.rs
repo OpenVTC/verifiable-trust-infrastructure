@@ -342,6 +342,106 @@ pub(super) async fn answer(
     }
 }
 
+/// `auth/step-up/approve-request/0.6`'s `maxLength` for `reason`, in
+/// characters (JSON Schema counts code points). A longer reason fails the
+/// hold's own conformance check, and the change could never be approved.
+pub(crate) const REASON_MAX_CHARS: usize = 500;
+
+/// How far [`fit_reason`] has had to shorten a reason: what a composer reads
+/// to write each degradable part.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fit<'a> {
+    base: Option<&'a str>,
+    terse: bool,
+    id_max: Option<usize>,
+}
+
+impl<'a> Fit<'a> {
+    /// The base version id, until it is the first thing dropped.
+    pub(crate) fn base(&self) -> Option<&'a str> {
+        self.base
+    }
+
+    /// Whether optional detail (a timestamp, a qualifying clause) is to be
+    /// left out. Never what the approver consents to: a clause that justifies
+    /// a later step taken without a step-up (`autoRetire`) is kept.
+    pub(crate) fn terse(&self) -> bool {
+        self.terse
+    }
+
+    /// An identifier (a DID, a verification method), whole until the last
+    /// stage, then its middle elided: `did:webvh:QmWL…:people`. The plan's
+    /// digest binds the exact identifier, so an elided one still names it
+    /// well enough to consent to.
+    pub(crate) fn id(&self, id: &str) -> String {
+        match self.id_max {
+            Some(max) => elide_middle(id, max),
+            None => id.to_string(),
+        }
+    }
+}
+
+fn elide_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max || max < 3 {
+        return s.to_string();
+    }
+    let head = (max - 1) * 2 / 3;
+    let tail = max - 1 - head;
+    let mut out: String = s.chars().take(head).collect();
+    out.push('…');
+    out.extend(s.chars().skip(n - tail));
+    out
+}
+
+/// A step-up reason that always fits [`REASON_MAX_CHARS`] (#3278 review,
+/// M1). `compose` writes the words for a [`Fit`]; it is called with more
+/// shortening each time until the words fit: the whole text, then without
+/// the base version id, then terse, then with every identifier's middle
+/// elided to ever fewer characters. Should even that not fit — a composer
+/// whose fixed text alone is too long, which the family's tests rule out —
+/// the words are cut at the limit, so the hold is never refused for its own
+/// length.
+pub(crate) fn fit_reason(base: &str, compose: impl Fn(&Fit<'_>) -> String) -> String {
+    let fits = |s: &String| s.chars().count() <= REASON_MAX_CHARS;
+    let mut stages = vec![
+        Fit {
+            base: Some(base),
+            terse: false,
+            id_max: None,
+        },
+        Fit {
+            base: None,
+            terse: false,
+            id_max: None,
+        },
+        Fit {
+            base: None,
+            terse: true,
+            id_max: None,
+        },
+    ];
+    for max in [96, 64, 48, 32, 24] {
+        stages.push(Fit {
+            base: None,
+            terse: true,
+            id_max: Some(max),
+        });
+    }
+    let mut last = String::new();
+    for fit in &stages {
+        last = compose(fit);
+        if fits(&last) {
+            return last;
+        }
+    }
+    tracing::error!(
+        chars = last.chars().count(),
+        "a step-up reason does not fit even shortened; it is cut at the limit"
+    );
+    last.chars().take(REASON_MAX_CHARS).collect()
+}
+
 #[cfg(test)]
 #[path = "dids_step_up_tests.rs"]
 mod tests;

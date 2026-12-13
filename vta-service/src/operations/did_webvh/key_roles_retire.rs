@@ -1118,7 +1118,7 @@ async fn apply(
             }
             Ok(ApplyOutcome::Applied { appended, .. }) => appended,
             Err(e) if request.mode == Mode::Scheduled => {
-                return Err(scheduled_apply_error(e, request.did));
+                return Err(scheduled_apply_error(deps, e, request.did, preview_id).await);
             }
             Err(e) => return Err(apply_error(e, request.did)),
         };
@@ -1230,14 +1230,34 @@ async fn apply(
 /// moved past, that lapsed, was superseded or applied (the next pass plans it
 /// afresh, or finds nothing due), its claim held by an attempt still within
 /// its lease, another change in flight, a publish not yet confirmed (the
-/// reconciler finishes it). A plan unknown to its own caller, or computed for
-/// a different request, is no race — the pass applies the `previewId` it has
-/// just made, from the request its row fixes — so it is refused, never
-/// waited out (#3275 re-review, L-b).
-fn scheduled_apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
+/// reconciler finishes it). A plan computed for a different request is no
+/// race — the pass applies the `previewId` it found or made, from the request
+/// its row fixes — so it is refused, never waited out (#3275 re-review, L-b).
+///
+/// `Unknown` is both: a plan that is gone — superseded by the initiator's own
+/// preview and swept between the pass reading it and claiming it — which the
+/// next pass re-plans, and so waits (#3278 review, L1); and a plan that is
+/// there but not the initiator's, which no pass can make, and so is refused.
+/// The plan is read again to tell them apart.
+async fn scheduled_apply_error(
+    deps: &AppendDeps<'_>,
+    e: ApplyError,
+    did: &str,
+    preview_id: &str,
+) -> KeyRoleRetireError {
     match e {
-        ApplyError::Stale(reason @ (StaleReason::Unknown | StaleReason::DifferentRequest)) => {
-            apply_error(ApplyError::Stale(reason), did)
+        ApplyError::Stale(StaleReason::Unknown) => {
+            match PlanStore::new(deps.plans_ks).get(preview_id).await {
+                Ok(None) => KeyRoleRetireError::Wait(format!(
+                    "the plan {preview_id} is gone (superseded and swept); the next pass plans \
+                     the retirement again"
+                )),
+                Ok(Some(_)) => apply_error(ApplyError::Stale(StaleReason::Unknown), did),
+                Err(e) => e.into(),
+            }
+        }
+        ApplyError::Stale(StaleReason::DifferentRequest) => {
+            apply_error(ApplyError::Stale(StaleReason::DifferentRequest), did)
         }
         ApplyError::Stale(reason) => KeyRoleRetireError::Wait(reason.message().to_string()),
         ApplyError::BeingApplied => {

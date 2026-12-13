@@ -1577,8 +1577,14 @@ records `autoRetire` (absent in the request reads as true) and its
   `effective_overlap_until`, since publication can move the switch; N1) or
   "24 hours after the switch"; without, that it stays published until
   retired by request. `approve-request` caps the reason at 500 characters,
-  so the words are terse; a test holds them under it with a DID and version
-  id as long as real ones. The words come from the request,
+  and every step-up reason of the family (`create`, `update`, `upgrade`,
+  `keys/add`, `keys/rotate`, `keys/retire`) is fitted to it by measurement
+  (`dids_step_up::fit_reason`, #3278 review, M1): the whole text, then
+  without the base version id, then terse (the overlap's time left out,
+  never its `autoRetire` clause), then each identifier's middle elided
+  (`did:webvh:QmWL…:people`; the plan's digest binds the exact one). A test
+  holds every reason under the cap with a DID near the 1000-byte resolver
+  limit and an `overlapUntil` with fractional seconds and an offset. The words come from the request,
   which the plan's digest binds. **Not in the preview:** the pinned
   `IdentityChangePreview` and its `IdentityChange` items are
   `additionalProperties: false` with no member for it (a `retireKey` change
@@ -1622,8 +1628,11 @@ records `autoRetire` (absent in the request reads as true) and its
   past, the rotation ended meanwhile — logged at debug, never audited or
   alerted, tried next pass, with a warning once a run of deferrals has lasted
   six hours (`DEFERRED_WARN_SECS`) and as often again (#3275 re-review, L-a);
-  a plan unknown to its caller or for a different request is no race and is
-  refused `previewStale` (L-b); `Withheld` — no initiator recorded, the
+  a plan for a different request, or one there but not the initiator's, is
+  no race and is refused `previewStale` (L-b); a plan gone — superseded by
+  the initiator's own preview and swept between the pass reading and
+  claiming it — is deferred, the plan read again to tell the two apart
+  (#3278 review, L1); `Withheld` — no initiator recorded, the
   initiator's authority gone or not reaching the cell, a rule asking for
   step-up or consent, the identity no longer held — warned and audited
   `denied` (`withheld=true`) once per process for each distinct state and
@@ -1633,7 +1642,10 @@ records `autoRetire` (absent in the request reads as true) and its
   every 24 h while it stands. The quiet window is keyed on the whole state —
   kind, a stable class (`noInitiator`, `noAclEntry`, `outOfReach`,
   `identityGone`, `policyApproval`, `policyDenied`, `policyUnavailable`,
-  `family`, `ownIdentity`, `internal`) and the code, never the reason's
+  `family`, `ownIdentity`, and for an operation's error its variant:
+  `conflict`, `fault`, `store` — a `ReportClass`, so a transient store error
+  never silences a later shared-secret refusal or due-row fault; #3278
+  review, S1) and the code, never the reason's
   words, which may carry an error's text that changes every pass (L-c) — so
   an earlier, different outcome never silences a refusal's audit row. The record is in memory, so a restart reports each
   standing state once more.
@@ -1690,7 +1702,9 @@ records `autoRetire` (absent in the request reads as true) and its
   lift it (#3275 review, S2). If they cannot be lifted, a plan handed back
   stays claimed for the reconciler, and a raise is still set aside and the
   plans set aside for it put back, its marks keeping their keys refused
-  until resolved as orphaned (#3275 re-review, N4). The check is never for a revocation for
+  until resolved as orphaned (#3275 re-review, N4;
+  `a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed`,
+  through test-only failpoints on the mark and the clear). The check is never for a revocation for
   compromise (VTI-KEY-182): none reaches it today, and step 10c must not
   inherit it (#3275 review, L4). A same-identity
   same-path record (another role key of the identity holding the secret of
