@@ -1392,9 +1392,9 @@ pub(crate) async fn activity_list(
             continue;
         }
         items.push((
-            env.timestamp,
+            chrono::DateTime::<chrono::Utc>::from(env.timestamp),
             GitNsActivityItem {
-                occurred_at: wire::timestamp(env.timestamp),
+                occurred_at: wire::timestamp(chrono::DateTime::<chrono::Utc>::from(env.timestamp)),
                 action: d.action,
                 source: "audit".into(),
                 namespace: d.namespace,

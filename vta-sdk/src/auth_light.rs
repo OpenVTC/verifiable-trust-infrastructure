@@ -114,7 +114,7 @@ pub async fn challenge_response_light(
     let deadline = authenticate_deadline(
         &challenge.expires_at,
         server_date.as_deref(),
-        chrono::Utc::now(),
+        affinidi_time::now(),
     );
     let auth_text = redeem_challenge(
         http,
@@ -170,7 +170,7 @@ pub(crate) async fn redeem_challenge(
     private_key_multibase: &str,
     vta_did: &str,
     challenge: &crate::protocols::auth::ChallengeResponse,
-    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    deadline: Option<std::time::SystemTime>,
 ) -> Result<String, VtaError> {
     let mut type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
     let mut first = true;
@@ -221,7 +221,7 @@ pub(crate) async fn redeem_challenge(
             type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
             continue;
         }
-        match authenticate_retry_wait(&err, deadline, chrono::Utc::now(), retry_jitter()) {
+        match authenticate_retry_wait(&err, deadline, affinidi_time::now(), retry_jitter()) {
             Some(wait) => {
                 tracing::info!(
                     wait_ms = wait.as_millis() as u64,
@@ -268,19 +268,20 @@ const MIN_AUTHENTICATE_RETRY_WAIT: std::time::Duration = std::time::Duration::fr
 pub(crate) fn authenticate_deadline(
     expires_at: &str,
     server_date: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let expiry = chrono::DateTime::parse_from_rfc3339(expires_at)
-        .ok()?
-        .with_timezone(&chrono::Utc);
-    let window = chrono::Duration::from_std(MAX_AUTHENTICATE_RETRY_WINDOW).ok()?;
-    let lifetime = match server_date.and_then(|d| chrono::DateTime::parse_from_rfc2822(d).ok()) {
-        Some(answered) => {
-            expiry - answered.with_timezone(&chrono::Utc) - chrono::Duration::seconds(1)
-        }
-        None => expiry - now,
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    let expiry = affinidi_time::parse_rfc3339(expires_at).ok()?;
+    // The lifetime is counted from `answered + 1 s` (or `now`) to `expiry`;
+    // one already over puts the deadline that far before `now`. An instant
+    // the platform cannot hold is no deadline: not retried.
+    let from = match server_date.and_then(crate::tt_time::parse_http_date) {
+        Some(answered) => answered.checked_add(std::time::Duration::from_secs(1))?,
+        None => now,
     };
-    Some(now + lifetime.min(window))
+    match expiry.duration_since(from) {
+        Ok(lifetime) => now.checked_add(lifetime.min(MAX_AUTHENTICATE_RETRY_WINDOW)),
+        Err(over) => now.checked_sub(over.duration()),
+    }
 }
 
 /// Up to [`MAX_AUTHENTICATE_RETRY_JITTER_MS`] of spread, so clients behind one
@@ -311,8 +312,8 @@ fn retry_jitter() -> std::time::Duration {
 /// retried.
 fn authenticate_retry_wait(
     err: &VtaError,
-    deadline: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
+    deadline: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
     jitter: std::time::Duration,
 ) -> Option<std::time::Duration> {
     use crate::rate_limit::RateLimitSource;
@@ -325,11 +326,11 @@ fn authenticate_retry_wait(
         return None;
     };
     let wait = retry_after
-        .and_then(|at| (at - now).to_std().ok())
+        .and_then(|at| at.duration_since(now).ok())
         .unwrap_or_default()
         .max(MIN_AUTHENTICATE_RETRY_WAIT)
         + jitter;
-    let resume = now + chrono::Duration::from_std(wait).ok()?;
+    let resume = now.checked_add(wait)?;
     (resume < deadline?).then_some(wait)
 }
 
@@ -421,16 +422,30 @@ pub async fn authenticate_with_credential(
 mod tests {
     use super::*;
     use crate::rate_limit::RateLimitSource;
-    use chrono::{Duration, TimeZone, Utc};
 
-    fn now() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    /// 2026-01-01T00:00:00Z.
+    fn now() -> std::time::SystemTime {
+        affinidi_time::parse_rfc3339("2026-01-01T00:00:00Z").unwrap()
+    }
+
+    /// `now()` moved by `secs` (back when negative).
+    fn at(secs: i64) -> std::time::SystemTime {
+        let span = std::time::Duration::from_secs(secs.unsigned_abs());
+        if secs >= 0 {
+            now() + span
+        } else {
+            now() - span
+        }
+    }
+
+    fn rfc3339(t: std::time::SystemTime) -> String {
+        crate::tt_time::rfc3339_offset(t).unwrap()
     }
 
     fn limited(limited_by: RateLimitSource, after_secs: Option<i64>) -> VtaError {
         VtaError::RateLimited {
             limited_by,
-            retry_after: after_secs.map(|s| now() + Duration::seconds(s)),
+            retry_after: after_secs.map(at),
             limiter: Some("auth-authenticate".into()),
             url: None,
         }
@@ -447,17 +462,17 @@ mod tests {
     /// while the limiter still has capacity to give it.
     #[test]
     fn a_long_queue_is_retried_until_the_challenge_expires() {
-        let expires = Some(now() + Duration::seconds(300));
+        let expires = Some(at(300));
         for elapsed in [0, 60, 200, 294] {
-            let at = now() + Duration::seconds(elapsed);
+            let now_at = at(elapsed);
             let err = VtaError::RateLimited {
                 limited_by: RateLimitSource::Vta,
-                retry_after: Some(at + Duration::seconds(5)),
+                retry_after: Some(now_at + std::time::Duration::from_secs(5)),
                 limiter: None,
                 url: None,
             };
             assert_eq!(
-                authenticate_retry_wait(&err, expires, at, NO_JITTER),
+                authenticate_retry_wait(&err, expires, now_at, NO_JITTER),
                 secs(5),
                 "{elapsed} s in"
             );
@@ -468,12 +483,12 @@ mod tests {
     fn jitter_is_added_and_counted_against_the_deadline() {
         let err = limited(RateLimitSource::Vta, Some(5));
         let jitter = std::time::Duration::from_millis(700);
-        let roomy = Some(now() + Duration::seconds(60));
+        let roomy = Some(at(60));
         assert_eq!(
             authenticate_retry_wait(&err, roomy, now(), jitter),
             Some(std::time::Duration::from_millis(5_700))
         );
-        let tight = Some(now() + Duration::milliseconds(5_500));
+        let tight = Some(now() + std::time::Duration::from_millis(5_500));
         assert_eq!(authenticate_retry_wait(&err, tight, now(), jitter), None);
     }
 
@@ -488,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_vta_rate_limit_is_waited_out_while_the_challenge_lives() {
-        let expires = Some(now() + Duration::seconds(60));
+        let expires = Some(at(60));
         let err = limited(RateLimitSource::Vta, Some(5));
         assert_eq!(
             authenticate_retry_wait(&err, expires, now(), NO_JITTER),
@@ -498,7 +513,7 @@ mod tests {
 
     #[test]
     fn a_wait_that_outlives_the_challenge_is_not_taken() {
-        let expires = Some(now() + Duration::seconds(5));
+        let expires = Some(at(5));
         let err = limited(RateLimitSource::Vta, Some(5));
         assert_eq!(
             authenticate_retry_wait(&err, expires, now(), NO_JITTER),
@@ -515,7 +530,7 @@ mod tests {
     /// a wait that fits the challenge is taken whatever its length.
     #[test]
     fn a_long_wait_that_fits_the_challenge_is_taken() {
-        let expires = Some(now() + Duration::seconds(300));
+        let expires = Some(at(300));
         let err = limited(RateLimitSource::Vta, Some(60));
         assert_eq!(
             authenticate_retry_wait(&err, expires, now(), NO_JITTER),
@@ -530,16 +545,10 @@ mod tests {
 
     #[test]
     fn the_deadline_is_the_expiry_capped_by_the_retry_window() {
-        let soon = (now() + Duration::seconds(300)).to_rfc3339();
-        assert_eq!(
-            authenticate_deadline(&soon, None, now()),
-            Some(now() + Duration::seconds(300))
-        );
-        let late = (now() + Duration::hours(1)).to_rfc3339();
-        assert_eq!(
-            authenticate_deadline(&late, None, now()),
-            Some(now() + Duration::seconds(600))
-        );
+        let soon = rfc3339(at(300));
+        assert_eq!(authenticate_deadline(&soon, None, now()), Some(at(300)));
+        let late = rfc3339(at(3_600));
+        assert_eq!(authenticate_deadline(&late, None, now()), Some(at(600)));
         assert_eq!(authenticate_deadline("not a time", None, now()), None);
     }
 
@@ -547,27 +556,28 @@ mod tests {
     /// leaves from the server's `Date`, whichever way the clocks disagree.
     #[test]
     fn the_deadline_follows_the_servers_clock_not_ours() {
-        for skew in [Duration::hours(1), Duration::hours(-1)] {
-            let server_now = now() + skew;
-            let expires = (server_now + Duration::seconds(300)).to_rfc3339();
-            let date = server_now.to_rfc2822();
+        for (skew, date) in [
+            (3_600, "Thu, 01 Jan 2026 01:00:00 GMT"),
+            (-3_600, "Wed, 31 Dec 2025 23:00:00 +0000"),
+        ] {
+            let expires = rfc3339(at(skew + 300));
             assert_eq!(
-                authenticate_deadline(&expires, Some(&date), now()),
-                Some(now() + Duration::seconds(299)),
-                "server clock {skew} from ours"
+                authenticate_deadline(&expires, Some(date), now()),
+                Some(at(299)),
+                "server clock {skew} s from ours"
             );
         }
-        let expires = (now() + Duration::hours(2)).to_rfc3339();
+        let expires = rfc3339(at(7_200));
         assert_eq!(
-            authenticate_deadline(&expires, Some(&now().to_rfc2822()), now()),
-            Some(now() + Duration::seconds(600)),
+            authenticate_deadline(&expires, Some("Thu, 1 Jan 2026 00:00:00 +0000"), now()),
+            Some(at(600)),
             "still capped by the retry window"
         );
     }
 
     #[test]
     fn a_zero_or_missing_wait_still_waits_a_second() {
-        let expires = Some(now() + Duration::seconds(60));
+        let expires = Some(at(60));
         for after in [Some(0), Some(-10), None] {
             let err = limited(RateLimitSource::Vta, after);
             assert_eq!(
@@ -580,7 +590,7 @@ mod tests {
 
     #[test]
     fn only_the_services_own_rate_limit_is_retried() {
-        let expires = Some(now() + Duration::seconds(60));
+        let expires = Some(at(60));
         let upstream = limited(RateLimitSource::Upstream, Some(5));
         assert_eq!(
             authenticate_retry_wait(&upstream, expires, now(), NO_JITTER),

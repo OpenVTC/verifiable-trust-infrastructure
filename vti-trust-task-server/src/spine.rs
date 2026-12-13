@@ -40,7 +40,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use trust_tasks_rs::{FreshnessPolicy, RejectReason, SpecPolicy, TrustTask};
 
@@ -167,8 +166,8 @@ pub fn default_freshness_policy() -> FreshnessPolicy {
 pub fn retain_until(
     policy: &FreshnessPolicy,
     doc: &TrustTask<Value>,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
     vti_common::trust_task::acceptance::retain_until(policy, doc, now)
 }
 
@@ -341,8 +340,8 @@ impl<'a> Spine<'a> {
 
         // One instant for every temporal decision: the acceptance window and
         // the record's retention are the same bound.
-        let now = chrono::Utc::now();
-        let now_system = std::time::SystemTime::from(now);
+        let now = affinidi_time::now();
+        let now_system = now;
 
         // 2. Timestamp bounds and the acceptance window.
         if let Err(reason) = doc.validate_freshness(now_system, &self.freshness) {
@@ -479,9 +478,8 @@ impl<'a> Spine<'a> {
             {
                 return TrustTaskOutcome::empty(StatusCode::NO_CONTENT);
             }
-            let retry_after = chrono::Duration::from_std(refused.retry_after)
-                .ok()
-                .and_then(|d| Utc::now().checked_add_signed(d))
+            let retry_after = affinidi_time::now()
+                .checked_add(refused.retry_after)
                 .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
             return reject_with(&doc, RejectReason::Unavailable { retry_after });
         }

@@ -178,7 +178,7 @@ impl GrantRecord {
         self.grant
             .expires_at
             .as_ref()
-            .map(vta_sdk::tt_time::to_chrono)
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
     }
 
     /// The grant as the wire carries it: the grant as issued, naming the
@@ -1215,7 +1215,7 @@ impl DirectiveRecord {
     /// When it was set.
     #[must_use]
     pub fn created_at(&self) -> DateTime<Utc> {
-        vta_sdk::tt_time::to_chrono(&self.directive.created_at.0)
+        chrono::DateTime::<chrono::Utc>::from(self.directive.created_at.0.system_time())
     }
 }
 
@@ -1243,6 +1243,6 @@ impl RuleRecord {
     /// When it was set.
     #[must_use]
     pub fn created_at(&self) -> DateTime<Utc> {
-        vta_sdk::tt_time::to_chrono(&self.rule.created_at.0)
+        chrono::DateTime::<chrono::Utc>::from(self.rule.created_at.0.system_time())
     }
 }

@@ -63,8 +63,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -665,7 +665,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     if (use_did_key || use_did_peer) && set_primary {
         let mut ctx = ctx_before_mint.clone();
         ctx.did = Some(integration_did.clone());
-        ctx.updated_at = chrono::Utc::now();
+        ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
         crate::contexts::store_context(&state.contexts_ks, &ctx)
             .await
             .map_err(|e| {
@@ -1934,8 +1934,8 @@ mod tests {
             id: id.into(),
             did: format!("did:webvh:{id}"),
             label: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: std::time::SystemTime::from(Utc::now()),
+            updated_at: std::time::SystemTime::from(Utc::now()),
         }
     }
 

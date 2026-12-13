@@ -28,9 +28,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::middleware::Next;
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tracing::{debug, warn};
 
 use super::class::IdempotencyClass;
@@ -157,7 +157,7 @@ async fn run(
         }
     };
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let entry = CacheEntry {
         // The HTTP path has no claim stage: it caches a response it already
         // has, so the record is complete the moment it is written.
@@ -169,7 +169,7 @@ async fn run(
         response_body: resp_bytes.to_vec(),
         class,
         created_at: now,
-        expires_at: now + Duration::seconds(class.ttl_seconds() as i64),
+        expires_at: now + Duration::from_secs(class.ttl_seconds()),
     };
     if let Err(e) = store.put(&principal_hash, &entry).await {
         warn!(error = %e, "idempotency cache write failed; response will not be replayed on retry");
@@ -410,7 +410,11 @@ mod tests {
             super::super::store::Principal::AuthToken(b"Bearer test-token".to_vec()).hash();
         let entry = store.get(&principal, "d-1").await.unwrap().unwrap();
         assert_eq!(entry.class, IdempotencyClass::Destructive);
-        let ttl = (entry.expires_at - entry.created_at).num_seconds();
+        let ttl = entry
+            .expires_at
+            .duration_since(entry.created_at)
+            .unwrap()
+            .as_secs();
         assert!((59..=61).contains(&ttl), "ttl was {ttl}s");
     }
 

@@ -348,9 +348,11 @@ pub async fn create(
         binding: m.binding,
         ballot_box: m.ballot_box.as_str().to_string(),
         // The record keeps instants; the manifest's own text is in `manifest`.
-        registration_opens: vta_sdk::tt_time::to_chrono(&m.registration_opens_at),
-        voting_opens: vta_sdk::tt_time::to_chrono(&m.voting_opens_at),
-        voting_closes: vta_sdk::tt_time::to_chrono(&m.voting_closes_at),
+        registration_opens: chrono::DateTime::<chrono::Utc>::from(
+            m.registration_opens_at.system_time(),
+        ),
+        voting_opens: chrono::DateTime::<chrono::Utc>::from(m.voting_opens_at.system_time()),
+        voting_closes: chrono::DateTime::<chrono::Utc>::from(m.voting_closes_at.system_time()),
         created_by: requester.to_string(),
         created_at: now,
         action_id,

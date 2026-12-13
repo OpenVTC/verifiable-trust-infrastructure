@@ -131,7 +131,9 @@ pub async fn cmd_key_create(
     }
     println!(
         "  Created At:      {}",
-        crate::duration::format_local_datetime(resp.created_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.created_at
+        ))
     );
     Ok(())
 }
@@ -243,7 +245,9 @@ pub async fn cmd_key_import(
     }
     println!(
         "  Created At: {}",
-        crate::duration::format_local_datetime(resp.created_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.created_at
+        ))
     );
     eprintln!();
     eprintln!(
@@ -368,11 +372,15 @@ pub async fn cmd_key_get(
         }
         println!(
             "Created At:      {}",
-            crate::duration::format_local_datetime(resp.created_at)
+            crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+                resp.created_at
+            ))
         );
         println!(
             "Updated At:      {}",
-            crate::duration::format_local_datetime(resp.updated_at)
+            crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+                resp.updated_at
+            ))
         );
     }
     Ok(())
@@ -453,7 +461,9 @@ pub async fn cmd_key_revoke(
     println!("  Status:     {}", resp.status);
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(resp.updated_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.updated_at
+        ))
     );
     Ok(())
 }
@@ -471,7 +481,9 @@ pub async fn cmd_key_rename(
     println!("  Key ID:     {}", resp.key_id);
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(resp.updated_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.updated_at
+        ))
     );
     Ok(())
 }
@@ -511,8 +523,7 @@ pub async fn cmd_key_list(
         );
         for key in &resp.keys {
             let label = key.label.as_deref().unwrap_or("—");
-            let created = key
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(key.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S %:z")
                 .to_string();
@@ -543,8 +554,7 @@ pub async fn cmd_key_list(
         .iter()
         .map(|key| {
             let label = key.label.clone().unwrap_or_else(|| "\u{2014}".into());
-            let created = key
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(key.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d")
                 .to_string();
@@ -623,12 +633,16 @@ pub async fn cmd_seeds_list(client: &VtaClient) -> Result<(), Box<dyn std::error
         println!("  Status:      {}", seed.status);
         println!(
             "  Created:     {}",
-            crate::duration::format_local_datetime(seed.created_at)
+            crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+                seed.created_at
+            ))
         );
         if let Some(retired_at) = seed.retired_at {
             println!(
                 "  Retired:     {}",
-                crate::duration::format_local_datetime(retired_at)
+                crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+                    retired_at
+                ))
             );
         }
         println!();

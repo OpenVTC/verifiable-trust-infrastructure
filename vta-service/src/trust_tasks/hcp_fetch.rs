@@ -338,19 +338,23 @@ async fn verify_fetched(
     proven_by(state, request, site, "the fetched request").await?;
     let doc: TrustTask<Value> = serde_json::from_value(request.clone())
         .map_err(|_| invalid("the request is not a Trust Task document"))?;
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let window = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW;
     // Judged as instants, as the spine's acceptance window is.
-    let Some(issued_at) = doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono) else {
+    let Some(issued_at) = doc.issued_at.as_ref().map(|t| t.system_time()) else {
         return Err(invalid("the request states no issuedAt"));
     };
-    if issued_at > now + window.clock_skew || window.refuses(issued_at, now) {
+    // A clock past what `SystemTime` holds refuses (fail closed).
+    let future = now
+        .checked_add(window.clock_skew)
+        .is_none_or(|latest| issued_at > latest);
+    if future || window.refuses(issued_at, now) {
         return Err(invalid("the request is outside the acceptance window"));
     }
     if doc
         .expires_at
         .as_ref()
-        .is_some_and(|e| vta_sdk::tt_time::to_chrono(e) <= now)
+        .is_some_and(|e| e.system_time() <= now)
     {
         return Err(invalid("the request has expired"));
     }

@@ -665,8 +665,8 @@ mod tests {
                 seed_id: None,
                 origin: KeyOrigin::Derived,
                 purpose: None,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             };
             env.keys_ks
                 .insert(store_key(kid), &record)

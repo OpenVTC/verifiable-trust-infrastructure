@@ -702,8 +702,8 @@ async fn an_ineligible_method_is_method_not_eligible() {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     h.state
         .keys_ks

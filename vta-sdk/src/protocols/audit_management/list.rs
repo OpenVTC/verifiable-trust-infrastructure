@@ -13,7 +13,6 @@
 //! Keeping them separate is what lets the VTA adopt the canonical
 //! camelCase envelope without a storage migration.
 
-use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A single audit log entry **as stored**. Not the wire form — see
@@ -92,12 +91,13 @@ impl From<&AuditLogEntry> for AuditEnvelope {
             event_id: row.id.clone(),
             // `timestamp` is unix seconds and always in range, but a
             // corrupt row must not panic a list call — fall back to the
-            // epoch rather than unwrapping.
-            recorded_at: Utc
-                .timestamp_opt(row.timestamp as i64, 0)
-                .single()
-                .unwrap_or_else(|| DateTime::from_timestamp(0, 0).expect("epoch is valid"))
-                .to_rfc3339(),
+            // epoch rather than unwrapping. Written as chrono's
+            // `to_rfc3339()` wrote it: `+00:00`, not `Z`.
+            recorded_at: i64::try_from(row.timestamp)
+                .ok()
+                .and_then(affinidi_time::from_unix_seconds)
+                .and_then(|t| crate::tt_time::rfc3339_offset(t).ok())
+                .unwrap_or_else(|| "1970-01-01T00:00:00+00:00".to_owned()),
             action: row.action.clone(),
             outcome: Some(row.outcome.clone()),
             actor: Some(row.actor.clone()),
@@ -121,10 +121,16 @@ impl From<&AuditLogEntry> for AuditEnvelope {
 pub struct ListAuditLogsBody {
     /// Return only entries recorded at or after this time (inclusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    #[cfg_attr(feature = "openapi", param(value_type = Option<String>, format = DateTime))]
+    pub from: Option<std::time::SystemTime>,
     /// Return only entries recorded **strictly before** this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    #[cfg_attr(feature = "openapi", param(value_type = Option<String>, format = DateTime))]
+    pub to: Option<std::time::SystemTime>,
     /// Return only entries whose `action` **equals** this value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,

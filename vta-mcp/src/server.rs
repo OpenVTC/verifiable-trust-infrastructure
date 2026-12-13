@@ -151,10 +151,10 @@ fn to_tool(e: VtaError) -> ToolError {
             retry_after, url, ..
         } => ToolError::new("rateLimited", message)
             .with_next("wait before trying again; do not loop.")
-            .with_details(json!({ "retryAfter": retry_after, "url": url })),
+            .with_details(json!({ "retryAfter": retry_after.and_then(|t| affinidi_time::format_rfc3339(t).ok()), "url": url })),
         VtaError::Unavailable { retry_after } => ToolError::new("unavailable", message)
             .with_next("the VTA is busy with this request or temporarily down; try again later.")
-            .with_details(json!({ "retryAfter": retry_after })),
+            .with_details(json!({ "retryAfter": retry_after.and_then(|t| affinidi_time::format_rfc3339(t).ok()) })),
         VtaError::Rejected { code, details, .. } => ToolError::new("rejected", message)
             .with_next(
                 "the VTA refused the operation with the code in details; read it before \

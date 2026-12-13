@@ -43,7 +43,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use vta_sdk::tt_time::to_chrono;
+/// A document instant as this crate's chrono clock reads it.
+fn to_chrono(t: &affinidi_time::Rfc3339Timestamp) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::<chrono::Utc>::from(t.system_time())
+}
 
 use crate::audit::{PAGE_BYTES, latest, page_size};
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};

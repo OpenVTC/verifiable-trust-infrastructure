@@ -206,8 +206,11 @@ impl HostState {
     /// many. Run on a timer: the record is read-through-expiry, so this only
     /// bounds the keyspace.
     pub async fn sweep_accepted_ids(&self) -> Result<usize, AppError> {
-        vti_trust_task_server::accepted_store::sweep_expired(&self.accepted_ids, chrono::Utc::now())
-            .await
+        vti_trust_task_server::accepted_store::sweep_expired(
+            &self.accepted_ids,
+            std::time::SystemTime::from(chrono::Utc::now()),
+        )
+        .await
     }
 
     /// Lend the watches this host's outbound transport (`rooms/changed/0.1`). Until a host

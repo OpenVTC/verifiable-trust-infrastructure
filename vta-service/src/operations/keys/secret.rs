@@ -510,7 +510,7 @@ pub async fn set_key_exportability(
     }
 
     record.exportable = Some(exportable);
-    record.updated_at = chrono::Utc::now();
+    record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
     #[cfg(test)]
     crate::operations::key_custody::test_hooks::pause("set-exportability", key_id).await;
     crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &record).await?;

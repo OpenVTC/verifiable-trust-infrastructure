@@ -27,7 +27,6 @@
 
 use affinidi_openid4vci::{CredentialOffer, CredentialRequest, CredentialResponse};
 use affinidi_openid4vp::DcqlQuery;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -165,10 +164,12 @@ pub struct PendingPresentationSummary {
     /// The verifier's stated purpose (purpose binding), shown to the approver.
     pub purpose: String,
     /// When the deferral was recorded.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: std::time::SystemTime,
     /// After this the deferral is stale and approval refuses (the verifier's
     /// nonce is no longer fresh).
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: std::time::SystemTime,
 }
 
 /// One held credential a deferred query asked for.

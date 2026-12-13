@@ -3186,7 +3186,7 @@ mod atomicity_tests {
             let new = AuditKey {
                 key_id: KeyId::new(),
                 key: [2u8; 32],
-                valid_from: chrono::Utc::now(),
+                valid_from: affinidi_time::now(),
                 valid_until: None,
                 rotation_reason: RotationReason::Manual,
             };

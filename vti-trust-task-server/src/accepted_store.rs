@@ -57,7 +57,6 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
@@ -155,14 +154,15 @@ struct Record {
     /// makes the same instant as the end of this consumer's willingness to
     /// execute the document. Never optional in the row: see
     /// [`FALLBACK_RETENTION_SECS`].
-    retain_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    retain_until: std::time::SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     response: Option<Value>,
     completed: bool,
 }
 
 impl Record {
-    fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+    fn is_expired_at(&self, now: std::time::SystemTime) -> bool {
         self.retain_until <= now
     }
 }
@@ -199,8 +199,8 @@ impl StoreAcceptedIds {
     pub async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError> {
         // Before any key is formed from it: an empty or oversized key panics
         // the store and poisons it for every later request (SEC-4254). The
@@ -209,8 +209,8 @@ impl StoreAcceptedIds {
         crate::accepted::check_document_id(&doc.id)?;
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?;
-        let retain_until =
-            retain_until.unwrap_or_else(|| now + TimeDelta::seconds(FALLBACK_RETENTION_SECS));
+        let retain_until = retain_until
+            .unwrap_or_else(|| now + std::time::Duration::from_secs(FALLBACK_RETENTION_SECS));
 
         self.claim_inner(&doc.id, digest.as_str(), retain_until, now)
             .await
@@ -224,8 +224,8 @@ impl StoreAcceptedIds {
         &self,
         id: &str,
         digest: &str,
-        retain_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        retain_until: std::time::SystemTime,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AppError> {
         let _guard = stripe_for(id).lock().await;
         let k = key(id);
@@ -358,8 +358,8 @@ impl AcceptedIdStore for StoreAcceptedIds {
     async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError> {
         StoreAcceptedIds::claim(self, doc, retain_until, now).await
     }
@@ -422,7 +422,10 @@ impl Drop for StoreClaim {
 /// would hand its `id` back, and a record this node cannot read is one it
 /// cannot prove was never accepted — [`StoreAcceptedIds::claim`] fails closed
 /// on the same row for the same reason.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(
+    ks: &KeyspaceHandle,
+    now: std::time::SystemTime,
+) -> Result<usize, AppError> {
     // Bounded pages over the expiry index, never one read of every record: a
     // record carries its whole response, and over vsock a scan of them all is
     // one frame that stops fitting (#2626).
@@ -478,9 +481,9 @@ mod tests {
     #[tokio::test]
     async fn vti_ops_025_a_replayed_id_is_a_duplicate_carrying_the_recorded_outcome() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({ "requestId": "r" }));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let Ok(Acceptance::Fresh(claim)) = ids.claim(&d, until, now).await else {
             panic!("the first claim is fresh");
@@ -511,9 +514,9 @@ mod tests {
     #[tokio::test]
     async fn vti_ops_025_a_duplicate_of_an_unfinished_execution_is_in_flight() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let Ok(Acceptance::Fresh(claim)) = ids.claim(&d, until, now).await else {
             panic!("fresh");
@@ -536,8 +539,8 @@ mod tests {
     #[tokio::test]
     async fn vti_ops_025_a_different_document_under_a_spent_id_is_a_conflict() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
-        let until = Some(now + TimeDelta::minutes(11));
+        let now = affinidi_time::now();
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let Ok(Acceptance::Fresh(claim)) = ids
             .claim(&doc("req-1", serde_json::json!({ "a": 1 })), until, now)
@@ -562,9 +565,9 @@ mod tests {
     #[tokio::test]
     async fn a_released_claim_frees_the_id() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let Ok(Acceptance::Fresh(claim)) = ids.claim(&d, until, now).await else {
             panic!("fresh");
@@ -583,21 +586,26 @@ mod tests {
     #[tokio::test]
     async fn vti_ops_026_an_expired_record_is_treated_as_absent() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
 
-        let Ok(Acceptance::Fresh(claim)) =
-            ids.claim(&d, Some(now + TimeDelta::minutes(11)), now).await
+        let Ok(Acceptance::Fresh(claim)) = ids
+            .claim(&d, Some(now + std::time::Duration::from_secs(60 * 11)), now)
+            .await
         else {
             panic!("fresh");
         };
         claim.completed(None).await;
 
-        let later = now + TimeDelta::minutes(12);
+        let later = now + std::time::Duration::from_secs(60 * 12);
         assert!(
             matches!(
-                ids.claim(&d, Some(later + TimeDelta::minutes(11)), later)
-                    .await,
+                ids.claim(
+                    &d,
+                    Some(later + std::time::Duration::from_secs(60 * 11)),
+                    later
+                )
+                .await,
                 Ok(Acceptance::Fresh(_))
             ),
             "past its retention deadline the record no longer refuses anything"
@@ -609,13 +617,13 @@ mod tests {
     #[tokio::test]
     async fn vti_ops_026_the_sweep_purges_expired_records_and_keeps_live_ones() {
         let (ids, ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
 
         let stale = doc("stale", serde_json::json!({}));
         let live = doc("live", serde_json::json!({}));
         for (d, until) in [
-            (&stale, now + TimeDelta::minutes(1)),
-            (&live, now + TimeDelta::minutes(11)),
+            (&stale, now + std::time::Duration::from_secs(60)),
+            (&live, now + std::time::Duration::from_secs(60 * 11)),
         ] {
             let Ok(Acceptance::Fresh(claim)) = ids.claim(d, Some(until), now).await else {
                 panic!("fresh");
@@ -623,7 +631,7 @@ mod tests {
             claim.completed(None).await;
         }
 
-        let purged = sweep_expired(&ks, now + TimeDelta::minutes(5))
+        let purged = sweep_expired(&ks, now + std::time::Duration::from_secs(60 * 5))
             .await
             .unwrap();
         assert_eq!(purged, 1, "only the expired record is purged");
@@ -638,10 +646,10 @@ mod tests {
     #[tokio::test]
     async fn records_from_before_the_expiry_index_are_still_swept() {
         let (_ids, ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         for (id, until) in [
-            ("legacy-dead", now - TimeDelta::minutes(1)),
-            ("legacy-live", now + TimeDelta::minutes(10)),
+            ("legacy-dead", now - std::time::Duration::from_secs(60)),
+            ("legacy-live", now + std::time::Duration::from_secs(60 * 10)),
         ] {
             let record = Record {
                 digest: "d".into(),
@@ -653,7 +661,7 @@ mod tests {
         }
         assert_eq!(sweep_expired(&ks, now).await.unwrap(), 1);
         assert_eq!(
-            sweep_expired(&ks, now + TimeDelta::minutes(11))
+            sweep_expired(&ks, now + std::time::Duration::from_secs(60 * 11))
                 .await
                 .unwrap(),
             1,
@@ -674,9 +682,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn vti_ops_025_concurrent_presentations_of_one_id_yield_one_claim() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..8 {
@@ -697,18 +705,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn vti_ops_025_concurrent_claims_over_an_expired_record_yield_one_claim() {
         let (ids, _ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
 
-        let Ok(Acceptance::Fresh(claim)) =
-            ids.claim(&d, Some(now + TimeDelta::minutes(1)), now).await
+        let Ok(Acceptance::Fresh(claim)) = ids
+            .claim(&d, Some(now + std::time::Duration::from_secs(60)), now)
+            .await
         else {
             panic!("fresh");
         };
         claim.completed(None).await;
 
-        let later = now + TimeDelta::minutes(5);
-        let until = Some(later + TimeDelta::minutes(11));
+        let later = now + std::time::Duration::from_secs(60 * 5);
+        let until = Some(later + std::time::Duration::from_secs(60 * 11));
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let ids = ids.clone();
@@ -729,9 +738,9 @@ mod tests {
     async fn vti_ops_027_a_second_binding_sees_what_the_first_accepted() {
         let (dispatcher, ks, _dir) = ids().await;
         let rest_route = StoreAcceptedIds::new(ks);
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
 
         let Ok(Acceptance::Fresh(claim)) = dispatcher.claim(&d, until, now).await else {
             panic!("fresh");
@@ -760,9 +769,9 @@ mod tests {
         let config = StoreConfig {
             data_dir: dir.path().to_path_buf(),
         };
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
-        let until = Some(now + TimeDelta::minutes(11));
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
         {
             let store = Store::open(&config).unwrap();
             let ids = StoreAcceptedIds::new(store.keyspace("accepted_ids").unwrap());
@@ -777,7 +786,10 @@ mod tests {
 
         let store = Store::open(&config).unwrap();
         let ids = StoreAcceptedIds::new(store.keyspace("accepted_ids").unwrap());
-        match ids.claim(&d, until, now + TimeDelta::minutes(1)).await {
+        match ids
+            .claim(&d, until, now + std::time::Duration::from_secs(60))
+            .await
+        {
             Ok(Acceptance::Duplicate { prior_response, .. }) => assert_eq!(
                 prior_response,
                 Some(serde_json::json!({ "ok": true })),
@@ -792,7 +804,7 @@ mod tests {
     #[tokio::test]
     async fn an_unbounded_claim_is_bounded_here() {
         let (ids, ks, _dir) = ids().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let d = doc("req-1", serde_json::json!({}));
 
         let Ok(Acceptance::Fresh(claim)) = ids.claim(&d, None, now).await else {
@@ -803,7 +815,7 @@ mod tests {
         let stored: Record = ks.get(key("req-1")).await.unwrap().expect("a row");
         assert_eq!(
             stored.retain_until,
-            now + TimeDelta::seconds(FALLBACK_RETENTION_SECS)
+            now + std::time::Duration::from_secs(FALLBACK_RETENTION_SECS)
         );
     }
 
@@ -812,8 +824,8 @@ mod tests {
     #[tokio::test]
     async fn an_unusable_id_is_refused_before_the_store_is_touched() {
         let (ids, ks, _dir) = ids().await;
-        let now = Utc::now();
-        let until = Some(now + TimeDelta::minutes(11));
+        let now = affinidi_time::now();
+        let until = Some(now + std::time::Duration::from_secs(60 * 11));
         for bad in [String::new(), " ".into(), "a\nb".into(), "x".repeat(257)] {
             let refused = ids
                 .claim(&doc(&bad, serde_json::json!({})), until, now)

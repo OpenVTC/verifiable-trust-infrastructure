@@ -538,11 +538,12 @@ mod instant_secs {
     use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
 
     pub fn serialize<S: Serializer>(secs: &u64, s: S) -> Result<S::Ok, S::Error> {
-        let dt = i64::try_from(*secs)
+        let text = i64::try_from(*secs)
             .ok()
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .and_then(affinidi_time::from_unix_seconds)
+            .and_then(|t| affinidi_time::format_rfc3339_secs(t).ok())
             .ok_or_else(|| serde::ser::Error::custom("instant out of range"))?;
-        s.serialize_str(&dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        s.serialize_str(&text)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -554,9 +555,11 @@ mod instant_secs {
         }
         match Instant::deserialize(d)? {
             Instant::Secs(n) => Ok(n),
-            Instant::Rfc3339(s) => chrono::DateTime::parse_from_rfc3339(&s)
+            Instant::Rfc3339(s) => affinidi_time::parse_rfc3339(&s)
                 .map_err(D::Error::custom)
-                .and_then(|dt| u64::try_from(dt.timestamp()).map_err(D::Error::custom)),
+                .and_then(|t| {
+                    u64::try_from(affinidi_time::unix_seconds(t)).map_err(D::Error::custom)
+                }),
         }
     }
 }

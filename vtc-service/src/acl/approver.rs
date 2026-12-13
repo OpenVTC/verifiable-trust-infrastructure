@@ -640,7 +640,7 @@ pub async fn verify_statement(
     let issued_at = doc
         .issued_at
         .as_ref()
-        .map(vta_sdk::tt_time::to_chrono)
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         .ok_or_else(|| invalid("no issuedAt"))?;
     let skew = Duration::seconds(60);
     if issued_at < expected.not_before - skew || issued_at > expected.not_after + skew {
@@ -690,9 +690,10 @@ pub async fn verify_statement(
         // stated `expiresAt` is honoured up to thirty days (VTI-OPS-028), and
         // a statement still acceptable after its id is forgotten is spent
         // twice. `requiring_issued_at` means there is always an end.
-        let until = vti_trust_task_server::retain_until(&freshness, &doc, now)
-            .ok_or_else(|| invalid("no acceptance end"))?
-            + skew;
+        let until = chrono::DateTime::<chrono::Utc>::from(
+            vti_trust_task_server::retain_until(&freshness, &doc, std::time::SystemTime::from(now))
+                .ok_or_else(|| invalid("no acceptance end"))?,
+        ) + skew;
         ks.insert(key, &until.timestamp()).await?;
     }
 

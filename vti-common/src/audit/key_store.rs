@@ -29,7 +29,6 @@
 //! - `audit_key:active` → `<key_id>` as bytes — the marker for the
 //!   currently-issuing key. Updated atomically on rotation.
 
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -97,9 +96,11 @@ pub struct AuditKey {
     /// configured with the workspace's standard encryption-at-rest
     /// layer so the value never touches disk in the clear.
     pub key: [u8; 32],
-    pub valid_from: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub valid_from: std::time::SystemTime,
     /// `None` for the currently-active key; populated on rotation.
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    pub valid_until: Option<std::time::SystemTime>,
     pub rotation_reason: RotationReason,
 }
 
@@ -371,7 +372,7 @@ impl AuditKeyStore {
         let initial = AuditKey {
             key_id: KeyId::new(),
             key,
-            valid_from: Utc::now(),
+            valid_from: affinidi_time::now(),
             valid_until: None,
             rotation_reason: RotationReason::Initial,
         };
@@ -413,7 +414,7 @@ impl AuditKeyStore {
         let initial = AuditKey {
             key_id: KeyId::new(),
             key,
-            valid_from: Utc::now(),
+            valid_from: affinidi_time::now(),
             valid_until: None,
             rotation_reason: RotationReason::Initial,
         };
@@ -429,7 +430,7 @@ impl AuditKeyStore {
     /// Concurrent rotations are **not** safe at this layer — the
     /// caller must hold a logical exclusivity lock.
     pub async fn rotate(&self, reason: RotationReason) -> Result<AuditKey, AppError> {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut prev = self.active().await?;
         prev.valid_until = Some(now);
         self.persist(&prev).await?;
@@ -600,7 +601,7 @@ mod tests {
         let k = AuditKey {
             key_id: KeyId::new(),
             key: [0xAB; 32],
-            valid_from: Utc::now(),
+            valid_from: affinidi_time::now(),
             valid_until: None,
             rotation_reason: RotationReason::Initial,
         };

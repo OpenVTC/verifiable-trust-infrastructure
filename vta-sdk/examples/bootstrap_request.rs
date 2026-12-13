@@ -21,7 +21,6 @@
 //! `pnm bootstrap provision-request` (offline file path) or what the
 //! SDK would send as the `provision/integration/0.3` Trust Task.
 
-use chrono::Duration;
 use vta_sdk::provision_integration::{
     BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
 };
@@ -61,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &holder_seed,
         &holder_did,
         bundle_id,
-        Duration::hours(1),
+        std::time::Duration::from_secs(3_600),
         Some("demo-mediator".to_string()),
         ask,
     )

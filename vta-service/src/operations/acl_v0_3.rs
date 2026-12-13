@@ -124,8 +124,8 @@ fn to_rfc3339(epoch: u64) -> Option<DateTime<Utc>> {
         .and_then(|s| Utc.timestamp_opt(s, 0).single())
 }
 
-fn to_epoch(ts: DateTime<Utc>) -> u64 {
-    u64::try_from(ts.timestamp()).unwrap_or(0)
+fn to_epoch(ts: impl Into<DateTime<Utc>>) -> u64 {
+    u64::try_from(ts.into().timestamp()).unwrap_or(0)
 }
 
 fn cap_name(c: Capability) -> String {
@@ -230,7 +230,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         out.approve_capabilities = Some(ApproveCapabilityScope::Ceiling);
     }
     out.label = e.label.clone();
-    out.created_at = to_rfc3339(e.created_at);
+    out.created_at = to_rfc3339(e.created_at).map(std::time::SystemTime::from);
     out.created_by = Some(e.created_by.clone());
     // `created_by` is the granter (VTI-ACL-053 bounds every write by it);
     // a bootstrap row's creator is not a DID and is no delegator.
@@ -238,7 +238,10 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         .created_by
         .starts_with("did:")
         .then(|| e.created_by.clone());
-    out.expires_at = e.expires_at.and_then(to_rfc3339);
+    out.expires_at = e
+        .expires_at
+        .and_then(to_rfc3339)
+        .map(std::time::SystemTime::from);
     let step_up = StepUp {
         approver: e.step_up_approver.clone().filter(|a| !a.is_empty()),
         require: None,
@@ -268,7 +271,7 @@ fn stored_rooms(e: &AclEntry) -> Option<RoomScope> {
                         .and_then(|t| Utc.timestamp_opt(t, 0).single())
                         .map_or(latest_rfc3339(), |t| t.min(latest_rfc3339()))
                 });
-                (r.clone(), until)
+                (r.clone(), until.map(std::time::SystemTime::from))
             })
             .collect()
     })
@@ -286,7 +289,14 @@ fn room_until(rooms: &RoomsInExt) -> std::collections::BTreeMap<String, u64> {
     match rooms {
         RoomsInExt::Only(rooms) => rooms
             .iter()
-            .filter_map(|(r, until)| until.map(|t| (r.clone(), to_epoch(t))))
+            .filter_map(|(r, until)| {
+                until.map(|t| {
+                    (
+                        r.clone(),
+                        to_epoch(chrono::DateTime::<chrono::Utc>::from(t)),
+                    )
+                })
+            })
             .collect(),
         RoomsInExt::Absent | RoomsInExt::Clear => std::collections::BTreeMap::new(),
     }
@@ -537,7 +547,8 @@ pub async fn grant(
             approve_capabilities: entry.approve_capabilities.clone(),
             keys: Some(entry.keys.clone()),
             label: entry.label.clone().map(Some),
-            expires_at: (entry.expires_at != held.expires_at).then_some(entry.expires_at),
+            expires_at: (entry.expires_at != held.expires_at)
+                .then_some(entry.expires_at.map(chrono::DateTime::<chrono::Utc>::from)),
             step_up: entry.step_up.as_ref().map(|s| StepUpReplacement {
                 approver: s.approver.clone().map(Some),
                 require: None,
@@ -1205,8 +1216,14 @@ mod tests {
         ]
         .into();
         let rooms = stored_rooms(&e).unwrap();
-        assert_eq!(rooms["did:key:zA"], Some(latest_rfc3339()));
-        assert_eq!(rooms["did:key:zB"], Utc.timestamp_opt(1_000, 0).single());
+        assert_eq!(
+            rooms["did:key:zA"],
+            Some(std::time::SystemTime::from(latest_rfc3339()))
+        );
+        assert_eq!(
+            rooms["did:key:zB"],
+            (Utc.timestamp_opt(1_000, 0).single()).map(std::time::SystemTime::from)
+        );
         let ext = rooms_into_ext(None, Some(&rooms)).unwrap();
         assert_eq!(
             ext["org.openvtc.rooms"][0]["until"],

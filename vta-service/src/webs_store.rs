@@ -248,8 +248,8 @@ pub async fn held_slots(
                 log_entry_count: 0,
                 pre_rotation_count: 0,
                 next_fragment_id: 0,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             })
         })
         .collect()

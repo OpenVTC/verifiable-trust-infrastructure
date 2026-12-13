@@ -140,7 +140,7 @@ pub fn disclosure_use_until(
 #[must_use]
 pub fn effective_valid_until(entry: &EntryRecord) -> Option<DateTime<Utc>> {
     let asserted = match &entry.write.assertion.valid_until {
-        Some(Some(valid)) => Some(vta_sdk::tt_time::to_chrono(valid)),
+        Some(Some(valid)) => Some(chrono::DateTime::<chrono::Utc>::from(valid.system_time())),
         _ => None,
     };
     let credential = serde_json::to_value(&entry.write).ok().and_then(|w| {

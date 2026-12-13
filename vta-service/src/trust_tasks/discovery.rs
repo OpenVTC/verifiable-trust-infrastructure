@@ -112,12 +112,9 @@ mod tests {
     fn vti_trn_047_the_advertised_window_is_the_applied_window() {
         let advertised = advertised();
         let applied = super::super::freshness_policy();
-        assert_eq!(advertised.max_age.to_std().ok(), applied.max_age);
-        assert_eq!(advertised.clock_skew.to_std().ok(), Some(applied.skew));
-        assert_eq!(
-            advertised.expiry_horizon.map(|h| h.to_std().unwrap()),
-            applied.expiry_horizon
-        );
+        assert_eq!(Some(advertised.max_age), applied.max_age);
+        assert_eq!(Some(advertised.clock_skew), Some(applied.skew));
+        assert_eq!(advertised.expiry_horizon, applied.expiry_horizon);
     }
 
     /// The same property for a document that states an `expiresAt` beyond the

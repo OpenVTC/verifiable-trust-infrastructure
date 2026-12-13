@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::http::StatusCode;
-use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::{SpecPolicy, TrustTask};
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
@@ -141,7 +140,7 @@ fn unsigned(type_uri: &str) -> Value {
         "type": type_uri,
         "issuer": "did:example:caller",
         "recipient": ME,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         "payload": {},
     })
 }
@@ -185,7 +184,12 @@ async fn a_fresh_document_is_dispatched_and_its_answer_signed() {
 async fn a_stale_issued_at_is_refused_before_dispatch() {
     let f = Fixture::new();
     let mut doc = unsigned(PING);
-    doc["issuedAt"] = json!((Utc::now() - TimeDelta::hours(1)).to_rfc3339());
+    doc["issuedAt"] = json!(
+        vta_sdk::tt_time::rfc3339_offset(
+            affinidi_time::now() - std::time::Duration::from_secs(3_600)
+        )
+        .unwrap()
+    );
     let (status, answer) = f.send(&ArrivalCtx::rest(), &doc).await;
     assert!(status.is_client_error(), "{status}: {answer}");
     assert_eq!(code(&answer), Some("expired"), "{answer}");

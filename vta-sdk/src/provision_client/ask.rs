@@ -17,8 +17,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::provision_integration::ProvisionRequestBuilder;
 
@@ -45,7 +45,7 @@ pub const BUILTIN_BALLOT_BOX_TEMPLATE: &str = "ballot-box";
 /// Default validity on a wizard-issued VP for the online path — chosen to
 /// comfortably cover the round-trip with the verifier's ±5min skew margin
 /// without leaving a stale request valid long enough to resurface.
-pub const DEFAULT_VALIDITY: Duration = Duration::minutes(15);
+pub const DEFAULT_VALIDITY: Duration = std::time::Duration::from_secs(60 * 15);
 
 /// Holder-side parameters for an online provisioning request.
 #[derive(Debug, Clone)]

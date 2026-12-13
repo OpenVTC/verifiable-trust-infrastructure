@@ -68,6 +68,7 @@ thiserror = { workspace = true }
 # The portal origin a wallet sign-in request presents (`signin`).
 url = { workspace = true }
 chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # A room read waits out a short `Retry-After` before asking again (`rooms::room_task`).
 tokio = { workspace = true }
 

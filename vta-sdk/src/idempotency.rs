@@ -127,9 +127,12 @@ pub fn is_transient(e: &VtaError) -> bool {
 
 /// The wait a server-supplied instant asks for: `None` when there was no hint,
 /// zero when the instant has already passed.
-fn wait_until(at: Option<chrono::DateTime<chrono::Utc>>) -> Option<Duration> {
+fn wait_until(at: Option<std::time::SystemTime>) -> Option<Duration> {
     // Already in the past, or unrepresentable: no reason to wait.
-    at.map(|at| (at - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO))
+    at.map(|at| {
+        at.duration_since(affinidi_time::now())
+            .unwrap_or(Duration::ZERO)
+    })
 }
 
 /// How long to wait before the next attempt.
@@ -186,7 +189,7 @@ mod tests {
     #[test]
     fn a_server_hint_is_honoured_but_capped() {
         let far = VtaError::Unavailable {
-            retry_after: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            retry_after: Some(affinidi_time::now() + std::time::Duration::from_secs(3_600)),
         };
         assert_eq!(
             backoff_for(&far, 1),
@@ -195,7 +198,7 @@ mod tests {
         );
 
         let soon = VtaError::Unavailable {
-            retry_after: Some(chrono::Utc::now() + chrono::Duration::seconds(2)),
+            retry_after: Some(affinidi_time::now() + std::time::Duration::from_secs(2)),
         };
         let d = backoff_for(&soon, 1);
         assert!(
@@ -204,7 +207,7 @@ mod tests {
         );
     }
 
-    fn rate_limited(retry_after: Option<chrono::DateTime<chrono::Utc>>) -> VtaError {
+    fn rate_limited(retry_after: Option<std::time::SystemTime>) -> VtaError {
         VtaError::RateLimited {
             limited_by: crate::rate_limit::RateLimitSource::Vta,
             retry_after,
@@ -215,7 +218,9 @@ mod tests {
 
     #[test]
     fn a_rate_limit_is_retried_when_its_wait_fits_the_cap() {
-        let soon = rate_limited(Some(chrono::Utc::now() + chrono::Duration::seconds(4)));
+        let soon = rate_limited(Some(
+            affinidi_time::now() + std::time::Duration::from_secs(4),
+        ));
         assert!(is_transient(&soon));
         let d = backoff_for(&soon, 1);
         assert!(
@@ -230,7 +235,9 @@ mod tests {
 
     #[test]
     fn a_rate_limit_asking_for_longer_than_the_cap_surfaces_at_once() {
-        let far = rate_limited(Some(chrono::Utc::now() + chrono::Duration::minutes(5)));
+        let far = rate_limited(Some(
+            affinidi_time::now() + std::time::Duration::from_secs(60 * 5),
+        ));
         assert!(
             !is_transient(&far),
             "sleeping the cap and re-sending would only be refused again"
@@ -240,7 +247,7 @@ mod tests {
     #[test]
     fn a_stale_hint_retries_promptly_rather_than_waiting() {
         let past = VtaError::Unavailable {
-            retry_after: Some(chrono::Utc::now() - chrono::Duration::seconds(30)),
+            retry_after: Some(affinidi_time::now() - std::time::Duration::from_secs(30)),
         };
         assert_eq!(backoff_for(&past, 1), Duration::ZERO);
     }

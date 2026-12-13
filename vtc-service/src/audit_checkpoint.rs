@@ -351,7 +351,7 @@ pub async fn emit_checkpoint(
         head: state.head,
         entry_count: state.entry_count,
         head_event_id: state.head_event_id,
-        checkpoint_at: now,
+        checkpoint_at: std::time::SystemTime::from(now),
         prev_checkpoint: previous.map(AuditCheckpoint::link_hash),
         verification_method: verification_method.to_string(),
     };
@@ -642,7 +642,7 @@ mod tests {
             head: [3u8; 32],
             entry_count: 5,
             head_event_id: Uuid::new_v4(),
-            checkpoint_at: Utc::now(),
+            checkpoint_at: std::time::SystemTime::from(Utc::now()),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };
@@ -668,7 +668,7 @@ mod tests {
             head: [3u8; 32],
             entry_count: 100,
             head_event_id: Uuid::new_v4(),
-            checkpoint_at: Utc::now(),
+            checkpoint_at: std::time::SystemTime::from(Utc::now()),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };
@@ -703,7 +703,7 @@ mod tests {
             head: [3u8; 32],
             entry_count: 1,
             head_event_id,
-            checkpoint_at: Utc::now(),
+            checkpoint_at: std::time::SystemTime::from(Utc::now()),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };

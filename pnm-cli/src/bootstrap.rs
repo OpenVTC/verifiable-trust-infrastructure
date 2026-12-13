@@ -108,7 +108,8 @@ pub async fn run_provision_request(
         )
         .into());
     }
-    let validity = chrono::Duration::seconds((validity_hours * 3600.0) as i64);
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
     let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
     for raw in &vars {
@@ -273,7 +274,11 @@ pub async fn run_open(
             match expect_vta_did.as_deref() {
                 Some(pinned) => {
                     use vta_sdk::provision_integration::template_verify::verify_template_bootstrap;
-                    verify_template_bootstrap((**p).clone(), pinned, chrono::Duration::minutes(5))?;
+                    verify_template_bootstrap(
+                        (**p).clone(),
+                        pinned,
+                        std::time::Duration::from_secs(5 * 60),
+                    )?;
                     println!();
                     println!("  \x1b[1;32m✓ VC verified against pinned VTA DID\x1b[0m");
                 }

@@ -451,7 +451,7 @@ pub fn unrouted_error_response(payload: ErrorPayload) -> TrustTaskOutcome {
         type_uri,
         issuer: None,
         recipient: None,
-        issued_at: Some(vta_sdk::tt_time::stamp(chrono::Utc::now())),
+        issued_at: Some(vta_sdk::tt_time::stamp(affinidi_time::now())),
         expires_at: None,
         payload,
         context: None,

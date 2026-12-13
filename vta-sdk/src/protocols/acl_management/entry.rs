@@ -17,7 +17,6 @@
 //!   nested under [`StepUp`] and [`Approve`], grouping each per-entry
 //!   sub-concern instead of flattening five loosely-related members.
 
-use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::acl::ApproveScope;
@@ -84,7 +83,7 @@ pub const ROOMS_EXT_MEMBER: &str = "org.openvtc.rooms";
 
 /// The rooms an entry names, each with the instant its reach into that room
 /// ends (`None`: no end of its own).
-pub type RoomScope = std::collections::BTreeMap<String, Option<DateTime<Utc>>>;
+pub type RoomScope = std::collections::BTreeMap<String, Option<std::time::SystemTime>>;
 
 /// What an `ext` object says about the entry's room scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +113,8 @@ impl RoomsInExt {
 struct RoomItem {
     room_id: String,
     #[serde(default)]
-    until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    until: Option<std::time::SystemTime>,
 }
 
 /// Read a room scope out of an `ext` object. Each item is a room id or an
@@ -192,7 +192,7 @@ pub fn rooms_into_ext(ext: Option<Value>, rooms: Option<&RoomScope>) -> Option<V
                     None => Value::String(room.clone()),
                     Some(t) => serde_json::json!({
                         "roomId": room,
-                        "until": t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "until": until_text(*t),
                     }),
                 })
                 .collect(),
@@ -415,16 +415,22 @@ pub struct AclEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub created_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub updated_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     /// When the entry stops being effective. RFC 3339 on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub expires_at: Option<std::time::SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up: Option<StepUp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -481,17 +487,24 @@ impl AclEntry {
 }
 
 /// Unix epoch seconds → RFC 3339, for the wire.
-fn to_rfc3339(epoch: u64) -> Option<DateTime<Utc>> {
+fn to_rfc3339(epoch: u64) -> Option<std::time::SystemTime> {
     i64::try_from(epoch)
         .ok()
-        .and_then(|s| Utc.timestamp_opt(s, 0).single())
+        .and_then(affinidi_time::from_unix_seconds)
+}
+
+/// A room's `until` on the wire, whole seconds. One RFC 3339 cannot write (a
+/// year past 9999, which nothing parsed can hold) is written as the last
+/// instant it can: an end earlier than asked, never none.
+fn until_text(until: std::time::SystemTime) -> String {
+    crate::tt_time::rfc3339_secs(until).unwrap_or_else(|_| "9999-12-31T23:59:59Z".to_owned())
 }
 
 /// RFC 3339 → Unix epoch seconds, for the store. Pre-epoch instants clamp to
 /// 0 rather than wrapping, which for an `expiresAt` reads as "already expired"
 /// — the safe direction for a timestamp that gates authority.
-pub fn to_epoch(ts: DateTime<Utc>) -> u64 {
-    u64::try_from(ts.timestamp()).unwrap_or(0)
+pub fn to_epoch(ts: std::time::SystemTime) -> u64 {
+    u64::try_from(affinidi_time::unix_seconds(ts)).unwrap_or(0)
 }
 
 impl AclEntry {
@@ -606,7 +619,10 @@ mod tests {
         let epoch = 1_800_000_000u64;
         let ts = to_rfc3339(epoch).expect("representable");
         assert_eq!(to_epoch(ts), epoch);
-        assert_eq!(ts.to_rfc3339(), "2027-01-15T08:00:00+00:00");
+        assert_eq!(
+            crate::tt_time::rfc3339_offset(ts).unwrap(),
+            "2027-01-15T08:00:00+00:00"
+        );
     }
 
     /// `allowedKeys` (#818): absent and empty are opposite grants and both
@@ -676,7 +692,7 @@ mod tests {
 
     #[test]
     fn rooms_from_ext_reads_strings_objects_and_both() {
-        let t: DateTime<Utc> = "2026-12-14T00:00:00Z".parse().unwrap();
+        let t = affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap();
         assert_eq!(
             rooms(serde_json::json!(["did:key:zA"])).unwrap(),
             RoomsInExt::Only([("did:key:zA".to_string(), None)].into())
@@ -744,7 +760,7 @@ mod tests {
             rooms_into_ext(None, Some(&plain)).unwrap(),
             serde_json::json!({ ROOMS_EXT_MEMBER: ["did:key:zA"] })
         );
-        let t: DateTime<Utc> = "2026-12-14T00:00:00Z".parse().unwrap();
+        let t = affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap();
         let mixed: RoomScope = [
             ("did:key:zA".to_string(), None),
             ("did:key:zB".to_string(), Some(t)),

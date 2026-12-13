@@ -26,8 +26,8 @@
 
 use affinidi_data_integrity::DataIntegrityProof;
 use affinidi_vc::VerifiableCredential;
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::sealed_transfer::template_bootstrap::{
     TemplateBootstrapConfig, TemplateBootstrapPayload, VtaTrustBundle,
@@ -306,7 +306,7 @@ mod tests {
     async fn verify_passes_for_matched_pinned_did() {
         let vta_did = "did:key:zVerifierVtaOne";
         let (payload, _) = make_fixture(vta_did, "did:key:zSubject", vta_did).await;
-        match verify_template_bootstrap(payload, vta_did, Duration::minutes(5)) {
+        match verify_template_bootstrap(payload, vta_did, std::time::Duration::from_secs(60 * 5)) {
             Ok(verified) => {
                 assert_eq!(verified.admin_claim().admin_of.vta, vta_did);
                 assert_eq!(verified.admin_claim().admin_of.role, "admin");
@@ -326,7 +326,7 @@ mod tests {
         let result = verify_template_bootstrap(
             payload,
             "did:key:zOperatorPinnedSomeoneElse",
-            Duration::minutes(5),
+            std::time::Duration::from_secs(60 * 5),
         );
         match result {
             Err(ProvisionIntegrationError::InvalidClaim(msg)) => {
@@ -349,7 +349,8 @@ mod tests {
             "did:key:zClaimedDifferentVta",
         )
         .await;
-        let result = verify_template_bootstrap(payload, signing_vta, Duration::minutes(5));
+        let result =
+            verify_template_bootstrap(payload, signing_vta, std::time::Duration::from_secs(60 * 5));
         match result {
             Err(ProvisionIntegrationError::InvalidClaim(msg)) => {
                 assert!(msg.contains("claim.admin_of.vta"), "got: {msg}")
@@ -370,7 +371,8 @@ mod tests {
             "id": vta_did,
             "verificationMethod": [],
         });
-        let result = verify_template_bootstrap(payload, vta_did, Duration::minutes(5));
+        let result =
+            verify_template_bootstrap(payload, vta_did, std::time::Duration::from_secs(60 * 5));
         match result {
             Err(ProvisionIntegrationError::InvalidClaim(msg)) => {
                 assert!(msg.contains("not found"), "got: {msg}")

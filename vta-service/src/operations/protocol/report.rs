@@ -78,10 +78,10 @@ pub async fn mediator_report(
     // events that are slightly future-dated due to clock skew.
     let mut filter = TelemetryFilter::new().kind(TelemetryKind::DidcommInbound);
     if let Some(t) = params.since {
-        filter = filter.since(t);
+        filter = filter.since(std::time::SystemTime::from(t));
     }
     if let Some(t) = params.until {
-        filter = filter.until(t);
+        filter = filter.until(std::time::SystemTime::from(t));
     }
     let events = telemetry.query(&filter).await?;
     let (mediators, senders) = aggregate(&events);
@@ -99,6 +99,7 @@ pub fn aggregate(events: &[TelemetryEvent]) -> (Vec<MediatorStats>, Vec<SenderLa
     let mut by_sender: HashMap<String, SenderLastSeen> = HashMap::new();
 
     for ev in events {
+        let at = DateTime::<Utc>::from(ev.at);
         let Some(ref mediator) = ev.mediator_did else {
             continue;
         };
@@ -106,33 +107,33 @@ pub fn aggregate(events: &[TelemetryEvent]) -> (Vec<MediatorStats>, Vec<SenderLa
             .entry(mediator.clone())
             .and_modify(|s| {
                 s.inbound_count += 1;
-                if ev.at < s.first_seen {
-                    s.first_seen = ev.at;
+                if at < s.first_seen {
+                    s.first_seen = at;
                 }
-                if ev.at > s.last_seen {
-                    s.last_seen = ev.at;
+                if at > s.last_seen {
+                    s.last_seen = at;
                 }
             })
             .or_insert_with(|| MediatorStats {
                 mediator_did: mediator.clone(),
                 inbound_count: 1,
-                first_seen: ev.at,
-                last_seen: ev.at,
+                first_seen: at,
+                last_seen: at,
             });
 
         if let Some(ref sender) = ev.sender_did {
             by_sender
                 .entry(sender.clone())
                 .and_modify(|s| {
-                    if ev.at > s.last_seen_at {
-                        s.last_seen_at = ev.at;
+                    if at > s.last_seen_at {
+                        s.last_seen_at = at;
                         s.last_seen_mediator = mediator.clone();
                     }
                 })
                 .or_insert_with(|| SenderLastSeen {
                     sender_did: sender.clone(),
                     last_seen_mediator: mediator.clone(),
-                    last_seen_at: ev.at,
+                    last_seen_at: at,
                 });
         }
     }
@@ -153,7 +154,7 @@ mod tests {
 
     fn evt(at: DateTime<Utc>, mediator: &str, sender: Option<&str>) -> TelemetryEvent {
         let mut e = TelemetryEvent::new(TelemetryKind::DidcommInbound).with_mediator(mediator);
-        e.at = at;
+        e.at = std::time::SystemTime::from(at);
         if let Some(s) = sender {
             e = e.with_sender(s);
         }
@@ -236,7 +237,7 @@ mod tests {
     fn aggregate_skips_events_without_mediator() {
         let t0 = Utc::now();
         let mut bad = TelemetryEvent::new(TelemetryKind::DidcommInbound);
-        bad.at = t0;
+        bad.at = std::time::SystemTime::from(t0);
         let events = vec![bad, evt(t0, "did:m:A", None)];
         let (m, _) = aggregate(&events);
         assert_eq!(m.len(), 1);

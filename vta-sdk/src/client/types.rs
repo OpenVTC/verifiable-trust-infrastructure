@@ -40,7 +40,6 @@
 //! shape rather than describing it, so they cannot drift the same way.
 
 use crate::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 // ── Request / Response types ────────────────────────────────────────
@@ -227,7 +226,8 @@ pub struct ImportKeyResponse {
     pub status: KeyStatus,
     pub label: Option<String>,
     pub origin: crate::keys::KeyOrigin,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: std::time::SystemTime,
 }
 
 /// What [`super::VtaClient::get_wrapping_key`] returns: the generated
@@ -350,7 +350,8 @@ pub struct CreateKeyResponse {
     /// operator scripting against the API sees it in the response too.
     #[serde(default = "default_derived_origin")]
     pub origin: KeyOrigin,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: std::time::SystemTime,
 }
 
 fn default_derived_origin() -> KeyOrigin {
@@ -538,8 +539,9 @@ impl TryFrom<WireAclEntry> for AclEntryResponse {
                 } else {
                     crate::acl::ActScope::None
                 };
-                let epoch =
-                    |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp()).unwrap_or(0);
+                let epoch = |t: std::time::SystemTime| {
+                    u64::try_from(affinidi_time::unix_seconds(t)).unwrap_or(0)
+                };
                 Ok(Self {
                     did: e.subject,
                     role: e.role,
@@ -613,7 +615,8 @@ impl TryFrom<crate::protocols::acl_management::v0_2::AclEntry> for AclEntryRespo
                 scopes: cs.clone(),
             }),
         };
-        let epoch = |t: chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp()).unwrap_or(0);
+        let epoch =
+            |t: std::time::SystemTime| u64::try_from(affinidi_time::unix_seconds(t)).unwrap_or(0);
         Ok(Self {
             did: e.subject,
             role: e.role,
@@ -736,15 +739,18 @@ fn ser_epoch<S: serde::Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
 
 /// Epoch seconds → RFC 3339, preserving absence.
 fn ser_epoch_opt<S: serde::Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-    use chrono::{TimeZone, Utc};
-    match v.and_then(|e| {
-        i64::try_from(e)
-            .ok()
-            .and_then(|x| Utc.timestamp_opt(x, 0).single())
-    }) {
-        Some(t) => s.serialize_str(&t.to_rfc3339()),
-        None => s.serialize_none(),
-    }
+    // chrono's `to_rfc3339()` form (`+00:00`), as before. An instant RFC
+    // 3339 cannot write is an error, never written as absent: absent
+    // `expiresAt` would read as "never expires".
+    let Some(epoch) = v else {
+        return s.serialize_none();
+    };
+    let text = i64::try_from(*epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| crate::tt_time::rfc3339_offset(t).ok())
+        .ok_or_else(|| serde::ser::Error::custom("instant out of range"))?;
+    s.serialize_str(&text)
 }
 
 /// The `{ entry }` envelope canonical `acl/*` responses carry.
@@ -835,7 +841,6 @@ impl CreateAclRequest {
         use crate::protocols::acl_management::v0_2::{
             AclEntry, ApproveCapabilityScope, AuthorityScope, KeyScope,
         };
-        use chrono::{TimeZone, Utc};
 
         let act = act_for(&self.role, &self.allowed_contexts);
         let mut entry = AclEntry::new(
@@ -849,7 +854,7 @@ impl CreateAclRequest {
         entry.expires_at = self.expires_at.and_then(|e| {
             i64::try_from(e)
                 .ok()
-                .and_then(|s| Utc.timestamp_opt(s, 0).single())
+                .and_then(affinidi_time::from_unix_seconds)
         });
         let approve = if self.approve_all_contexts {
             AuthorityScope::All

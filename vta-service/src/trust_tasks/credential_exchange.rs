@@ -186,7 +186,7 @@ async fn push_step(
         vti_common::trust_task_push::state_delivery_expiry(
             &mut doc_value,
             EXCHANGE_DELIVER_BY,
-            chrono::Utc::now(),
+            std::time::SystemTime::from(chrono::Utc::now()),
         )?;
         if !super::sign_outbound_request(state, &mut doc_value).await {
             return Err(AppError::Internal(format!(
@@ -471,8 +471,8 @@ fn summarize(record: pending::PendingPresentation) -> PendingPresentationSummary
             .map(summarize_requested)
             .collect(),
         purpose: record.purpose,
-        created_at: record.created_at,
-        expires_at: record.expires_at,
+        created_at: std::time::SystemTime::from(record.created_at),
+        expires_at: std::time::SystemTime::from(record.expires_at),
     }
 }
 
@@ -914,8 +914,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/7'".into(),
                 index: 7,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
+                created_at: std::time::SystemTime::from(chrono::Utc::now()),
+                updated_at: std::time::SystemTime::from(chrono::Utc::now()),
                 context_policy: Some(vta_sdk::context_policy::ContextPolicy {
                     trusted_verifiers: Some(
                         ["did:web:someone-else.example".to_string()]

@@ -222,7 +222,9 @@ mod tests {
             } => {
                 assert_eq!(limited_by, RateLimitSource::Vtc);
                 assert_eq!(limiter.as_deref(), Some("relationships"));
-                let wait = retry_after.expect("Retry-After is read") - before;
+                let wait = chrono::DateTime::<chrono::Utc>::from(
+                    retry_after.expect("Retry-After is read"),
+                ) - before;
                 assert!((29..=31).contains(&wait.num_seconds()), "wait {wait}");
                 assert_eq!(
                     url.as_deref(),

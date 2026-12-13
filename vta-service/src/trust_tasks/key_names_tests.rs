@@ -295,8 +295,8 @@ async fn vti_b084_migration_attributes_legacy_keys_to_their_creator_else_the_vta
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         state
             .keys_ks

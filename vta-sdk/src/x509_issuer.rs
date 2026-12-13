@@ -672,7 +672,7 @@ mod tests {
     const ISS: &str = "https://pid.example.org/issuer";
 
     fn now() -> i64 {
-        chrono::Utc::now().timestamp()
+        affinidi_time::unix_seconds(affinidi_time::now())
     }
 
     #[test]

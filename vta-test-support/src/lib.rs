@@ -362,7 +362,7 @@ async fn stub_host_answer(
             "type": "https://trusttasks.org/spec/trust-task-error/0.5",
             "issuer": STUB_WEBVH_SERVER_DID,
             "recipient": requester,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "code": code, "message": message, "retryable": false },
         })
     };
@@ -465,8 +465,7 @@ async fn stub_host_answer(
                     "type": "https://trusttasks.org/spec/trust-task-error/0.5",
                     "issuer": STUB_WEBVH_SERVER_DID,
                     "recipient": requester,
-                    "issuedAt": chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "payload": {
                         "code": "did-management/account/register:admissionRefused",
                         "message": "unknown invite",
@@ -622,7 +621,7 @@ async fn stub_host_answer(
         "type": format!("{type_uri}#response"),
         "issuer": STUB_WEBVH_SERVER_DID,
         "recipient": requester,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": answer,
     });
     // An anonymous request (`server/info`) has no issuer to answer to.

@@ -374,7 +374,7 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             } => {
                 let (headline, hints) = rate_limit_message(
                     *limited_by,
-                    *retry_after,
+                    (*retry_after).map(chrono::DateTime::<chrono::Utc>::from),
                     limiter.as_deref(),
                     url.as_deref(),
                     chrono::Utc::now(),

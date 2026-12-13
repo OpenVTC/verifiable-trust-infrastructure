@@ -676,8 +676,8 @@ mod tests {
                     exportable: None,
                     origin: KeyOrigin::Derived,
                     purpose: Some(purpose),
-                    created_at: now,
-                    updated_at: now,
+                    created_at: std::time::SystemTime::from(now),
+                    updated_at: std::time::SystemTime::from(now),
                 };
                 keys_ks
                     .insert(crate::keys::store_key(key_id), &record)

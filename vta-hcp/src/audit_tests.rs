@@ -407,7 +407,10 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
         mine["usableUntil"],
         crate::entries::at(crate::entries::use_until(
             q2,
-            a.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+            a.grant
+                .expires_at
+                .as_ref()
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         ))
     );
     assert_eq!(mine["notification"], "none");
@@ -498,7 +501,10 @@ async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
         theirs["usableUntil"],
         crate::entries::at(crate::entries::use_until(
             t0,
-            b.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+            b.grant
+                .expires_at
+                .as_ref()
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         )),
         "an abandoned notice leaves the copies usable until their useUntil"
     );

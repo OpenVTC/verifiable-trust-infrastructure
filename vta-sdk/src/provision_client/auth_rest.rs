@@ -88,7 +88,7 @@ pub async fn challenge_response_di(
     let deadline = crate::auth_light::authenticate_deadline(
         &challenge.expires_at,
         server_date.as_deref(),
-        chrono::Utc::now(),
+        affinidi_time::now(),
     );
     let auth_text = crate::auth_light::redeem_challenge(
         &http,

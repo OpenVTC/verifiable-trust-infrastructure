@@ -143,7 +143,9 @@ pub(super) async fn handle_invite(
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
         chrono::Utc::now(),
-        req.valid_until.as_ref().map(vta_sdk::tt_time::to_chrono),
+        req.valid_until
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
     );
     issue(
         state,
@@ -192,7 +194,9 @@ pub(super) async fn handle_issue_membership(
         dtg_credentials::IssuerScope::Public,
         req.subject.clone(),
         chrono::Utc::now(),
-        req.valid_until.as_ref().map(vta_sdk::tt_time::to_chrono),
+        req.valid_until
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
         // `personhood: false` — a room admits parties, and makes no claim about whether
         // one is a person. That is a community's question, asked through its own
         // personhood machinery, and a room asserting it would be a room speaking about
@@ -243,7 +247,7 @@ pub(super) async fn handle_issue_authority(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: vta_sdk::tt_time::to_chrono(&req.valid_until),
+            valid_until: chrono::DateTime::<chrono::Utc>::from(req.valid_until.system_time()),
             purposes: None,
         },
     )
@@ -298,7 +302,7 @@ pub(super) async fn handle_issue_authority_v0_3(
             signing_key_id: req.signing_key_id.to_string(),
             subject: req.subject,
             actions,
-            valid_until: vta_sdk::tt_time::to_chrono(&req.valid_until),
+            valid_until: chrono::DateTime::<chrono::Utc>::from(req.valid_until.system_time()),
             purposes,
         },
     )

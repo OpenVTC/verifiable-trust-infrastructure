@@ -1088,7 +1088,7 @@ async fn admin_record_history(
         if d.namespace.as_deref() != Some(ns_id) || d.right.as_deref() != Some("git.ns.admin") {
             continue;
         }
-        let at = wire::timestamp(env.timestamp);
+        let at = wire::timestamp(chrono::DateTime::<chrono::Utc>::from(env.timestamp));
         let entry = match (d.action.as_str(), d.detail.as_deref()) {
             ("gitNs.right.lapsed", _) => json!({ "ended": "lapsed", "at": at }),
             ("gitNs.right.revoked", Some("departed" | "granterDeparted")) => {
@@ -2120,7 +2120,10 @@ async fn right_grant_record(
         .into());
     }
     consent_gate(state, &actor, "right.grant", Some(right)).await?;
-    let expires_at = p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono);
+    let expires_at = p
+        .expires_at
+        .as_ref()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
     let version = check_policy_via(
         state,
         PolicyInput {
@@ -2460,7 +2463,7 @@ pub async fn account_link(
         job_id: job_id.clone(),
         state: LinkState::Pending,
         created_at: now(),
-        expires_at: vta_sdk::tt_time::to_chrono(&next.expires_at),
+        expires_at: chrono::DateTime::<chrono::Utc>::from(next.expires_at.system_time()),
         account: None,
         finished_at: None,
     };
@@ -2478,7 +2481,7 @@ pub async fn account_link(
     let mut out = json!({
         "linkId": attempt.id,
         "url": next.url,
-        "expiresAt": wire::timestamp(vta_sdk::tt_time::to_chrono(&next.expires_at)),
+        "expiresAt": wire::timestamp(chrono::DateTime::<chrono::Utc>::from(next.expires_at.system_time())),
     });
     if let Some(code) = next.user_code {
         out["userCode"] = json!(code.to_string());

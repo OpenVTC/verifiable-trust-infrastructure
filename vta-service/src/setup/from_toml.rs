@@ -1390,7 +1390,7 @@ pub async fn apply_inputs(
 
     if let Some(ref did) = vta_did {
         vta_ctx.did = Some(did.clone());
-        vta_ctx.updated_at = Utc::now();
+        vta_ctx.updated_at = std::time::SystemTime::from(Utc::now());
         store_context(&contexts_ks, &vta_ctx)
             .await
             .map_err(|e| format!("{e}"))?;
@@ -2352,8 +2352,8 @@ async fn register_vta_did_on_host(
             id: server_id.clone(),
             did: hosting.server_did.clone(),
             label: Some("DID hosting (self-registered)".into()),
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         },
     )
     .await?;

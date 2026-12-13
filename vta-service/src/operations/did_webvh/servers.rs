@@ -57,7 +57,7 @@ pub async fn register_webvh_server(
         if let Some(lbl) = label {
             record.label = if lbl.is_empty() { None } else { Some(lbl) };
         }
-        record.updated_at = Utc::now();
+        record.updated_at = std::time::SystemTime::from(Utc::now());
         webvh_store::store_server(webvh_ks, &record).await?;
 
         info!(channel, id = %id, "webvh server updated");
@@ -84,8 +84,8 @@ pub async fn register_webvh_server(
         id: id.to_string(),
         did: server_did.to_string(),
         label,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     webvh_store::store_server(webvh_ks, &record).await?;
 
@@ -145,7 +145,7 @@ pub async fn list_webvh_server_domains(
                 status: d.status.to_string(),
                 label: d.label,
                 created_at: Some(
-                    vta_sdk::tt_time::to_chrono(&d.created_at)
+                    chrono::DateTime::<chrono::Utc>::from(d.created_at.system_time())
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 ),
             })
@@ -376,8 +376,8 @@ mod reconcile_tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 2,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
         }
     }
 
@@ -752,8 +752,8 @@ mod retire_orphan_tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 2,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
         }
     }
 

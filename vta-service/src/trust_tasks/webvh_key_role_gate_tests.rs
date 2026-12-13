@@ -53,8 +53,8 @@ async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> Stri
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     vta_webvh::webvh_store::store_did(&state.webvh_ks, &record)
         .await

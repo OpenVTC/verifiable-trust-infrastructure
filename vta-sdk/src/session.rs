@@ -4088,7 +4088,7 @@ fn ping_document(
     );
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(vta_did.to_string());
-    doc.issued_at = Some(crate::tt_time::stamp(chrono::Utc::now()));
+    doc.issued_at = Some(crate::tt_time::stamp(affinidi_time::now()));
     Ok(doc)
 }
 

@@ -736,7 +736,8 @@ fn retain_until(
     doc: &TrustTask<Value>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, std::time::SystemTime::from(now))
+        .map(chrono::DateTime::<chrono::Utc>::from)
 }
 
 /// Attach this community's Data-Integrity proof to a success response.

@@ -1449,8 +1449,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         h.keys_ks
             .insert(keys::store_key("planted"), &planted)
@@ -1776,8 +1776,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/9'".into(),
                 index: 9,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
                 context_policy: Some(ContextPolicy {
                     signable_keys: Some(["allowed-key".to_string()].into_iter().collect()),
                     ..ContextPolicy::unrestricted()
@@ -2135,8 +2135,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/31'".into(),
                 index: 31,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
                 context_policy: Some(ContextPolicy::unrestricted()),
             },
         )
@@ -2299,8 +2299,8 @@ mod tests {
                     parent: None,
                     base_path: format!("m/26'/2'/{idx}'"),
                     index: idx,
-                    created_at: now,
-                    updated_at: now,
+                    created_at: std::time::SystemTime::from(now),
+                    updated_at: std::time::SystemTime::from(now),
                     context_policy: Some(ContextPolicy::unrestricted()),
                 },
             )
@@ -3535,8 +3535,8 @@ pub async fn sign_raise_entry(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     let derived = crate::operations::key_custody::derive_record_key(
         contexts_ks,

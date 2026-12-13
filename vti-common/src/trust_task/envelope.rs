@@ -88,16 +88,17 @@ pub fn seal_envelope(
     }
 
     let issued_at = match obj.get("issuedAt") {
-        None | Some(Value::Null) => chrono::Utc::now(),
-        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
-            .map_err(|_| EnvelopeError::BadIssuedAt(s.clone()))?
-            .with_timezone(&chrono::Utc),
+        None | Some(Value::Null) => vta_sdk::tt_time::now_rfc3339_secs(),
+        // Rewritten in UTC to whole seconds. An offset can carry a stated
+        // year-9999 instant past what RFC 3339 writes in UTC; that is refused
+        // like any other unreadable `issuedAt`.
+        Some(Value::String(s)) => affinidi_time::parse_rfc3339(s)
+            .ok()
+            .and_then(|t| vta_sdk::tt_time::rfc3339_secs(t).ok())
+            .ok_or_else(|| EnvelopeError::BadIssuedAt(s.clone()))?,
         Some(other) => return Err(EnvelopeError::BadIssuedAt(other.to_string())),
     };
-    obj.insert(
-        "issuedAt".into(),
-        Value::String(issued_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-    );
+    obj.insert("issuedAt".into(), Value::String(issued_at));
     Ok(())
 }
 

@@ -1854,8 +1854,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: std::time::SystemTime::from(Utc::now()),
+            updated_at: std::time::SystemTime::from(Utc::now()),
         }
     }
 
@@ -1878,8 +1878,8 @@ mod tests {
                     parent: None,
                     base_path: base.into(),
                     index,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: std::time::SystemTime::from(Utc::now()),
+                    updated_at: std::time::SystemTime::from(Utc::now()),
                     context_policy: None,
                 },
             )

@@ -54,8 +54,7 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
     if is_full_display() {
         print_full_list_title("WebVH Servers", resp.servers.len());
         for s in &resp.servers {
-            let created = s
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S %:z")
                 .to_string();
@@ -78,8 +77,7 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
         .servers
         .iter()
         .map(|s| {
-            let created = s
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M")
                 .to_string();

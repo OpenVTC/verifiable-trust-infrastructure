@@ -2974,8 +2974,7 @@ impl VtaClient {
             let retry_after = payload
                 .get("retryAfter")
                 .and_then(|v| v.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc));
+                .and_then(|s| affinidi_time::parse_rfc3339(s).ok());
             return Some(VtaError::Unavailable { retry_after });
         }
 
@@ -4473,7 +4472,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:abc",
             "type": "https://trusttasks.org/spec/device/list/0.3#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::tt_time::now_rfc3339_secs(),
             "payload": { "devices": [] }
         });
         let out = VtaClient::extract_trust_task_payload(doc).unwrap();
@@ -4669,7 +4668,7 @@ fn build_task_document(
     let mut doc = serde_json::json!({
         "id": id,
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     if let Some(thread) = thread

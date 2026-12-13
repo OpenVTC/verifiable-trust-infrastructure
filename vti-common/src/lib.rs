@@ -55,6 +55,7 @@ pub mod task_consent;
 pub mod telemetry;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub(crate) mod time;
 pub mod trust_task;
 /// Push a signed Trust Task over TSP > DIDComm > REST, durably, with
 /// escalation — shared by the VTA and the VTC.

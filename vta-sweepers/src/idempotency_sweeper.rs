@@ -28,7 +28,11 @@ use vti_common::store::KeyspaceHandle;
 /// every record, each of which holds a whole response, and which over vsock
 /// is one frame that stops fitting (#2626).
 pub async fn sweep_expired(idempotency_ks: &KeyspaceHandle) -> Result<(), AppError> {
-    let count = vti_common::idempotency::sweep_expired(idempotency_ks, chrono::Utc::now()).await?;
+    let count = vti_common::idempotency::sweep_expired(
+        idempotency_ks,
+        std::time::SystemTime::from(chrono::Utc::now()),
+    )
+    .await?;
     if count.unreadable > 0 {
         debug!(
             unreadable = count.unreadable,
@@ -87,8 +91,8 @@ mod tests {
             response_headers: vec![],
             response_body: b"{}".to_vec(),
             class: IdempotencyClass::NonDestructive,
-            created_at: now,
-            expires_at: now + expires_in,
+            created_at: std::time::SystemTime::from(now),
+            expires_at: std::time::SystemTime::from(now + expires_in),
         }
     }
 

@@ -350,7 +350,14 @@ pub async fn cmd_rooms_owner_invite(
     }
     // Keyed: the answer is the only copy of the credential.
     let resp = client
-        .idempotent(|| client.room_owner_invite(room_id, signing_key_id, subject, valid_until))
+        .idempotent(|| {
+            client.room_owner_invite(
+                room_id,
+                signing_key_id,
+                subject,
+                valid_until.map(std::time::SystemTime::from),
+            )
+        })
         .await
         .map_err(|e| issuance_hint(e, signing_key_id))?;
     write_new(out, resp.credential.as_bytes())?;
@@ -455,7 +462,12 @@ pub async fn cmd_rooms_owner_issue_membership(
     require_destination(&output)?;
     let resp = client
         .idempotent(|| {
-            client.room_owner_issue_membership(room_id, signing_key_id, subject, valid_until)
+            client.room_owner_issue_membership(
+                room_id,
+                signing_key_id,
+                subject,
+                valid_until.map(std::time::SystemTime::from),
+            )
         })
         .await
         .map_err(|e| issuance_hint(e, signing_key_id))?;
@@ -498,7 +510,7 @@ pub async fn cmd_rooms_owner_issue_authority(
                 signing_key_id,
                 subject,
                 actions.clone(),
-                valid_until,
+                std::time::SystemTime::from(valid_until),
             )
         })
         .await
@@ -553,7 +565,9 @@ pub async fn cmd_rooms_keys_key_package(
     println!(
         "{verb} for {room_id}: wrote {}, unused until {}.",
         out.display(),
-        crate::duration::format_local_datetime(vta_sdk::tt_time::to_chrono(&resp.expires_at))
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.expires_at.system_time()
+        ))
     );
     println!(
         "  Next: send it to the room's owner for `pnm rooms owner group-add --key-package {}`, \

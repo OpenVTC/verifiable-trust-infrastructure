@@ -125,7 +125,10 @@ pub async fn run_list_servers(
         if let Some(label) = &server.label {
             eprintln!("  Label:   {label}");
         }
-        eprintln!("  Created: {}", format_local_datetime(server.created_at));
+        eprintln!(
+            "  Created: {}",
+            format_local_datetime(chrono::DateTime::<chrono::Utc>::from(server.created_at))
+        );
         eprintln!();
     }
     Ok(())
@@ -371,7 +374,10 @@ pub async fn run_list_dids(
         eprintln!("  Server:   {}", d.server_id);
         eprintln!("  SCID:     {}", d.scid);
         eprintln!("  Portable: {}", d.portable);
-        eprintln!("  Created:  {}", format_local_datetime(d.created_at));
+        eprintln!(
+            "  Created:  {}",
+            format_local_datetime(chrono::DateTime::<chrono::Utc>::from(d.created_at))
+        );
         eprintln!();
     }
     Ok(())

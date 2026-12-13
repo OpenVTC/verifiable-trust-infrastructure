@@ -63,7 +63,7 @@ pub const HEADER_NAME: &str = "Trust-Task";
 /// `trust-task-discovery/0.3` answers (VTI-TRN-047). Read it through
 /// [`acceptance::VTI_ACCEPTANCE_WINDOW`], which pairs it with the skew every
 /// party must agree on too.
-pub const ACCEPTANCE_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+pub const ACCEPTANCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 10);
 
 /// A validated Trust-Task identifier.
 ///

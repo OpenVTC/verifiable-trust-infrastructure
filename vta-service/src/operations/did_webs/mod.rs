@@ -861,7 +861,7 @@ async fn mint<H: WebsHost>(
 
     if params.set_primary {
         ctx.did = Some(did.clone());
-        ctx.updated_at = chrono::Utc::now();
+        ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
         crate::contexts::store_context(deps.contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;

@@ -599,8 +599,8 @@ pub async fn sweep_expired_logged(
         .await
         .ok()
         .flatten()
-        .and_then(|secs| chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0))
-        .map(|at| at.to_rfc3339());
+        .and_then(|secs| affinidi_time::from_unix_seconds(i64::try_from(secs).ok()?))
+        .and_then(|at| vta_sdk::tt_time::rfc3339_offset(at).ok());
     tracing::info!(
         removed,
         retention_days,
@@ -658,7 +658,7 @@ async fn prune_chunk(audit_ks: &KeyspaceHandle, chunk: &[Vec<u8>]) -> Result<u64
             let watermark = PruneWatermark {
                 head,
                 pruned_entries: previous.map_or(0, |w| w.pruned_entries) + pruned_chained,
-                pruned_at: chrono::Utc::now().to_rfc3339(),
+                pruned_at: vta_sdk::tt_time::now_rfc3339_offset(),
             };
             batch.insert(PRUNE_WATERMARK_KEY, &watermark)?;
         }
@@ -1031,9 +1031,9 @@ mod best_effort {
         assert_eq!(*level, tracing::Level::INFO);
         assert!(fields.contains("removed=3"), "{fields}");
         assert!(fields.contains("retention_days=28"), "{fields}");
-        let oldest = chrono::DateTime::from_timestamp(now as i64, 0)
-            .unwrap()
-            .to_rfc3339();
+        let oldest =
+            vta_sdk::tt_time::rfc3339_offset(affinidi_time::from_unix_seconds(now as i64).unwrap())
+                .unwrap();
         assert!(
             fields.contains(&oldest),
             "the line names the oldest surviving entry: {fields}"

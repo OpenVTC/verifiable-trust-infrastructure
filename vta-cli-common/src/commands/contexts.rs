@@ -112,8 +112,7 @@ pub fn render_context_list(contexts: &[ContextResponse]) {
         print_full_list_title("Contexts", contexts.len());
         for ctx in contexts {
             let did = ctx.did.as_deref().unwrap_or("—");
-            let created = ctx
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(ctx.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S %:z")
                 .to_string();
@@ -139,8 +138,7 @@ pub fn render_context_list(contexts: &[ContextResponse]) {
         .iter()
         .map(|ctx| {
             let did = ctx.did.clone().unwrap_or_else(|| "\u{2014}".into());
-            let created = ctx
-                .created_at
+            let created = chrono::DateTime::<chrono::Utc>::from(ctx.created_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d")
                 .to_string();
@@ -195,11 +193,15 @@ pub fn render_context_record(ctx: &ContextResponse) {
     println!("Base Path:   {}", ctx.base_path);
     println!(
         "Created At:  {}",
-        crate::duration::format_local_datetime(ctx.created_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            ctx.created_at
+        ))
     );
     println!(
         "Updated At:  {}",
-        crate::duration::format_local_datetime(ctx.updated_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            ctx.updated_at
+        ))
     );
 }
 
@@ -427,7 +429,9 @@ pub async fn cmd_context_clear_did(
     );
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(resp.updated_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.updated_at
+        ))
     );
     Ok(())
 }
@@ -446,7 +450,9 @@ pub async fn cmd_context_update_did(
     );
     println!(
         "  Updated At: {}",
-        crate::duration::format_local_datetime(resp.updated_at)
+        crate::duration::format_local_datetime(chrono::DateTime::<chrono::Utc>::from(
+            resp.updated_at
+        ))
     );
     Ok(())
 }
@@ -1711,8 +1717,8 @@ mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         (record, format!("did:key:{mb}"))
     }

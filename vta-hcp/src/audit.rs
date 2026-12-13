@@ -29,7 +29,10 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
-use vta_sdk::tt_time::to_chrono;
+/// A document instant as this crate's chrono clock reads it.
+fn to_chrono(t: &affinidi_time::Rfc3339Timestamp) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::<chrono::Utc>::from(t.system_time())
+}
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::cursor::{self, Pager};

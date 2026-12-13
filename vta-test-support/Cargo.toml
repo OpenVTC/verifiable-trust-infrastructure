@@ -38,7 +38,7 @@ affinidi-messaging-sdk = { workspace = true, optional = true }
 affinidi-messaging-test-mediator = { workspace = true, optional = true }
 affinidi-tdk = { workspace = true }
 axum = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 multibase = { workspace = true }

@@ -153,12 +153,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("VTI-TRN-047: a response-level window ({e}): {body}"));
         let advertised = AcceptanceWindow::from_advertised(&window);
         let applied = super::super::freshness_policy();
-        assert_eq!(advertised.max_age.to_std().ok(), applied.max_age);
-        assert_eq!(advertised.clock_skew.to_std().ok(), Some(applied.skew));
-        assert_eq!(
-            advertised.expiry_horizon.map(|h| h.to_std().unwrap()),
-            applied.expiry_horizon
-        );
+        assert_eq!(Some(advertised.max_age), applied.max_age);
+        assert_eq!(Some(advertised.clock_skew), Some(applied.skew));
+        assert_eq!(advertised.expiry_horizon, applied.expiry_horizon);
         assert!(advertised.expiry_horizon.is_some(), "VTI-OPS-028: {body}");
     }
 

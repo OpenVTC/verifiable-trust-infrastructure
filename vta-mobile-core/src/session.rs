@@ -176,7 +176,8 @@ pub fn parse_auth_challenge_response(json: String) -> Result<AuthChallenge, FfiE
     Ok(AuthChallenge {
         challenge: doc.payload.challenge.to_string(),
         session_id: doc.payload.session_id.to_string(),
-        expires_at: vta_sdk::tt_time::to_chrono(&doc.payload.expires_at).to_rfc3339(),
+        expires_at: chrono::DateTime::<chrono::Utc>::from(doc.payload.expires_at.system_time())
+            .to_rfc3339(),
     })
 }
 
@@ -343,8 +344,10 @@ pub fn parse_whoami_response(json: String) -> Result<SessionInfo, FfiError> {
     Ok(SessionInfo {
         session_id: session.id.to_string(),
         subject: session.subject.to_string(),
-        issued_at: vta_sdk::tt_time::to_chrono(&session.issued_at).to_rfc3339(),
-        expires_at: vta_sdk::tt_time::to_chrono(&session.expires_at).to_rfc3339(),
+        issued_at: chrono::DateTime::<chrono::Utc>::from(session.issued_at.system_time())
+            .to_rfc3339(),
+        expires_at: chrono::DateTime::<chrono::Utc>::from(session.expires_at.system_time())
+            .to_rfc3339(),
         acr: session.acr,
         amr: session
             .amr

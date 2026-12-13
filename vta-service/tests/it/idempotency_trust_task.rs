@@ -478,7 +478,7 @@ async fn interrupt_after_effect(ctx: &TestAppContext, key: &str, claimed_ago: ch
     entry.response_status = 0;
     entry.response_headers.clear();
     entry.response_body.clear();
-    entry.created_at = chrono::Utc::now() - claimed_ago;
+    entry.created_at = std::time::SystemTime::from(chrono::Utc::now() - claimed_ago);
     IdempotencyStore::new(ctx.state.idempotency_ks.clone())
         .put(&Principal::Did(caller()).hash(), &entry)
         .await

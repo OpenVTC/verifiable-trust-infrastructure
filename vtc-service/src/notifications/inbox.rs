@@ -421,7 +421,10 @@ pub async fn receive(
     let n = delivery.notification();
     // The notification's `validUntil` as an instant, whatever offset it was
     // written in; the record keeps it as one.
-    let valid_until = n.valid_until.as_ref().map(vta_sdk::tt_time::to_chrono);
+    let valid_until = n
+        .valid_until
+        .as_ref()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
     if valid_until.is_some_and(|u| u <= now) {
         return Ok(Disposition::Lapsed);
     }

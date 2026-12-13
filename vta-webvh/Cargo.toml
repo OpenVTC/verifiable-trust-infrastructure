@@ -27,7 +27,7 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 vta-keyspaces = { path = "../vta-keyspaces" }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

@@ -290,8 +290,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Derived,
             purpose: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
         }
     }
 

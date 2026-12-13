@@ -116,8 +116,11 @@ impl AppState {
     /// # Errors
     /// If the keyspace cannot be read or written.
     pub async fn sweep_accepted_ids(&self) -> Result<usize, AppError> {
-        vti_trust_task_server::accepted_store::sweep_expired(&self.accepted_ids_ks, Utc::now())
-            .await
+        vti_trust_task_server::accepted_store::sweep_expired(
+            &self.accepted_ids_ks,
+            std::time::SystemTime::from(Utc::now()),
+        )
+        .await
     }
 }
 

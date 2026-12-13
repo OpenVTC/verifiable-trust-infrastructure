@@ -239,7 +239,7 @@ pub async fn begin_v2(
                             "index": index,
                             "method": "PUT",
                             "url": t.url,
-                            "expiresAt": t.expires_at,
+                            "expiresAt": affinidi_time::format_rfc3339(t.expires_at).ok(),
                         });
                         if !t.headers.is_empty() {
                             v["headers"] = json!(t.headers);
@@ -398,7 +398,7 @@ pub async fn get_v2(
                 "index": 0,
                 "method": "GET",
                 "url": target.url,
-                "expiresAt": target.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(target.expires_at).ok(),
             });
             if !target.headers.is_empty() {
                 t["headers"] = json!(target.headers);
@@ -407,7 +407,7 @@ pub async fn get_v2(
                 "mode": TransferMode::Direct.as_str(),
                 "manifest": manifest,
                 "target": t,
-                "expiresAt": target.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(target.expires_at).ok(),
             }))
         }
         Err(BlobError::NotFound) => Err(declared(

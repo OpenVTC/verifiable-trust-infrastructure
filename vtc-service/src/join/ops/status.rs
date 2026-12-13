@@ -228,7 +228,7 @@ async fn answer_inner(
                 );
             }
             resp.credential_resend = Some(CredentialResend::RateLimited);
-            resp.retry_after = retry_after;
+            resp.retry_after = retry_after.map(std::time::SystemTime::from);
         }
         ResendDecision::Queue => {
             // Recorded before the enqueue, so a burst of polls is rate-limited
@@ -385,7 +385,7 @@ fn project_status(
         presentation_definition,
         code,
         reason,
-        decided_at,
+        decided_at: decided_at.map(std::time::SystemTime::from),
         credentials_delivered: None,
         credential_resend: None,
         retry_after: None,
@@ -515,7 +515,9 @@ mod tests {
         );
         assert_eq!(
             second.retry_after,
-            Some(recorded.last_at + RESEND_BACKOFF_BASE)
+            Some(std::time::SystemTime::from(
+                recorded.last_at + RESEND_BACKOFF_BASE
+            ))
         );
     }
 

@@ -938,8 +938,8 @@ async fn replacing_an_identity_detaches_hosted_dids() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)
@@ -1016,8 +1016,8 @@ async fn a_move_keeps_hosted_dids_attached() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)
