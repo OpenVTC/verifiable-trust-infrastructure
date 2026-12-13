@@ -439,7 +439,7 @@ tower = { workspace = true, features = ["limit"] }
 affinidi-rate-limit = { workspace = true }
 ipnetwork = { workspace = true }
 metrics = { workspace = true }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 

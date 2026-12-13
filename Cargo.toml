@@ -378,7 +378,8 @@ affinidi-messaging-sdk = { version = "0.55.1", default-features = false }
 futures-util = "0.3"
 
 # Decentralized Trust Graph Credentials
-dtg-credentials = "0.17"
+# 0.18: on affinidi-data-integrity 0.11, the TDK 0.55 generation.
+dtg-credentials = "0.18"
 
 # JSON Schema validation (issue-time credentialSchema checks).
 #
@@ -1107,7 +1108,8 @@ getrandom = "0.4"
 tower = "0.5"
 http-body-util = "0.1"
 wiremock = "0.6"
-metrics = "0.24"
+# 0.25: the version mediator 0.62 records with, so the graph keeps one.
+metrics = "0.25"
 schemars = "1"
 flate2 = "1"
 unicode-normalization = "0.1"
@@ -1139,7 +1141,9 @@ affinidi-rate-limit = "0.1.4"
 affinidi-messaging-didcomm = "0.17.2"
 # The in-process mediator for end-to-end tests; always with its TSP arm.
 # 0.60 is the first release on the TDK 0.53 generation.
-affinidi-messaging-test-mediator = { version = "0.60", features = ["tsp"] }
+# 0.62 is the first on the TDK 0.55 generation (trust-tasks-rs 0.46), with
+# metrics 0.25.
+affinidi-messaging-test-mediator = { version = "0.62", features = ["tsp"] }
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

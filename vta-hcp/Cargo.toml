@@ -70,7 +70,7 @@ vti-common = { path = "../vti-common", version = "0.85", features = ["test-suppo
 tempfile = { workspace = true }
 # Captures the abandonment counter in-process for the notice tests; matches the
 # `metrics 0.24` the crate records through.
-metrics-util = { version = "0.20", features = ["debugging"] }
+metrics-util = { version = "0.21", features = ["debugging"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [lints]
