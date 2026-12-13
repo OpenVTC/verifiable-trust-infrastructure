@@ -2,6 +2,45 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.2...vti-specs-rooms-v0.15.0) — 2026-12-13
+
+
+### Added
+
+- **rooms**: Serve the rooms/* versions admitting post-quantum member DIDs (trust-tasks-tf #1552) ([#3257](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3257))
+
+Pin the rooms/* versions trust-tasks-tf #1552 published, whose DID members
+  (member, host, principal, subject, createdBy) admit 4,096 characters rather
+  than 2,048, so an ML-DSA-65 or -87 did:key (up to 3,552) can take part:
+  keys/act 0.13, browse 0.7, changed 0.2, label 0.2, list 0.4,
+  profile/{read,write} 0.2, read 0.4, read-marker/{set,moved} 0.2, watch 0.3;
+  owner/group/{create 0.2, add 0.4, remove 0.5, renew 0.3}, owner/revoke 0.2.
+
+  The VTA serves each beside its predecessor, on the same handler, which now
+  reads the newest types (the schemas differ only in maxLength). The older
+  version keeps its 2,048: the spine's schema check holds its request, and what
+  the VTA itself puts in a response is held by trust_tasks::room_did_bound —
+  act refuses a resolved principal over 2,048 characters before anything is
+  signed, list 0.2/0.3 leave such an entry out, rooms/keys/changed and
+  read-marker/moved go at 0.2 only when their DIDs do not fit 0.1, and
+  earlierRemovalRefused bounds details.member as the asked version does. The
+  group/remove item 8 settle and earlierRemovalRefused extend to remove/0.5,
+  add/0.4 and renew/0.3 through the shared handlers.
+
+  vta-sdk asks each new version first and its predecessor of a VTA that does
+  not serve it (dispatch_rooms_1552), reading the response as the new type;
+  room_list, room_label, room_read_marker_set, room_profile_*, room_group_*,
+  room_owner_revoke, room_watch_live and room_browse move, and room_list_v0_4
+  and room_act_v0_13 are added. Breaking: those methods now return the new
+  versions' generated types, and RoomListOrder is browse/0.7's.
+
+  TASK_* constants, retry_safety, budget, census and conformance rows, the
+  policy gate's subject lists and the personal-state lists cover the new
+  versions. vtc-service keeps asking its community VTA at the older versions
+  (targeted allow(deprecated)): the community's own DID fits them.
+
+
+
 ## [0.14.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.14.1...vti-specs-rooms-v0.14.2) — 2026-12-12
 
 

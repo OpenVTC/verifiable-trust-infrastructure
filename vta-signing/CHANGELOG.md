@@ -2,6 +2,35 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.2.0...vta-signing-v0.3.0) — 2026-12-13
+
+
+### Added
+
+- **signing**: Keys/sign-document 0.5 admits ML-DSA-65 and ML-DSA-87 did:key signers ([#3247](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3247))
+
+Pins and serves https://trusttasks.org/spec/keys/sign-document/0.5
+  (trustoverip/dtgwg-trust-tasks-tf#1539). 0.5 extends 0.4 with one change:
+  $defs/Did.maxLength (signerDid) goes from 2,048 to 4,096 characters, so an
+  ML-DSA-65 or ML-DSA-87 key's own did:key (at most 3,552 characters) may be
+  the signer. 0.4 is now superseded; 0.1 - 0.4 stay pinned and served.
+
+  - vti-specs-core pins 0.5 (trust-tasks update; the 0.1 - 0.4 bundles now
+    name 0.5 as their superseder).
+  - The signerDid bound is per version: operations::keys::SIGNER_DID_MAX_CHARS
+    is 4,096 (0.5) and SIGNER_DID_MAX_CHARS_THROUGH_0_4 is 2,048. A request at
+    0.1 - 0.4 whose signer DID exceeds that version's bound is still refused
+    failedPrecondition before anything is signed.
+  - vta_sdk::protocols::key_management::sign_document re-exports 0.5's
+    generated Payload and Response; VtaClient::sign_document asks 0.5, then
+    0.4, 0.3, 0.2 of a VTA that predates each.
+  - TASK_KEYS_SIGN_DOCUMENT_0_5 is in ALL_URIS, classified ReadOnly in
+    retry_safety, dispatched by the same handler (its own row), named under
+    owner namespaces and keys/_shared/0.3, with a conformance row whose
+    signer is an ML-DSA-65 did:key.
+
+
+
 ## [0.2.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.1.0...vta-signing-v0.2.0) — 2026-12-12
 
 

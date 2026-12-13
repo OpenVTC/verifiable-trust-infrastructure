@@ -2,6 +2,152 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.49.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.48.0...vtc-service-v0.49.0) — 2026-12-13
+
+
+### Added
+
+- **git-ns**: Serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters ([#3260](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3260))
+
+* feat(git-ns)!: serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters
+
+- **auth**: Serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552) ([#3259](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3259))
+
+* feat(auth)!: serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552)
+
+  Pins auth/_shared 0.4 and auth/step-up/approver/_shared 0.2 with the task
+  versions that raise subject, identity-DID, principal, sessionKey and audience
+  bounds from 2,048 to 4,096 characters, so an ML-DSA-87 did:key (about 3,550
+  characters) fits: signing-key enroll 0.3, authorize 0.2, list 0.2;
+  authenticate 0.4; oob prove 0.5, redeem 0.4; revoke-session 0.3; step-up
+  approver attest, enroll, list, redeem/start, redeem/finish, revoke 0.2 and
+  invite 0.3.
+
+  Each new version is served wherever its predecessor is, and the predecessor
+  stays served under its own bounds (targeted #[allow(deprecated)]):
+
+  - VTA: authenticate 0.3 and 0.4 on the pre-session door, each payload read
+    by its own generated type (AuthenticateRequest); revoke-session 0.2 and 0.3
+    on the spine; TASK_* constants, retry_safety, ALL_URIS, REST_ROUTED_URIS,
+    the rate-limit bucket and the conformance table.
+  - VTC: authenticate 0.3/0.4 (spine and REST sniff), revoke-session 0.2/0.3,
+    signing-key enroll/list at both versions (authorize 0.1 or 0.2 accepted in
+    an enrolment), and every step-up approver task at both versions. An earlier
+    version's request is read under its own schema; its answer is checked
+    against its own response schema and refused taskFailed when it cannot carry
+    it. Invite 0.3 requires an https:// URL of at most 2,048 characters.
+  - SDK: sign_authenticate_doc emits 0.4 (sign_authenticate_doc_v0_3 added);
+    auth_light redeems at 0.4 and, on a first 401 or unsupported answer (what a
+    VTA before 0.4 gives), once more at 0.3; revoke_sessions sends 0.3 with a
+    0.2 fallback. vta-mobile-core builds 0.4 / 0.3 and adds the _v0_3 / _v0_2
+    builders.
+
+  oob prove 0.5 and redeem 0.4 are pinned only: their predecessors are not
+  served here yet.
+
+- **vtc**: Serve vtc/storage/credentials/recipient/0.3 for long verification methods ([#3258](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3258))
+
+Pins and serves `vtc/storage/credentials/recipient/0.3` (trust-tasks-tf
+  #1552, under #1541's DID URL rule): 0.2's answer with `verificationMethod`
+  bounded at 8,192 characters instead of 1,200.
+
+  - 0.1 and 0.2 stay served. A verification method longer than 1,200
+    characters is refused there (`taskFailed`, naming 0.3) rather than
+    answered outside the version's own schema.
+  - `cnm` asks 0.3 first, then 0.2 from a community that does not serve 0.3,
+    then seals under v1 as before.
+  - Conformance row (a 2,000-character method at 0.3), spine proof row, and
+    `the_recipient_method_bounds_are_the_pinned_schemas`, which holds the
+    handler's 1,200 to the 0.1 / 0.2 schemas and 8,192 to 0.3's.
+
+  The console still asks 0.1 (`admin-ui/src/lib/storage-api.ts`); it moves
+  with the next wire regeneration.
+
+- **rooms**: Serve the rooms/* versions admitting post-quantum member DIDs (trust-tasks-tf #1552) ([#3257](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3257))
+
+Pin the rooms/* versions trust-tasks-tf #1552 published, whose DID members
+  (member, host, principal, subject, createdBy) admit 4,096 characters rather
+  than 2,048, so an ML-DSA-65 or -87 did:key (up to 3,552) can take part:
+  keys/act 0.13, browse 0.7, changed 0.2, label 0.2, list 0.4,
+  profile/{read,write} 0.2, read 0.4, read-marker/{set,moved} 0.2, watch 0.3;
+  owner/group/{create 0.2, add 0.4, remove 0.5, renew 0.3}, owner/revoke 0.2.
+
+  The VTA serves each beside its predecessor, on the same handler, which now
+  reads the newest types (the schemas differ only in maxLength). The older
+  version keeps its 2,048: the spine's schema check holds its request, and what
+  the VTA itself puts in a response is held by trust_tasks::room_did_bound —
+  act refuses a resolved principal over 2,048 characters before anything is
+  signed, list 0.2/0.3 leave such an entry out, rooms/keys/changed and
+  read-marker/moved go at 0.2 only when their DIDs do not fit 0.1, and
+  earlierRemovalRefused bounds details.member as the asked version does. The
+  group/remove item 8 settle and earlierRemovalRefused extend to remove/0.5,
+  add/0.4 and renew/0.3 through the shared handlers.
+
+  vta-sdk asks each new version first and its predecessor of a VTA that does
+  not serve it (dispatch_rooms_1552), reading the response as the new type;
+  room_list, room_label, room_read_marker_set, room_profile_*, room_group_*,
+  room_owner_revoke, room_watch_live and room_browse move, and room_list_v0_4
+  and room_act_v0_13 are added. Breaking: those methods now return the new
+  versions' generated types, and RoomListOrder is browse/0.7's.
+
+  TASK_* constants, retry_safety, budget, census and conformance rows, the
+  policy gate's subject lists and the personal-state lists cover the new
+  versions. vtc-service keeps asking its community VTA at the older versions
+  (targeted allow(deprecated)): the community's own DID fits them.
+
+
+
+### Fixed
+
+- **common**: Admit 4,096-character DIDs (post-quantum did:key) ([#3266](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3266))
+
+* fix(common): admit 4,096-character DIDs (post-quantum did:key)
+
+- **vti-common**: Collect a missed live push on the mediator's resync signal ([#3245](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3245))
+
+When the mediator cannot queue a live push to a connected socket it keeps
+  the message in the inbox and sends the socket an unthreaded Message Pickup
+  3.0 `status` reporting how many messages wait (mediator 0.52 onward,
+  `deliver_live` -> `resync`). The messaging SDK hands it to the application,
+  and the VTA's router, the VTC's dispatcher and the host-session services
+  (witness, voting) all dropped it, so the message waited for the inbox
+  watch.
+
+  The inbox watch could not collect it either. It asked for redelivery by
+  sending live-delivery-change `true`, and the mediator redelivers the
+  stored inbox only when live delivery turns on: a `true` on a socket already
+  live is ignored ("a client repeating it must not be able to re-dump its
+  inbox each time"). So the VTI-50 catch-up asked for nothing, logged the
+  backlog as frames this node cannot unpack, and a missed push waited for
+  the next socket reconnect.
+
+  - `redeliver_inbox` turns live delivery off and then on, on the one
+    socket, which is what makes the mediator push the stored inbox again.
+    Used by the periodic catch-up and by the resync path.
+  - `InboxWatch::note_mediator_status` takes an inbound pickup status and,
+    when `is_resync_signal` holds, asks `run_inbox_watch` to redeliver now.
+    The signal is a hint only: it must be unthreaded (a threaded status
+    answers a request of ours, the live-delivery change included), its
+    transport-authenticated sender must be the profile's own configured
+    mediator, `message_count` must be above zero and `recipient_did`, if
+    present, must be this node's DID. Nothing else in it is used.
+  - Requests coalesce (a flag and a wake-up, not a queue) and redeliveries on
+    the signal are at least `RESYNC_MIN_INTERVAL` (5 s) apart, matching the
+    mediator's own floor, so a burst of signals costs one redelivery and a
+    congested socket cannot make the two chase each other.
+  - Wired into the VTA (`messaging::service::handle_didcomm`), the VTC
+    (`messaging::dispatch`) and `host_session`.
+
+  Measured in the harness (`vta-test-support/tests/inbox_resync.rs`): a frame
+  stored without its live push is collected about 6 ms after the resync
+  signal. With the signal still dropped but redelivery fixed, the periodic
+  check took 30 s; with the old redelivery it was not collected in 150 s.
+
+  Follow-up for the messaging SDK: act on the unsolicited status in the
+  websocket transport itself, so every SDK user collects a missed push.
+
+
+
 ## [0.48.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.47.0...vtc-service-v0.48.0) — 2026-12-12
 
 

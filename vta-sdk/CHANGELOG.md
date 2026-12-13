@@ -2,6 +2,254 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.109.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.108.0...vta-sdk-v0.109.0) — 2026-12-13
+
+
+### Added
+
+- **acl**: Keep a revocation record and refuse to re-enrol a revoked subject ([#3263](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3263))
+
+Revoking an ACL entry used to delete the row and nothing else, so the same
+  DID could be enrolled again by any path that writes an entry. That is how
+  #3248 happened: `pnm bootstrap open --out` reused a revoked key as the
+  hand-off successor and `exercise_handoff` re-enrolled it.
+
+  Revocation now writes a durable record (VTI-ACL-083 - VTI-ACL-089, spec
+  trustoverip/dtgwg-vti-spec#186) under `acl-revoked:<DID>` in the ACL
+  keyspace, in the same batch that removes the entry:
+
+  - Scope: the contexts the revoked entry reached (act scope joined with
+    approve scope; `all` when either is unrestricted, or when a non-admin
+    entry names no context). Overlap is segment-aware in both directions. A
+    second revocation widens the record.
+  - Refusal: create, move (rotation, hand-off successor) and a widening update
+    whose reach overlaps the record are refused with `AppError::SubjectRevoked`
+    (403, REST `error: subjectRevoked`), audited as `refused`. A subject with a
+    live entry is still a conflict. An unreadable record refuses (fail closed).
+  - Only revocation writes a record: rollover, rotation, expiry, context
+    deletion and an undo of one's own write do not.
+  - Lift: offline `vta acl lift-revocation <did> --reason ...`, sealed like
+    the other writes, audited before it commits, and writing no entry.
+    `vta acl revoked` lists records. The offline delete writes the record too
+    and its undo restores both.
+  - Wire: the pinned acl/grant 0.3, acl/update 0.3 and acl/swap-key 0.1 answer
+    `permissionDenied` with `details.reason: "subjectRevoked"`. The SDK reads
+    that, the REST body, and a future `<slug>:subjectRevoked` code as
+    `VtaError::SubjectRevoked`, with a suggested fix.
+
+  Behaviour change for operators: after `acl delete` / `acl/revoke`, granting
+  the same DID again in the same scope is refused until the record is lifted.
+  `AppError` and `VtaError` are `#[non_exhaustive]`, so the new variants are
+  additive.
+
+  Blocked on the Trust Tasks release of trustoverip/dtgwg-trust-tasks-tf#1554:
+  pinning acl/grant 0.4, acl/update 0.4, acl/swap-key 0.2 (declared
+  `subjectRevoked` codes) and acl/lift-revocation 0.1 (the online lift).
+
+- **hcp**: Serve management-client and fetch-request 0.2 for 4,096-character DIDs ([#3261](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3261))
+
+Pins hcp/management-client/{get,set,removal-notice}/0.2 and
+  hcp/grants/fetch-request/0.2 (trust-tasks-tf #1543, under #1541). Each is
+  its 0.1 with every DID (`did`, the key lists, `sitePeerDid`) bounded at
+  4,096 characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` can
+  be a Management Client key or a site's peer DID. Error codes are unchanged.
+
+  The VTA serves get, set and fetch-request (leg A) at 0.1 and 0.2 through
+  the same handlers; the spine checks each request against the version it
+  asked. get and set at 0.1 check their answer against 0.1's response schema
+  and, if a listed key is longer than 0.1 carries, refuse with taskFailed
+  naming 0.2 rather than leave the key out, which would misreport who
+  governs. A removal notice is sent at 0.1, which every Management Client
+  reads, unless it names a DID only 0.2 carries; both acknowledgements are
+  accepted. Leg B of the one-scan start stays at 0.1: its payload carries no
+  DID and every site serves it.
+
+  `managementClientNotConfigured`'s `details.setWith` now names set/0.2.
+
+  Breaking (vta-sdk, vta-hcp): the SDK's management-client and
+  fetch-request methods return the 0.2 generated types, and vta-hcp's
+  `wire::management_client_{get,set}` re-exports move to 0.2. The SDK asks
+  0.2 first and asks 0.1 once on unsupportedType from an older VTA.
+
+- **git-ns**: Serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters ([#3260](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3260))
+
+* feat(git-ns)!: serve the git-ns/_shared 0.7 versions whose DIDs admit 4,096 characters
+
+- **auth**: Serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552) ([#3259](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3259))
+
+* feat(auth)!: serve the auth tasks' post-quantum DID versions (trust-tasks-tf #1552)
+
+  Pins auth/_shared 0.4 and auth/step-up/approver/_shared 0.2 with the task
+  versions that raise subject, identity-DID, principal, sessionKey and audience
+  bounds from 2,048 to 4,096 characters, so an ML-DSA-87 did:key (about 3,550
+  characters) fits: signing-key enroll 0.3, authorize 0.2, list 0.2;
+  authenticate 0.4; oob prove 0.5, redeem 0.4; revoke-session 0.3; step-up
+  approver attest, enroll, list, redeem/start, redeem/finish, revoke 0.2 and
+  invite 0.3.
+
+  Each new version is served wherever its predecessor is, and the predecessor
+  stays served under its own bounds (targeted #[allow(deprecated)]):
+
+  - VTA: authenticate 0.3 and 0.4 on the pre-session door, each payload read
+    by its own generated type (AuthenticateRequest); revoke-session 0.2 and 0.3
+    on the spine; TASK_* constants, retry_safety, ALL_URIS, REST_ROUTED_URIS,
+    the rate-limit bucket and the conformance table.
+  - VTC: authenticate 0.3/0.4 (spine and REST sniff), revoke-session 0.2/0.3,
+    signing-key enroll/list at both versions (authorize 0.1 or 0.2 accepted in
+    an enrolment), and every step-up approver task at both versions. An earlier
+    version's request is read under its own schema; its answer is checked
+    against its own response schema and refused taskFailed when it cannot carry
+    it. Invite 0.3 requires an https:// URL of at most 2,048 characters.
+  - SDK: sign_authenticate_doc emits 0.4 (sign_authenticate_doc_v0_3 added);
+    auth_light redeems at 0.4 and, on a first 401 or unsupported answer (what a
+    VTA before 0.4 gives), once more at 0.3; revoke_sessions sends 0.3 with a
+    0.2 fallback. vta-mobile-core builds 0.4 / 0.3 and adds the _v0_3 / _v0_2
+    builders.
+
+  oob prove 0.5 and redeem 0.4 are pinned only: their predecessors are not
+  served here yet.
+
+- **rooms**: Serve the rooms/* versions admitting post-quantum member DIDs (trust-tasks-tf #1552) ([#3257](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3257))
+
+Pin the rooms/* versions trust-tasks-tf #1552 published, whose DID members
+  (member, host, principal, subject, createdBy) admit 4,096 characters rather
+  than 2,048, so an ML-DSA-65 or -87 did:key (up to 3,552) can take part:
+  keys/act 0.13, browse 0.7, changed 0.2, label 0.2, list 0.4,
+  profile/{read,write} 0.2, read 0.4, read-marker/{set,moved} 0.2, watch 0.3;
+  owner/group/{create 0.2, add 0.4, remove 0.5, renew 0.3}, owner/revoke 0.2.
+
+  The VTA serves each beside its predecessor, on the same handler, which now
+  reads the newest types (the schemas differ only in maxLength). The older
+  version keeps its 2,048: the spine's schema check holds its request, and what
+  the VTA itself puts in a response is held by trust_tasks::room_did_bound —
+  act refuses a resolved principal over 2,048 characters before anything is
+  signed, list 0.2/0.3 leave such an entry out, rooms/keys/changed and
+  read-marker/moved go at 0.2 only when their DIDs do not fit 0.1, and
+  earlierRemovalRefused bounds details.member as the asked version does. The
+  group/remove item 8 settle and earlierRemovalRefused extend to remove/0.5,
+  add/0.4 and renew/0.3 through the shared handlers.
+
+  vta-sdk asks each new version first and its predecessor of a VTA that does
+  not serve it (dispatch_rooms_1552), reading the response as the new type;
+  room_list, room_label, room_read_marker_set, room_profile_*, room_group_*,
+  room_owner_revoke, room_watch_live and room_browse move, and room_list_v0_4
+  and room_act_v0_13 are added. Breaking: those methods now return the new
+  versions' generated types, and RoomListOrder is browse/0.7's.
+
+  TASK_* constants, retry_safety, budget, census and conformance rows, the
+  policy gate's subject lists and the personal-state lists cover the new
+  versions. vtc-service keeps asking its community VTA at the older versions
+  (targeted allow(deprecated)): the community's own DID fits them.
+
+- **persona**: Serve the persona versions that admit a post-quantum DID (trust-tasks-tf #1552) ([#3256](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3256))
+
+Pin and serve the persona task versions trust-tasks-tf #1552 published. Each
+  extends its predecessor with DID members of up to 4,096 characters rather than
+  2,048, so an ML-DSA-65 or -87 did:key fits: binding/get 1.1, binding/set 1.1,
+  local/binding/set 1.1, profile/compose 1.2, disclosure/preview 1.1,
+  disclosure/history 1.1 and contact/put 1.3.
+
+  The VTA serves each beside its predecessor, on the same handler and class. A
+  request asked at the predecessor is parsed with the predecessor's generated
+  type first, so it still refuses a DID over 2,048 characters. The handler then
+  works on the newer type, and authorizes under the URI the caller asked for.
+  The schemas differ only in the request's DID maxLength; the responses are
+  unchanged, so an older version is never answered with what its schema cannot
+  carry. The predecessors stay pinned and served, with targeted
+  allow(deprecated) where their generated modules are named.
+
+  vta-sdk asks each new version first, and its predecessor of a VTA that does
+  not serve it (dispatch_newest_or). pnm/cnm compose through profile/compose
+  1.2. Breaking: VtaClient::persona_profile_compose takes and returns
+  profile/compose 1.2's generated Payload and Response.
+
+  TASK_* constants and ALL_URIS, retry_safety, the Reach table, dispatch rows,
+  conformance rows and error_code_census cover the new versions.
+
+- **dids**: Serve vta/dids/{get,resolve}/0.2 for 4,096-character DIDs ([#3255](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3255))
+
+* fix(sdk): resolve post-quantum did:keys through the workspace resolver
+
+  No ML-DSA did:key resolved through any resolver the workspace builds, for
+  two reasons:
+
+  - the cache SDK's default `max_did_size_in_bytes` is 1,000, and an ML-DSA
+    did:key is 1,804 (ML-DSA-44), 2,678 (-65) or 3,552 (-87) characters, so it
+    was refused before parsing;
+  - affinidi-did-common 0.6.2's did:key document builder refused the ML-DSA
+    codecs ("Unsupported key codec"); 0.6.3 builds the single-key document
+    (no keyAgreement).
+
+- **key-roles**: Vta/dids/keys/rotate 1.1 and 1.2 at level 2 (key-roles step 9) ([#3244](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3244))
+
+* feat(key-roles)!: vta/dids/keys/rotate 1.1 and 1.2 at level 2 (key-roles step 9)
+
+  Rotating update (VTI-KEY-124) reveals the committed routine successor in one
+  entry. Rotating attestation, operational and messaging (VTI-KEY-120,
+  VTI-KEY-122) publishes each successor beside its predecessor; the successor
+  keeps the predecessor's algorithm unless another is named (VTI-KEY-184).
+
+  The switch is a key schedule (role_schedule:<key id> in keys), written in the
+  batch that activates the plan once the entry is durable. It takes effect at
+  activatesAt, never before the cache horizon (publication plus the longer of
+  ttl and 24 h, VTI-KEY-134). key_custody::require_key_use enforces it: a staged
+  key is used for nothing, and a retiring key signs nothing. keys/list's custody
+  projection states staged and retiring.
+
+  Authorization follows CONVENTIONS section 7, and a step-up bound to the plan
+  is required.
+
+  A rotation is a routine change, so a revocation for compromise is never
+  blocked by it (VTI-KEY-182).
+
+  Level 3, replacing the recovery commitment by the recovery key, and the
+  lost-key quorum are refused, never accepted on one approval:
+  - assuranceLevelMismatch below level 3;
+  - unsupportedKeyType at level 3.
+
+  Auto-retire at overlapUntil (VTI-KEY-125) is left to keys/retire (step 10).
+
+- **signing**: Keys/sign-document 0.5 admits ML-DSA-65 and ML-DSA-87 did:key signers ([#3247](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3247))
+
+Pins and serves https://trusttasks.org/spec/keys/sign-document/0.5
+  (trustoverip/dtgwg-trust-tasks-tf#1539). 0.5 extends 0.4 with one change:
+  $defs/Did.maxLength (signerDid) goes from 2,048 to 4,096 characters, so an
+  ML-DSA-65 or ML-DSA-87 key's own did:key (at most 3,552 characters) may be
+  the signer. 0.4 is now superseded; 0.1 - 0.4 stay pinned and served.
+
+  - vti-specs-core pins 0.5 (trust-tasks update; the 0.1 - 0.4 bundles now
+    name 0.5 as their superseder).
+  - The signerDid bound is per version: operations::keys::SIGNER_DID_MAX_CHARS
+    is 4,096 (0.5) and SIGNER_DID_MAX_CHARS_THROUGH_0_4 is 2,048. A request at
+    0.1 - 0.4 whose signer DID exceeds that version's bound is still refused
+    failedPrecondition before anything is signed.
+  - vta_sdk::protocols::key_management::sign_document re-exports 0.5's
+    generated Payload and Response; VtaClient::sign_document asks 0.5, then
+    0.4, 0.3, 0.2 of a VTA that predates each.
+  - TASK_KEYS_SIGN_DOCUMENT_0_5 is in ALL_URIS, classified ReadOnly in
+    retry_safety, dispatched by the same handler (its own row), named under
+    owner namespaces and keys/_shared/0.3, with a conformance row whose
+    signer is an ML-DSA-65 did:key.
+
+
+
+### Fixed
+
+- **common**: Admit 4,096-character DIDs (post-quantum did:key) ([#3266](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3266))
+
+* fix(common): admit 4,096-character DIDs (post-quantum did:key)
+
+- **vta-sdk**: Compile the TSP delivery-refused helpers only where a caller is ([#3246](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3246))
+
+tsp_relate_error, is_delivery_refused_body and DELIVERY_REFUSED_CODE were
+  gated on `tsp` alone, but their only callers (DIDCommSession's TSP leg and
+  the client's TSP connect) also need `session` or `client`. A build with
+  `tsp` and neither, which vti-common's `host-session` feature produces,
+  failed clippy -D warnings with three dead-code errors. Gate them, and their
+  tests, on tsp plus client or session.
+
+
+
 ## [0.108.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.107.0...vta-sdk-v0.108.0) — 2026-12-12
 
 

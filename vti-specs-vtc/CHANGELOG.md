@@ -2,6 +2,31 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.14.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.14.0...vti-specs-vtc-v0.14.1) — 2026-12-13
+
+
+### Added
+
+- **vtc**: Serve vtc/storage/credentials/recipient/0.3 for long verification methods ([#3258](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3258))
+
+Pins and serves `vtc/storage/credentials/recipient/0.3` (trust-tasks-tf
+  #1552, under #1541's DID URL rule): 0.2's answer with `verificationMethod`
+  bounded at 8,192 characters instead of 1,200.
+
+  - 0.1 and 0.2 stay served. A verification method longer than 1,200
+    characters is refused there (`taskFailed`, naming 0.3) rather than
+    answered outside the version's own schema.
+  - `cnm` asks 0.3 first, then 0.2 from a community that does not serve 0.3,
+    then seals under v1 as before.
+  - Conformance row (a 2,000-character method at 0.3), spine proof row, and
+    `the_recipient_method_bounds_are_the_pinned_schemas`, which holds the
+    handler's 1,200 to the 0.1 / 0.2 schemas and 8,192 to 0.3's.
+
+  The console still asks 0.1 (`admin-ui/src/lib/storage-api.ts`); it moves
+  with the next wire regeneration.
+
+
+
 ## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vtc-v0.13.1...vti-specs-vtc-v0.14.0) — 2026-12-12
 
 

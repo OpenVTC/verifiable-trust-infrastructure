@@ -2,6 +2,38 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.6.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-hcp-v0.5.1...vti-specs-hcp-v0.6.0) — 2026-12-13
+
+
+### Added
+
+- **hcp**: Serve management-client and fetch-request 0.2 for 4,096-character DIDs ([#3261](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3261))
+
+Pins hcp/management-client/{get,set,removal-notice}/0.2 and
+  hcp/grants/fetch-request/0.2 (trust-tasks-tf #1543, under #1541). Each is
+  its 0.1 with every DID (`did`, the key lists, `sitePeerDid`) bounded at
+  4,096 characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` can
+  be a Management Client key or a site's peer DID. Error codes are unchanged.
+
+  The VTA serves get, set and fetch-request (leg A) at 0.1 and 0.2 through
+  the same handlers; the spine checks each request against the version it
+  asked. get and set at 0.1 check their answer against 0.1's response schema
+  and, if a listed key is longer than 0.1 carries, refuse with taskFailed
+  naming 0.2 rather than leave the key out, which would misreport who
+  governs. A removal notice is sent at 0.1, which every Management Client
+  reads, unless it names a DID only 0.2 carries; both acknowledgements are
+  accepted. Leg B of the one-scan start stays at 0.1: its payload carries no
+  DID and every site serves it.
+
+  `managementClientNotConfigured`'s `details.setWith` now names set/0.2.
+
+  Breaking (vta-sdk, vta-hcp): the SDK's management-client and
+  fetch-request methods return the 0.2 generated types, and vta-hcp's
+  `wire::management_client_{get,set}` re-exports move to 0.2. The SDK asks
+  0.2 first and asks 0.1 once on unsupportedType from an older VTA.
+
+
+
 ## [0.5.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-hcp-v0.5.0...vti-specs-hcp-v0.5.1) — 2026-12-08
 
 

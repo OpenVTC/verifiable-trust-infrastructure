@@ -2,6 +2,117 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.58.0...vta-keyspaces-v0.59.0) — 2026-12-13
+
+
+### Added
+
+- **acl**: Keep a revocation record and refuse to re-enrol a revoked subject ([#3263](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3263))
+
+Revoking an ACL entry used to delete the row and nothing else, so the same
+  DID could be enrolled again by any path that writes an entry. That is how
+  #3248 happened: `pnm bootstrap open --out` reused a revoked key as the
+  hand-off successor and `exercise_handoff` re-enrolled it.
+
+  Revocation now writes a durable record (VTI-ACL-083 - VTI-ACL-089, spec
+  trustoverip/dtgwg-vti-spec#186) under `acl-revoked:<DID>` in the ACL
+  keyspace, in the same batch that removes the entry:
+
+  - Scope: the contexts the revoked entry reached (act scope joined with
+    approve scope; `all` when either is unrestricted, or when a non-admin
+    entry names no context). Overlap is segment-aware in both directions. A
+    second revocation widens the record.
+  - Refusal: create, move (rotation, hand-off successor) and a widening update
+    whose reach overlaps the record are refused with `AppError::SubjectRevoked`
+    (403, REST `error: subjectRevoked`), audited as `refused`. A subject with a
+    live entry is still a conflict. An unreadable record refuses (fail closed).
+  - Only revocation writes a record: rollover, rotation, expiry, context
+    deletion and an undo of one's own write do not.
+  - Lift: offline `vta acl lift-revocation <did> --reason ...`, sealed like
+    the other writes, audited before it commits, and writing no entry.
+    `vta acl revoked` lists records. The offline delete writes the record too
+    and its undo restores both.
+  - Wire: the pinned acl/grant 0.3, acl/update 0.3 and acl/swap-key 0.1 answer
+    `permissionDenied` with `details.reason: "subjectRevoked"`. The SDK reads
+    that, the REST body, and a future `<slug>:subjectRevoked` code as
+    `VtaError::SubjectRevoked`, with a suggested fix.
+
+  Behaviour change for operators: after `acl delete` / `acl/revoke`, granting
+  the same DID again in the same scope is refused until the record is lifted.
+  `AppError` and `VtaError` are `#[non_exhaustive]`, so the new variants are
+  additive.
+
+  Blocked on the Trust Tasks release of trustoverip/dtgwg-trust-tasks-tf#1554:
+  pinning acl/grant 0.4, acl/update 0.4, acl/swap-key 0.2 (declared
+  `subjectRevoked` codes) and acl/lift-revocation 0.1 (the online lift).
+
+- **key-roles**: Vta/dids/keys/rotate 1.1 and 1.2 at level 2 (key-roles step 9) ([#3244](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3244))
+
+* feat(key-roles)!: vta/dids/keys/rotate 1.1 and 1.2 at level 2 (key-roles step 9)
+
+  Rotating update (VTI-KEY-124) reveals the committed routine successor in one
+  entry. Rotating attestation, operational and messaging (VTI-KEY-120,
+  VTI-KEY-122) publishes each successor beside its predecessor; the successor
+  keeps the predecessor's algorithm unless another is named (VTI-KEY-184).
+
+  The switch is a key schedule (role_schedule:<key id> in keys), written in the
+  batch that activates the plan once the entry is durable. It takes effect at
+  activatesAt, never before the cache horizon (publication plus the longer of
+  ttl and 24 h, VTI-KEY-134). key_custody::require_key_use enforces it: a staged
+  key is used for nothing, and a retiring key signs nothing. keys/list's custody
+  projection states staged and retiring.
+
+  Authorization follows CONVENTIONS section 7, and a step-up bound to the plan
+  is required.
+
+  A rotation is a routine change, so a revocation for compromise is never
+  blocked by it (VTI-KEY-182).
+
+  Level 3, replacing the recovery commitment by the recovery key, and the
+  lost-key quorum are refused, never accepted on one approval:
+  - assuranceLevelMismatch below level 3;
+  - unsupportedKeyType at level 3.
+
+  Auto-retire at overlapUntil (VTI-KEY-125) is left to keys/retire (step 10).
+
+
+
+### Security
+
+- **key-roles**: Canonical derivation paths, no auto-lift of retirement marks, and the #3252 review's low items ([#3253](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3253))
+
+* security(key-roles): retired paths compared parsed and tombstoned, orphaned marks never auto-lifted, own keys out before any write
+
+  #3252 review (VTI-KEY-122, VTI-KEY-125: a retired key is used for nothing,
+  at any door).
+
+  - Retired derivation paths are compared parsed, never as strings
+    (key_custody::same_derivation_path), in refuse_retired_path and in
+    removal_scope's same-secret rule: 05', +5' and 005' derive the key 5'
+    does. keys/create refuses an explicit path not in canonical form
+    (malformedRequest, naming the canonical spelling).
+  - resolve_orphaned_marks never lifts a listed key's mark, hosted or
+    self-published: a host can hold the removing entry while serving exactly
+    the stale restored log, and publish it later. The mark is kept and
+    alerted on every pass; only the audited `vta key-roles marks lift`
+    lifts it. MarkResolution::Lifted is gone.
+  - connect_once, once its session is installed, drops any own key the shared
+    resolver no longer holds, and the did:webs rotation reads the holders a
+    second time after the shared removal: a reconnect racing a rotation
+    installs no session holding a retired key.
+  - The did:webs rotation takes replaced own keys out of every holder straight
+    after the publish, before any record write.
+  - The same-secret rule reads a record's missing seed generation as 0.
+  - Deleting a did:webvh or purging a context leaves a
+    retired_path:<canonical path> tombstone in keys (backed up) for each
+    derived key record it deletes (key_custody::delete_key_record), and
+    refuse_retired_path reads it.
+  - Design note: no auto-lift, tombstones, canonical paths, the reconnect
+    ordering, the replaced messaging key's lost decryption (availability
+    only), and the stray phrase at the same-secret rule.
+
+
+
 ## [0.58.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.57.0...vta-keyspaces-v0.58.0) — 2026-12-12
 
 
