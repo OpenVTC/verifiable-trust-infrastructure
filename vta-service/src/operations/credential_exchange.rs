@@ -694,8 +694,10 @@ async fn present_single(
 /// The OID4VP 1.0 client-identifier prefix naming a verifier by its DID.
 const DID_CLIENT_ID_PREFIX: &str = "decentralized_identifier:";
 
-/// Longest `client_id` accepted into a session transcript.
-const MAX_CLIENT_ID_LEN: usize = 2048;
+/// Longest `client_id` accepted into a session transcript: a verifier named by
+/// a DID of the convention's length (4,096, trust-tasks-tf #1541) behind its
+/// prefix. Other prefixes name a certificate and are far shorter.
+const MAX_CLIENT_ID_LEN: usize = DID_CLIENT_ID_PREFIX.len() + vta_sdk::identifier::MAX_DID_LEN;
 
 /// Check the OID4VP session a query carries before anything is signed over it
 /// (VTI-B070, VTI-B071).

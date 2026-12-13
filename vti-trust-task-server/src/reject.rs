@@ -39,6 +39,8 @@ pub fn parse_payload<T: serde::de::DeserializeOwned>(
 ///
 /// - `Authentication` / `Unauthorized` / `Forbidden` / `StepUpRequired` →
 ///   `permissionDenied`
+/// - `SubjectRevoked` → `permissionDenied` with `details.reason`
+///   `subjectRevoked` (VTI-ACL-086)
 /// - `Validation` / `TrustTaskMalformed` / `TrustTaskMissing` /
 ///   `InvalidCursor` → `malformedRequest`
 /// - `NotFound` / `Conflict` / `IdempotencyKeyConflict` / `Gone` →
@@ -90,6 +92,17 @@ pub fn app_error_to_reject<P>(doc: &TrustTask<P>, err: &AppError) -> TrustTaskOu
                 "theirs": refusal.theirs,
             })),
         },
+        // VTI-ACL-086: refused, but not for want of the caller's authority,
+        // and the spec requires the two to be told apart. A task version
+        // declaring `subjectRevoked` maps it before reaching here.
+        AppError::SubjectRevoked(_) => {
+            return reject_with_code(
+                doc,
+                TrustTaskCode::Standard(StandardCode::PermissionDenied),
+                message,
+                Some(serde_json::json!({ "reason": reasons::SUBJECT_REVOKED })),
+            );
+        }
         // VTI-KEY-009, receiving side: the proof needs a method this service
         // does not resolve. `proofInvalid` is what it is; the discriminator
         // and the method say why.

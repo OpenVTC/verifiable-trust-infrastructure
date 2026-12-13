@@ -24,10 +24,13 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<(), AppError> {
     vta_sdk::identifier::validate_identifier(label, value).map_err(|e| AppError::Validation(e.0))
 }
 
-/// Maximum accepted DID length, in bytes. `did:webvh` / `did:web` DIDs
-/// can be long (SCID + host + path), but a multi-KB "DID" used as a
-/// store key is an abuse / DoS lever — cap it.
-pub const MAX_DID_LEN: usize = 1024;
+/// Maximum accepted DID length, in bytes: the Trust Task suite's convention,
+/// 4,096 (trust-tasks-tf #1541), which an ML-DSA-87 `did:key` (3,552) fits.
+/// Still a bound: a DID lands as a store key, in log lines and in in-memory
+/// maps, so an unbounded "DID" would be an abuse / DoS lever. And
+/// [`MAX_DID_URL_LEN`], 8,192, for the one DID URL [`validate_did`] admits (a
+/// `did:scid` with its `src` locator).
+pub use vta_sdk::identifier::{MAX_DID_LEN, MAX_DID_URL_LEN};
 
 /// Validate a caller-supplied DID before it's used as a store key (or
 /// resolved). Unlike [`validate_identifier`] (slug rules), a DID
@@ -48,9 +51,11 @@ pub fn validate_did(label: &str, value: &str) -> Result<(), AppError> {
     if value.is_empty() {
         return Err(AppError::Validation(format!("{label} must not be empty")));
     }
-    if value.len() > MAX_DID_LEN {
+    // Bounded before anything else reads it: the whole value as a DID URL,
+    // then the DID within it as a DID.
+    if value.len() > MAX_DID_URL_LEN {
         return Err(AppError::Validation(format!(
-            "{label} is {} bytes; maximum is {MAX_DID_LEN}",
+            "{label} is {} bytes; maximum is {MAX_DID_URL_LEN}",
             value.len()
         )));
     }
@@ -63,6 +68,12 @@ pub fn validate_did(label: &str, value: &str) -> Result<(), AppError> {
         Some(src) => (&value[..value.len() - src.len() - "?src=".len()], Some(src)),
         None => (value, None),
     };
+    if did.len() > MAX_DID_LEN {
+        return Err(AppError::Validation(format!(
+            "{label} is {} bytes; maximum is {MAX_DID_LEN}",
+            did.len()
+        )));
+    }
     for (i, ch) in did.chars().enumerate() {
         let ok = ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ':' | '%');
         if !ok {
@@ -203,5 +214,53 @@ mod tests {
         // Over-cap.
         let long = format!("did:key:{}", "a".repeat(MAX_DID_LEN));
         validate_did("did", &long).expect_err("overlong must be rejected");
+    }
+
+    /// A DID of up to 4,096 characters passes, one of 4,097 does not
+    /// (trust-tasks-tf #1541).
+    #[test]
+    fn validate_did_admits_exactly_the_conventions_did_bound() {
+        let at = format!("did:key:z{}", "a".repeat(MAX_DID_LEN - "did:key:z".len()));
+        assert_eq!(at.len(), 4_096);
+        validate_did("did", &at).expect("a 4,096-character DID passes");
+        let over = format!("{at}a");
+        assert_eq!(over.len(), 4_097);
+        validate_did("did", &over).expect_err("a 4,097-character DID is refused");
+    }
+
+    /// Passkey login, member operations and the rest refused an ML-DSA-87
+    /// `did:key` (3,552 characters) at the old 1,024-byte cap.
+    #[test]
+    fn validate_did_admits_an_ml_dsa_87_did_key() {
+        use vta_signing::Signer as _;
+        let did =
+            vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[9; 32])
+                .expect("ML-DSA-87 key")
+                .public_key()
+                .to_did_key();
+        assert!(did.len() > 3_500, "an ML-DSA-87 did:key: {}", did.len());
+        validate_did("did", &did).expect("an ML-DSA-87 did:key passes");
+    }
+
+    /// The one DID URL admitted — a `did:scid` with its `src` — is bounded at
+    /// 8,192 as a whole, and the DID inside it at 4,096.
+    #[test]
+    fn validate_did_bounds_a_scid_src_url_as_a_did_url() {
+        let prefix = "did:scid:vh:1:Qm?src=";
+        let at = format!("{prefix}{}", "a".repeat(MAX_DID_URL_LEN - prefix.len()));
+        assert_eq!(at.len(), 8_192);
+        validate_did("did", &at).expect("an 8,192-character DID URL passes");
+        let over = format!("{at}a");
+        assert_eq!(over.len(), 8_193);
+        validate_did("did", &over).expect_err("an 8,193-character DID URL is refused");
+
+        let did = format!(
+            "did:scid:vh:1:Q{}",
+            "m".repeat(MAX_DID_LEN - "did:scid:vh:1:Q".len())
+        );
+        assert_eq!(did.len(), 4_096);
+        validate_did("did", &format!("{did}?src=example.com")).expect("a 4,096-character DID");
+        validate_did("did", &format!("{did}m?src=example.com"))
+            .expect_err("a 4,097-character DID is refused inside a DID URL too");
     }
 }

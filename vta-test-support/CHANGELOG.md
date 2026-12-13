@@ -2,6 +2,82 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.21.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.20.0...vta-test-support-v0.21.0) — 2026-12-13
+
+
+### Added
+
+- **webvh**: Self-register with did-management/account/register/0.2 ([#3262](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3262))
+
+* feat(webvh): self-register with did-management/account/register/0.2
+
+  Pins did-management/account/register/0.2 (trust-tasks-tf #1552, under
+  #1541): 0.1 with the request document cap raised from 64 KiB to 96 KiB and
+  a HostingVoucher's DIDs and verificationMethod bounded at 4,096 / 8,192
+  characters, so a log whose keys are ML-DSA, and the VTA's ML-DSA-signed
+  request, fit.
+
+  The VTA now asks 0.2 first. A host that answers `unsupportedType` ran
+  nothing, so the same payload is asked once at 0.1 (narrower bounds, so
+  anything 0.1 cannot carry is refused locally as any schema refusal is). 0.1's
+  answer is read as 0.2's, whose schema it fits. `WebvhHostClient::call_via`
+  is split so the reply can be inspected before a refusal is mapped.
+
+  The stub host serves both versions, refuses 0.2 `unsupportedType` for one
+  invite to stand in for a host that predates it, and now signs its refusals
+  as it signs its answers, so the client reads them as the host's own
+  (before, the wrong-invite 403 came from the unsigned-refusal guard rather
+  than from `admissionRefused`).
+
+
+
+### Fixed
+
+- **vti-common**: Collect a missed live push on the mediator's resync signal ([#3245](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3245))
+
+When the mediator cannot queue a live push to a connected socket it keeps
+  the message in the inbox and sends the socket an unthreaded Message Pickup
+  3.0 `status` reporting how many messages wait (mediator 0.52 onward,
+  `deliver_live` -> `resync`). The messaging SDK hands it to the application,
+  and the VTA's router, the VTC's dispatcher and the host-session services
+  (witness, voting) all dropped it, so the message waited for the inbox
+  watch.
+
+  The inbox watch could not collect it either. It asked for redelivery by
+  sending live-delivery-change `true`, and the mediator redelivers the
+  stored inbox only when live delivery turns on: a `true` on a socket already
+  live is ignored ("a client repeating it must not be able to re-dump its
+  inbox each time"). So the VTI-50 catch-up asked for nothing, logged the
+  backlog as frames this node cannot unpack, and a missed push waited for
+  the next socket reconnect.
+
+  - `redeliver_inbox` turns live delivery off and then on, on the one
+    socket, which is what makes the mediator push the stored inbox again.
+    Used by the periodic catch-up and by the resync path.
+  - `InboxWatch::note_mediator_status` takes an inbound pickup status and,
+    when `is_resync_signal` holds, asks `run_inbox_watch` to redeliver now.
+    The signal is a hint only: it must be unthreaded (a threaded status
+    answers a request of ours, the live-delivery change included), its
+    transport-authenticated sender must be the profile's own configured
+    mediator, `message_count` must be above zero and `recipient_did`, if
+    present, must be this node's DID. Nothing else in it is used.
+  - Requests coalesce (a flag and a wake-up, not a queue) and redeliveries on
+    the signal are at least `RESYNC_MIN_INTERVAL` (5 s) apart, matching the
+    mediator's own floor, so a burst of signals costs one redelivery and a
+    congested socket cannot make the two chase each other.
+  - Wired into the VTA (`messaging::service::handle_didcomm`), the VTC
+    (`messaging::dispatch`) and `host_session`.
+
+  Measured in the harness (`vta-test-support/tests/inbox_resync.rs`): a frame
+  stored without its live push is collected about 6 ms after the resync
+  signal. With the signal still dropped but redelivery fixed, the periodic
+  check took 30 s; with the old redelivery it was not collected in 150 s.
+
+  Follow-up for the messaging SDK: act on the unsolicited status in the
+  websocket transport itself, so every SDK user collects a missed push.
+
+
+
 ## [0.20.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.19.0...vta-test-support-v0.20.0) — 2026-12-12
 
 

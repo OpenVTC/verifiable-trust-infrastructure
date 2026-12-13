@@ -481,7 +481,7 @@ impl UvKeyEnrolment {
                 }
             }
             UvKeyMaterial::RemoteApprover { approver } => {
-                let well_formed = approver.len() <= 2048
+                let well_formed = approver.len() <= crate::identifier::MAX_DID_LEN
                     && approver
                         .strip_prefix("did:")
                         .and_then(|rest| rest.split_once(':'))

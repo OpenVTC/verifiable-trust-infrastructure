@@ -1654,10 +1654,33 @@ enum AclCommands {
         #[arg(long, value_delimiter = ',')]
         capabilities: Option<Vec<String>>,
     },
-    /// Delete an ACL entry
+    /// Revoke an ACL entry: delete it and write a revocation record, which
+    /// bars the DID from being enrolled again in the scope the entry reached
+    /// (VTI-ACL-083, VTI-ACL-086) until the record is lifted.
     Delete {
         /// The DID to delete
         did: String,
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List revocation records: DIDs that were revoked, and the scope each
+    /// is barred from (VTI-ACL-083).
+    Revoked,
+    /// Lift a revocation record, so that the DID may be granted authority in
+    /// the revoked scope again (VTI-ACL-087). Grants nothing itself: enrol the
+    /// DID afterwards with `vta acl create`. Audited before it is committed
+    /// (VTI-ACL-088, VTI-ACL-089).
+    ///
+    /// **Break-glass**, like the rest of this surface: whoever holds the
+    /// store holds every key it holds. Online, the same lift is an
+    /// administrator's own operation.
+    LiftRevocation {
+        /// The revoked DID
+        did: String,
+        /// Why the DID may come back. Recorded with the lift.
+        #[arg(long)]
+        reason: String,
         /// Skip confirmation prompt
         #[arg(short, long)]
         yes: bool,
@@ -2383,10 +2406,11 @@ async fn main() {
         Some(Commands::Acl { command }) => {
             // SEALED CHECK: update and delete modify ACL
             match &command {
-                AclCommands::List { .. } | AclCommands::Get { .. } => {}
+                AclCommands::List { .. } | AclCommands::Get { .. } | AclCommands::Revoked => {}
                 AclCommands::Create { .. }
                 | AclCommands::Update { .. }
-                | AclCommands::Delete { .. } => {
+                | AclCommands::Delete { .. }
+                | AclCommands::LiftRevocation { .. } => {
                     // Create modifies the ACL, so it is sealed like the other
                     // two writes rather than treated as a read.
                     check_seal(&cli.config).await;
@@ -2455,6 +2479,10 @@ async fn main() {
                 }
                 AclCommands::Delete { did, yes } => {
                     acl_cli::run_acl_delete(cli.config, did, yes).await
+                }
+                AclCommands::Revoked => acl_cli::run_acl_revoked(cli.config).await,
+                AclCommands::LiftRevocation { did, reason, yes } => {
+                    acl_cli::run_acl_lift_revocation(cli.config, did, reason, yes).await
                 }
             };
             if let Err(e) = result {

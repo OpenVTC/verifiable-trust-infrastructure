@@ -172,6 +172,28 @@ impl CliStore {
         Ok(())
     }
 
+    /// [`audit_break_glass`](Self::audit_break_glass) with a detail — what was
+    /// decided and why — for a write whose row must say more than its action.
+    pub async fn audit_break_glass_with_detail(
+        &self,
+        action: &str,
+        resource: &str,
+        detail: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        vta_audit::record_with_detail(
+            &self.audit_sink()?,
+            action,
+            BREAK_GLASS_ACTOR,
+            Some(resource),
+            "committing",
+            Some(BREAK_GLASS_CHANNEL),
+            None,
+            Some(detail),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Refuse an ACL entry for `subject` when its key is a DID document's key
     /// this VTA holds (VTI-KEY-021), as every online path does. Break-glass
     /// authority does not change what a key is for: the refusal is audited

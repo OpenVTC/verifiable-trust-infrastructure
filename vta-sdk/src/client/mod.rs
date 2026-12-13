@@ -2834,6 +2834,9 @@ impl VtaClient {
                 r::NOT_FOUND => return Some(VtaError::NotFound(message.to_string())),
                 r::CONFLICT => return Some(VtaError::Conflict(message.to_string())),
                 r::GONE => return Some(VtaError::Gone(message.to_string())),
+                r::SUBJECT_REVOKED => {
+                    return Some(VtaError::SubjectRevoked(message.to_string()));
+                }
                 // What the REST path's `from_http` already makes of a 502, so a
                 // caller matching on `Server` sees the same thing whichever
                 // transport carried the call.
@@ -2878,6 +2881,16 @@ impl VtaClient {
             .is_some_and(|(_, local)| local == "notFound")
         {
             return Some(VtaError::NotFound(message.to_string()));
+        }
+
+        // `<slug>:subjectRevoked` (`acl/grant/0.4`, `acl/update/0.4`,
+        // `acl/swap-key/0.2`): the same refusal the `details.reason` marker
+        // carries on the versions that declare no code for it (VTI-ACL-086).
+        if code
+            .rsplit_once(':')
+            .is_some_and(|(_, local)| local == "subjectRevoked")
+        {
+            return Some(VtaError::SubjectRevoked(message.to_string()));
         }
 
         // `keys:alreadyExists` (`keys/{create,import,rename}/0.2`): the name is

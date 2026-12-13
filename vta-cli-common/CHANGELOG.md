@@ -2,6 +2,117 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.81.0...vta-cli-common-v0.82.0) — 2026-12-13
+
+
+### Added
+
+- **rooms**: Serve the rooms/* versions admitting post-quantum member DIDs (trust-tasks-tf #1552) ([#3257](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3257))
+
+Pin the rooms/* versions trust-tasks-tf #1552 published, whose DID members
+  (member, host, principal, subject, createdBy) admit 4,096 characters rather
+  than 2,048, so an ML-DSA-65 or -87 did:key (up to 3,552) can take part:
+  keys/act 0.13, browse 0.7, changed 0.2, label 0.2, list 0.4,
+  profile/{read,write} 0.2, read 0.4, read-marker/{set,moved} 0.2, watch 0.3;
+  owner/group/{create 0.2, add 0.4, remove 0.5, renew 0.3}, owner/revoke 0.2.
+
+  The VTA serves each beside its predecessor, on the same handler, which now
+  reads the newest types (the schemas differ only in maxLength). The older
+  version keeps its 2,048: the spine's schema check holds its request, and what
+  the VTA itself puts in a response is held by trust_tasks::room_did_bound —
+  act refuses a resolved principal over 2,048 characters before anything is
+  signed, list 0.2/0.3 leave such an entry out, rooms/keys/changed and
+  read-marker/moved go at 0.2 only when their DIDs do not fit 0.1, and
+  earlierRemovalRefused bounds details.member as the asked version does. The
+  group/remove item 8 settle and earlierRemovalRefused extend to remove/0.5,
+  add/0.4 and renew/0.3 through the shared handlers.
+
+  vta-sdk asks each new version first and its predecessor of a VTA that does
+  not serve it (dispatch_rooms_1552), reading the response as the new type;
+  room_list, room_label, room_read_marker_set, room_profile_*, room_group_*,
+  room_owner_revoke, room_watch_live and room_browse move, and room_list_v0_4
+  and room_act_v0_13 are added. Breaking: those methods now return the new
+  versions' generated types, and RoomListOrder is browse/0.7's.
+
+  TASK_* constants, retry_safety, budget, census and conformance rows, the
+  policy gate's subject lists and the personal-state lists cover the new
+  versions. vtc-service keeps asking its community VTA at the older versions
+  (targeted allow(deprecated)): the community's own DID fits them.
+
+- **persona**: Serve the persona versions that admit a post-quantum DID (trust-tasks-tf #1552) ([#3256](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3256))
+
+Pin and serve the persona task versions trust-tasks-tf #1552 published. Each
+  extends its predecessor with DID members of up to 4,096 characters rather than
+  2,048, so an ML-DSA-65 or -87 did:key fits: binding/get 1.1, binding/set 1.1,
+  local/binding/set 1.1, profile/compose 1.2, disclosure/preview 1.1,
+  disclosure/history 1.1 and contact/put 1.3.
+
+  The VTA serves each beside its predecessor, on the same handler and class. A
+  request asked at the predecessor is parsed with the predecessor's generated
+  type first, so it still refuses a DID over 2,048 characters. The handler then
+  works on the newer type, and authorizes under the URI the caller asked for.
+  The schemas differ only in the request's DID maxLength; the responses are
+  unchanged, so an older version is never answered with what its schema cannot
+  carry. The predecessors stay pinned and served, with targeted
+  allow(deprecated) where their generated modules are named.
+
+  vta-sdk asks each new version first, and its predecessor of a VTA that does
+  not serve it (dispatch_newest_or). pnm/cnm compose through profile/compose
+  1.2. Breaking: VtaClient::persona_profile_compose takes and returns
+  profile/compose 1.2's generated Payload and Response.
+
+  TASK_* constants and ALL_URIS, retry_safety, the Reach table, dispatch rows,
+  conformance rows and error_code_census cover the new versions.
+
+
+
+### Fixed
+
+- **pnm-cli**: Take a context admin grant up only with a key minted for it ([#3249](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3249))
+
+`pnm bootstrap open --out <file>` taking up a no-key context admin grant
+  wrote <file> before contacting the VTA so an interrupted take-up could
+  resume with the same key, but a later run reused the key in any existing
+  <file> for the same VTA without checking it had been minted for this
+  grant. With a credential left from an earlier provisioning still an
+  admin, the rollover was refused as a conflict, yet signing in as that key
+  succeeded, so the take-up reported success, deleted the request seed and
+  left the provisional entry. With a credential whose key had been revoked
+  by --revoke-previous, the rollover re-enrolled the revoked key.
+
+  The take-up now:
+
+  - stages the long-term key in pnm's bootstrap secret store, beside the
+    request seed and bound to the bundle id
+    (<bundle_id>.successor.key, 0600), before the commit (VTI-CLT-033), and
+    resumes only with that key (VTI-CLT-035). A key found in --out is never
+    used.
+  - refuses an --out that already exists before anything is sent or
+    minted, unless it holds exactly the staged key (this take-up wrote it
+    and was stopped before cleaning up) or --force is given. --force only
+    permits replacing the file, once the take-up has succeeded; the key is
+    still the staged or a freshly minted one.
+  - confirms whatever the commit answered: signs in as the long-term key
+    and, as it, checks that it is an admin of the grant's context and that
+    the request key's provisional entry is gone (VTI-CLT-031), and reports
+    success only then.
+  - writes --out only after that (create-new unless --force), then removes
+    the staged key and the request seed (VTI-CLT-034). Every failure keeps
+    both; a rollover that went through but whose credential could not be
+    written says so and names the new admin, and the retry writes it.
+
+  Breaking for vta-cli-common: take_up_context_admin_grant takes a force
+  flag and removes the request seed itself, and VerifiedContextAdminGrant
+  gains pending_successor_did. write_new_credential_file is added.
+
+  The VTA already refuses a rollover to a subject that holds an entry
+  (TargetExists, a conflict). Refusing one to a revoked subject would need
+  the node to remember removed subjects, which the specification does not
+  provide for (revocation is removal of the entry); that is left as a
+  specification follow-up rather than new wire behaviour.
+
+
+
 ## [0.81.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.80.0...vta-cli-common-v0.81.0) — 2026-12-12
 
 

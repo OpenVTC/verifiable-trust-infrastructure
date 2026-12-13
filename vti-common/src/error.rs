@@ -54,6 +54,19 @@ pub enum AppError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// The write would give a revoked subject authority within the scope it
+    /// was revoked from, and a revocation record bars it (VTI-ACL-086). Only
+    /// a separate, audited lift of the record clears it (VTI-ACL-087).
+    ///
+    /// Typed rather than folded into [`Self::Forbidden`], because the spec
+    /// requires the refusal to be distinguishable from a refusal of the
+    /// caller's authority. Rendered as **403 Forbidden** with
+    /// `{"error": "subjectRevoked"}`; on the Trust Task wire it is the
+    /// task's `subjectRevoked` code where the task declares one, and
+    /// `permissionDenied` with `details.reason: subjectRevoked` otherwise.
+    #[error("subject revoked: {0}")]
+    SubjectRevoked(String),
+
     /// Operation requires a stepped-up (`acr=aal2`) session, but
     /// the caller's JWT carries a lower acr (typically `aal1`).
     /// Distinct from [`Self::Forbidden`] so wallets can react —
@@ -339,6 +352,7 @@ impl IntoResponse for AppError {
             AppError::Authentication(_) => StatusCode::UNAUTHORIZED,
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::SubjectRevoked(_) => StatusCode::FORBIDDEN,
             AppError::StepUpRequired(_) => StatusCode::FORBIDDEN,
             AppError::ApprovalRequired { .. } => StatusCode::FORBIDDEN,
             AppError::Validation(_) => StatusCode::BAD_REQUEST,
@@ -428,6 +442,10 @@ impl IntoResponse for AppError {
                 "error": vta_sdk::protocols::trust_task_reject_reasons::UNSUPPORTED_DID_METHOD,
                 "message": self.to_string(),
                 "method": method,
+            }),
+            AppError::SubjectRevoked(msg) => serde_json::json!({
+                "error": vta_sdk::protocols::trust_task_reject_reasons::SUBJECT_REVOKED,
+                "message": msg,
             }),
             _ => serde_json::json!({ "error": self.to_string() }),
         };

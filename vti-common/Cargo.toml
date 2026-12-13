@@ -2,7 +2,7 @@
 name = "vti-common"
 description = "Shared server-side infrastructure for VTA and VTC services"
 readme = "README.md"
-version = "0.84.0"
+version = "0.85.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -92,7 +92,7 @@ regorus = { workspace = true, optional = true }
 # `default-features = false` skips the optional client transports
 # (didcomm, sealed-transfer, etc.); we only consume the type
 # definitions in the default feature set.
-vta-sdk = { path = "../vta-sdk", version = "0.108", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.109", default-features = false, features = [
   # The Trust-Task proof verifier lives there now; this crate re-exports it.
   "proof-verify",
 ] }
@@ -218,6 +218,9 @@ reqwest = { workspace = true, features = ["stream"] }
 # assert what was emitted. Matches the `metrics 0.24` the crate records
 # through; no exporter is involved.
 metrics-util = { version = "0.20", features = ["debugging"] }
+# Mints an ML-DSA-87 `did:key` for the DID-length tests. Already in the build
+# through `vta-sdk`.
+vta-signing = { path = "../vta-signing" }
 
 [target.'cfg(unix)'.dependencies]
 # `setrlimit(RLIMIT_CORE)` and, on Linux, `prctl(PR_SET_DUMPABLE)` in
