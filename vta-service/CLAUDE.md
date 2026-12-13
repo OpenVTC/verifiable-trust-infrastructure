@@ -1807,7 +1807,8 @@ When adding a flow, add it here and a line to the root index.
   normalised transcript `tests/it/hcp_demo.transcript.golden.txt`
   (`HCP_DEMO_BLESS=1` rewrites it). Run both with `cargo test -p vta-service
   --features hcp,vta-test-support/transport-harness --lib --test it -- hcp`
-  (the CI step in *Feature combos (mediator-backed)*).
+  (in CI, part of the one nextest invocation in *Feature combos
+  (mediator-backed VTA)*).
 - **Code**: `vta-service/src/trust_tasks/{hcp,hcp_tests,hcp_fetch,hcp_fetch_tests,hcp_transfer,hcp_transfer_tests}.rs`,
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.

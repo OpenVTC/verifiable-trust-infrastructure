@@ -509,7 +509,7 @@ by raising a count or growing an allowlist.
   - Verify: `cargo test -p vta-service --features
     hcp,vta-test-support/transport-harness --test it --locked -- hcp_demo::`
     (`MockVta`'s transports are `vta-test-support`'s feature; a feature cannot
-    reach a path-only dev-dependency). CI: *Feature combos (mediator-backed)*.
+    reach a path-only dev-dependency). CI: *Feature combos (mediator-backed VTA)*.
   - Files: `vta-service/tests/it/hcp_demo.rs`.
   - Deps: A3–A6, A8.
 

@@ -14,6 +14,16 @@ description: >
 # steps run, stays in the job, verbatim, next to the comment saying why it
 # exists.
 
+inputs:
+  cache-shared-key:
+    description: >
+      Passed to rust-cache's `shared-key`: groups that build mostly the same
+      third-party crates can keep one cache between them. Empty: one per job.
+    default: ""
+  cache-save:
+    description: Passed to rust-cache's `save`. "false" for the restoring side of a shared cache.
+    default: "true"
+
 runs:
   using: composite
   steps:
@@ -31,5 +41,10 @@ runs:
       run: bash scripts/install-rust-toolchain.sh
 
     # mold + compiled third-party crates, keyed per calling job: each group
-    # builds its own feature sets, so they never share one (#891).
+    # builds its own feature sets, so they never share one (#891). The
+    # exception is the two mediator-backed groups, which pass one
+    # `cache-shared-key` (see `features-mediator-vtc` in ci.yml).
     - uses: ./.github/actions/rust-cache
+      with:
+        shared-key: ${{ inputs.cache-shared-key }}
+        save: ${{ inputs.cache-save }}

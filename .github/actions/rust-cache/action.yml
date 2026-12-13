@@ -16,6 +16,17 @@ inputs:
       compiled trees would hold space in the 25 GB allowance for runs that
       seldom restore them.
     default: "true"
+  shared-key:
+    description: >
+      Key one cache to several jobs instead of to the calling job (rust-cache's
+      `shared-key`, which takes the job id's place in the key). Empty: per job.
+    default: ""
+  save:
+    description: >
+      Save the cache from main ("true") or only restore it ("false"). With a
+      `shared-key`, exactly one of the jobs sharing it saves: an Actions cache
+      entry is immutable, so a second saver could only race the first.
+    default: "true"
 runs:
   using: composite
   steps:
@@ -50,7 +61,10 @@ runs:
     #
     # The key is per job (rust-cache includes the job id), the rustc version,
     # the lockfile and the CARGO_/RUST env — so a job never restores another
-    # job's feature set (#891), and the MSRV job never a stable build.
+    # job's feature set (#891), and the MSRV job never a stable build. The one
+    # exception is a caller's `shared-key`, for jobs measured to build mostly
+    # the same third-party units (#891's problem was a foreign tree almost
+    # none of which was reusable); ci.yml's `features-mediator-vtc` says why.
     #
     # Sizing: the repository's cache allowance is 25 GB. A full set of compiled
     # caches is ~10-11 GB, and a lockfile change (every Release PR) starts a new
@@ -64,5 +78,6 @@ runs:
       with:
         workspaces: ${{ inputs.workspaces }}
         cache-directories: ${{ inputs.cache-directories }}
-        save-if: ${{ github.ref == 'refs/heads/main' }}
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
         cache-targets: ${{ inputs.compiled }}
