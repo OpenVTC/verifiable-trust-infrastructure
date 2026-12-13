@@ -286,13 +286,23 @@ async fn commit_staged(
                 batch.insert(store_key(&staged.signing_key_id), &successor)?;
             }
             // A record of this same key already there (an interrupted commit
-            // from before the move was one write): kept as it stands, and only
-            // the next-key record goes.
+            // from before the move was one write). The more restrictive status
+            // wins (VTI-KEY-125; #3268 review): if the next-key record was
+            // revoked or retired since, the successor — carrying that status —
+            // replaces the sitting copy, so the material stays recorded and
+            // refused at the signing id; otherwise the sitting copy is kept.
+            // Either way only the next-key record goes, and the material is
+            // still held by a record, so no tombstone is owed.
             Some(sitting)
                 if serde_json::from_slice::<KeyRecord>(&sitting)
                     .is_ok_and(|r| r.public_key == successor.public_key) =>
             {
+                let sitting_active = serde_json::from_slice::<KeyRecord>(&sitting)
+                    .is_ok_and(|r| r.status == KeyStatus::Active);
                 batch.require_unchanged(store_key(&staged.signing_key_id), sitting.to_vec());
+                if successor.status != KeyStatus::Active && sitting_active {
+                    batch.insert(store_key(&staged.signing_key_id), &successor)?;
+                }
             }
             Some(_) => {
                 return Err(AppError::Conflict(format!(

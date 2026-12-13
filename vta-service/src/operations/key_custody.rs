@@ -1685,7 +1685,7 @@ pub async fn refuse_retired_path(
 }
 
 /// Why `key_id` is out of force, if it is (see [`require_key_in_force`]).
-pub(crate) async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
     match keys_ks
         .get::<KeyRecord>(crate::keys::store_key(key_id))
         .await

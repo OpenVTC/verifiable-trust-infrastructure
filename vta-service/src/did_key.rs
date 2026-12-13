@@ -221,11 +221,17 @@ async fn import_ed25519_did_key(
     // refused, never overwritten as `active`.
     if let Some(raw) = keys_ks.get_raw(keys::store_key(&key_id)).await? {
         let existing: Option<KeyRecord> = serde_json::from_slice(&raw).ok();
-        let same_active = existing.as_ref().is_some_and(|r| {
-            r.status == KeyStatus::Active
-                && r.public_key == multibase_pubkey
-                && r.context_id.as_deref() == Some(context_id)
-        });
+        // In force by the same gate every door asks (status, retirement mark,
+        // schedule), not by status alone.
+        let in_force = crate::operations::key_custody::key_out_of_force(keys_ks, &key_id)
+            .await
+            .is_none();
+        let same_active = in_force
+            && existing.as_ref().is_some_and(|r| {
+                r.status == KeyStatus::Active
+                    && r.public_key == multibase_pubkey
+                    && r.context_id.as_deref() == Some(context_id)
+            });
         if !same_active {
             tracing::error!(
                 security_alert = true,
