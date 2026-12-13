@@ -97,12 +97,19 @@ export function Recognition() {
   // live round trip to a third party — the specification forbids serving that
   // view from a cache — so a 15-second timer would put steady load on the
   // registry for a page someone left open. Refetch is an explicit act.
+  //
+  // A community with no trust registry configured (diagnostics carries no
+  // `registryTransport`) has no registry view to ask for: the page says so
+  // instead of sending a read the community can only refuse.
+  const noRegistry = diagnostics.data !== undefined && !diagnostics.data.registryTransport;
   const records = useQuery({
     queryKey: ["registry-records", source],
     queryFn: () => fetchAllRegistryRecords(source),
+    enabled: source === "local" || (diagnostics.data !== undefined && !noRegistry),
     refetchOnWindowFocus: false,
     retry: false,
   });
+  const awaitingRecords = records.isPending && records.fetchStatus !== "idle";
 
   const queryClient = useQueryClient();
   // Both mutations refetch diagnostics rather than editing the cache: the
@@ -533,7 +540,7 @@ export function Recognition() {
               <button
                 type="button"
                 className="secondary sm"
-                disabled={records.isFetching}
+                disabled={records.isFetching || (source === "registry" && noRegistry)}
                 onClick={() => void records.refetch()}
               >
                 {records.isFetching ? "Reading…" : "Refresh"}
@@ -542,7 +549,14 @@ export function Recognition() {
           }
         />
 
-        {records.isPending && <p className="muted">Reading…</p>}
+        {awaitingRecords && <p className="muted">Reading…</p>}
+
+        {source === "registry" && noRegistry && (
+          <EmptyState title="No trust registry is configured.">
+            This community has no trust registry to ask. Ours lists what it
+            recorded publishing.
+          </EmptyState>
+        )}
 
         {records.isError && (
           <p className="finding warn" role="status">

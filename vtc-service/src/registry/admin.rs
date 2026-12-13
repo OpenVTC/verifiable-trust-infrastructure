@@ -465,13 +465,6 @@ pub(crate) async fn records_list(
     // the authoritative view, not the community's own belief about it.
     let source = q.source.unwrap_or(records_list::v0_2::Source::Registry);
 
-    let client = state
-        .registry_client
-        .as_deref()
-        .ok_or_else(|| AppError::ServiceError {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            message: "no trust registry is configured for this community".into(),
-        })?;
     let authority = state
         .config
         .read()
@@ -484,7 +477,21 @@ pub(crate) async fn records_list(
         // Never served from the mirrors. A stale local answer presented as
         // the registry's is the exact fault this surface exists to detect, so
         // an unreachable registry is an error rather than a substitution.
-        records_list::v0_2::Source::Registry => client
+        //
+        // A community with no registry configured has no registry view: that
+        // is a request this community cannot serve, not a server fault, so it
+        // is refused as such (never an `internalError`). The local view
+        // needs no registry and is still answered.
+        records_list::v0_2::Source::Registry => state
+            .registry_client
+            .as_deref()
+            .ok_or_else(|| {
+                AppError::Validation(
+                    "no trust registry is configured for this community, so it has no \
+                     `registry` view; source `local` lists what it recorded publishing"
+                        .into(),
+                )
+            })?
             .list_all_trust_records()
             .await?
             .iter()
@@ -692,6 +699,24 @@ mod tests {
                 |i| i.action.as_str() == "git.repo.own" && i.authorized.flatten() == Some(true)
             )
         );
+    }
+
+    /// With no registry configured the local view is still answered, and the
+    /// registry view is refused as a request this community cannot serve —
+    /// never an internal error.
+    #[tokio::test]
+    async fn without_a_registry_local_answers_and_registry_is_refused_as_a_request() {
+        let vtc = TestVtc::builder().build().await;
+        assert!(vtc.state.registry_client.is_none());
+        let r = records_list(&vtc.state, payload(json!({ "source": "local" })))
+            .await
+            .expect("the local view needs no registry");
+        assert!(r.items.is_empty(), "{r:?}");
+
+        let err = records_list(&vtc.state, payload(json!({ "source": "registry" })))
+            .await
+            .expect_err("no registry, no registry view");
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 
     #[tokio::test]
