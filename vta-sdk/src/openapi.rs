@@ -1166,6 +1166,23 @@ spec_types! {
     /// and the projection.
     GitNsView06DriftItem(git_ns_view::v0_6::DriftItem)
         in git_ns_view::v0_6::Response as "DriftItem";
+    /// `git-ns/view/0.7#response` — 0.6's, over `git-ns/_shared/0.7`, whose
+    /// DIDs admit 4,096 characters (an ML-DSA-65 or -87 `did:key`).
+    GitNsView07Response(git_ns_view::v0_7::Response);
+    /// `git-ns/view/0.7`'s `RepoSummary` — one repository as the VTC records it.
+    GitNsView07RepoSummary(git_ns_view::v0_7::RepoSummary)
+        in git_ns_view::v0_7::Response as "RepoSummary";
+    /// `git-ns/view/0.7`'s `RightRecord` — one recorded git right.
+    GitNsView07RightRecord(git_ns_view::v0_7::RightRecord)
+        in git_ns_view::v0_7::Response as "RightRecord";
+    /// `git-ns/view/0.7`'s `GitNamespace` — the VTC's binding to one owner on
+    /// one forge.
+    GitNsView07GitNamespace(git_ns_view::v0_7::GitNamespace)
+        in git_ns_view::v0_7::Response as "GitNamespace";
+    /// `git-ns/view/0.7`'s `DriftItem` — one difference between the forge
+    /// and the projection.
+    GitNsView07DriftItem(git_ns_view::v0_7::DriftItem)
+        in git_ns_view::v0_7::Response as "DriftItem";
 }
 
 /// One type's component, and every other definition of its schema, which the

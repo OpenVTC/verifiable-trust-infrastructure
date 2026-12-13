@@ -41,7 +41,7 @@ use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use vti_specs::git_ns::bridge::{
-    event::v0_6 as event_wire, job::v0_7 as job_wire, result::v0_2 as result_wire,
+    event::v0_6 as event_wire, job::v0_8 as job_wire, result::v0_2 as result_wire,
 };
 
 use crate::credentials::LocalSigner;
@@ -60,12 +60,24 @@ use super::rules;
 use super::store::{self, Snapshot};
 use super::wire;
 
-/// `git-ns/bridge/job/0.7` — the only job version the VTC sends. A bridge is
-/// sent a job only once it has listed 0.7 in its `trust-task-discovery`
-/// answer ([`bridge_job_support`]); `vgi-bridge` has taken 0.7 since v0.31.0.
-/// The schema is 0.6's: what 0.7 adds is the bridge's — binding an owner
-/// again, and a job naming an orphaned namespace returning it to bound.
+/// `git-ns/bridge/job/0.8` — the job version the VTC sends to a bridge that
+/// lists it in its `trust-task-discovery` answer ([`bridge_job_support`]).
+/// 0.8 is 0.7 over `git-ns/_shared/0.7`, whose `Did` admits 4,096 characters
+/// (an ML-DSA-65 or -87 `did:key`), with the array bounds a latest version
+/// must declare (`desiredRoles` 10,000, `removeAccounts` 1,000, `steps` 64),
+/// so it does not extend 0.7 (trust-tasks-tf #1544).
 pub const JOB_TYPE: &str = <job_wire::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `git-ns/bridge/job/0.7` — sent to a bridge that lists 0.7 and not 0.8, and
+/// only a job whose every DID fits 0.7's 2,048 characters
+/// ([`fits_job_version`]). `vgi-bridge` has taken 0.7 since v0.31.0. Never
+/// anything older: a bridge before 0.4 would read a `git.ns.admin` entry as
+/// ownership. The schema is 0.6's: what 0.7 adds is the bridge's — binding an
+/// owner again, and a job naming an orphaned namespace returning it to bound.
+// The 0.7 module is deprecated (superseded by 0.8); it is still sent here.
+#[allow(deprecated)]
+pub const JOB_TYPE_0_7: &str =
+    <vti_specs::git_ns::bridge::job::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 /// `trust-task-discovery/0.3`: the VTC asks a bridge whether it takes
 /// [`JOB_TYPE`] before sending it a job.
 pub const DISCOVERY_TYPE: &str = "https://trusttasks.org/spec/trust-task-discovery/0.3";
@@ -444,25 +456,53 @@ pub struct BridgeJobSupport {
     /// existed, which reads as "no" until the record is next refreshed.
     #[serde(default)]
     pub takes_v0_7: bool,
+    /// Lists `git-ns/bridge/job/0.8`. Absent in a record written before 0.8
+    /// existed, which reads as "no" until the record is next refreshed.
+    #[serde(default)]
+    pub takes_v0_8: bool,
     pub checked_at: DateTime<Utc>,
 }
 
 impl BridgeJobSupport {
     /// The version a job goes out as, or `None` when this bridge may be sent
-    /// no job: 0.7, to a bridge that lists it.
+    /// no job: the newer of 0.8 and 0.7 that it lists.
     pub fn job_type(&self) -> Option<&'static str> {
-        self.takes_v0_7.then_some(JOB_TYPE)
+        if self.takes_v0_8 {
+            Some(JOB_TYPE)
+        } else {
+            self.takes_v0_7.then_some(JOB_TYPE_0_7)
+        }
     }
 
     /// Whether the bridge lists a job version with `closePullRequest`.
     pub fn closes_pull_requests(&self) -> bool {
-        self.takes_v0_7
+        self.takes_any()
     }
 
     /// Whether the bridge lists any job version the VTC sends.
     pub fn takes_any(&self) -> bool {
-        self.takes_v0_7
+        self.takes_v0_7 || self.takes_v0_8
     }
+}
+
+/// Whether `payload` is a job of the version `type_uri` names.
+///
+/// A job is built once, as 0.8's. At 0.8 it must meet 0.8's array bounds; at
+/// 0.7 it must also name no DID longer than 0.7's 2,048 characters, so a job
+/// for a member whose DID is an ML-DSA-65 or -87 `did:key` waits for a bridge
+/// that takes 0.8 rather than go out as a document its version cannot carry.
+fn fits_job_version(type_uri: &str, payload: &Value) -> Result<(), String> {
+    use trust_tasks_rs::validate::ValidatedPayload;
+    if type_uri == JOB_TYPE_0_7 {
+        // The 0.7 module is deprecated (superseded by 0.8); it is still sent.
+        #[allow(deprecated)]
+        let checked =
+            <vti_specs::git_ns::bridge::job::v0_7::Payload as ValidatedPayload>::validate_value(
+                payload,
+            );
+        return checked.map_err(|e| e.to_string());
+    }
+    <job_wire::Payload as ValidatedPayload>::validate_value(payload).map_err(|e| e.to_string())
 }
 
 fn support_key(bridge_did: &str) -> String {
@@ -471,8 +511,8 @@ fn support_key(bridge_did: &str) -> String {
 
 fn outdated(bridge_did: &str) -> BridgeSendError {
     BridgeSendError::Outdated(format!(
-        "the git-ns bridge {bridge_did} does not take git-ns/bridge/job 0.7, the only version \
-         this VTC sends; upgrade the bridge (vgi-bridge v0.31.0 or later)"
+        "the git-ns bridge {bridge_did} takes neither git-ns/bridge/job 0.8 nor 0.7, the \
+         versions this VTC sends; upgrade the bridge (vgi-bridge v0.31.0 or later)"
     ))
 }
 
@@ -509,21 +549,25 @@ pub async fn bridge_job_support(
     {
         return Ok(c.clone());
     }
-    let takes_v0_7 = match state
+    let (takes_v0_7, takes_v0_8) = match state
         .git_ns
         .bridge
         .discover_jobs(bridge_did, DISCOVERY_TIMEOUT)
         .await
     {
-        Ok(types) => types.iter().any(|t| t == JOB_TYPE),
+        Ok(types) => (
+            types.iter().any(|t| t == JOB_TYPE_0_7),
+            types.iter().any(|t| t == JOB_TYPE),
+        ),
         Err(BridgeSendError::Rejected { code, .. }) => {
             debug!(bridge = %bridge_did, %code, "the bridge refused trust-task-discovery");
-            false
+            (false, false)
         }
         Err(e) => return Err(e),
     };
     let record = BridgeJobSupport {
         takes_v0_7,
+        takes_v0_8,
         checked_at: now(),
     };
     let takes = record.takes_any();
@@ -531,8 +575,8 @@ pub async fn bridge_job_support(
     if !takes && took.is_none_or(|t| t) {
         warn!(
             bridge = %bridge_did,
-            "the git-ns bridge does not take git-ns/bridge/job 0.7, the only version this VTC \
-             sends; no job is sent to it until it is upgraded"
+            "the git-ns bridge takes neither git-ns/bridge/job 0.8 nor 0.7, the versions this \
+             VTC sends; no job is sent to it until it is upgraded"
         );
     } else if takes && took == Some(false) {
         info!(bridge = %bridge_did, "the git-ns bridge now takes git-ns/bridge/job");
@@ -543,8 +587,10 @@ pub async fn bridge_job_support(
     Ok(record)
 }
 
-/// Send one job as `git-ns/bridge/job/0.7` — once the bridge has shown it
-/// takes 0.7 ([`bridge_job_support`]).
+/// Send one job as `git-ns/bridge/job/0.8`, or as 0.7 to a bridge that lists
+/// only 0.7 — once the bridge has shown it takes the version
+/// ([`bridge_job_support`]). A job the version cannot carry is not sent
+/// ([`fits_job_version`]): it waits, as it does for an outdated bridge.
 pub async fn send_versioned(
     state: &AppState,
     bridge_did: &str,
@@ -555,6 +601,13 @@ pub async fn send_versioned(
     let Some(type_uri) = support.job_type() else {
         return Err(outdated(bridge_did));
     };
+    if let Err(why) = fits_job_version(type_uri, payload) {
+        return Err(BridgeSendError::Outdated(format!(
+            "the job is not one {type_uri} can carry ({why}); the git-ns bridge {bridge_did} \
+             takes no newer job version, and a job naming a DID longer than 2,048 characters \
+             needs one that takes git-ns/bridge/job 0.8"
+        )));
+    }
     let out = state
         .git_ns
         .bridge
@@ -2674,9 +2727,10 @@ mod tests {
     fn a_job_goes_out_as_0_7_only_to_a_bridge_that_lists_it() {
         let takes = BridgeJobSupport {
             takes_v0_7: true,
+            takes_v0_8: false,
             checked_at: now(),
         };
-        assert_eq!(takes.job_type(), Some(JOB_TYPE));
+        assert_eq!(takes.job_type(), Some(JOB_TYPE_0_7));
         assert!(takes.closes_pull_requests());
         let old: BridgeJobSupport = serde_json::from_value(json!({
             "takesV06": true,
@@ -2687,9 +2741,42 @@ mod tests {
         assert!(!old.closes_pull_requests());
         assert!(!old.takes_any());
         assert_eq!(
-            JOB_TYPE,
+            JOB_TYPE_0_7,
             "https://trusttasks.org/spec/git-ns/bridge/job/0.7"
         );
+    }
+
+    /// 0.8 goes out to a bridge that lists it, 0.7 to one that lists only
+    /// 0.7, and a job naming an ML-DSA-87 `did:key` (over 2,048 characters)
+    /// fits 0.8 and not 0.7 (`git-ns/_shared/0.7` `Did`, trust-tasks-tf #1544).
+    #[test]
+    fn a_job_goes_out_as_0_8_where_listed_and_a_pq_did_fits_only_0_8() {
+        let both = BridgeJobSupport {
+            takes_v0_7: true,
+            takes_v0_8: true,
+            checked_at: now(),
+        };
+        assert_eq!(both.job_type(), Some(JOB_TYPE));
+        assert_eq!(
+            JOB_TYPE,
+            "https://trusttasks.org/spec/git-ns/bridge/job/0.8"
+        );
+        let job = |subject: &str| {
+            json!({
+                "jobId": "job-1",
+                "namespace": "ns-1",
+                "kind": "beginAccountLink",
+                "subject": subject,
+            })
+        };
+        let ed25519 = job("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK");
+        assert_eq!(fits_job_version(JOB_TYPE, &ed25519), Ok(()));
+        assert_eq!(fits_job_version(JOB_TYPE_0_7, &ed25519), Ok(()));
+        let did = crate::git_ns::tests::ml_dsa_87_did_key();
+        assert!(did.len() > 2048 && did.len() <= 4096, "{}", did.len());
+        let pq = job(&did);
+        assert_eq!(fits_job_version(JOB_TYPE, &pq), Ok(()));
+        assert!(fits_job_version(JOB_TYPE_0_7, &pq).is_err());
     }
 
     const ADMIN: &str = "did:key:admin";

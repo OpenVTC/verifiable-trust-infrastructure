@@ -1,5 +1,6 @@
 //! Shared building blocks for the **canonical Trust-Task auth transport**: a
-//! `auth/authenticate/0.3` Trust Task whose holder `eddsa-jcs-2022`
+//! `auth/authenticate/0.4` (or, to a service that predates it, `0.3`) Trust
+//! Task whose holder `eddsa-jcs-2022`
 //! Data-Integrity proof *is* the authentication, and its unsigned
 //! `auth/refresh/0.2` counterpart.
 //!
@@ -24,14 +25,15 @@
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
-use vti_specs::auth::authenticate::v0_3 as authenticate;
+use vti_specs::auth::authenticate::v0_4 as authenticate;
 use vti_specs::auth::challenge::v0_1 as challenge;
 use vti_specs::auth::refresh::v0_2 as refresh;
 
 use crate::protocols::auth::AuthenticateResponse;
 use crate::trust_task_sign::{self, TrustTaskSignError};
 use crate::trust_tasks::{
-    TASK_AUTH_AUTHENTICATE_0_3, TASK_AUTH_CHALLENGE_0_1, TASK_AUTH_REFRESH_0_2,
+    TASK_AUTH_AUTHENTICATE_0_3, TASK_AUTH_AUTHENTICATE_0_4, TASK_AUTH_CHALLENGE_0_1,
+    TASK_AUTH_REFRESH_0_2,
 };
 
 /// Build an `auth/challenge/0.1` Trust Task, returning the JSON body to POST
@@ -97,8 +99,9 @@ impl std::fmt::Display for AuthDiError {
 
 impl std::error::Error for AuthDiError {}
 
-/// Build and sign an `auth/authenticate/0.3` Trust Task, returning the JSON
-/// body to POST to `/trust-tasks`.
+/// Build and sign an `auth/authenticate/0.4` Trust Task, returning the JSON
+/// body to POST to `/trust-tasks`. [`sign_authenticate_doc_v0_3`] signs the
+/// same payload as `0.3`, for a service that predates 0.4.
 ///
 /// `challenge` / `session_id` come from `auth/challenge`. The payload is built
 /// from the **generated spec type** (`authenticate::Payload`) rather than
@@ -117,6 +120,47 @@ pub async fn sign_authenticate_doc(
     challenge: &str,
     session_id: &str,
 ) -> Result<String, AuthDiError> {
+    sign_authenticate_doc_as(
+        TASK_AUTH_AUTHENTICATE_0_4,
+        client_did,
+        private_key_multibase,
+        vta_did,
+        challenge,
+        session_id,
+    )
+    .await
+}
+
+/// [`sign_authenticate_doc`] as `auth/authenticate/0.3`, for a service that
+/// does not serve 0.4. The payload (`challenge`, `sessionId`) is the same at
+/// both versions, under the same bounds; 0.4 differs only in the members this
+/// builder never sets (`principal`, `sessionKey`, `scope`).
+pub async fn sign_authenticate_doc_v0_3(
+    client_did: &str,
+    private_key_multibase: &str,
+    vta_did: &str,
+    challenge: &str,
+    session_id: &str,
+) -> Result<String, AuthDiError> {
+    sign_authenticate_doc_as(
+        TASK_AUTH_AUTHENTICATE_0_3,
+        client_did,
+        private_key_multibase,
+        vta_did,
+        challenge,
+        session_id,
+    )
+    .await
+}
+
+async fn sign_authenticate_doc_as(
+    type_uri: &str,
+    client_did: &str,
+    private_key_multibase: &str,
+    vta_did: &str,
+    challenge: &str,
+    session_id: &str,
+) -> Result<String, AuthDiError> {
     let payload: authenticate::Payload = authenticate::Payload::builder()
         .challenge(
             authenticate::PayloadChallenge::try_from(challenge.to_string())
@@ -129,7 +173,7 @@ pub async fn sign_authenticate_doc(
         .try_into()
         .map_err(|e| AuthDiError::Payload(format!("authenticate payload: {e}")))?;
     Ok(trust_task_sign::build_signed(
-        TASK_AUTH_AUTHENTICATE_0_3,
+        type_uri,
         serde_json::to_value(&payload).map_err(|e| AuthDiError::Payload(e.to_string()))?,
         client_did,
         private_key_multibase,
@@ -234,7 +278,7 @@ mod tests {
             .expect("sign");
         let v: Value = serde_json::from_str(&body).unwrap();
 
-        assert_eq!(v["type"], TASK_AUTH_AUTHENTICATE_0_3);
+        assert_eq!(v["type"], TASK_AUTH_AUTHENTICATE_0_4);
         assert_eq!(v["payload"]["challenge"], CHALLENGE);
         assert_eq!(v["payload"]["sessionId"], "sess-1");
         assert_eq!(v["issuer"], did);

@@ -449,9 +449,13 @@ credential (HCP 3.2.3, 5.4, 6.1.9). The VTA keeps the suite's assumption, and
 adds dedicated management tokens beside it (below); the departure from HCP's
 token model is recorded (§12).
 
-**Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`,
-dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
-`vta_hcp::management_client`). The Management Client is an **ordered list of
+**Choosing and naming the Management Client** (`hcp/management-client/{get,set}/0.1`
+and `0.2`, dtgwg-trust-tasks-tf #1501 and #1505, the suite's questions 74 and 82;
+`vta_hcp::management_client`). 0.2 bounds each DID at 4,096 characters rather
+than 2,048 (trust-tasks-tf #1543), so an ML-DSA-65 or -87 `did:key` can be a
+key; 0.1 is still answered, and refuses (`taskFailed`, naming 0.2) to answer a
+list holding a DID it cannot carry rather than leave the key out. A
+`removal-notice` goes at 0.1 unless it names such a DID, then at 0.2. The Management Client is an **ordered list of
 the person's keys**, one per device, at most `maxKeys` (8), one of them the
 **primary**. Wherever a specification requires "the Management Client in
 effect", any listed key qualifies: governance, a tokenless create, a
@@ -951,7 +955,9 @@ sequenceDiagram
 
 A site shows a code carrying its DID (`sitePeerDid`) and a `requestId`. The
 person scans it with the Management Client, which sends
-`hcp/grants/fetch-request/0.1` (leg A) to the VTA. Only the Management Client
+`hcp/grants/fetch-request/0.2` (leg A; 0.1, whose `sitePeerDid` is bounded at
+2,048 characters rather than 4,096, is still served) to the VTA. Leg B, to the
+site, stays at 0.1. Only the Management Client
 in effect may ask, over TSP or DIDComm; with several candidates and none
 named, a candidate is told `managementClientNotConfigured` (`ambiguous`).
 

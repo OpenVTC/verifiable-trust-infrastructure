@@ -322,13 +322,16 @@ fn hcp_9_4_discovery_lists_the_served_hcp_tasks() {
         uris::TASK_HCP_GRANTS_RENEW_0_1,
         uris::TASK_HCP_GRANTS_REVOKE_0_1,
         uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+        uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
         uris::TASK_HCP_ENTRIES_QUERY_0_1,
         uris::TASK_HCP_ENTRIES_CREATE_0_1,
         uris::TASK_HCP_AUDIT_READ_0_1,
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
         uris::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
         uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
         uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
         uris::TASK_HCP_DIRECTIVES_SET_0_1,
         uris::TASK_HCP_ENTRIES_GET_0_1,
         uris::TASK_HCP_ENTRIES_REVISE_0_1,
@@ -395,7 +398,8 @@ async fn hcp_9_4_the_agent_discovers_the_served_hcp_tasks() {
     for uri in vta_sdk::trust_tasks::HCP_URIS {
         let served = *uri != uris::TASK_HCP_GRANTS_REVOKED_0_1
             && *uri != uris::TASK_HCP_GRANTS_ISSUED_0_1
-            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1;
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+            && *uri != uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2;
         assert_eq!(
             listed.contains(&format!("\"{uri}\"")),
             served,
@@ -445,6 +449,10 @@ fn hcp_4_3_only_the_agent_sent_tasks_take_the_context_client_hook() {
             format!(
                 "{}#response",
                 uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+            ),
+            format!(
+                "{}#response",
+                uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
             ),
             uris::TASK_HCP_GRANTS_RENEW_0_1.to_string(),
             format!("{}#response", uris::TASK_HCP_GRANTS_REVOKED_0_1),
@@ -5059,7 +5067,7 @@ async fn hcp_a_stale_stored_management_client_is_ignored_then_dropped() {
 async fn hcp_request_0_3_without_a_management_client_is_refused_with_the_reason() {
     let vta = vta().await;
     seed_admin(&vta, SECOND_ADMIN, Vec::new()).await;
-    let set_with = format!("{}#request", uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1);
+    let set_with = format!("{}#request", uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2);
 
     let reply = request_grant_at(
         &vta,
@@ -7005,7 +7013,10 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
 fn removal_notices(vta: &Vta) -> Vec<(String, Value)> {
     crate::messaging::push::take_pushes(&vta.state)
         .into_iter()
-        .filter(|p| p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1)
+        .filter(|p| {
+            p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+                || p.body["type"] == uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+        })
         .map(|p| (p.recipient_did, p.body))
         .collect()
 }
@@ -7022,6 +7033,11 @@ fn one_event(notices: &[(String, Value)], event: &str, to: &[String]) -> Value {
     let mut threads = std::collections::HashSet::new();
     for (recipient, doc) in notices {
         assert_eq!(doc["payload"]["event"], event, "{doc}");
+        assert_eq!(
+            doc["type"],
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+            "a notice naming only short DIDs goes at 0.1: {doc}"
+        );
         assert_eq!(doc["payload"]["noticeId"], first["payload"]["noticeId"]);
         assert_eq!(doc["recipient"], recipient.as_str());
         assert!(doc.get("proof").is_some(), "signed: {doc}");
@@ -7262,5 +7278,119 @@ async fn hcp_management_client_removal_notice_not_queued_is_queued_again_and_ack
     assert!(
         !after.contains(&thread),
         "nothing after the acknowledgement"
+    );
+}
+
+// ---- post-quantum keys (trust-tasks-tf #1543) ---------------------------------
+
+/// An ML-DSA-87 `did:key`: 3,552 characters, past 0.1's 2,048 and within
+/// 0.2's 4,096.
+fn ml_dsa_87_did_key() -> String {
+    use vta_signing::Signer as _;
+    let did =
+        vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[0x87; 32])
+            .expect("ML-DSA-87 key")
+            .public_key()
+            .to_did_key();
+    assert!(did.len() > 2_048 && did.len() <= 4_096, "{}", did.len());
+    did
+}
+
+async fn management_client_at(vta: &Vta, seed: u8, uri: &str, payload: Value) -> Value {
+    let doc = document(vta, seed, uri, payload, None);
+    didcomm(vta, seed, &doc).await
+}
+
+/// `hcp/management-client/{get,set}/0.2` carry an ML-DSA-87 `did:key` as a
+/// Management Client key; 0.1 refuses to name one (`malformedRequest`) and
+/// refuses to answer a list holding one rather than leave it out
+/// (`taskFailed`). Removing it tells it at `removal-notice/0.2`, and a
+/// notice naming only short DIDs still goes at 0.1.
+#[tokio::test]
+async fn hcp_management_client_keys_carry_an_ml_dsa_87_did_key_from_0_2() {
+    let vta = vta().await;
+    let pq = ml_dsa_87_did_key();
+    seed_acl_entry(&vta.state.acl_ks, &pq, crate::acl::Role::Admin, Vec::new()).await;
+    let set = management_client_set(&vta, ADMIN, ADMIN, false).await;
+    assert!(code(&set).is_none(), "{set}");
+
+    let add = json!({ "action": "add", "did": pq });
+    let at_0_1 = management_client_at(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+        add.clone(),
+    )
+    .await;
+    assert_eq!(code(&at_0_1), Some("malformedRequest"), "{at_0_1}");
+
+    let at_0_2 =
+        management_client_at(&vta, ADMIN, uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2, add).await;
+    assert!(code(&at_0_2).is_none(), "{at_0_2}");
+    assert_eq!(at_0_2["payload"]["keys"][1]["did"], pq.as_str());
+
+    let got = management_client_at(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+        json!({}),
+    )
+    .await;
+    assert!(code(&got).is_none(), "{got}");
+    assert_eq!(got["payload"]["keys"][1]["did"], pq.as_str());
+    let refused = management_client_at(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code(&refused), Some("taskFailed"), "{refused}");
+
+    removal_notices(&vta);
+    let removed = management_client_at(
+        &vta,
+        ADMIN,
+        uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+        json!({ "action": "remove", "did": pq }),
+    )
+    .await;
+    assert!(code(&removed).is_none(), "{removed}");
+    let notices = removal_notices(&vta);
+    assert!(!notices.is_empty(), "the removal is told");
+    for (_, doc) in &notices {
+        assert_eq!(
+            doc["type"],
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
+            "a notice naming the ML-DSA key goes at 0.2: {doc}"
+        );
+    }
+}
+
+/// A removal notice naming only DIDs 0.1 carries is sent at 0.1, which
+/// every Management Client reads; one naming a longer DID at 0.2.
+#[test]
+fn a_removal_notice_goes_at_0_1_unless_it_names_a_longer_did() {
+    let mut payload = json!({
+        "noticeId": "urn:uuid:0d5e4b8a-3c2f-4a1e-9b7d-6f8e0a2c4d1b",
+        "event": "requested",
+        "occurredAt": "2026-07-29T03:00:00Z",
+        "removal": {
+            "did": did(ADMIN),
+            "requestedBy": did(SECOND_ADMIN),
+            "requestedAt": "2026-07-29T03:00:00Z",
+            "effectiveAt": "2026-07-30T03:00:00Z",
+            "compromised": false,
+        },
+    });
+    let short = crate::operations::hcp::removal_notice_type(&payload);
+    payload["removal"]["did"] = json!(ml_dsa_87_did_key());
+    let long = crate::operations::hcp::removal_notice_type(&payload);
+    assert_eq!(
+        (short, long),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+            uris::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+        )
     );
 }

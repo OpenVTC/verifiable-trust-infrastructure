@@ -363,6 +363,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // `hcp/grants/fetch-request` (leg A, from the Management Client); leg B,
     // to the site, is sent and never served.
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_REVOKED_0_1,
     // `hcp/grants/issued` is sent like the notice: the VTA pushes a grant to
     // the site whose request it fetched, and receives only its
@@ -372,6 +373,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // tells each Management Client key of a removal, and receives only its
     // acknowledgement (`hcp::handle_notice_answer`).
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_QUERY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_CREATE_0_2,
@@ -379,7 +381,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_1,
     vta_sdk::trust_tasks::TASK_HCP_DISCLOSURES_SUMMARY_0_2,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_RULES_LIST_0_1,
@@ -2964,6 +2968,8 @@ dispatch_table! {
     // ─── Auth slice (authenticated operations) ───────────────────
     vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2 => auth::handle_revoke_session
         [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 => auth::handle_revoke_session
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1 => auth::handle_whoami
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1 => auth::handle_sessions_list
@@ -4478,6 +4484,11 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1 => hcp::handle_grants_fetch_request
         [ Mutating Metadata false ],
+    // 0.2: the same task with its DIDs bounded at 4,096 characters (trust-tasks-tf
+    // #1543); 0.1 is still answered, and never with a DID it cannot carry.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_2 => hcp::handle_grants_fetch_request
+        [ Mutating Metadata false ],
     // C9: the person's election of persistence, from the Management Client.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_GRANTS_ELECT_0_1 => hcp::handle_grants_elect
@@ -4519,8 +4530,18 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1 => hcp::handle_management_client_get
         [ None Metadata false ],
+    // 0.2: the same task with its DIDs bounded at 4,096 characters (trust-tasks-tf
+    // #1543); 0.1 is still answered, and never with a DID it cannot carry.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2 => hcp::handle_management_client_get
+        [ None Metadata false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1 => hcp::handle_management_client_set
+        [ Mutating None false ],
+    // 0.2: the same task with its DIDs bounded at 4,096 characters (trust-tasks-tf
+    // #1543); 0.1 is still answered, and never with a DID it cannot carry.
+    #[cfg(feature = "hcp")]
+    vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2 => hcp::handle_management_client_set
         [ Mutating None false ],
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
@@ -5148,8 +5169,10 @@ mod tests {
         // or removed in vta-sdk, this stops compiling.
         let _ = vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2;

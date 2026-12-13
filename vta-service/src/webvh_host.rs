@@ -180,6 +180,19 @@ pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
     }
 }
 
+/// Whether `reply` is the host's `unsupportedType` refusal: it does not serve
+/// the version asked, and ran nothing.
+fn refused_as_unsupported(reply: &Value) -> bool {
+    reply
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with(TRUST_TASK_ERROR_PREFIX))
+        && reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == "unsupportedType")
+}
+
 /// Build a generated request payload from JSON, refusing what its schema
 /// refuses. The refusal is the caller's input, so it is a 400.
 fn payload<P: DeserializeOwned>(task: &str, value: Value) -> Result<P, AppError> {
@@ -398,6 +411,21 @@ impl<'a> WebvhHostClient<'a> {
     where
         P: RequestPayload + Serialize,
     {
+        let (reply, request_id) = self.send_via(request, reach).await?;
+        read_reply(
+            &reply,
+            &request_id,
+            (reach != Reach::Anonymous).then_some(self.issuer.as_str()),
+            <P::Response as trust_tasks_rs::Payload>::TYPE_URI,
+        )
+    }
+
+    /// Send one task and return the host's reply document unread, with the
+    /// request's `id` it must answer on.
+    async fn send_via<P>(&self, request: &P, reach: Reach) -> Result<(Value, String), AppError>
+    where
+        P: RequestPayload + Serialize,
+    {
         let payload = serde_json::to_value(request)
             .map_err(|e| AppError::Internal(format!("serialise {}: {e}", P::TYPE_URI)))?;
         let mut doc = build_request_document(P::TYPE_URI, &self.issuer, &self.server_did, payload);
@@ -429,13 +457,7 @@ impl<'a> WebvhHostClient<'a> {
                 crate::operations::outbound::ReplyTrust::SignedByRecipient,
             )
             .await?;
-
-        read_reply(
-            &reply,
-            &request_id,
-            (reach != Reach::Anonymous).then_some(self.issuer.as_str()),
-            <P::Response as trust_tasks_rs::Payload>::TYPE_URI,
-        )
+        Ok((reply, request_id))
     }
 
     /// Reserve a path (`did/check-name/0.1` with `reserve: true`).
@@ -718,7 +740,14 @@ impl<'a> WebvhHostClient<'a> {
     }
 
     /// Register this VTA with a host it is a stranger to, publishing its first
-    /// log in the same commit (`account/register/0.1`).
+    /// log in the same commit (`account/register/0.2`, or `0.1` at a host that
+    /// does not serve 0.2).
+    ///
+    /// 0.2 admits a request document of 96 KiB rather than 64 KiB and DIDs of
+    /// 4,096 characters (trust-tasks-tf #1552), so a log whose keys are ML-DSA
+    /// fits. A host that answers 0.2 `unsupportedType` ran nothing, so the
+    /// same payload is asked once at 0.1; one that 0.1 cannot carry is then
+    /// refused locally, as any payload its schema refuses.
     ///
     /// The host verifies the whole log offline, then the request's proof
     /// against the document that log implies, so the issuer must be the slot's
@@ -757,8 +786,26 @@ impl<'a> WebvhHostClient<'a> {
             }
             body["referral"] = referral.into();
         }
-        let request: dm::account::register::v0_1::Payload = payload("account/register", body)?;
-        let response = self.call_via(&request, Reach::HttpsOnly).await?;
+        let current: dm::account::register::v0_2::Payload =
+            payload("account/register", body.clone())?;
+        let (reply, request_id) = self.send_via(&current, Reach::HttpsOnly).await?;
+        let response: dm::account::register::v0_2::Response = if refused_as_unsupported(&reply) {
+            #[allow(deprecated)] // 0.1 is superseded by 0.2; still asked of a host without 0.2
+            let earlier: dm::account::register::v0_1::Payload = payload("account/register", body)?;
+            let (reply, request_id) = self.send_via(&earlier, Reach::HttpsOnly).await?;
+            // 0.1's answer is 0.2's with narrower bounds, so it reads as 0.2's.
+            #[allow(deprecated)]
+            let expected =
+                <dm::account::register::v0_1::Response as trust_tasks_rs::Payload>::TYPE_URI;
+            read_reply(&reply, &request_id, Some(self.issuer.as_str()), expected)?
+        } else {
+            read_reply(
+                &reply,
+                &request_id,
+                Some(self.issuer.as_str()),
+                <dm::account::register::v0_2::Response as trust_tasks_rs::Payload>::TYPE_URI,
+            )?
+        };
         let account = same_account(&response.account)?;
         let did_url = response.record.did_url.ok_or_else(|| {
             bad_gateway_error("the host registered the account but named no didUrl for its DID")

@@ -278,10 +278,14 @@ When adding a flow, add it here and a line to the root index.
   (VTI-ACL-054) whose granter is the VTA DID as first-boot authority and whose
   bound is an unrestricted permanent admin. The answer (`FirstBootAck`) is the
   attested acknowledgement: no key, no bundle.
-- **Then**: `pnm` mints the long-term `did:key` locally, persists it, and as the
+- **Then**: `pnm` mints the long-term `did:key` locally, persists it staged
+  under the claim (`bootstrap-handover:<claim DID>`, never the slug), and as the
   claim DID exercises the hand-off with `acl/grant` +
-  `ext["org.openvtc"].handoffRollover` (VTI-CLT-017), confirms by authenticating as the new key,
-  and destroys the claim key (VTI-CLT-034). **Not `acl/swap-key`**: a rotation
+  `ext["org.openvtc"].handoffRollover` (VTI-CLT-017). It confirms by
+  authenticating as the new key **and** reading its entry back — an admin entry
+  `createdBy` the claim DID — then installs it as the slug's session and
+  destroys the claim key (VTI-CLT-034). Only a resumed run reuses a staged key;
+  a fresh acknowledgement always mints (VTI-CLT-036, the #3248 class). **Not `acl/swap-key`**: a rotation
   preserves expiry exactly (VTI-CLT-029), which would leave the VTA's only admin
   expiring. An interrupted run is resumed by re-running `connect` (410 + the slug
   already registered after a verified ack) before the entry expires.
@@ -310,7 +314,11 @@ When adding a flow, add it here and a line to the root index.
 - **Wire** (`POST /auth/` content-negotiates on the body shape; all paths
   converge on `vti_common::auth::handlers::handle_authenticate`):
   - **DI-signed Trust Task (canonical REST)** — a plain JSON
-    `auth/authenticate/0.3` document whose holder `eddsa-jcs-2022`
+    `auth/authenticate/0.4` document (or `0.3`, still served under its own
+    2,048-character `principal` bound; 0.4 admits 4,096, a post-quantum
+    `did:key` — trust-tasks-tf #1552; each version is parsed by its own
+    generated type, `trust_tasks::auth::AuthenticateRequest`; the SDK sends
+    0.4 and falls back to 0.3 on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
     Data-Integrity proof *is* the authentication. No DIDComm packing /
     mediator needed, so a REST-only VTA (no `atm`) can authenticate. The
     proof's `verificationMethod` DID is the proven signer; `did:key`

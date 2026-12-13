@@ -2,7 +2,7 @@
 //!
 //! `POST /auth/challenge`, `POST /auth/` (authenticate) and
 //! `POST /auth/refresh` used to live here. They are pre-session Trust-Task
-//! operations now — `auth/challenge/0.1`, `auth/authenticate/{0.2,0.3}` and
+//! operations now — `auth/challenge/0.1`, `auth/authenticate/{0.3,0.4}` and
 //! `auth/refresh/0.2` — served on `/trust-tasks` by a family-owned dispatch
 //! (`trust_tasks::auth::owns` / `dispatch_pre_session`) that runs ahead of the
 //! ACL-gated pipeline, exactly like every other Trust Task and over every

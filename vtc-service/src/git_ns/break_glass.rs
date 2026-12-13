@@ -33,7 +33,7 @@ use vtc_audit::{AuditEvent, GitNsBreakGlassData};
 use vti_common::capability_client::build_document;
 use vti_common::error::AppError;
 use vti_specs::git_ns::right::{
-    break_glass::v0_2 as break_glass, break_glass_notice::v0_2 as notice, ratify::v0_2 as ratify,
+    break_glass::v0_3 as break_glass, break_glass_notice::v0_3 as notice, ratify::v0_3 as ratify,
 };
 
 use crate::acl::bound_step_up::{self, EvidencedGate, StepUpEvidence};

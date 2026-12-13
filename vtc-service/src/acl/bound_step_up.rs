@@ -86,7 +86,7 @@ use vti_passkey::webauthn::ceremony::{self, AuthenticationCeremony, Ceremony, Ta
 use vti_passkey::webauthn::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
-use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
+use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
 use vti_specs::auth::step_up::requests::show::v0_1 as requests_show;
 
 use crate::auth::session::now_epoch;
@@ -297,7 +297,7 @@ struct RedeemableMark {
     expires_at: u64,
     /// Which factor answered, and what it was shown — carried so an act that
     /// must record its step-up evidence (a git break-glass,
-    /// `git-ns/right/break-glass/0.2` step 9) can. Absent on a mark written
+    /// `git-ns/right/break-glass/0.3` step 9) can. Absent on a mark written
     /// before this was recorded; such a mark still authorizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,

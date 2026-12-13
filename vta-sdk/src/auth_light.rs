@@ -3,8 +3,9 @@
 //! Same challenge-response flow as `session::challenge_response()`, but with no
 //! ATM/TDK runtime and no mediator: every step is a Trust-Task document
 //! POSTed to `/trust-tasks` (see [`crate::auth_di`]), and the authenticate
-//! step's DI-signed `auth/authenticate/0.3` document *is* the authentication —
-//! the canonical transport the VTA tries before its DIDComm-envelope path.
+//! step's DI-signed `auth/authenticate/0.4` document (0.3 for a VTA that
+//! predates 0.4) *is* the authentication — the canonical transport the VTA
+//! tries before its DIDComm-envelope path.
 //!
 //! **This module used to pack an anoncrypt DIDComm envelope** via
 //! `didcomm_light` and throw the caller's private key away — the sender was
@@ -70,7 +71,8 @@ impl std::fmt::Debug for AuthResult {
 ///
 /// The lightweight equivalent of `session::challenge_response()`: every step
 /// is a Trust-Task document POSTed to `/trust-tasks`, and the authenticate
-/// step is a DI-signed `auth/authenticate/0.3` document, so the holder key
+/// step is a DI-signed `auth/authenticate/0.4` document (0.3 for an older
+/// VTA), so the holder key
 /// proves the sender and no mediator is involved.
 ///
 /// `client_did` must be a `did:key` — see the module docs.
@@ -143,8 +145,16 @@ pub async fn challenge_response_light(
     })
 }
 
-/// Redeem `challenge`: sign and send the `auth/authenticate/0.3` Trust Task,
+/// Redeem `challenge`: sign and send the `auth/authenticate/0.4` Trust Task,
 /// and return the body of the response that accepted it.
+///
+/// A VTA that predates 0.4 answers it `unsupportedType`, or — since its
+/// pre-session dispatch does not know the type — `401` ("this task needs a
+/// session"); either answer to the **first** 0.4 attempt moves this login to
+/// 0.3 for the rest of its attempts, as `VtaClient::sign_document` asks an
+/// earlier version. Nothing about the challenge is spent by a refusal of the
+/// type, and a 0.4 refused for any other reason is refused at 0.3 too, so the
+/// caller sees the same error either way.
 ///
 /// Repeated while the authenticate step is rate limited. The challenge stays
 /// redeemable until it expires, so wait and redeem *it*: a caller that starts
@@ -162,28 +172,38 @@ pub(crate) async fn redeem_challenge(
     challenge: &crate::protocols::auth::ChallengeResponse,
     deadline: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<String, VtaError> {
+    let mut type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
+    let mut first = true;
     loop {
         // Signed afresh on every attempt, so each is a new document. Signing
         // is local (no DID resolution, no I/O): the holder's key is right
         // here, and the VTA resolves the proof's `did:key` verification
         // method itself.
-        let body = auth_di::sign_authenticate_doc(
-            client_did,
-            private_key_multibase,
-            vta_did,
-            &challenge.challenge,
-            &challenge.session_id,
-        )
-        .await
-        .map_err(|e| VtaError::Validation(e.to_string()))?;
+        let signed = if type_uri == crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4 {
+            auth_di::sign_authenticate_doc(
+                client_did,
+                private_key_multibase,
+                vta_did,
+                &challenge.challenge,
+                &challenge.session_id,
+            )
+            .await
+        } else {
+            auth_di::sign_authenticate_doc_v0_3(
+                client_did,
+                private_key_multibase,
+                vta_did,
+                &challenge.challenge,
+                &challenge.session_id,
+            )
+            .await
+        };
+        let body = signed.map_err(|e| VtaError::Validation(e.to_string()))?;
 
         let resp = http
             .post(trust_tasks_url)
             .header("content-type", "application/json")
-            .header(
-                TRUST_TASK_HEADER,
-                crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
-            )
+            .header(TRUST_TASK_HEADER, type_uri)
             .body(body)
             .send()
             .await?;
@@ -191,6 +211,16 @@ pub(crate) async fn redeem_challenge(
             return Ok(resp.text().await?);
         }
         let err = VtaError::from_response(resp).await;
+        if std::mem::take(&mut first)
+            && matches!(
+                err,
+                VtaError::UnsupportedTaskType { .. } | VtaError::Auth(_)
+            )
+        {
+            // A VTA that predates authenticate/0.4: ask it at 0.3.
+            type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
+            continue;
+        }
         match authenticate_retry_wait(&err, deadline, chrono::Utc::now(), retry_jitter()) {
             Some(wait) => {
                 tracing::info!(

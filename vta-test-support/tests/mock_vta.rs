@@ -2060,15 +2060,16 @@ async fn versioned_memory_round_trips_through_the_client() {
 ///
 /// - `server/info/0.2` asked anonymously (no proof, no issuer), as setup does
 ///   before the VTA's DID exists, still verified against the host's key;
-/// - `account/register/0.1` with an invite, sent over HTTPS only;
+/// - `account/register/0.2` with an invite, sent over HTTPS only, and `0.1`
+///   at a host that answers 0.2 `unsupportedType`;
 /// - a wrong invite refused as `admissionRefused` → 403;
 /// - `account/renew/0.1` and `account/status/0.1` read into one account record.
 #[tokio::test]
 async fn self_registration_round_trips_against_stub_host() {
     use vta_service::webvh_host::{AccountAdmission, AccountReferral, WebvhHostClient};
     use vta_test_support::{
-        STUB_INVITE_CLAIM_CODE, STUB_INVITE_TOKEN, STUB_SELF_REGISTRATION_PREFIX,
-        STUB_WEBVH_SERVER_DID,
+        STUB_INVITE_CLAIM_CODE, STUB_INVITE_TOKEN, STUB_INVITE_TOKEN_PRE_0_2,
+        STUB_SELF_REGISTRATION_PREFIX, STUB_WEBVH_SERVER_DID,
     };
 
     let mock = MockVta::start_with_webvh_host().await;
@@ -2109,6 +2110,18 @@ async fn self_registration_round_trips_against_stub_host() {
         .expect("account/register with a valid invite");
     assert_eq!(slot.mnemonic, path);
     assert_eq!(account.role.to_string(), "owner");
+
+    // A host without 0.2 refuses it `unsupportedType`; the same request is
+    // asked once at 0.1, which it admits.
+    let pre_0_2 = AccountAdmission::Invite {
+        token: STUB_INVITE_TOKEN_PRE_0_2.into(),
+        claim_code: STUB_INVITE_CLAIM_CODE.into(),
+    };
+    let (slot, _) = client
+        .register_account("webvh-host.test", &path, "{}\n", &pre_0_2, None)
+        .await
+        .expect("account/register falls back to 0.1");
+    assert_eq!(slot.mnemonic, path);
 
     // A token the schema refuses (under 16 characters) never leaves this VTA.
     let malformed = AccountAdmission::Invite {

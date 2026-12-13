@@ -1,7 +1,18 @@
 //! Step-up approvers on the signed-document spine —
-//! `auth/step-up/approver/{invite,redeem/start,redeem/finish,enroll,list,
-//! revoke}/0.1`. The operations are [`crate::step_up_approver`]'s; this file
-//! decides only who is asking.
+//! `auth/step-up/approver/{redeem/start,redeem/finish,enroll,list,revoke}/0.1`
+//! and `/0.2`, `invite/0.2` and `/0.3`. The operations are
+//! [`crate::step_up_approver`]'s, over each task's current version; this file
+//! decides only who is asking, and reads and answers each version under its
+//! own schema.
+//!
+//! **Versions.** The current versions (over `approver/_shared/0.2`,
+//! trust-tasks-tf #1552) admit a `subject` DID of up to 4,096 characters — a
+//! post-quantum `did:key` — where their predecessors stop at 2,048. A
+//! predecessor's payload is read under its own bounds and then as the current
+//! type ([`read`]: each successor only widens it, `invite/0.3`'s new `url`
+//! bound being on the response), and its answer is held to its own response
+//! schema ([`answer`]): an answer that names what the earlier version cannot
+//! carry is refused, never sent out of schema.
 //!
 //! Every one arrives here the same way over TSP, DIDComm or HTTPS, and there is
 //! no other door: no REST route issues, redeems, enrols, lists or revokes one.
@@ -18,13 +29,22 @@
 
 use super::routing::{Routes, on};
 use serde_json::Value;
+use trust_tasks_rs::validate::ValidatedPayload;
 use trust_tasks_rs::{RejectReason, StandardCode, TrustTask, TrustTaskCode};
-use vti_specs::auth::step_up::approver::enroll::v0_1 as enroll;
-use vti_specs::auth::step_up::approver::invite::v0_2 as invite;
-use vti_specs::auth::step_up::approver::list::v0_1 as list;
-use vti_specs::auth::step_up::approver::redeem::finish::v0_1 as redeem_finish;
-use vti_specs::auth::step_up::approver::redeem::start::v0_1 as redeem_start;
-use vti_specs::auth::step_up::approver::revoke::v0_1 as revoke;
+use vti_specs::auth::step_up::approver::enroll::v0_2 as enroll;
+use vti_specs::auth::step_up::approver::invite::v0_3 as invite;
+use vti_specs::auth::step_up::approver::list::v0_2 as list;
+use vti_specs::auth::step_up::approver::redeem::finish::v0_2 as redeem_finish;
+use vti_specs::auth::step_up::approver::redeem::start::v0_2 as redeem_start;
+use vti_specs::auth::step_up::approver::revoke::v0_2 as revoke;
+// The predecessors, superseded by the versions above and still served: each is
+// read and answered under its own (narrower) bounds.
+#[allow(deprecated)]
+use vti_specs::auth::step_up::approver::{
+    enroll::v0_1 as enroll_v1, invite::v0_2 as invite_v2, list::v0_1 as list_v1,
+    redeem::finish::v0_1 as redeem_finish_v1, redeem::start::v0_1 as redeem_start_v1,
+    revoke::v0_1 as revoke_v1,
+};
 
 use super::helpers::{
     TrustTaskOutcome, app_error_to_reject, declared_code, reject_with, reject_with_code,
@@ -36,22 +56,108 @@ use crate::server::AppState;
 use crate::step_up_approver::ApproverTaskError;
 
 pub(crate) const INVITE_TYPE: &str = <invite::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+#[allow(deprecated)] // invite/0.2 is superseded by 0.3 and still served.
+pub(crate) const INVITE_V0_2_TYPE: &str = <invite_v2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 pub(crate) const REDEEM_START_TYPE: &str =
     <redeem_start::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+#[allow(deprecated)] // redeem/start/0.1 is superseded by 0.2 and still served.
+pub(crate) const REDEEM_START_V0_1_TYPE: &str =
+    <redeem_start_v1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// Tasks whose response carries a bearer secret — the invite's token and claim
 /// code, a redemption's `enrollmentId` and challenge. The duplicate-execution
 /// record keeps no copy of these responses.
-pub(crate) const SECRET_RESPONSES: &[&str] = &[INVITE_TYPE, REDEEM_START_TYPE];
+pub(crate) const SECRET_RESPONSES: &[&str] = &[
+    INVITE_TYPE,
+    INVITE_V0_2_TYPE,
+    REDEEM_START_TYPE,
+    REDEEM_START_V0_1_TYPE,
+];
 
-/// Register every task this family serves (#2579).
+/// Register every task this family serves (#2579): each current version and
+/// the predecessor it supersedes, on one handler that tells them apart by the
+/// document's type.
+#[allow(deprecated)] // the predecessors are registered on purpose.
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, invite::Payload => |state, ctx, doc| handle_invite(state, ctx, doc));
+    let routes =
+        on!(routes, invite_v2::Payload => |state, ctx, doc| handle_invite(state, ctx, doc));
     let routes = on!(routes, redeem_start::Payload => |state, ctx, doc| handle_redeem_start(state, ctx, doc));
+    let routes = on!(routes, redeem_start_v1::Payload => |state, ctx, doc| handle_redeem_start(state, ctx, doc));
     let routes = on!(routes, redeem_finish::Payload => |state, ctx, doc| handle_redeem_finish(state, ctx, doc));
+    let routes = on!(routes, redeem_finish_v1::Payload => |state, ctx, doc| handle_redeem_finish(state, ctx, doc));
     let routes = on!(routes, enroll::Payload => |state, ctx, doc| handle_enroll(state, ctx, doc));
+    let routes =
+        on!(routes, enroll_v1::Payload => |state, ctx, doc| handle_enroll(state, ctx, doc));
     let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
-    on!(routes, revoke::Payload => |state, ctx, doc| handle_revoke(state, ctx, doc))
+    let routes = on!(routes, list_v1::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
+    let routes = on!(routes, revoke::Payload => |state, ctx, doc| handle_revoke(state, ctx, doc));
+    on!(routes, revoke_v1::Payload => |state, ctx, doc| handle_revoke(state, ctx, doc))
+}
+
+/// Whether `doc` is at the current version `P` names.
+fn is_current<P: trust_tasks_rs::Payload>(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == P::TYPE_URI
+}
+
+/// The payload as the current version's type `New`. A document at the current
+/// version is read under its own schema; one at the predecessor `Old` is read
+/// under **that** schema — so its narrower DID bounds hold — and then as
+/// `New`, which only widens it.
+fn read<Old, New>(doc: &TrustTask<Value>) -> Result<New, TrustTaskOutcome>
+where
+    Old: ValidatedPayload + serde::de::DeserializeOwned + serde::Serialize,
+    New: ValidatedPayload + serde::de::DeserializeOwned + trust_tasks_rs::Payload,
+{
+    if is_current::<New>(doc) {
+        return parse_spec_payload::<New>(doc);
+    }
+    let old: Old = parse_spec_payload(doc)?;
+    serde_json::to_value(&old)
+        .and_then(serde_json::from_value)
+        .map_err(|e| {
+            reject_with(
+                doc,
+                RejectReason::MalformedRequest {
+                    reason: format!("payload: {e}"),
+                },
+            )
+        })
+}
+
+/// Answer `doc` with `body` at the version it was sent at: as is at the
+/// current version, held to the predecessor's response schema `OldResponse`
+/// otherwise. An answer the earlier version cannot carry — a `subject` longer
+/// than its 2,048 characters — is refused as `taskFailed`, naming the version
+/// that can, never sent out of schema.
+fn answer<New, OldResponse>(doc: &TrustTask<Value>, body: impl serde::Serialize) -> TrustTaskOutcome
+where
+    New: trust_tasks_rs::Payload,
+    OldResponse: ValidatedPayload,
+{
+    if is_current::<New>(doc) {
+        return success_response(doc, body);
+    }
+    let value = match serde_json::to_value(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return app_error_to_reject(doc, &vti_common::error::AppError::Internal(e.to_string()));
+        }
+    };
+    if OldResponse::validate_value(&value).is_err() {
+        return reject_with(
+            doc,
+            RejectReason::TaskFailed {
+                reason: format!(
+                    "the answer names a DID longer than {} carries; send this request as {}",
+                    doc.type_uri,
+                    New::TYPE_URI
+                ),
+                details: None,
+            },
+        );
+    }
+    success_response(doc, value)
 }
 
 /// An [`ApproverTaskError`] as the trust-task-error document it is.
@@ -115,10 +221,25 @@ async fn handle_invite(
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    let payload: invite::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // invite/0.2 is read under its own bounds.
+    let payload = match read::<invite_v2::Payload, invite::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
+    // invite/0.3's `url` is `https://` and at most 2,048 characters: a
+    // community that cannot give one answers 0.3 with nothing minted.
+    if is_current::<invite::Payload>(&doc) && !https_invite_url(state) {
+        return reject_with(
+            &doc,
+            RejectReason::TaskFailed {
+                reason: format!(
+                    "this community's public URL is not https://, so an invite cannot be \
+                     answered at {INVITE_TYPE}; send it as {INVITE_V0_2_TYPE}"
+                ),
+                details: None,
+            },
+        );
+    }
     // Everything that decides whether the invite may be issued, before the
     // administrator is asked for a gesture over it.
     if let Err(e) = crate::step_up_approver::check_invite(state, &actor.did, &payload).await {
@@ -132,9 +253,23 @@ async fn handle_invite(
         return out;
     }
     match crate::step_up_approver::issue_invite(state, &actor.did, &payload).await {
-        Ok(response) => success_response(&doc, response),
+        Ok(body) if is_current::<invite::Payload>(&doc) => {
+            vti_trust_task_server::typed::respond::<invite::Response>(&doc, body)
+        }
+        #[allow(deprecated)] // invite/0.2 is answered under its own schema.
+        Ok(body) => vti_trust_task_server::typed::respond::<invite_v2::Response>(&doc, body),
         Err(e) => refusal(&doc, &e),
     }
+}
+
+/// Whether an invite URL under this community's public URL fits invite/0.3's
+/// response (`^https://`, at most 2,048 characters; the token and path add
+/// under 200).
+fn https_invite_url(state: &AppState) -> bool {
+    state
+        .public_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://") && u.len() <= 1800)
 }
 
 /// `auth/step-up/approver/redeem/start/0.1`, signed by the invited subject.
@@ -147,12 +282,14 @@ async fn handle_redeem_start(
         Ok(s) => s,
         Err(reject) => return reject,
     };
-    let payload: redeem_start::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // redeem/start/0.1 is read under its own bounds.
+    let payload = match read::<redeem_start_v1::Payload, redeem_start::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
     match crate::step_up_approver::redeem_start(state, &signer, &payload).await {
-        Ok(response) => success_response(&doc, response),
+        #[allow(deprecated)] // 0.1 is answered under its own schema.
+        Ok(response) => answer::<redeem_start::Payload, redeem_start_v1::Response>(&doc, response),
         Err(e) => refusal(&doc, &e),
     }
 }
@@ -168,13 +305,17 @@ async fn handle_redeem_finish(
         Ok(s) => s,
         Err(reject) => return reject,
     };
-    let payload: redeem_finish::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // redeem/finish/0.1 is read under its own bounds.
+    let payload = match read::<redeem_finish_v1::Payload, redeem_finish::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
     let statement = doc.payload.get("statement").cloned().unwrap_or(Value::Null);
     match crate::step_up_approver::redeem_finish(state, &signer, &payload, &statement).await {
-        Ok(response) => success_response(&doc, response),
+        #[allow(deprecated)] // 0.1 is answered under its own schema.
+        Ok(response) => {
+            answer::<redeem_finish::Payload, redeem_finish_v1::Response>(&doc, response)
+        }
         Err(e) => refusal(&doc, &e),
     }
 }
@@ -189,12 +330,15 @@ async fn handle_enroll(
         Ok(s) => s,
         Err(reject) => return reject,
     };
-    let payload: enroll::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // enroll/0.1 is read under its own bounds.
+    let payload = match read::<enroll_v1::Payload, enroll::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
-    match crate::step_up_approver::enroll(state, &signer, &doc.payload, &payload).await {
-        Ok(response) => success_response(&doc, response),
+    let type_uri = doc.type_uri.to_string();
+    match crate::step_up_approver::enroll(state, &signer, &type_uri, &doc.payload, &payload).await {
+        #[allow(deprecated)] // 0.1 is answered under its own schema.
+        Ok(response) => answer::<enroll::Payload, enroll_v1::Response>(&doc, response),
         Err(e) => refusal(&doc, &e),
     }
 }
@@ -257,7 +401,8 @@ async fn handle_list(
         Ok(i) => i,
         Err(reject) => return reject,
     };
-    let payload: list::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // list/0.1 is read under its own bounds.
+    let payload = match read::<list_v1::Payload, list::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
@@ -280,7 +425,8 @@ async fn handle_list(
         Err(reject) => return reject,
     }
     match crate::step_up_approver::list(state, &subject).await {
-        Ok(response) => success_response(&doc, response),
+        #[allow(deprecated)] // 0.1 is answered under its own schema.
+        Ok(response) => answer::<list::Payload, list_v1::Response>(&doc, response),
         Err(e) => refusal(&doc, &e),
     }
 }
@@ -299,7 +445,8 @@ async fn handle_revoke(
         Ok(i) => i,
         Err(reject) => return reject,
     };
-    let payload: revoke::Payload = match parse_spec_payload(&doc) {
+    #[allow(deprecated)] // revoke/0.1 is read under its own bounds.
+    let payload = match read::<revoke_v1::Payload, revoke::Payload>(&doc) {
         Ok(p) => p,
         Err(reject) => return reject,
     };
@@ -348,7 +495,8 @@ async fn handle_revoke(
         Err(e) => return refusal(&doc, &e),
     }
     match crate::step_up_approver::revoke(state, &identity, &subject, &payload).await {
-        Ok(response) => success_response(&doc, response),
+        #[allow(deprecated)] // 0.1 is answered under its own schema.
+        Ok(response) => answer::<revoke::Payload, revoke_v1::Response>(&doc, response),
         Err(e) => refusal(&doc, &e),
     }
 }

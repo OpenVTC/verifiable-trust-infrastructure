@@ -96,7 +96,13 @@ digest = "sha256:782704134b987d5a77e6e5cad2ff1e530e598b88e88e8bc75632bf7b7b1970a
 slug = "auth/authenticate"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/authenticate/0.3"
-digest = "sha256:9c7ed14b7271b786f7e4fcd9296710d5684c79ad868830bba3482c1440a6a667"
+digest = "sha256:98bc93f224f38b7312b664209fab979cc59d7dafa40fd97632e0ad9e57f01da6"
+
+[[task]]
+slug = "auth/authenticate"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/authenticate/0.4"
+digest = "sha256:46c3605a7f0ba0824168c5a523471fae496eeb03cb002b69fe3926aeffef8b37"
 
 [[task]]
 slug = "auth/challenge"
@@ -150,25 +156,37 @@ digest = "sha256:3e44cfcb3d9d65a26a974cfc3b5c3f74e569bcd7453b154932a701ced866eba
 slug = "auth/oob/prove"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.3"
-digest = "sha256:6ae6fe2f93c27639bbc6c71bb44f0cb2589b2c9f9705f31c8e227bade8df6e36"
+digest = "sha256:a6b71e130e6e21f9c0c2f9d55f5529fd018e3ebffdd39be98a7de4a0c9af80c4"
 
 [[task]]
 slug = "auth/oob/prove"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.4"
-digest = "sha256:db946f5d3b7284ca0e8fb9729d97c71d363173f80cdb84ce7a6e65031b720c07"
+digest = "sha256:e0c662bc72b64248ca8c25ad55b021bc3ce2e9fef60b16b7f96954e9384d5002"
+
+[[task]]
+slug = "auth/oob/prove"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.5"
+digest = "sha256:2319d38ddaa0d2a176997132c794f4317a4b73d3f9aa89305fc182b23caa20ca"
 
 [[task]]
 slug = "auth/oob/redeem"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.2"
-digest = "sha256:1fbcde29f5cd8a25727dcc318c6c7ecf7f368e5949e8e071a36ad29bc4d1a38d"
+digest = "sha256:6c4d29e9203e71da3b6f5650c46b157c2c7380ce35bc68f576ab030ff970c050"
 
 [[task]]
 slug = "auth/oob/redeem"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.3"
-digest = "sha256:5da463c94b765b55fc341f629b04364d0ebd6ee1a65c487e1b52a524e82e3945"
+digest = "sha256:684f739210d55bec5e6fcd9290134be25ef06348c05fe520d61a8ababea178a5"
+
+[[task]]
+slug = "auth/oob/redeem"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/redeem/0.4"
+digest = "sha256:fa46ac984ffd56f8526827b03f0707607f97bc7e7bd0fd2b4beace77ea10e6ec"
 
 [[task]]
 slug = "auth/oob/request"
@@ -264,13 +282,19 @@ digest = "sha256:c9f6ec9169dcda56ebb36a5654b382ccd2f4b6115fb352d03303b8900b3fbba
 slug = "auth/refresh"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/refresh/0.2"
-digest = "sha256:c59ee32c9569bae2e6e4069ee79e6bcf984def22587e7b626db8d2ba67eb93d8"
+digest = "sha256:eed9dc0142dcadafe56e256db4532c946a6e3c7f032c97832b619db1f2954340"
 
 [[task]]
 slug = "auth/revoke-session"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.2"
-digest = "sha256:75f81da85bf6160b4d377a28f69afd51e3efed6f1d6f42aaf7574c5ce0f1a677"
+digest = "sha256:7875818a79abf7131188e90bb40864e4dc0d3fc6c0f6b7e7b6d0c70cf097098c"
+
+[[task]]
+slug = "auth/revoke-session"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.3"
+digest = "sha256:2f534a41ca967f0d20d1e1cec6fe0b040a8d86326b4472081ef253350d3053e8"
 
 [[task]]
 slug = "auth/sessions/list"
@@ -282,19 +306,37 @@ digest = "sha256:96f197d5ede1e9dc7776ce316a8b5b53798f0649132a9b50af97944a931bff4
 slug = "auth/signing-key/authorize"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/authorize/0.1"
-digest = "sha256:f89c4eab80f1f2e7127838ddc07e998f767918006d9a001188612b81e8e0e73b"
+digest = "sha256:521c2ab9e0ed8360ee25f92702e03f0c42720f42afa8f08ff6a95b780f63c2de"
+
+[[task]]
+slug = "auth/signing-key/authorize"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/authorize/0.2"
+digest = "sha256:be68ea57d22dcfe85126a8fab4cbefb45f84861ce3d56c21228931b1435317a2"
 
 [[task]]
 slug = "auth/signing-key/enroll"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/enroll/0.2"
-digest = "sha256:a709b53bfedb3a1541a9745b67b6497db38ef1c7c22b33edb0fa5f11994222e7"
+digest = "sha256:228e60420298de05a9d9eb9f26bb9e17fef9c92c7b98ef5284fc19290b01b0a3"
+
+[[task]]
+slug = "auth/signing-key/enroll"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/enroll/0.3"
+digest = "sha256:b8a9c1a285720e558af325c22e9657c1ac17e275faeed947350d0d80adde6bba"
 
 [[task]]
 slug = "auth/signing-key/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/signing-key/list/0.1"
-digest = "sha256:f5dee6be1fd011611ce259a817935b15fd5ee9195892c80ab5a5c9ce1c4c499b"
+digest = "sha256:6b9ce157f81e938e97a0395cf9471da3df3c47d79bf398a22188bb358fae0dd4"
+
+[[task]]
+slug = "auth/signing-key/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/signing-key/list/0.2"
+digest = "sha256:8cb145c77a028dda06b1f9429894a75aad2668d983e692ca9d75d631a6bce845"
 
 [[task]]
 slug = "auth/signing-key/revoke"
@@ -324,43 +366,85 @@ digest = "sha256:943b7d993ef1599ded1e939169efaa9d8c212f7f4547f6d61f64dca9cc10eff
 slug = "auth/step-up/approver/attest"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.1"
-digest = "sha256:9ad1dde405b9db723c790a741cb797af997fff412e62f4617bea8919a706ca9e"
+digest = "sha256:a5cab2891b9cdfdcb44cdd7135e5f8ea6f20ed1871bc4f9744ff676cde68ea1b"
+
+[[task]]
+slug = "auth/step-up/approver/attest"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.2"
+digest = "sha256:ec98f6003e788d224b4cb0bab55a74b108f07dc4b5793b13b80c9ab9d65f090a"
 
 [[task]]
 slug = "auth/step-up/approver/enroll"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/enroll/0.1"
-digest = "sha256:adc1bb1291ed58d12accd2595c30bb18ac420bfe3ab6f1b196435ff09139a676"
+digest = "sha256:4976296a94cf0bcffb7affa28b3eef76421eb46e484396487fa1d484710fbbf9"
+
+[[task]]
+slug = "auth/step-up/approver/enroll"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/enroll/0.2"
+digest = "sha256:101a9a38f1bff532f2d0ff8367f71ffb6cfa19c3483bcde36fa2a942737fed25"
 
 [[task]]
 slug = "auth/step-up/approver/invite"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.2"
-digest = "sha256:a02f2de4b39c4852eff58de2cc91dcb3203cd5c958ac9902c5bc578f7d2687d3"
+digest = "sha256:18b7e2410d338d58d4845863f6828475704d268619027783bc1691d026a4d131"
+
+[[task]]
+slug = "auth/step-up/approver/invite"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/invite/0.3"
+digest = "sha256:f7d369231e0a9292626ea51f8d78ebaaa9cabf2e60d95cba2a8d689ff9505dbd"
 
 [[task]]
 slug = "auth/step-up/approver/list"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/list/0.1"
-digest = "sha256:eeaa64be3ce9fae4e5f989203b03aaa4729c5236081fe3dec476033b45904d71"
+digest = "sha256:c9b35d7180e43b54f9f550f94a63831c1f9dec76f3cfbb18f0cf856a117a9c84"
+
+[[task]]
+slug = "auth/step-up/approver/list"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/list/0.2"
+digest = "sha256:a94f7b722de587b70ff825335a519f225e4dae005cc17b92f4f8b53ca3cbf08a"
 
 [[task]]
 slug = "auth/step-up/approver/redeem/finish"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/finish/0.1"
-digest = "sha256:6f7f8b24aa63bf16e73426f2e37bed1b790e5183fe4a67bc11b23208088140e1"
+digest = "sha256:91f947c73b4a12e767e33732c7c52c29d80bfb5cac54d148d7f78eaa726ec52c"
+
+[[task]]
+slug = "auth/step-up/approver/redeem/finish"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/finish/0.2"
+digest = "sha256:7799fbc88360afc682710c0f7dcb52ac0799b4b748032d389e7142ef59327e59"
 
 [[task]]
 slug = "auth/step-up/approver/redeem/start"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/start/0.1"
-digest = "sha256:c2f9484c2a5c8a15861ffb6e3add98cb5679a8788f40fb5a226bebf9f6904ed4"
+digest = "sha256:3fe76385dc37492b54c95c6c398f2d26cd4fb53f3c25294580080e583cbd1cf9"
+
+[[task]]
+slug = "auth/step-up/approver/redeem/start"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/redeem/start/0.2"
+digest = "sha256:6e5d7d89b2f09b6dd70f1d8ed59f1b04932806a597c96af5dd883bc54ca640ae"
 
 [[task]]
 slug = "auth/step-up/approver/revoke"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approver/revoke/0.1"
-digest = "sha256:c4b7fb21f40230fbcdae05be6a793c90b3d9cde4847efdf08b96c2ae63a8601f"
+digest = "sha256:11c4c15b946ece5df576deb2978b7c10f1cc6e5a6fac8022d7e3e7a0217bdf0f"
+
+[[task]]
+slug = "auth/step-up/approver/revoke"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approver/revoke/0.2"
+digest = "sha256:415a135ea54838d04fd23b100dec54f4b41f74231c51fa0407d7857daab96beb"
 
 [[task]]
 slug = "auth/step-up/requests/show"
@@ -582,7 +666,13 @@ digest = "sha256:d10a28e13cc0f10ec703447cf6c72fb9958c77394704c96fd89205412e95906
 slug = "did-management/account/register"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/did-management/account/register/0.1"
-digest = "sha256:3492aa8239bb04e70bd264d94e1b82e2e33ad730653805b1468ec5e26e2653f7"
+digest = "sha256:35e7d2298c598ac09f1b6322b5a2a58c53300961238a7d04b452e7036671b335"
+
+[[task]]
+slug = "did-management/account/register"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/did-management/account/register/0.2"
+digest = "sha256:e0913bc330f1b38366ccc24843cfdd0c805d5ffcf6e8b2e3be20ae842aecda8a"
 
 [[task]]
 slug = "did-management/account/renew"
@@ -876,7 +966,13 @@ digest = "sha256:7fe195b1e7632a1c3c04969c73070cd2f77324de190b42bf170d3b3b6a4a788
 slug = "git-ns/account/list"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/account/list/0.2"
-digest = "sha256:a9c149217e484c6ca68258898608a1a0a4ec51b04c5847ef998369edd788622b"
+digest = "sha256:ba1979691156e74c37c7928198c2a5fdb62685eb1ec170a4406ffb672ed71109"
+
+[[task]]
+slug = "git-ns/account/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/account/list/0.3"
+digest = "sha256:468d903d560bbb06ba9a0dc433ecdfcb291ba6e4a0c1a14030fec99e6eb00627"
 
 [[task]]
 slug = "git-ns/account/unlink"
@@ -888,7 +984,13 @@ digest = "sha256:e0e93637fa6212b20f257393d57c84bc90cbd575b2c0771f4f881ba0dad95c1
 slug = "git-ns/activity/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/activity/list/0.3"
-digest = "sha256:6e8b5ec4e4471aa20d37c5fde9fedbeb1aeb8c170cb3e908f151a98af22f0c27"
+digest = "sha256:b06dc6c3ffbe288456619073ae86469d23d279f5f4d1b052eb4a9b69657cf822"
+
+[[task]]
+slug = "git-ns/activity/list"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/activity/list/0.4"
+digest = "sha256:048da4ca102de670569c5aaa6ebbc702585d867bd850c12a95d16324e4783ec6"
 
 [[task]]
 slug = "git-ns/bridge/event"
@@ -900,13 +1002,25 @@ digest = "sha256:a6e89599d8db9d0c6650660d6c2dbe64bc527b6512f91ef5ac89583216e5f6d
 slug = "git-ns/bridge/job"
 version = "0.7"
 type_uri = "https://trusttasks.org/spec/git-ns/bridge/job/0.7"
-digest = "sha256:9cca80cd82e16eb93c6a25965651329985660920be6ef9df334fcc2c86d6cbc2"
+digest = "sha256:fc8896634f67793a62b51b81eb03c0498823413123eb137cae7bd8223c42e64e"
+
+[[task]]
+slug = "git-ns/bridge/job"
+version = "0.8"
+type_uri = "https://trusttasks.org/spec/git-ns/bridge/job/0.8"
+digest = "sha256:ba780508f65e1dadc2fe2f9179830226524b4fe8bafde3fc25120e7ada598536"
 
 [[task]]
 slug = "git-ns/bridge/job/list"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/bridge/job/list/0.4"
-digest = "sha256:ceec757eaa93a468ec6f253d4e5d800e6b5801f37898314e79572e350d65a674"
+digest = "sha256:1a58d596dc755a0352f8443573840a653cdecd160d2c58323f98f498a659677f"
+
+[[task]]
+slug = "git-ns/bridge/job/list"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/bridge/job/list/0.5"
+digest = "sha256:7c42c0d1bd5fd0b187ba0192283e2cf025ea6a82b76b1b67eb89bbbb509a3e10"
 
 [[task]]
 slug = "git-ns/bridge/result"
@@ -918,7 +1032,13 @@ digest = "sha256:c826a1e555c21c6d63b5440e78b169b1fcd8497cde21aa7e5c6fb1ec36c96e0
 slug = "git-ns/drift/resolve"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/drift/resolve/0.4"
-digest = "sha256:26487eb6fc9eb99af3512a43fc1748dfb0f479d04ee56dc87da68010419ec882"
+digest = "sha256:0e1ef6e8fe3600dd15789c6ddee48de36a34f97738e825daf3a97da689223137"
+
+[[task]]
+slug = "git-ns/drift/resolve"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/drift/resolve/0.5"
+digest = "sha256:61427993e9d5e41493d6c9fa1e9c994ae92937d084aab959846e6bdbc7f37d54"
 
 [[task]]
 slug = "git-ns/namespace/bind"
@@ -930,13 +1050,25 @@ digest = "sha256:b44fa61d6941f4c22809877d3c8835bc663b866f84b127702297aac7aff3910
 slug = "git-ns/namespace/list"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/namespace/list/0.2"
-digest = "sha256:894e53367d448ec505c8046958b4e1b0523816bb257eaf92070be60b19a484ed"
+digest = "sha256:bcc031a56ee075ccbf57cd0289d0b68f21658ab6b5e40a068c0d129b74031561"
+
+[[task]]
+slug = "git-ns/namespace/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/namespace/list/0.3"
+digest = "sha256:aee07bb4f9b5e6112ec8cc29ffc5b9897cf2029b18c50df0b965d3c75493e0a2"
 
 [[task]]
 slug = "git-ns/namespace/reseat"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/namespace/reseat/0.4"
-digest = "sha256:75546a27d8edd2fd7329addaf4ae73b906ba1f5d40eafe4f5615bb3ee8a2a11e"
+digest = "sha256:051f822ae6059663fe913c719d697e157e022a004c2b203fdf0d9aa45920e386"
+
+[[task]]
+slug = "git-ns/namespace/reseat"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/namespace/reseat/0.5"
+digest = "sha256:ffe10906ea47ac073b602eedf726fdb13c5f38e456a53d09c40f62a79135b747"
 
 [[task]]
 slug = "git-ns/namespace/unbind"
@@ -948,79 +1080,157 @@ digest = "sha256:4cd5c934a0cf79fd4d6099e1258803b03fa0bbf98d30004177537785dbf4cb9
 slug = "git-ns/projection/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/projection/show/0.3"
-digest = "sha256:e721487a0296dee8dd2e237a9bf1ef09a0cc62b6444e1dc988d3843caab37b14"
+digest = "sha256:457ca9af24dd401ea84836f63e9c3c2148235e3781724c7e7141d6a0970db294"
+
+[[task]]
+slug = "git-ns/projection/show"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/projection/show/0.4"
+digest = "sha256:3fffbdb986e18d07ccd74106ff2639e19bcb5b01d518219d5ef34fe0b8326bda"
 
 [[task]]
 slug = "git-ns/repo/adopt"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/repo/adopt/0.3"
-digest = "sha256:18650e7871af2c2e7a0acf30aac220f576de3fe5e040db383f6cf76bdf36327e"
+digest = "sha256:944a95fc6f42b45823d8fe94ac4b40c59254dea4bbee9b19f1393473cd12d110"
+
+[[task]]
+slug = "git-ns/repo/adopt"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/repo/adopt/0.4"
+digest = "sha256:a5dd7f6827de30984ead9dbb829be3c4459e8ee2b68c1babe5ffff58924e87f6"
 
 [[task]]
 slug = "git-ns/repo/archive"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/repo/archive/0.3"
-digest = "sha256:3eccc7dc807278782ac10fdd7bfd64ca5d3a3761bb18acb6d294e08cb879b350"
+digest = "sha256:aef2b3f9a95f06f2da69f42b6daf4e86176028e1f3d993d6a2b4f939d2edfad0"
+
+[[task]]
+slug = "git-ns/repo/archive"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/repo/archive/0.4"
+digest = "sha256:e1a42b2f2190dbefdc5174b85bc768a5d957a8ce212b535c97b13b85298f535d"
 
 [[task]]
 slug = "git-ns/repo/create"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/repo/create/0.4"
-digest = "sha256:85a481d4a59f330defbb71229367e2fde9c890d5d81d36f6f51f7c373973c912"
+digest = "sha256:9dd92baa3e2408c4d96ae3b48148cedffd9dcd62e0e25f10be24e0736bf47e31"
+
+[[task]]
+slug = "git-ns/repo/create"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/repo/create/0.5"
+digest = "sha256:a7674fb15d4991a6f51b33399686f81dd3c2c4a451e4cffafc46f94480120888"
 
 [[task]]
 slug = "git-ns/repo/list"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/repo/list/0.2"
-digest = "sha256:fa30f704e566a75af4a890b6c39a3bdacc94609f9a8603b1c77414ef86e98425"
+digest = "sha256:ed831fe6024154b550c224899c29693f2f67ac64d01e1d90f32507f445cf7412"
+
+[[task]]
+slug = "git-ns/repo/list"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/repo/list/0.3"
+digest = "sha256:3b6a6c1ec3fb2bfa86e6f9935df2e903aa1da5409ca8150eb4878b03f407685a"
 
 [[task]]
 slug = "git-ns/repo/transfer"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/repo/transfer/0.3"
-digest = "sha256:cc0c9e8f91501829113f1e830df9bfad1cf26420be48f3f439af1d3630975a75"
+digest = "sha256:edabb4bd25559ee47a06b323017a97cae7b324aece898e932991d1e4971fb387"
+
+[[task]]
+slug = "git-ns/repo/transfer"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/repo/transfer/0.4"
+digest = "sha256:6f5d874b57dc2c2ae81ebfa056ec86fe6df65f16a80df115bd29cd1d951a0cd5"
 
 [[task]]
 slug = "git-ns/right/break-glass"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/right/break-glass/0.2"
-digest = "sha256:f140232c20d4dcbbccda999972672a1e7b790b210a7fed7b027e07952f302cda"
+digest = "sha256:e165d3dc53c9e4bafe5e6d868ea9f1cf1352545c0e9e0ab194e66d18a36c03c7"
+
+[[task]]
+slug = "git-ns/right/break-glass"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/right/break-glass/0.3"
+digest = "sha256:f27c3183bf46463c36f04d4eecf1360d2fa1e9586a27c95460de6119970e5f6e"
 
 [[task]]
 slug = "git-ns/right/break-glass-notice"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/right/break-glass-notice/0.2"
-digest = "sha256:38a4d18cb1663f200fc5404748779300aa8196183479a3048d66f7472272a6a5"
+digest = "sha256:fd9dbd542fb72b19c75236ce7558d0840cec928cbb69585232cd6755f1021e7b"
+
+[[task]]
+slug = "git-ns/right/break-glass-notice"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/right/break-glass-notice/0.3"
+digest = "sha256:ef78e7923337a21cd35fc0d05ae3c2abb20f34629a742e0a03d5d7fa2749dae4"
 
 [[task]]
 slug = "git-ns/right/grant"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/right/grant/0.4"
-digest = "sha256:a519c61646f2d6db2ab602ff43004a29e43eb7ab8c6ec70be510eb5b997178c4"
+digest = "sha256:07ba5d9ba1cdb6f9c532b40c6367a9933326a4e6fa7b15759c66681ffc2a04ee"
+
+[[task]]
+slug = "git-ns/right/grant"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/right/grant/0.5"
+digest = "sha256:9999410516255aaa4b0dfe89481c71c2329d72866e033784bd64a9d2e6d877af"
 
 [[task]]
 slug = "git-ns/right/issued-by-departed"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.3"
-digest = "sha256:ad83deef35ee85a95ba72edb848760b131df7ad4b662ae5cd63d787fbcbd09ef"
+digest = "sha256:ef9ad60f236c81a85132c3d4a51c035886dfe35b3ac7755121d1b661e78ccc03"
+
+[[task]]
+slug = "git-ns/right/issued-by-departed"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/right/issued-by-departed/0.4"
+digest = "sha256:f846e3ed4948cce3af8afb7c7f25065e09f5935b2b277d3424af0c8155f843c2"
 
 [[task]]
 slug = "git-ns/right/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/git-ns/right/list/0.3"
-digest = "sha256:01fe9e4376b97069e34045cadd2e98dd45dbb631d19cb776287590df2f95ae3d"
+digest = "sha256:ed3572ed10002a8d8f5027db48ebaee5edd77cea3841e7e59a4dab1e10875776"
+
+[[task]]
+slug = "git-ns/right/list"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/git-ns/right/list/0.4"
+digest = "sha256:231cd9433842490eeb621a03991abbd78281214062d7841ade351e20f8da7ad7"
 
 [[task]]
 slug = "git-ns/right/ratify"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/git-ns/right/ratify/0.2"
-digest = "sha256:f2f9f09c4e03f147415a9f955a0e954b6d5fa8ab343dd1c6df74f9237ca20180"
+digest = "sha256:d12fb58c295224bf06225148e7033237902bb85d4b794542f5cdf4e5ad2061af"
+
+[[task]]
+slug = "git-ns/right/ratify"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/git-ns/right/ratify/0.3"
+digest = "sha256:bf0620a980fbef5285b33121d07b15f1b0e3d696b399f86c6e3702aadd0ed29f"
 
 [[task]]
 slug = "git-ns/right/revoke"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/git-ns/right/revoke/0.4"
-digest = "sha256:27d61d2ad8565f75a384829cd3cc19ce71ad18ba29a2ad5042c2637e31e6f670"
+digest = "sha256:41edfe454b53bb67d314ba63541732676e1b879a4bfee2a7789d68d259905422"
+
+[[task]]
+slug = "git-ns/right/revoke"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/git-ns/right/revoke/0.5"
+digest = "sha256:b6a1b815ce18af1228627eaedc11479002d7fe7646a0c0a4dd86898124b103d4"
 
 [[task]]
 slug = "git-ns/roles/reproject"
@@ -1032,7 +1242,13 @@ digest = "sha256:1af0b2bb5c78c36f6c0567c2e6867236098a625793154b61a0701ffe3e7587b
 slug = "git-ns/view"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/git-ns/view/0.6"
-digest = "sha256:eb4ef32787f0ed5a0840341903c237e24b2662d036bd29498b993d8865cc474d"
+digest = "sha256:5e4911c77408fb5fe85a941b82ab36871cd0a8c4e2919388196fd3c127fcbf1c"
+
+[[task]]
+slug = "git-ns/view"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/git-ns/view/0.7"
+digest = "sha256:3de1c7c7c4e66989b337ad1e6247f3cd6119c8044ba9c22c7be0514c191ce21d"
 
 [[task]]
 slug = "git-trust/grant"

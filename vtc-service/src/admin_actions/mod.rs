@@ -2896,7 +2896,7 @@ async fn verify_evidence(
                 statement,
                 &crate::acl::approver::ExpectedStatement {
                     purpose:
-                        vti_specs::auth::step_up::approver::attest::v0_1::PayloadPurpose::Decision,
+                        vti_specs::auth::step_up::approver::attest::v0_2::PayloadPurpose::Decision,
                     subject: approver,
                     challenge,
                     bound_to: wire_digest,

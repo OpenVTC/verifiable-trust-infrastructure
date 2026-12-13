@@ -80,8 +80,21 @@ pub const TASK_AUTH_CHALLENGE_0_1: &str = "https://trusttasks.org/spec/auth/chal
 /// `principal` is not the document's own signer: this VTA recognizes no
 /// delegation-evidence kind yet. Supersedes 0.1 and 0.2, which this VTA no
 /// longer serves. Pre-session; see [`TASK_AUTH_CHALLENGE_0_1`].
+///
+/// Superseded by [`TASK_AUTH_AUTHENTICATE_0_4`] and still served: a
+/// self-authenticating document is the same at both.
+#[allow(deprecated)] // 0.3 is superseded by 0.4 and still served beside it.
 pub const TASK_AUTH_AUTHENTICATE_0_3: &str =
     <vti_specs::auth::authenticate::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/auth/authenticate/0.4` — 0.3 with a `principal` and a `sessionKey` of
+/// up to 4,096 characters each (trust-tasks-tf #1552), so a post-quantum
+/// `did:key` (an ML-DSA-87 one is up to 3,552) fits, and with `scope` bounded
+/// (at most 64 tags of at most 256 characters) — which is why 0.4 does not
+/// extend 0.3. Refused and honoured as 0.3 is. Pre-session; see
+/// [`TASK_AUTH_CHALLENGE_0_1`].
+pub const TASK_AUTH_AUTHENTICATE_0_4: &str =
+    <vti_specs::auth::authenticate::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/auth/refresh/0.2` — exchange a refresh token for a fresh access
 /// token. Scope-monotonic. Supersedes 0.1, which this VTA no longer serves.
@@ -95,8 +108,17 @@ pub const TASK_AUTH_REFRESH_0_2: &str =
 /// manage in the ACL (VTI-SES-043 / VTI-ACL-050). Supersedes 0.1, which had no
 /// way to name another subject; 0.1 is no longer served — every 0.1 payload is
 /// a valid 0.2 payload, so a client moves by changing the URI.
+///
+/// Superseded by [`TASK_AUTH_REVOKE_SESSION_0_3`] and still served.
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served beside it.
 pub const TASK_AUTH_REVOKE_SESSION_0_2: &str =
     <vti_specs::auth::revoke_session::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/auth/revoke-session/0.3` — 0.2 with a `subject` of up to 4,096
+/// characters (trust-tasks-tf #1552), so the sessions of a subject whose DID
+/// is a post-quantum `did:key` can be revoked. Extends 0.2.
+pub const TASK_AUTH_REVOKE_SESSION_0_3: &str =
+    <vti_specs::auth::revoke_session::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/auth/whoami/0.1` — introspect the caller's current session: the
 /// live `acr`/`amr` (reflecting any step-up since the token was minted) plus
@@ -3629,14 +3651,28 @@ pub const TASK_HCP_GRANTS_REQUEST_0_3: &str =
 /// `hcp/management-client/get/0.1` — an administrator reads which Management
 /// Client grant requests are put to, where that choice comes from, when it was
 /// last seen on each transport, and whether a request could reach it now.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str =
     <vti_specs::hcp::management_client::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/get/0.2` — 0.1 with every DID it answers bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_2: &str =
+    <vti_specs::hcp::management_client::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/management-client/set/0.1` — an administrator unrestricted in scope
 /// names the Management Client grant requests are put to; replacing a
 /// different one needs that Management Client's own act.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str =
     <vti_specs::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/set/0.2` — 0.1 with `did` and every DID it answers bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_2: &str =
+    <vti_specs::hcp::management_client::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/elect/0.1` — the person's Management Client sends their
 /// election of persistence for a request they approved (HCP 6.1.4).
@@ -3665,8 +3701,15 @@ pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
 /// requested, held, resumed, cancelled, applied or lapsed (trust-tasks-tf
 /// #1512). **Sent** by the VTA, never served by it; the key's acknowledgement
 /// (`#response`) is what the VTA receives.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
     <vti_specs::hcp::management_client::removal_notice::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/removal-notice/0.2` — 0.1 with every DID it names bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str =
+    <vti_specs::hcp::management_client::removal_notice::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
 /// provider to fetch a site's signed `hcp/grants/request` from the site, after
@@ -3674,8 +3717,15 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
 /// fetches it (leg B, the same Type URI, sent by the VTA), holds it for the
 /// person's consent as a request whose issuer is the site, and answers with
 /// its `threadId`.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_1: &str =
     <vti_specs::hcp::grants::fetch_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/fetch-request/0.2` — 0.1 with `sitePeerDid` bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_2: &str =
+    <vti_specs::hcp::grants::fetch_request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/issued/0.1` — the provider pushes a grant the person approved,
 /// with its access token, to the Context Client whose request it was, at its
@@ -3908,13 +3958,17 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_2,
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
     TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
@@ -3985,8 +4039,10 @@ pub const ALL_URIS: &[&str] = &[
     // Auth slice
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
+    TASK_AUTH_AUTHENTICATE_0_4,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_REVOKE_SESSION_0_2,
+    TASK_AUTH_REVOKE_SESSION_0_3,
     TASK_AUTH_WHOAMI_0_1,
     TASK_AUTH_SESSIONS_LIST_0_1,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
@@ -4530,13 +4586,17 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_2,
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
     TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
@@ -4608,6 +4668,7 @@ pub const ALL_URIS: &[&str] = &[
 pub const REST_ROUTED_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
+    TASK_AUTH_AUTHENTICATE_0_4,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,
@@ -4646,7 +4707,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 52);
+        assert_eq!(HCP_URIS.len(), 56);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

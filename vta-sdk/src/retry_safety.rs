@@ -101,6 +101,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Consumes the challenge, mints a session. A repeat fails deterministically
     // (challenge spent) or leaves a spare expiring session.
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_3, RetrySafe),
+    (trust_tasks::TASK_AUTH_AUTHENTICATE_0_4, RetrySafe),
     // Refresh-token *rotation*: the old token is consumed as the new one is
     // issued, so a lost reply leaves the caller holding a spent token and no
     // replacement — locked out until re-auth. The one auth task that genuinely
@@ -109,6 +110,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Converges: a repeat finds the sessions already gone and answers
     // `revokedCount: 0`, which the spec makes a success.
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2, RetrySafe),
+    (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3, RetrySafe),
     (trust_tasks::TASK_AUTH_WHOAMI_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2, RetrySafe),
@@ -1400,12 +1402,18 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // same-value set and changes nothing, a replacement repeated is one too
     // (its "Repeated requests"). The read changes nothing.
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2, RetrySafe),
     (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_1, ReadOnly),
+    (trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2, ReadOnly),
     // The VTA's removal notice to a Management Client key: a fresh document
     // per attempt under one `noticeId`, which the key de-duplicates on, and a
     // report that changes nothing.
     (
         trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+        RetrySafe,
+    ),
+    (
+        trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
         RetrySafe,
     ),
     // An election is made once per request: a second, fresh document is
@@ -1423,6 +1431,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // original response, and a fresh one for the same offer gets `notFetched`
     // because the site hands its request over once; nothing is held twice.
     (trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_1, RetrySafe),
+    (trust_tasks::TASK_HCP_GRANTS_FETCH_REQUEST_0_2, RetrySafe),
     // Sent by the provider; each attempt is a fresh document under the same
     // grant, and the client keeps the newest token.
     (trust_tasks::TASK_HCP_GRANTS_ISSUED_0_1, RetrySafe),

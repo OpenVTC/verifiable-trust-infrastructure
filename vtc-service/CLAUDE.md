@@ -952,7 +952,7 @@ When adding a flow, add it here and a line to the root index.
   on backup import (`git_ns::migrate`); unmappable ones are kept inert under
   `rights-unmapped:*` with an acknowledge item. The former admin REST routes (`/v1/git-ns/*`) are gone;
   the administrator's view, namespace and repository
-  listings and break-glass list are signed reads (`git-ns/view/0.6`,
+  listings and break-glass list are signed reads (`git-ns/view/0.7`,
   `git-ns/namespace/list`, `git-ns/repo/list` in `git_ns::admin_reads`),
   answered to a namespace's administrators only, never to a bearer session.
 - **Invariants to preserve**: the fixed rules of `git-ns/right/grant` live in
@@ -961,8 +961,8 @@ When adding a flow, add it here and a line to the root index.
   new repository at the old name inherits nothing); the projection withdraws
   before it publishes, and publishes the implied `git.commit.sign` of every
   `own`, `maintain` and `ns.admin`; a grant's `reason` is never published or
-  audited. Grant and revoke are served at 0.3 only (no 0.1/0.2), repo/create
-  at 0.3: an implied `repo.create` (from `ns.admin`) carries no creator
+  audited. Grant and revoke are served at 0.5 and 0.4 only (no 0.1 – 0.3), repo/create
+  at 0.5 and 0.4: an implied `repo.create` (from `ns.admin`) carries no creator
   ownership. Elevated rights go only to, and only from, ACL-backed members.
   **Separation of duties** (grant 0.3 rule 7): no elevated self-grant
   through any task; the only way is `git-ns/right/break-glass` (`git_ns::break_glass`),
@@ -991,8 +991,15 @@ When adding a flow, add it here and a line to the root index.
   A namespace admin gets no forge role: role projection (`bridge::highest_repo_rights`) counts only rights held in the person's own
   name, sends an admin with none as `git.ns.admin` (no role), one entry per
   account, and never a namespace-level `projectRoles` job. Jobs are
-  `git-ns/bridge/job` 0.7 only, sent only to a bridge that lists 0.7 in
-  `trust-task-discovery` 0.3 (`bridge::send_versioned`); never downgrade.
+  `git-ns/bridge/job` 0.8, or 0.7 to a bridge that lists 0.7 and not 0.8 in
+  `trust-task-discovery` 0.3 (`bridge::send_versioned`); a job 0.7 cannot
+  carry (a DID over 2,048 characters) goes only as 0.8 (`fits_job_version`);
+  never older than 0.7.
+  **Superseded versions** (trust-tasks-tf #1544, `git-ns/_shared/0.7`: DIDs
+  admit 4,096 characters): the operations take and answer the current version
+  only; `tasks::superseded` answers the version before by reading its request
+  as the current one and its answer back, refusing an answer the older schema
+  cannot carry as `unsupportedVersion` — never an out-of-schema answer.
   The bridge's `event` (0.6) and `result` (0.2) are served at their current
   version only.
 - **Code**: `vtc-service/src/git_ns/` (`rules`, `ops`, `tasks`, `projection`,

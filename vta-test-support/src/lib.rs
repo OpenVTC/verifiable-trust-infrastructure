@@ -77,6 +77,9 @@ pub struct StubWebvhHost {
 /// served from the seeded cache, not the network.
 /// The invite token the stub host admits a self-registering VTA with.
 pub const STUB_INVITE_TOKEN: &str = "stub-invite-token";
+/// An invite the stub host admits only at `account/register/0.1`: at 0.2 it
+/// answers `unsupportedType`, as a host that predates 0.2 does.
+pub const STUB_INVITE_TOKEN_PRE_0_2: &str = "stub-invite-token-pre-0-2";
 /// The claim code that goes with [`STUB_INVITE_TOKEN`].
 pub const STUB_INVITE_CLAIM_CODE: &str = "stub-claim-code";
 /// The path prefix the stub host's `server/info` opens to self-registration.
@@ -364,6 +367,23 @@ async fn stub_host_answer(
         })
     };
 
+    // A reply signed with the stub host's key, as the host signs its answers.
+    let signed = |doc: Value| -> Value {
+        let mut reply: trust_tasks_rs::TrustTask<Value> =
+            serde_json::from_value(doc).expect("the stub's reply is a Trust Task");
+        sign_with_vm(
+            if forge {
+                STUB_WEBVH_SERVER_SEED.wrapping_add(1)
+            } else {
+                STUB_WEBVH_SERVER_SEED
+            },
+            &format!("{STUB_WEBVH_SERVER_DID}#key-0"),
+            "authentication",
+            &mut reply,
+        );
+        serde_json::to_value(&reply).expect("the stub's reply serialises")
+    };
+
     let task = type_uri.strip_prefix(DM).unwrap_or_default().to_string();
 
     // The control plane refuses an unsigned request, and an operational one
@@ -424,11 +444,22 @@ async fn stub_host_answer(
                 }],
             }),
         ),
-        "account/register/0.1" => {
-            if payload["admission"]["invite"]["token"] != STUB_INVITE_TOKEN
+        "account/register/0.2"
+            if payload["admission"]["invite"]["token"] == STUB_INVITE_TOKEN_PRE_0_2 =>
+        {
+            // Signed, as the host signs every answer: an unsigned refusal is
+            // not believed, so it would never read as "not served".
+            return signed(error(
+                "unsupportedType",
+                "this host serves account/register/0.1",
+            ));
+        }
+        "account/register/0.1" | "account/register/0.2" => {
+            let token = &payload["admission"]["invite"]["token"];
+            if (token != STUB_INVITE_TOKEN && token != STUB_INVITE_TOKEN_PRE_0_2)
                 || payload["admission"]["invite"]["claimCode"] != STUB_INVITE_CLAIM_CODE
             {
-                return json!({
+                return signed(json!({
                     "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
                     "threadId": request_id,
                     "type": "https://trusttasks.org/spec/trust-task-error/0.5",
@@ -442,10 +473,16 @@ async fn stub_host_answer(
                         "retryable": false,
                         "details": { "reason": "unknownInvite" },
                     },
-                });
+                }));
             }
+            #[allow(deprecated)] // 0.1 is superseded by 0.2; the stub serves both
+            let conforms_0_1 = conforms::<dm::account::register::v0_1::Payload>(&payload);
             (
-                conforms::<dm::account::register::v0_1::Payload>(&payload),
+                if task == "account/register/0.2" {
+                    conforms::<dm::account::register::v0_2::Payload>(&payload)
+                } else {
+                    conforms_0_1
+                },
                 json!({
                     "account": account("active"),
                     "record": record(payload["path"].as_str().unwrap_or("stub-mnemonic")),
@@ -594,19 +631,7 @@ async fn stub_host_answer(
     {
         map.remove("recipient");
     }
-    let mut reply: trust_tasks_rs::TrustTask<Value> =
-        serde_json::from_value(reply_doc).expect("the stub's reply is a Trust Task");
-    sign_with_vm(
-        if forge {
-            STUB_WEBVH_SERVER_SEED.wrapping_add(1)
-        } else {
-            STUB_WEBVH_SERVER_SEED
-        },
-        &format!("{STUB_WEBVH_SERVER_DID}#key-0"),
-        "authentication",
-        &mut reply,
-    );
-    serde_json::to_value(&reply).expect("the stub's reply serialises")
+    signed(reply_doc)
 }
 
 impl Drop for StubWebvhHost {

@@ -148,7 +148,7 @@ VTI-VTA-051 restore record, administrators only. `GET /health/details` is gone.
 | POST | /auth/credentials | Manage | Generate did:key credential |
 
 Sessions are Trust Tasks, not routes: `auth/sessions/list/0.1` lists the
-caller's own sessions, and `auth/revoke-session/0.2` ends one named session,
+caller's own sessions, and `auth/revoke-session/0.3` (or `0.2`) ends one named session,
 every session of the caller (`all: true`), or every session of a `subject` the
 caller may manage — the check that governs removing that subject's ACL entry
 (VTI-SES-043, VTI-ACL-050), so a scoped admin never reaches a super-admin's.

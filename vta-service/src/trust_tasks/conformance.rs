@@ -933,6 +933,18 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_AUTH_REVOKE_SESSION_0_3,
+            checked!(
+                specs::auth::revoke_session::v0_3::Payload,
+                specs::auth::revoke_session::v0_3::Response,
+                json!({
+                    "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
             uris::TASK_AUTH_WHOAMI_0_1,
             checked!(
                 specs::auth::whoami::v0_1::Payload,
@@ -8440,8 +8452,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
 /// responses are the provider's own (`vta_hcp::stub::fixtures`, what the
 /// handlers answer with until A3–A6), the grant response a raw grant with the
 /// token the handler copies out.
+/// An ML-DSA-87 `did:key` (3,552 characters): past the 2,048 every `hcp/*`
+/// 0.1 DID allows, within 0.2's 4,096 (trust-tasks-tf #1543).
 #[cfg(feature = "hcp")]
-#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1 and import/0.1: superseded, still served
+fn hcp_pq_did() -> String {
+    use vta_signing::Signer as _;
+    vta_signing::SigningSecret::ml_dsa_from_seed(vta_signing::Algorithm::MlDsa87, &[0x43; 32])
+        .expect("ML-DSA-87 key")
+        .public_key()
+        .to_did_key()
+}
+
+#[cfg(feature = "hcp")]
+#[allow(deprecated)] // entries/{get,revise,withdraw}/0.1 and 0.2, create/0.1, import/0.1, management-client/{get,set}/0.1 and grants/fetch-request/0.1: superseded, still served
 fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
     use specs::hcp;
     use vta_hcp::stub::fixtures;
@@ -8680,6 +8703,85 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({ "requestThreadId": "urn:uuid:4b8e2d6a-1c3f-4e7a-9d5b-2a0f6c8e1d47" }),
                 parses::<hcp::grants::fetch_request::v0_1::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
+            (
+                json!({
+                    "sitePeerDid": hcp_pq_did(),
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                }),
+                parses::<hcp::grants::fetch_request::v0_2::Payload>,
+                validates::<hcp::grants::fetch_request::v0_2::Payload>,
+            ),
+            (
+                json!({ "requestThreadId": "urn:uuid:4b8e2d6a-1c3f-4e7a-9d5b-2a0f6c8e1d47" }),
+                parses::<hcp::grants::fetch_request::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+            (
+                json!({}),
+                parses::<hcp::management_client::get::v0_2::Payload>,
+                validates::<hcp::management_client::get::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_pq_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "maxKeys": 8,
+                    "removalDelaySeconds": 86400,
+                    "maxPendingRemovals": 8,
+                    "pendingRemovals": [],
+                    "formerKeys": [],
+                    "source": "store",
+                    "hcpServed": true,
+                    "reachable": [],
+                    "readiness": { "ready": true, "reason": "notSeen" },
+                }),
+                parses::<hcp::management_client::get::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+            (
+                json!({ "action": "add", "did": hcp_pq_did() }),
+                parses::<hcp::management_client::set::v0_2::Payload>,
+                validates::<hcp::management_client::set::v0_2::Payload>,
+            ),
+            (
+                json!({
+                    "managementClient": "did:example:keyring",
+                    "keys": [
+                        {
+                            "did": "did:example:keyring",
+                            "addedAt": "2026-07-01T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                        {
+                            "did": hcp_pq_did(),
+                            "addedAt": "2026-07-02T09:00:00Z",
+                            "addedBy": "did:example:keyring",
+                        },
+                    ],
+                    "source": "store",
+                    "changed": true,
+                    "pendingRemovals": [],
+                }),
+                parses::<hcp::management_client::set::v0_2::Response>,
             ),
         ),
         (

@@ -48,7 +48,12 @@ use tracing::warn;
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
-use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
+use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
+// attest/0.1 is superseded by 0.2 (a 4,096-character `audience` and
+// `subject`, trust-tasks-tf #1552) and still accepted: a statement is read at
+// the version it names, under that version's own bounds.
+#[allow(deprecated)]
+use vti_specs::auth::step_up::approver::attest::v0_1 as attest_v1;
 
 use crate::server::AppState;
 
@@ -56,8 +61,31 @@ use crate::server::AppState;
 /// console keys).
 pub const MAX_PER_SUBJECT: usize = 5;
 
-/// `auth/step-up/approver/attest/0.1`.
+/// `auth/step-up/approver/attest/0.2`.
 pub const ATTEST_TYPE: &str = <attest::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/step-up/approver/attest/0.1`, still accepted beside 0.2.
+#[allow(deprecated)] // 0.1 is superseded by 0.2 and still accepted.
+pub const ATTEST_V0_1_TYPE: &str = <attest_v1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// A statement's payload read at the version its document names, each against
+/// its own schema, as the 0.2 type: 0.2 extends 0.1 and only widens it, so a
+/// 0.1 payload is a 0.2 one.
+fn attest_payload(type_uri: &str, payload: &Value) -> Result<attest::Payload, &'static str> {
+    use trust_tasks_rs::validate::ValidatedPayload as _;
+    if type_uri == ATTEST_TYPE {
+        attest::Payload::validate_value(payload).map_err(|_| "payload schema")?;
+        return serde_json::from_value(payload.clone()).map_err(|_| "payload shape");
+    }
+    #[allow(deprecated)] // 0.1 is read under its own bounds, then as 0.2.
+    {
+        attest_v1::Payload::validate_value(payload).map_err(|_| "payload schema")?;
+        let v1: attest_v1::Payload =
+            serde_json::from_value(payload.clone()).map_err(|_| "payload shape")?;
+        let as_v2 = serde_json::to_value(&v1).map_err(|_| "payload shape")?;
+        serde_json::from_value(as_v2).map_err(|_| "payload shape")
+    }
+}
 
 /// Every write of the approver records — a binding, a revocation, an invite's
 /// claim-code count, the spending of a statement id — is serialised here, so
@@ -530,7 +558,6 @@ pub async fn verify_statement(
     statement: &Value,
     expected: &ExpectedStatement<'_>,
 ) -> Result<VerifiedApproverStatement, StatementError> {
-    use trust_tasks_rs::validate::ValidatedPayload as _;
     let invalid = |why: &'static str| {
         warn!(subject = %expected.subject, why, "step-up approver statement refused");
         StatementError::Invalid(why)
@@ -541,8 +568,9 @@ pub async fn verify_statement(
     }
     let doc: TrustTask<Value> =
         serde_json::from_value(statement.clone()).map_err(|_| invalid("not a Trust Task"))?;
-    if doc.type_uri.to_string() != ATTEST_TYPE {
-        return Err(invalid("not an attest/0.1 document"));
+    let type_uri = doc.type_uri.to_string();
+    if type_uri != ATTEST_TYPE && type_uri != ATTEST_V0_1_TYPE {
+        return Err(invalid("not an attest/0.1 or 0.2 document"));
     }
     let Some(issuer) = doc.issuer.clone() else {
         return Err(invalid("no issuer"));
@@ -586,9 +614,7 @@ pub async fn verify_statement(
     if doc.validate_basic(now, &vtc_did).is_err() || doc.recipient.as_deref() != Some(&vtc_did) {
         return Err(invalid("recipient is not this VTC"));
     }
-    attest::Payload::validate_value(&doc.payload).map_err(|_| invalid("payload schema"))?;
-    let payload: attest::Payload =
-        serde_json::from_value(doc.payload.clone()).map_err(|_| invalid("payload shape"))?;
+    let payload = attest_payload(&type_uri, &doc.payload).map_err(invalid)?;
     if payload.audience.as_str() != vtc_did {
         return Err(invalid("audience is not this VTC"));
     }
