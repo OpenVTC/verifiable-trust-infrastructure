@@ -50,20 +50,25 @@
 //!   identity in flight or outstanding, this retirement's own plan being
 //!   applied or its publish not yet confirmed (the reconciler finishes it), a
 //!   plan the head moved past, the rotation ended meanwhile. Logged at debug,
-//!   never audited or alerted (#3275 review, S3).
+//!   never audited or alerted (#3275 review, S3); a run of deferrals longer
+//!   than [`DEFERRED_WARN_SECS`] is warned of, and again as often while it
+//!   lasts (#3275 re-review, L-a).
 //! - **Withheld**: the authority it acts on does not reach the retirement and
 //!   will not until someone changes it — no initiator recorded (a row an
 //!   earlier build wrote), the initiator's entry gone, expired or not
 //!   reaching the cell (a delegated rotation), a policy rule asking for a
-//!   step-up or consent — or the identity is no longer held here. Logged at
-//!   warn and audited (`denied`) once per process for each distinct state;
-//!   never `security_alert`, which would fire for ever on a row nothing can
-//!   fix (#3275 review, L3).
+//!   step-up or consent — or the identity is no longer held here. Audited
+//!   (`denied`) once per process for each distinct state, and warned of then
+//!   and daily while it stands (#3275 re-review, L-a); never
+//!   `security_alert`, which would fire for ever on a row nothing can fix
+//!   (#3275 review, L3).
 //! - **Refused**: anything else, a policy `deny` included. Alerted
 //!   (`security_alert`) and audited (`denied`) when the state is first met or
 //!   changes, then again at most every [`REALERT_SECS`] while it stands. The
-//!   quiet window is keyed on the whole state (code and reason), so an
-//!   earlier, different outcome never silences a refusal's row.
+//!   quiet window is keyed on the whole state — kind, a stable class and the
+//!   code, never the reason's words, which may carry an error's text that
+//!   changes every pass (#3275 re-review, L-c) — so an earlier, different
+//!   outcome never silences a refusal's row.
 //!
 //! Either way the predecessor stays published and `retired` in the gate —
 //! used for nothing, so no key is used past its phase. Someone holding the
@@ -175,8 +180,8 @@ pub enum AutoRetired {
     /// Withheld, fail closed, for a standing condition nothing in the VTA
     /// changes: the authority it acts on does not reach the retirement, or
     /// the identity is gone. `code` is the refusal's (`permissionDenied`,
-    /// `vta/dids:notFound`), `reason` the words. Logged and audited once per
-    /// process for each distinct state, never alerted.
+    /// `vta/dids:notFound`), `reason` the words. Audited once per process for
+    /// each distinct state and warned of daily, never alerted.
     Withheld { code: String, reason: String },
     /// Refused, fail closed: the predecessor stays published and used for
     /// nothing. `code` is the refusal's (`permissionDenied`, a family code,
@@ -209,9 +214,9 @@ pub async fn auto_retire_due(
     }
     let mut out = Vec::with_capacity(due.len());
     for s in due {
-        let outcome = auto_retire_one(state, deps, stores, &s).await;
-        report(deps, &s, &outcome).await;
-        out.push((s.key_id.clone(), outcome));
+        let judged = auto_retire_one(state, deps, stores, &s).await;
+        report(deps, &s, &judged.outcome, judged.class).await;
+        out.push((s.key_id.clone(), judged.outcome));
     }
     Ok(out)
 }
@@ -229,17 +234,107 @@ pub fn request_for(s: &KeySchedule) -> Value {
     })
 }
 
-fn refused(code: &str, reason: impl Into<String>) -> AutoRetired {
-    AutoRetired::Refused {
-        code: code.to_string(),
-        reason: reason.into(),
+/// An outcome and the stable class it is reported under: what a repeat of
+/// it is recognised by, never the reason's words, which may carry a value
+/// that changes every pass (an error's text; #3275 re-review, L-c).
+struct Judged {
+    outcome: AutoRetired,
+    class: ReportClass,
+}
+
+/// The stable class an outcome is reported under (#3275 re-review, L-c),
+/// never its words. An operation's error is classed by its variant, so a
+/// transient store error never silences a later conflict refusal or a fault
+/// (#3278 review, S1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportClass {
+    /// Retired.
+    Applied,
+    /// Waits for the next pass.
+    Deferred,
+    /// The schedule records no initiator.
+    NoInitiator,
+    /// The initiator holds no ACL entry.
+    NoAclEntry,
+    /// The identity is no longer held.
+    IdentityGone,
+    /// The initiator's authority no longer reaches the identity or role.
+    OutOfReach,
+    /// The policy asks for an approval a scheduled retirement cannot give.
+    PolicyApproval,
+    /// The policy denies it.
+    PolicyDenied,
+    /// The policy could not be evaluated (fail closed).
+    PolicyUnavailable,
+    /// A family code of `vta/dids/keys/retire`.
+    Family,
+    /// The VTA's own identity.
+    OwnIdentity,
+    /// A conflict refusal (`AppError::Conflict`): a foreign record, a shared
+    /// secret, another change.
+    Conflict,
+    /// A fault of this VTA's own (`AppError::Internal` and the like): a
+    /// due-row mismatch, a preview that named no plan.
+    Fault,
+    /// The store, or anything else an operation failed with.
+    Store,
+}
+
+impl ReportClass {
+    /// The class of an operation's error, by its variant.
+    pub(crate) fn of(e: &AppError) -> Self {
+        match e {
+            AppError::Conflict(_) => Self::Conflict,
+            AppError::Internal(_) => Self::Fault,
+            _ => Self::Store,
+        }
+    }
+
+    /// Its name in the dedup key.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Deferred => "deferred",
+            Self::NoInitiator => "noInitiator",
+            Self::NoAclEntry => "noAclEntry",
+            Self::IdentityGone => "identityGone",
+            Self::OutOfReach => "outOfReach",
+            Self::PolicyApproval => "policyApproval",
+            Self::PolicyDenied => "policyDenied",
+            Self::PolicyUnavailable => "policyUnavailable",
+            Self::Family => "family",
+            Self::OwnIdentity => "ownIdentity",
+            Self::Conflict => "conflict",
+            Self::Fault => "fault",
+            Self::Store => "store",
+        }
     }
 }
 
-fn withheld(code: &str, reason: impl Into<String>) -> AutoRetired {
-    AutoRetired::Withheld {
-        code: code.to_string(),
-        reason: reason.into(),
+fn refused(class: ReportClass, code: &str, reason: impl Into<String>) -> Judged {
+    Judged {
+        outcome: AutoRetired::Refused {
+            code: code.to_string(),
+            reason: reason.into(),
+        },
+        class,
+    }
+}
+
+fn withheld(class: ReportClass, code: &str, reason: impl Into<String>) -> Judged {
+    Judged {
+        outcome: AutoRetired::Withheld {
+            code: code.to_string(),
+            reason: reason.into(),
+        },
+        class,
+    }
+}
+
+fn deferred(why: impl Into<String>) -> Judged {
+    Judged {
+        outcome: AutoRetired::Deferred(why.into()),
+        class: ReportClass::Deferred,
     }
 }
 
@@ -260,15 +355,17 @@ async fn initiator_claims(deps: &AppendDeps<'_>, initiator: &str) -> Option<Auth
 
 /// The operator's policy rules for the request `raw`, made on `auth`'s
 /// authority: `None` when they allow it (#3275 review, M1).
-async fn policy(state: &AppState, auth: &AuthClaims, raw: &Value) -> Option<AutoRetired> {
+async fn policy(state: &AppState, auth: &AuthClaims, raw: &Value) -> Option<Judged> {
     let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2;
     match decide_scheduled(state, auth, type_uri, raw).await {
         Ok(()) => None,
         Err(ScheduledRefusal::Denied(why)) => Some(refused(
+            ReportClass::PolicyDenied,
             "permissionDenied",
             format!("the VTA's policy denies the retirement on the initiator's authority: {why}"),
         )),
         Err(ScheduledRefusal::NeedsApproval(what)) => Some(withheld(
+            ReportClass::PolicyApproval,
             "permissionDenied",
             format!(
                 "the VTA's policy answers `{what}` for the retirement, which a retirement the \
@@ -277,6 +374,7 @@ async fn policy(state: &AppState, auth: &AuthClaims, raw: &Value) -> Option<Auto
             ),
         )),
         Err(ScheduledRefusal::Unavailable) => Some(refused(
+            ReportClass::PolicyUnavailable,
             "permissionDenied",
             "the VTA's policy could not be evaluated for the retirement (fail closed)",
         )),
@@ -294,7 +392,7 @@ fn read_plans(
     head_version: &str,
     mine: Option<&str>,
     now: i64,
-) -> Result<Option<String>, AutoRetired> {
+) -> Result<Option<String>, Judged> {
     let type_uri = bare(vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2);
     let mut resume = None;
     for p in found {
@@ -303,19 +401,17 @@ fn read_plans(
         }
         let own = p.caller == initiator && p.type_uri == type_uri && p.request_digest == digest;
         if p.is_in_flight() {
-            return Err(AutoRetired::Deferred(if own {
-                "this retirement is being applied; the reconciler finishes it".into()
+            return Err(deferred(if own {
+                "this retirement is being applied; the reconciler finishes it"
             } else {
-                "another change to the identity is in flight".into()
+                "another change to the identity is in flight"
             }));
         }
         if !p.is_outstanding(now) {
             continue;
         }
         if !own {
-            return Err(AutoRetired::Deferred(
-                "another change to the identity is outstanding".into(),
-            ));
+            return Err(deferred("another change to the identity is outstanding"));
         }
         // Only a plan waiting to be applied is resumed: a declined one is
         // spent, and is replaced by the next preview (#3275 review, L1), as
@@ -332,11 +428,11 @@ async fn auto_retire_one(
     deps: &AppendDeps<'_>,
     stores: DidStores<'_>,
     s: &KeySchedule,
-) -> AutoRetired {
+) -> Judged {
     let outcome = attempt(state, deps, stores, s).await;
     // A refusal met because the rotation ended meanwhile — the predecessor
     // retired by request between the scan and the apply — is no refusal.
-    if matches!(outcome, AutoRetired::Refused { .. }) {
+    if matches!(outcome.outcome, AutoRetired::Refused { .. }) {
         let still_due = match schedule(deps.keys_ks, &s.key_id).await {
             Ok(Some(row)) => {
                 row.rotation_id == s.rotation_id
@@ -346,7 +442,7 @@ async fn auto_retire_one(
             Err(_) => true,
         };
         if !still_due {
-            return AutoRetired::Deferred("the rotation ended meanwhile".into());
+            return deferred("the rotation ended meanwhile");
         }
     }
     outcome
@@ -357,9 +453,10 @@ async fn attempt(
     deps: &AppendDeps<'_>,
     stores: DidStores<'_>,
     s: &KeySchedule,
-) -> AutoRetired {
+) -> Judged {
     let Some(initiator) = s.initiated_by.as_deref() else {
         return withheld(
+            ReportClass::NoInitiator,
             "permissionDenied",
             "the rotation's schedule records no initiator (written by an earlier build), so the \
              VTA has no authority to retire the predecessor on; retire it by request \
@@ -368,6 +465,7 @@ async fn attempt(
     };
     let Some(auth) = initiator_claims(deps, initiator).await else {
         return withheld(
+            ReportClass::NoAclEntry,
             "permissionDenied",
             format!(
                 "the rotation's initiator {initiator} no longer holds an ACL entry here; the VTA \
@@ -380,11 +478,12 @@ async fn attempt(
         Ok(Some(h)) => h.version_id,
         Ok(None) => {
             return withheld(
+                ReportClass::IdentityGone,
                 "vta/dids:notFound",
                 format!("{} is no longer held here", s.did),
             );
         }
-        Err(e) => return refused("taskFailed", e.to_string()),
+        Err(e) => return refused(ReportClass::of(&e), "taskFailed", e.to_string()),
     };
     let mut raw = request_for(s);
     if let Some(r) = policy(state, &auth, &raw).await {
@@ -393,14 +492,26 @@ async fn attempt(
     let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2;
     let digest = match request_digest(type_uri, &raw) {
         Ok(d) => d,
-        Err(e) => return refused("taskFailed", format!("request digest: {e}")),
+        Err(e) => {
+            return refused(
+                ReportClass::Fault,
+                "taskFailed",
+                format!("request digest: {e}"),
+            );
+        }
     };
 
     let plans = PlanStore::new(deps.plans_ks);
     let subject = PlanSubject::Identity { did: s.did.clone() };
     let found = match plans.for_subject(&subject).await {
         Ok(f) => f,
-        Err(e) => return refused("taskFailed", format!("read the plans of {}: {e}", s.did)),
+        Err(e) => {
+            return refused(
+                ReportClass::of(&e),
+                "taskFailed",
+                format!("read the plans of {}: {e}", s.did),
+            );
+        }
     };
     let now = chrono::Utc::now().timestamp();
     let resume = match read_plans(&found, initiator, &digest, &head_version, None, now) {
@@ -416,10 +527,22 @@ async fn attempt(
                 Ok(KeyRoleRetire::Previewed { response, .. }) => {
                     match response["preview"]["previewId"].as_str() {
                         Some(id) => id.to_string(),
-                        None => return refused("taskFailed", "the preview names no previewId"),
+                        None => {
+                            return refused(
+                                ReportClass::Fault,
+                                "taskFailed",
+                                "the preview names no previewId",
+                            );
+                        }
                     }
                 }
-                Ok(_) => return refused("taskFailed", "the scheduled preview was not a preview"),
+                Ok(_) => {
+                    return refused(
+                        ReportClass::Fault,
+                        "taskFailed",
+                        "the scheduled preview was not a preview",
+                    );
+                }
                 Err(e) => return classify(e),
             }
         }
@@ -430,7 +553,13 @@ async fn attempt(
     // next pass applies it if the head has not moved.
     let found = match plans.for_subject(&subject).await {
         Ok(f) => f,
-        Err(e) => return refused("taskFailed", format!("read the plans of {}: {e}", s.did)),
+        Err(e) => {
+            return refused(
+                ReportClass::of(&e),
+                "taskFailed",
+                format!("read the plans of {}: {e}", s.did),
+            );
+        }
     };
     let now = chrono::Utc::now().timestamp();
     if let Err(wait) = read_plans(
@@ -446,6 +575,7 @@ async fn attempt(
     // The initiator's authority and the rules, read again for the apply.
     let Some(auth) = initiator_claims(deps, initiator).await else {
         return withheld(
+            ReportClass::NoAclEntry,
             "permissionDenied",
             format!("the rotation's initiator {initiator} no longer holds an ACL entry here"),
         );
@@ -456,13 +586,17 @@ async fn attempt(
     }
     let (outcome, _) = key_roles_retire::retire_scheduled(deps, stores, &auth, &raw).await;
     match outcome {
-        Ok(KeyRoleRetire::Applied(response)) => AutoRetired::Applied {
-            version_id: response["newVersionId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+        Ok(KeyRoleRetire::Applied(response)) => Judged {
+            outcome: AutoRetired::Applied {
+                version_id: response["newVersionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+            class: ReportClass::Applied,
         },
         Ok(_) => refused(
+            ReportClass::Fault,
             "taskFailed",
             "the scheduled retirement was held; it asks for no step-up",
         ),
@@ -471,57 +605,122 @@ async fn attempt(
 }
 
 /// A refused scheduled retirement, as a pass reports it.
-fn classify(e: KeyRoleRetireError) -> AutoRetired {
+fn classify(e: KeyRoleRetireError) -> Judged {
     match e {
-        KeyRoleRetireError::Wait(why) => AutoRetired::Deferred(why),
+        KeyRoleRetireError::Wait(why) => deferred(why),
         // The initiator's live authority does not reach the identity or the
         // role's cell: narrowed, or never held but under a consent grant's
         // delegated authority (module docs).
-        KeyRoleRetireError::Denied(reason) => withheld("permissionDenied", reason),
+        KeyRoleRetireError::Denied(reason) => {
+            withheld(ReportClass::OutOfReach, "permissionDenied", reason)
+        }
         // The identity is held (its head was read before the handler ran),
         // so `notFound` here is §7's answer to an identity outside the
         // initiator's reach: their authority again, not a fault.
         KeyRoleRetireError::Refused { code, message, .. } if code == "vta/dids:notFound" => {
-            withheld(code, message)
+            withheld(ReportClass::OutOfReach, code, message)
         }
-        KeyRoleRetireError::Refused { code, message, .. } => refused(code, message),
-        KeyRoleRetireError::OwnIdentity => {
-            refused("taskFailed", key_roles_retire::OWN_IDENTITY_REFUSAL)
+        // A family code names its refusal; the words may carry key ids.
+        KeyRoleRetireError::Refused { code, message, .. } => {
+            refused(ReportClass::Family, code, message)
         }
-        KeyRoleRetireError::App(e) => refused("taskFailed", e.to_string()),
+        KeyRoleRetireError::OwnIdentity => refused(
+            ReportClass::OwnIdentity,
+            "taskFailed",
+            key_roles_retire::OWN_IDENTITY_REFUSAL,
+        ),
+        KeyRoleRetireError::App(e) => refused(ReportClass::of(&e), "taskFailed", e.to_string()),
         #[allow(unreachable_patterns)]
-        _ => refused("taskFailed", "refused"),
+        _ => refused(ReportClass::Fault, "taskFailed", "refused"),
     }
 }
 
-/// The last withheld or refused state reported for each key: its class, code
-/// and reason, and when it was last alerted and audited.
+/// The last withheld or refused state reported for each key — its kind,
+/// class and code — and when it was last reported.
 static LAST_REPORTED: LazyLock<Mutex<HashMap<String, (String, i64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Whether `state` of `key` is reported now: when it is new or differs from
-/// the last one reported, or — `repeat` — has stood unchanged for
-/// [`REALERT_SECS`]. Keyed on the whole state, so an earlier, different
-/// outcome never silences it.
-fn reported_now(key: &str, state: String, now: i64, repeat: bool) -> bool {
+/// When each key's retirement was first deferred, in the run of deferrals it
+/// is in now, and when that run was last warned of.
+static DEFERRED_SINCE: LazyLock<Mutex<HashMap<String, (i64, i64)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How long a retirement may stay deferred before a warning says so, and
+/// how often it is said again while it does (#3275 re-review, L-a): a caller
+/// re-previewing a change within each plan's lifetime would otherwise hold
+/// it off unseen.
+pub const DEFERRED_WARN_SECS: i64 = 6 * 3_600;
+
+/// How a state of a key is reported now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// New, or different from the last reported: in full.
+    New,
+    /// Unchanged for [`REALERT_SECS`]: said again.
+    Again,
+    /// Unchanged within the window.
+    Quiet,
+}
+
+/// How `state` of `key` is reported at `now`. Keyed on the whole state (kind,
+/// stable class, code), so an earlier, different outcome never silences it.
+fn reported_now(key: &str, state: String, now: i64) -> Report {
     let Ok(mut m) = LAST_REPORTED.lock() else {
-        return true;
+        return Report::New;
     };
-    match m.get(key) {
-        Some((last, at)) if *last == state && (!repeat || now - at < REALERT_SECS) => false,
+    match m.get_mut(key) {
+        Some((last, at)) if *last == state => {
+            if now - *at < REALERT_SECS {
+                Report::Quiet
+            } else {
+                *at = now;
+                Report::Again
+            }
+        }
         _ => {
             m.insert(key.to_string(), (state, now));
-            true
+            Report::New
         }
+    }
+}
+
+/// Whether a deferral of `key` at `now` has run long enough to be warned of:
+/// first at [`DEFERRED_WARN_SECS`] into the run, then as often again.
+fn deferred_too_long(key: &str, now: i64) -> Option<i64> {
+    let Ok(mut m) = DEFERRED_SINCE.lock() else {
+        return None;
+    };
+    let (since, warned) = m.entry(key.to_string()).or_insert((now, now));
+    if now - *since >= DEFERRED_WARN_SECS && now - *warned >= DEFERRED_WARN_SECS {
+        *warned = now;
+        Some(now - *since)
+    } else {
+        None
+    }
+}
+
+/// The run of deferrals of `key` ended.
+fn not_deferred(key: &str) {
+    if let Ok(mut m) = DEFERRED_SINCE.lock() {
+        m.remove(key);
     }
 }
 
 /// Log, alert and audit one outcome (CONVENTIONS §12: the actor is the
 /// initiator whose authorization the VTA acts under).
-pub(crate) async fn report(deps: &AppendDeps<'_>, s: &KeySchedule, outcome: &AutoRetired) {
+pub(crate) async fn report(
+    deps: &AppendDeps<'_>,
+    s: &KeySchedule,
+    outcome: &AutoRetired,
+    class: ReportClass,
+) {
+    let class = class.as_str();
     let actor = s.initiated_by.as_deref().unwrap_or("unknown");
     let now = chrono::Utc::now().timestamp();
     let key = s.key_id.as_str();
+    if !matches!(outcome, AutoRetired::Deferred(_)) {
+        not_deferred(key);
+    }
     let (result, detail) = match outcome {
         AutoRetired::Applied { version_id } => {
             if let Ok(mut m) = LAST_REPORTED.lock() {
@@ -550,11 +749,25 @@ pub(crate) async fn report(deps: &AppendDeps<'_>, s: &KeySchedule, outcome: &Aut
             )
         }
         AutoRetired::Deferred(why) => {
-            tracing::debug!(did = %s.did, key_id = %key, why, "a scheduled retirement waits");
+            match deferred_too_long(key, now) {
+                Some(for_secs) => tracing::warn!(
+                    did = %s.did,
+                    key_id = %key,
+                    rotation_id = %s.rotation_id,
+                    why,
+                    deferred_secs = for_secs,
+                    "a scheduled retirement has waited a long time: the predecessor stays \
+                     published, used for nothing, until it is retired"
+                ),
+                None => {
+                    tracing::debug!(did = %s.did, key_id = %key, why, "a scheduled retirement waits")
+                }
+            }
             return;
         }
         AutoRetired::Withheld { code, reason } => {
-            if !reported_now(key, format!("withheld|{code}|{reason}"), now, false) {
+            let report = reported_now(key, format!("withheld|{class}|{code}"), now);
+            if report == Report::Quiet {
                 return;
             }
             tracing::warn!(
@@ -567,6 +780,10 @@ pub(crate) async fn report(deps: &AppendDeps<'_>, s: &KeySchedule, outcome: &Aut
                 "a rotation's predecessor is past its overlapUntil and its retirement on schedule \
                  is withheld: it stays published, used for nothing, until it is retired by request"
             );
+            // Said again daily, audited once for each distinct state.
+            if report == Report::Again {
+                return;
+            }
             (
                 "denied",
                 format!(
@@ -577,7 +794,7 @@ pub(crate) async fn report(deps: &AppendDeps<'_>, s: &KeySchedule, outcome: &Aut
             )
         }
         AutoRetired::Refused { code, reason } => {
-            if !reported_now(key, format!("refused|{code}|{reason}"), now, true) {
+            if reported_now(key, format!("refused|{class}|{code}"), now) == Report::Quiet {
                 return;
             }
             tracing::warn!(
@@ -611,4 +828,58 @@ pub(crate) async fn report(deps: &AppendDeps<'_>, s: &KeySchedule, outcome: &Aut
         Some(&detail),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3275 re-review, L-a: a state is reported when new, again once it
+    /// has stood for `REALERT_SECS` (a withheld one is warned of daily), and
+    /// quiet in between; another state is new at once.
+    #[test]
+    fn a_standing_state_is_said_again_daily() {
+        let key = "did:example:reported#k-1";
+        assert_eq!(
+            reported_now(key, "withheld|noAclEntry|x".into(), 0),
+            Report::New
+        );
+        assert_eq!(
+            reported_now(key, "withheld|noAclEntry|x".into(), 60),
+            Report::Quiet
+        );
+        assert_eq!(
+            reported_now(key, "withheld|noAclEntry|x".into(), REALERT_SECS),
+            Report::Again
+        );
+        assert_eq!(
+            reported_now(key, "withheld|noAclEntry|x".into(), REALERT_SECS + 60),
+            Report::Quiet
+        );
+        assert_eq!(
+            reported_now(key, "withheld|outOfReach|x".into(), REALERT_SECS + 60),
+            Report::New
+        );
+    }
+
+    /// #3275 re-review, L-a: a run of deferrals is warned of once it has
+    /// lasted `DEFERRED_WARN_SECS`, then as often again; it ends with any
+    /// other outcome, and the next run counts from its own start.
+    #[test]
+    fn a_long_run_of_deferrals_is_warned_of() {
+        let key = "did:example:deferred#k-1";
+        assert_eq!(deferred_too_long(key, 0), None);
+        assert_eq!(deferred_too_long(key, DEFERRED_WARN_SECS - 1), None);
+        assert_eq!(
+            deferred_too_long(key, DEFERRED_WARN_SECS),
+            Some(DEFERRED_WARN_SECS)
+        );
+        assert_eq!(deferred_too_long(key, DEFERRED_WARN_SECS + 60), None);
+        assert_eq!(
+            deferred_too_long(key, 2 * DEFERRED_WARN_SECS),
+            Some(2 * DEFERRED_WARN_SECS)
+        );
+        not_deferred(key);
+        assert_eq!(deferred_too_long(key, 3 * DEFERRED_WARN_SECS), None);
+    }
 }

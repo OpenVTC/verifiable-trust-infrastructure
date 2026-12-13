@@ -250,6 +250,11 @@ pub async fn mark_pending_retirements(
     did: &str,
     compromise: bool,
 ) -> Result<(), AppError> {
+    #[cfg(test)]
+    if crate::operations::key_custody::test_hooks::should_fail("mark-retirements", &plan.preview_id)
+    {
+        return Err(AppError::Conflict("injected: the mark is refused".into()));
+    }
     let scope = plan_removal_scope(keys_ks, plan, did).await?;
     if let Some(refusal) = scope.refusal(did) {
         return Err(refusal);
@@ -396,6 +401,12 @@ pub async fn clear_pending_retirements(
     keys_ks: &KeyspaceHandle,
     preview_id: &str,
 ) -> Result<(), AppError> {
+    #[cfg(test)]
+    if crate::operations::key_custody::test_hooks::should_fail("clear-retirements", preview_id) {
+        return Err(AppError::Internal(
+            "injected: the marks cannot be cleared".into(),
+        ));
+    }
     let mut batch = Batch::new();
     for raw_key in marks_of(keys_ks, preview_id).await? {
         batch.remove(raw_key);
