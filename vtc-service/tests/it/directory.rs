@@ -622,7 +622,9 @@ async fn an_older_update_is_superseded() {
         TEST_VTC_DID,
     )
     .unwrap();
-    stale.issued_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
+    stale.issued_at = Some(vta_sdk::tt_time::stamp(
+        chrono::Utc::now() - chrono::Duration::seconds(60),
+    ));
     let key =
         vta_sdk::trust_task_sign::HolderKey::from_did_key(&m.did, &m.secret_multibase).unwrap();
     vta_sdk::trust_task_sign::sign_in_place_with(&mut stale, &key)

@@ -1401,7 +1401,10 @@ pub(super) async fn handle_profile_compose(
         persona_did: req.persona_did.as_ref().map(|d| d.to_string()),
         wear: req.wear,
         label: req.label.as_ref().map(|l| l.to_string()),
-        until: req.until.map(|u| u.to_rfc3339()),
+        until: req
+            .until
+            .as_ref()
+            .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339()),
     };
 
     let s = store(state);
@@ -1790,7 +1793,10 @@ pub(super) async fn handle_profile_timeline(
     }
     let id = req.profile_id.to_string();
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
-    let since = req.since.map(|t| t.to_rfc3339());
+    let since = req
+        .since
+        .as_ref()
+        .map(|t| vta_sdk::tt_time::to_chrono(t).to_rfc3339());
     let limit = usize::try_from(req.limit.get()).unwrap_or(100).min(500);
     let page = match store(state)
         .face_timeline(
@@ -2061,7 +2067,10 @@ pub(super) async fn handle_binding_set(
         .flatten()
         .map(|e| e.to_string())
         .collect();
-    let until = req.until.map(|u| u.to_rfc3339());
+    let until = req
+        .until
+        .as_ref()
+        .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339());
     let s = store(state);
     // Named, or the persona the holder already uses here (§9.7). Never minted:
     // a DID has a lifecycle of its own, and a write that could half-create one
@@ -2420,7 +2429,10 @@ pub(super) async fn handle_disclosure_history(
     let ctx = req.context_id.as_ref().map(|c| c.to_string());
     let verifier = req.verifier_did.as_ref().map(|v| v.to_string());
     let claim = req.attribute_type.as_ref().map(|t| t.to_string());
-    let since = req.since.map(|s| s.to_rfc3339());
+    let since = req
+        .since
+        .as_ref()
+        .map(|s| vta_sdk::tt_time::to_chrono(s).to_rfc3339());
 
     let records = match store(state)
         .disclosure_history(&vta_persona::HistoryQuery {
@@ -3115,7 +3127,10 @@ pub(super) async fn handle_local_binding_set(
         .as_ref()
         .and_then(|p| p.as_ref())
         .map(|p| p.to_string());
-    let until = req.until.map(|u| u.to_rfc3339());
+    let until = req
+        .until
+        .as_ref()
+        .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339());
     let s = store(state);
     if let Some(refused) = refuse_binding(
         &doc,

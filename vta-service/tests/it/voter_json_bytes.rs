@@ -1,9 +1,8 @@
 //! The SDK's `_json` voter methods carry the manifest byte for byte.
 //!
 //! The VTA digests the manifest it is given and the community digests the one it published;
-//! the two must be the same bytes or the ticket is for another election. A community that
-//! publishes `…T00:00:00.000Z` gets a typed round trip's `…T00:00:00Z` back, so a caller
-//! carrying documents uses `pcs_voter_register_json` and friends.
+//! the two must be the same bytes or the ticket is for another election. A caller carrying
+//! documents uses `pcs_voter_register_json` and friends, which never re-serialise.
 
 use std::sync::Arc;
 
@@ -53,10 +52,10 @@ async fn the_json_register_sends_the_manifest_as_given() {
     assert_eq!(payload["manifest"]["votingOpensAt"], OPENS);
 }
 
-/// Why the `_json` forms exist: the typed form does not carry the published bytes. When this
-/// stops failing to round-trip, the typed forms are safe and the warnings on them can go.
+/// Since `trust-tasks-rs` 0.46 a generated timestamp keeps the text it was read from, so the
+/// typed form no longer rewrites `…T00:00:00.000Z` to `…T00:00:00Z` (it did under chrono).
 #[tokio::test]
-async fn the_typed_register_rewrites_the_manifest() {
+async fn the_typed_register_keeps_the_manifests_timestamps() {
     let sink = Arc::new(RecordingSink::new());
     let client = VtaClient::loopback(sink.clone());
     let typed: vta_sdk::specs::vta::pcs::voter::register::v0_5::Payload =
@@ -65,8 +64,8 @@ async fn the_typed_register_rewrites_the_manifest() {
     let _ = client.pcs_voter_register(&typed).await;
 
     let (_, payload) = sink.recorded().pop().expect("one task was dispatched");
-    assert_ne!(
+    assert_eq!(
         payload["manifest"]["votingOpensAt"], OPENS,
-        "the typed form now keeps the published timestamp; drop the `_json` warning"
+        "a typed round trip keeps the published timestamp's text"
     );
 }

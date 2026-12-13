@@ -2788,7 +2788,8 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
         json!({ "scope": community, "actions": ["role:vetter"], "maxAttenuation": 0 })
     );
     assert_eq!(
-        grant.response.valid_until - grant.response.valid_from,
+        vta_sdk::tt_time::to_chrono(&grant.response.valid_until)
+            - vta_sdk::tt_time::to_chrono(&grant.response.valid_from),
         chrono::Duration::days(30)
     );
 

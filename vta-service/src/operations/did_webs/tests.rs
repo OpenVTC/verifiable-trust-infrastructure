@@ -1433,7 +1433,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
         );
         task.issuer = Some(did.to_string());
         task.recipient = Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into());
-        task.issued_at = Some(chrono::Utc::now());
+        task.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
         let mut doc = serde_json::to_value(&task).unwrap();
         let signer = VtaKeySigner::new(
             SigningContext {

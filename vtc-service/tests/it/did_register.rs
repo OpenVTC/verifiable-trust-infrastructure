@@ -47,7 +47,7 @@ async fn mint() -> (String, Vec<String>) {
         .authorization_key(key.clone())
         .did_document(document)
         .parameters(parameters)
-        .version_time(then.fixed_offset())
+        .version_time(then.into())
         .build()
         .unwrap();
     let created = create_did(config).await.unwrap();

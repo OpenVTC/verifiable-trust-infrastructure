@@ -4408,7 +4408,9 @@ fn table() -> Vec<Conformance> {
             to_v(
                 s::vetting::revoke_statement::v0_1::Response::try_from(
                     s::vetting::revoke_statement::v0_1::Response::builder()
-                        .recorded_at(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .recorded_at(
+                            vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        ),
                 )
                 .expect("revoke-statement response")
             )
@@ -4422,12 +4424,14 @@ fn table() -> Vec<Conformance> {
                     s::vetting::vetters::grant::v0_1::Response::builder()
                         .endorsement_id(REQUEST_ID)
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_from(TS.parse::<DateTime<chrono::Utc>>().unwrap())
-                        .valid_until(
+                        .valid_from(vta_sdk::tt_time::stamp(
+                            TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                        ))
+                        .valid_until(vta_sdk::tt_time::stamp(
                             "2027-08-23T00:00:00Z"
                                 .parse::<DateTime<chrono::Utc>>()
                                 .unwrap()
-                        ),
+                        )),
                 )
                 .expect("grant response")
             )
@@ -4449,7 +4453,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::profile::v0_1::Response::try_from(
                     s::vetting::vetters::profile::v0_1::Response::builder()
                         .listed(true)
-                        .updated_at(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .updated_at(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
                 )
                 .expect("profile response")
             )
@@ -4472,7 +4476,9 @@ fn table() -> Vec<Conformance> {
                             )
                             .expect("grant id")
                         ))
-                        .valid_until(Some(TS.parse::<DateTime<chrono::Utc>>().unwrap()))
+                        .valid_until(Some(vta_sdk::tt_time::stamp(
+                            TS.parse::<DateTime<chrono::Utc>>().unwrap(),
+                        )))
                         .listed(Some(true)),
                 )
                 .expect("show response")
@@ -4520,7 +4526,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::resend::v0_2::Response::try_from(
                     s::vetting::vetters::resend::v0_2::Response::builder()
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_until(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                        .valid_until(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
                 )
                 .expect("resend response")
             )
@@ -5211,7 +5217,10 @@ fn pcs_witnesses() -> Vec<Conformance> {
     }
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
-    let date = |d: &str| d.parse::<chrono::NaiveDate>().expect("fixture date");
+    let date = |d: &str| {
+        vta_sdk::tt_time::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
+            .expect("fixture date")
+    };
     let window = || {
         finish::<_, s::vetting::vetters::event_mode::v0_1::Window>(
             s::vetting::vetters::event_mode::v0_1::Window::builder()
@@ -5318,7 +5327,9 @@ fn pcs_witnesses() -> Vec<Conformance> {
             to_v(finish::<_, s::vetting::pcs_challenge::v0_1::Response>(
                 s::vetting::pcs_challenge::v0_1::Response::builder()
                     .challenge("0123456789abcdef0123456789abcdef")
-                    .expires_at(TS.parse::<DateTime<chrono::Utc>>().unwrap())
+                    .expires_at(vta_sdk::tt_time::stamp(
+                        TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                    ))
             ))
         ),
         // The community's own admin verb: turn hidden vetting on (or rotate its

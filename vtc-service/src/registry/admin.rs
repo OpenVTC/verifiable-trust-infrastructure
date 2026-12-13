@@ -112,13 +112,13 @@ fn job_wire(job: &SyncJob, retention_days: u32) -> Result<list_spec::v0_2::Job, 
         .member_did(job.member_did.clone())
         .state(state)
         .attempts(u64::from(job.attempts))
-        .created_at(job.created_at)
-        .last_attempted_at(job.last_attempted_at)
-        .purge_due_at(Some(
+        .created_at(vta_sdk::tt_time::stamp(job.created_at))
+        .last_attempted_at(job.last_attempted_at.map(vta_sdk::tt_time::stamp))
+        .purge_due_at(Some(vta_sdk::tt_time::stamp(
             gave_up + chrono::Duration::days(i64::from(retention_days)),
-        ));
+        )));
     if job.state != SyncJobState::Failed {
-        builder = builder.next_attempt_at(Some(job.next_attempt_at));
+        builder = builder.next_attempt_at(Some(vta_sdk::tt_time::stamp(job.next_attempt_at)));
     }
     if let Some(err) = &job.last_error {
         builder = builder.last_error(Some(last_error_wire(err)?));

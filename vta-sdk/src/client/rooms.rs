@@ -661,7 +661,7 @@ impl VtaClient {
             .room_id(room_id)
             .signing_key_id(signing_key_id)
             .subject(subject)
-            .valid_until(valid_until);
+            .valid_until(valid_until.map(valid_until_timestamp).transpose()?);
         let payload = Payload::try_from(payload)
             .map_err(|e| VtaError::Validation(format!("rooms/owner/invite request: {e}")))?;
         let value = self
@@ -689,7 +689,7 @@ impl VtaClient {
             .room_id(room_id)
             .signing_key_id(signing_key_id)
             .subject(subject)
-            .valid_until(valid_until);
+            .valid_until(valid_until.map(valid_until_timestamp).transpose()?);
         let payload = Payload::try_from(payload).map_err(|e| {
             VtaError::Validation(format!("rooms/owner/issue-membership request: {e}"))
         })?;
@@ -1407,6 +1407,15 @@ fn room_register_payload(
         .map_err(|e| VtaError::Validation(format!("rooms/owner/register request: {e}")))
 }
 
+/// A caller's `valid_until` in the document's form. Refused, not clamped, if
+/// RFC 3339 cannot write it (a year past 9999).
+fn valid_until_timestamp(
+    valid_until: chrono::DateTime<chrono::Utc>,
+) -> Result<affinidi_time::Rfc3339Timestamp, VtaError> {
+    crate::tt_time::to_timestamp(valid_until)
+        .map_err(|e| VtaError::Validation(format!("validUntil: {e}")))
+}
+
 #[allow(deprecated)] // the 0.2 payload, which 0.3 extends with `purposes`
 fn room_issue_authority_payload(
     room_id: &str,
@@ -1429,7 +1438,7 @@ fn room_issue_authority_payload(
         .signing_key_id(signing_key_id)
         .subject(subject)
         .actions(actions)
-        .valid_until(valid_until);
+        .valid_until(valid_until_timestamp(valid_until)?);
     Payload::try_from(payload)
         .map_err(|e| VtaError::Validation(format!("rooms/owner/issue-authority request: {e}")))
 }

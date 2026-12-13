@@ -389,9 +389,9 @@ pub(crate) async fn check_for_known_issuer_with(
     };
     if let Err(retry_after_secs) = state.large_document_budget.try_charge(address, now) {
         let payload: ErrorPayload = RejectReason::Unavailable {
-            retry_after: Some(
+            retry_after: Some(vta_sdk::tt_time::stamp(
                 chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-            ),
+            )),
         }
         .into();
         return Err(unrouted_error_response(payload));

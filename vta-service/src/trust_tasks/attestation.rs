@@ -431,7 +431,10 @@ async fn signed_by_the_caller(
         }
         _ => return Err(refuse("the request's recipient must be this VTA's DID")),
     }
-    if let Err(reason) = doc.validate_freshness(chrono::Utc::now(), &super::freshness_policy()) {
+    if let Err(reason) = doc.validate_freshness(
+        std::time::SystemTime::from(chrono::Utc::now()),
+        &super::freshness_policy(),
+    ) {
         return Err(Box::new(reject_with(doc, reason)));
     }
     Ok(())
@@ -527,7 +530,7 @@ mod tests {
         let issuer = did_for_seed(req.signer.unwrap_or(TEST_ADMIN_SEED[0])).0;
         doc.issuer = Some(issuer);
         doc.recipient = state.config.read().await.vta_did.clone();
-        doc.issued_at = Some(chrono::Utc::now());
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
         if let Some(seed) = req.signer {
             sign_as_for(seed, req.purpose, &mut doc);
         }

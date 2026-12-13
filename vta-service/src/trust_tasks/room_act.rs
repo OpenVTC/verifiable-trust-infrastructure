@@ -448,13 +448,20 @@ async fn handle_act(
 
     // Item 8: signed to be sent now, and never over a presentation somebody else chose.
     let now = Utc::now();
-    if req.document.issued_at < now - MAX_AGE || req.document.issued_at > now + MAX_SKEW {
+    // As instants, whatever offset the completed document spells them in.
+    let issued_at = vta_sdk::tt_time::to_chrono(&req.document.issued_at);
+    if issued_at < now - MAX_AGE || issued_at > now + MAX_SKEW {
         return malformed_request_response(format!(
             "the document was issued at {}; a document is completed to be sent now",
-            req.document.issued_at.to_rfc3339()
+            issued_at.to_rfc3339()
         ));
     }
-    if req.document.expires_at.is_some_and(|t| t <= now) {
+    if req
+        .document
+        .expires_at
+        .as_ref()
+        .is_some_and(|t| vta_sdk::tt_time::to_chrono(t) <= now)
+    {
         return malformed_request_response("the document has already expired".into());
     }
     if req.document.payload.contains_key("presentation") {

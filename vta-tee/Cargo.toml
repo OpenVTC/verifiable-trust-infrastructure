@@ -75,7 +75,7 @@ tokio = { workspace = true, features = ["io-util"] }
 tokio-vsock = { workspace = true, optional = true }
 
 [dev-dependencies]
-metrics-util = { version = "0.20", features = ["debugging"] }
+metrics-util = { version = "0.21", features = ["debugging"] }
 # `authorized_reinit_leaves_no_state_sealed_against_the_old_seed` opens a real
 # fjall store to assert what the reinit clear leaves behind.
 tempfile = { workspace = true }

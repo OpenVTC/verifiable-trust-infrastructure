@@ -113,7 +113,10 @@ pub fn render(req: &VerifiedConsentRequest) {
             ""
         }
     );
-    println!("  {DIM}expires:  {RESET} {}", p.expires_at.to_rfc3339());
+    println!(
+        "  {DIM}expires:  {RESET} {}",
+        vta_sdk::tt_time::to_chrono(&p.expires_at).to_rfc3339()
+    );
     println!();
     println!("      {BOLD}code: {}{RESET}", req.match_code());
     println!();

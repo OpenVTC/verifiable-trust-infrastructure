@@ -556,7 +556,7 @@ mod tests {
             &signer,
             SignOptions::new()
                 .with_proof_purpose("authentication")
-                .with_created(now),
+                .with_created(now.into()),
         )
         .await
         .expect("sign foreign VP");

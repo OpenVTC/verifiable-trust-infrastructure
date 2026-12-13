@@ -2120,7 +2120,7 @@ async fn right_grant_record(
         .into());
     }
     consent_gate(state, &actor, "right.grant", Some(right)).await?;
-    let expires_at = p.expires_at;
+    let expires_at = p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono);
     let version = check_policy_via(
         state,
         PolicyInput {
@@ -2460,7 +2460,7 @@ pub async fn account_link(
         job_id: job_id.clone(),
         state: LinkState::Pending,
         created_at: now(),
-        expires_at: next.expires_at,
+        expires_at: vta_sdk::tt_time::to_chrono(&next.expires_at),
         account: None,
         finished_at: None,
     };
@@ -2478,7 +2478,7 @@ pub async fn account_link(
     let mut out = json!({
         "linkId": attempt.id,
         "url": next.url,
-        "expiresAt": wire::timestamp(next.expires_at),
+        "expiresAt": wire::timestamp(vta_sdk::tt_time::to_chrono(&next.expires_at)),
     });
     if let Some(code) = next.user_code {
         out["userCode"] = json!(code.to_string());

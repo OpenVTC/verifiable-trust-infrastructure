@@ -121,7 +121,7 @@ pub async fn report(
             ShareFacts::new(
                 domain,
                 payload.recipient.name.to_string(),
-                payload.shared_at.0,
+                vta_sdk::tt_time::to_chrono(&payload.shared_at.0),
                 permitted,
             )
             .with_entries(shared),

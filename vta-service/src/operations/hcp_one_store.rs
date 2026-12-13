@@ -3833,7 +3833,7 @@ pub(crate) mod vc_fixtures {
             &secret,
             SignOptions::new()
                 .with_cryptosuite(CryptoSuite::EddsaRdfc2022)
-                .with_created(now - Duration::hours(1)),
+                .with_created((now - Duration::hours(1)).into()),
         )
         .await
         .unwrap();

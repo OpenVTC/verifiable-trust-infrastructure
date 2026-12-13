@@ -155,8 +155,8 @@ pub async fn sign_card(draft: CardDraft, signer: &Secret) -> Result<Value, Vetti
             .community(draft.community)
             .challenge(draft.challenge)
             .domain(draft.domain)
-            .issued_at(draft.issued_at)
-            .expires_at(draft.issued_at + draft.validity)
+            .issued_at(card_instant(draft.issued_at)?)
+            .expires_at(card_instant(draft.issued_at + draft.validity)?)
             .claims(draft.claims)
             .identity_commitment(identity_commitment)
             .commitment_salt(draft.salt)
@@ -186,6 +186,12 @@ pub async fn sign_card(draft: CardDraft, signer: &Secret) -> Result<Value, Vetti
 }
 
 /// A proof member of the published shape, for a card that is not signed yet.
+/// A card instant in the document's form; outside RFC 3339's years, the
+/// card is outside any validity window.
+fn card_instant(instant: DateTime<Utc>) -> Result<affinidi_time::Rfc3339Timestamp, VettingError> {
+    crate::tt_time::to_timestamp(instant).map_err(|_| VettingError::Expired(WHAT))
+}
+
 fn proof_stand_in(publisher: &str) -> Result<DataIntegrityProof, VettingError> {
     DataIntegrityProof::try_from(
         DataIntegrityProof::builder()
@@ -288,10 +294,13 @@ pub async fn verify_card(
     if card.domain.as_str() != expect.domain {
         return Err(VettingError::Binding("domain"));
     }
-    if card.expires_at <= card.issued_at
-        || card.expires_at - card.issued_at > MAX_CARD_VALIDITY
-        || card.issued_at > expect.now + CLOCK_SKEW
-        || expect.now > card.expires_at + CLOCK_SKEW
+    // As instants, never as the received text, which may carry any offset.
+    let issued_at = crate::tt_time::to_chrono(&card.issued_at);
+    let expires_at = crate::tt_time::to_chrono(&card.expires_at);
+    if expires_at <= issued_at
+        || expires_at - issued_at > MAX_CARD_VALIDITY
+        || issued_at > expect.now + CLOCK_SKEW
+        || expect.now > expires_at + CLOCK_SKEW
     {
         return Err(VettingError::Expired(WHAT));
     }

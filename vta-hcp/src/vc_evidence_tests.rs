@@ -140,7 +140,7 @@ async fn sign_with(mut cred: Value, vm_url: &str, suite: CryptoSuite, now: DateT
         &secret,
         SignOptions::new()
             .with_cryptosuite(suite)
-            .with_created(now - Duration::hours(1)),
+            .with_created((now - Duration::hours(1)).into()),
     )
     .await
     .unwrap();
@@ -203,7 +203,7 @@ async fn hcp_14_5_the_w3c_eddsa_rdfc_2022_vector_verifies() {
         .verify_with_public_key(
             &unsigned,
             &key.public_key_bytes,
-            affinidi_data_integrity::VerifyOptions::new().with_verification_time(at),
+            affinidi_data_integrity::VerifyOptions::new().with_verification_time(at.into()),
         )
         .expect("the W3C vector verifies");
     // Through the profile's verifier, the vector's examples context is
@@ -221,7 +221,7 @@ async fn hcp_14_5_the_w3c_eddsa_rdfc_2022_vector_verifies() {
             .verify_with_public_key(
                 &tampered,
                 &key.public_key_bytes,
-                affinidi_data_integrity::VerifyOptions::new().with_verification_time(at),
+                affinidi_data_integrity::VerifyOptions::new().with_verification_time(at.into()),
             )
             .is_err()
     );

@@ -337,7 +337,11 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
                 if opened || closing {
                     return Err(bad("voting opened twice, or after it ended"));
                 }
-                if at(e).is_none_or(|t| t < manifest.voting_opens_at) {
+                if at(e).is_none_or(|t| {
+                    t < chrono::DateTime::<chrono::Utc>::from(
+                        manifest.voting_opens_at.system_time(),
+                    )
+                }) {
                     return Err(bad("voting opened before votingOpensAt"));
                 }
                 opened = true;
@@ -354,7 +358,13 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
                 if kind == "closedEarly" && !manifest.allow_early_close {
                     return Err(bad("closed early where the manifest allows no early close"));
                 }
-                if kind == "closed" && at(e).is_none_or(|t| t < manifest.voting_closes_at) {
+                if kind == "closed"
+                    && at(e).is_none_or(|t| {
+                        t < chrono::DateTime::<chrono::Utc>::from(
+                            manifest.voting_closes_at.system_time(),
+                        )
+                    })
+                {
                     return Err(bad("closed before votingClosesAt"));
                 }
                 if kind != "cancelled" && !opened {

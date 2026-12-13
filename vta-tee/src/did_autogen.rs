@@ -590,6 +590,7 @@ mod tests {
             "the log entry must carry the versionTime the config set"
         );
 
+        let entry_time = chrono::DateTime::<chrono::Utc>::from(entry_time).fixed_offset();
         let now = chrono::Utc::now().fixed_offset();
         assert!(
             entry_time <= now,
@@ -633,6 +634,10 @@ mod tests {
             .get_version_time();
 
         let update_time = next_version_time(Some(genesis_time)).await;
+        let (update_time, genesis_time) = (
+            chrono::DateTime::<chrono::Utc>::from(update_time).fixed_offset(),
+            chrono::DateTime::<chrono::Utc>::from(genesis_time).fixed_offset(),
+        );
 
         assert!(
             update_time > genesis_time,

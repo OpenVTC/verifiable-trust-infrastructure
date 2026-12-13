@@ -272,7 +272,10 @@ pub async fn handle_event_mode(
         member_did,
         &event_id,
         &tier,
-        (payload.window.start_date, payload.window.end_date),
+        (
+            vta_sdk::tt_time::to_naive_date(&payload.window.start_date),
+            vta_sdk::tt_time::to_naive_date(&payload.window.end_date),
+        ),
         Utc::now(),
     )
     .await
@@ -308,7 +311,13 @@ pub async fn handle_event_mode(
                     .tier(&tier)
                     .and_then(|t| std::num::NonZeroU64::new(t.drip_per_tick as u64)),
             )
-            .closes_after(event.closes_after());
+            .closes_after(
+                vta_sdk::tt_time::to_rfc3339_date(event.closes_after()).map_err(|e| {
+                    TaskError::from(vti_common::error::AppError::Internal(format!(
+                        "response: {e}"
+                    )))
+                })?,
+            );
     }
     to_value(build::<_, event_mode_spec::Response>(builder)?)
 }
@@ -337,7 +346,7 @@ pub async fn handle_pcs_challenge(
     to_value(build::<_, pcs_challenge_spec::Response>(
         pcs_challenge_spec::Response::builder()
             .challenge(challenge)
-            .expires_at(now + ttl),
+            .expires_at(vta_sdk::tt_time::stamp(now + ttl)),
     )?)
 }
 
@@ -391,7 +400,7 @@ pub async fn handle_binding_show(
             let waiting_on: Vec<binding_show_spec::ResetWaitingOnItem> = convert_vec(waiting_on)?;
             Some(build::<_, binding_show_spec::Reset>(
                 binding_show_spec::Reset::builder()
-                    .reset_at(reset_at)
+                    .reset_at(vta_sdk::tt_time::stamp(reset_at))
                     .waiting_on(waiting_on)
                     .open(open),
             )?)
@@ -444,7 +453,7 @@ pub async fn handle_binding_reset(
     to_value(build::<_, binding_reset_spec::Response>(
         binding_reset_spec::Response::builder()
             .member_did(member_did)
-            .reset_at(reset_at)
+            .reset_at(vta_sdk::tt_time::stamp(reset_at))
             .waiting_on(waiting_on)
             .open(open),
     )?)

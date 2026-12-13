@@ -126,7 +126,7 @@ pub(super) async fn unread_summary(client: &VtaClient, room_id: &str, records: &
     let unread = records
         .iter()
         .filter(|r| match &marker.created_at {
-            Some(seen) => stored(r).is_none_or(|t| t > *seen),
+            Some(seen) => stored(r).is_none_or(|t| t > vta_sdk::tt_time::to_chrono(seen)),
             None => r.get("version").and_then(Value::as_u64).unwrap_or(0) > marker.version,
         })
         .count();

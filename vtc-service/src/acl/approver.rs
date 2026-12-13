@@ -608,10 +608,17 @@ pub async fn verify_statement(
     let freshness = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW
         .freshness_policy()
         .requiring_issued_at();
-    if doc.validate_freshness(now, &freshness).is_err() {
+    if doc
+        .validate_freshness(std::time::SystemTime::from(now), &freshness)
+        .is_err()
+    {
         return Err(invalid("outside its acceptance window"));
     }
-    if doc.validate_basic(now, &vtc_did).is_err() || doc.recipient.as_deref() != Some(&vtc_did) {
+    if doc
+        .validate_basic(std::time::SystemTime::from(now), &vtc_did)
+        .is_err()
+        || doc.recipient.as_deref() != Some(&vtc_did)
+    {
         return Err(invalid("recipient is not this VTC"));
     }
     let payload = attest_payload(&type_uri, &doc.payload).map_err(invalid)?;
@@ -630,7 +637,11 @@ pub async fn verify_statement(
     if payload.bound_to.as_str() != expected.bound_to {
         return Err(invalid("boundTo differs from the pending record"));
     }
-    let issued_at = doc.issued_at.ok_or_else(|| invalid("no issuedAt"))?;
+    let issued_at = doc
+        .issued_at
+        .as_ref()
+        .map(vta_sdk::tt_time::to_chrono)
+        .ok_or_else(|| invalid("no issuedAt"))?;
     let skew = Duration::seconds(60);
     if issued_at < expected.not_before - skew || issued_at > expected.not_after + skew {
         return Err(invalid("issued outside the pending record's lifetime"));

@@ -340,13 +340,18 @@ async fn verify_fetched(
         .map_err(|_| invalid("the request is not a Trust Task document"))?;
     let now = Utc::now();
     let window = vti_common::trust_task::acceptance::VTI_ACCEPTANCE_WINDOW;
-    let Some(issued_at) = doc.issued_at else {
+    // Judged as instants, as the spine's acceptance window is.
+    let Some(issued_at) = doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono) else {
         return Err(invalid("the request states no issuedAt"));
     };
     if issued_at > now + window.clock_skew || window.refuses(issued_at, now) {
         return Err(invalid("the request is outside the acceptance window"));
     }
-    if doc.expires_at.is_some_and(|e| e <= now) {
+    if doc
+        .expires_at
+        .as_ref()
+        .is_some_and(|e| vta_sdk::tt_time::to_chrono(e) <= now)
+    {
         return Err(invalid("the request has expired"));
     }
     if doc.thread_id.as_deref().is_none_or(str::is_empty) {

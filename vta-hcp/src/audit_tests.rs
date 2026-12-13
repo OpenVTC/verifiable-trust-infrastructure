@@ -405,7 +405,10 @@ async fn hcp_8_6_the_summary_is_per_client_and_computed_from_the_log() {
     assert_eq!(mine["lastAt"], crate::entries::at(q2));
     assert_eq!(
         mine["usableUntil"],
-        crate::entries::at(crate::entries::use_until(q2, a.grant.expires_at))
+        crate::entries::at(crate::entries::use_until(
+            q2,
+            a.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+        ))
     );
     assert_eq!(mine["notification"], "none");
     assert_eq!(mine["client"]["name"], crate::stub::fixtures::CLIENT_NAME);
@@ -493,7 +496,10 @@ async fn hcp_6_2_4_the_summary_carries_the_notice_state() {
     assert_eq!(theirs["notification"], "abandoned");
     assert_eq!(
         theirs["usableUntil"],
-        crate::entries::at(crate::entries::use_until(t0, b.grant.expires_at)),
+        crate::entries::at(crate::entries::use_until(
+            t0,
+            b.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+        )),
         "an abandoned notice leaves the copies usable until their useUntil"
     );
 }

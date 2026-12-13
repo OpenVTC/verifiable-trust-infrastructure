@@ -958,6 +958,9 @@ pub const TASK_AUDIT_UPDATE_RETENTION_1_0: &str =
 /// Everything else is as [`TASK_TRUST_TASK_DISCOVERY_0_3`] describes.
 ///
 /// Auth: any authenticated user.
+// trust-tasks-rs 0.46 marks 0.4 superseded by trust-task-discovery/0.5, which
+// this workspace does not serve yet; 0.4 is what it advertises.
+#[allow(deprecated)]
 pub const TASK_TRUST_TASK_DISCOVERY_0_4: &str =
     <trust_tasks_rs::specs::trust_task_discovery::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 

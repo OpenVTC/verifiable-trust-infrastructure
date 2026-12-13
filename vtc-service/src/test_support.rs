@@ -1751,7 +1751,7 @@ mod transport_harness {
                 &self.signing_secret,
                 affinidi_data_integrity::SignOptions::new()
                     .with_proof_purpose("authentication")
-                    .with_created(chrono::Utc::now()),
+                    .with_created(std::time::SystemTime::now()),
             )
             .await
             .expect("sign the reply as this peer");

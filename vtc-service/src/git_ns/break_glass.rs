@@ -515,7 +515,7 @@ pub async fn right_ratify(
     let resource = ops::parse_resource(pj["resource"].as_str().unwrap_or_default())?;
     let subject = pj["subject"].as_str().unwrap_or_default().to_string();
     ops::did_core("subject", &subject)?;
-    let read_at = p.break_glass_at;
+    let read_at = vta_sdk::tt_time::to_chrono(&p.break_glass_at);
     let statement = p.statement.as_ref().map(|s| s.to_string());
 
     let _guard = store::write_lock().await;

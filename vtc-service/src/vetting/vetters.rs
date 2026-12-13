@@ -550,7 +550,7 @@ pub async fn resend(
     resend_wire::Response::try_from(
         resend_wire::Response::builder()
             .credential_id(row.credential_id)
-            .valid_until(valid_until),
+            .valid_until(vta_sdk::tt_time::stamp(valid_until)),
     )
     .map_err(|e| AppError::Internal(format!("vetter resend response: {e}")))
 }
@@ -834,8 +834,8 @@ fn response_for(row: &Endorsement) -> Result<grant_wire::Response, AppError> {
         grant_wire::Response::builder()
             .endorsement_id(row.id.to_string())
             .credential_id(row.credential_id.clone())
-            .valid_from(row.created_at)
-            .valid_until(valid_until),
+            .valid_from(vta_sdk::tt_time::stamp(row.created_at))
+            .valid_until(vta_sdk::tt_time::stamp(valid_until)),
     )
     .map_err(|e| AppError::Internal(format!("vetter grant response: {e}")))
 }

@@ -119,7 +119,10 @@ async fn handle_list(
             "`since` is accepted only with `view: history`",
         );
     }
-    let since = payload.since.map(|s| s.timestamp().max(0) as u64);
+    let since = payload
+        .since
+        .as_ref()
+        .map(|s| vta_sdk::tt_time::to_chrono(s).timestamp().max(0) as u64);
     let offset = match payload.cursor.as_ref() {
         None => 0,
         Some(c) => {

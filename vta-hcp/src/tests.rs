@@ -506,12 +506,18 @@ async fn hcp_decision_21_token_expires_at_equals_the_grants_expires_at() {
     let h = Harness::new();
     let now = Utc::now();
     let issued = issue(&h, "t-life", now).await;
-    let expires = issued.grant.expires_at.expect("temporary");
+    let expires = vta_sdk::tt_time::to_chrono(&issued.grant.expires_at.clone().expect("temporary"));
     assert_eq!(issued.token_expires_at, expires);
-    assert_eq!(expires - issued.grant.issued_at.0, Duration::hours(4));
+    assert_eq!(
+        expires - vta_sdk::tt_time::to_chrono(&issued.grant.issued_at.0),
+        Duration::hours(4)
+    );
     let token = issued.token.expose().to_owned();
     let response = issued.into_response().unwrap();
-    assert_eq!(response.token_expires_at.0, expires);
+    assert_eq!(
+        vta_sdk::tt_time::to_chrono(&response.token_expires_at.0),
+        expires
+    );
     assert_eq!(response.access_token.as_str(), token);
     // The stored grant keeps no token.
     let rows = h.stores.grants().await.unwrap();

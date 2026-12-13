@@ -870,7 +870,7 @@ async fn handle_card_update(
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     // The spine refuses a document without one (`issuedAtRequirement`).
-    let Some(issued_at) = doc.issued_at else {
+    let Some(issued_at) = doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono) else {
         return app_error_to_reject(
             &doc,
             &AppError::Validation("card/update needs issuedAt".into()),

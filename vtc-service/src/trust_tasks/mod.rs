@@ -380,7 +380,7 @@ async fn rate_limited_outcome(
     let retry_after = chrono::Utc::now()
         + chrono::Duration::seconds(i64::try_from(limited.retry_after_secs()).unwrap_or(i64::MAX));
     let payload: trust_tasks_rs::ErrorPayload = RejectReason::Unavailable {
-        retry_after: Some(retry_after),
+        retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
     }
     .into();
     vti_trust_task_server::sign_response(

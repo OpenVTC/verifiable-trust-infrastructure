@@ -345,7 +345,7 @@ pub async fn enrol(
                 trustees: n,
                 manifest_digest: digest_text,
                 ballot_box: manifest.ballot_box.as_str().to_string(),
-                voting_closes: manifest.voting_closes_at,
+                voting_closes: vta_sdk::tt_time::to_chrono(&manifest.voting_closes_at),
                 path,
                 seed_id,
                 transport_key: Value::Null,
@@ -409,7 +409,7 @@ async fn ceremony_from(
         threshold(rec)?,
         election_ctx(rec)?,
         &proven,
-        now >= manifest.voting_opens_at,
+        now >= vta_sdk::tt_time::to_chrono(&manifest.voting_opens_at),
     )
     .map_err(PcsError::CeremonyInvalid)
 }

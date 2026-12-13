@@ -667,7 +667,7 @@ impl vti_trust_task_server::SpineHooks for Hooks<'_> {
             return None;
         }
         let own = doc.recipient.clone().unwrap_or_default();
-        doc.validate_basic(chrono::Utc::now(), &own)
+        doc.validate_basic(std::time::SystemTime::from(chrono::Utc::now()), &own)
             .err()
             .map(|reason| vti_trust_task_server::reject::reject_with(doc, reason))
     }
@@ -2249,13 +2249,16 @@ mod tests {
         let cases: [(&str, Edit); 4] = [
             (
                 "stale: issued an hour ago",
-                Box::new(move |d| d.issued_at = Some(now - chrono::Duration::hours(1))),
+                Box::new(move |d| {
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(now - chrono::Duration::hours(1)))
+                }),
             ),
             (
                 "expired",
                 Box::new(move |d| {
-                    d.issued_at = Some(now - chrono::Duration::minutes(1));
-                    d.expires_at = Some(now - chrono::Duration::seconds(10));
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(now - chrono::Duration::minutes(1)));
+                    d.expires_at =
+                        Some(vta_sdk::tt_time::stamp(now - chrono::Duration::seconds(10)));
                 }),
             ),
             ("no issuedAt", Box::new(|d| d.issued_at = None)),

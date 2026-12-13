@@ -65,7 +65,7 @@ async fn dispatch(state: &AppState, uri: &str, payload: Value) -> (bool, Value) 
     );
     doc.issuer = Some(super_admin_claims().did);
     doc.recipient = state.config.read().await.vta_did.clone();
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
     crate::test_support::sign_as_test_admin(&mut doc);
     let body = serde_json::to_vec(&doc).expect("serialize");
     let outcome = super::dispatch_trust_task_core(

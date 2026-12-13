@@ -67,7 +67,7 @@ pub(super) async fn handle_start(
         .wallet_uri(started.wallet_uri)
         .client_id(started.session.client_id.clone())
         .dcql_query(dcql_query)
-        .expires_at(started.session.expires_at)
+        .expires_at(vta_sdk::tt_time::stamp(started.session.expires_at))
         .try_into()
     {
         Ok(r) => r,
@@ -176,7 +176,7 @@ pub(super) async fn handle_status(
     let mut builder = status::Response::builder()
         .session_id(s.id.clone())
         .state(state_value)
-        .expires_at(s.expires_at);
+        .expires_at(vta_sdk::tt_time::stamp(s.expires_at));
     if let Some(request_id) = s.request_id {
         builder = builder.request_id(Some(
             request_id
@@ -211,7 +211,7 @@ pub(super) async fn handle_status(
                 .satisfied(evidence.satisfied)
                 .holder(evidence.holder.clone())
                 .credentials(credentials)
-                .held_until(s.held_until)
+                .held_until(s.held_until.map(vta_sdk::tt_time::stamp))
                 .try_into()
         });
         match evidence {

@@ -359,7 +359,7 @@ async-trait = { workspace = true }
 # the release built against that resolver, so a floor below it can resolve a
 # second, pre-host-policy resolver-cache copy into the graph through
 # `TDKSharedState`.
-affinidi-tdk-common = "0.9"
+affinidi-tdk-common = "0.10"
 affinidi-did-resolver-cache-sdk = { workspace = true }
 # A `did:peer` persona's document, derived from the identifier with no I/O
 # (`operations::persona`) — the shape of a pairwise relationship DID.
@@ -439,7 +439,7 @@ tower = { workspace = true, features = ["limit"] }
 affinidi-rate-limit = { workspace = true }
 ipnetwork = { workspace = true }
 metrics = { workspace = true }
-metrics-exporter-prometheus = { version = "0.18", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 aes-gcm = { workspace = true }
 hmac = { workspace = true }
 
