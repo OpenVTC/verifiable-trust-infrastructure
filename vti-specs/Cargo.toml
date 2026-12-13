@@ -16,8 +16,8 @@ trust-tasks-rs = { workspace = true }
 vti-specs-core = { path = "../vti-specs-core", version = "0.12" }
 vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.15.0" }
 vti-specs-vta = { path = "../vti-specs-vta", version = "0.21" }
-vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.14" }
-vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.6" }
+vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.14.1" }
+vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.6.2" }
 vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.6" }
 
 [lints]
