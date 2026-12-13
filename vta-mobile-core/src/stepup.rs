@@ -187,7 +187,12 @@ fn assemble_doc(
     let mut doc = TrustTask::for_payload(draft.id.clone(), payload);
     doc.issuer = Some(draft.issuer_did.clone());
     doc.recipient = Some(draft.recipient_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     Ok(doc)
 }
 

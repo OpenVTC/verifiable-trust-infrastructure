@@ -228,12 +228,13 @@ impl VtaClient {
     ///
     /// # Why the voter tasks have JSON forms
     ///
-    /// The typed voter methods round-trip through generated structs that hold timestamps as
-    /// chrono `DateTime`s, and that changes bytes. A manifest the community published with
-    /// `votingOpensAt: "2027-01-01T00:00:00.000Z"` reaches the VTA as `…T00:00:00Z` — another
-    /// manifest, whose digest is not the community's, so the ticket is refused. A signed read, a
-    /// cast or a ticket request coming back through a typed response is re-serialised the same
-    /// way, and is no longer the bytes its proof covers.
+    /// The typed voter methods round-trip through generated structs. Until `trust-tasks-rs`
+    /// 0.46 those held timestamps as chrono `DateTime`s, which changed bytes: a manifest the
+    /// community published with `votingOpensAt: "2027-01-01T00:00:00.000Z"` reached the VTA as
+    /// `…T00:00:00Z` — another manifest, whose digest is not the community's. Timestamps now
+    /// keep the text they were read from, but a typed round trip is still a re-serialisation,
+    /// and a manifest, a signed read, a cast or a ticket request has to be the bytes its digest
+    /// or proof covers.
     ///
     /// A caller carrying documents between the community, the VTA and the ballot box should use
     /// the `_json` forms: [`Self::pcs_voter_read_json`], [`Self::pcs_voter_register_json`],
@@ -345,7 +346,7 @@ impl VtaClient {
     /// credential (VTI-VOT-025). A community that answers it `indeterminate` is sent the same
     /// document again, after any `retryAfter` and with backoff.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_register_json`].
     pub async fn pcs_voter_register(
         &self,
@@ -364,7 +365,7 @@ impl VtaClient {
     /// carries the member's presentation of it, issued by `memberOf` where that is named
     /// (VTI-VOT-015, VTI-VOT-016).
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_read_json`].
     #[allow(deprecated)] // superseded by 0.7, which only a newer VTA serves
     pub async fn pcs_voter_read(
@@ -381,7 +382,7 @@ impl VtaClient {
 
     /// `vta/pcs/voter/accept/0.1` — unblind the community's answer into the ticket.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_accept_json`].
     pub async fn pcs_voter_accept(
         &self,
@@ -398,7 +399,7 @@ impl VtaClient {
     /// `vta/pcs/vote/0.4` — the signed cast document. Send it to the ballot box yourself, from
     /// your own connection, and resend that same document if the answer is lost.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_vote_json`].
     pub async fn pcs_vote(
         &self,
@@ -411,7 +412,7 @@ impl VtaClient {
     /// `vta/pcs/voter/receipt/0.1` — keep a receipt, and check its inclusion in a head the
     /// community kept.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_voter_receipt_json`].
     pub async fn pcs_voter_receipt(
         &self,
@@ -448,7 +449,7 @@ impl VtaClient {
     /// sealed or tallied-encrypted election, under the election key `voting/trustees/status`
     /// reports. Send it as [`Self::pcs_vote`]'s.
     ///
-    /// Re-serialises timestamps; to carry signed documents byte for byte use
+    /// Re-serialises the document; to carry signed documents byte for byte use
     /// [`Self::pcs_vote_encrypted_json`].
     pub async fn pcs_vote_encrypted(
         &self,

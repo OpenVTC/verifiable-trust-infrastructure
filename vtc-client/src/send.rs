@@ -195,6 +195,9 @@ impl VtcClient {
     /// not the catalog: what this client may *send* is what it pins
     /// ([`send_task`](Self::send_task)), and the two are intersected by the
     /// caller. [`supported_type_uris`] flattens the answer to bare URIs.
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     pub async fn discover(&self, patterns: &[&str]) -> Result<discovery::Response, VtcError> {
         use trust_tasks_rs::Payload as _;
         use trust_tasks_rs::validate::ValidatedPayload;
@@ -216,6 +219,7 @@ impl VtcClient {
 /// The bare Type URIs a discovery answer lists, whichever form each entry
 /// took. An entry form this crate's framework version does not know is left
 /// out rather than guessed at.
+#[allow(deprecated)] // trust-task-discovery/0.4; see `discover`
 pub fn supported_type_uris(response: &discovery::Response) -> Vec<&str> {
     response
         .supported_types

@@ -44,7 +44,8 @@ pub(super) async fn handle_revoke_statement(
         .await
         .and_then(|notice| {
             revoke_statement::Response::try_from(
-                revoke_statement::Response::builder().recorded_at(notice.recorded_at),
+                revoke_statement::Response::builder()
+                    .recorded_at(vta_sdk::tt_time::stamp(notice.recorded_at)),
             )
             .map_err(|e| AppError::Internal(format!("revoke-statement response: {e}")).into())
         });
@@ -127,7 +128,14 @@ pub(super) async fn handle_vetter_profile(
         Ok(b) => b,
         Err(reject) => return reject,
     };
-    match crate::vetting::profiles::publish(state, &vetter_did, &body, doc.issued_at).await {
+    match crate::vetting::profiles::publish(
+        state,
+        &vetter_did,
+        &body,
+        doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+    )
+    .await
+    {
         Ok(response) => success_response(&doc, response),
         Err(AppError::Forbidden(reason)) => reject_with_code(
             &doc,

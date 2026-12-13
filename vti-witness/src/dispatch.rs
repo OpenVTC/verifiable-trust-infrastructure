@@ -384,6 +384,9 @@ impl Dispatcher for Routes<'_> {
 }
 
 impl Routes<'_> {
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     async fn route(&self, doc: TrustTask<Value>, type_uri: &str) -> TrustTaskOutcome {
         let answered = |payload: Value| respond(&doc, self.now, payload);
         match type_uri {
@@ -436,7 +439,7 @@ impl Routes<'_> {
                     Ok(payload) => answered(payload),
                     Err(error) => {
                         let mut refusal = doc.reject_with(new_id(), *error);
-                        refusal.issued_at = Some(self.now);
+                        refusal.issued_at = Some(vta_sdk::tt_time::stamp(self.now));
                         error_response(refusal)
                     }
                 }
@@ -482,7 +485,7 @@ fn malformed(reason: String) -> RejectReason {
 /// A `#response` to `doc`, issued at `now` ([`ReplySigner`] addresses it).
 fn respond(doc: &TrustTask<Value>, now: DateTime<Utc>, payload: Value) -> TrustTaskOutcome {
     let mut reply = doc.respond_with(new_id(), payload);
-    reply.issued_at = Some(now);
+    reply.issued_at = Some(vta_sdk::tt_time::stamp(now));
     match serde_json::to_vec(&reply) {
         Ok(body) => TrustTaskOutcome {
             status: axum::http::StatusCode::OK,

@@ -347,9 +347,10 @@ pub async fn create(
         standing: Standing::PendingRegistration,
         binding: m.binding,
         ballot_box: m.ballot_box.as_str().to_string(),
-        registration_opens: m.registration_opens_at,
-        voting_opens: m.voting_opens_at,
-        voting_closes: m.voting_closes_at,
+        // The record keeps instants; the manifest's own text is in `manifest`.
+        registration_opens: vta_sdk::tt_time::to_chrono(&m.registration_opens_at),
+        voting_opens: vta_sdk::tt_time::to_chrono(&m.voting_opens_at),
+        voting_closes: vta_sdk::tt_time::to_chrono(&m.voting_closes_at),
         created_by: requester.to_string(),
         created_at: now,
         action_id,

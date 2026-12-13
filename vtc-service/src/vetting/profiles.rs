@@ -226,7 +226,7 @@ pub async fn publish(
     profile_wire::Response::try_from(
         profile_wire::Response::builder()
             .listed(body.listed)
-            .updated_at(now),
+            .updated_at(vta_sdk::tt_time::stamp(now)),
     )
     .map_err(|e| AppError::Internal(format!("vetter profile response: {e}")))
 }
@@ -389,7 +389,7 @@ pub async fn show(
             builder
                 .status(show_wire::GrantStatus::Live)
                 .grant_id(Some(grant_id(&grant)?))
-                .valid_until(grant.valid_until)
+                .valid_until(grant.valid_until.map(vta_sdk::tt_time::stamp))
                 .listed(Some(listed)),
         );
     }
@@ -415,7 +415,7 @@ pub async fn show(
             builder
                 .status(show_wire::GrantStatus::Revoked)
                 .grant_id(Some(grant_id(revoked)?))
-                .revoked_at(revoked.revoked_at),
+                .revoked_at(revoked.revoked_at.map(vta_sdk::tt_time::stamp)),
         );
     }
     if let Some(expired) = rows.first() {
@@ -423,7 +423,7 @@ pub async fn show(
             builder
                 .status(show_wire::GrantStatus::Expired)
                 .grant_id(Some(grant_id(expired)?))
-                .valid_until(expired.valid_until),
+                .valid_until(expired.valid_until.map(vta_sdk::tt_time::stamp)),
         );
     }
 
@@ -531,22 +531,24 @@ fn matches(
     profile
         .events
         .iter()
-        .filter(|e| e.end_date.0 >= today)
+        .filter(|e| vta_sdk::tt_time::to_naive_date(&e.end_date.0) >= today)
         .filter(|e| {
-            body.event_from
-                .as_ref()
-                .is_none_or(|from| e.end_date.0 >= from.0)
+            body.event_from.as_ref().is_none_or(|from| {
+                vta_sdk::tt_time::to_naive_date(&e.end_date.0)
+                    >= vta_sdk::tt_time::to_naive_date(&from.0)
+            })
         })
         .filter(|e| {
-            body.event_to
-                .as_ref()
-                .is_none_or(|to| e.start_date.0 <= to.0)
+            body.event_to.as_ref().is_none_or(|to| {
+                vta_sdk::tt_time::to_naive_date(&e.start_date.0)
+                    <= vta_sdk::tt_time::to_naive_date(&to.0)
+            })
         })
         .filter(|e| {
             name.as_deref()
                 .is_none_or(|n| e.name.to_lowercase().contains(n))
         })
-        .map(|e| e.start_date.0)
+        .map(|e| vta_sdk::tt_time::to_naive_date(&e.start_date.0))
         .min()
         .map(Some)
 }
@@ -573,7 +575,7 @@ fn listed(
         .profile
         .events
         .iter()
-        .filter(|e| e.end_date.0 >= today)
+        .filter(|e| vta_sdk::tt_time::to_naive_date(&e.end_date.0) >= today)
         .collect();
     let events = serde_json::to_value(current).map_err(|e| internal(&e))?;
     let mut row = serde_json::to_value(&stored.profile).map_err(|e| internal(&e))?;

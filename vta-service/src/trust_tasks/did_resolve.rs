@@ -257,7 +257,7 @@ fn selector_of(payload: &t::Payload) -> Result<Selector, Failure> {
     match (&payload.version_time, &payload.version_id) {
         // Rule 4: the schema cannot say "at most one".
         (Some(_), Some(_)) => Err(Failure::InvalidDid),
-        (Some(at), None) => Ok(Selector::Time(*at)),
+        (Some(at), None) => Ok(Selector::Time(vta_sdk::tt_time::to_chrono(at))),
         (None, Some(id)) => Ok(Selector::Id(id.as_str().to_string())),
         (None, None) => Ok(Selector::Current),
     }
@@ -557,7 +557,7 @@ fn reject_rate_limited(doc: &TrustTask<Value>, wait: Duration) -> TrustTaskOutco
         t::error_codes::RATE_LIMITED,
         "Too many resolution requests; try again after retryAfter.",
     )
-    .with_retry_after(when);
+    .with_retry_after(vta_sdk::tt_time::stamp(when));
     let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
     error_response(routed)
 }

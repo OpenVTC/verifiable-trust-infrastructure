@@ -190,7 +190,17 @@ async fn hcp_5_2_3_a_person_declared_entry_appears_in_the_next_query() {
     assert_eq!(ev.refs, vec![expected_ref]);
     assert_eq!(ev.disclosed.len(), 1);
     assert_eq!(ev.disclosed[0].entry_id, id);
-    assert_eq!(ev.use_until, Some(use_until(now, issued.grant.expires_at)));
+    assert_eq!(
+        ev.use_until,
+        Some(use_until(
+            now,
+            issued
+                .grant
+                .expires_at
+                .as_ref()
+                .map(vta_sdk::tt_time::to_chrono)
+        ))
+    );
     assert_eq!(ev.retrieval_id.as_deref(), r["retrievalId"].as_str());
     assert_eq!(ev.grant_id.as_ref(), Some(&grant_id));
 }
@@ -651,7 +661,7 @@ async fn hcp_7_6_use_until_is_at_most_an_hour_and_never_past_the_grant() {
     let now = Utc::now();
     create(&h, "Window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-u", now).await;
-    let expires = issued.grant.expires_at.unwrap();
+    let expires = vta_sdk::tt_time::to_chrono(&issued.grant.expires_at.clone().unwrap());
 
     let r = query(&h, "t-u", &issued, "seat", None, now).await.unwrap();
     let got: DateTime<Utc> = r["entries"][0]["useUntil"]

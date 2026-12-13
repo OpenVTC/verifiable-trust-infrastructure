@@ -230,8 +230,8 @@ fn identity(
                                 list::CertificateSubject::try_from(truncate(leaf.subject)).ok(),
                             )
                             .issuer(list::CertificateIssuer::try_from(truncate(leaf.issuer)).ok())
-                            .not_before(leaf.not_before)
-                            .not_after(leaf.not_after)
+                            .not_before(vta_sdk::tt_time::stamp(leaf.not_before))
+                            .not_after(vta_sdk::tt_time::stamp(leaf.not_after))
                             .chain_length(chain_length)
                             .try_into()
                             .map_err(|e| format!("{e}"))?,
@@ -269,7 +269,7 @@ fn identity(
         attestations.push(
             list::Attestation::builder()
                 .kind(kind)
-                .expires_at(expires_at)
+                .expires_at(expires_at.map(vta_sdk::tt_time::stamp))
                 .try_into()
                 .map_err(|e| format!("{e}"))?,
         );
@@ -305,7 +305,9 @@ fn identity(
         .certificate(certificate)
         .attestations(attestations)
         .problems(problems)
-        .installed_at(at(record.installed_at as i64).unwrap_or_default());
+        .installed_at(vta_sdk::tt_time::stamp(
+            at(record.installed_at as i64).unwrap_or_default(),
+        ));
     Ok((builder, usable))
 }
 

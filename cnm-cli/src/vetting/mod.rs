@@ -533,8 +533,8 @@ async fn cmd_vetters_grant(vtc: &VtcClient, member_did: &str, validity: Option<&
     println!("  Credential:   {}", grant.credential_id.as_str());
     println!(
         "  Valid:        {} → {}",
-        date(grant.valid_from),
-        date(grant.valid_until)
+        date(vta_sdk::tt_time::to_chrono(&grant.valid_from)),
+        date(vta_sdk::tt_time::to_chrono(&grant.valid_until))
     );
     println!(
         "  {DIM}Withdraw it with `{} vetting vetters revoke {}`.{RESET}",

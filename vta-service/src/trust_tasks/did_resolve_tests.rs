@@ -51,8 +51,8 @@ async fn public_egress() -> Egress {
     egress(false).await
 }
 
-fn ts(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
-    chrono::DateTime::parse_from_rfc3339(s).unwrap()
+fn ts(s: &str) -> std::time::SystemTime {
+    chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
 }
 
 /// A signed two-entry `did:webvh` log for `localhost:{port}`: version 1 made

@@ -73,8 +73,20 @@ impl AuditFilters for audit_list::Payload {
             out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             out.extend_from_slice(bytes);
         };
-        field(self.from.map(|t| t.to_rfc3339()).as_deref());
-        field(self.to.map(|t| t.to_rfc3339()).as_deref());
+        // The instant in chrono's `to_rfc3339` form, as the binding has always
+        // been written, not the received text: `Z` and `+00:00` bind alike.
+        field(
+            self.from
+                .as_ref()
+                .map(|t| vta_sdk::tt_time::to_chrono(t).to_rfc3339())
+                .as_deref(),
+        );
+        field(
+            self.to
+                .as_ref()
+                .map(|t| vta_sdk::tt_time::to_chrono(t).to_rfc3339())
+                .as_deref(),
+        );
         field(self.action.as_ref().map(|a| a.as_str()));
         field(self.actor.as_ref().map(|a| a.as_str()));
         out
@@ -82,13 +94,13 @@ impl AuditFilters for audit_list::Payload {
 
     /// Does this envelope pass every supplied filter?
     fn matches(&self, env: &AuditEnvelope) -> bool {
-        if let Some(from) = self.from
-            && env.timestamp < from
+        if let Some(from) = &self.from
+            && env.timestamp < vta_sdk::tt_time::to_chrono(from)
         {
             return false;
         }
-        if let Some(to) = self.to
-            && env.timestamp >= to
+        if let Some(to) = &self.to
+            && env.timestamp >= vta_sdk::tt_time::to_chrono(to)
         {
             return false;
         }

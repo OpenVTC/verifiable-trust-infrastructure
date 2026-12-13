@@ -63,6 +63,9 @@ mod wire {
     use trust_tasks_rs::Payload as _;
 
     /// `trust-task-discovery/0.4` — what `vtc_supported_tasks` asks.
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     pub const DISCOVERY: &str =
         trust_tasks_rs::specs::trust_task_discovery::v0_4::Payload::TYPE_URI;
     /// `auth/whoami/0.1` — what `vtc_whoami` asks.
@@ -967,6 +970,9 @@ impl VtcMcp {
             open_world_hint = false
         )
     )]
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     async fn vtc_supported_tasks(
         &self,
         Parameters(p): Parameters<SupportedTasksParams>,

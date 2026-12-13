@@ -477,8 +477,12 @@ async fn handle_usage(
         Ok(o) => o,
         Err(e) => return fail(e),
     };
-    let to = filter.to.unwrap_or(today);
-    let from = match filter.from {
+    let to = filter
+        .to
+        .as_ref()
+        .map(vta_sdk::tt_time::to_naive_date)
+        .unwrap_or(today);
+    let from = match filter.from.as_ref().map(vta_sdk::tt_time::to_naive_date) {
         Some(f) => f,
         None => {
             let default = to - Days::new(DEFAULT_RANGE_DAYS - 1);

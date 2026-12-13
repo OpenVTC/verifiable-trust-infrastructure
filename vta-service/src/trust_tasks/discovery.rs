@@ -38,6 +38,9 @@ use super::helpers::{parse_payload, success_response};
 /// second source of truth, and an overstated discovery response is worse than
 /// none: a client believes a task is available and finds out on a live call,
 /// which on DIDComm is a 30-second timeout with no explanation.
+// trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+// 0.4 is what this workspace speaks until it moves.
+#[allow(deprecated)]
 pub(super) async fn handle_trust_task_discovery(
     #[cfg_attr(not(feature = "hcp"), allow(unused))] state: &AppState,
     #[cfg_attr(not(feature = "hcp"), allow(unused))] auth: &AuthClaims,
@@ -82,6 +85,9 @@ mod tests {
 
     /// What this VTA answers a discovery 0.4 query with, read back as a
     /// discoverer reads it.
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     fn advertised() -> AcceptanceWindow {
         let response = vti_common::trust_task::discovery::respond_v0_4(
             crate::trust_tasks::dispatched_uris(),
@@ -106,9 +112,12 @@ mod tests {
     fn vti_trn_047_the_advertised_window_is_the_applied_window() {
         let advertised = advertised();
         let applied = super::super::freshness_policy();
-        assert_eq!(Some(advertised.max_age), applied.max_age);
-        assert_eq!(advertised.clock_skew, applied.skew);
-        assert_eq!(advertised.expiry_horizon, applied.expiry_horizon);
+        assert_eq!(advertised.max_age.to_std().ok(), applied.max_age);
+        assert_eq!(advertised.clock_skew.to_std().ok(), Some(applied.skew));
+        assert_eq!(
+            advertised.expiry_horizon.map(|h| h.to_std().unwrap()),
+            applied.expiry_horizon
+        );
     }
 
     /// The same property for a document that states an `expiresAt` beyond the
@@ -126,15 +135,23 @@ mod tests {
             "https://trusttasks.org/spec/acl/list/0.4".parse().unwrap(),
             serde_json::json!({}),
         );
-        doc.issued_at = Some(issued);
-        doc.expires_at = Some(issued + chrono::TimeDelta::days(365));
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(issued));
+        doc.expires_at = Some(vta_sdk::tt_time::stamp(
+            issued + chrono::TimeDelta::days(365),
+        ));
         let policy = super::super::freshness_policy();
         let edge = issued + horizon + w.clock_skew;
         assert!(
-            doc.validate_freshness(edge - chrono::TimeDelta::seconds(1), &policy)
-                .is_ok()
+            doc.validate_freshness(
+                std::time::SystemTime::from(edge - chrono::TimeDelta::seconds(1)),
+                &policy
+            )
+            .is_ok()
         );
-        assert!(doc.validate_freshness(edge, &policy).is_err());
+        assert!(
+            doc.validate_freshness(std::time::SystemTime::from(edge), &policy)
+                .is_err()
+        );
     }
 
     /// The same property, measured the way a producer meets it: a document
@@ -158,11 +175,17 @@ mod tests {
         let policy = super::super::freshness_policy();
         let edge = now - w.max_age - w.clock_skew;
         assert!(
-            doc(edge + chrono::TimeDelta::seconds(1))
-                .validate_freshness(now, &policy)
-                .is_ok()
+            doc(vta_sdk::tt_time::stamp(
+                edge + chrono::TimeDelta::seconds(1)
+            ))
+            .validate_freshness(std::time::SystemTime::from(now), &policy)
+            .is_ok()
         );
-        assert!(doc(edge).validate_freshness(now, &policy).is_err());
+        assert!(
+            doc(vta_sdk::tt_time::stamp(edge))
+                .validate_freshness(std::time::SystemTime::from(now), &policy)
+                .is_err()
+        );
     }
 
     /// VTI-B041: the published discovery schema bounds `patterns` at 16, and

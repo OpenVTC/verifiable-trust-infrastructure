@@ -108,7 +108,7 @@ pub fn build_unsigned(
     );
     doc.issuer = Some(issuer.to_string());
     doc.recipient = Some(recipient.to_string());
-    doc.issued_at = Some(Utc::now());
+    doc.issued_at = Some(crate::tt_time::stamp(Utc::now()));
     Ok(doc)
 }
 
@@ -313,7 +313,7 @@ async fn proof_over(
         &signer,
         SignOptions::new()
             .with_proof_purpose(purpose)
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;

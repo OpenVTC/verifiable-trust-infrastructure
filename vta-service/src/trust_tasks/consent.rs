@@ -686,7 +686,10 @@ pub(super) async fn handle_decision(
         scope,
         granted_by: auth.did.clone(),
         granted_at: now,
-        expires_at: payload.expires_at.map(|at| at.timestamp().max(0) as u64),
+        expires_at: payload
+            .expires_at
+            .as_ref()
+            .map(|at| vta_sdk::tt_time::to_chrono(at).timestamp().max(0) as u64),
         evidence: evidence.to_string(),
         // The context of the request this answers, so withdrawal can be scoped
         // to it (VTI-CTX-001/002).

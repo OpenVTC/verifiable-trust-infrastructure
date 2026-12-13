@@ -555,7 +555,8 @@ impl HcpStores {
     /// Every grant, newest first (for the summary and the audit read).
     pub async fn grants(&self) -> Result<Vec<GrantRecord>, HcpError> {
         let mut all: Vec<GrantRecord> = all_under(&self.grants, "grant:").await?;
-        all.sort_by_key(|a| std::cmp::Reverse(a.grant.issued_at.0));
+        // By instant, as written in any offset.
+        all.sort_by_key(|a| std::cmp::Reverse(vta_sdk::tt_time::to_chrono(&a.grant.issued_at.0)));
         Ok(all)
     }
 

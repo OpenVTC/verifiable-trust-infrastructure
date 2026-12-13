@@ -58,7 +58,6 @@ pub(crate) use vti_trust_task_server::accepted_store::sweep_expired;
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeDelta;
     use vti_trust_task_server::FALLBACK_RETENTION_SECS;
 
     /// The fallback retention the record applies when a caller bounds nothing
@@ -70,7 +69,7 @@ mod tests {
         let policy = crate::trust_tasks::freshness_policy();
         let window = policy.max_age.expect("the window is set") + policy.skew;
         assert_eq!(
-            TimeDelta::seconds(FALLBACK_RETENTION_SECS),
+            std::time::Duration::from_secs(FALLBACK_RETENTION_SECS as u64),
             window,
             "FALLBACK_RETENTION_SECS must track freshness_policy()'s window"
         );

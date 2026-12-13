@@ -217,7 +217,7 @@ reqwest = { workspace = true, features = ["stream"] }
 # Captures `metrics` counters in-process so the audit chain-recovery tests can
 # assert what was emitted. Matches the `metrics 0.24` the crate records
 # through; no exporter is involved.
-metrics-util = { version = "0.20", features = ["debugging"] }
+metrics-util = { version = "0.21", features = ["debugging"] }
 # Mints an ML-DSA-87 `did:key` for the DID-length tests. Already in the build
 # through `vta-sdk`.
 vta-signing = { path = "../vta-signing" }

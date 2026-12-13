@@ -145,7 +145,7 @@ mod via_trust_tasks {
     //! types; this module builds the spec payload and maps the generated
     //! response back to them.
 
-    use chrono::{DateTime, SecondsFormat, Utc};
+    use affinidi_time::Rfc3339Timestamp;
     use serde_json::{Value, json};
     use vti_specs::vta::services as spec;
 
@@ -158,8 +158,11 @@ mod via_trust_tasks {
     use crate::error::VtaError;
     use crate::trust_tasks as uri;
 
-    pub(super) fn ts(t: DateTime<Utc>) -> String {
-        t.to_rfc3339_opts(SecondsFormat::Secs, true)
+    /// The instant in whole seconds UTC (`…Z`), whatever spelling the VTA
+    /// sent: the form these response structs have always carried. Written
+    /// from the instant, not the received text, so `+00:00` still reads `Z`.
+    pub(super) fn ts(t: Rfc3339Timestamp) -> String {
+        affinidi_time::format_rfc3339_secs(t.system_time()).unwrap_or_else(|_| t.into_string())
     }
 
     /// The service kind as the registry spells it.

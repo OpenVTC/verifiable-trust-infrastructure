@@ -230,7 +230,7 @@ mod proof_set_tests {
             key,
             SignOptions::new()
                 .with_proof_purpose("assertionMethod")
-                .with_created(created.parse().unwrap()),
+                .with_created(affinidi_time::parse_rfc3339(created).unwrap()),
         )
         .await
         .unwrap();

@@ -107,7 +107,7 @@ pub(crate) fn credentials_response(member: &Member) -> Result<wire::Response, Ap
         (Some(ack), Some(received_at)) => {
             builder = builder
                 .member_vmc(ack)
-                .member_vmc_received_at(Some(received_at));
+                .member_vmc_received_at(Some(vta_sdk::tt_time::stamp(received_at)));
         }
         (Some(_), None) => {
             // `record_member_vmc` stamps both together, so this is a row

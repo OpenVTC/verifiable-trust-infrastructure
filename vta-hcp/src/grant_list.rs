@@ -83,10 +83,7 @@ fn grant_json(
 fn position(record: &GrantRecord) -> String {
     format!(
         "{}\u{0}{}",
-        record
-            .grant
-            .issued_at
-            .0
+        vta_sdk::tt_time::to_chrono(&record.grant.issued_at.0)
             .timestamp_nanos_opt()
             .unwrap_or(i64::MAX),
         record.grant_id().as_str()
@@ -101,10 +98,7 @@ fn after_position(record: &GrantRecord, after: &str) -> bool {
     let Ok(at) = at.parse::<i64>() else {
         return false;
     };
-    let mine = record
-        .grant
-        .issued_at
-        .0
+    let mine = vta_sdk::tt_time::to_chrono(&record.grant.issued_at.0)
         .timestamp_nanos_opt()
         .unwrap_or(i64::MAX);
     // Newest first: a later grant sorts earlier.
@@ -112,11 +106,14 @@ fn after_position(record: &GrantRecord, after: &str) -> bool {
 }
 
 fn sorted(mut grants: Vec<GrantRecord>) -> Vec<GrantRecord> {
+    // By instant, as `position` pages them: the received text may carry any
+    // offset, and two spellings of one instant are one position.
     grants.sort_by(|a, b| {
         b.grant
             .issued_at
             .0
-            .cmp(&a.grant.issued_at.0)
+            .system_time()
+            .cmp(&a.grant.issued_at.0.system_time())
             .then_with(|| a.grant_id().as_str().cmp(b.grant_id().as_str()))
     });
     grants

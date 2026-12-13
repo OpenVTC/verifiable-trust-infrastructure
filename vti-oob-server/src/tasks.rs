@@ -378,7 +378,7 @@ async fn verify_carried<H: OobHost>(
     }
     let policy = host.freshness_policy();
     inner
-        .validate_freshness(now, &policy)
+        .validate_freshness(std::time::SystemTime::from(now), &policy)
         .map_err(|_| "carried document is stale")?;
     let declared = inner
         .proof
@@ -1133,7 +1133,13 @@ impl GrantView {
             origin: g.origin.to_string(),
             context_digest: g.context_digest.to_string(),
             approve,
-            not_after: u64::try_from(g.session_ends_at.timestamp()).unwrap_or(0),
+            // Whole seconds since the epoch of the instant, whatever its offset;
+            // 0 before the epoch, as before.
+            not_after: g
+                .session_ends_at
+                .system_time()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
             signing_scope: g
                 .signing_scope
                 .map(|s| s.iter().map(|f| f.to_string()).collect()),

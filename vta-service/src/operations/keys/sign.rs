@@ -1295,7 +1295,7 @@ pub async fn derive_and_sign_document(
         SignOptions::new()
             .with_proof_purpose(proof_purpose)
             .with_cryptosuite(CryptoSuite::EddsaJcs2022)
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| AppError::Internal(format!("DI-sign document: {e}")))?;

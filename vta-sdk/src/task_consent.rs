@@ -230,8 +230,10 @@ impl ConsentRequest {
             .map_err(|e| TaskConsentError::Malformed(e.to_string()))?;
         let payload: request::Payload = serde_json::from_value(doc.payload.clone())
             .map_err(|e| TaskConsentError::Malformed(e.to_string()))?;
-        if payload.expires_at <= now {
-            return Err(TaskConsentError::Expired(payload.expires_at));
+        // As an instant: the received text may carry any offset.
+        let expires_at = crate::tt_time::to_chrono(&payload.expires_at);
+        if expires_at <= now {
+            return Err(TaskConsentError::Expired(expires_at));
         }
         let match_code = match_code(&payload.payload_digest)?;
 

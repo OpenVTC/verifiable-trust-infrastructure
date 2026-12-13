@@ -84,7 +84,7 @@ pub(super) async fn handle_upgrade(
         DidStores::from_state(state),
         auth,
         &type_uri,
-        doc.issued_at,
+        doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono),
         &doc.payload,
     )
     .await;

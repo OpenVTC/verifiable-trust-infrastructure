@@ -669,7 +669,7 @@ async fn verify_proof_within(
             &key.public_key_bytes,
             VerifyOptions::new()
                 .with_allowed_suites(vec![CryptoSuite::EddsaRdfc2022])
-                .with_verification_time(now),
+                .with_verification_time(now.into()),
         )
         .map_err(|e| {
             tracing::debug!(error = %e, "credential proof did not verify");

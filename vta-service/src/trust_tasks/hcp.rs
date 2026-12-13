@@ -535,7 +535,7 @@ fn to_wire(doc: &TrustTask<Value>, err: &HcpError) -> TrustTaskOutcome {
                         .unwrap_or_else(|_| chrono::Duration::hours(1));
                 let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Standard(code))
                     .with_message(refusal.message())
-                    .with_retry_after(when);
+                    .with_retry_after(vta_sdk::tt_time::stamp(when));
                 let routed = doc.reject_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
                 super::helpers::error_response(routed)
             }
@@ -2393,7 +2393,8 @@ fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::Set
         ),
         None => None,
     };
-    let mut req = SetRequest::new(action, Vid::new(did)).issued_at(doc.issued_at);
+    let mut req = SetRequest::new(action, Vid::new(did))
+        .issued_at(doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono));
     req.replace = p.get("replace").and_then(Value::as_bool);
     req.compromised = p.get("compromised").and_then(Value::as_bool);
     req.compromised_since = compromised_since;

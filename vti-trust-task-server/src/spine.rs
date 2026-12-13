@@ -342,15 +342,16 @@ impl<'a> Spine<'a> {
         // One instant for every temporal decision: the acceptance window and
         // the record's retention are the same bound.
         let now = chrono::Utc::now();
+        let now_system = std::time::SystemTime::from(now);
 
         // 2. Timestamp bounds and the acceptance window.
-        if let Err(reason) = doc.validate_freshness(now, &self.freshness) {
+        if let Err(reason) = doc.validate_freshness(now_system, &self.freshness) {
             return reject_with(&doc, reason);
         }
 
         // 2b. Expiry and the recipient binding.
         if let Some(me) = self.hooks.recipient().await
-            && let Err(reason) = doc.validate_basic(now, &me)
+            && let Err(reason) = doc.validate_basic(now_system, &me)
         {
             return reject_with(&doc, reason);
         }
@@ -480,7 +481,8 @@ impl<'a> Spine<'a> {
             }
             let retry_after = chrono::Duration::from_std(refused.retry_after)
                 .ok()
-                .and_then(|d| Utc::now().checked_add_signed(d));
+                .and_then(|d| Utc::now().checked_add_signed(d))
+                .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
             return reject_with(&doc, RejectReason::Unavailable { retry_after });
         }
 

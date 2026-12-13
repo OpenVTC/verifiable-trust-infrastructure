@@ -295,9 +295,7 @@ pub(crate) fn prepare(
         })?;
     }
     // Whole seconds, as `issuedAt` is stamped (SPEC §13.1).
-    let issued_at = trust_tasks_rs::issued_at_now()
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    let issued_at = trust_tasks_rs::issued_at_now().into_string();
     Ok(json!({
         "id": fresh_id()?,
         "type": operation,

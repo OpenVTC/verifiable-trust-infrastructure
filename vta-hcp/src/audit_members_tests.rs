@@ -180,7 +180,13 @@ async fn hcp_8_6_a_delivered_notice_does_not_cut_another_grants_copies() {
     assert_eq!(mine["notification"], "delivered");
     assert_eq!(
         mine["usableUntil"],
-        at(use_until(read_at, g2.grant.expires_at)),
+        at(use_until(
+            read_at,
+            g2.grant
+                .expires_at
+                .as_ref()
+                .map(vta_sdk::tt_time::to_chrono)
+        )),
         "G2's copies stay usable until their own useUntil"
     );
 }
@@ -211,7 +217,13 @@ async fn hcp_8_6_an_abandoned_notice_does_not_revive_delivered_copies() {
     let s = summary(&h, t0 + Duration::minutes(55)).await;
     let mine = &s["clients"][0];
     assert_eq!(mine["notification"], "abandoned");
-    let g2_until = use_until(t0, g2.grant.expires_at);
+    let g2_until = use_until(
+        t0,
+        g2.grant
+            .expires_at
+            .as_ref()
+            .map(vta_sdk::tt_time::to_chrono),
+    );
     assert!(g2_until > secs(delivered));
     assert_eq!(
         mine["usableUntil"],
@@ -412,7 +424,13 @@ async fn hcp_6_2_4_a_clients_create_records_its_copys_use_until() {
         .into_iter()
         .find(|r| r.event.kind == HcpEventKind::ContextCreated)
         .unwrap();
-    assert_eq!(row.event.use_until, Some(use_until(t0, g.grant.expires_at)));
+    assert_eq!(
+        row.event.use_until,
+        Some(use_until(
+            t0,
+            g.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+        ))
+    );
     assert_eq!(row.event.version, Some(1));
     assert_eq!(
         crate::revoke::last_use_until(
@@ -460,7 +478,10 @@ async fn hcp_7_6_an_entrys_valid_until_applies_first() {
             .unwrap()["useUntil"]
             .clone()
     };
-    let hour = use_until(t0, g.grant.expires_at);
+    let hour = use_until(
+        t0,
+        g.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+    );
     assert_eq!(until_of("Window seat until the trip"), at(valid));
     assert_eq!(until_of("Window seat"), at(hour));
 

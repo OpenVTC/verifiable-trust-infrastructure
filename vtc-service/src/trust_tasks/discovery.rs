@@ -47,6 +47,9 @@ pub(super) fn served_uris() -> Vec<&'static str> {
 }
 
 /// Answer a discovery 0.4 query, or a superseded 0.3 one in its own shape.
+// trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+// 0.4 is what this workspace speaks until it moves.
+#[allow(deprecated)]
 pub(super) fn handle(ctx: &JoinAuthCtx, doc: TrustTask<Value>) -> TrustTaskOutcome {
     if !caller_is_identified(ctx) {
         return reject_with(
@@ -150,9 +153,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("VTI-TRN-047: a response-level window ({e}): {body}"));
         let advertised = AcceptanceWindow::from_advertised(&window);
         let applied = super::super::freshness_policy();
-        assert_eq!(Some(advertised.max_age), applied.max_age);
-        assert_eq!(advertised.clock_skew, applied.skew);
-        assert_eq!(advertised.expiry_horizon, applied.expiry_horizon);
+        assert_eq!(advertised.max_age.to_std().ok(), applied.max_age);
+        assert_eq!(advertised.clock_skew.to_std().ok(), Some(applied.skew));
+        assert_eq!(
+            advertised.expiry_horizon.map(|h| h.to_std().unwrap()),
+            applied.expiry_horizon
+        );
         assert!(advertised.expiry_horizon.is_some(), "VTI-OPS-028: {body}");
     }
 
@@ -190,15 +196,26 @@ mod tests {
         let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
         let edge = now - w.max_age - w.clock_skew;
         let mut doc = query(serde_json::json!({}));
-        doc.issued_at = Some(edge + chrono::TimeDelta::seconds(1));
-        assert!(doc.validate_freshness(now, &policy).is_ok());
-        doc.issued_at = Some(edge);
-        assert!(doc.validate_freshness(now, &policy).is_err());
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(
+            edge + chrono::TimeDelta::seconds(1),
+        ));
+        assert!(
+            doc.validate_freshness(std::time::SystemTime::from(now), &policy)
+                .is_ok()
+        );
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(edge));
+        assert!(
+            doc.validate_freshness(std::time::SystemTime::from(now), &policy)
+                .is_err()
+        );
     }
 
     /// The answer is the routing table: it lists discovery itself, a task from
     /// each dispatcher, and every URI the table routes — and it is valid
     /// against the published 0.4 response schema.
+    // trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+    // 0.4 is what this workspace speaks until it moves.
+    #[allow(deprecated)]
     #[test]
     fn the_answer_lists_what_the_dispatcher_routes() {
         let body = answer(handle(&identified(), query(serde_json::json!({}))));

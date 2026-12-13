@@ -358,8 +358,8 @@ async fn authorize_key_document(
     let mut doc =
         vta_sdk::trust_task_sign::build_unsigned(AUTHORIZE_TYPE, terms, key.holder_did(), vtc_did)
             .map_err(|e| format!("could not build the authorization: {e}"))?;
-    doc.issued_at = Some(now);
-    doc.expires_at = Some(now + parse_duration(valid_for)?);
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(now));
+    doc.expires_at = Some(vta_sdk::tt_time::stamp(now + parse_duration(valid_for)?));
     vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, key)
         .await
         .map_err(|e| format!("could not sign the authorization: {e}"))?;
