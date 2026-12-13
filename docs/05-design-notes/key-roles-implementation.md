@@ -1570,10 +1570,15 @@ records `autoRetire` (absent in the request reads as true) and its
   else obtains a retirement without a step-up (#3275 review, L2).
 - **What the approver is shown** (#3275 review, S1). The rotation's step-up
   words (`dids_keys_rotate::step_up_reason`) say what becomes of the replaced
-  key when the overlap ends: with `autoRetire`, "this VTA retires the key it
-  replaces itself, on your authority, with no further approval", at the
-  requested `overlapUntil` or "24 hours after the switch"; without, that it
-  stays published until retired by request. The words come from the request,
+  key when the overlap ends: with `autoRetire`, that this VTA retires the old
+  key itself, on the approver's authority, unless their access or its policy
+  no longer allows it then (#3275 re-review, N2), at the requested
+  `overlapUntil` "or just after the switch if that is later" (the schedule's
+  `effective_overlap_until`, since publication can move the switch; N1) or
+  "24 hours after the switch"; without, that it stays published until
+  retired by request. `approve-request` caps the reason at 500 characters,
+  so the words are terse; a test holds them under it with a DID and version
+  id as long as real ones. The words come from the request,
   which the plan's digest binds. **Not in the preview:** the pinned
   `IdentityChangePreview` and its `IdentityChange` items are
   `additionalProperties: false` with no member for it (a `retireKey` change
@@ -1615,16 +1620,22 @@ records `autoRetire` (absent in the request reads as true) and its
   `success`); `Deferred` — another change in flight or outstanding, its own
   plan being applied, a publish not yet confirmed, a plan the head moved
   past, the rotation ended meanwhile — logged at debug, never audited or
-  alerted, tried next pass; `Withheld` — no initiator recorded, the
+  alerted, tried next pass, with a warning once a run of deferrals has lasted
+  six hours (`DEFERRED_WARN_SECS`) and as often again (#3275 re-review, L-a);
+  a plan unknown to its caller or for a different request is no race and is
+  refused `previewStale` (L-b); `Withheld` — no initiator recorded, the
   initiator's authority gone or not reaching the cell, a rule asking for
   step-up or consent, the identity no longer held — warned and audited
-  `denied` (`withheld=true`) once per process for each distinct state, never
-  `security_alert`, which would fire for ever on a row nothing in the VTA can
+  `denied` (`withheld=true`) once per process for each distinct state and
+  warned of daily while it stands (L-a), never `security_alert`, which would fire for ever on a row nothing in the VTA can
   fix; `Refused` — anything else, a policy `deny` included — `security_alert`
   and audited `denied` when the state is first met or changes, then at most
-  every 24 h while it stands. The quiet window is keyed on the whole state
-  (class, code, reason), so an earlier, different outcome never silences a
-  refusal's audit row. The record is in memory, so a restart reports each
+  every 24 h while it stands. The quiet window is keyed on the whole state —
+  kind, a stable class (`noInitiator`, `noAclEntry`, `outOfReach`,
+  `identityGone`, `policyApproval`, `policyDenied`, `policyUnavailable`,
+  `family`, `ownIdentity`, `internal`) and the code, never the reason's
+  words, which may carry an error's text that changes every pass (L-c) — so
+  an earlier, different outcome never silences a refusal's audit row. The record is in memory, so a restart reports each
   standing state once more.
 - **Where the trigger lives.** In the key-role reconciler's pass
   (`key_role_reconcile::spawn`), after it settles the stalled plans: 30 s after
@@ -1676,7 +1687,10 @@ records `autoRetire` (absent in the request reads as true) and its
   dead attempt of the same plan left (a resume takes an unprepared claim
   once its lease has passed) are lifted first, as the reconciler's `settle`
   does, or the successor would stay out of force with nothing in flight to
-  lift it (#3275 review, S2). The check is never for a revocation for
+  lift it (#3275 review, S2). If they cannot be lifted, a plan handed back
+  stays claimed for the reconciler, and a raise is still set aside and the
+  plans set aside for it put back, its marks keeping their keys refused
+  until resolved as orphaned (#3275 re-review, N4). The check is never for a revocation for
   compromise (VTI-KEY-182): none reaches it today, and step 10c must not
   inherit it (#3275 review, L4). A same-identity
   same-path record (another role key of the identity holding the secret of

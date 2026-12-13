@@ -67,8 +67,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
-    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
-    requires_bound_step_up,
+    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, StaleReason, new_preview_id,
+    request_digest, requires_bound_step_up,
 };
 use vta_key_roles::retire::{
     PublishedRoleKey, RetireError, Retirement, decide, published_key, retirable, retire_key,
@@ -1225,14 +1225,20 @@ async fn apply(
     Ok(KeyRoleRetire::Applied(response))
 }
 
-/// An apply that applied nothing, as `vta/dids/keys/retire` answers it.
 /// [`apply_error`] for a scheduled retirement: a state the next pass gets
 /// past is waited out, never refused (#3275 review, S3) — a plan the head
-/// moved past or that lapsed (the next pass plans it afresh), its claim held
-/// by an attempt still within its lease, another change in flight, a publish
-/// not yet confirmed (the reconciler finishes it).
+/// moved past, that lapsed, was superseded or applied (the next pass plans it
+/// afresh, or finds nothing due), its claim held by an attempt still within
+/// its lease, another change in flight, a publish not yet confirmed (the
+/// reconciler finishes it). A plan unknown to its own caller, or computed for
+/// a different request, is no race — the pass applies the `previewId` it has
+/// just made, from the request its row fixes — so it is refused, never
+/// waited out (#3275 re-review, L-b).
 fn scheduled_apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
     match e {
+        ApplyError::Stale(reason @ (StaleReason::Unknown | StaleReason::DifferentRequest)) => {
+            apply_error(ApplyError::Stale(reason), did)
+        }
         ApplyError::Stale(reason) => KeyRoleRetireError::Wait(reason.message().to_string()),
         ApplyError::BeingApplied => {
             KeyRoleRetireError::Wait(format!("this change to {did} is being applied"))
@@ -1246,6 +1252,7 @@ fn scheduled_apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
     }
 }
 
+/// An apply that applied nothing, as `vta/dids/keys/retire` answers it.
 fn apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
     match e {
         ApplyError::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
