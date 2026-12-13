@@ -500,7 +500,7 @@ async fn execute(
     let reason = reason.filter(|r| !r.trim().is_empty());
     match rec.act {
         Act::BreakGlassReview => {
-            use vti_specs::git_ns::right::{ratify::v0_2 as ratify, revoke::v0_4 as revoke};
+            use vti_specs::git_ns::right::{ratify::v0_3 as ratify, revoke::v0_5 as revoke};
             if approve {
                 let mut body = json!({
                     "right": p["right"],

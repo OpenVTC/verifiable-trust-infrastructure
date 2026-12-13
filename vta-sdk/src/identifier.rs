@@ -69,8 +69,12 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<(), ValidationErr
     Ok(())
 }
 
-/// The longest DID [`validate_did_core`] accepts.
-pub const MAX_DID_CORE_LEN: usize = 1024;
+/// The longest DID [`validate_did_core`] accepts: 4,096 characters, the
+/// `Did` of `git-ns/_shared/0.7` (trust-tasks-tf #1544), so an ML-DSA-65 or
+/// -87 `did:key` (up to 3,552) passes. A task version whose schema admits
+/// less (`git-ns/_shared/0.6`'s 2,048) is held to that by its generated type,
+/// which reads the request before this check runs.
+pub const MAX_DID_CORE_LEN: usize = 4096;
 
 /// A DID as DID-core's ABNF has it, and nothing else:
 ///

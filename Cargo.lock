@@ -12517,6 +12517,7 @@ dependencies = [
  "uuid",
  "vta-cli-common",
  "vta-sdk",
+ "vta-signing",
  "vta-test-support",
  "vtc-audit",
  "vtc-client",

@@ -147,7 +147,7 @@ pub enum GitCommands {
     },
     /// Break the glass: record for this profile's DID an elevated right it
     /// may already grant but, under separation of duties, not to itself
-    /// (`git-ns/right/break-glass/0.2`). Needs a passkey gesture bound to this
+    /// (`git-ns/right/break-glass/0.3`). Needs a passkey gesture bound to this
     /// one request, takes effect at once, never lapses, and is announced to
     /// every other administrator until one ratifies or revokes it.
     BreakGlass {
@@ -174,7 +174,7 @@ pub enum GitCommands {
         invite: String,
     },
     /// Ratify another member's break-glass, turning it into an ordinary grant
-    /// (`git-ns/right/ratify/0.2`).
+    /// (`git-ns/right/ratify/0.3`).
     Ratify {
         /// Who broke the glass.
         #[arg(long)]
@@ -896,7 +896,7 @@ fn finish_link(
     }
 }
 
-/// `git-ns/view/0.6`'s `accounts`, one line each.
+/// `git-ns/view/0.7`'s `accounts`, one line each.
 fn account_lines(accounts: &Value) -> Vec<String> {
     accounts
         .as_array()
@@ -914,7 +914,7 @@ fn account_lines(accounts: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The forge id of the account linked on `forge`, from `git-ns/view/0.6`'s
+/// The forge id of the account linked on `forge`, from `git-ns/view/0.7`'s
 /// `accounts`.
 fn linked_account_id(accounts: &Value, forge: &str) -> Option<String> {
     accounts
@@ -1060,10 +1060,23 @@ async fn send_with_step_up(
     did: &str,
     key: &HolderKey,
 ) -> CliResult<Value> {
-    for _ in 0..3 {
-        match client.git_ns_send_signed::<Value>(type_uri, doc).await {
+    let mut type_uri = type_uri.to_string();
+    let mut doc = doc.to_string();
+    for _ in 0..4 {
+        match client.git_ns_send_signed::<Value>(&type_uri, &doc).await {
             Ok(v) => return Ok(v),
             Err(e) => {
+                // A community that does not serve this version yet is asked
+                // at the one before it (trust-tasks-tf #1544), signed afresh:
+                // the same payload, so the same operation and digest.
+                if let Some(older) = vtc_client::git_ns::superseded_by(&type_uri)
+                    && task_error(&e).is_some_and(|(code, _)| code == "unsupportedType")
+                {
+                    let sent: Value = serde_json::from_str(&doc)?;
+                    doc = client.git_ns_sign(older, &sent["payload"], key).await?;
+                    type_uri = older.to_string();
+                    continue;
+                }
                 let Some(req) = vtc_client::git_ns::step_up_request(&e) else {
                     return Err(explain(e, did));
                 };
@@ -1258,7 +1271,7 @@ fn break_glass_flag(record: &Value) -> String {
     }
 }
 
-/// The break-glass records of a `git-ns/view/0.6` answer asked for with
+/// The break-glass records of a `git-ns/view/0.7` answer asked for with
 /// `breakGlass: true`, each with its `namespace` and its `state` —
 /// `unratified`, `pending` (not yet in effect) or `ratified` — unratified and
 /// pending first, newest first within each.
@@ -1462,7 +1475,7 @@ async fn run_task(
             if let Some(r) = reason {
                 payload["reason"] = json!(r);
             }
-            let payload: specs::right::grant::v0_4::Payload = serde_json::from_value(payload)
+            let payload: specs::right::grant::v0_5::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that grant is not well formed: {e}"))?;
             let v = send_change(
                 client,
@@ -1491,7 +1504,7 @@ async fn run_task(
             if let Some(r) = reason {
                 payload["reason"] = json!(r);
             }
-            let payload: specs::right::revoke::v0_4::Payload = serde_json::from_value(payload)
+            let payload: specs::right::revoke::v0_5::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that revocation is not well formed: {e}"))?;
             let resp = client
                 .git_ns_revoke(&payload, &key)
@@ -1524,7 +1537,7 @@ async fn run_task(
             if !owners.is_empty() {
                 payload["owners"] = json!(owners);
             }
-            let payload: specs::repo::create::v0_4::Payload = serde_json::from_value(payload)
+            let payload: specs::repo::create::v0_5::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that repository is not well formed: {e}"))?;
             let v = send_change(
                 client,
@@ -1789,7 +1802,7 @@ async fn run_task(
                 "resource": resource.to_lowercase(),
                 "justification": justification,
             });
-            let payload: specs::right::break_glass::v0_2::Payload = serde_json::from_value(payload)
+            let payload: specs::right::break_glass::v0_3::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that break-glass is not well formed: {e}"))?;
             let type_uri = vtc_client::git_ns::GIT_NS_BREAK_GLASS_TYPE;
             let doc = client.git_ns_sign(type_uri, &payload, &key).await?;
@@ -1819,7 +1832,7 @@ async fn run_task(
             if let Some(s) = statement {
                 payload["statement"] = json!(s);
             }
-            let payload: specs::right::ratify::v0_2::Payload = serde_json::from_value(payload)
+            let payload: specs::right::ratify::v0_3::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that ratification is not well formed: {e}"))?;
             let resp = client
                 .git_ns_ratify(&payload, &key)
@@ -1983,7 +1996,7 @@ async fn run_task(
                 subject,
                 reason,
             )?;
-            let payload: specs::drift::resolve::v0_4::Payload = serde_json::from_value(payload)
+            let payload: specs::drift::resolve::v0_5::Payload = serde_json::from_value(payload)
                 .map_err(|e| format!("that resolution is not well formed: {e}"))?;
             let v = send_change(
                 client,
@@ -2131,7 +2144,7 @@ mod tests {
                 }
             })
         );
-        let _: specs::drift::resolve::v0_4::Payload = serde_json::from_value(p).unwrap();
+        let _: specs::drift::resolve::v0_5::Payload = serde_json::from_value(p).unwrap();
 
         // An adopt names its recipient (drift/resolve 0.3).
         let p = drift_payload(
@@ -2147,7 +2160,7 @@ mod tests {
         .unwrap();
         assert_eq!(p["subject"], json!(BOB));
         assert_eq!(p["action"], "adopt");
-        let _: specs::drift::resolve::v0_4::Payload = serde_json::from_value(p).unwrap();
+        let _: specs::drift::resolve::v0_5::Payload = serde_json::from_value(p).unwrap();
 
         let err =
             |action, kind, id: Option<&str>, observed: Option<&str>, subject: Option<&str>| {
@@ -2251,7 +2264,7 @@ mod tests {
             "repo": { "resource": "github.com/acme/gadgets" },
             "ext": { "org.openvtc": { "selfGrantWaived": {
                 "mode": "singleAdministrator",
-                "requirement": "git-ns/right/grant/0.4#rule-7",
+                "requirement": "git-ns/right/grant/0.5#rule-7",
                 "right": "git.repo.own",
                 "resource": "github.com/acme/gadgets",
             } } },

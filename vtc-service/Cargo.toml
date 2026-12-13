@@ -449,6 +449,9 @@ qrcode = { workspace = true }
 # `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
 # they hold.
 vti-webauthn = { path = "../vti-webauthn", features = ["test-store"] }
+# An ML-DSA-87 `did:key` (3,552 characters at most) for the git-ns versions
+# whose DIDs admit 4,096 characters (trust-tasks-tf #1544).
+vta-signing = { path = "../vta-signing" }
 trust-tasks-rs = { workspace = true }
 # Signs ES256K holder signatures in tests; the service only verifies them,
 # through `vta_sdk::jws`.

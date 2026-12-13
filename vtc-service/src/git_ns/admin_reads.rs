@@ -2,26 +2,26 @@
 //! Trust Tasks — what the admin console's *Repos* plugin and `cnm git`'s
 //! listings render:
 //!
-//! - `git-ns/namespace/list/0.2` — the administered namespaces, with their
+//! - `git-ns/namespace/list/0.3` — the administered namespaces, with their
 //!   admins, bridge, role map and forge status ([`namespace_list`]);
-//! - `git-ns/repo/list/0.2` — the repositories in them, with owners, right
+//! - `git-ns/repo/list/0.3` — the repositories in them, with owners, right
 //!   counts, bootstrap, sync and the bridge's report ([`repo_list`]);
-//! - `git-ns/view/0.6` — `git-ns/view` with `scope: administrator` (every
+//! - `git-ns/view/0.7` — `git-ns/view` with `scope: administrator` (every
 //!   record and reason in the administered namespaces) and `breakGlass: true`
 //!   (only break-glass records) ([`view_v5`]);
-//! - `git-ns/right/list/0.3` — every right the VTC knows of, recorded and
+//! - `git-ns/right/list/0.4` — every right the VTC knows of, recorded and
 //!   role-derived, across every namespace ([`right_list`]);
-//! - `git-ns/right/issued-by-departed/0.3` — recorded rights whose granter has
+//! - `git-ns/right/issued-by-departed/0.4` — recorded rights whose granter has
 //!   since left, grouped by granter ([`right_issued_by_departed`]);
-//! - `git-ns/bridge/job/list/0.4` — bridge jobs in the namespaces the caller
+//! - `git-ns/bridge/job/list/0.5` — bridge jobs in the namespaces the caller
 //!   administers, with kind, queue state and last error
 //!   ([`bridge_job_list`]);
-//! - `git-ns/projection/show/0.3` — what is published to the Trust Registry,
+//! - `git-ns/projection/show/0.4` — what is published to the Trust Registry,
 //!   and how many records the next reconciliation pass will change
 //!   ([`projection_show`]);
-//! - `git-ns/account/list/0.2` — every member's linked forge account,
+//! - `git-ns/account/list/0.3` — every member's linked forge account,
 //!   community-wide ([`account_list`]);
-//! - `git-ns/activity/list/0.3` — rights changes, drift and bridge jobs in the
+//! - `git-ns/activity/list/0.4` — rights changes, drift and bridge jobs in the
 //!   namespaces the caller administers, newest first ([`activity_list`]).
 //!
 //! They replace the bearer-authenticated `GET /v1/git-ns/{namespaces,repos,
@@ -81,15 +81,15 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use serde_json::{Value, json};
-pub(crate) use vti_specs::git_ns::account::list::v0_2 as account_list;
-pub(crate) use vti_specs::git_ns::activity::list::v0_3 as activity_list;
-pub(crate) use vti_specs::git_ns::bridge::job::list::v0_4 as bridge_job_list;
-pub(crate) use vti_specs::git_ns::namespace::list::v0_2 as namespace_list;
-pub(crate) use vti_specs::git_ns::projection::show::v0_3 as projection_show;
-pub(crate) use vti_specs::git_ns::repo::list::v0_2 as repo_list;
-pub(crate) use vti_specs::git_ns::right::issued_by_departed::v0_3 as right_issued_by_departed;
-pub(crate) use vti_specs::git_ns::right::list::v0_3 as right_list;
-pub(crate) use vti_specs::git_ns::view::v0_6 as view_wire;
+pub(crate) use vti_specs::git_ns::account::list::v0_3 as account_list;
+pub(crate) use vti_specs::git_ns::activity::list::v0_4 as activity_list;
+pub(crate) use vti_specs::git_ns::bridge::job::list::v0_5 as bridge_job_list;
+pub(crate) use vti_specs::git_ns::namespace::list::v0_3 as namespace_list;
+pub(crate) use vti_specs::git_ns::projection::show::v0_4 as projection_show;
+pub(crate) use vti_specs::git_ns::repo::list::v0_3 as repo_list;
+pub(crate) use vti_specs::git_ns::right::issued_by_departed::v0_4 as right_issued_by_departed;
+pub(crate) use vti_specs::git_ns::right::list::v0_4 as right_list;
+pub(crate) use vti_specs::git_ns::view::v0_7 as view_wire;
 
 use super::bridge::{self, BridgeJob};
 use super::model::{RepoState, Resource, Right, RightRow, Scope};
@@ -301,7 +301,7 @@ pub struct GitNsStepOutcome {
 pub struct GitNsLastCheck {
     /// In the forge's words (`success`, `failure`).
     pub conclusion: String,
-    /// When the check run concluded (`git-ns/repo/list/0.2`; `at` in 0.1).
+    /// When the check run concluded (`git-ns/repo/list/0.3`; `at` in 0.1).
     pub concluded_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
@@ -464,9 +464,9 @@ fn bounded_opt(s: Option<&String>, max: usize) -> Option<String> {
     s.map(|s| bounded(s, max)).filter(|s| !s.is_empty())
 }
 
-// ── git-ns/namespace/list/0.2 ───────────────────────────────────────────────
+// ── git-ns/namespace/list/0.3 ───────────────────────────────────────────────
 
-/// `git-ns/namespace/list/0.2`.
+/// `git-ns/namespace/list/0.3`.
 pub(crate) async fn namespace_list(
     state: &AppState,
     actor: &str,
@@ -552,9 +552,9 @@ pub(crate) async fn namespace_list(
     )?)
 }
 
-// ── git-ns/repo/list/0.2 ────────────────────────────────────────────────────
+// ── git-ns/repo/list/0.3 ────────────────────────────────────────────────────
 
-/// `git-ns/repo/list/0.2`.
+/// `git-ns/repo/list/0.3`.
 pub(crate) async fn repo_list(
     state: &AppState,
     actor: &str,
@@ -660,9 +660,9 @@ fn last_check(v: &Value) -> Option<GitNsLastCheck> {
     })
 }
 
-// ── git-ns/view/0.6 ─────────────────────────────────────────────────────────
+// ── git-ns/view/0.7 ─────────────────────────────────────────────────────────
 
-/// `git-ns/view/0.6`: the member's view, or with `scope: administrator` every
+/// `git-ns/view/0.7`: the member's view, or with `scope: administrator` every
 /// record in the namespaces the caller administers; either narrowed to
 /// break-glass records with `breakGlass: true`. `delegated` is a member-portal
 /// sign-in key reading as `actor` ([`super::tasks::handle_view`]), which gets
@@ -738,7 +738,7 @@ pub(crate) async fn read_view(
     Ok(wire::into(v)?)
 }
 
-// ── git-ns/right/list/0.3 and git-ns/right/issued-by-departed/0.3 ──────────
+// ── git-ns/right/list/0.4 and git-ns/right/issued-by-departed/0.4 ──────────
 
 /// One git right, recorded or role-derived — `AdminRightRow` of the shared
 /// schema. Both tasks below produce it; only `git-ns/right/list` fills
@@ -767,7 +767,7 @@ pub struct GitNsRightRow {
     /// Whether the granter has since left the community.
     pub granter_departed: bool,
     /// Present exactly when the subject gave themselves this right through
-    /// `git-ns/right/break-glass/0.2`. Unratified while `ratifiedBy` is absent.
+    /// `git-ns/right/break-glass/0.3`. Unratified while `ratifiedBy` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub break_glass: Option<GitNsBreakGlassMark>,
 }
@@ -870,7 +870,7 @@ async fn right_row(
     })
 }
 
-/// `git-ns/right/list/0.3`.
+/// `git-ns/right/list/0.4`.
 pub(crate) async fn right_list(
     state: &AppState,
     actor: &str,
@@ -948,7 +948,12 @@ pub(crate) async fn right_list(
     rights.sort_by(|a, b| (&a.resource, &a.subject).cmp(&(&b.resource, &b.subject)));
     let filters =
         json!({ "resource": p.resource.as_ref().map(|r| r.to_string()), "subject": subject });
-    let (page, next_cursor) = page_of(rights, &filters, p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        rights,
+        &filters,
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let list = GitNsRightList {
         rights: page,
         next_cursor,
@@ -958,7 +963,7 @@ pub(crate) async fn right_list(
     )?)
 }
 
-/// `git-ns/right/issued-by-departed/0.3`.
+/// `git-ns/right/issued-by-departed/0.4`.
 pub(crate) async fn right_issued_by_departed(
     state: &AppState,
     actor: &str,
@@ -988,7 +993,12 @@ pub(crate) async fn right_issued_by_departed(
             rights: out,
         });
     }
-    let (page, next_cursor) = page_of(granters, &json!({}), p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        granters,
+        &json!({}),
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let grants = GitNsDepartedGrants {
         cascade_on_departure: settings.cascade_on_departure,
         granters: page,
@@ -999,7 +1009,7 @@ pub(crate) async fn right_issued_by_departed(
     )?)
 }
 
-// ── git-ns/bridge/job/list/0.4 ──────────────────────────────────────────────
+// ── git-ns/bridge/job/list/0.5 ──────────────────────────────────────────────
 
 /// One bridge job, as the administrator's console shows it.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -1065,7 +1075,7 @@ fn job_row(j: &BridgeJob) -> GitNsJobRow {
     }
 }
 
-/// The administrator's job list (`git-ns/bridge/job/list/0.4`): every job,
+/// The administrator's job list (`git-ns/bridge/job/list/0.5`): every job,
 /// `closePullRequest` with its pull request's `number`.
 pub(crate) async fn bridge_job_list(
     state: &AppState,
@@ -1094,7 +1104,12 @@ pub(crate) async fn bridge_job_list(
     jobs.sort_by_key(|j| std::cmp::Reverse(j.created_at));
     let rows: Vec<GitNsJobRow> = jobs.iter().map(job_row).collect();
     let filters = json!({ "namespace": namespace, "state": state_filter });
-    let (page, next_cursor) = page_of(rows, &filters, p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        rows,
+        &filters,
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let list = GitNsJobList {
         jobs: page,
         next_cursor,
@@ -1104,7 +1119,7 @@ pub(crate) async fn bridge_job_list(
     )?)
 }
 
-// ── git-ns/projection/show/0.3 ──────────────────────────────────────────────
+// ── git-ns/projection/show/0.4 ──────────────────────────────────────────────
 
 /// One record published to the Trust Registry.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -1182,7 +1197,12 @@ pub(crate) async fn projection_show(
         (&a.resource, &a.action, &a.entity).cmp(&(&b.resource, &b.action, &b.entity))
     });
     let filters = json!({ "resource": p.resource.as_ref().map(|r| r.to_string()) });
-    let (page, next_cursor) = page_of(published, &filters, p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        published,
+        &filters,
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let projection = GitNsProjection {
         registry_configured,
         published: page,
@@ -1194,7 +1214,7 @@ pub(crate) async fn projection_show(
     )?)
 }
 
-// ── git-ns/account/list/0.2 ──────────────────────────────────────────────────
+// ── git-ns/account/list/0.3 ──────────────────────────────────────────────────
 
 /// One member's account on one forge, as linked through `git-ns/account/link`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -1284,7 +1304,12 @@ pub(crate) async fn account_list(
     }
     accounts.sort_by(|a, b| (&a.member, &a.account.forge).cmp(&(&b.member, &b.account.forge)));
     let filters = json!({ "member": member_filter, "forge": forge_filter });
-    let (page, next_cursor) = page_of(accounts, &filters, p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        accounts,
+        &filters,
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let list = GitNsAccountList {
         accounts: page,
         next_cursor,
@@ -1294,13 +1319,13 @@ pub(crate) async fn account_list(
     )?)
 }
 
-// ── git-ns/activity/list/0.3 ────────────────────────────────────────────────
+// ── git-ns/activity/list/0.4 ────────────────────────────────────────────────
 
 /// One thing that happened in a namespace.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GitNsActivityItem {
-    /// When it happened (`git-ns/activity/list/0.3`; `at` before it).
+    /// When it happened (`git-ns/activity/list/0.4`; `at` before it).
     pub occurred_at: String,
     /// `gitNs.right.granted`, `gitNs.repo.renamed`, `gitNs.drift.reported`,
     /// `gitNs.job.createRepo`, …
@@ -1405,7 +1430,12 @@ pub(crate) async fn activity_list(
     items.sort_by(|(a, _), (b, _)| b.cmp(a));
     let rows: Vec<GitNsActivityItem> = items.into_iter().map(|(_, i)| i).collect();
     let filters = json!({ "namespace": named });
-    let (page, next_cursor) = page_of(rows, &filters, p.cursor.as_deref(), p.limit)?;
+    let (page, next_cursor) = page_of(
+        rows,
+        &filters,
+        p.cursor.as_deref().map(String::as_str),
+        p.limit,
+    )?;
     let activity = GitNsActivity {
         items: page,
         next_cursor,
