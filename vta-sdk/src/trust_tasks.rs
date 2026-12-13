@@ -3651,14 +3651,28 @@ pub const TASK_HCP_GRANTS_REQUEST_0_3: &str =
 /// `hcp/management-client/get/0.1` — an administrator reads which Management
 /// Client grant requests are put to, where that choice comes from, when it was
 /// last seen on each transport, and whether a request could reach it now.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str =
     <vti_specs::hcp::management_client::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/get/0.2` — 0.1 with every DID it answers bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_2: &str =
+    <vti_specs::hcp::management_client::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/management-client/set/0.1` — an administrator unrestricted in scope
 /// names the Management Client grant requests are put to; replacing a
 /// different one needs that Management Client's own act.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str =
     <vti_specs::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/set/0.2` — 0.1 with `did` and every DID it answers bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_2: &str =
+    <vti_specs::hcp::management_client::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/elect/0.1` — the person's Management Client sends their
 /// election of persistence for a request they approved (HCP 6.1.4).
@@ -3687,8 +3701,15 @@ pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
 /// requested, held, resumed, cancelled, applied or lapsed (trust-tasks-tf
 /// #1512). **Sent** by the VTA, never served by it; the key's acknowledgement
 /// (`#response`) is what the VTA receives.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
     <vti_specs::hcp::management_client::removal_notice::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/management-client/removal-notice/0.2` — 0.1 with every DID it names bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str =
+    <vti_specs::hcp::management_client::removal_notice::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
 /// provider to fetch a site's signed `hcp/grants/request` from the site, after
@@ -3696,8 +3717,15 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
 /// fetches it (leg B, the same Type URI, sent by the VTA), holds it for the
 /// person's consent as a request whose issuer is the site, and answers with
 /// its `threadId`.
+#[allow(deprecated)] // superseded by 0.2, still served
 pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_1: &str =
     <vti_specs::hcp::grants::fetch_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `hcp/grants/fetch-request/0.2` — 0.1 with `sitePeerDid` bounded at 4,096
+/// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
+/// (trust-tasks-tf #1543, under #1541).
+pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_2: &str =
+    <vti_specs::hcp::grants::fetch_request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `hcp/grants/issued/0.1` — the provider pushes a grant the person approved,
 /// with its access token, to the Context Client whose request it was, at its
@@ -3930,13 +3958,17 @@ pub const HCP_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_2,
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
     TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
@@ -4554,13 +4586,17 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_GRANTS_REQUEST_0_2,
     TASK_HCP_GRANTS_REQUEST_0_3,
     TASK_HCP_MANAGEMENT_CLIENT_GET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_SET_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
     TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1,
+    TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2,
     TASK_HCP_GRANTS_ELECT_0_1,
     TASK_HCP_GRANTS_RENEW_0_1,
     TASK_HCP_GRANTS_REVOKE_0_1,
     TASK_HCP_GRANTS_REVOKED_0_1,
     TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_2,
     TASK_HCP_GRANTS_ISSUED_0_1,
     TASK_HCP_ENTRIES_QUERY_0_1,
     TASK_HCP_ENTRIES_CREATE_0_1,
@@ -4671,7 +4707,7 @@ mod tests {
     /// all pinned versions.
     #[test]
     fn hcp_uris_are_catalogued_pinned_hcp_tasks() {
-        assert_eq!(HCP_URIS.len(), 52);
+        assert_eq!(HCP_URIS.len(), 56);
         for uri in HCP_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(

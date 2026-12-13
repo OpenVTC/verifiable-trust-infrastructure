@@ -144,7 +144,7 @@ use vti_specs::hcp::grants::revoke::v0_1 as grants_revoke;
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
 use vti_specs::hcp::import::v0_1 as import;
 use vti_specs::hcp::import::v0_2 as import_0_2;
-use vti_specs::hcp::management_client::set::v0_1 as management_client_set;
+use vti_specs::hcp::management_client::set::v0_2 as management_client_set;
 use vti_specs::hcp::rules::list::v0_1 as rules_list;
 use vti_specs::hcp::rules::remove::v0_1 as rules_remove;
 use vti_specs::hcp::rules::set::v0_1 as rules_set;
@@ -160,12 +160,12 @@ use vta_sdk::trust_tasks::{
     TASK_HCP_ENTRIES_REVISE_0_2, TASK_HCP_ENTRIES_REVISE_0_3, TASK_HCP_ENTRIES_SET_CATEGORIES_0_1,
     TASK_HCP_ENTRIES_WITHDRAW_0_1, TASK_HCP_ENTRIES_WITHDRAW_0_2, TASK_HCP_ENTRIES_WITHDRAW_0_3,
     TASK_HCP_EXPORT_0_1, TASK_HCP_EXPORT_INITIATE_0_1, TASK_HCP_GRANTS_ELECT_0_1,
-    TASK_HCP_GRANTS_FETCH_REQUEST_0_1, TASK_HCP_GRANTS_LIST_0_1, TASK_HCP_GRANTS_READ_OWN_0_1,
-    TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_RENEW_0_1, TASK_HCP_GRANTS_REQUEST_0_1,
-    TASK_HCP_GRANTS_REQUEST_0_2, TASK_HCP_GRANTS_REQUEST_0_3, TASK_HCP_GRANTS_REVOKE_0_1,
-    TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1, TASK_HCP_IMPORT_0_2,
-    TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1, TASK_HCP_RULES_REMOVE_0_1,
-    TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
+    TASK_HCP_GRANTS_FETCH_REQUEST_0_1, TASK_HCP_GRANTS_FETCH_REQUEST_0_2, TASK_HCP_GRANTS_LIST_0_1,
+    TASK_HCP_GRANTS_READ_OWN_0_1, TASK_HCP_GRANTS_RELINQUISH_0_1, TASK_HCP_GRANTS_RENEW_0_1,
+    TASK_HCP_GRANTS_REQUEST_0_1, TASK_HCP_GRANTS_REQUEST_0_2, TASK_HCP_GRANTS_REQUEST_0_3,
+    TASK_HCP_GRANTS_REVOKE_0_1, TASK_HCP_GRANTS_REVOKED_0_1, TASK_HCP_IMPORT_0_1,
+    TASK_HCP_IMPORT_0_2, TASK_HCP_IMPORT_INITIATE_0_1, TASK_HCP_RULES_LIST_0_1,
+    TASK_HCP_RULES_REMOVE_0_1, TASK_HCP_RULES_SET_0_1, TASK_HCP_SHARES_REPORT_0_1,
 };
 
 use crate::auth::AuthClaims;
@@ -173,7 +173,7 @@ use crate::server::AppState;
 
 use super::helpers::{
     TrustTaskOutcome, next_step_response, parse_payload, reject_declared_as_declared,
-    reject_declared_with_details, reject_with_code, silence, success_response,
+    reject_declared_with_details, reject_with, reject_with_code, silence, success_response,
 };
 
 /// The bare request Type URI of `type_uri` (no `#request`).
@@ -264,8 +264,10 @@ pub(crate) fn is_notice_answer(type_uri: &str) -> bool {
 /// Whether `type_uri` is a key's acknowledgement of an
 /// `hcp/management-client/removal-notice`: its `#response`.
 fn is_removal_notice_answer(type_uri: &str) -> bool {
-    type_uri.strip_suffix("#response")
-        == Some(vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1)
+    type_uri.strip_suffix("#response").is_some_and(|u| {
+        u == vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1
+            || u == vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2
+    })
 }
 
 /// Whether a request or response of `type_uri` carries an access token: every
@@ -396,7 +398,8 @@ fn event_kind(type_uri: &str) -> Option<HcpEventKind> {
             || u == TASK_HCP_GRANTS_REQUEST_0_3
             || u == TASK_HCP_GRANTS_ELECT_0_1
             || u == TASK_HCP_GRANTS_RENEW_0_1
-            || u == TASK_HCP_GRANTS_FETCH_REQUEST_0_1 =>
+            || u == TASK_HCP_GRANTS_FETCH_REQUEST_0_1
+            || u == TASK_HCP_GRANTS_FETCH_REQUEST_0_2 =>
         {
             Some(HcpEventKind::GrantIssued)
         }
@@ -2228,7 +2231,7 @@ fn summary_0_1(
         .map_err(|e| HcpError::Internal(format!("disclosure summary 0.1: {e}")))
 }
 
-/// `hcp/management-client/get/0.1` (the suite's question 74; hcp.md §4.4):
+/// `hcp/management-client/get/0.1` and `0.2` (the suite's question 74; hcp.md §4.4):
 /// the Management Client in effect, where the choice comes from, and whether
 /// a grant request could reach it now. Any administrator, in any scope, over a
 /// binding that authenticates its sender, with the issuer proven. A read: a
@@ -2249,12 +2252,50 @@ pub(super) async fn handle_management_client_get(
         return refuse(state, &ctx, &doc, e).await;
     }
     match management_client_view(state).await {
-        Ok(response) => success_response(&doc, response),
+        Ok(response) => success_within_asked(
+            &doc,
+            response,
+            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_GET_0_2,
+        ),
         Err(e) => refuse(state, &ctx, &doc, e).await,
     }
 }
 
-/// `hcp/management-client/set/0.1` (the suite's question 74; hcp.md §4.4):
+/// Answer `response` at the version `doc` asked, or, where that is an earlier
+/// version whose response schema cannot carry it, refuse naming `current`.
+///
+/// `hcp/management-client/{get,set}` 0.1 bound every DID at 2,048 characters
+/// and 0.2 at 4,096 (trust-tasks-tf #1543); the answer is the same otherwise.
+/// A list naming an ML-DSA-65 or -87 `did:key` is answered at 0.2 only, never
+/// with a member 0.1 cannot carry or with a key left out, which would
+/// misreport who governs.
+fn success_within_asked<R: serde::Serialize>(
+    doc: &TrustTask<Value>,
+    response: R,
+    current: &str,
+) -> TrustTaskOutcome {
+    let asked = doc.type_uri.to_string();
+    if asked != current {
+        let fits = serde_json::to_value(&response).ok().and_then(|answer| {
+            vti_specs::schema_index::schema_for(&format!("{asked}#response"))
+                .map(|schema| vta_sdk::schema_cache::check(schema, &answer).is_ok())
+        });
+        if fits != Some(true) {
+            return reject_with(
+                doc,
+                trust_tasks_rs::RejectReason::TaskFailed {
+                    reason: format!(
+                        "the answer names a DID longer than {asked} carries; ask {current}"
+                    ),
+                    details: None,
+                },
+            );
+        }
+    }
+    success_response(doc, response)
+}
+
+/// `hcp/management-client/set/0.1` and `0.2` (the suite's question 74; hcp.md §4.4):
 /// name the person's Management Client. Signed by an administrator
 /// unrestricted in scope, over a binding that authenticates its sender; the
 /// rules are [`vta_hcp::management_client::set`]'s.
@@ -2321,7 +2362,11 @@ pub(super) async fn handle_management_client_set(
         Err(e) => Err(e),
     };
     match outcome {
-        Ok(response) => success_response(&doc, response),
+        Ok(response) => success_within_asked(
+            &doc,
+            response,
+            vta_sdk::trust_tasks::TASK_HCP_MANAGEMENT_CLIENT_SET_0_2,
+        ),
         Err(e) => refuse(state, &ctx, &doc, e).await,
     }
 }
