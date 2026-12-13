@@ -91,7 +91,7 @@ a committed restore; restore KMS reachability and boot again.
 
 ### Keys a change was retiring when the backup was taken
 
-A key-role change (`vta/dids/upgrade`, `vta/dids/keys/rotate`) marks the keys it
+A key-role change (`vta/dids/upgrade`, `vta/dids/keys/retire`) marks the keys it
 will retire before it publishes its entry, and those keys refuse every use from
 then on. The marks are in the backup; the change's plan is not. So after
 restoring a backup taken while such a change was in flight, the key stays

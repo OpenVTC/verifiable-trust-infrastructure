@@ -73,8 +73,16 @@ The method-neutral, pure part of the key-roles work
   use gate: a `staged` key is used for nothing, nor a `retiring` one
   (VTI-KEY-122) — a `messaging` key included, because the session that would
   decrypt with it also encrypts with it. A successor keeps
-  its predecessor's algorithm unless one is named (VTI-KEY-184). Phase 4
-  (auto-retire) is not built: it is step 10's entry.
+  its predecessor's algorithm unless one is named (VTI-KEY-184). Phase 4 by
+  request is `retire`; auto-retire at `overlapUntil` is not built yet.
+- **Retirement** (`retire`): `vta/dids/keys/retire`'s pure rules. `retire_key`
+  takes a method out of its relationship, `keyRoles` and `verificationMethod`
+  and never sets `revoked` (CONVENTIONS §9.1: `revoked` is compromise only).
+  `decide` reads the key's `KeySchedule`: a predecessor before the switch is
+  `notYetActive`, after it the rotation completes; a successor aborts it. A
+  successor retired after the switch never brings its predecessor back
+  (VTI-KEY-122), so the role must still have another key in use
+  (`would_empty`, `wouldEmptyRole`).
 - **Update** (`update`): `check_non_key_change` is `vta/dids/update`'s rule
   that a proposed document leaves every key member — `verificationMethod`,
   each relationship, `keyRoles`, `keyAssurance` and their `@context` terms —

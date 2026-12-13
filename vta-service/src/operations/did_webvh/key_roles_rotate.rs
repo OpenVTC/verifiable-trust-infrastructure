@@ -39,11 +39,15 @@
 //!   `recoveryProof` without `useRecoveryKey: true`, and both commitments at
 //!   once are the framework's `malformedRequest` (the schema's "only with").
 //!
-//! **Phase 4 is not yet built.** Retiring the predecessor at `overlapUntil`
-//! (`autoRetire`, the `did.keys.autoRetire` row of CONVENTIONS §12) is a second
-//! log entry made by the VTA on the initiator's authority; it lands with
-//! `vta/dids/keys/retire` (step 10), which ends an overlap by request. Until
-//! then a retiring predecessor stays listed, and signs nothing (VTI-KEY-122).
+//! **Phase 4 by request only.** `vta/dids/keys/retire` (step 10,
+//! [`super::key_roles_retire`]) ends an overlap by request: it retires the
+//! predecessor once the successor has switched in, or aborts the rotation by
+//! retiring the successor. Retiring the predecessor at `overlapUntil` without
+//! a request (`autoRetire`, the `did.keys.autoRetire` row of CONVENTIONS §12),
+//! a log entry made by the VTA on the initiator's authority, is not built yet:
+//! until it is, a retiring predecessor stays listed and signs nothing
+//! (VTI-KEY-122), and from `overlapUntil` the use gate holds it `retired`
+//! (VTI-KEY-125).
 //!
 //! Every outcome is audited `did.keys.rotate` — applied, held, or refused
 //! with its code — and a stored preview `did.keys.preview`. No key material
