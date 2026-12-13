@@ -12912,7 +12912,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtn"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs",
