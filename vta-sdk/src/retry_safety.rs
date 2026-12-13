@@ -439,6 +439,13 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // switch time: keyed, and replayed (public material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_2, Keyed),
+    // As keys/rotate: a preview writes only a plan, and an apply spends it, so
+    // a repeat cannot retire twice — it resumes the same entry or is refused
+    // `previewStale`. A lost reply to an apply leaves the caller without the
+    // new `versionId` and the rotation's end: keyed, and replayed (public
+    // material only).
+    (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),

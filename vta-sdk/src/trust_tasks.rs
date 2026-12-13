@@ -418,6 +418,20 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_1: &str =
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_2: &str =
     <vti_specs::vta::dids::keys::rotate::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `spec/vta/dids/keys/retire/1.1` — retire a sound key of a key-role
+/// identity on schedule, under preview and a step-up bound to it: completing
+/// a rotation (its predecessor, never before the switch) or aborting one (its
+/// successor), or removing a key `keys/add` added. Auth: context `admin` or
+/// `super-admin`; `super-admin` for `attestation` (CONVENTIONS §7).
+#[allow(deprecated)] // superseded by 1.2, still served
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_1: &str =
+    <vti_specs::vta::dids::keys::retire::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/vta/dids/keys/retire/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
+/// whose `KeyType` adds `mldsa87`.
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str =
+    <vti_specs::vta::dids::keys::retire::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// `spec/vta/dids/upgrade/1.1` — raise an identity's key assurance level,
 /// from level 1 by splitting its single key into roles (CONVENTIONS §3.5).
 /// Auth: `super-admin`.
@@ -4088,6 +4102,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_ADD_1_3,
     TASK_VTA_DIDS_KEYS_ROTATE_1_1,
     TASK_VTA_DIDS_KEYS_ROTATE_1_2,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_1,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_2,
     TASK_VTA_DIDS_UPGRADE_1_1,
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_METHODS_LIST_0_1,

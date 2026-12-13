@@ -577,13 +577,26 @@ async fn activation_batch(
     for record in &scope.foreign {
         alert_foreign(record, did, "met after the change was published");
     }
+    let mut retired_ids = std::collections::HashSet::new();
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
         retired.updated_at = now;
+        retired_ids.insert(retired.key_id.clone());
         batch.require_unchanged(raw_key.clone(), value);
         batch.insert(raw_key, &retired)?;
     }
+    // A key the change takes out of a planned rotation ends its place in it
+    // (CONVENTIONS §10.2): completed, or aborted.
+    end_schedules(
+        keys_ks,
+        &plan,
+        did,
+        &retired_ids,
+        now.timestamp(),
+        &mut batch,
+    )
+    .await?;
     // The plan's pending retirements are spent with it: the records they
     // held are retired in this batch (or were, by an earlier attempt).
     for raw_key in marks_of(keys_ks, &plan.preview_id).await? {
@@ -661,6 +674,88 @@ async fn schedule_switch(
         predecessor_row,
         &side(&switch.replaces, ScheduleSide::Predecessor, successor_id),
     )?;
+    Ok(())
+}
+
+/// End, in `batch`, the planned rotation each key `plan` takes out of `did`
+/// (its `retireKey` / `revokeKey` changes) is on either side of, as of `now`,
+/// the activation time — after the change is published (R2.1).
+///
+/// - The key's own row goes, once its record is out of force: retired in this
+///   batch (`retired`), or already not `active`. A row whose record would stay
+///   active is kept, and alerted: the row may be all that holds the key out of
+///   use.
+/// - **Completion** (the key is the predecessor): the successor's row goes
+///   too, once the switch has passed — it is the key in use from then — so the
+///   role is no longer held by the rotation (`rotationInProgress`). Before the
+///   switch it is kept, and the successor stays `staged` until it.
+/// - **Abort** (the key is the successor): the predecessor's row goes only
+///   while the switch is still ahead, so the predecessor, which never stopped
+///   being the key in use, stays it. From the switch on it is kept: from the
+///   successor's first use the predecessor may never sign again (VTI-KEY-122),
+///   so it stays `retiring`, then `retired` — availability given up, never
+///   the rule.
+///
+/// Each row is removed compare-and-set against what was read.
+async fn end_schedules(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    retired: &std::collections::HashSet<String>,
+    now: i64,
+    batch: &mut Batch,
+) -> Result<(), ActivateError> {
+    for (key_id, _) in plan_removals(plan) {
+        let row = schedule_key(&key_id);
+        let Some(raw) = keys_ks.get_raw(row.clone()).await? else {
+            continue;
+        };
+        let Ok(s) = serde_json::from_slice::<KeySchedule>(&raw) else {
+            // Unreadable: it keeps refusing the key (VTI-KEY-074); left.
+            tracing::warn!(
+                security_alert = true,
+                key_id = %key_id,
+                "a retired key's rotation schedule cannot be read; it is left in place"
+            );
+            continue;
+        };
+        if s.did != did {
+            continue;
+        }
+        let out_of_force = retired.contains(&key_id)
+            || !matches!(
+                keys_ks.get::<KeyRecord>(crate::keys::store_key(&key_id)).await,
+                Ok(Some(ref r)) if r.status == KeyStatus::Active
+            );
+        if out_of_force {
+            batch.require_unchanged(row.clone(), raw.to_vec());
+            batch.remove(row);
+        } else {
+            tracing::error!(
+                security_alert = true,
+                key_id = %key_id,
+                did,
+                "a key taken out of an identity is still active; its rotation schedule is kept"
+            );
+        }
+        let end_counterpart = match s.side {
+            ScheduleSide::Predecessor => now >= s.switch_at,
+            ScheduleSide::Successor => now < s.switch_at,
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        if !end_counterpart {
+            continue;
+        }
+        let other = schedule_key(&s.counterpart);
+        if let Some(other_raw) = keys_ks.get_raw(other.clone()).await?
+            && serde_json::from_slice::<KeySchedule>(&other_raw)
+                .is_ok_and(|o| o.rotation_id == s.rotation_id && o.did == did)
+        {
+            batch.require_unchanged(other.clone(), other_raw.to_vec());
+            batch.remove(other);
+        }
+    }
     Ok(())
 }
 
@@ -762,10 +857,13 @@ struct OwnKey {
 ///   a document can name anyone's), and leaving it would leave the key
 ///   usable. Such a change is refused at preview, at apply and before its
 ///   entry is held, never published.
-/// - Records bound to this identity's roles (the key `keep` binds, a
-///   re-attempt's own records) are neither, even when named by id: step 10's
-///   `keys/retire` / `keys/revoke`, which retire a bound key, must retire it
-///   themselves.
+/// - Records bound to this identity's roles that the change only binds (the
+///   key `keep` binds, a re-attempt's own records: the change's `pending`
+///   keys) are neither. A record bound to this identity that the change takes
+///   **out** — named by id in `removed`, or holding the material of a key
+///   `removed` names — is the identity's own and is retired with the change
+///   (`vta/dids/keys/retire`; VTI-KEY-125), and its secret's other records
+///   with it.
 pub async fn removal_scope(
     keys_ks: &KeyspaceHandle,
     did: &str,
@@ -804,6 +902,9 @@ pub async fn removal_scope(
         .chain(pending.iter().map(|k| k.public_key_multibase.as_str()))
         .filter_map(material)
         .collect();
+    // The material the change takes out, as against what it only binds.
+    let mut removed_materials: HashSet<Vec<u8>> =
+        removed.iter().filter_map(|(_, pk)| material(pk)).collect();
 
     // Every active record, read once; the ones the change names by id add
     // their stored material.
@@ -819,6 +920,7 @@ pub async fn removal_scope(
         let mat = material(&record.public_key);
         if by_id && let Some(m) = &mat {
             materials.insert(m.clone());
+            removed_materials.insert(m.clone());
         }
         records.push((raw_key.to_vec(), value.to_vec(), record, mat, by_id));
     }
@@ -833,8 +935,19 @@ pub async fn removal_scope(
             continue;
         }
         if let Some(b) = binding(keys_ks, &record.key_id).await? {
+            let taken_out = by_id || mat.as_ref().is_some_and(|m| removed_materials.contains(m));
             if b.did != did {
                 scope.foreign.push(record);
+            } else if taken_out {
+                // One of the identity's own role keys, which the change takes
+                // out of its role: retired with it, never left usable
+                // (VTI-KEY-125).
+                own.push(OwnKey {
+                    path: record.derivation_path.clone(),
+                    seed_id: record.seed_id.unwrap_or(0),
+                    material: mat,
+                });
+                scope.retire.push((raw_key, value, record));
             }
             continue;
         }

@@ -7813,6 +7813,126 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids/keys/retire/1.1 and 1.2: a key retired (step 10) ─
+    //
+    // The applied responses — a plain retirement (1.1) and a rotation completed
+    // by retiring its predecessor (1.2) — in the shapes
+    // `operations::did_webvh::key_roles_retire` builds them; the
+    // `trust_tasks::dids_keys_retire` tests parse the live previews and
+    // responses into the same generated types on the way out.
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        let custody = |key: &str| {
+            json!({
+                "exportable": false,
+                "neverExportable": true,
+                "inBackups": true,
+                "protection": "software",
+                "origin": "derived",
+                "keyId": format!("{DID}#{key}"),
+            })
+        };
+        let mut destroyed = custody("z6MkOld");
+        destroyed["destroyed"] = json!(true);
+        let request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#z6MkOld"),
+            "role": "attestation",
+            "rotationId": "pv_0123456789abcdef0123456789abcdef",
+            "expectedVersionId": "3-QmEntry",
+            "reason": "rotation complete",
+        });
+        let applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "retired",
+                "publicKeyMultibase": "z6MkOld",
+                "verificationMethod": format!("{DID}#z6MkOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": destroyed,
+            }, {
+                "role": "attestation",
+                "keyType": "ed25519",
+                "state": "active",
+                "publicKeyMultibase": "z6MkNew",
+                "verificationMethod": format!("{DID}#z6MkNew"),
+                "relationships": ["assertionMethod"],
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "custody": custody("z6MkNew"),
+            }],
+            "rotation": {
+                "rotationId": "pv_0123456789abcdef0123456789abcdef",
+                "role": "attestation",
+                "kind": "planned",
+                "state": "completed",
+                "startedInVersionId": "3-QmEntry",
+                "endedInVersionId": "4-QmEntry",
+                "endedAt": "2026-12-16T12:00:00Z",
+                "cacheHorizonAt": "2026-12-14T12:00:00Z",
+                "activatesAt": "2026-12-14T12:00:00Z",
+                "overlapUntil": "2026-12-15T12:00:00Z",
+                "autoRetire": true,
+                "predecessors": [format!("{DID}#z6MkOld")],
+                "successors": [format!("{DID}#z6MkNew")],
+                "initiatedBy": "did:key:z6MkAdmin",
+                "reason": "rotation complete",
+            },
+        });
+        let plain_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#z6MkAdded"),
+        });
+        let plain_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": true, "artifacts": [] },
+            "keys": [{
+                "role": "operational",
+                "keyType": "ed25519",
+                "state": "retired",
+                "publicKeyMultibase": "z6MkAdded",
+                "verificationMethod": format!("{DID}#z6MkAdded"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": {
+                    "exportable": false,
+                    "neverExportable": false,
+                    "inBackups": true,
+                    "protection": "software",
+                    "origin": "derived",
+                    "keyId": format!("{DID}#z6MkAdded"),
+                },
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_1,
+            checked!(
+                specs::vta::dids::keys::retire::v1_1::Payload,
+                specs::vta::dids::keys::retire::v1_1::Response,
+                plain_request,
+                plain_applied
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_2,
+            checked!(
+                specs::vta::dids::keys::retire::v1_2::Payload,
+                specs::vta::dids::keys::retire::v1_2::Response,
+                request,
+                applied
+            ),
+        ));
+    }
+
     // ─── vta/dids/upgrade/1.1 and 1.2: a raise from level 1 (step 8c-iii) ─
     //
     // The preview and the applied response, in the shapes

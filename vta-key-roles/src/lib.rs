@@ -67,6 +67,7 @@ pub mod listing;
 pub mod plan;
 pub mod registry;
 mod render;
+pub mod retire;
 pub mod role_keys;
 pub mod rotate;
 pub mod update;

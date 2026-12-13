@@ -3197,3 +3197,7 @@ async fn a_deleted_imported_keys_material_is_never_imported_again() {
         "{converted:?}"
     );
 }
+
+// `vta/dids/keys/retire` (key-roles step 10) shares this harness.
+#[path = "dids_keys_retire_tests.rs"]
+mod retire;
