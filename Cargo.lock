@@ -103,7 +103,7 @@ dependencies = [
 [[package]]
 name = "affinidi-bbs"
 version = "0.5.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "bls12_381_plus",
  "hash2curve",
@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "affinidi-cesr"
 version = "0.1.8"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "base64ct",
  "thiserror 2.0.21",
@@ -125,8 +125,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.3"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+version = "0.5.4"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -155,8 +155,7 @@ dependencies = [
 [[package]]
 name = "affinidi-data-integrity"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a52034900cfd67f5bb55ce1c877b27ee48b8ea97d7b96c3b00404d7f23285ac"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -180,9 +179,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed713438834cfdc27d22eaa4e0501b4013d9d4527e4e6f9c9247820fe5eb983f"
+version = "0.6.1"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -205,7 +203,7 @@ dependencies = [
 [[package]]
 name = "affinidi-did-common"
 version = "0.6.4"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -221,8 +219,7 @@ dependencies = [
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
 version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a6e9d39af0475026cb54f3e5c5de2a7a592c38c717b74397b7c90c231a71fb2"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -256,7 +253,7 @@ dependencies = [
 [[package]]
 name = "affinidi-did-resolver-traits"
 version = "0.3.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "thiserror 2.0.21",
@@ -265,7 +262,7 @@ dependencies = [
 [[package]]
 name = "affinidi-did-web"
 version = "0.3.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -280,8 +277,7 @@ dependencies = [
 [[package]]
 name = "affinidi-did-webs"
 version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "becc2c8dc17ecfc444be094860cf9d9ccdc9c63a2ad6be59a0828f200bfd92d7"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -305,9 +301,10 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.2"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+version = "0.2.3"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
+ "base64 0.23.1",
  "bs58",
  "serde",
  "thiserror 2.0.21",
@@ -393,7 +390,7 @@ dependencies = [
 [[package]]
 name = "affinidi-messaging-core"
 version = "0.1.15"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -408,7 +405,7 @@ dependencies = [
 [[package]]
 name = "affinidi-messaging-delivery"
 version = "0.3.5"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "affinidi-messaging-core",
@@ -425,7 +422,7 @@ dependencies = [
 [[package]]
 name = "affinidi-messaging-didcomm"
 version = "0.17.3"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-crypto",
  "base64ct",
@@ -609,7 +606,7 @@ dependencies = [
 [[package]]
 name = "affinidi-messaging-mediator-types"
 version = "0.2.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "regex",
  "serde",
@@ -620,9 +617,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ed1d22e4d0eb3699d21d6123ae5168151c3b19e32036c99318a19473d6c6a6a"
+version = "0.55.2"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -690,7 +686,7 @@ dependencies = [
 [[package]]
 name = "affinidi-net-guard"
 version = "0.1.4"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "reqwest",
  "thiserror 2.0.21",
@@ -765,7 +761,7 @@ dependencies = [
 [[package]]
 name = "affinidi-rdf-encoding"
 version = "0.1.13"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "serde_json",
  "sha2 0.11.3",
@@ -788,8 +784,8 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.3"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+version = "0.7.4"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -826,8 +822,7 @@ dependencies = [
 [[package]]
 name = "affinidi-task-utils"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5518bd20b1b5bf52253bf6ad91b451d6e42e7ef7694a4b404187f73e10e54c7e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-time",
  "dashmap",
@@ -865,8 +860,7 @@ dependencies = [
 [[package]]
 name = "affinidi-tdk-common"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "576e10fd78000adb5eee5fdc5b522a7ff7508aa4634c680d40efa1ac46a81888"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-authentication",
@@ -894,8 +888,7 @@ dependencies = [
 [[package]]
 name = "affinidi-time"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23c893d120ac438ee3d0239fcf80a1753a73fdec787f7dbe04952118760f80af"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "js-sys",
  "serde",
@@ -906,8 +899,7 @@ dependencies = [
 [[package]]
 name = "affinidi-tsp"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ea795161084103500d742df7a3c1cfbe0eb1cd9d2c687d6b1192aff617ca892"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
@@ -946,7 +938,7 @@ dependencies = [
 [[package]]
 name = "agent-names"
 version = "0.3.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "affinidi-net-guard",
@@ -3426,7 +3418,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -3666,8 +3658,7 @@ dependencies = [
 [[package]]
 name = "did-scid"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2981c2c397d79e8f5a0eba05e7af27cc76f3437c289e5eb57201478482eaab5"
+source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=8fcb1070be8ca2bcec7849b3f95005179e1dcb71#8fcb1070be8ca2bcec7849b3f95005179e1dcb71"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",
@@ -13913,48 +13904,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "affinidi-data-integrity"
-version = "0.10.2"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-did-authentication"
-version = "0.5.1"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-did-resolver-cache-sdk"
-version = "0.10.4"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-did-webs"
-version = "0.16.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-messaging-sdk"
-version = "0.54.7"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-task-utils"
-version = "0.1.1"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-tdk-common"
-version = "0.9.0"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "affinidi-tsp"
-version = "0.6.1"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
-
-[[patch.unused]]
-name = "did-scid"
-version = "0.6.2"
-source = "git+https://github.com/affinidi/affinidi-tdk-rs?rev=557f0a2a3152849ef3e5ab6fc85df3887aeac54e#557f0a2a3152849ef3e5ab6fc85df3887aeac54e"
