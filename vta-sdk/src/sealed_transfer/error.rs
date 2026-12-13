@@ -37,6 +37,13 @@ pub enum SealedTransferError {
     )]
     Downgrade { asked: u8, got: u8 },
 
+    /// A producer whose floor is above the suite a recipient offers refuses
+    /// to seal rather than sealing under a weaker one.
+    #[error(
+        "sealed-transfer suite below this producer's minimum: version {got}, minimum {minimum}"
+    )]
+    BelowMinimumVersion { minimum: u8, got: u8 },
+
     #[error("missing chunk(s) for bundle: have {have}, expected {expected}")]
     MissingChunks { have: usize, expected: usize },
 

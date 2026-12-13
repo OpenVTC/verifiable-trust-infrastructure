@@ -439,6 +439,16 @@ proof set must carry under VTI-KEY-222. A name the build does not accept, or a
 list retiring every suite, stops the node from starting rather than being
 ignored.
 
+The same section sets the lowest sealed-transfer suite the node seals to:
+
+```toml
+[crypto]
+min_sealed_transfer_version = 3   # 1 X25519, 2 X-Wing, 3 ML-KEM-1024
+```
+
+A recipient that offers only an older suite is refused rather than sealed to.
+A value outside 1–3 stops the node from starting.
+
 ## Deployment Security Checklist
 
 - [ ] TEE mode set to `required` (not `optional` or `simulated`)

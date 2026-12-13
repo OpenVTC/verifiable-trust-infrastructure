@@ -563,6 +563,11 @@ pub struct CryptoPolicyConfig {
     /// Only suites this build accepts may be named, and not all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_cryptosuites: Vec<String>,
+    /// The lowest sealed-transfer wire version this node seals to: `1`
+    /// (X25519), `2` (X-Wing) or `3` (ML-KEM-1024). A recipient that offers
+    /// only an older suite is refused rather than sealed to. Absent: no floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sealed_transfer_version: Option<u8>,
 }
 
 impl CryptoPolicyConfig {
@@ -578,6 +583,17 @@ impl CryptoPolicyConfig {
             tracing::warn!(
                 retired = ?self.retired_cryptosuites,
                 "cryptosuites retired by configuration: proofs in them are refused (VTI-KEY-013)"
+            );
+        }
+        if let Some(min) = self.min_sealed_transfer_version {
+            vta_sdk::sealed_transfer::set_minimum_version(min).map_err(|e| {
+                crate::error::AppError::Config(format!(
+                    "[crypto] min_sealed_transfer_version must be 1, 2 or 3: {e}"
+                ))
+            })?;
+            tracing::info!(
+                minimum = min,
+                "sealed transfers below this version are refused by configuration"
             );
         }
         Ok(())

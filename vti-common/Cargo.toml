@@ -95,6 +95,8 @@ regorus = { workspace = true, optional = true }
 vta-sdk = { path = "../vta-sdk", version = "0.110", default-features = false, features = [
   # The Trust-Task proof verifier lives there now; this crate re-exports it.
   "proof-verify",
+  # `[crypto] min_sealed_transfer_version` sets the sealed-transfer floor.
+  "sealed-transfer",
 ] }
 async-trait = { workspace = true }
 # Durable OutboxStore backend (`outbox_store::VtiOutboxStore`) for the D1

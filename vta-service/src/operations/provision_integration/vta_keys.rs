@@ -199,18 +199,13 @@ pub(super) async fn build_did_signed_assertion(
         .ok_or_else(|| AppError::Internal("VTA signing key id missing fragment".into()))?;
     let vta_did = vta_did.to_string();
 
-    // A v2 assertion binds the KEM key the bundle is sealed to as well, under
-    // its own domain tag, so it cannot be lifted onto a v1 bundle.
-    let to_sign = match recipient {
-        vta_sdk::sealed_transfer::Recipient::XWing(kem) => {
-            vta_sdk::sealed_transfer::verify::did_signed_message_v2(
-                client_x25519_pub,
-                kem,
-                &bundle_id,
-            )
-        }
-        _ => vta_sdk::sealed_transfer::verify::did_signed_message(client_x25519_pub, &bundle_id),
-    };
+    // A v2 or v3 assertion binds the KEM key the bundle is sealed to as well,
+    // under its own domain tag, so it cannot be lifted onto another suite.
+    let to_sign = vta_sdk::sealed_transfer::verify::did_signed_message_for(
+        recipient,
+        client_x25519_pub,
+        &bundle_id,
+    );
 
     let signature = signer
         .sign(&to_sign)
