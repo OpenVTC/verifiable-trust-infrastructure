@@ -36,10 +36,12 @@ pub const FRESH_RESOLVE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Most DIDs tracked for [`FRESH_RESOLVE_MIN_INTERVAL`] at once.
 const FRESH_RESOLVE_TRACKED_MAX: usize = 4096;
 
-/// Longest DID a forced refresh will consider. The resolver SDK's own default
-/// refuses longer DIDs outright, so no document for one can be in the cache;
-/// checking here as well keeps an oversized `skid` from even being hashed.
-pub const FRESH_RESOLVE_DID_MAX_LEN: usize = 1_000;
+/// Longest DID a forced refresh will consider: the bound every workspace
+/// resolver is built with ([`crate::resolver::MAX_RESOLVABLE_DID_BYTES`]), so
+/// a document cached for a post-quantum `did:key` (up to 3,552 characters) can
+/// be refreshed. No longer one can be in such a cache; checking here as well
+/// keeps an oversized `skid` from even being hashed.
+pub const FRESH_RESOLVE_DID_MAX_LEN: usize = crate::resolver::MAX_RESOLVABLE_DID_BYTES;
 
 /// The per-DID refresh floor: when each DID was last force-refreshed.
 ///
@@ -347,6 +349,17 @@ mod tests {
         let resolver = resolver_caching(&[&did]).await;
         assert!(!evict_for_fresh_resolve(&resolver, &did).await);
         assert!(!LAST_FRESH_RESOLVE.tracks(&did));
+    }
+
+    /// A cached document for a post-quantum-length DID (an ML-DSA-87 `did:key`
+    /// is 3,552 characters) is refreshed like any other; the old 1,000-byte
+    /// bound left such a document stale for good.
+    #[tokio::test]
+    async fn a_post_quantum_length_did_refreshes() {
+        let did = unique_did(&"q".repeat(3_600));
+        assert!(did.len() > 3_552 && did.len() <= FRESH_RESOLVE_DID_MAX_LEN);
+        let resolver = resolver_caching(&[&did]).await;
+        assert!(evict_for_fresh_resolve(&resolver, &did).await);
     }
 
     /// A flood of uncached DIDs cannot fill the floor: none of them enters it,

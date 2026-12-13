@@ -218,6 +218,9 @@ reqwest = { workspace = true, features = ["stream"] }
 # assert what was emitted. Matches the `metrics 0.24` the crate records
 # through; no exporter is involved.
 metrics-util = { version = "0.20", features = ["debugging"] }
+# Mints an ML-DSA-87 `did:key` for the DID-length tests. Already in the build
+# through `vta-sdk`.
+vta-signing = { path = "../vta-signing" }
 
 [target.'cfg(unix)'.dependencies]
 # `setrlimit(RLIMIT_CORE)` and, on Linux, `prctl(PR_SET_DUMPABLE)` in

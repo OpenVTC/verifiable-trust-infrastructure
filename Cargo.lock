@@ -12599,6 +12599,7 @@ dependencies = [
  "utoipa-axum",
  "uuid",
  "vta-sdk",
+ "vta-signing",
  "zeroize",
 ]
 

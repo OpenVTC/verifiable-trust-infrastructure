@@ -2302,6 +2302,18 @@ mod tests {
         assert!(did_arg("--subject", "did:webvh:QmScid:acme-vtc.example:bob").is_ok());
     }
 
+    /// A post-quantum DID fits: the git-ns versions `vtc-client` sends
+    /// (`git-ns/_shared/0.7`) admit 4,096 characters, the general rule.
+    #[test]
+    fn a_did_argument_admits_a_post_quantum_length() {
+        let at = format!(
+            "did:key:z{}",
+            "a".repeat(vta_sdk::identifier::MAX_DID_LEN - "did:key:z".len())
+        );
+        assert!(did_arg("--subject", &at).is_ok());
+        assert!(did_arg("--subject", &format!("{at}a")).is_err());
+    }
+
     #[test]
     fn printed_commands_quote_what_a_shell_would_interpret() {
         assert_eq!(shell_word("cnm"), "cnm");
