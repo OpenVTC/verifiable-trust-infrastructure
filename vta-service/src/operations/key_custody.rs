@@ -1223,13 +1223,27 @@ fn retired_path_key(path: &str) -> String {
     format!("{RETIRED_PATH_PREFIX}{canonical}")
 }
 
-/// Delete the record of `key_id`, leaving a tombstone of its derivation path
-/// (and its public key, for [`refuse_retired_material`]) when it is a derived
-/// key, in the same write: a key is a function of the seed and its path, so a
-/// deleted identity's or context's key must not be derivable again at an
-/// explicit path, nor imported (VTI-KEY-125). Compare-and-set on the record
-/// as read, so the tombstone always names the path actually deleted, never a
-/// stale one a concurrent rewrite under the same id replaced (#3253 review).
+/// The `keys` keyspace prefix of a deleted non-derived key's tombstone:
+/// `retired_material:<hex of the key's multicodec material>` →
+/// `{"keyId", "publicKey", "keyType"}`. An imported or internal key is no
+/// function of a path, so it cannot be refused by [`RETIRED_PATH_PREFIX`];
+/// keyed by material instead, so a later deletion of another record under the
+/// same id never overwrites it, and read by [`refuse_retired_material`]: the
+/// material of an imported or internal key deleted with its identity or
+/// context is never imported again (VTI-KEY-125). In `keys`, so it is backed
+/// up.
+pub const RETIRED_MATERIAL_PREFIX: &str = "retired_material:";
+
+/// Delete the record of `key_id`, leaving a tombstone in the same write: of
+/// its derivation path (with its public key, for [`refuse_retired_material`])
+/// when it is a derived key, and of its material ([`RETIRED_MATERIAL_PREFIX`])
+/// when it is any other key. A key is a function of the seed and its path, so
+/// a deleted identity's or context's key must not be derivable again at an
+/// explicit path, and no deleted key's material may be imported again
+/// (VTI-KEY-125). Compare-and-set on the record as read, so the tombstone
+/// always names the key actually deleted, never a stale one a concurrent
+/// rewrite under the same id replaced (#3253 review). A `Conflict` means
+/// nothing was written: the record is as it was.
 pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result<(), AppError> {
     let store_key = crate::keys::store_key(key_id);
     for _ in 0..3 {
@@ -1245,13 +1259,24 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
         }
         if let Some(raw) = &raw
             && let Ok(record) = serde_json::from_slice::<KeyRecord>(raw)
-            && record.origin == vta_sdk::keys::KeyOrigin::Derived
-            && custody::parse_path(&record.derivation_path).is_ok()
         {
-            batch.insert(
-                retired_path_key(&record.derivation_path),
-                &serde_json::json!({ "keyId": key_id, "publicKey": record.public_key }),
-            )?;
+            let tombstone = serde_json::json!({
+                "keyId": key_id,
+                "publicKey": record.public_key,
+                "keyType": record.key_type,
+            });
+            if record.origin == vta_sdk::keys::KeyOrigin::Derived
+                && custody::parse_path(&record.derivation_path).is_ok()
+            {
+                batch.insert(retired_path_key(&record.derivation_path), &tombstone)?;
+            } else if let Some(material) =
+                materials_of(&record.public_key, Some(&record.key_type)).first()
+            {
+                batch.insert(
+                    format!("{RETIRED_MATERIAL_PREFIX}{}", hex::encode(material)),
+                    &tombstone,
+                )?;
+            }
         }
         batch.remove(store_key.clone());
         if keys_ks.apply_batch(batch).await?.is_applied() {
@@ -1266,10 +1291,23 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
 /// The key material a public key names (multicodec bytes), and, for an
 /// Ed25519 key, the X25519 key converted from it: a secret imported as either
 /// is the same secret.
-fn materials_of(public_key: &str) -> Vec<Vec<u8>> {
-    let Some(m) = crate::operations::dids::role_keys::material(public_key) else {
+///
+/// A record written before #1743 may hold a raw, unprefixed 32-byte key: given
+/// its `key_type`, it is read as that type's multicodec material, so it
+/// compares equal to the same key spelled with its prefix (#3253 review).
+/// Without a type, a raw key is compared only as itself.
+fn materials_of(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> Vec<Vec<u8>> {
+    use vta_sdk::keys::KeyType;
+    let Some(mut m) = crate::operations::dids::role_keys::material(public_key) else {
         return Vec::new();
     };
+    if m.len() == 32 {
+        match key_type {
+            Some(KeyType::Ed25519) => m = [&[0xed, 0x01][..], &m[..]].concat(),
+            Some(KeyType::X25519) => m = [&[0xec, 0x01][..], &m[..]].concat(),
+            _ => {}
+        }
+    }
     let mut out = vec![m.clone()];
     if m.len() == 34
         && m[..2] == [0xed, 0x01]
@@ -1281,9 +1319,29 @@ fn materials_of(public_key: &str) -> Vec<Vec<u8>> {
     out
 }
 
+/// Whether two keys share material, each expanded by [`materials_of`]: an
+/// Ed25519 key and the X25519 key converted from it are one secret, whichever
+/// side is which.
+fn share_material(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+    a.iter().any(|m| b.contains(m))
+}
+
+/// The deleted key a tombstone (either prefix) names, and its material,
+/// expanded. A tombstone written before `keyType` was recorded reads as
+/// untyped.
+fn tombstone_materials(value: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
+    let t = serde_json::from_slice::<serde_json::Value>(value).ok()?;
+    let key_type = serde_json::from_value::<vta_sdk::keys::KeyType>(t["keyType"].clone()).ok();
+    let materials = materials_of(t["publicKey"].as_str()?, key_type.as_ref());
+    let key_id = t["keyId"].as_str().unwrap_or("(a deleted key)").to_string();
+    Some((key_id, materials))
+}
+
 /// Refuse an import (`keys/import`) of key material a retired, revoked or
 /// retiring record holds, or a deleted record's tombstone names — or the
-/// X25519 key converted from such an Ed25519 key (#3253 review). An admin who
+/// X25519 key converted from such an Ed25519 key, or the Ed25519 key such an
+/// X25519 key is converted from (#3253 review). Material is compared as
+/// multicodec bytes, a pre-#1743 raw key read by its record's type. An admin who
 /// exported a key before it was retired holds its bytes; importing them would
 /// put the retired secret back in use under a new id (VTI-KEY-125). Audited
 /// as a custody refusal and logged with `security_alert`.
@@ -1291,19 +1349,27 @@ pub async fn refuse_retired_material(
     keys_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
     context_id: Option<&str>,
     audit_sink: &vta_audit::SharedAuditSink,
     channel: &str,
 ) -> Result<(), AppError> {
-    let Some(target) = crate::operations::dids::role_keys::material(public_key) else {
+    // The imported key expanded too: an imported Ed25519 key is refused when
+    // a retired X25519 record holds the key converted from it, as an imported
+    // X25519 key is when a retired Ed25519 record converts to it.
+    let targets = materials_of(public_key, Some(key_type));
+    if targets.is_empty() {
         return Ok(());
-    };
+    }
     let mut holder: Option<String> = None;
     for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
             continue;
         };
-        if !materials_of(&record.public_key).contains(&target) {
+        if !share_material(
+            &materials_of(&record.public_key, Some(&record.key_type)),
+            &targets,
+        ) {
             continue;
         }
         if key_out_of_force(keys_ks, &record.key_id).await.is_some() {
@@ -1311,16 +1377,15 @@ pub async fn refuse_retired_material(
             break;
         }
     }
-    if holder.is_none() {
-        for (_, value) in keys_ks.prefix_iter_raw(RETIRED_PATH_PREFIX).await? {
-            let Ok(t) = serde_json::from_slice::<serde_json::Value>(&value) else {
-                continue;
-            };
-            if t["publicKey"]
-                .as_str()
-                .is_some_and(|pk| materials_of(pk).contains(&target))
+    for prefix in [RETIRED_PATH_PREFIX, RETIRED_MATERIAL_PREFIX] {
+        if holder.is_some() {
+            break;
+        }
+        for (_, value) in keys_ks.prefix_iter_raw(prefix).await? {
+            if let Some((key_id, materials)) = tombstone_materials(&value)
+                && share_material(&materials, &targets)
             {
-                holder = Some(t["keyId"].as_str().unwrap_or("(a deleted key)").to_string());
+                holder = Some(key_id);
                 break;
             }
         }

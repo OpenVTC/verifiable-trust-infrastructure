@@ -1064,7 +1064,17 @@ in `retry_safety`.
   (`key_custody::delete_key_record`, compare-and-set on the record it
   deletes; `a_deleted_keys_path_stays_refused`,
   `a_deleted_identitys_key_paths_are_tombstoned`,
-  `a_purged_contexts_key_paths_are_tombstoned`). A tombstone is keyed by
+  `a_purged_contexts_key_paths_are_tombstoned`). An imported or internal
+  key has no path to tombstone, so its deleted record leaves
+  `retired_material:<hex of its multicodec material>` instead (keyed by
+  material, so a later record under the same id never overwrites it), which
+  `keys/import` reads (`a_deleted_imported_keys_material_is_never_imported_again`,
+  `a_purged_contexts_imported_key_material_is_tombstoned`). The deletion is
+  the one step that can be refused (`Conflict`, a record that kept changing),
+  and it writes nothing when it is: a `did:webvh` deletion deletes the key
+  records before the DID record and fails on a refusal, so a retry finds the
+  DID and finishes, and a context purge deletes each record before its
+  material, so a refused key is left whole for the next purge. A tombstone is keyed by
   the path alone and has deliberately no exit — not even after a seed
   rotation: it costs only a super-admin's choice of that explicit path, and
   omitting `derivationPath` (the VTA allocates a fresh one) is always the
@@ -1074,7 +1084,15 @@ in `retry_safety`.
   retiring record holds or a tombstone names (which carries the deleted
   key's public key), and the X25519 key converted from such an Ed25519 key,
   audited with `security_alert`
-  (`importing_a_retired_keys_material_is_refused`).
+  (`importing_a_retired_keys_material_is_refused`). Both sides are expanded,
+  so an Ed25519 import is refused when a retired X25519 record holds the key
+  converted from it, and a pre-#1743 record's raw, unprefixed 32-byte key is
+  read by its `key_type` as that type's multicodec material
+  (`importing_the_ed25519_key_of_a_retired_converted_x25519_key_is_refused`,
+  `a_pre_1743_raw_key_is_compared_by_its_records_type`). The check runs again
+  once the imported record is stored, undoing the import (secret first) if a
+  retirement landed in between; one landing after that meets the imported
+  record as a foreign active record of its material (below).
   Those are retired. Any other
   active record of the material — another context's, an imported key, the
   VTA's own, another identity's bound key — is **foreign**: a document names
@@ -1089,7 +1107,11 @@ in `retry_safety`.
   `a_change_never_retires_a_key_that_is_not_the_identitys_own`). A concurrent
   label edit or rename fails the batch's compare-and-set; the batch is
   rebuilt from fresh reads, up to three attempts, rather than stalling the
-  plan with its keys still `active`. **For step 10:** `removal_scope` skips a
+  plan with its keys still `active`. The other side holds too: `keys/rename`
+  moves a record, and `keys/revoke` rewrites it, only while it is exactly as
+  they read it, so neither carries a stale `active` copy over a retirement
+  that landed meanwhile, nor writes a revocation under an id a rename has
+  just left. **For step 10:** `removal_scope` skips a
   record bound to the identity even when the change names it by id — right
   for the upgrade, whose bound keys are its own pending ones — so `keys/retire`
   and `keys/revoke`, which retire a bound key, must retire it themselves
@@ -1207,7 +1229,17 @@ in `retry_safety`.
   retired key (`a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session`).
   Two belts stay: the holders are read twice, and `connect_once`, once its
   session is installed, drops any own key the shared resolver no longer
-  holds. Until the restart loads the new keys, the VTA signs, encrypts
+  holds. The legacy `webvh/dids/rotate-keys` of the VTA's own `did:webvh`
+  (not a key-role identity, so outside the refusal above) hot-swaps instead:
+  its successors keep the method ids `#key-0` / `#key-1`, and after the
+  commit it takes every rotated id out of every holder and installs the
+  successors under the same lock (`own_identity::replace_own_secrets`), so
+  the live session stops signing, authcrypting and decrypting with the
+  replaced keys at once rather than at its next reconnect; a key whose
+  successor could not be derived is left out, with `security_alert`
+  (`an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session`).
+  The first-enable DIDComm handshake's short-lived session, which no holder
+  list reaches, holds the lock from its copy of the secrets until it ends. Until the restart loads the new keys, the VTA signs, encrypts
   and decrypts nothing as itself with them: a reply it cannot sign names
   itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
   closed — rather than use a retired key

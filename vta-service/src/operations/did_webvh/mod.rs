@@ -2577,13 +2577,8 @@ pub async fn delete_did_webvh_with(
         }
     }
 
-    // Remove local DID record and log
-    webvh_store::delete_did(deps.webvh_ks, did).await?;
-    if let Some(identity) = webvh_store::get_scid_identity(deps.webvh_ks, did).await? {
-        webvh_store::delete_scid_identity(deps.webvh_ks, &identity.scid_did).await?;
-    }
-
-    // Clean up associated key records (best-effort).
+    // Clean up associated key records — before the DID record, and failing
+    // closed.
     //
     // Over every `#key-N` the record says this DID ever allocated, not the two
     // create used to assume: a template names its methods where it likes, and a
@@ -2591,17 +2586,18 @@ pub async fn delete_did_webvh_with(
     // of a room, a room host, and every rotated DID behind — orphaned material
     // for an identifier that no longer resolves. No early break, because the
     // ids a rotation leaves behind are not contiguous with the live ones.
-    let key_bound = record.next_fragment_id.clamp(2, 1024);
     //
-    // Each deleted record leaves its derivation path refused for good
-    // (`key_custody::delete_key_record`): the identity is gone, and so is any
-    // use of its keys (VTI-KEY-125).
+    // Each deleted record leaves a tombstone (`key_custody::delete_key_record`:
+    // its derivation path, or an imported or internal key's material), so the
+    // identity's keys are never derived or imported again (VTI-KEY-125). A
+    // record that kept changing while it was deleted (`Conflict`) fails the
+    // deletion here, while the DID record still stands: the next attempt
+    // finds the DID and finishes, where deleting the DID first would have left
+    // an active key of an identity no request can name again (#3253 review).
+    let key_bound = record.next_fragment_id.clamp(2, 1024);
     for i in 0..key_bound {
-        let _ = crate::operations::key_custody::delete_key_record(
-            deps.keys_ks,
-            &format!("{did}#key-{i}"),
-        )
-        .await;
+        crate::operations::key_custody::delete_key_record(deps.keys_ks, &format!("{did}#key-{i}"))
+            .await?;
     }
     // Clean up pre-rotation key records (M4: bound to the record's
     // declared count so a DID created with a high pre_rotation_count
@@ -2613,7 +2609,13 @@ pub async fn delete_did_webvh_with(
         if deps.keys_ks.get_raw(store_key.clone()).await?.is_none() {
             break;
         }
-        let _ = crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await;
+        crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+    }
+
+    // Remove local DID record and log
+    webvh_store::delete_did(deps.webvh_ks, did).await?;
+    if let Some(identity) = webvh_store::get_scid_identity(deps.webvh_ks, did).await? {
+        webvh_store::delete_scid_identity(deps.webvh_ks, &identity.scid_did).await?;
     }
 
     // ---- Cascade the authorization that named it --------------------------

@@ -2,10 +2,12 @@
 //! and the lock that keeps a messaging connect and a rotation of its own keys
 //! from crossing (VTI-KEY-122, VTI-KEY-125). Method-neutral and never
 //! feature-gated: `connect_once` takes the lock in every build that has a
-//! messaging session, and each own-identity rotation (`did:webs` today) takes
-//! it when it removes replaced keys.
+//! messaging session, and each own-identity rotation (`did:webs`'s, and
+//! `webvh/dids/rotate-keys` of the VTA's own `did:webvh`) takes it, through
+//! [`replace_own_secrets`], when it changes them.
 
-use affinidi_tdk::secrets_resolver::ThreadedSecretsResolver;
+use affinidi_tdk::secrets_resolver::secrets::Secret;
+use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolver};
 
 /// Serialises a messaging connect's copy of this VTA's own secrets with a
 /// rotation's removal of them (#3253 review). `connect_once` holds it from
@@ -44,5 +46,35 @@ impl OwnSecretHolders for crate::server::AppState {
 impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
     fn holders(&self) -> Vec<ThreadedSecretsResolver> {
         self.clone()
+    }
+}
+
+/// Take `retired` out of, and put `installed` into, every holder of this
+/// VTA's own secrets, under [`OWN_SECRETS_LOCK`] (VTI-KEY-122, VTI-KEY-125).
+///
+/// Each id in `retired` is removed from every holder before anything is
+/// inserted, so a key the caller could not produce a successor for is gone
+/// rather than left live under its id; a successor reusing a retired key's id
+/// (`did:webvh`'s in-place `#key-0` / `#key-1`) then replaces it. The holders
+/// are read under the lock, so a messaging connect in progress is waited for
+/// and its installed session reached, and read twice as a belt, as
+/// `connect_once` drops after installing any own key the shared resolver
+/// lost. Never call this while holding [`OWN_SECRETS_LOCK`]: it is not
+/// reentrant.
+pub async fn replace_own_secrets(
+    holders: &dyn OwnSecretHolders,
+    retired: &[String],
+    installed: &[Secret],
+) {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    for _ in 0..2 {
+        for resolver in holders.holders() {
+            for id in retired {
+                resolver.remove_secret(id).await;
+            }
+            for secret in installed {
+                resolver.insert(secret.clone()).await;
+            }
+        }
     }
 }

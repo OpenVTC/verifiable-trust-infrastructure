@@ -440,6 +440,7 @@ pub async fn import_key(
         keys_ks,
         auth,
         &public_key,
+        &params.key_type,
         context_id.as_deref(),
         audit,
         channel,
@@ -524,6 +525,31 @@ pub async fn import_key(
 
     if let Err(e) = stored {
         let _ = keys_ks.remove(keys::store_key(&key_id)).await;
+        return Err(e);
+    }
+
+    // Asked again now the record is stored: a retirement of another record
+    // of this material that landed after the first check (its pending mark,
+    // or its record's status) is seen here, and the import undone, secret
+    // first, rather than leave the retired secret active under a new id
+    // (VTI-KEY-125). A retirement landing after this second check finds this
+    // record: an active record of the material outside the identity is
+    // foreign to it, so the retiring change is refused before its entry is
+    // held, or, met only after publication, alerted
+    // (`role_keys::removal_scope`).
+    if let Err(e) = crate::operations::key_custody::refuse_retired_material(
+        keys_ks,
+        auth,
+        &public_key,
+        &params.key_type,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        vta_keys::imported::delete_secret(imported_ks, &key_id).await?;
+        keys_ks.remove(keys::store_key(&key_id)).await?;
         return Err(e);
     }
 
@@ -878,6 +904,33 @@ pub async fn rename_key(
 /// any lookup; a key out of the caller's scope answered as absent; and only
 /// then a DID document's key, so the code never tells a caller that a key it
 /// cannot reach exists.
+/// The stored bytes of `record` (just loaded through
+/// `load_record_in_caller_scope`), for a write conditional on the record
+/// staying exactly as read. A record that changed between the two reads is a
+/// `Conflict` to retry, never a write over the change.
+///
+/// Every write of a key record that was read first goes through one: a blind
+/// write of a record read before a retirement landed would put it back
+/// `active` (or, written under the key's old id after a rename, leave a second
+/// record of it), and a retired key is used for nothing (VTI-KEY-125).
+async fn record_as_read(keys_ks: &KeyspaceHandle, record: &KeyRecord) -> Result<Vec<u8>, AppError> {
+    let changed = || {
+        AppError::Conflict(format!(
+            "key {} changed while this request read it; try again",
+            record.key_id
+        ))
+    };
+    let raw = keys_ks
+        .get_raw(keys::store_key(&record.key_id))
+        .await?
+        .ok_or_else(changed)?;
+    let stored: KeyRecord = serde_json::from_slice(&raw).map_err(|_| changed())?;
+    if serde_json::to_value(&stored).ok() != serde_json::to_value(record).ok() {
+        return Err(changed());
+    }
+    Ok(raw.to_vec())
+}
+
 pub async fn rename_key_typed(
     keys_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -910,6 +963,10 @@ pub async fn rename_key_typed(
     refuse_renaming_a_did_documents_key(audit, auth, &record, channel).await?;
 
     let old_store_key = keys::store_key(key_id);
+    // The move below is conditional on these bytes: a retirement or
+    // revocation landing meanwhile is never carried to the new id as
+    // `active` (VTI-KEY-125).
+    let as_read = record_as_read(keys_ks, &record).await?;
 
     // The new name is taken, and kept, in the key's own namespace
     // (`keys/rename/0.2`): a free-standing key moves to `<handle>/<new>` —
@@ -935,8 +992,18 @@ pub async fn rename_key_typed(
     record.key_id = new_storage_id.clone();
     record.updated_at = Utc::now();
 
-    if !keys_ks.swap(old_store_key, new_store_key, &record).await? {
-        return Err(taken_refusal());
+    match keys_ks
+        .move_if_unchanged(old_store_key, as_read, new_store_key, &record)
+        .await?
+    {
+        vti_common::store::MoveOutcome::Moved => {}
+        vti_common::store::MoveOutcome::TargetExists => return Err(taken_refusal()),
+        vti_common::store::MoveOutcome::SourceMissing
+        | vti_common::store::MoveOutcome::SourceChanged => {
+            return Err(KeyRenameError::Other(AppError::Conflict(format!(
+                "key {key_id} changed while it was being renamed; try again"
+            ))));
+        }
     }
 
     info!(channel, old_id = %key_id, new_id = %new_key_id, "key renamed");
@@ -1007,6 +1074,10 @@ pub async fn revoke_key(
     if record.status == KeyStatus::Revoked {
         return Err(AppError::Conflict(format!("key {key_id} is already revoked")).into());
     }
+    // The revocation is written only over the record as read: written blind
+    // after a concurrent rename moved it, it would leave a revoked record
+    // under the old id and the key active under the new one (VTI-KEY-125).
+    let as_read = record_as_read(keys_ks, &record).await?;
 
     // Secure deletion for imported keys: destroy the encrypted secret
     if record.origin == KeyOrigin::Imported {
@@ -1016,7 +1087,15 @@ pub async fn revoke_key(
     record.status = KeyStatus::Revoked;
     record.updated_at = Utc::now();
 
-    keys_ks.insert(store_key, &record).await?;
+    let mut batch = vti_common::store::Batch::new();
+    batch.require_unchanged(store_key.clone(), as_read);
+    batch.insert(store_key, &record)?;
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "key {key_id} changed while it was being revoked; try again"
+        ))
+        .into());
+    }
 
     info!(channel, key_id = %key_id, "key revoked");
     audit!(

@@ -113,7 +113,7 @@ pub async fn rotate_did_webvh_keys(
     scid: &str,
     opts: RotateDidWebvhKeysOptions,
     vta_did: Option<&str>,
-    identity_secrets: Option<&affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+    identity_secrets: Option<std::sync::Arc<dyn crate::operations::own_identity::OwnSecretHolders>>,
     channel: &str,
 ) -> Result<UpdateDidWebvhResult, UpdateDidWebvhError> {
     // 1. Load record + log.
@@ -281,15 +281,19 @@ pub async fn rotate_did_webvh_keys(
 
     // 5. What must follow the commit, owned so it can outlive this request:
     //    promote the records and, for the VTA's own DID, swap the new keys into
-    //    the live secrets resolver, so DIDComm and TSP decrypt what peers
+    //    every holder of its live secrets — the shared resolver and the live
+    //    messaging session's own copy — so DIDComm and TSP decrypt what peers
     //    encrypt to the new key-agreement key and sign with the new signing key
     //    from this moment (VTI-KEY-122: from the first use of the new key, never
-    //    sign with the retiring one). Waiting for a restart left the VTA unable
-    //    to read anything sent to it after the rotation published.
+    //    sign with the retiring one; VTI-KEY-125: the replaced key is used for
+    //    nothing). Waiting for a restart left the VTA unable to read anything
+    //    sent to it after the rotation published, and swapping the shared
+    //    resolver alone left the session on the retired keys until it
+    //    reconnected (#3253 review).
     let own_identity = if vta_did == Some(record.did.as_str()) {
         match identity_secrets {
-            Some(resolver) => Some((
-                resolver.clone(),
+            Some(holders) => Some((
+                holders,
                 own_identity_secrets(deps.keys_ks, engine, seed_id, &context.base_path, &rotated)
                     .await,
             )),
@@ -321,8 +325,9 @@ pub async fn rotate_did_webvh_keys(
                     seed_id,
                 )
                 .await?;
-                if let Some((resolver, secrets)) = own_identity {
-                    install_own_identity(&resolver, secrets).await;
+                if let Some((holders, secrets)) = own_identity {
+                    let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
+                    install_own_identity(&*holders, &retired, secrets).await;
                 }
                 Ok(())
             })
@@ -463,16 +468,33 @@ async fn own_identity_secrets(
     secrets
 }
 
-/// Replace the VTA's live secrets with the rotated ones.
+/// Replace the VTA's live secrets with the rotated ones, in every holder.
+///
+/// Every rotated method's id leaves every holder first — so a key whose
+/// successor could not be derived (logged by [`own_identity_secrets`]) is
+/// gone rather than left signing under its id — and the successors are then
+/// installed under the same ids, all under
+/// [`crate::operations::own_identity::OWN_SECRETS_LOCK`]: a messaging connect
+/// racing the rotation either copies the new keys or is installed first and
+/// reached here (VTI-KEY-122, VTI-KEY-125).
 async fn install_own_identity(
-    resolver: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+    holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    retired: &[String],
     secrets: Vec<Secret>,
 ) {
-    use affinidi_tdk::secrets_resolver::SecretsResolver;
-    for secret in secrets {
-        let vm_id = secret.id.clone();
-        resolver.insert(secret).await;
-        tracing::info!(vm_id = %vm_id, "live secret replaced after rotation");
+    crate::operations::own_identity::replace_own_secrets(holders, retired, &secrets).await;
+    let installed: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
+    for id in retired {
+        if installed.contains(&id.as_str()) {
+            tracing::info!(vm_id = %id, "live secret replaced after rotation");
+        } else {
+            tracing::error!(
+                security_alert = true,
+                vm_id = %id,
+                "a rotated key of this VTA's own DID was taken out of its live secrets with no \
+                 successor loaded; restart the VTA to load it"
+            );
+        }
     }
 }
 

@@ -130,6 +130,17 @@ async fn run_first_enable_handshake(
         .clone()
         .ok_or_else(|| missing("VTA DID"))?;
 
+    // Held from the copy of this VTA's own secrets until the transient
+    // session is gone, as `connect_once` holds it until its session is
+    // installed (VTI-KEY-122, VTI-KEY-125; #3253 review). The transient
+    // session is in no `OwnSecretHolders` list, so a rotation of the VTA's
+    // own keys could never take a retired key out of it: it waits instead,
+    // for at most the handshake's own budget. Nothing below takes the lock
+    // (`run_transient_handshake` builds its own ATM and never reaches
+    // `connect_once` or a rotation), so this cannot deadlock.
+    let _own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
+        .lock()
+        .await;
     let mut secrets = Vec::with_capacity(2);
     if let Some(secret) = secrets_resolver.get_secret(signing_vm_id).await {
         secrets.push(secret);

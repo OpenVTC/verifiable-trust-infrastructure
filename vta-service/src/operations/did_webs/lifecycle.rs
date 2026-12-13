@@ -934,23 +934,13 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         })
         .collect();
     if own_identity && !out_of_use.is_empty() {
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
         if let Some(holders) = deps.identity_secrets {
             // Under the lock a connect holds from its copy of the secrets to
             // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect in
             // progress is waited for, and its session is then among the
             // holders. Read twice regardless, and `connect_once` drops after
             // installing any key the shared resolver lost: belts.
-            let _serialised = crate::operations::own_identity::OWN_SECRETS_LOCK
-                .lock()
-                .await;
-            for _ in 0..2 {
-                for resolver in holders.holders() {
-                    for old in &out_of_use {
-                        resolver.remove_secret(old).await;
-                    }
-                }
-            }
+            crate::operations::own_identity::replace_own_secrets(holders, &out_of_use, &[]).await;
         }
         tracing::error!(
             security_alert = true,
