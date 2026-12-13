@@ -759,8 +759,8 @@ async fn preview(
         kept.as_slice(),
     )
     .await?;
-    if !scope.foreign.is_empty() {
-        return Err(crate::operations::dids::role_keys::refuse_foreign(did, &scope.foreign).into());
+    if let Some(refusal) = scope.refusal(did) {
+        return Err(refusal.into());
     }
     // The level-1 update authority this entry reveals, resolved now so the
     // preview names it and an identity this VTA cannot sign for is refused
@@ -1013,6 +1013,12 @@ async fn preview(
             )));
         }
         Err(PreviewError::Store(e)) => return Err(e.into()),
+        Err(PreviewError::Outstanding) => {
+            return Err(AppError::Internal(
+                "a preview that supersedes was refused as one that does not".into(),
+            )
+            .into());
+        }
     }
     vta_audit::record_with_detail_best_effort(
         deps.audit,
@@ -1057,12 +1063,8 @@ async fn apply(
             &head.record.did,
         )
         .await?;
-        if !scope.foreign.is_empty() {
-            return Err(crate::operations::dids::role_keys::refuse_foreign(
-                &head.record.did,
-                &scope.foreign,
-            )
-            .into());
+        if let Some(refusal) = scope.refusal(&head.record.did) {
+            return Err(refusal.into());
         }
     }
     let args = ApplyArgs {

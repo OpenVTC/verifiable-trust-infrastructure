@@ -74,7 +74,9 @@ The method-neutral, pure part of the key-roles work
   (VTI-KEY-122) — a `messaging` key included, because the session that would
   decrypt with it also encrypts with it. A successor keeps
   its predecessor's algorithm unless one is named (VTI-KEY-184). Phase 4 by
-  request is `retire`; auto-retire at `overlapUntil` is not built yet.
+  request is `retire`; at `overlapUntil` the VTA retires a predecessor itself
+  when `KeySchedule::auto_retire_due` says so, on the initiator the schedule
+  records (`initiated_by`) — `vta-service`'s `key_roles_auto_retire`.
 - **Retirement** (`retire`): `vta/dids/keys/retire`'s pure rules. `retire_key`
   takes a method out of its relationship, `keyRoles` and `verificationMethod`
   and never sets `revoked` (CONVENTIONS §9.1: `revoked` is compromise only).

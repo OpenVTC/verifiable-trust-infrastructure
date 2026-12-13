@@ -370,6 +370,13 @@ pub struct KeySchedule {
     pub overlap_until: i64,
     /// Whether the VTA retires the predecessor itself at `overlap_until`.
     pub auto_retire: bool,
+    /// The caller who initiated the rotation (the plan's caller): the VTA
+    /// retires the predecessor at `overlap_until` on this authority, and on no
+    /// other (CONVENTIONS §7, §12). Absent on a row an earlier build wrote:
+    /// no initiator is known, so the VTA retires nothing on its own
+    /// ([`KeySchedule::auto_retire_due`] still says so; the caller refuses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiated_by: Option<String>,
 }
 
 /// A key's lifecycle state as its schedule makes it at `now` (CONVENTIONS §8).
@@ -411,6 +418,15 @@ impl KeySchedule {
             }
             (ScheduleSide::Predecessor, true) => ScheduledState::Retiring,
         }
+    }
+
+    /// Whether the VTA is to retire this key itself at `now` (CONVENTIONS
+    /// §10.2 phase 4, VTI-KEY-125): it is a rotation's predecessor, the
+    /// rotation asked for `autoRetire`, and its `overlapUntil` has passed — so
+    /// it is already `retired` in the use gate, and only the entry removing
+    /// it from the identity is still to be made.
+    pub fn auto_retire_due(&self, now: i64) -> bool {
+        self.side == ScheduleSide::Predecessor && self.auto_retire && now >= self.overlap_until
     }
 
     /// Whether the rotation still holds its role at `now`: a second planned

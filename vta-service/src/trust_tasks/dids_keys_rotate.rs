@@ -62,7 +62,18 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 }
 
 /// What the step-up asks a human to approve, in words (CONVENTIONS §6.2).
-fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
+///
+/// For a role key it says what becomes of the key replaced at the end of the
+/// overlap: with `autoRetire` (absent reads as true), that this VTA retires
+/// it itself at `overlapUntil`, on the approver's authority — the retirement
+/// `key_roles_auto_retire` makes with no step-up of its own, so this is where
+/// the human is shown it (#3275 review, S1). The words come from the request,
+/// which the plan's digest binds. The preview cannot state it:
+/// `IdentityChangePreview` and its `IdentityChange` items admit no member for
+/// it (`additionalProperties: false`), and `KeyChangeRecord`'s `autoRetire`
+/// and `overlapUntil` are the applied rotation's (`rotation`), whose
+/// `overlapUntil` is fixed only once the entry is published.
+pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
     match doc.payload["role"].as_str().unwrap_or("") {
         "update" => format!(
@@ -72,13 +83,39 @@ fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
         "attestation" => format!(
             "Rotate the attestation key of {did}: a new key is published after {base} and, from \
              the cache horizon on, every credential and status list is signed by it, never \
-             again by the key it replaces"
+             again by the key it replaces. {}",
+            end_of_overlap(&doc.payload)
         ),
         role => format!(
             "Rotate the {role} key of {did}: a new key is published after {base} and used from \
              the cache horizon on in place of the key it replaces; the identity's update key \
-             moves to its committed successor"
+             moves to its committed successor. {}",
+            end_of_overlap(&doc.payload)
         ),
+    }
+}
+
+/// What becomes of the replaced key when the overlap ends, in words: the
+/// request's `autoRetire` (absent reads as true) and `overlapUntil` (absent:
+/// `DEFAULT_OVERLAP_SECS` after the switch).
+fn end_of_overlap(payload: &Value) -> String {
+    let until = match payload["overlapUntil"].as_str() {
+        Some(at) => format!("at {at}"),
+        None => format!(
+            "{} hours after the switch",
+            vta_key_roles::rotate::DEFAULT_OVERLAP_SECS / 3600
+        ),
+    };
+    if payload["autoRetire"].as_bool().unwrap_or(true) {
+        format!(
+            "When the overlap ends ({until}), this VTA retires the key it replaces itself, on \
+             your authority, with no further approval (autoRetire)"
+        )
+    } else {
+        format!(
+            "When the overlap ends ({until}) the key it replaces is used for nothing, and stays \
+             published until it is retired by request (autoRetire: false)"
+        )
     }
 }
 

@@ -54,6 +54,7 @@ fn schedule(side: ScheduleSide) -> KeySchedule {
         switch_at: 2_000,
         overlap_until: 3_000,
         auto_retire: true,
+        initiated_by: Some("did:key:z6MkInitiator".into()),
     }
 }
 

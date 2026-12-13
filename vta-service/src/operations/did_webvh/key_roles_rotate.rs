@@ -39,15 +39,16 @@
 //!   `recoveryProof` without `useRecoveryKey: true`, and both commitments at
 //!   once are the framework's `malformedRequest` (the schema's "only with").
 //!
-//! **Phase 4 by request only.** `vta/dids/keys/retire` (step 10,
+//! **Phase 4.** `vta/dids/keys/retire` (step 10,
 //! [`super::key_roles_retire`]) ends an overlap by request: it retires the
 //! predecessor once the successor has switched in, or aborts the rotation by
-//! retiring the successor. Retiring the predecessor at `overlapUntil` without
-//! a request (`autoRetire`, the `did.keys.autoRetire` row of CONVENTIONS §12),
-//! a log entry made by the VTA on the initiator's authority, is not built yet:
-//! until it is, a retiring predecessor stays listed and signs nothing
-//! (VTI-KEY-122), and from `overlapUntil` the use gate holds it `retired`
-//! (VTI-KEY-125).
+//! retiring the successor. With `autoRetire` (absent reads as true) the VTA
+//! retires the predecessor itself once `overlapUntil` has passed, by the same
+//! entry, on the initiator's authority (the schedule records the plan's
+//! caller; `did.keys.autoRetire`, CONVENTIONS §12;
+//! [`super::key_roles_auto_retire`]). Until that entry, a retiring
+//! predecessor stays listed and signs nothing (VTI-KEY-122), and from
+//! `overlapUntil` the use gate holds it `retired` (VTI-KEY-125).
 //!
 //! Every outcome is audited `did.keys.rotate` — applied, held, or refused
 //! with its code — and a stored preview `did.keys.preview`. No key material
@@ -857,6 +858,12 @@ async fn preview(
             )));
         }
         Err(PreviewError::Store(e)) => return Err(e.into()),
+        Err(PreviewError::Outstanding) => {
+            return Err(AppError::Internal(
+                "a preview that supersedes was refused as one that does not".into(),
+            )
+            .into());
+        }
     }
     vta_audit::record_with_detail_best_effort(
         deps.audit,

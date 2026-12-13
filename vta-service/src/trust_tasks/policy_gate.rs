@@ -204,32 +204,83 @@ pub(crate) fn decide_with_extended(
     }
 }
 
-/// The gate proper: one decision, no transport.
-async fn decide(
+/// Why the policy rules refuse a request the VTA makes itself, on another's
+/// authority ([`decide_scheduled`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduledRefusal {
+    /// A rule denies it; the rule's explanation.
+    Denied(String),
+    /// A rule asks for a step-up or for consent (`requireStepUp`,
+    /// `requireConsent`), which a request nobody is sending cannot answer.
+    NeedsApproval(&'static str),
+    /// The policy set could not be loaded or evaluated.
+    Unavailable,
+}
+
+/// The pre-dispatch gate's decision for a request the VTA synthesises and makes
+/// itself on `auth`'s authority — the scheduled retirement of a rotation's
+/// predecessor (`key_roles_auto_retire`, CONVENTIONS §7, §12). The same rules,
+/// the same input and the same strictness as [`policy_gate`] (#3275 review,
+/// M1), but with no side effect: nothing is held, no step-up is begun and no
+/// consent request raised. Anything but `allow` refuses: a `requireStepUp` or
+/// `requireConsent` cannot be answered by a request nobody sent, and a consent
+/// grant is consumed by the one task it was approved for, never by a later one.
+pub(crate) async fn decide_scheduled(
     state: &AppState,
     auth: &AuthClaims,
     type_uri: &str,
     payload: &Value,
-    // Out: contexts a consumed delegated grant confers on this execution (see
-    // `consent_gate`). Only the consent path ever writes it; every other gate
-    // outcome leaves it empty.
-    delegated_out: &mut Vec<String>,
-) -> Option<GateReject> {
+) -> Result<(), ScheduledRefusal> {
+    let decision = match evaluate(state, auth, type_uri, payload).await {
+        Evaluated::Ungated => return Ok(()),
+        Evaluated::Unavailable => return Err(ScheduledRefusal::Unavailable),
+        Evaluated::Decided(d) => d,
+    };
+    match decision.decision {
+        Disposition::Allow => Ok(()),
+        Disposition::Deny => Err(ScheduledRefusal::Denied(
+            decision
+                .explanation
+                .unwrap_or_else(|| "denied by policy".to_string()),
+        )),
+        Disposition::RequireStepUp => Err(ScheduledRefusal::NeedsApproval("requireStepUp")),
+        Disposition::RequireConsent => Err(ScheduledRefusal::NeedsApproval("requireConsent")),
+    }
+}
+
+/// What [`evaluate`] came to.
+enum Evaluated {
+    /// No rule applies: a ceremony task, an unconditioned task, or enforcement
+    /// off.
+    Ungated,
+    /// The policy set could not be loaded or evaluated (fail closed).
+    Unavailable,
+    /// The rules' decision.
+    Decided(policy::PolicyDecision),
+}
+
+/// The rules' decision for `type_uri` with `payload`, for `auth`.
+async fn evaluate(
+    state: &AppState,
+    auth: &AuthClaims,
+    type_uri: &str,
+    payload: &Value,
+) -> Evaluated {
     // Ceremony tasks are the mechanism, not a gated operation — never gate them.
     if is_ceremony_task(type_uri) {
-        return None;
+        return Evaluated::Ungated;
     }
 
     // The person's HCP revocation: no operator rule or policy may limit, delay
     // or condition it (HCP 6.2.1, 6.2.3; `super::UNCONDITIONED_URIS`). Before
     // the enforcement switch, so no setting reaches it.
     if super::is_unconditioned(type_uri) {
-        return None;
+        return Evaluated::Ungated;
     }
 
     // The rules are the only trigger — only when enforcement is enabled.
     if !state.config.read().await.policy.enforcement {
-        return None;
+        return Evaluated::Ungated;
     }
 
     let class = super::class_for(type_uri);
@@ -246,28 +297,43 @@ async fn decide(
         Ok(p) => p,
         Err(e) => {
             tracing::error!(error = %e, type_uri, "policy load failed — denying (fail-closed)");
-            return Some(GateReject::Reason(RejectReason::PermissionDenied {
-                reason: "policy evaluation unavailable".to_string(),
-            }));
+            return Evaluated::Unavailable;
         }
     };
 
     // On the blocking pool: evaluation is synchronous, CPU-bound and allowed up
     // to `POLICY_EVAL_TIME_LIMIT` per policy (twice for a `GATED_AS` URI), and on
     // an executor thread one slow policy stalled unrelated requests (#2623).
-    let decision = match tokio::task::spawn_blocking(move || {
-        decide_with_extended(&policies, &input)
-    })
-    .await
-    {
-        Ok(decision) => decision,
+    match tokio::task::spawn_blocking(move || decide_with_extended(&policies, &input)).await {
+        Ok(decision) => Evaluated::Decided(decision),
         Err(e) => {
             tracing::error!(error = %e, type_uri, "policy evaluation panicked — denying (fail-closed)");
+            Evaluated::Unavailable
+        }
+    }
+}
+
+/// The gate proper: one decision, no transport.
+async fn decide(
+    state: &AppState,
+    auth: &AuthClaims,
+    type_uri: &str,
+    payload: &Value,
+    // Out: contexts a consumed delegated grant confers on this execution (see
+    // `consent_gate`). Only the consent path ever writes it; every other gate
+    // outcome leaves it empty.
+    delegated_out: &mut Vec<String>,
+) -> Option<GateReject> {
+    let decision = match evaluate(state, auth, type_uri, payload).await {
+        Evaluated::Ungated => return None,
+        Evaluated::Unavailable => {
             return Some(GateReject::Reason(RejectReason::PermissionDenied {
                 reason: "policy evaluation unavailable".to_string(),
             }));
         }
+        Evaluated::Decided(d) => d,
     };
+
     match decision.decision {
         Disposition::Allow => None,
         Disposition::Deny => Some(GateReject::Reason(RejectReason::PermissionDenied {

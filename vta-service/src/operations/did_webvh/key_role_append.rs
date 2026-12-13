@@ -1208,8 +1208,62 @@ pub async fn apply_for(
             // from here, before it is published: a crash between publishing
             // and retiring their records then leaves them refused, never
             // usable (R2.1, fail-safe; `role_keys::RETIRE_PENDING_PREFIX`).
-            crate::operations::dids::role_keys::mark_pending_retirements(deps.keys_ks, &plan, did)
-                .await?;
+            // Refused here — material another record holds, or an abort now
+            // too near its switch (#3272 review) — nothing is held or
+            // published: the plan is handed back, and any plans set aside
+            // for it are put back.
+            if let Err(e) = crate::operations::dids::role_keys::mark_pending_retirements(
+                deps.keys_ks,
+                &plan,
+                did,
+            )
+            .await
+            {
+                // An earlier attempt of this plan that died before holding
+                // its entry may have left marks (a resume takes an unprepared
+                // claim once its lease has passed). No entry is held, so
+                // nothing was published: lift them before the plan is handed
+                // back, as the reconciler's `settle` does, or the keys they
+                // name stay out of force with no change in flight to lift
+                // them (#3275 review, S2). If they cannot be lifted the plan
+                // stays claimed, and the reconciler settles it.
+                if let Err(clear) = crate::operations::dids::role_keys::clear_pending_retirements(
+                    deps.keys_ks,
+                    &plan.preview_id,
+                )
+                .await
+                {
+                    return Err(AppError::Internal(format!("{e}; {clear}")).into());
+                }
+                // A raise's signature spent the level-1 key's one admission:
+                // set aside, as a mismatched raise is (#3241); anything else
+                // is handed back for its request.
+                if matches!(authority, EntryAuthority::RaiseFromLevelOne) {
+                    if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                        tracing::warn!(
+                            preview_id = %plan.preview_id,
+                            "a raise refused before its entry was held changed before it was \
+                             set aside"
+                        );
+                    }
+                } else {
+                    plans.release(claimed).await?;
+                }
+                if let Err(undo) = super::key_role_reconcile::undo_set_aside(
+                    deps,
+                    &plans,
+                    &set_aside,
+                    did,
+                    &plan.preview_id,
+                    &auth.did,
+                    channel,
+                )
+                .await
+                {
+                    return Err(AppError::Internal(format!("{e}; {undo}")).into());
+                }
+                return Err(e.into());
+            }
             let claimed = match plans.set_prepared_past(claimed, value, &set_aside).await {
                 Ok(c) => c,
                 Err(e) => {

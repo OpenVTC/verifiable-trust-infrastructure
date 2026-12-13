@@ -220,6 +220,7 @@ fn schedule(role: &str, side: ScheduleSide) -> KeySchedule {
         switch_at: 100,
         overlap_until: 200,
         auto_retire: true,
+        initiated_by: Some("did:key:z6MkInitiator".into()),
     }
 }
 
@@ -318,6 +319,38 @@ fn vti_key_125_past_overlap_until_the_predecessor_is_retired() {
     // The successor stays the key in use.
     let s = schedule("operational", ScheduleSide::Successor);
     assert_eq!(s.state_at(10_000), ScheduledState::Active);
+}
+
+/// CONVENTIONS §10.2 phase 4, VTI-KEY-125: the VTA retires a predecessor
+/// itself only once its `overlapUntil` has passed, only when the rotation
+/// asked for `autoRetire`, and never a successor.
+#[test]
+fn vti_key_125_auto_retire_is_due_for_the_predecessor_from_overlap_until() {
+    let p = schedule("operational", ScheduleSide::Predecessor);
+    assert!(!p.auto_retire_due(150), "inside the overlap");
+    assert!(p.auto_retire_due(200), "at overlapUntil");
+    assert!(p.auto_retire_due(10_000));
+    let manual = KeySchedule {
+        auto_retire: false,
+        ..p.clone()
+    };
+    assert!(!manual.auto_retire_due(10_000), "autoRetire: false");
+    let s = schedule("operational", ScheduleSide::Successor);
+    assert!(
+        !s.auto_retire_due(10_000),
+        "a successor is never auto-retired"
+    );
+}
+
+/// A schedule row an earlier build wrote has no `initiatedBy`, and still
+/// reads (its absence is "no initiator known", never a default one).
+#[test]
+fn a_schedule_without_an_initiator_still_reads() {
+    let mut v = serde_json::to_value(schedule("operational", ScheduleSide::Predecessor)).unwrap();
+    assert_eq!(v["initiatedBy"], "did:key:z6MkInitiator");
+    v.as_object_mut().unwrap().remove("initiatedBy");
+    let s: KeySchedule = serde_json::from_value(v).unwrap();
+    assert_eq!(s.initiated_by, None);
 }
 
 /// VTI-KEY-074: a schedule naming a role this build does not know refuses

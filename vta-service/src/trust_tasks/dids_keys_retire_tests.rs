@@ -735,5 +735,857 @@ async fn a_role_key_of_the_same_secret_refuses_the_retirement() {
         .unwrap();
     let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": added })).await;
     assert_eq!(code(&b), "taskFailed", "{b}");
+    // #3272 review: its own refusal, naming the identity's own key — not the
+    // "another context's / imported / this VTA's own" one, which is alerted.
+    let text = b.to_string();
+    assert!(text.contains("own role keys"), "{b}");
+    assert!(text.contains(&sibling), "{b}");
+    assert!(!text.contains("another context"), "{b}");
     assert!(in_force(&h, &added).await && in_force(&h, &sibling).await);
+}
+
+// ---- #3272 review ----
+
+/// #3272 review: the abort margin is applied when the request is applied,
+/// not only when it was previewed. An abort previewed more than
+/// `ABORT_BEFORE_SWITCH_SECS` before the switch and applied less than that
+/// before it is refused, and nothing is published or marked.
+#[tokio::test]
+async fn an_abort_previewed_early_and_applied_inside_the_margin_is_refused() {
+    use crate::operations::did_webvh::key_roles_retire::ABORT_BEFORE_SWITCH_SECS;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    assert!(switch - chrono::Utc::now().timestamp() > ABORT_BEFORE_SWITCH_SECS);
+    let payload = json!({ "did": did, "verificationMethod": new });
+    let held = call_retire(&h, &sa, RETIRE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = held["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_retire(&h, &sa, RETIRE, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let before = h.head(&did).await.version_id;
+    // The switch is now half the margin away.
+    h.advance(
+        rotation_id,
+        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+    )
+    .await;
+    let b = call_retire(&h, &sa, RETIRE, apply).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("too soon"), "{b}");
+    assert_eq!(h.head(&did).await.version_id, before, "nothing published");
+    assert!(
+        !crate::operations::dids::role_keys::retirement_pending(&h.state.keys_ks, &new)
+            .await
+            .unwrap(),
+        "nothing marked"
+    );
+}
+
+/// #3272 review: the margin is checked again just before the pending
+/// retirement is marked — after the apply has waited on the identity's lock
+/// and signed — so a stall between the judgement and the mark never marks an
+/// abort late (`role_keys::mark_pending_retirements`). Past the switch, the
+/// mark is refused when the role would be left with no key in use.
+#[tokio::test]
+async fn a_late_abort_is_refused_at_the_mark() {
+    use crate::operations::did_webvh::key_roles_retire::ABORT_BEFORE_SWITCH_SECS;
+    use crate::operations::dids::role_keys::{mark_pending_retirements, retirement_pending};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    let held = call_retire(
+        &h,
+        &sa,
+        RETIRE,
+        json!({ "did": did, "verificationMethod": new }),
+    )
+    .await;
+    let preview_id = held["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+
+    // Judged well before the switch; marked inside the margin.
+    h.advance(
+        rotation_id,
+        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+    )
+    .await;
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("too soon"), "{e}");
+    assert!(!retirement_pending(&h.state.keys_ks, &new).await.unwrap());
+
+    // Marked past the switch: the predecessor is retiring, no other key of
+    // the role is in use (VTI-KEY-122).
+    h.advance(rotation_id, ABORT_BEFORE_SWITCH_SECS).await;
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("no key in use"), "{e}");
+    assert!(!retirement_pending(&h.state.keys_ks, &new).await.unwrap());
+}
+
+// ---- key-roles step 10b: auto-retire at overlapUntil ----
+
+use crate::operations::did_webvh::key_role_append::AppendDeps;
+use crate::operations::did_webvh::key_roles_auto_retire::{
+    AutoRetired, DID_KEYS_AUTO_RETIRE_ACTION, auto_retire_due,
+};
+use crate::operations::dids::DidStores;
+
+/// One pass of the scheduled retirements.
+async fn auto_retire_pass(h: &H) -> Vec<(String, AutoRetired)> {
+    let config = h.state.config.read().await.clone();
+    let deps =
+        AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+    auto_retire_due(&h.state, &deps).await.unwrap()
+}
+
+/// The `did.keys.autoRetire` audit rows naming `key_id`: each its actor,
+/// outcome and detail, read from the stored envelope.
+async fn auto_retire_rows(h: &H, key_id: &str) -> Vec<Value> {
+    h.state
+        .audit_ks
+        .prefix_iter_raw("")
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|(_, raw)| serde_json::from_slice::<Value>(raw).ok())
+        .map(|row| {
+            let data = &row["event"]["data"];
+            json!({
+                "action": data["action"],
+                "actor": row["actor_did_plain"],
+                "outcome": data["outcome"],
+                "detail": data["detail"],
+            })
+        })
+        .filter(|row| {
+            row["action"] == DID_KEYS_AUTO_RETIRE_ACTION
+                && row["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(&format!("verificationMethod={key_id} ")))
+        })
+        .collect()
+}
+
+/// Give `caller` a live ACL entry: the authority a scheduled retirement acts
+/// on (CONVENTIONS §7, §12).
+async fn grant(h: &H, caller: &Caller, role: Role, contexts: &[&str]) {
+    let mut entry = vti_common::acl::AclEntry::new(&caller.auth.did, role, "test");
+    entry.allowed_contexts = contexts.iter().map(|c| c.to_string()).collect();
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+        .await
+        .unwrap();
+}
+
+/// Rotate `role` of `did` (`autoRetire` as given, absent reads as true) and
+/// bring its overlap's end into the past: the predecessor, the successor and
+/// the rotation id.
+async fn rotated_past_overlap(
+    h: &H,
+    sa: &Caller,
+    did: &str,
+    role: &str,
+    auto_retire: Option<bool>,
+) -> (String, String, String) {
+    let old = role_ids(&h.head(did).await.document, role)[0].clone();
+    let mut payload = json!({ "did": did, "role": role, "replace": [old] });
+    if let Some(a) = auto_retire {
+        payload["autoRetire"] = json!(a);
+    }
+    let (_, rotated) = h.rotate(sa, ROTATE, payload).await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+    h.advance(
+        &rotation_id,
+        overlap_until - chrono::Utc::now().timestamp() + 1,
+    )
+    .await;
+    (old, new, rotation_id)
+}
+
+/// CONVENTIONS §10.2 phase 4, VTI-KEY-125: at `overlapUntil` the VTA retires
+/// the predecessor itself, by the same entry `keys/retire` makes — out of the
+/// document, its record retired, both schedule rows ended, the successor the
+/// key in use — audited `did.keys.autoRetire` with the initiator as actor
+/// (§12). A second pass finds nothing due (idempotent).
+#[tokio::test]
+async fn vti_key_125_auto_retire_retires_the_predecessor_at_overlap_until() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    // Another administrator created the identity; `sa` rotates it, so the
+    // initiator is not the actor of every earlier row (#3275 review, T2).
+    let creator = Caller::other_super_admin();
+    let (did, _) = h.create(&creator).await;
+    // Inside the overlap nothing is due.
+    let old = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
+    let (_, rotated) = h
+        .rotate(
+            &sa,
+            ROTATE,
+            json!({ "did": did, "role": "attestation", "replace": [old] }),
+        )
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
+        .await;
+    assert!(auto_retire_pass(&h).await.is_empty(), "inside the overlap");
+    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+    h.advance(&rotation_id, overlap_until - switch).await;
+    let before = h.head(&did).await.version_id;
+
+    let done = auto_retire_pass(&h).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].0, old);
+    let AutoRetired::Applied { version_id } = &done[0].1 else {
+        panic!("{done:?}");
+    };
+    let after = h.head(&did).await;
+    assert_ne!(after.version_id, before);
+    assert_eq!(&after.version_id, version_id);
+    assert!(!role_ids(&after.document, "attestation").contains(&old));
+    assert!(role_ids(&after.document, "attestation").contains(&new));
+    assert!(
+        !after
+            .document
+            .to_string()
+            .contains(old.split_once('#').unwrap().1),
+        "removed from verificationMethod too"
+    );
+    assert!(!after.document.to_string().contains("revoked"), "§9.1");
+    assert_eq!(
+        record(&h, &old).await.status,
+        vta_sdk::keys::KeyStatus::Revoked,
+        "its record catches up"
+    );
+    assert!(!has_schedule(&h, &old).await && !has_schedule(&h, &new).await);
+    assert!(in_force(&h, &new).await, "the successor is the key in use");
+    every_door_refuses(&h, &sa, &did, &old).await;
+    let rows = auto_retire_rows(&h, &old).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "success", "{rows:?}");
+    assert_eq!(
+        rows[0]["actor"],
+        sa.auth.did.as_str(),
+        "the initiator is the actor (CONVENTIONS §12)"
+    );
+    assert_ne!(rows[0]["actor"], creator.auth.did.as_str());
+    assert!(
+        rows[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("scheduled=true")
+    );
+    let audit = h.audit_text().await;
+    assert!(!audit.contains("did.keys.destroy"), "nothing destroyed");
+
+    // Idempotent: nothing left to do, nothing published.
+    assert!(auto_retire_pass(&h).await.is_empty());
+    assert_eq!(h.head(&did).await.version_id, after.version_id);
+}
+
+/// `autoRetire: false`: the VTA leaves the predecessor for a request; it is
+/// `retired` in the gate from `overlapUntil` all the same (VTI-KEY-125).
+#[tokio::test]
+async fn auto_retire_false_is_left_for_a_request() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", Some(false)).await;
+    assert!(auto_retire_pass(&h).await.is_empty());
+    assert!(role_ids(&h.head(&did).await.document, "operational").contains(&old));
+    assert!(!in_force(&h, &old).await, "retired in the gate");
+}
+
+/// CONVENTIONS §7, §12: the VTA retires on the initiator's authority and no
+/// other. With the initiator's ACL entry gone, narrowed below the role's cell
+/// (as a rotation applied under a consent grant's delegated authority always
+/// is) or expired, nothing is retired — fail closed: the predecessor stays
+/// published and used for nothing. A standing condition, it is withheld: each
+/// distinct state audited once, a repeat of it not again. Restored, the next
+/// pass retires it.
+#[tokio::test]
+async fn auto_retire_fails_closed_without_the_initiators_authority() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "attestation", None).await;
+    let at = h.head(&did).await.version_id;
+    let withheld = |done: &[(String, AutoRetired)]| matches!(done, [(_, AutoRetired::Withheld { code, .. })] if code == "permissionDenied");
+
+    // No entry at all.
+    let done = auto_retire_pass(&h).await;
+    assert!(withheld(&done), "{done:?}");
+    assert_eq!(h.head(&did).await.version_id, at, "nothing published");
+    assert!(!in_force(&h, &old).await, "still used for nothing");
+    let rows = auto_retire_rows(&h, &old).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "denied");
+    let detail = rows[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("code=permissionDenied") && detail.contains("withheld=true"));
+    // The same state again: not audited again (#3275 review, L3).
+    assert!(withheld(&auto_retire_pass(&h).await));
+    assert_eq!(auto_retire_rows(&h, &old).await.len(), 1);
+
+    // Narrowed to a context administrator: not the attestation cell. A new
+    // state, so audited.
+    grant(&h, &sa, Role::Admin, &[CONTEXT]).await;
+    let done = auto_retire_pass(&h).await;
+    assert!(withheld(&done), "{done:?}");
+    assert_eq!(h.head(&did).await.version_id, at, "nothing published");
+    assert_eq!(auto_retire_rows(&h, &old).await.len(), 2);
+
+    // Expired.
+    let mut entry = vti_common::acl::AclEntry::new(&sa.auth.did, Role::Admin, "test");
+    entry.expires_at = Some(1);
+    vti_common::acl::store_acl_entry(&h.state.acl_ks, &entry)
+        .await
+        .unwrap();
+    let done = auto_retire_pass(&h).await;
+    assert!(withheld(&done), "{done:?}");
+
+    // Restored: retired.
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Applied { .. })]),
+        "{done:?}"
+    );
+    assert!(!role_ids(&h.head(&did).await.document, "attestation").contains(&old));
+}
+
+/// A schedule row an earlier build wrote names no initiator: there is no
+/// authority to retire on, so nothing is retired (fail closed).
+#[tokio::test]
+async fn a_schedule_without_an_initiator_is_not_auto_retired() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, rotation_id) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    for (key, raw) in h
+        .state
+        .keys_ks
+        .prefix_iter_raw(SCHEDULE_PREFIX)
+        .await
+        .unwrap()
+    {
+        let mut s: Value = serde_json::from_slice(&raw).unwrap();
+        if s["rotationId"] == rotation_id.as_str() {
+            s.as_object_mut().unwrap().remove("initiatedBy");
+            h.state
+                .keys_ks
+                .insert_raw(key, serde_json::to_vec(&s).unwrap())
+                .await
+                .unwrap();
+        }
+    }
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Withheld { code, reason })]
+            if code == "permissionDenied" && reason.contains("no initiator")),
+        "{done:?}"
+    );
+    assert!(role_ids(&h.head(&did).await.document, "operational").contains(&old));
+    // Nothing fixes such a row: audited once, not every pass (#3275 review,
+    // L3).
+    auto_retire_pass(&h).await;
+    assert_eq!(auto_retire_rows(&h, &old).await.len(), 1);
+}
+
+/// Another change to the identity outstanding — a preview awaiting its
+/// step-up — holds the scheduled retirement back: it is never planned past
+/// one, nor does it supersede the other caller's plan.
+#[tokio::test]
+async fn an_outstanding_change_defers_the_auto_retire() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let other = Caller::other_super_admin();
+    let held = h
+        .call(&other, ROTATE, json!({ "did": did, "role": "messaging" }))
+        .await;
+    let preview_id = held["payload"]["expects"][0]["hint"]["preview"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Deferred(_))]),
+        "{done:?}"
+    );
+    assert!(role_ids(&h.head(&did).await.document, "operational").contains(&old));
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert_eq!(
+        plan.state,
+        vta_key_roles::plan::PlanState::Pending,
+        "the other caller's plan is untouched"
+    );
+}
+
+/// R2.1: a scheduled retirement planned by a pass that then stopped is applied
+/// from its own plan by the next pass, not planned again.
+#[tokio::test]
+async fn a_pending_auto_retire_plan_is_applied_by_the_next_pass() {
+    use crate::operations::did_webvh::key_roles_auto_retire::request_for;
+    use crate::operations::did_webvh::key_roles_retire::{KeyRoleRetire, retire_scheduled};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let s = schedule(&h.state.keys_ks, &old).await.unwrap().unwrap();
+    // The pass that stopped after its preview.
+    let preview_id = {
+        let config = h.state.config.read().await;
+        let deps =
+            AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+        let (outcome, _) = retire_scheduled(
+            &deps,
+            DidStores::from_state(&h.state),
+            &sa.auth,
+            &request_for(&s),
+        )
+        .await;
+        let Ok(KeyRoleRetire::Previewed { response, held }) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(!held, "a scheduled retirement asks for no step-up");
+        response["preview"]["previewId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Applied { .. })]),
+        "{done:?}"
+    );
+    assert!(
+        h.plans().get(&preview_id).await.unwrap().is_none(),
+        "its own plan was spent, not superseded"
+    );
+    assert!(!role_ids(&h.head(&did).await.document, "operational").contains(&old));
+}
+
+/// R2.1: a scheduled retirement whose publish was not confirmed holds its
+/// signed entry; the next pass leaves it to the reconciler, which publishes
+/// the same entry once the lease has passed and completes the rotation. The
+/// predecessor is out of force throughout.
+#[tokio::test]
+async fn an_unconfirmed_auto_retire_is_finished_by_the_reconciler() {
+    let mut h = H::new().await;
+    let host = hosted(&mut h).await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let did = create_hosted(&h, &sa).await;
+    let (old, new, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let at = h.head(&did).await.version_id;
+    host.fail_next_publishes(1);
+    // Not confirmed is not refused: the entry may be published, and the
+    // reconciler finishes it — deferred, never alerted or audited denied
+    // (#3275 review, S3).
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Deferred(_))]),
+        "{done:?}"
+    );
+    assert!(auto_retire_rows(&h, &old).await.is_empty());
+    assert_eq!(h.head(&did).await.version_id, at, "not committed");
+    assert!(!in_force(&h, &old).await);
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Deferred(_))]),
+        "being applied: {done:?}"
+    );
+
+    let subject = vta_key_roles::plan::PlanSubject::Identity { did: did.clone() };
+    let plan = h
+        .plans()
+        .in_flight_for(&subject)
+        .await
+        .unwrap()
+        .pop()
+        .expect("the scheduled retirement's plan holds its entry");
+    assert!(plan.holds_signed_entry());
+    let later = || chrono::Utc::now().timestamp() + 3_600;
+    {
+        let config = h.state.config.read().await;
+        let deps =
+            AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+        crate::operations::did_webvh::key_role_reconcile::reconcile_stalled(&deps, &later)
+            .await
+            .unwrap();
+    }
+    assert_ne!(h.head(&did).await.version_id, at, "published and committed");
+    assert!(!role_ids(&h.head(&did).await.document, "operational").contains(&old));
+    assert!(!has_schedule(&h, &old).await && !has_schedule(&h, &new).await);
+    assert!(in_force(&h, &new).await);
+    assert!(auto_retire_pass(&h).await.is_empty());
+}
+
+// ---- #3275 review ----
+
+/// #3275 review, S2, T1, T3: an abort whose apply stalled between its
+/// judgement and its mark is refused at the mark, through the apply itself
+/// (`MARK_CLOCK_SKEW` stands in for the stall). The plan, resumed from an
+/// earlier attempt that died after marking, is handed back `Pending`, and
+/// that attempt's mark is lifted: the successor is in force again, not left
+/// out of force with nothing in flight to lift it.
+#[tokio::test]
+async fn an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks() {
+    use crate::operations::did_webvh::key_roles_retire::ABORT_BEFORE_SWITCH_SECS;
+    use crate::operations::dids::role_keys::{
+        MARK_CLOCK_SKEW, RETIRE_PENDING_PREFIX, RetirementMark, retirement_pending,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &rotated["rotation"];
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    let payload = json!({ "did": did, "verificationMethod": new });
+    let held = call_retire(&h, &sa, RETIRE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = held["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let preview_id = apply["previewId"].as_str().unwrap().to_string();
+    let held = call_retire(&h, &sa, RETIRE, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let before = h.head(&did).await.version_id;
+
+    // An earlier attempt claimed the plan, marked the successor and died
+    // before holding its entry.
+    let mark = RetirementMark {
+        preview_id: preview_id.clone(),
+        did: did.clone(),
+        marked_at: Some(chrono::Utc::now().timestamp() - 600),
+    };
+    h.state
+        .keys_ks
+        .insert(format!("{RETIRE_PENDING_PREFIX}{new}"), &mark)
+        .await
+        .unwrap();
+    lapse_lease(&h, &apply).await;
+    assert!(
+        retirement_pending(&h.state.keys_ks, &new).await.unwrap(),
+        "the dead attempt's mark"
+    );
+
+    // The resumed apply is judged well before the switch and marks inside
+    // the margin.
+    let skew = switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2;
+    MARK_CLOCK_SKEW
+        .lock()
+        .unwrap()
+        .insert(preview_id.clone(), skew);
+    let b = call_retire(&h, &sa, RETIRE, apply).await;
+    MARK_CLOCK_SKEW.lock().unwrap().remove(&preview_id);
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("too soon"), "{b}");
+
+    assert_eq!(h.head(&did).await.version_id, before, "nothing published");
+    let plan = h.plans().get(&preview_id).await.unwrap().unwrap();
+    assert_eq!(
+        plan.state,
+        vta_key_roles::plan::PlanState::Pending,
+        "handed back for its request"
+    );
+    assert!(plan.prepared.is_none(), "no entry held");
+    assert!(
+        !retirement_pending(&h.state.keys_ks, &new).await.unwrap(),
+        "the earlier attempt's mark is lifted"
+    );
+}
+
+/// Allow everything but `vta/dids/keys/retire/1.2`, which `rule` decides.
+async fn enforce_retire_rule(h: &H, rule: &str) {
+    let rego = format!(
+        "package vta.policy\nimport rego.v1\n\
+         decision := {rule} if input.request.typeUri == \"{RETIRE}\"\n\
+         decision := {{\"decision\": \"allow\"}} if input.request.typeUri != \"{RETIRE}\""
+    );
+    crate::policy::storage::store_policy(
+        &h.state.policy_ks,
+        &crate::policy::types::PolicyModule {
+            id: "retire-rule".into(),
+            name: "retire-rule".into(),
+            description: None,
+            module: rego,
+            applies_to: vec![],
+            priority: 0,
+            enabled: true,
+            version: 1,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            ext: Value::Null,
+        },
+    )
+    .await
+    .unwrap();
+    h.state.config.write().await.policy.enforcement = true;
+}
+
+/// #3275 review, M1: the operator's policy rules are evaluated for the
+/// retirement the VTA makes, under the initiator's identity, as the
+/// pre-dispatch gate evaluates their request. A `deny` refuses it — nothing
+/// published, audited — and with the rule gone the next pass retires.
+#[tokio::test]
+async fn a_policy_deny_refuses_the_auto_retire() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let at = h.head(&did).await.version_id;
+    enforce_retire_rule(
+        &h,
+        "{\"decision\": \"deny\", \"explanation\": \"change freeze\"}",
+    )
+    .await;
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Refused { code, reason })]
+            if code == "permissionDenied" && reason.contains("change freeze")),
+        "{done:?}"
+    );
+    assert_eq!(h.head(&did).await.version_id, at, "nothing published");
+    assert!(role_ids(&h.head(&did).await.document, "operational").contains(&old));
+    let rows = auto_retire_rows(&h, &old).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["outcome"], "denied");
+
+    h.state.config.write().await.policy.enforcement = false;
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Applied { .. })]),
+        "{done:?}"
+    );
+}
+
+/// #3275 review, M1: a rule asking for consent (or a step-up) cannot be
+/// answered by a retirement nobody is sending: withheld, fail closed.
+#[tokio::test]
+async fn a_policy_requiring_consent_withholds_the_auto_retire() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    enforce_retire_rule(
+        &h,
+        "{\"decision\": \"requireConsent\", \"requireConsent\": {\"approverSet\": \"ops\", \
+         \"minApprovals\": 1, \"excludeRequester\": false}}",
+    )
+    .await;
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Withheld { code, reason })]
+            if code == "permissionDenied" && reason.contains("requireConsent")),
+        "{done:?}"
+    );
+    assert!(role_ids(&h.head(&did).await.document, "operational").contains(&old));
+}
+
+/// #3275 review, S4: the scheduled preview never supersedes a plan of the
+/// initiator's — here one approved for the same role — even when it is made
+/// after the pass read the plans: the compare-and-set refuses it, and the
+/// initiator's plan is untouched.
+#[tokio::test]
+async fn a_scheduled_preview_never_supersedes_the_initiators_plan() {
+    use crate::operations::did_webvh::key_roles_auto_retire::request_for;
+    use crate::operations::did_webvh::key_roles_retire::{KeyRoleRetireError, retire_scheduled};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    // The initiator's own change to the role, approved.
+    let added = h
+        .call(&sa, ADD, json!({ "did": did, "role": "operational" }))
+        .await;
+    let mut apply = json!({ "did": did, "role": "operational" });
+    apply["previewId"] = added["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let theirs = apply["previewId"].as_str().unwrap().to_string();
+    let held = h.call(&sa, ADD, apply).await;
+    h.approve(&sa, &held).await;
+
+    let s = schedule(&h.state.keys_ks, &old).await.unwrap().unwrap();
+    let config = h.state.config.read().await.clone();
+    let deps =
+        AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+    let (outcome, _) = retire_scheduled(
+        &deps,
+        DidStores::from_state(&h.state),
+        &sa.auth,
+        &request_for(&s),
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(KeyRoleRetireError::Wait(_))),
+        "{outcome:?}"
+    );
+    let plan = h.plans().get(&theirs).await.unwrap().unwrap();
+    assert_eq!(plan.state, vta_key_roles::plan::PlanState::Pending);
+    assert!(plan.is_approved(), "the approved plan is untouched");
+    // And the pass defers to it.
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Deferred(_))]),
+        "{done:?}"
+    );
+}
+
+/// #3275 review, L1: the identical retirement sent by hand and its step-up
+/// declined is a spent plan, never resumed: the next pass replaces it and
+/// retires the predecessor.
+#[tokio::test]
+async fn a_declined_identical_plan_does_not_hold_the_auto_retire() {
+    use crate::operations::did_webvh::key_roles_auto_retire::request_for;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let s = schedule(&h.state.keys_ks, &old).await.unwrap().unwrap();
+    let payload = request_for(&s);
+    let held = call_retire(&h, &sa, RETIRE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = held["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let declined = apply["previewId"].as_str().unwrap().to_string();
+    let held = call_retire(&h, &sa, RETIRE, apply).await;
+    let hint = held["payload"]["expects"][0]["hint"].clone();
+    crate::trust_tasks::step_up::handle_approve_response(
+        &h.state,
+        &sa.auth,
+        answer_doc(
+            &sa.sk,
+            json!({
+                "subject": sa.auth.did,
+                "challenge": hint["challenge"],
+                "decision": "denied",
+                "deniedReason": "not now",
+            }),
+        ),
+    )
+    .await;
+    assert!(matches!(
+        h.plans().get(&declined).await.unwrap().unwrap().state,
+        vta_key_roles::plan::PlanState::Declined { .. }
+    ));
+    let done = auto_retire_pass(&h).await;
+    assert!(
+        matches!(&done[..], [(_, AutoRetired::Applied { .. })]),
+        "{done:?}"
+    );
+    assert!(!role_ids(&h.head(&did).await.document, "operational").contains(&old));
+}
+
+/// #3275 review, S3: a refusal is alerted and audited when its state is met
+/// or changes, and a repeat of the same state is quiet within the window; a
+/// different refusal with the same code is never silenced by it, a deferral
+/// writes nothing, and a retirement clears the record.
+#[tokio::test]
+async fn auto_retire_reports_each_distinct_state() {
+    use crate::operations::did_webvh::key_roles_auto_retire::report;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let s = schedule(&h.state.keys_ks, &old).await.unwrap().unwrap();
+    let config = h.state.config.read().await.clone();
+    let deps =
+        AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+    let refused = |reason: &str| AutoRetired::Refused {
+        code: "taskFailed".into(),
+        reason: reason.into(),
+    };
+    let rows = || auto_retire_rows(&h, &old);
+
+    report(&deps, &s, &refused("a")).await;
+    assert_eq!(rows().await.len(), 1);
+    report(&deps, &s, &refused("a")).await;
+    assert_eq!(rows().await.len(), 1, "the same state, within the window");
+    report(&deps, &s, &AutoRetired::Deferred("waits".into())).await;
+    assert_eq!(rows().await.len(), 1, "a deferral writes nothing");
+    report(&deps, &s, &refused("b")).await;
+    assert_eq!(rows().await.len(), 2, "same code, another refusal");
+    let withheld = AutoRetired::Withheld {
+        code: "permissionDenied".into(),
+        reason: "w".into(),
+    };
+    report(&deps, &s, &withheld).await;
+    report(&deps, &s, &withheld).await;
+    assert_eq!(rows().await.len(), 3);
+    report(
+        &deps,
+        &s,
+        &AutoRetired::Applied {
+            version_id: "v".into(),
+        },
+    )
+    .await;
+    report(&deps, &s, &refused("b")).await;
+    assert_eq!(rows().await.len(), 5, "cleared by the retirement");
+}
+
+/// #3275 review, S1: the rotation's step-up says, in words, what becomes of
+/// the replaced key at the end of the overlap — retired by this VTA itself
+/// with `autoRetire` (absent reads as true), left for a request without — so
+/// the scheduled retirement's skipped step-up was shown to the approver.
+#[tokio::test]
+async fn the_rotation_step_up_states_auto_retire_and_overlap_until() {
+    let reason = |payload: Value| {
+        crate::trust_tasks::dids_keys_rotate::step_up_reason(
+            &doc_with("did:key:z6MkCaller", ROTATE, payload),
+            "1-QmBase",
+        )
+    };
+    let r = reason(json!({ "did": "did:webvh:x", "role": "attestation" }));
+    assert!(r.contains("retires the key it replaces itself"), "{r}");
+    assert!(r.contains("24 hours after the switch"), "{r}");
+    let r = reason(json!({
+        "did": "did:webvh:x",
+        "role": "operational",
+        "overlapUntil": "2027-01-01T00:00:00Z",
+    }));
+    assert!(r.contains("at 2027-01-01T00:00:00Z"), "{r}");
+    assert!(r.contains("autoRetire"), "{r}");
+    let r = reason(json!({
+        "did": "did:webvh:x",
+        "role": "messaging",
+        "autoRetire": false,
+    }));
+    assert!(r.contains("retired by request"), "{r}");
+    assert!(!r.contains("retires the key it replaces itself"), "{r}");
 }

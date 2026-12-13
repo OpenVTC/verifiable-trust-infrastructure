@@ -477,6 +477,12 @@ async fn preview(
             .into());
         }
         Err(PreviewError::Store(e)) => return Err(e.into()),
+        Err(PreviewError::Outstanding) => {
+            return Err(AppError::Internal(
+                "a preview that supersedes was refused as one that does not".into(),
+            )
+            .into());
+        }
     }
     vta_audit::record_with_detail_best_effort(
         deps.audit,
