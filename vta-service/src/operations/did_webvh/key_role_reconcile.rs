@@ -336,12 +336,7 @@ pub fn spawn(
             // §10.2 phase 4): after the stalled plans are settled, so one an
             // earlier pass left half-applied is finished before another is
             // planned (`key_roles_auto_retire`).
-            match super::key_roles_auto_retire::auto_retire_due(
-                &deps,
-                crate::operations::dids::DidStores::from_state(&state),
-            )
-            .await
-            {
+            match super::key_roles_auto_retire::auto_retire_due(&state, &deps).await {
                 Ok(done) => {
                     if done.iter().any(|(_, r)| {
                         matches!(r, super::key_roles_auto_retire::AutoRetired::Applied { .. })

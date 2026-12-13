@@ -752,6 +752,10 @@ async fn preview(
         )
         .into()),
         Err(PreviewError::Store(e)) => Err(e.into()),
+        Err(PreviewError::Outstanding) => Err(AppError::Internal(
+            "a preview that supersedes was refused as one that does not".into(),
+        )
+        .into()),
     }
 }
 

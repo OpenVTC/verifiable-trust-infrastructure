@@ -1562,28 +1562,70 @@ records `autoRetire` (absent in the request reads as true) and its
   activation, record retirement and `end_schedules`. The request is fixed by
   the schedule row (`request_for`: `did`, `verificationMethod`, `role`,
   `rotationId`, a fixed `reason`), so its digest is the same every pass. What
-  differs: no bound step-up is asked for — the rotation's own approved preview
-  carried `autoRetire`, so the approver saw that the VTA would retire the
-  predecessor at `overlapUntil` (as a quorum's final apply needs none,
-  CONVENTIONS §6.4) — and it is audited `did.keys.autoRetire` on channel
-  `scheduled` rather than `did.keys.retire`.
+  differs: no bound step-up is asked for, as a quorum's final apply needs none
+  (CONVENTIONS §6.4); it is audited `did.keys.autoRetire` on channel
+  `scheduled` rather than `did.keys.retire`; and `retire_scheduled` reads the
+  schedule row again and refuses unless it is a predecessor due now, in the
+  rotation named, of the identity named, initiated by the caller — so nothing
+  else obtains a retirement without a step-up (#3275 review, L2).
+- **What the approver is shown** (#3275 review, S1). The rotation's step-up
+  words (`dids_keys_rotate::step_up_reason`) say what becomes of the replaced
+  key when the overlap ends: with `autoRetire`, "this VTA retires the key it
+  replaces itself, on your authority, with no further approval", at the
+  requested `overlapUntil` or "24 hours after the switch"; without, that it
+  stays published until retired by request. The words come from the request,
+  which the plan's digest binds. **Not in the preview:** the pinned
+  `IdentityChangePreview` and its `IdentityChange` items are
+  `additionalProperties: false` with no member for it (a `retireKey` change
+  would misstate what the entry does, VTI-KEY-180), and `KeyChangeRecord`'s
+  `autoRetire` / `overlapUntil` describe the applied rotation, whose
+  `overlapUntil` is fixed only at publication; so the human-readable reason
+  is where it is stated.
 - **On whose authority** (CONVENTIONS §12: the actor of a scheduled action is
   "the initiator whose authorization it acts under"; §7: the cells are never
   granted to "a service acting under its own authority"). The schedule row now
   records the initiator (`KeySchedule::initiated_by`, the rotation plan's
   caller, written at activation). Each pass reads the initiator's ACL entry
-  live (`check_acl_entry`: present, not expired) and acts with exactly that
-  role and act scope, and the retirement then passes every check a request of
-  theirs would — the identity in their reach (`notFound` otherwise), the
-  role's cell (`attestation` a super-admin's). **Fail closed:** with no
-  initiator recorded (a row an earlier build wrote), or the initiator's entry
-  removed, narrowed below the cell or expired, nothing is retired. The
-  predecessor stays published and `retired` in the gate (used for nothing),
-  and the refusal is audited `did.keys.autoRetire` `denied` with
-  `security_alert`, then at most daily (in memory, so again after a restart)
-  while it stands. The way out is a request by someone holding the cell
-  (`keys/retire` completes the rotation) or the initiator's authority
-  restored, after which the next pass retires it.
+  live (`check_acl_entry`: present, not expired) and acts with that role and
+  act scope — the identity in their reach (`notFound` otherwise), the role's
+  cell (`attestation` a super-admin's) — and evaluates the operator's policy
+  rules for the synthesised request under the initiator's identity, exactly
+  as the pre-dispatch gate evaluates theirs (`trust_tasks::decide_scheduled`:
+  the same input, rules and stricter-of-`GATED_AS`, with no side effect),
+  before the preview and again before the apply (#3275 review, M1). Anything
+  but `allow` refuses: a `requireStepUp` / `requireConsent` cannot be
+  answered by a request nobody sends, and a consent grant is consumed by the
+  task it was approved for. **Fail closed:** with no initiator recorded (a
+  row an earlier build wrote), the initiator's entry removed, narrowed below
+  the cell or expired, or a rule refusing it, nothing is retired; the
+  predecessor stays published and `retired` in the gate (used for nothing).
+  The way out is a request by someone holding the cell (`keys/retire`
+  completes the rotation), or the cause fixed, after which the next pass
+  retires it.
+- **A rotation applied under a consent grant's delegated authority.** The
+  grant widened the requester's claims for that one dispatch
+  (`with_delegated_authority`); the plan's caller, recorded as initiator, is
+  the requester, whose own entry lacks the cell. Its auto-retire is therefore
+  always withheld — fail closed by construction — and, being structural, it
+  is logged and audited once per process, not alerted (below). Recording the
+  delegation so the retirement could act on it is not done: the grant
+  authorizes exactly the bound task, and §12 names the initiator's
+  authorization, which here does not reach the cell.
+- **What a pass reports** (#3275 review, S3, L3): `Applied` (audited
+  `success`); `Deferred` — another change in flight or outstanding, its own
+  plan being applied, a publish not yet confirmed, a plan the head moved
+  past, the rotation ended meanwhile — logged at debug, never audited or
+  alerted, tried next pass; `Withheld` — no initiator recorded, the
+  initiator's authority gone or not reaching the cell, a rule asking for
+  step-up or consent, the identity no longer held — warned and audited
+  `denied` (`withheld=true`) once per process for each distinct state, never
+  `security_alert`, which would fire for ever on a row nothing in the VTA can
+  fix; `Refused` — anything else, a policy `deny` included — `security_alert`
+  and audited `denied` when the state is first met or changes, then at most
+  every 24 h while it stands. The quiet window is keyed on the whole state
+  (class, code, reason), so an earlier, different outcome never silences a
+  refusal's audit row. The record is in memory, so a restart reports each
+  standing state once more.
 - **Where the trigger lives.** In the key-role reconciler's pass
   (`key_role_reconcile::spawn`), after it settles the stalled plans: 30 s after
   start — the catch-up for every overlap that ended while the VTA was down —
@@ -1596,11 +1638,19 @@ records `autoRetire` (absent in the request reads as true) and its
   caller's request, on a third party's authority, would hold the identity
   against the change that caller asked for.
 - **Never past another change.** A pass that finds any other plan of the
-  identity in flight, or outstanding (a preview awaiting its step-up), defers;
-  it never supersedes another caller's plan or moves the head under it. Its
-  own plan, left pending at the current head by a pass that stopped, is
-  applied; one computed against an older head is superseded by a fresh
-  preview (one outstanding plan per identity, role and caller).
+  identity in flight, or outstanding (a preview awaiting its step-up),
+  defers, checked before the preview and again before the apply. The
+  scheduled preview never supersedes a plan of the initiator's
+  (`PlanStore::preview_beside`: the check and the write are one
+  compare-and-set over the role index and that plan, `PreviewError::
+  Outstanding` → deferred; #3275 review, S4) — only an earlier plan for this
+  very request. Its own plan, left `Pending` at the current head by a pass
+  that stopped, is applied; one computed against an older head, or one
+  declined (the identical request sent by hand and its step-up refused), is
+  replaced by a fresh preview, never resumed (#3275 review, L1). Residual:
+  another caller's preview made after the second check and before the apply
+  is not aborted, but the apply moves the head past it, so it is previewed
+  again, as for any two changes made at once.
 - **Resumable (R2.1).** The plan is the anchor. Dies before the plan is
   stored: re-planned next pass. Pending: applied next pass, judged afresh.
   Claimed or holding its signed entry: the predecessor is out of force already
@@ -1622,20 +1672,33 @@ records `autoRetire` (absent in the request reads as true) and its
   and leave the role with no key in use. Before the switch the margin must
   still remain; past it, another key of the role must still be in use. A
   refusal there hands the plan back (a raise's is set aside) and puts back any
-  plans set aside for it; nothing is held or published. A same-identity
+  plans set aside for it; nothing is held or published. Marks an earlier,
+  dead attempt of the same plan left (a resume takes an unprepared claim
+  once its lease has passed) are lifted first, as the reconciler's `settle`
+  does, or the successor would stay out of force with nothing in flight to
+  lift it (#3275 review, S2). The check is never for a revocation for
+  compromise (VTI-KEY-182): none reaches it today, and step 10c must not
+  inherit it (#3275 review, L4). A same-identity
   same-path record (another role key of the identity holding the secret of
   the key taken out) is now its own refusal
   (`RemovalScope::shared_secret`, `refuse_shared_secret`), naming the
-  identity's own keys and logged without `security_alert`; the foreign
-  refusal keeps its alert.
+  identity's own keys and logged without `security_alert` (also when met
+  after publication, in `activation_batch`); the foreign refusal keeps its
+  alert.
 - **API.** `KeySchedule` gains `initiated_by` (serde `initiatedBy`,
   optional) and `RemovalScope` gains `shared_secret`: new fields of public
   structs in published crates, so the change is marked breaking. Both
   `KeySchedule` and `RetirementMark` are `deny_unknown_fields`: an older build
-  reading a row this one wrote refuses it (fails closed — a key whose schedule
-  cannot be read is used for nothing, and one unreadable row refuses every
-  rotation), so rolling back past this build, or past #3272 for
-  `RetirementMark::marked_at`, is unsupported.
+  reading a row this one wrote refuses it. It fails closed, but the blast
+  radius is the whole VTA: every row written since carries `initiatedBy`, so
+  on a rolled-back build **every** identity with a rotation in progress
+  loses its successor as well as its predecessor (both rows unreadable, both
+  keys used for nothing), and `schedules_for` failing refuses every rotation,
+  VTA-wide, until the rows are rewritten or the build rolled forward. So
+  rolling back past this build, or past #3272 for `RetirementMark::marked_at`,
+  is unsupported; the release notes must say so. `PreviewError` gains
+  `Outstanding` and `KeyRoleRetireError` gains `Wait` (both
+  `#[non_exhaustive]`).
 - **Tests** (`trust_tasks::dids_keys_rotate::tests::retire`):
   `vti_key_125_auto_retire_retires_the_predecessor_at_overlap_until`,
   `auto_retire_false_is_left_for_a_request`,
@@ -1644,9 +1707,19 @@ records `autoRetire` (absent in the request reads as true) and its
   `a_schedule_without_an_initiator_is_not_auto_retired`,
   `an_outstanding_change_defers_the_auto_retire`,
   `a_pending_auto_retire_plan_is_applied_by_the_next_pass`,
-  `an_unconfirmed_auto_retire_is_finished_by_the_reconciler`,
+  `an_unconfirmed_auto_retire_is_finished_by_the_reconciler` (deferred, not
+  refused),
   `an_abort_previewed_early_and_applied_inside_the_margin_is_refused`,
-  `a_late_abort_is_refused_at_the_mark`, and
+  `a_late_abort_is_refused_at_the_mark`,
+  `an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks`
+  (through the apply; `role_keys::MARK_CLOCK_SKEW`, a test-only clock offset
+  for one plan, stands in for the stall),
+  `a_policy_deny_refuses_the_auto_retire`,
+  `a_policy_requiring_consent_withholds_the_auto_retire`,
+  `a_scheduled_preview_never_supersedes_the_initiators_plan`,
+  `a_declined_identical_plan_does_not_hold_the_auto_retire`,
+  `auto_retire_reports_each_distinct_state`,
+  `the_rotation_step_up_states_auto_retire_and_overlap_until`, and
   `a_role_key_of_the_same_secret_refuses_the_retirement` (its own message);
   the pure rule in `vta_key_roles::rotate`'s tests
   (`vti_key_125_auto_retire_is_due_for_the_predecessor_from_overlap_until`,

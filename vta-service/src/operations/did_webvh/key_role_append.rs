@@ -1219,6 +1219,22 @@ pub async fn apply_for(
             )
             .await
             {
+                // An earlier attempt of this plan that died before holding
+                // its entry may have left marks (a resume takes an unprepared
+                // claim once its lease has passed). No entry is held, so
+                // nothing was published: lift them before the plan is handed
+                // back, as the reconciler's `settle` does, or the keys they
+                // name stay out of force with no change in flight to lift
+                // them (#3275 review, S2). If they cannot be lifted the plan
+                // stays claimed, and the reconciler settles it.
+                if let Err(clear) = crate::operations::dids::role_keys::clear_pending_retirements(
+                    deps.keys_ks,
+                    &plan.preview_id,
+                )
+                .await
+                {
+                    return Err(AppError::Internal(format!("{e}; {clear}")).into());
+                }
                 // A raise's signature spent the level-1 key's one admission:
                 // set aside, as a mismatched raise is (#3241); anything else
                 // is handed back for its request.

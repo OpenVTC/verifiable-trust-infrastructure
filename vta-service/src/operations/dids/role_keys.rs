@@ -252,6 +252,8 @@ pub async fn mark_pending_retirements(
         return Ok(());
     }
     let marked_at = Utc::now().timestamp();
+    #[cfg(test)]
+    let marked_at = marked_at.saturating_add(mark_clock_skew(&plan.preview_id));
     refuse_late_abort(keys_ks, plan, did, marked_at).await?;
     let mark = RetirementMark {
         preview_id: plan.preview_id.clone(),
@@ -264,6 +266,23 @@ pub async fn mark_pending_retirements(
     }
     keys_ks.apply_batch(batch).await?;
     Ok(())
+}
+
+/// Seconds added to the clock [`mark_pending_retirements`] reads for one
+/// plan: a test's stand-in for an apply that stalled between its judgement
+/// and its mark (#3275 review, T1, T3).
+#[cfg(test)]
+pub(crate) static MARK_CLOCK_SKEW: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, i64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn mark_clock_skew(preview_id: &str) -> i64 {
+    MARK_CLOCK_SKEW
+        .lock()
+        .ok()
+        .and_then(|m| m.get(preview_id).copied())
+        .unwrap_or(0)
 }
 
 /// How long before a rotation's switch an abort must be marked
@@ -289,6 +308,12 @@ pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
 ///   the identity's role, in force, and not taken out by this plan.
 ///
 /// A plan that takes out no successor is not affected. Nothing is written.
+///
+/// Never for a revocation for compromise (`ChangePurpose::CompromiseRevocation`):
+/// it is never blocked (VTI-KEY-182). No such change reaches this today — the
+/// level-1 upgrade, the only one, has no schedules to read — but step 10c's
+/// revocation of a staged or overlapping successor must not inherit the check
+/// (#3275 review, L4).
 async fn refuse_late_abort(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
@@ -663,8 +688,19 @@ async fn activation_batch(
     // it. A foreign holder was refused before the entry was published; one
     // met now (it appeared since) is alerted and left: the change is durable.
     let scope = plan_removal_scope(keys_ks, &plan, did).await?;
-    for record in scope.foreign.iter().chain(&scope.shared_secret) {
+    for record in &scope.foreign {
         alert_foreign(record, did, "met after the change was published");
+    }
+    // Another role key of the identity itself holding the same secret is no
+    // breach of custody: logged, not alerted, as at the refusal
+    // ([`refuse_shared_secret`]; #3275 review).
+    for record in &scope.shared_secret {
+        tracing::warn!(
+            did,
+            key_id = %record.key_id,
+            "another role key of the identity holds the secret of a key a published change \
+             took out; it was met after the change was published and stays in use"
+        );
     }
     let mut retired_ids = std::collections::HashSet::new();
     for (raw_key, value, record) in scope.retire {

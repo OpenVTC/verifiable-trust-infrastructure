@@ -110,6 +110,11 @@ pub enum PreviewError {
     /// same subject and role is being applied (CONVENTIONS §6.4).
     #[error("a change to this role is being applied; wait for it to finish")]
     RotationInProgress,
+    /// [`PlanStore::preview_beside`]: an outstanding plan of the same caller
+    /// for the same subject and a role this one takes would be superseded,
+    /// and the preview never supersedes one.
+    #[error("another change to this role is outstanding")]
+    Outstanding,
     /// The store.
     #[error(transparent)]
     Store(#[from] AppError),
@@ -233,6 +238,50 @@ impl<'a> PlanStore<'a> {
         ttl_secs: i64,
         past_in_flight: bool,
     ) -> Result<Plan, PreviewError> {
+        self.hold(
+            draft,
+            preview_id,
+            prepared,
+            now,
+            ttl_secs,
+            past_in_flight,
+            true,
+        )
+        .await
+    }
+
+    /// [`Self::preview_with_id`] for a change the VTA makes on schedule, on
+    /// its initiator's authority (`key_roles_auto_retire`): it **never
+    /// supersedes**. An outstanding plan of the same caller for the same
+    /// subject and a role this one takes — one the initiator may have had
+    /// approved — refuses the preview with [`PreviewError::Outstanding`],
+    /// unless it is an earlier plan for this very request (the same Type URI
+    /// and request digest), which is replaced as usual. The check and the
+    /// write are one compare-and-set over the role index and that plan, so a
+    /// preview of the initiator's landing in between is never aborted
+    /// (#3275 review, S4).
+    pub async fn preview_beside(
+        &self,
+        draft: PlanDraft,
+        preview_id: String,
+        now: i64,
+        ttl_secs: i64,
+    ) -> Result<Plan, PreviewError> {
+        self.hold(draft, preview_id, None, now, ttl_secs, false, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hold(
+        &self,
+        draft: PlanDraft,
+        preview_id: String,
+        prepared: Option<serde_json::Value>,
+        now: i64,
+        ttl_secs: i64,
+        past_in_flight: bool,
+        supersede: bool,
+    ) -> Result<Plan, PreviewError> {
         let mut plan = Plan::new(draft, preview_id, now, ttl_secs);
         plan.prepared = prepared;
         let encoded = serde_json::to_vec(&plan).map_err(AppError::from)?;
@@ -258,6 +307,13 @@ impl<'a> PlanStore<'a> {
                                 && !old.is_expired(now)
                             {
                                 return Err(PreviewError::RotationInProgress);
+                            }
+                            if !supersede
+                                && old.is_outstanding(now)
+                                && !(old.type_uri == plan.type_uri
+                                    && old.request_digest == plan.request_digest)
+                            {
+                                return Err(PreviewError::Outstanding);
                             }
                             superseded.insert(held_id, (old, raw));
                         }

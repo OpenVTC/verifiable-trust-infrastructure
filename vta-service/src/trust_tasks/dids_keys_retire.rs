@@ -160,5 +160,7 @@ pub(super) async fn handle_keys_retire(
             app_error_to_reject(&doc, AppError::Conflict(OWN_IDENTITY_REFUSAL.into()))
         }
         Err(KeyRoleRetireError::App(e)) => app_error_to_reject(&doc, e),
+        // Only a scheduled retirement waits; a request is never answered so.
+        Err(KeyRoleRetireError::Wait(why)) => app_error_to_reject(&doc, AppError::Conflict(why)),
     }
 }

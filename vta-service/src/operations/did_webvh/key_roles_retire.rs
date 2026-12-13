@@ -136,6 +136,13 @@ pub enum KeyRoleRetireError {
     OwnIdentity,
     /// Anything else, mapped as every operation's errors are.
     App(AppError),
+    /// A scheduled retirement ([`Mode::Scheduled`]) met a state it waits out
+    /// rather than a refusal: another change to the identity in flight or
+    /// outstanding, its own plan being applied or its publish not yet
+    /// confirmed (the reconciler finishes it), a plan the head has moved
+    /// past, or the rotation ended meanwhile. Tried again next pass; never
+    /// alerted (#3275 review, S3). A request never meets it.
+    Wait(String),
 }
 
 impl From<AppError> for KeyRoleRetireError {
@@ -221,8 +228,11 @@ pub(crate) enum Mode {
     /// CONVENTIONS §10.2 phase 4: the predecessor of a rotation that asked
     /// for `autoRetire`, retired by the VTA once its overlap has ended. The
     /// rotation's own approval bound `autoRetire` (it is part of the previewed
-    /// request), so no second step-up is asked for; the initiator's authority
-    /// over the role is checked afresh, as for a request.
+    /// request, and the rotation's step-up words state it), so no second
+    /// step-up is asked for; the initiator's authority over the role is
+    /// checked afresh, as for a request, and the policy rules by the caller
+    /// (`key_roles_auto_retire`). It never supersedes a plan of the
+    /// initiator's, and a state it waits out is `Wait`, never a refusal.
     Scheduled,
 }
 
@@ -307,6 +317,9 @@ pub(crate) async fn retire_scheduled(
 ) -> (Result<KeyRoleRetire, KeyRoleRetireError>, Seen) {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
     let mut seen = Seen::of(raw);
+    if let Err(e) = require_due(deps, auth, did, raw).await {
+        return (Err(e), seen);
+    }
     let outcome = retire(
         deps,
         stores,
@@ -319,6 +332,45 @@ pub(crate) async fn retire_scheduled(
     )
     .await;
     (outcome, seen)
+}
+
+/// The schedule row the scheduled retirement `raw` acts on, read again: the
+/// key is a rotation's predecessor whose `autoRetire` overlap has ended, in
+/// the rotation `raw` names, of the identity it names, initiated by `auth` —
+/// so nothing but a due row gets a retirement without a step-up (#3275
+/// review, L2). A row already ended (the rotation completed meanwhile, by
+/// request) is waited out, never refused.
+async fn require_due(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    did: &str,
+    raw: &Value,
+) -> Result<(), KeyRoleRetireError> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str).unwrap_or_default();
+    let Some(row) = schedule(deps.keys_ks, s("verificationMethod")).await? else {
+        return Err(KeyRoleRetireError::Wait(
+            "the rotation ended meanwhile".into(),
+        ));
+    };
+    if row.rotation_id != s("rotationId") {
+        return Err(KeyRoleRetireError::Wait(
+            "the rotation ended meanwhile".into(),
+        ));
+    }
+    let due = row.auto_retire_due(Utc::now().timestamp())
+        && row.did == did
+        && row.initiated_by.as_deref() == Some(auth.did.as_str());
+    if !due {
+        // Only `key_roles_auto_retire` calls this, with the request its due
+        // row fixes: anything else is a fault, never a request to answer.
+        return Err(AppError::Internal(format!(
+            "{} is not a predecessor due for retirement on schedule on {}'s authority",
+            s("verificationMethod"),
+            auth.did
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// The audit row's result and detail for `outcome`; `None` for a dry run or
@@ -379,6 +431,10 @@ pub(crate) fn audit_row(
         Err(KeyRoleRetireError::App(e)) => (
             "failure",
             format!("role={role} verificationMethod={vm} error={e}"),
+        ),
+        Err(KeyRoleRetireError::Wait(why)) => (
+            "failure",
+            format!("role={role} verificationMethod={vm} waits={why}"),
         ),
     })
 }
@@ -845,7 +901,10 @@ async fn preview(
     // not a code this task declares.
     refuse_in_flight(&plans, did, &auth.did, None)
         .await
-        .map_err(conflict)?;
+        .map_err(|why| match request.mode {
+            Mode::Scheduled => KeyRoleRetireError::Wait(why),
+            Mode::ByRequest => conflict(why),
+        })?;
     let document = retire_key(&head.document, &key.verification_method)?;
     // Every record of the key goes with it; one another context, the VTA or
     // another identity holds refuses the change before anything is minted.
@@ -961,14 +1020,35 @@ async fn preview(
         preview: response["preview"].clone(),
         pending_keys: minted,
     };
-    match plans
-        .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
-        .await
-    {
+    // A scheduled retirement never supersedes a plan of its initiator's,
+    // which they may have had approved (#3275 review, S4).
+    let held = match request.mode {
+        Mode::ByRequest => {
+            plans
+                .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
+                .await
+        }
+        Mode::Scheduled => {
+            plans
+                .preview_beside(draft, preview_id.clone(), now, DEFAULT_PLAN_TTL_SECS)
+                .await
+        }
+    };
+    match held {
         Ok(_) => {}
+        Err(PreviewError::RotationInProgress) if request.mode == Mode::Scheduled => {
+            return Err(KeyRoleRetireError::Wait(format!(
+                "an earlier change of the initiator's to {did} is being applied"
+            )));
+        }
         Err(PreviewError::RotationInProgress) => {
             return Err(conflict(format!(
                 "an earlier change of yours to {did} is being applied; wait for it to finish"
+            )));
+        }
+        Err(PreviewError::Outstanding) => {
+            return Err(KeyRoleRetireError::Wait(format!(
+                "another change of the initiator's to {did} is outstanding"
             )));
         }
         Err(PreviewError::Store(e)) => return Err(e.into()),
@@ -1037,6 +1117,9 @@ async fn apply(
                 return Ok(KeyRoleRetire::AwaitingStepUp(plan));
             }
             Ok(ApplyOutcome::Applied { appended, .. }) => appended,
+            Err(e) if request.mode == Mode::Scheduled => {
+                return Err(scheduled_apply_error(e, request.did));
+            }
             Err(e) => return Err(apply_error(e, request.did)),
         };
     let version = &appended.entry.version_id;
@@ -1143,6 +1226,26 @@ async fn apply(
 }
 
 /// An apply that applied nothing, as `vta/dids/keys/retire` answers it.
+/// [`apply_error`] for a scheduled retirement: a state the next pass gets
+/// past is waited out, never refused (#3275 review, S3) — a plan the head
+/// moved past or that lapsed (the next pass plans it afresh), its claim held
+/// by an attempt still within its lease, another change in flight, a publish
+/// not yet confirmed (the reconciler finishes it).
+fn scheduled_apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
+    match e {
+        ApplyError::Stale(reason) => KeyRoleRetireError::Wait(reason.message().to_string()),
+        ApplyError::BeingApplied => {
+            KeyRoleRetireError::Wait(format!("this change to {did} is being applied"))
+        }
+        ApplyError::InFlight(why) => KeyRoleRetireError::Wait(why),
+        ApplyError::Unconfirmed(_) => KeyRoleRetireError::Wait(format!(
+            "the hosting service did not confirm the new version of {did}; the reconciler \
+             finishes it"
+        )),
+        e => apply_error(e, did),
+    }
+}
+
 fn apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
     match e {
         ApplyError::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
