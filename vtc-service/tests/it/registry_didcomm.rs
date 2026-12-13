@@ -348,6 +348,13 @@ async fn health_follows_the_round_trip_not_a_url() {
         request["proof"]["proofPurpose"], "authentication",
         "the health probe is signed with the operational key: {request}",
     );
+    // The registry refuses a `record/query` naming no authority as malformed
+    // (and audits it as a failure), so the probe queries under our own.
+    assert_eq!(
+        request["payload"]["authorityId"],
+        mock.vtc_did(),
+        "the health probe names this community as its authority: {request}",
+    );
 
     // A registry that *rejects* is still answering, and answering is what the
     // signal reports on — so a registry that refuses our signed probe (not on
