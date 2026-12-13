@@ -1225,14 +1225,45 @@ pub async fn apply_for(
                 // nothing was published: lift them before the plan is handed
                 // back, as the reconciler's `settle` does, or the keys they
                 // name stay out of force with no change in flight to lift
-                // them (#3275 review, S2). If they cannot be lifted the plan
-                // stays claimed, and the reconciler settles it.
+                // them (#3275 review, S2). If they cannot be lifted, a plan
+                // handed back for its request stays claimed and the
+                // reconciler settles it (lifting them); a raise is still set
+                // aside (#3241) and the plans set aside for it put back, its
+                // marks left to keep their keys refused (fail closed) until
+                // the reconciler resolves them as orphaned (#3275 re-review,
+                // N4).
                 if let Err(clear) = crate::operations::dids::role_keys::clear_pending_retirements(
                     deps.keys_ks,
                     &plan.preview_id,
                 )
                 .await
                 {
+                    if matches!(authority, EntryAuthority::RaiseFromLevelOne) {
+                        let aside = plans.set_aside(claimed, Utc::now().timestamp()).await;
+                        let undo = super::key_role_reconcile::undo_set_aside(
+                            deps,
+                            &plans,
+                            &set_aside,
+                            did,
+                            &plan.preview_id,
+                            &auth.did,
+                            channel,
+                        )
+                        .await;
+                        return Err(AppError::Internal(format!(
+                            "{e}; {clear}; set aside: {}; plans put back: {}",
+                            match aside {
+                                Ok(true) => "yes".to_string(),
+                                Ok(false) => "it changed first".to_string(),
+                                Err(a) => a.to_string(),
+                            },
+                            match undo {
+                                Ok(()) => "yes".to_string(),
+                                Err(u) => u.to_string(),
+                            }
+                        ))
+                        .into());
+                    }
                     return Err(AppError::Internal(format!("{e}; {clear}")).into());
                 }
                 // A raise's signature spent the level-1 key's one admission:

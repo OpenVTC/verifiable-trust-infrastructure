@@ -1511,10 +1511,12 @@ async fn a_declined_identical_plan_does_not_hold_the_auto_retire() {
     assert!(!role_ids(&h.head(&did).await.document, "operational").contains(&old));
 }
 
-/// #3275 review, S3: a refusal is alerted and audited when its state is met
-/// or changes, and a repeat of the same state is quiet within the window; a
-/// different refusal with the same code is never silenced by it, a deferral
-/// writes nothing, and a retirement clears the record.
+/// #3275 review, S3, and re-review, L-c: a refusal is alerted and audited
+/// when its state is met or changes, and a repeat of the same state is quiet
+/// within the window — recognised by its stable class, so words that change
+/// every pass (an error's text) do not make it a new state; a different
+/// refusal with the same code is never silenced by it, a deferral writes
+/// nothing, and a retirement clears the record.
 #[tokio::test]
 async fn auto_retire_reports_each_distinct_state() {
     use crate::operations::did_webvh::key_roles_auto_retire::report;
@@ -1532,20 +1534,30 @@ async fn auto_retire_reports_each_distinct_state() {
     };
     let rows = || auto_retire_rows(&h, &old);
 
-    report(&deps, &s, &refused("a")).await;
+    report(&deps, &s, &refused("store error at 12:00:01"), "internal").await;
     assert_eq!(rows().await.len(), 1);
-    report(&deps, &s, &refused("a")).await;
-    assert_eq!(rows().await.len(), 1, "the same state, within the window");
-    report(&deps, &s, &AutoRetired::Deferred("waits".into())).await;
+    report(&deps, &s, &refused("store error at 12:01:01"), "internal").await;
+    assert_eq!(
+        rows().await.len(),
+        1,
+        "the same state, within the window, whatever its words"
+    );
+    report(
+        &deps,
+        &s,
+        &AutoRetired::Deferred("waits".into()),
+        "deferred",
+    )
+    .await;
     assert_eq!(rows().await.len(), 1, "a deferral writes nothing");
-    report(&deps, &s, &refused("b")).await;
+    report(&deps, &s, &refused("b"), "ownIdentity").await;
     assert_eq!(rows().await.len(), 2, "same code, another refusal");
     let withheld = AutoRetired::Withheld {
         code: "permissionDenied".into(),
         reason: "w".into(),
     };
-    report(&deps, &s, &withheld).await;
-    report(&deps, &s, &withheld).await;
+    report(&deps, &s, &withheld, "noAclEntry").await;
+    report(&deps, &s, &withheld, "noAclEntry").await;
     assert_eq!(rows().await.len(), 3);
     report(
         &deps,
@@ -1553,9 +1565,10 @@ async fn auto_retire_reports_each_distinct_state() {
         &AutoRetired::Applied {
             version_id: "v".into(),
         },
+        "applied",
     )
     .await;
-    report(&deps, &s, &refused("b")).await;
+    report(&deps, &s, &refused("b"), "ownIdentity").await;
     assert_eq!(rows().await.len(), 5, "cleared by the retirement");
 }
 
@@ -1565,27 +1578,68 @@ async fn auto_retire_reports_each_distinct_state() {
 /// the scheduled retirement's skipped step-up was shown to the approver.
 #[tokio::test]
 async fn the_rotation_step_up_states_auto_retire_and_overlap_until() {
+    // A DID and a version id as long as real ones: the words must fit
+    // `approve-request`'s 500 characters.
+    let did = "did:webvh:QmWLSf3dJk5gtJsLPdsvdpN7BRFUCXVu49PeZs5rX39UHE:vtc.example.com:people";
     let reason = |payload: Value| {
-        crate::trust_tasks::dids_keys_rotate::step_up_reason(
+        let r = crate::trust_tasks::dids_keys_rotate::step_up_reason(
             &doc_with("did:key:z6MkCaller", ROTATE, payload),
-            "1-QmBase",
-        )
+            "12-QmWLSf3dJk5gtJsLPdsvdpN7BRFUCXVu49PeZs5rX39UHE",
+        );
+        assert!(
+            r.chars().count() <= 500,
+            "{} characters: {r}",
+            r.chars().count()
+        );
+        r
     };
-    let r = reason(json!({ "did": "did:webvh:x", "role": "attestation" }));
-    assert!(r.contains("retires the key it replaces itself"), "{r}");
+    let r = reason(json!({ "did": did, "role": "attestation" }));
+    assert!(r.contains("retires the old key itself"), "{r}");
     assert!(r.contains("24 hours after the switch"), "{r}");
     let r = reason(json!({
-        "did": "did:webvh:x",
-        "role": "operational",
+        "did": did,
+        "role": "attestation",
         "overlapUntil": "2027-01-01T00:00:00Z",
     }));
-    assert!(r.contains("at 2027-01-01T00:00:00Z"), "{r}");
+    assert!(r.contains("2027-01-01T00:00:00Z"), "{r}");
+    // #3275 re-review, N1: publication can move the switch, and with it the
+    // effective end of the overlap.
+    assert!(r.contains("just after the switch if that is later"), "{r}");
     assert!(r.contains("autoRetire"), "{r}");
+    // N2: no step-up, but never past the authority and policy then.
+    assert!(r.contains("unless your access or its policy"), "{r}");
     let r = reason(json!({
-        "did": "did:webvh:x",
+        "did": did,
         "role": "messaging",
         "autoRetire": false,
+        "overlapUntil": "2027-01-01T00:00:00Z",
     }));
     assert!(r.contains("retired by request"), "{r}");
-    assert!(!r.contains("retires the key it replaces itself"), "{r}");
+    assert!(!r.contains("retires the old key itself"), "{r}");
+}
+
+/// #3275 re-review, L-b: a scheduled apply naming a plan its caller has none
+/// of is no race to wait out — the pass applies the `previewId` it has just
+/// made — so it is refused `previewStale`, never deferred.
+#[tokio::test]
+async fn a_scheduled_apply_of_an_unknown_plan_is_refused_not_waited_out() {
+    use crate::operations::did_webvh::key_roles_auto_retire::request_for;
+    use crate::operations::did_webvh::key_roles_retire::{KeyRoleRetireError, retire_scheduled};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (old, _, _) = rotated_past_overlap(&h, &sa, &did, "operational", None).await;
+    let s = schedule(&h.state.keys_ks, &old).await.unwrap().unwrap();
+    let mut raw = request_for(&s);
+    raw["previewId"] = json!("pv-no-such-plan-0000000000");
+    let config = h.state.config.read().await.clone();
+    let deps =
+        AppendDeps::from_app_state(&h.state, &config, h.state.did_resolver.as_ref().unwrap());
+    let (outcome, _) =
+        retire_scheduled(&deps, DidStores::from_state(&h.state), &sa.auth, &raw).await;
+    assert!(
+        matches!(&outcome, Err(KeyRoleRetireError::Refused { code, .. }) if *code == "vta/dids:previewStale"),
+        "{outcome:?}"
+    );
 }
