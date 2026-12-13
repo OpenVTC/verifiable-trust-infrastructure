@@ -7833,8 +7833,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 "keyId": format!("{DID}#{key}"),
             })
         };
-        let mut destroyed = custody("z6MkOld");
-        destroyed["destroyed"] = json!(true);
+        // No `destroyed`: a level-2 key is derived and is not destroyed.
+        let retired = custody("z6MkOld");
         let request = json!({
             "did": DID,
             "verificationMethod": format!("{DID}#z6MkOld"),
@@ -7857,7 +7857,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 "relationships": [],
                 "removedInVersionId": "4-QmEntry",
                 "rotationId": "pv_0123456789abcdef0123456789abcdef",
-                "custody": destroyed,
+                "custody": retired,
             }, {
                 "role": "attestation",
                 "keyType": "ed25519",

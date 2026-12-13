@@ -20,7 +20,7 @@ use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::did_webvh::key_role_append::AppendDeps;
 use crate::operations::did_webvh::key_roles_retire::{
-    KeyRoleRetire, KeyRoleRetireError, retire_key_role_key,
+    KeyRoleRetire, KeyRoleRetireError, OWN_IDENTITY_REFUSAL, retire_key_role_key,
 };
 use crate::operations::dids::DidStores;
 
@@ -62,8 +62,9 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 }
 
 /// What the step-up asks a human to approve, in words (CONVENTIONS §6.2): the
-/// identity, the role and the operation, and that a retired attestation or
-/// messaging key is destroyed while what it signed stays valid.
+/// identity, the role and the operation, and what it does to the key — never
+/// used again, but, at level 2, derived from the seed and so not destroyed
+/// (see `key_roles_retire`): an approver is told no more than is done.
 fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: &str) -> String {
     let change = plan.preview["changes"]
         .as_array()
@@ -75,12 +76,13 @@ fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: &str) -> St
     match role {
         "attestation" => format!(
             "Retire the attestation key {vm} of {did}: it leaves the identity after {base} and \
-             is destroyed; every credential and status list it signed stays valid, and none is \
-             signed by it again"
+             this VTA never signs with it again; every credential and status list it signed \
+             stays valid. It is derived from this VTA's seed, so it is retired, not destroyed"
         ),
         "messaging" => format!(
-            "Retire the messaging key {vm} of {did}: it leaves the identity after {base} and is \
-             destroyed, so a message encrypted to it afterwards cannot be read"
+            "Retire the messaging key {vm} of {did}: it leaves the identity after {base} and \
+             this VTA never decrypts with it again, so a message encrypted to it afterwards is \
+             not read. It is derived from this VTA's seed, so it is retired, not destroyed"
         ),
         role => format!(
             "Retire the {role} key {vm} of {did}: it leaves the identity after {base} and is \
@@ -153,6 +155,9 @@ pub(super) async fn handle_keys_retire(
         }
         Err(KeyRoleRetireError::Denied(reason)) => {
             reject_with(&doc, RejectReason::PermissionDenied { reason })
+        }
+        Err(KeyRoleRetireError::OwnIdentity) => {
+            app_error_to_reject(&doc, AppError::Conflict(OWN_IDENTITY_REFUSAL.into()))
         }
         Err(KeyRoleRetireError::App(e)) => app_error_to_reject(&doc, e),
     }

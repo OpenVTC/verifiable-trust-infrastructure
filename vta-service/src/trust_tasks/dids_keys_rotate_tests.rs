@@ -2150,6 +2150,7 @@ async fn orphaned_pending_retirements_are_resolved() {
             &RetirementMark {
                 preview_id: "pv_restored".into(),
                 did: did.clone(),
+                marked_at: None,
             },
         )
         .await
@@ -2416,6 +2417,7 @@ async fn an_orphaned_mark_is_spent_only_for_its_plan_and_by_its_own_listing() {
     let mark = |preview_id: &str| RetirementMark {
         preview_id: preview_id.into(),
         did: did.clone(),
+        marked_at: None,
     };
     h.state
         .keys_ks

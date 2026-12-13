@@ -2449,6 +2449,7 @@ async fn an_orphaned_mark_on_a_listed_key_is_kept_whatever_the_host_serves() {
             &RetirementMark {
                 preview_id: "pv_restored".into(),
                 did: did.clone(),
+                marked_at: None,
             },
         )
         .await

@@ -119,9 +119,9 @@ async fn vti_key_125_a_retired_key_leaves_the_identity_and_is_used_for_nothing()
 
 /// CONVENTIONS §10.2 phase 4: the predecessor of a rotation is retired no
 /// earlier than the switch (`notYetActive`, retryable); after it, retiring it
-/// completes the rotation — its schedule ends, so the role is no longer held —
-/// and a retired attestation key is destroyed (CONVENTIONS §10.3, audited
-/// `did.keys.destroy`).
+/// completes the rotation — its schedule ends, so the role is no longer held.
+/// A level-2 attestation key is derived and so not destroyed: nothing claims
+/// it was (#3271 review; VTI-KEY-125's divergence is in Appendix F).
 #[tokio::test]
 async fn conventions_10_2_retiring_the_predecessor_completes_a_rotation_after_the_switch() {
     let h = H::new().await;
@@ -162,7 +162,10 @@ async fn conventions_10_2_retiring_the_predecessor_completes_a_rotation_after_th
     assert_eq!(r["kind"], "planned");
     assert_eq!(r["predecessors"], json!([old]));
     assert_eq!(r["successors"], json!([new]));
-    assert_eq!(applied["keys"][0]["custody"]["destroyed"], true);
+    assert!(
+        applied["keys"][0]["custody"].get("destroyed").is_none(),
+        "a derived key is not destroyed: {applied:#}"
+    );
     assert_eq!(applied["keys"][1]["verificationMethod"], new.as_str());
     assert_eq!(applied["keys"][1]["state"], "active");
 
@@ -183,7 +186,9 @@ async fn conventions_10_2_retiring_the_predecessor_completes_a_rotation_after_th
         )
         .await;
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
-    assert!(h.audit_text().await.contains("did.keys.destroy"));
+    let audit = h.audit_text().await;
+    assert!(!audit.contains("did.keys.destroy"), "nothing was destroyed");
+    assert!(audit.contains("destroyed=false"));
 }
 
 /// CONVENTIONS §10.2: "MAY abort at any phase before retirement by retiring
@@ -334,6 +339,60 @@ async fn keys_out_of_place_and_cells_not_held_are_refused() {
     )
     .await;
     assert_eq!(code(&b), "permissionDenied", "{b}");
+    // #3271 review: authority is checked before anything about the key is
+    // read — a caller without it learns no `keyNotFound`, no rotation timing.
+    let b = dry(
+        &h,
+        &ca,
+        json!({ "did": did, "verificationMethod": attestation, "rotationId": "pv_none" }),
+    )
+    .await;
+    assert_eq!(code(&b), "permissionDenied", "before the rotation: {b}");
+    let b = dry(
+        &h,
+        &ca,
+        json!({ "did": did, "verificationMethod": "#nothing", "role": "attestation" }),
+    )
+    .await;
+    assert_eq!(code(&b), "permissionDenied", "before the lookup: {b}");
+    let initiator = Caller {
+        sk: SigningKey::from_bytes(&[0x75; 32]),
+        auth: auth_as(
+            &did_key(&SigningKey::from_bytes(&[0x75; 32])).0,
+            Role::Initiator,
+            &[CONTEXT],
+        ),
+    };
+    let b = dry(
+        &h,
+        &initiator,
+        json!({ "did": did, "verificationMethod": "#nothing" }),
+    )
+    .await;
+    assert!(
+        matches!(code(&b).as_str(), "permissionDenied" | "vta/dids:notFound"),
+        "an initiator learns nothing of the key: {b}"
+    );
+    // A context administrator of another context does not reach it.
+    let elsewhere = Caller {
+        sk: SigningKey::from_bytes(&[0x76; 32]),
+        auth: auth_as(
+            &did_key(&SigningKey::from_bytes(&[0x76; 32])).0,
+            Role::Admin,
+            &["other-context"],
+        ),
+    };
+    let b = dry(
+        &h,
+        &elsewhere,
+        json!({ "did": did, "verificationMethod": added }),
+    )
+    .await;
+    assert_eq!(
+        code(&b),
+        "vta/dids:notFound",
+        "another context's admin: {b}"
+    );
     let b = dry(&h, &ca, json!({ "did": did, "verificationMethod": added })).await;
     assert_eq!(b["payload"]["outcome"], "preview", "{b}");
     // 1.1 is served too.
@@ -367,4 +426,314 @@ async fn level_one_and_the_vtas_own_identity_are_refused() {
     assert!(b.to_string().contains("own identity"), "{b}");
     assert!(h.audit_text().await.contains("reason=ownIdentity"));
     assert!(in_force(&h, &added).await);
+}
+
+// ---- #3271 review ----
+
+const HOST_ID: &str = "stub-host";
+
+/// Register the stub DID hosting service as [`HOST_ID`], its DID resolvable,
+/// so identities created with it are published there.
+async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
+    let host = vta_test_support::StubWebvhHost::start().await;
+    let doc: affinidi_tdk::did_common::Document = serde_json::from_value(
+        vta_test_support::StubWebvhHost::server_did_document(host.base_url()),
+    )
+    .unwrap();
+    h.state
+        .did_resolver
+        .as_mut()
+        .unwrap()
+        .add_did_document(vta_test_support::STUB_WEBVH_SERVER_DID, doc)
+        .await;
+    crate::test_support::seed_webvh_server(
+        &h.state.webvh_ks,
+        HOST_ID,
+        vta_test_support::STUB_WEBVH_SERVER_DID,
+    )
+    .await;
+    host
+}
+
+/// A level-2 key-role identity published on the stub hosting service.
+async fn create_hosted(h: &H, caller: &Caller) -> String {
+    let call = |payload: Value| async {
+        body(
+            &crate::trust_tasks::dids_create::handle_create(
+                &h.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, CREATE, payload),
+            )
+            .await,
+        )
+    };
+    let payload = json!({
+        "contextId": CONTEXT,
+        "method": "webvh",
+        "template": "vtc-key-roles",
+        "templateVars": { "URL": "https://vtc.example" },
+        "assuranceLevel": 2,
+        "methodParameters": { "serverId": HOST_ID },
+    });
+    let mut dry = payload.clone();
+    dry["dryRun"] = json!(true);
+    let b = call(dry).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["preview"]["previewId"].clone();
+    let held = call(apply.clone()).await;
+    h.approve(caller, &held).await;
+    let b = call(apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    b["payload"]["did"].as_str().unwrap().to_string()
+}
+
+/// Every pending retirement behaves as it will `secs` from now: the time it
+/// was marked brought `secs` nearer — with [`H::advance`], time passing.
+async fn age_marks(h: &H, secs: i64) {
+    for (key, raw) in h
+        .state
+        .keys_ks
+        .prefix_iter_raw(crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX)
+        .await
+        .unwrap()
+    {
+        let mut m: Value = serde_json::from_slice(&raw).unwrap();
+        if let Some(t) = m["markedAt"].as_i64() {
+            m["markedAt"] = json!(t - secs);
+        }
+        h.state
+            .keys_ks
+            .insert_raw(key, serde_json::to_vec(&m).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+/// An abort of a rotation of `did`'s `operational` role, applied with the
+/// host refusing the publish: the plan holds its signed entry, the successor
+/// out of force since before the switch. The predecessor, the successor, the
+/// rotation's id, its switch and the apply request.
+async fn abort_left_unconfirmed(
+    h: &H,
+    host: &vta_test_support::StubWebvhHost,
+    sa: &Caller,
+    did: &str,
+) -> (String, String, String, i64, Value) {
+    let old = role_ids(&h.head(did).await.document, "operational")[0].clone();
+    let (_, rotated) = h
+        .rotate(sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    let payload = json!({ "did": did, "verificationMethod": new });
+    let held = call_retire(h, sa, RETIRE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = held["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_retire(h, sa, RETIRE, apply.clone()).await;
+    h.approve(sa, &held).await;
+    host.fail_next_publishes(1);
+    let b = call_retire(h, sa, RETIRE, apply.clone()).await;
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let plan = h
+        .plans()
+        .get(apply["previewId"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(plan.holds_signed_entry(), "the signed entry is held");
+    assert!(
+        !in_force(h, &new).await,
+        "out of force from before the publish"
+    );
+    (old, new, rotation_id, switch, apply)
+}
+
+/// Let the apply lease of the plan `apply` names lapse, so the same request
+/// resumes it.
+async fn lapse_lease(h: &H, apply: &Value) {
+    let preview_id = apply["previewId"].as_str().unwrap();
+    let mut lapsed = h.plans().get(preview_id).await.unwrap().unwrap();
+    lapsed.state = vta_key_roles::plan::PlanState::Applying {
+        since: chrono::Utc::now().timestamp() - 600,
+    };
+    h.state
+        .dids_plans_ks
+        .insert(format!("plan:{preview_id}"), &lapsed)
+        .await
+        .unwrap();
+}
+
+/// #3271 review, should-fix 1: an abort signed before the switch and
+/// published — resumed — after it gives the role back its predecessor. The
+/// successor went out of force while still `staged`, so it was never used,
+/// and the predecessor is the key in use again (CONVENTIONS §10.2,
+/// VTI-KEY-122): the role keeps a usable key however late the entry lands.
+#[tokio::test]
+async fn an_abort_resumed_after_the_switch_gives_the_role_back_its_predecessor() {
+    let mut h = H::new().await;
+    let host = hosted(&mut h).await;
+    let sa = Caller::super_admin();
+    let did = create_hosted(&h, &sa).await;
+    let (old, new, rotation_id, switch, apply) = abort_left_unconfirmed(&h, &host, &sa, &did).await;
+    // Time passes beyond the switch, the pending retirement with it.
+    let secs = switch - chrono::Utc::now().timestamp() + 1;
+    h.advance(&rotation_id, secs).await;
+    age_marks(&h, secs).await;
+    lapse_lease(&h, &apply).await;
+
+    let b = call_retire(&h, &sa, RETIRE, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    let applied = &b["payload"];
+    assert_eq!(applied["rotation"]["state"], "aborted", "{applied:#}");
+    assert_eq!(applied["keys"][1]["verificationMethod"], old.as_str());
+    assert_eq!(applied["keys"][1]["state"], "active", "{applied:#}");
+    assert_eq!(
+        role_ids(&h.head(&did).await.document, "operational"),
+        std::slice::from_ref(&old)
+    );
+    assert!(
+        in_force(&h, &old).await,
+        "the predecessor is the key in use"
+    );
+    assert!(h.may(&old, KeyUse::GeneralSigning).await);
+    assert!(!in_force(&h, &new).await);
+    assert!(!has_schedule(&h, &old).await && !has_schedule(&h, &new).await);
+    every_door_refuses(&h, &sa, &did, &new).await;
+}
+
+/// The other side of the rule: a successor that went out of force only after
+/// the switch may have been used, so its predecessor is never brought back
+/// (VTI-KEY-122) — the role goes without, alerted, rather than the rule.
+/// `vta/dids/keys/retire` refuses such an abort before it signs
+/// (`wouldEmptyRole`, or the switch too near); this is the fail-safe under
+/// it.
+#[tokio::test]
+async fn an_abort_marked_after_the_switch_never_brings_the_predecessor_back() {
+    let mut h = H::new().await;
+    let host = hosted(&mut h).await;
+    let sa = Caller::super_admin();
+    let did = create_hosted(&h, &sa).await;
+    let (old, new, rotation_id, switch, apply) = abort_left_unconfirmed(&h, &host, &sa, &did).await;
+    // The switch is brought into the past; the mark keeps its time.
+    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
+        .await;
+    lapse_lease(&h, &apply).await;
+
+    let b = call_retire(&h, &sa, RETIRE, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    assert_eq!(b["payload"]["keys"][1]["state"], "retiring", "{b:#}");
+    assert!(!in_force(&h, &old).await, "never brought back");
+    assert!(!in_force(&h, &new).await);
+    assert!(
+        has_schedule(&h, &old).await,
+        "the predecessor stays retiring"
+    );
+}
+
+/// An abort before the switch must be applied well before it
+/// (`ABORT_BEFORE_SWITCH_SECS`); nearer, it is refused.
+#[tokio::test]
+async fn an_abort_too_near_the_switch_is_refused() {
+    use crate::operations::did_webvh::key_roles_retire::ABORT_BEFORE_SWITCH_SECS;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = &rotated["rotation"];
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    h.advance(
+        rotation["rotationId"].as_str().unwrap(),
+        switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
+    )
+    .await;
+    let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": new })).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("too soon"), "{b}");
+}
+
+/// `vta/dids/keys/retire/1.2`: `expectedVersionId` is a precondition of the
+/// apply too — `versionConflict`, before the plan is claimed.
+#[tokio::test]
+async fn an_apply_not_at_its_expected_version_is_version_conflict() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let payload = json!({ "did": did, "verificationMethod": added });
+    let held = call_retire(&h, &sa, RETIRE, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = held["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    apply["expectedVersionId"] = json!("1-QmNotTheHead");
+    let b = call_retire(&h, &sa, RETIRE, apply).await;
+    assert_eq!(code(&b), "vta/dids:versionConflict", "{b}");
+    assert!(in_force(&h, &added).await);
+}
+
+/// 1.1 speaks `vta/dids/_shared/0.2`, whose `KeyType` cannot name ML-DSA-87:
+/// such a key is retired by 1.2 and refused by 1.1.
+#[tokio::test]
+async fn an_ml_dsa_87_key_is_retired_by_1_2_and_refused_by_1_1() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let applied = h
+        .add(
+            &sa,
+            json!({ "did": did, "role": "operational", "keyType": "mldsa87" }),
+        )
+        .await;
+    let key = applied["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let payload = json!({ "did": did, "verificationMethod": key, "dryRun": true });
+    let b = call_retire(&h, &sa, RETIRE_1_1, payload.clone()).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(b.to_string().contains("mldsa87"), "{b}");
+    let b = call_retire(&h, &sa, RETIRE, payload).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(b["payload"]["keys"][0]["keyType"], "mldsa87");
+}
+
+/// #3271 review, low 4: another role key of the same identity holding the
+/// secret of the key being retired — its record at the same derivation path —
+/// is never left usable: the retirement is refused, and nothing is planned.
+#[tokio::test]
+async fn a_role_key_of_the_same_secret_refuses_the_retirement() {
+    use crate::operations::dids::role_keys::BINDING_PREFIX;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let template = record(&h, &added).await;
+    // A sibling at the same path, bound to a role of the same identity.
+    let sibling = format!("{did}#z6MkSameSecretSibling");
+    plant_record(
+        &h,
+        &template,
+        &sibling,
+        Some(CONTEXT),
+        "z6MkSameSecretSibling",
+    )
+    .await;
+    let binding = h
+        .state
+        .keys_ks
+        .get_raw(format!("{BINDING_PREFIX}{added}"))
+        .await
+        .unwrap()
+        .expect("the added key is bound");
+    h.state
+        .keys_ks
+        .insert_raw(format!("{BINDING_PREFIX}{sibling}"), binding.to_vec())
+        .await
+        .unwrap();
+    let b = dry(&h, &sa, json!({ "did": did, "verificationMethod": added })).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert!(in_force(&h, &added).await && in_force(&h, &sibling).await);
 }

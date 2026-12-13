@@ -1424,7 +1424,12 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
   The cell is the key's role as the document binds it; a stated `role` that
   differs is `keyNotFound`. `update` and `authenticator` are
   `notApplicableToRole`. The plan-bound step-up is taken for every role (MUST
-  for `attestation`, SHOULD for the others, §6.5).
+  for `attestation`, SHOULD for the others, §6.5). **Authority comes first**
+  (#3271 review): over a stated role, or, with none stated, over the least a
+  retirement needs (a context `admin`), before the key is looked up; over the
+  key's own role once it is found, before its rotation or its role's other
+  keys are read. A caller without it learns no `keyNotFound`,
+  `notYetActive` or `wouldEmptyRole`, and no schedule timing.
 - **What it does to a rotation** (`retire::decide`, from the key's
   `role_schedule:` row; a `rotationId` the key is not in is `keyNotFound`):
   - the **predecessor** before the switch is
@@ -1432,10 +1437,11 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
     before the horizon has passed and the successor has switched — the switch
     is never before the horizon). After it the rotation is **completed**;
   - the **successor** **aborts** the rotation (§10.2 MAY). Before the switch
-    the predecessor stays the key in use. After it the predecessor stays
-    `retiring`, then `retired`: from the successor's first use the
-    predecessor may never sign again (VTI-KEY-122), so it is never brought
-    back;
+    — at least `ABORT_BEFORE_SWITCH_SECS` (60) before it, or the request is
+    refused (`taskFailed`, "too soon") — the predecessor stays the key in use.
+    After it the predecessor stays `retiring`, then `retired`: from the
+    successor's first use the predecessor may never sign again (VTI-KEY-122),
+    so it is never brought back;
   - any other key (one `keys/add` added, a successor past its overlap) is a
     plain retirement.
 - **`wouldEmptyRole`.** The role must keep a key the VTA uses: every other key
@@ -1446,51 +1452,81 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
   preview and again at the apply before anything is signed, since the clock
   may pass the switch between them; an abort previewed before the switch and
   applied after it is `wouldEmptyRole` and publishes nothing
-  (`an_abort_applied_after_the_switch_is_refused_and_publishes_nothing`). An
-  apply resuming its own signed entry (`Plan::holds_signed_entry`) is finished
-  from the plan's own change, never re-judged (R2.1).
+  (`an_abort_applied_after_the_switch_is_refused_and_publishes_nothing`).
+  `expectedVersionId` is a precondition of the apply too (`versionConflict`,
+  before the plan is claimed). An apply resuming its own signed entry
+  (`Plan::holds_signed_entry`, the same caller, Type URI and request digest)
+  is finished from the plan's own change, never re-judged (R2.1).
 - **Records (the step-9 note on `removal_scope`).** `removal_scope` now
   retires a record bound to the identity that the change takes **out** —
   named by id in a `retireKey` / `revokeKey`, or holding the material of one —
   and its secret's other records, rather than skipping every bound record. A
   record the change only binds (its pending keys, a re-attempt's own records)
-  is still skipped. So the retired key is marked `retire_pending:` before the
-  entry is held (out of force from then, R2.1) and its record retired in the
-  activating batch, compare-and-set; a foreign holder of its material refuses
-  the change at preview, before anything is minted.
+  is still skipped; another role key of the identity holding the secret of a
+  key the change takes out (a record at its derivation path) is `foreign`,
+  and refuses the change (#3271 review: never left usable, never retired
+  under a document that still names it). So the retired key is marked
+  `retire_pending:` before the entry is held (out of force from then, R2.1)
+  and its record retired in the activating batch, compare-and-set; a foreign
+  holder of its material refuses the change at preview, before anything is
+  minted.
 - **Schedules end with the change** (`role_keys::end_schedules`, in
   `activation_batch`, so the apply and the reconciler write the same rows).
   For each key the plan takes out with a schedule of the identity: its own row
   goes once its record is out of force (retired in the batch, or already);
   completing removes the successor's row once the switch has passed, so the
-  role is no longer `rotationInProgress`; aborting removes the predecessor's
-  row only while the switch is still ahead. Every row is removed
+  role is no longer `rotationInProgress`. **Aborting is decided by when the
+  successor went out of force, never by the activation clock** (#3271
+  review): the pending retirement records its time
+  (`RetirementMark::marked_at`), and the predecessor's row goes only if the
+  mark is at least `MARK_SLACK_SECS` (5) before the switch — the successor
+  was still `staged`, so never used — and the overlap has not ended. So an
+  abort signed before the switch and published, or resumed, after it gives
+  the role back its predecessor; one marked after it, or of unknown time (a
+  mark an earlier build wrote), keeps the predecessor out of use, alerted —
+  availability given up, never the rule. Every row is removed
   compare-and-set. An unreadable row is left, refusing its key.
-- **Destroyed.** A retired `attestation` or `messaging` key is destroyed
-  (CONVENTIONS §10.3; the task's *Conformance* item 4). At level 2 the key is
-  derived, so "destroyed" is its record kept and retired — which refuses it at
-  every door and its path at `keys/create` — reported `custody.destroyed:
-  true` and audited `did.keys.destroy` (public key, never path). Copies in
-  backups taken before it persist until those backups expire (key-roles.md,
-  *Retire*); a restore of such a backup is the exception recorded under step
-  9.
+- **Not destroyed: a recorded divergence** (#3271 review). The task asks a
+  retired `attestation` or `messaging` key's private half to be destroyed and
+  its record kept with `destroyed: true` (*Conformance* item 4; CONVENTIONS
+  §5.5 item 4, §10.3; VTI-KEY-125, which at level 2 asks the copy the VTA
+  holds to be destroyed). A level-2 key is derived and the seed re-derives
+  it, so nothing is destroyed: its record is kept and retired — which refuses
+  it at every door and its path at `keys/create` — and that is all that is
+  claimed. The response never states `custody.destroyed`, no
+  `did.keys.destroy` row is written, the `did.keys.retire` row says
+  `destroyed=false reason=derivedFromSeed`, and the step-up tells the approver
+  the key is retired, not destroyed. The specification's Appendix F already
+  records the divergence (F.6, VTI-KEY-120 – VTI-KEY-127: "A derived key
+  cannot be destroyed (VTI-KEY-125), because the seed re-derives it"); its
+  resolution for this part is the maintainers' — for example, minting level-2
+  `attestation` and `messaging` keys as generated (internal) keys whose
+  secret can be deleted. Copies in backups taken before persist until those
+  backups expire (key-roles.md, *Retire*).
 - **Refused without a declared code** (the framework's `taskFailed`,
   `conflict`, with the reason): a level-3 identity, another change in flight
-  (the task does not declare `rotationInProgress`), the VTA's own identity
-  (audited `reason=ownIdentity`, for `keys/rotate`'s reason), and under 1.1 an
-  `mldsa87` key its response cannot name. A method with no key-role profile is
-  `notKeyRoleIdentity`, the code the task declares for it.
+  (the task does not declare `rotationInProgress`), an abort too near the
+  switch, the VTA's own identity (`KeyRoleRetireError::OwnIdentity`, audited
+  `reason=ownIdentity` with `security_alert`, for `keys/rotate`'s reason), and
+  under 1.1 an `mldsa87` key its response cannot name. A method with no
+  key-role profile is `notKeyRoleIdentity`, the code the task declares for
+  it.
 - **The response.** `keys` holds the retired key (`retired`,
   `removedInVersionId`, `relationships: []`) and, for a rotation, its
-  counterpart as the change leaves it; `rotation` is the ended
-  `KeyChangeRecord` (`completed` or `aborted`), omitted for a plain
-  retirement. The collector is kicked on apply, so a collected session drops
-  the key at once.
+  counterpart as the change left it — read back from what the activation
+  stored (its schedule row, or none and in force), never inferred from the
+  clock; `rotation` is the ended `KeyChangeRecord` (`completed` or
+  `aborted`), omitted for a plain retirement. The collector is kicked on
+  apply, so a collected session drops the key at once.
 - **Audit.** `did.keys.retire` for every outcome (role, verification method,
   `previewId`, `rotationId`, the code of a refusal, `security_alert` for a
-  refused `attestation` one), `did.keys.preview`, `did.keys.destroy`.
+  refused `attestation` one), with the identity's context; and
+  `did.keys.preview`.
 - **Error-code census.** `wouldEmptyRole` and `notYetActive` are witnessed;
   the ceiling is unchanged.
+- **API.** `RetirementMark` gains `marked_at` (serde `markedAt`, optional):
+  a new field of a public struct in a published crate, so the change is
+  marked breaking.
 - **Not yet:** auto-retire (10b) — until it lands a predecessor past
   `overlapUntil` stays published and is `retired` in the gate only, and its
   schedule row stays (it no longer holds the role); the history still records
@@ -1502,9 +1538,17 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
   `conventions_10_2_retiring_the_successor_before_the_switch_aborts_a_rotation`,
   `a_retirement_leaving_a_role_with_no_key_in_use_is_would_empty_role`,
   `an_abort_applied_after_the_switch_is_refused_and_publishes_nothing`,
-  `keys_out_of_place_and_cells_not_held_are_refused`,
-  `level_one_and_the_vtas_own_identity_are_refused`; and the pure rules in
-  `vta_key_roles::retire`'s tests.
+  `keys_out_of_place_and_cells_not_held_are_refused` (authority before the
+  lookup, another context's administrator),
+  `level_one_and_the_vtas_own_identity_are_refused`,
+  `an_abort_resumed_after_the_switch_gives_the_role_back_its_predecessor`
+  (hosted, the publish unconfirmed, resumed past the switch),
+  `an_abort_marked_after_the_switch_never_brings_the_predecessor_back`,
+  `an_abort_too_near_the_switch_is_refused`,
+  `an_apply_not_at_its_expected_version_is_version_conflict`,
+  `an_ml_dsa_87_key_is_retired_by_1_2_and_refused_by_1_1`,
+  `a_role_key_of_the_same_secret_refuses_the_retirement`; and the pure rules
+  in `vta_key_roles::retire`'s tests.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use
