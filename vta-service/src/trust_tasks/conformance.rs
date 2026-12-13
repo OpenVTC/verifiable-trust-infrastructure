@@ -933,6 +933,18 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_AUTH_REVOKE_SESSION_0_3,
+            checked!(
+                specs::auth::revoke_session::v0_3::Payload,
+                specs::auth::revoke_session::v0_3::Response,
+                json!({
+                    "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
             uris::TASK_AUTH_WHOAMI_0_1,
             checked!(
                 specs::auth::whoami::v0_1::Payload,

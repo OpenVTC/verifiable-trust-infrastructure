@@ -86,7 +86,7 @@ use vti_passkey::webauthn::ceremony::{self, AuthenticationCeremony, Ceremony, Ta
 use vti_passkey::webauthn::{Passkey, PasskeyAuthentication, PublicKeyCredential};
 use vti_specs::auth::step_up::approve_request::v0_5 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
-use vti_specs::auth::step_up::approver::attest::v0_1 as attest;
+use vti_specs::auth::step_up::approver::attest::v0_2 as attest;
 use vti_specs::auth::step_up::requests::show::v0_1 as requests_show;
 
 use crate::auth::session::now_epoch;

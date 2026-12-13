@@ -2964,6 +2964,8 @@ dispatch_table! {
     // ─── Auth slice (authenticated operations) ───────────────────
     vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2 => auth::handle_revoke_session
         [ Mutating None false ],
+    vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 => auth::handle_revoke_session
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1 => auth::handle_whoami
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1 => auth::handle_sessions_list
@@ -5148,8 +5150,10 @@ mod tests {
         // or removed in vta-sdk, this stops compiling.
         let _ = vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2;

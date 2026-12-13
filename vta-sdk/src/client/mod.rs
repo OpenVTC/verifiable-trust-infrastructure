@@ -3249,8 +3249,13 @@ impl VtaClient {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        let resp: vti_specs::auth::revoke_session::v0_2::Response = self
-            .rpc_tt(
+        // revoke-session/0.3 admits a `subject` of up to 4,096 characters (a
+        // post-quantum `did:key`); the request is otherwise the same at 0.2,
+        // so a VTA that predates 0.3 is asked at 0.2, and a 0.2 answer reads
+        // as a 0.3 one (0.3 extends 0.2).
+        let resp: vti_specs::auth::revoke_session::v0_3::Response = self
+            .rpc_tt_or_earlier(
+                crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3,
                 crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
                 payload,
                 30,

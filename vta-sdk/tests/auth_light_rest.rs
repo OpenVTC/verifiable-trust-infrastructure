@@ -148,7 +148,7 @@ async fn authenticate_endpoint_429_without_a_source_header_is_upstream() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(
             ResponseTemplate::new(429)
@@ -262,7 +262,7 @@ async fn mount_authenticate(server: &MockServer, expires_at: u64) {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -312,7 +312,7 @@ async fn a_rate_limited_authenticate_is_retried_with_the_same_challenge() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(
             ResponseTemplate::new(429)
@@ -411,8 +411,17 @@ async fn authenticate_endpoint_401_maps_to_auth() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
+        .respond_with(ResponseTemplate::new(401).set_body_string("bad challenge"))
+        .mount(&server)
+        .await;
+    // A 401 at 0.4 is retried once at 0.3 (an older VTA answers 0.4 so);
+    // a genuine refusal is refused there too.
+    let v0_3 = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(header("Trust-Task", v0_3))
         .respond_with(ResponseTemplate::new(401).set_body_string("bad challenge"))
         .mount(&server)
         .await;
@@ -470,7 +479,7 @@ async fn non_key_vta_did_still_authenticates() {
     assert_eq!(result.access_token, "access-jwt");
 }
 
-/// The request body must be a DI-signed `auth/authenticate/0.3` Trust Task —
+/// The request body must be a DI-signed `auth/authenticate/0.4` Trust Task —
 /// **not** an anoncrypt DIDComm envelope, which the VTA rejects outright since
 /// it began requiring an authenticated sender (VTI #771).
 #[tokio::test]
@@ -494,14 +503,14 @@ async fn authenticate_body_is_a_signed_trust_task() {
         .find(|r| {
             r.url.path() == "/trust-tasks" && {
                 let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
-                body["type"] == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3
+                body["type"] == vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4
             }
         })
         .expect("an authenticate /trust-tasks request was made");
     let body: serde_json::Value = serde_json::from_slice(&req.body).expect("body is JSON");
 
     assert_eq!(
-        body["type"], "https://trusttasks.org/spec/auth/authenticate/0.3",
+        body["type"], "https://trusttasks.org/spec/auth/authenticate/0.4",
         "body must be an authenticate Trust Task"
     );
     assert_eq!(body["payload"]["challenge"], CHALLENGE);
@@ -521,11 +530,11 @@ async fn trust_task_wrapped_response_is_unwrapped() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": "urn:uuid:resp-1",
-            "type": "https://trusttasks.org/spec/auth/authenticate/0.3#response",
+            "type": "https://trusttasks.org/spec/auth/authenticate/0.4#response",
             "threadId": "urn:uuid:req-1",
             "payload": {
                 "session": {
@@ -775,7 +784,7 @@ async fn ensure_token_valid_refreshes_expired_access_token() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -887,7 +896,7 @@ async fn ensure_token_valid_full_reauth_when_refresh_expired() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -914,7 +923,7 @@ async fn ensure_token_valid_full_reauth_when_refresh_expired() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -988,7 +997,7 @@ async fn ensure_token_valid_falls_through_when_refresh_fails() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -1015,7 +1024,7 @@ async fn ensure_token_valid_falls_through_when_refresh_fails() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -1069,4 +1078,75 @@ async fn ensure_token_valid_falls_through_when_refresh_fails() {
     let cred = CredentialBundle::new(client_did, client_priv, vta_did).vta_url(server.uri());
     let client = VtaClient::from_credential(&cred, None).await.unwrap();
     client.get_config().await.unwrap();
+}
+
+/// A VTA that predates `auth/authenticate/0.4` answers it as an unknown
+/// pre-session task — 401 — and the client redeems the same challenge at
+/// 0.3, which that VTA serves.
+#[tokio::test]
+async fn an_older_vta_is_authenticated_at_0_3() {
+    let server = MockServer::start().await;
+    mount_challenge(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(header(
+            "Trust-Task",
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+        ))
+        .respond_with(ResponseTemplate::new(401).set_body_string("this task needs a session"))
+        .mount(&server)
+        .await;
+    let v0_3 = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(header("Trust-Task", v0_3))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "session": {
+                "id": "sess-test",
+                "subject": "did:example:caller",
+                "issuedAt": "1970-01-01T00:00:00Z",
+                "expiresAt": "2099-12-31T23:59:59Z",
+                "amr": ["did"],
+                "acr": "aal1"
+            },
+            "tokens": {
+                "accessToken": "access-jwt",
+                "tokenType": "Bearer",
+                "expiresIn": 1_700_001_000u64,
+                "refreshToken": "refresh-tok",
+                "refreshExpiresIn": 1_700_004_600u64
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let (client_did, client_priv) = did_key_from_seed(0x11);
+    let (vta_did, _) = did_key_from_seed(0x22);
+    let http = reqwest::Client::new();
+    let result =
+        challenge_response_light(&http, &server.uri(), &client_did, &client_priv, &vta_did)
+            .await
+            .expect("authenticated at 0.3");
+    assert_eq!(result.access_token, "access-jwt");
+
+    let types: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/trust-tasks")
+        .filter_map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body).ok()?["type"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .filter(|t| t.contains("/auth/authenticate/"))
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "https://trusttasks.org/spec/auth/authenticate/0.4",
+            "https://trusttasks.org/spec/auth/authenticate/0.3"
+        ]
+    );
 }

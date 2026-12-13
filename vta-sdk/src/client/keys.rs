@@ -57,7 +57,7 @@ impl VtaClient {
     /// the first one asked again at a version it serves, not a retry of work
     /// that may have happened; and the earlier response is the current one less
     /// the new enum values, so it decodes into the same type.
-    async fn rpc_tt_or_earlier<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn rpc_tt_or_earlier<T: serde::de::DeserializeOwned>(
         &self,
         current: &str,
         earlier: &str,

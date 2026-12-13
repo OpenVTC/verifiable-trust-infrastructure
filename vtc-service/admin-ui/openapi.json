@@ -661,7 +661,7 @@
       },
       "AuthenticateResponse": {
         "type": "object",
-        "description": "Server responds from `POST /auth/`. Conforms to\n`spec/auth/authenticate/0.3#response`: `{ session, tokens }`.",
+        "description": "Server responds from `POST /auth/`. Conforms to\n`spec/auth/authenticate/0.4#response` (and 0.3's): `{ session, tokens }`.",
         "required": [
           "session",
           "tokens"

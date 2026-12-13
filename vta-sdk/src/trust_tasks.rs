@@ -80,8 +80,21 @@ pub const TASK_AUTH_CHALLENGE_0_1: &str = "https://trusttasks.org/spec/auth/chal
 /// `principal` is not the document's own signer: this VTA recognizes no
 /// delegation-evidence kind yet. Supersedes 0.1 and 0.2, which this VTA no
 /// longer serves. Pre-session; see [`TASK_AUTH_CHALLENGE_0_1`].
+///
+/// Superseded by [`TASK_AUTH_AUTHENTICATE_0_4`] and still served: a
+/// self-authenticating document is the same at both.
+#[allow(deprecated)] // 0.3 is superseded by 0.4 and still served beside it.
 pub const TASK_AUTH_AUTHENTICATE_0_3: &str =
     <vti_specs::auth::authenticate::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/auth/authenticate/0.4` — 0.3 with a `principal` and a `sessionKey` of
+/// up to 4,096 characters each (trust-tasks-tf #1552), so a post-quantum
+/// `did:key` (an ML-DSA-87 one is up to 3,552) fits, and with `scope` bounded
+/// (at most 64 tags of at most 256 characters) — which is why 0.4 does not
+/// extend 0.3. Refused and honoured as 0.3 is. Pre-session; see
+/// [`TASK_AUTH_CHALLENGE_0_1`].
+pub const TASK_AUTH_AUTHENTICATE_0_4: &str =
+    <vti_specs::auth::authenticate::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/auth/refresh/0.2` — exchange a refresh token for a fresh access
 /// token. Scope-monotonic. Supersedes 0.1, which this VTA no longer serves.
@@ -95,8 +108,17 @@ pub const TASK_AUTH_REFRESH_0_2: &str =
 /// manage in the ACL (VTI-SES-043 / VTI-ACL-050). Supersedes 0.1, which had no
 /// way to name another subject; 0.1 is no longer served — every 0.1 payload is
 /// a valid 0.2 payload, so a client moves by changing the URI.
+///
+/// Superseded by [`TASK_AUTH_REVOKE_SESSION_0_3`] and still served.
+#[allow(deprecated)] // 0.2 is superseded by 0.3 and still served beside it.
 pub const TASK_AUTH_REVOKE_SESSION_0_2: &str =
     <vti_specs::auth::revoke_session::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `spec/auth/revoke-session/0.3` — 0.2 with a `subject` of up to 4,096
+/// characters (trust-tasks-tf #1552), so the sessions of a subject whose DID
+/// is a post-quantum `did:key` can be revoked. Extends 0.2.
+pub const TASK_AUTH_REVOKE_SESSION_0_3: &str =
+    <vti_specs::auth::revoke_session::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `spec/auth/whoami/0.1` — introspect the caller's current session: the
 /// live `acr`/`amr` (reflecting any step-up since the token was minted) plus
@@ -3985,8 +4007,10 @@ pub const ALL_URIS: &[&str] = &[
     // Auth slice
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
+    TASK_AUTH_AUTHENTICATE_0_4,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_REVOKE_SESSION_0_2,
+    TASK_AUTH_REVOKE_SESSION_0_3,
     TASK_AUTH_WHOAMI_0_1,
     TASK_AUTH_SESSIONS_LIST_0_1,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
@@ -4608,6 +4632,7 @@ pub const ALL_URIS: &[&str] = &[
 pub const REST_ROUTED_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
+    TASK_AUTH_AUTHENTICATE_0_4,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,
