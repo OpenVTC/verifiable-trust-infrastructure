@@ -166,7 +166,7 @@ fn new_document(
     );
     doc.issuer = Some(issuer.to_owned());
     doc.recipient = Some(recipient.to_owned());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = thread.map(str::to_owned);
     doc
 }

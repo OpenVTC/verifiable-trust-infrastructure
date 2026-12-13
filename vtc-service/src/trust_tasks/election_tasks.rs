@@ -729,8 +729,11 @@ async fn handle_show(
     // checked before the election is looked up, on nothing but what it carries.
     let outcome = match doc.payload.get("presentation") {
         Some(p) if shared == Shared::V0_4 => {
+            // Compared as instants; no `issuedAt` is not fresh.
             let fresh = doc
                 .issued_at
+                .as_ref()
+                .map(vta_sdk::tt_time::to_chrono)
                 .is_some_and(|t| t <= now + PRESENTATION_SKEW && now - t <= PRESENTATION_WINDOW);
             let reused =
                 match store::presentation_accepted(state.elections.ks(), &doc.id, now).await {

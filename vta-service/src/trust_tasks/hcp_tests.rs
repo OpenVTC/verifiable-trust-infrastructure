@@ -133,7 +133,7 @@ fn document(
     );
     doc.issuer = Some(did(seed));
     doc.recipient = Some(vta.vta_did.clone());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = thread.map(str::to_owned);
     sign_as_for(seed, "authentication", &mut doc);
     doc
@@ -248,7 +248,7 @@ async fn decide(vta: &Vta, request: &Value, decision: &str) -> Value {
     );
     doc.issuer = Some(did(ADMIN));
     doc.recipient = Some(vta.vta_did.clone());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_as_for(ADMIN, "assertionMethod", &mut doc);
     didcomm(vta, ADMIN, &doc).await
 }
@@ -2832,7 +2832,7 @@ async fn answer_notice(
     );
     doc.issuer = Some(did(seed));
     doc.recipient = Some(vta.vta_did.clone());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = notice["threadId"].as_str().map(str::to_owned);
     sign_as_for(seed, "authentication", &mut doc);
     transport::with_binding(
@@ -5998,7 +5998,7 @@ async fn hcp_any_listed_key_governs_and_answers_the_primarys_request() {
     );
     doc.issuer = Some(did(SECOND_ADMIN));
     doc.recipient = Some(vta.vta_did.clone());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_as_for(SECOND_ADMIN, "assertionMethod", &mut doc);
     let decided = didcomm(&vta, SECOND_ADMIN, &doc).await;
     assert_eq!(decided["payload"]["status"], "granted", "{decided}");

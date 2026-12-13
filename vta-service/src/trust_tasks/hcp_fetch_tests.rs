@@ -46,7 +46,7 @@ fn site_request(
     );
     doc.issuer = Some(did(site));
     doc.recipient = Some(vta.vta_did.clone());
-    doc.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
     doc.thread_id = Some(thread.to_owned());
     edit(&mut doc);
     sign_as_for(signer, "authentication", &mut doc);
@@ -57,7 +57,7 @@ fn site_request(
 fn site_answer(leg_b: &Value, signer: u8, payload: Value) -> Value {
     let asked: TrustTask<Value> = serde_json::from_value(leg_b.clone()).unwrap();
     let mut answer = asked.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
-    answer.issued_at = Some(chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0));
+    answer.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_as_for(signer, "authentication", &mut answer);
     serde_json::to_value(answer).unwrap()
 }
@@ -451,7 +451,9 @@ async fn hcp_question_77_a_fetched_document_the_provider_cannot_hold_is_invalid(
         (
             "outside the acceptance window",
             site_request(&vta, SITE, SITE, thread, |d| {
-                d.issued_at = Some(chrono::SubsecRound::trunc_subsecs(stale, 0))
+                d.issued_at = Some(vta_sdk::tt_time::stamp(chrono::SubsecRound::trunc_subsecs(
+                    stale, 0,
+                )))
             }),
         ),
         (

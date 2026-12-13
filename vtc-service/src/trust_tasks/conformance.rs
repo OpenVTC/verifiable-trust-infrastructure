@@ -5217,7 +5217,10 @@ fn pcs_witnesses() -> Vec<Conformance> {
     }
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
-    let date = |d: &str| d.parse::<chrono::NaiveDate>().expect("fixture date");
+    let date = |d: &str| {
+        vta_sdk::tt_time::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
+            .expect("fixture date")
+    };
     let window = || {
         finish::<_, s::vetting::vetters::event_mode::v0_1::Window>(
             s::vetting::vetters::event_mode::v0_1::Window::builder()
