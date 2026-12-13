@@ -459,6 +459,7 @@ pub async fn import_key(
         keys_ks,
         auth,
         &public_key,
+        &params.key_type,
         context_id.as_deref(),
         audit,
         channel,

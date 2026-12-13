@@ -89,6 +89,11 @@ pub struct Observation {
     /// stuck plan alerts once and then rarely, not on every pass.
     #[serde(default)]
     pub alerted_at: Option<i64>,
+    /// Unix seconds the plan's bound step-up was first asked for: a
+    /// revocation for compromise from then is pending, and no routine preview
+    /// of its caller supersedes it ([`PreviewError::RevocationPending`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_held_at: Option<i64>,
 }
 
 fn plan_key(preview_id: &str) -> String {
@@ -317,9 +322,19 @@ impl<'a> PlanStore<'a> {
                             }
                             // A routine preview never cancels a revocation
                             // for compromise awaiting its step-up (L5).
+                            // Only one whose step-up was asked for, or given,
+                            // and not declined: a dry run nobody sent for
+                            // approval blocks nothing (#3279 re-review, R6).
                             if old.is_outstanding(now)
+                                && old.state == PlanState::Pending
                                 && is_compromise_plan(&old)
                                 && !is_compromise_plan(&plan)
+                                && (old.approval.is_some()
+                                    || self
+                                        .observation(&old.preview_id)
+                                        .await?
+                                        .step_up_held_at
+                                        .is_some())
                             {
                                 return Err(PreviewError::RevocationPending);
                             }

@@ -1784,19 +1784,42 @@ records `autoRetire` (absent in the request reads as true) and its
     identity does not hold — another context's, an import, another
     identity's — is marked out of force with the identity's own records and
     revoked in the activating batch (`RemovalScope::take_compromised`), each
-    alerted and audited `did.keys.revoke` naming its key id and context.
+    alerted and audited `did.keys.revoke` naming its key id, its context and
+    the identity whose role key it is, if any, so that identity's operator
+    knows to revoke it there too (#3279 re-review, R3). The audit is written
+    by whoever completes the plan — the request or the reconciler — from the
+    records the activating batch actually revoked
+    (`activate_and_complete_reporting`, `audit_compromised_revoked`), so a
+    record that appeared after the preview is audited too, and an orphaned
+    mark on such a record is revoked and audited the same way (R2, R5).
+    The material is one secret however it is spelled: an Ed25519 key and the
+    X25519 key converted from it (`key_custody::materials_of`), so a
+    converted copy is taken though the change never names it (R4). Only a
+    `vta/dids/keys/revoke` plan takes foreign records: `vta/dids/upgrade`'s
+    `previousKeys: revoke` names level-1 methods that may have come from
+    anywhere, and keeps the routine refusal (R3).
     Refusing would let the key's holder stop its revocation by importing it
     anywhere; leaving it would leave the key usable. A routine change is
     still refused by such a record, and a record of what the revocation only
     retires (the staged successor) still refuses it. And the door is closed:
     `keys/import` refuses the material of any key-role identity's active role
     key (`key_custody::refuse_bound_material`, VTI-KEY-071: a key serves one
-    role of one identity, its material reused by no other record), failing
-    closed on a custodian record it cannot read.
+    role of one identity, its material reused by no other record), as itself
+    or as its X25519 conversion (R4), failing closed on a custodian record it
+    cannot read. The offline `did:key` import refuses it too (R8).
+  - Only a revocation whose step-up was asked for (the handler records when,
+    `Observation::step_up_held_at`) or given, and not declined, blocks a
+    routine preview: a dry run nobody sent for approval blocks nothing
+    (#3279 re-review, R6).
   - A routine `requireConsent` policy decision never makes a revocation wait
     on a quorum (§6.5, *Conformance* item 6; #3279 review, S2): the policy
     gate clamps it to the plan-bound step-up the handler always demands,
     alerted (`policy_gate::never_waits_on_a_quorum`).
+  - A mark is never overwritten or lifted by a plan that does not own it
+    (#3279 re-review, R7). Each plan holding a key out of force has its own
+    claim on the mark (`RetirementMark::also`), written compare-and-set; a
+    plan's activation, release or orphan resolution gives up only its own
+    claim, and the key is back in force only when no plan holds it.
   - The key's records are out of force from the approved apply's mark, before
     the entry is published. `mark_pending_retirements` now takes the change's
     purpose, and skips `refuse_late_abort` for a compromise revocation (#3275
@@ -1825,10 +1848,12 @@ records `autoRetire` (absent in the request reads as true) and its
     `retireKey` (built from the plan, `target_of_plan`), logging the move.
 - **Emergency replacement** (§9.3).
   - A key is minted when the caller asks (`replacement`), or when no other
-    key of the role is in use. The staged successor leaving with the change
-    is never counted; the others count by whether they are in force — a
-    predecessor before its switch is (it is given back), one past it is not
-    (#3279 review, N2).
+    key of the role is in use. Never counted: the staged successor leaving
+    with the change, and a revoked successor's predecessor — whether it is
+    given back turns on when the approved apply marks, which the preview
+    cannot know; a role given back its predecessor and a replacement is
+    harmless where an empty one is not (#3279 re-review, R1, which reverted
+    the review's N2 there). The others count by whether they are in force.
   - The replacement is minted at a fresh path (`mint_pending`), never the
     revoked key's, with the asked or the revoked key's algorithm. It is
     published `active` at once.
@@ -1870,14 +1895,16 @@ records `autoRetire` (absent in the request reads as true) and its
   document, or for an `update` key the request's `compromisedSince`, which
   the plan's digest binds, floored to seconds — and the re-issue obligation
   for an attestation key, fitted to 500 characters by
-  `dids_step_up::fit_reason`.
+  `dids_step_up::fit_reason`. Words that do not fit even shortened are never
+  cut, which could drop the clause consented to: the hold refuses them
+  `internalError` (#3281 review, L2).
 - **A crash between the mark and the held entry** (#3279 review, L1). The
   reconciler's `settle` hands back a plan that holds no entry and lifts its
   marks — except a revocation for compromise's: it was authorized, and from
   then the key is used for nothing (*Conformance* item 1). Its marks are
-  kept and alerted; resending the request finishes it, and if the plan lapses
-  the marks are orphans the identity still lists, which only an operator
-  lifts.
+  kept and alerted; resending the request finishes it — or, once the plan
+  has lapsed, previewing the revocation again — and a lapsed plan's marks
+  are orphans the identity still lists, which only an operator lifts.
 - **Sessions.** The handler kicks the collector on every apply that may have
   marked keys out of force — applied, being applied or unconfirmed — and the
   reconciler kicks it when it completes a change (#3279 review, L7). A

@@ -279,15 +279,14 @@ async fn a_compromise_revocation_is_never_refused_by_the_late_abort_guard() {
             json!({ "did": did, "role": "operational", "verificationMethod": new, "compromisedSince": SINCE }),
         )
         .await;
-        // Before the switch the predecessor is given back and serves, so no
-        // replacement is minted; past it the predecessor is out of use and
-        // one is (#3279 review, N2).
-        let want: &[&str] = if past_switch {
-            &["revokeKey", "addKey", "rotateUpdateKey", "commitUpdateKey"]
-        } else {
-            &["revokeKey", "rotateUpdateKey", "commitUpdateKey"]
-        };
-        assert_eq!(ops(&preview["preview"]), want, "past_switch={past_switch}");
+        // A revoked successor's predecessor never counts: whether it is
+        // given back turns on when the apply marks, which the preview cannot
+        // know, so a replacement is minted either way (#3279 re-review, R1).
+        assert_eq!(
+            ops(&preview["preview"]),
+            ["revokeKey", "addKey", "rotateUpdateKey", "commitUpdateKey"],
+            "past_switch={past_switch}"
+        );
         assert_eq!(applied["rotation"]["state"], "aborted", "{past_switch}");
         assert!(!has_schedule(&h, &new).await, "{past_switch}");
         assert!(!in_force(&h, &new).await, "{past_switch}");
@@ -295,14 +294,149 @@ async fn a_compromise_revocation_is_never_refused_by_the_late_abort_guard() {
         assert_eq!(method(&doc, &new).unwrap()["revoked"], SINCE);
         // Before the switch the predecessor was never left: given back.
         assert_eq!(in_force(&h, &old).await, !past_switch, "{past_switch}");
-        assert_eq!(
+        assert!(
             role_ids(&doc, "operational")
                 .iter()
                 .any(|id| id != &old && id != &new),
-            past_switch,
-            "{past_switch}: a replacement only when the predecessor is out of use"
+            "{past_switch}: the replacement is published"
         );
     }
+}
+
+/// #3279 re-review, R1 (CONVENTIONS §9.3, VTI-KEY-182): a revocation of a
+/// staged successor previewed before the switch and approved after it never
+/// leaves the role empty. The preview cannot know the predecessor will be
+/// out of use by then, so it never counts it, and the replacement it planned
+/// is in force after the apply.
+#[tokio::test]
+async fn a_successor_revocation_approved_past_the_switch_leaves_a_key_in_force() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (old, new, rotation_id, switch) = rotated(&h, &sa, &did).await;
+    let (apply, _) = approved(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "operational", "verificationMethod": new, "compromisedSince": SINCE }),
+    )
+    .await;
+    let now = chrono::Utc::now().timestamp();
+    h.advance(&rotation_id, switch - now + 10).await;
+    let b = call_revoke(&h, &sa, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    assert!(!in_force(&h, &new).await);
+    assert!(
+        !in_force(&h, &old).await,
+        "past the switch the predecessor is out of use"
+    );
+    let doc = h.head(&did).await.document;
+    let mut serving = 0;
+    for id in role_ids(&doc, "operational") {
+        if id != old && id != new && in_force(&h, &id).await {
+            serving += 1;
+        }
+    }
+    assert_eq!(serving, 1, "the replacement serves the role: {doc}");
+}
+
+/// #3279 re-review, R7 (*Conformance* item 1): a mark is never overwritten,
+/// nor lifted, by a plan that does not own it. Two plans retiring the same
+/// key each hold it; lifting one's claim — its entry never committed — keeps
+/// the key out of force under the other's, and only the last claim lifted
+/// brings it back.
+#[tokio::test]
+async fn one_plans_lifted_mark_never_lifts_another_plans() {
+    use crate::operations::dids::role_keys::{
+        clear_pending_retirements, mark_pending_retirements, pending_retirements,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let first = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk.clone())]).await;
+    mark_pending_retirements(&h.state.keys_ks, first.plan(), &log_did, false)
+        .await
+        .unwrap();
+    let second = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, second.plan(), &log_did, false)
+        .await
+        .unwrap();
+    let mark = pending_retirements(&h.state.keys_ks)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == &added)
+        .and_then(|(_, m)| m)
+        .expect("marked");
+    assert!(mark.owned_by(&first.plan().preview_id), "{mark:?}");
+    assert!(mark.owned_by(&second.plan().preview_id), "{mark:?}");
+    clear_pending_retirements(&h.state.keys_ks, &first.plan().preview_id)
+        .await
+        .unwrap();
+    assert!(
+        !in_force(&h, &added).await,
+        "the other plan still holds it out of force"
+    );
+    clear_pending_retirements(&h.state.keys_ks, &second.plan().preview_id)
+        .await
+        .unwrap();
+    assert!(in_force(&h, &added).await, "no plan holds it any more");
+}
+
+/// #3279 re-review, R6 (VTI-KEY-182): a revocation previewed as a dry run, or
+/// one its approver declined, never blocks a routine preview of its caller —
+/// only one whose step-up was asked for does
+/// (`a_routine_preview_never_cancels_a_pending_revocation`).
+#[tokio::test]
+async fn a_dry_run_or_declined_revocation_never_blocks_a_routine_preview() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let payload = json!({ "did": did, "role": "operational", "verificationMethod": added, "compromisedSince": SINCE });
+    let b = dry(&h, &sa, payload.clone()).await;
+    assert!(
+        b.to_string().contains("previewId"),
+        "a dry run's plan is held: {b}"
+    );
+    let routine = h
+        .call(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    assert!(
+        routine.to_string().contains("previewId")
+            && !routine.to_string().contains("awaits its step-up"),
+        "a dry run blocks nothing: {routine}"
+    );
+    // Asked for, then declined.
+    let b = call_revoke(&h, &sa, payload.clone()).await;
+    let mut apply = payload;
+    apply["previewId"] = b["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = call_revoke(&h, &sa, apply).await;
+    let hint = held["payload"]["expects"][0]["hint"].clone();
+    crate::trust_tasks::step_up::handle_approve_response(
+        &h.state,
+        &sa.auth,
+        answer_doc(
+            &sa.sk,
+            json!({
+                "subject": sa.auth.did,
+                "challenge": hint["challenge"],
+                "decision": "denied",
+                "deniedReason": "not now",
+            }),
+        ),
+    )
+    .await;
+    let routine = h
+        .call(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    assert!(
+        routine.to_string().contains("previewId")
+            && !routine.to_string().contains("awaits its step-up"),
+        "a declined revocation blocks nothing: {routine}"
+    );
 }
 
 /// VTI-KEY-182, CONVENTIONS §6.4: a rotation being applied — approved and
@@ -620,6 +754,23 @@ async fn vti_key_182_another_record_of_the_material_never_vetoes_its_revocation(
         .insert(crate::keys::store_key(&planted.key_id), &planted)
         .await
         .unwrap();
+    // And its X25519 conversion: the same secret, found though the change
+    // never names it (#3279 re-review, R4).
+    let ed = crate::operations::key_custody::materials_of(&own.public_key, Some(&own.key_type));
+    let x = ed
+        .iter()
+        .find(|m| m[..2] == [0xec, 0x01])
+        .expect("an Ed25519 key has an X25519 conversion")
+        .clone();
+    let mut converted = planted.clone();
+    converted.key_id = "converted-by-the-thief".into();
+    converted.key_type = vta_sdk::keys::KeyType::X25519;
+    converted.public_key = multibase::encode(multibase::Base::Base58Btc, &x);
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&converted.key_id), &converted)
+        .await
+        .unwrap();
     let (_, applied) = revoke(
         &h,
         &sa,
@@ -627,7 +778,11 @@ async fn vti_key_182_another_record_of_the_material_never_vetoes_its_revocation(
     )
     .await;
     assert_eq!(applied["outcome"], "applied");
-    for id in [stolen.as_str(), "imported-by-the-thief"] {
+    for id in [
+        stolen.as_str(),
+        "imported-by-the-thief",
+        "converted-by-the-thief",
+    ] {
         assert_eq!(
             record(&h, id).await.status,
             vta_sdk::keys::KeyStatus::Revoked,
@@ -641,6 +796,10 @@ async fn vti_key_182_another_record_of_the_material_never_vetoes_its_revocation(
         "{audit}"
     );
     assert!(audit.contains("context=elsewhere"), "{audit}");
+    assert!(
+        audit.contains("foreignRecord=converted-by-the-thief"),
+        "{audit}"
+    );
     assert!(
         audit.contains("alsoRevokes=imported-by-the-thief@elsewhere"),
         "{audit}"
@@ -687,6 +846,14 @@ async fn importing_a_role_keys_material_is_refused() {
         "{again:?}"
     );
     assert!(h.audit_text().await.contains("VTI-KEY-071"));
+    // The X25519 key converted from it is the same secret (#3279 re-review,
+    // R4).
+    let x = affinidi_crypto::ed25519::ed25519_private_to_x25519(&secret);
+    let converted = import(&h, vta_keys::KeyType::X25519, &x, "imported-converted").await;
+    assert!(
+        matches!(&converted, Err(vti_common::error::AppError::Conflict(m)) if m.contains("VTI-KEY-071")),
+        "{converted:?}"
+    );
     import(
         &h,
         vta_keys::KeyType::Ed25519,
@@ -842,7 +1009,8 @@ async fn a_released_compromise_revocation_keeps_its_keys_out_of_force() {
     let added = added_operational(&h, &sa, &did).await;
     let pk = record(&h, &added).await.public_key;
     let log_did = h.head(&did).await.record.did;
-    let claimed = claimed_removal(&h, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    let claimed =
+        claimed_removal_as(&h, REVOKE, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
     mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, true)
         .await
         .unwrap();

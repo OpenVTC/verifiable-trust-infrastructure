@@ -1278,6 +1278,7 @@ async fn a_published_or_committed_entry_is_never_discarded() {
         host_version_id: Some(v.to_string()),
         host_read_at: Some(now),
         alerted_at: None,
+        step_up_held_at: None,
     };
     assert_eq!(
         discardable(&plan, Some(&head), &served(&entry_version), now, false),
@@ -2029,6 +2030,7 @@ async fn each_stuck_state_has_an_operator_exit_3240() {
         host_version_id: Some(v.to_string()),
         host_read_at: Some(now),
         alerted_at: None,
+        step_up_held_at: None,
     };
     // 1. The host serves another version.
     assert_eq!(
@@ -2450,6 +2452,7 @@ async fn an_orphaned_mark_on_a_listed_key_is_kept_whatever_the_host_serves() {
                 preview_id: "pv_restored".into(),
                 did: did.clone(),
                 marked_at: None,
+                also: Vec::new(),
             },
         )
         .await

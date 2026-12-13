@@ -1292,6 +1292,7 @@ async fn an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks() 
         preview_id: preview_id.clone(),
         did: did.clone(),
         marked_at: Some(chrono::Utc::now().timestamp() - 600),
+        also: Vec::new(),
     };
     h.state
         .keys_ks
@@ -1565,25 +1566,41 @@ async fn auto_retire_reports_each_distinct_state() {
     .await;
     assert_eq!(rows().await.len(), 1, "a deferral writes nothing");
     // #3278 review, S1: an operation's error is classed by its variant, so a
-    // store error never silences a later conflict (a shared secret) or fault
-    // (a due-row mismatch), though all three answer `taskFailed`.
+    // store error never silences a later conflict (a shared secret) or fault,
+    // though all answer `taskFailed`. A due-row mismatch has its own class,
+    // never shared with a store backend reporting `Internal` (#3281 review,
+    // L1); an error of no store is not a store error.
     for e in [
         AppError::Conflict("another role key holds the secret".into()),
-        AppError::Internal("not a predecessor due for retirement".into()),
+        AppError::Internal("a preview named no plan".into()),
+        AppError::NotFound("gone".into()),
     ] {
         let before = rows().await.len();
         report(&deps, &s, &refused(&e.to_string()), ReportClass::of(&e)).await;
         assert_eq!(rows().await.len(), before + 1, "{e}");
     }
+    assert!(matches!(
+        ReportClass::of(&AppError::NotFound("gone".into())),
+        ReportClass::Other
+    ));
+    let before = rows().await.len();
+    report(
+        &deps,
+        &s,
+        &refused("not a predecessor due for retirement"),
+        ReportClass::NotDue,
+    )
+    .await;
+    assert_eq!(rows().await.len(), before + 1, "notDue");
     report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
-    assert_eq!(rows().await.len(), 4, "same code, another refusal");
+    assert_eq!(rows().await.len(), 6, "same code, another refusal");
     let withheld = AutoRetired::Withheld {
         code: "permissionDenied".into(),
         reason: "w".into(),
     };
     report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
     report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
-    assert_eq!(rows().await.len(), 5);
+    assert_eq!(rows().await.len(), 7);
     report(
         &deps,
         &s,
@@ -1594,7 +1611,7 @@ async fn auto_retire_reports_each_distinct_state() {
     )
     .await;
     report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
-    assert_eq!(rows().await.len(), 7, "cleared by the retirement");
+    assert_eq!(rows().await.len(), 9, "cleared by the retirement");
 }
 
 /// #3275 review, S1: the rotation's step-up says, in words, what becomes of
@@ -1828,6 +1845,7 @@ async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
                 preview_id: preview_id.clone(),
                 did: log_did,
                 marked_at: Some(chrono::Utc::now().timestamp()),
+                also: Vec::new(),
             },
         )
         .await

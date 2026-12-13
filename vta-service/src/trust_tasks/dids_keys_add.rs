@@ -77,7 +77,7 @@ pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
     let role = doc.payload["role"].as_str().unwrap_or("a");
     let key_type = doc.payload["keyType"].as_str().unwrap_or("new");
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         format!(
             "Add a {key_type} key to the {role} role of {}: it will speak for the identity from \
              the version published {}, and the identity's update key moves to the key \

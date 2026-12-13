@@ -60,7 +60,7 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 /// fitted to `approve-request`'s 500 characters (#3278 review, M1).
 pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         format!(
             "Update {}: publish the change previewed{}, and move its update key to the key \
              committed there, committing a fresh one",

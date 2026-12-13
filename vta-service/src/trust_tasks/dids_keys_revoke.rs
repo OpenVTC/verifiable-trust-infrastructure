@@ -107,7 +107,7 @@ pub(crate) fn step_up_reason(
         })
         .unwrap_or_else(|| "the stated time".to_string());
     let base = plan.base_version_id.as_deref().unwrap_or("?");
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         let did = f.id(did);
         let at = f.base().map_or(String::new(), |b| format!(" after {b}"));
         if role == "update" {

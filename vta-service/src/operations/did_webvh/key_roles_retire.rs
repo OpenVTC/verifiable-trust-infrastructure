@@ -143,6 +143,10 @@ pub enum KeyRoleRetireError {
     /// past, or the rotation ended meanwhile. Tried again next pass; never
     /// alerted (#3275 review, S3). A request never meets it.
     Wait(String),
+    /// A scheduled retirement handed a row that is not due on the
+    /// initiator's authority: a fault of the caller, never a request to
+    /// answer, reported in its own class (#3281 review, L1).
+    NotDue(String),
 }
 
 impl From<AppError> for KeyRoleRetireError {
@@ -363,12 +367,11 @@ async fn require_due(
     if !due {
         // Only `key_roles_auto_retire` calls this, with the request its due
         // row fixes: anything else is a fault, never a request to answer.
-        return Err(AppError::Internal(format!(
+        return Err(KeyRoleRetireError::NotDue(format!(
             "{} is not a predecessor due for retirement on schedule on {}'s authority",
             s("verificationMethod"),
             auth.did
-        ))
-        .into());
+        )));
     }
     Ok(())
 }
@@ -435,6 +438,10 @@ pub(crate) fn audit_row(
         Err(KeyRoleRetireError::Wait(why)) => (
             "failure",
             format!("role={role} verificationMethod={vm} waits={why}"),
+        ),
+        Err(KeyRoleRetireError::NotDue(why)) => (
+            "failure",
+            format!("role={role} verificationMethod={vm} notDue={why}"),
         ),
     })
 }

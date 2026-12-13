@@ -268,6 +268,28 @@ async fn import_ed25519_did_key(
         )
         .into());
     }
+    // Nor a key-role identity's active role key, the same rule as
+    // `keys/import` (VTI-KEY-071; #3279 re-review, R8).
+    if let Some(holder) = crate::operations::dids::role_keys::bound_record_of_material(
+        keys_ks,
+        &multibase_pubkey,
+        &KeyType::Ed25519,
+    )
+    .await?
+    {
+        tracing::error!(
+            security_alert = true,
+            key_id = %key_id,
+            holder = %holder.key_id,
+            "offline did:key import refused: the key material is a key-role identity's role key"
+        );
+        return Err(
+            "this key is an active role key of a key-role identity held here; a key serves one \
+             role of one identity, and its material is reused by no other record (VTI-KEY-071), \
+             so it is not imported"
+                .into(),
+        );
+    }
 
     let now = Utc::now();
     let record = KeyRecord {
@@ -413,6 +435,97 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// #3279 re-review, R8 (VTI-KEY-071): the offline `did:key` import of a
+    /// key-role identity's active role key is refused, as `keys/import` is.
+    #[tokio::test]
+    async fn the_offline_did_key_import_refuses_a_role_keys_material() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().join("store"),
+        })
+        .unwrap()
+        .with_layouts(crate::keyspaces::layouts::LAYOUTS);
+        let cs = CliStore::from_store(store, None).unwrap();
+        let keys_ks = cs.keyspace(crate::keyspaces::KEYS).unwrap();
+        let engine = keys::engine::KeyEngine::new(std::sync::Arc::new(
+            crate::test_support::TestSeedStore(vec![5u8; 64]),
+        ));
+        let other_file = dir.path().join("other.hex");
+        std::fs::write(&other_file, hex::encode([0x22u8; 32])).unwrap();
+        let key_file = dir.path().join("key.hex");
+        std::fs::write(&key_file, hex::encode([0x23u8; 32])).unwrap();
+        let run = |path: std::path::PathBuf| {
+            let (cs, keys_ks, engine) = (&cs, &keys_ks, &engine);
+            async move {
+                import_ed25519_did_key(
+                    cs,
+                    keys_ks,
+                    engine,
+                    "ctx",
+                    "persona",
+                    KeyPurpose::DidKeyIdentity,
+                    &path,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            }
+        };
+        // A record to copy: the role key's, of the material of key 0x23,
+        // bound to an identity's role.
+        run(other_file).await.expect("an unrelated import");
+        let (_, other_id, _) = ed25519_did_key_ids(&[0x22u8; 32]);
+        let mut role_key: KeyRecord = keys_ks
+            .get(keys::store_key(&other_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, _, wanted_mb) = ed25519_did_key_ids(&[0x23u8; 32]);
+        role_key.key_id = "did:webvh:example#role-key".into();
+        role_key.public_key = wanted_mb;
+        keys_ks
+            .insert(keys::store_key(&role_key.key_id), &role_key)
+            .await
+            .unwrap();
+        let binding = vta_key_roles::role_keys::RoleBinding {
+            key_id: role_key.key_id.clone(),
+            did: "did:webvh:example".into(),
+            role: "attestation".into(),
+            slot: vta_key_roles::role_keys::KeySlot::Current,
+            assurance_level: 2,
+            export: vta_key_roles::role_keys::ExportPolicy::of(
+                vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole::Attestation,
+                vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+            ),
+            preview_id: "pv_role".into(),
+            bound_at: 0,
+        };
+        keys_ks
+            .insert(
+                format!(
+                    "{}{}",
+                    crate::operations::dids::role_keys::BINDING_PREFIX,
+                    role_key.key_id
+                ),
+                &binding,
+            )
+            .await
+            .unwrap();
+        let refused = run(key_file).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("VTI-KEY-071")),
+            "{refused:?}"
+        );
+        let (_, key_id, _) = ed25519_did_key_ids(&[0x23u8; 32]);
+        assert!(
+            keys_ks
+                .get_raw(keys::store_key(&key_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was written"
         );
     }
 

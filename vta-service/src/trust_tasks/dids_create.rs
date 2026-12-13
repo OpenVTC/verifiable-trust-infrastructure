@@ -30,7 +30,7 @@ pub(super) fn step_up_reason(plan: &vta_key_roles::plan::Plan) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    super::dids_step_up::fit_reason("", |f| {
+    super::dids_step_up::fit_reason(None, |f| {
         format!(
             "Create the identity previewed as {}, at key assurance level {}, with fresh keys \
              for: {roles}",

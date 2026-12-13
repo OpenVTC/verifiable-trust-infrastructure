@@ -74,7 +74,7 @@ pub(super) fn step_up_reason(plan: &vta_key_roles::plan::Plan, did: &str, base: 
         .and_then(|c| c["verificationMethod"].as_str())
         .unwrap_or("the key");
     // Fitted to `approve-request`'s 500 characters (#3278 review, M1).
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         let (vm, did) = (f.id(vm), f.id(did));
         let after = f
             .base()
@@ -169,5 +169,6 @@ pub(super) async fn handle_keys_retire(
         Err(KeyRoleRetireError::App(e)) => app_error_to_reject(&doc, e),
         // Only a scheduled retirement waits; a request is never answered so.
         Err(KeyRoleRetireError::Wait(why)) => app_error_to_reject(&doc, AppError::Conflict(why)),
+        Err(KeyRoleRetireError::NotDue(why)) => app_error_to_reject(&doc, AppError::Internal(why)),
     }
 }

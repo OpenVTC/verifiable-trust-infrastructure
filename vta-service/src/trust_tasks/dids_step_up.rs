@@ -357,7 +357,8 @@ pub(crate) struct Fit<'a> {
 }
 
 impl<'a> Fit<'a> {
-    /// The base version id, until it is the first thing dropped.
+    /// The base version id, if the change has one, until it is dropped after
+    /// the first elision.
     pub(crate) fn base(&self) -> Option<&'a str> {
         self.base
     }
@@ -394,31 +395,37 @@ fn elide_middle(s: &str, max: usize) -> String {
     out
 }
 
-/// A step-up reason that always fits [`REASON_MAX_CHARS`] (#3278 review,
-/// M1). `compose` writes the words for a [`Fit`]; it is called with more
-/// shortening each time until the words fit: the whole text, then without
-/// the base version id, then terse, then with every identifier's middle
-/// elided to ever fewer characters. Should even that not fit — a composer
-/// whose fixed text alone is too long, which the family's tests rule out —
-/// the words are cut at the limit, so the hold is never refused for its own
-/// length.
-pub(crate) fn fit_reason(base: &str, compose: impl Fn(&Fit<'_>) -> String) -> String {
+/// A step-up reason fitted to [`REASON_MAX_CHARS`] (#3278 review, M1).
+/// `compose` writes the words for a [`Fit`]; it is called with more
+/// shortening each time until the words fit: the whole text, then terse, then
+/// with every identifier's middle elided — the base version id (`base`, if
+/// the change has one) dropped only after the first elision, so a
+/// medium-length DID keeps it (#3281 review, nit) — then to ever fewer
+/// characters.
+///
+/// Should even that not fit — a composer whose fixed text alone is too long,
+/// which the family's tests rule out — the words are **not** cut: a cut could
+/// drop exactly the clause the approver consents to (`autoRetire`). They are
+/// returned whole, logged, and the hold's own conformance check against
+/// `approve-request/0.6` refuses them with `internalError`: fail closed
+/// (#3281 review, L2).
+pub(crate) fn fit_reason(base: Option<&str>, compose: impl Fn(&Fit<'_>) -> String) -> String {
     let fits = |s: &String| s.chars().count() <= REASON_MAX_CHARS;
     let mut stages = vec![
         Fit {
-            base: Some(base),
+            base,
             terse: false,
             id_max: None,
         },
         Fit {
-            base: None,
-            terse: false,
-            id_max: None,
-        },
-        Fit {
-            base: None,
+            base,
             terse: true,
             id_max: None,
+        },
+        Fit {
+            base,
+            terse: true,
+            id_max: Some(96),
         },
     ];
     for max in [96, 64, 48, 32, 24] {
@@ -437,9 +444,10 @@ pub(crate) fn fit_reason(base: &str, compose: impl Fn(&Fit<'_>) -> String) -> St
     }
     tracing::error!(
         chars = last.chars().count(),
-        "a step-up reason does not fit even shortened; it is cut at the limit"
+        "a step-up reason does not fit even shortened; the hold is refused rather than the \
+         words cut"
     );
-    last.chars().take(REASON_MAX_CHARS).collect()
+    last
 }
 
 #[cfg(test)]

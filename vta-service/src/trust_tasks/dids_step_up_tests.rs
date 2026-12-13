@@ -412,3 +412,51 @@ async fn conventions_6_3_the_identity_itself_is_not_offered_a_step_up() {
     assert_ne!(b["type"], NEXT_STEP, "{b}");
     assert!(b.to_string().contains("permissionDenied"), "{b}");
 }
+
+/// #3281 review, L2: words that do not fit even shortened are never cut —
+/// a cut could drop the clause the approver consents to. `fit_reason` returns
+/// them whole, and the hold refuses them (`internalError`): fail closed.
+#[tokio::test]
+async fn a_reason_that_never_fits_is_refused_never_cut() {
+    use crate::trust_tasks::dids_step_up::{REASON_MAX_CHARS, fit_reason};
+    let fixed = "x".repeat(REASON_MAX_CHARS + 10);
+    let words = fit_reason(Some("1-QmBase"), |f| {
+        format!("{fixed} {}", f.id("did:webvh:a"))
+    });
+    assert!(words.chars().count() > REASON_MAX_CHARS);
+    assert!(words.ends_with("did:webvh:a"), "returned whole: {words}");
+
+    let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+    let caller = did_key(&SigningKey::from_bytes(&[87u8; 32])).0;
+    let plan = PlanStore::new(&state.dids_plans_ks)
+        .preview(
+            draft(&caller, creation()),
+            chrono::Utc::now().timestamp(),
+            DEFAULT_PLAN_TTL_SECS,
+        )
+        .await
+        .unwrap();
+    let b = body(&hold_for_step_up(&state, &create_doc(&caller), &plan, &words).await);
+    assert_ne!(b["type"], NEXT_STEP, "{b}");
+    assert!(b.to_string().contains("internalError"), "{b}");
+}
+
+/// #3281 review, nit: the base version id is kept through the first elision,
+/// so a medium-length DID still names the version the change is made over.
+#[test]
+fn the_base_version_survives_the_first_elision() {
+    use crate::trust_tasks::dids_step_up::{REASON_MAX_CHARS, fit_reason};
+    let did = format!("did:webvh:{}", "q".repeat(300));
+    let words = fit_reason(Some("7-QmBaseVersion"), |f| {
+        let mut s = format!("Revoke a key of {} for compromise", f.id(&did));
+        if let Some(base) = f.base() {
+            s.push_str(&format!(" over version {base}"));
+        }
+        if !f.terse() {
+            s.push_str(&format!(" {}", "detail ".repeat(30)));
+        }
+        s
+    });
+    assert!(words.chars().count() <= REASON_MAX_CHARS, "{words}");
+    assert!(words.contains("7-QmBaseVersion"), "{words}");
+}

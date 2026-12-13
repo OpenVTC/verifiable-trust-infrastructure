@@ -80,7 +80,7 @@ pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     // retirement's skipped step-up rests on.
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
     let role = doc.payload["role"].as_str().unwrap_or("");
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         let did = f.id(did);
         let after = f
             .base()
