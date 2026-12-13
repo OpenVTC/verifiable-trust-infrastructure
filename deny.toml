@@ -401,6 +401,7 @@ skip = [
   { crate = "rand_core:<0.10", reason = "via bls12_381_plus, crypto-bigint, crypto-common, cx448, …" },
   { crate = "getrandom:<0.4", reason = "via jsonwebtoken, rand_core, redox_users, ring, …" },
   { crate = "r-efi:<6", reason = "via getrandom" },
+  { crate = "wit-bindgen:<0.57", reason = "via wasip3 (getrandom 0.4), in deploy/nitro/enclave-proxy only; the workspace lockfile is on 0.57" },
 
   # rmcp 3.12 is on jiff 1.x; the mediator config (test harness only) is
   # still on jiff 0.2. Drops when the mediator moves to jiff 1.
