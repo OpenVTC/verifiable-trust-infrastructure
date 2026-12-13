@@ -666,7 +666,13 @@ digest = "sha256:d10a28e13cc0f10ec703447cf6c72fb9958c77394704c96fd89205412e95906
 slug = "did-management/account/register"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/did-management/account/register/0.1"
-digest = "sha256:3492aa8239bb04e70bd264d94e1b82e2e33ad730653805b1468ec5e26e2653f7"
+digest = "sha256:35e7d2298c598ac09f1b6322b5a2a58c53300961238a7d04b452e7036671b335"
+
+[[task]]
+slug = "did-management/account/register"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/did-management/account/register/0.2"
+digest = "sha256:e0913bc330f1b38366ccc24843cfdd0c805d5ffcf6e8b2e3be20ae842aecda8a"
 
 [[task]]
 slug = "did-management/account/renew"

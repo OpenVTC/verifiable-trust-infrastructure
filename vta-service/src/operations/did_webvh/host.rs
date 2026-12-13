@@ -75,7 +75,7 @@ pub async fn delete_log_on_server(
 }
 
 /// Register with a host this VTA is a stranger to and publish `did_log` as
-/// its first DID, in one commit (`account/register/0.1`).
+/// its first DID, in one commit (`account/register/0.2`, or 0.1 at an older host).
 #[allow(clippy::too_many_arguments)]
 pub async fn register_account_on_server(
     deps: &super::WebvhDeps<'_>,
