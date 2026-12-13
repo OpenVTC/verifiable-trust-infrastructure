@@ -443,11 +443,13 @@ The same section sets the lowest sealed-transfer suite the node seals to:
 
 ```toml
 [crypto]
-min_sealed_transfer_version = 3   # 1 X25519, 2 X-Wing, 3 ML-KEM-1024
+min_sealed_transfer_version = 2   # 1 X25519, 2 X-Wing (the strictest today)
 ```
 
-A recipient that offers only an older suite is refused rather than sealed to.
-A value outside 1–3 stops the node from starting.
+A recipient that offers only an older suite is refused rather than sealed to,
+by the node and by its offline `vta bootstrap` commands. `3` (ML-KEM-1024)
+stops the node from starting until a Trust Task carries a v3 key, since it
+would refuse every recipient; so does a value outside 1–3.
 
 ## Deployment Security Checklist
 

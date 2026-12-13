@@ -68,7 +68,7 @@ sealed_transfer/
 
 ### Cryptography
 
-- HPKE (RFC 9180), two suites, each its own protocol (own info string,
+- HPKE (RFC 9180), three suites, each its own protocol (own info string,
   own wire version, never negotiated):
   - **v1** — `0x0020, 0x0001, 0x0003`: DHKEM(X25519, HKDF-SHA256),
     HKDF-SHA256, ChaCha20-Poly1305; info `vta-sealed-transfer/v1`.
@@ -77,6 +77,9 @@ sealed_transfer/
     a bundle recorded today stays confidential against a later quantum
     computer, and X25519 still holds if ML-KEM falls
     (`post-quantum-vta.md` §5.3).
+  - **v3** — `0x0042, 0x0002, 0x0002`: ML-KEM-1024, HKDF-SHA384,
+    AES-256-GCM; info `vta-sealed-transfer/v3`. It uses the CNSA 2.0
+    parameter sets throughout.
 - **Which suite**: the consumer's request decides. A version 2
   `BootstrapRequest` carries `kem_key` — the X-Wing encapsulation key derived
   from the consumer's Ed25519 seed, 1216 bytes, too large for a `did:key` — and

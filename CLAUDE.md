@@ -509,8 +509,8 @@ sealed via `vta_sdk::sealed_transfer` — HPKE-encrypted to a consumer-supplied
 
 Invariants (do not relax):
 - HPKE suites are hardcoded, one per wire version: v1 X25519-HKDF-SHA256 and
-  v2 X-Wing (MLKEM768-X25519), both with HKDF-SHA256; v3 ML-KEM-1024 with
-  HKDF-SHA384; all ChaCha20-Poly1305. Not negotiable: the consumer's request
+  v2 X-Wing (MLKEM768-X25519), both with HKDF-SHA256 and ChaCha20-Poly1305;
+  v3 ML-KEM-1024 with HKDF-SHA384 and AES-256-GCM. Not negotiable: the consumer's request
   names the suite (`BootstrapRequest::recipient`), and a consumer that asked
   for v2 or v3 refuses any other version (`open_bundle_v2`, `open_bundle_v3`)
   so a relay cannot downgrade it. A producer's floor

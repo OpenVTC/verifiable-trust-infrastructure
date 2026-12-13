@@ -10,17 +10,17 @@
 //!   recorded bundle confidential against a later quantum computer while
 //!   X25519 still stands if ML-KEM falls (post-quantum design note §5.3). It
 //!   is byte-for-byte the TSP Rev 3 PQ suite.
-//! - **v3** — `0x0042, 0x0002, 0x0003`: ML-KEM-1024 (US NIST FIPS 203, the
-//!   parameter set NSA CNSA 2.0 names), HKDF-SHA384, ChaCha20-Poly1305; info
-//!   `vta-sealed-transfer/v3` (draft-ietf-hpke-pq).
+//! - **v3** — `0x0042, 0x0002, 0x0002`: ML-KEM-1024 (US NIST FIPS 203),
+//!   HKDF-SHA384, AES-256-GCM; info `vta-sealed-transfer/v3`
+//!   (draft-ietf-hpke-pq). It uses the CNSA 2.0 parameter sets throughout.
 //!
 //! Single-shot, base mode (no PSK, no auth-mode KEM). The chunk header is
 //! bound as AEAD AAD by the caller.
 
 use hpke::{
-    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
-    kdf::HkdfSha256, kdf::HkdfSha384, kem::MlKem1024, kem::X25519HkdfSha256, kem::XWing,
-    single_shot_open, single_shot_seal,
+    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::AesGcm256,
+    aead::ChaCha20Poly1305, kdf::HkdfSha256, kdf::HkdfSha384, kem::MlKem1024,
+    kem::X25519HkdfSha256, kem::XWing, single_shot_open, single_shot_seal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -449,7 +449,7 @@ pub fn seal_v3(
 ) -> Result<HpkeSealedV3, SealedTransferError> {
     let pk = <MlKem1024 as KemTrait>::PublicKey::from_bytes(recipient.as_bytes())
         .map_err(SealedTransferError::hpke)?;
-    let (encap, ciphertext) = single_shot_seal::<Aead, HkdfSha384, MlKem1024>(
+    let (encap, ciphertext) = single_shot_seal::<AesGcm256, HkdfSha384, MlKem1024>(
         &OpModeS::Base,
         &pk,
         HPKE_INFO_V3,
@@ -479,7 +479,7 @@ pub fn open_v3(
         .map_err(SealedTransferError::hpke)?;
     let encap = <MlKem1024 as KemTrait>::EncappedKey::from_bytes(&sealed.kem_encap)
         .map_err(SealedTransferError::hpke)?;
-    single_shot_open::<Aead, HkdfSha384, MlKem1024>(
+    single_shot_open::<AesGcm256, HkdfSha384, MlKem1024>(
         &OpModeR::Base,
         &sk,
         &encap,

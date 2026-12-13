@@ -462,17 +462,21 @@ and a new suite is a new protocol, not a parameter. So:
   consumer refuses a v1 bundle when it asked for v2 — otherwise a relay
   downgrades.
 
-**v3 (ML-KEM-1024).** For a recipient that must meet CNSA 2.0, whose only KEM
-is ML-KEM-1024, a third suite: info `vta-sealed-transfer/v3`, KEM `0x0042`
-(pure ML-KEM-1024, draft-ietf-hpke-pq) / HKDF-SHA384 / ChaCha20-Poly1305.
+**v3 (ML-KEM-1024).** For a recipient whose only KEM is ML-KEM-1024, a third
+suite that uses the CNSA 2.0 parameter sets throughout: info
+`vta-sealed-transfer/v3`, KEM `0x0042` (pure ML-KEM-1024, draft-ietf-hpke-pq)
+/ HKDF-SHA384 (`0x0002`) / AES-256-GCM (`0x0002`).
 Encapsulated key and recipient public key are both 1568 bytes; the key rides
 in the request as v2's does, bound under
 `vta-sealed-transfer/v3/kem-key-binding\0`, and a consumer derives it from
 its Ed25519 seed under its own tag (`derive_mlkem1024_keypair`). The request's
 version names the suite — a key is never placed by its length — and
 `open_bundle_v3` refuses every other version. A producer can refuse older
-suites outright: `[crypto] min_sealed_transfer_version = 3` makes
-`seal_payload_to` refuse a v1 or v2 recipient instead of sealing to it.
+suites outright: `[crypto] min_sealed_transfer_version = 2` makes
+`seal_payload_to` refuse a v1 recipient instead of sealing to it, on the
+daemon and in the offline `vta bootstrap` commands alike. `3` is refused at
+boot until a Trust Task carries a v3 key: until then it would refuse every
+recipient.
 
 ### 5.4 Key import
 

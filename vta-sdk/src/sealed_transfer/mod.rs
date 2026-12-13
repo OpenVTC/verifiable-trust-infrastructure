@@ -353,7 +353,7 @@ pub fn sealed_armor_len_bound_for(
     payload: &SealedPayloadV1,
     producer: &ProducerAssertion,
 ) -> Result<usize, SealedTransferError> {
-    /// ChaCha20-Poly1305's tag, appended to every HPKE ciphertext.
+    /// The AEAD tag (ChaCha20-Poly1305 and AES-256-GCM alike), appended to every HPKE ciphertext.
     const AEAD_TAG_LEN: usize = 16;
     let pq_encap_len = match version {
         VERSION => None,
