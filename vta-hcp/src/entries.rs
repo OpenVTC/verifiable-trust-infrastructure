@@ -139,8 +139,8 @@ pub fn disclosure_use_until(
 /// credential has expired is not disclosed to a Context Client).
 #[must_use]
 pub fn effective_valid_until(entry: &EntryRecord) -> Option<DateTime<Utc>> {
-    let asserted = match entry.write.assertion.valid_until {
-        Some(Some(valid)) => Some(valid),
+    let asserted = match &entry.write.assertion.valid_until {
+        Some(Some(valid)) => Some(vta_sdk::tt_time::to_chrono(valid)),
         _ => None,
     };
     let credential = serde_json::to_value(&entry.write).ok().and_then(|w| {

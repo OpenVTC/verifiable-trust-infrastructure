@@ -29,6 +29,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use vta_sdk::tt_time::to_chrono;
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::cursor::{self, Pager};
@@ -50,8 +51,8 @@ fn filters(payload: &audit_read::Payload) -> String {
         "client": payload.client.as_ref().map(|c| c.as_str()),
         "category": payload.category.as_ref().map(|c| c.as_str()),
         "eventType": payload.event_type.as_ref().map(|e| e.as_str()),
-        "from": payload.from.as_ref().map(|t| t.0.timestamp_micros()),
-        "to": payload.to.as_ref().map(|t| t.0.timestamp_micros()),
+        "from": payload.from.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
+        "to": payload.to.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
     })
     .to_string()
 }
@@ -79,8 +80,8 @@ fn matches(row: &IndexRow, payload: &audit_read::Payload) -> bool {
     {
         return false;
     }
-    !(payload.from.as_ref().is_some_and(|f| at < f.0)
-        || payload.to.as_ref().is_some_and(|t| at > t.0))
+    !(payload.from.as_ref().is_some_and(|f| at < to_chrono(&f.0))
+        || payload.to.as_ref().is_some_and(|t| at > to_chrono(&t.0)))
 }
 
 /// The `initiator.id` of an event whose actor a redaction erased.

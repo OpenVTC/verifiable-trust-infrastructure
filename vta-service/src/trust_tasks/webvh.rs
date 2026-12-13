@@ -521,7 +521,8 @@ pub(super) async fn handle_agent_name_list(
                     serde_json::json!({
                         "name": e.name,
                         "enabled": e.enabled,
-                        "createdAt": e.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "createdAt": vta_sdk::tt_time::to_chrono(&e.created_at)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     })
                 })
                 .collect();

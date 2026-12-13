@@ -436,8 +436,8 @@ fn mutation(
                     AppError::Internal("operation returned an empty log entry id".into())
                 })?,
             )
-            .effective_at(chrono::Utc::now())
-            .drain_ends_at(drain_until)
+            .effective_at(vta_sdk::tt_time::stamp(chrono::Utc::now()))
+            .drain_ends_at(drain_until.map(vta_sdk::tt_time::stamp))
             .draining_mediator(draining_mediator)
             .vta_did((!vta_did.is_empty()).then_some(vta_did))
             .serverless(serverless),
@@ -1002,7 +1002,7 @@ fn rollback_result(
     spec::rollback::v1_2::RollbackResult::builder()
         .kind(kind)
         .log_entry_version_id(new_version_id)
-        .effective_at(wrote_an_entry.then(chrono::Utc::now))
+        .effective_at(wrote_an_entry.then(|| vta_sdk::tt_time::stamp(chrono::Utc::now())))
         .draining_mediator(draining_mediator)
         .vta_did((!vta_did.is_empty()).then_some(vta_did))
         .serverless(serverless)
@@ -1191,6 +1191,7 @@ pub(super) async fn handle_drain_list(
                             .drain_ends_at(
                                 e.drains_until
                                     .parse::<chrono::DateTime<chrono::Utc>>()
+                                    .map(vta_sdk::tt_time::stamp)
                                     .map_err(|_| {
                                         AppError::Internal(
                                             "drain entry has an unparseable deadline".into(),
@@ -1274,7 +1275,10 @@ pub(super) async fn handle_report(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let (Some(since), Some(until)) = (req.since, req.until)
+    // As instants: either may carry an offset.
+    let since = req.since.as_ref().map(vta_sdk::tt_time::to_chrono);
+    let until = req.until.as_ref().map(vta_sdk::tt_time::to_chrono);
+    if let (Some(since), Some(until)) = (since, until)
         && since > until
     {
         return super::helpers::reject_declared(
@@ -1286,10 +1290,7 @@ pub(super) async fn handle_report(
     let report = match crate::operations::protocol::report::mediator_report(
         &state_.telemetry,
         auth,
-        crate::operations::protocol::report::ReportParams {
-            since: req.since,
-            until: req.until,
-        },
+        crate::operations::protocol::report::ReportParams { since, until },
     )
     .await
     {

@@ -1706,7 +1706,8 @@ pub(crate) async fn over_budget(
     }
     let retry_after = chrono::Duration::from_std(refused.retry_after)
         .ok()
-        .and_then(|d| chrono::Utc::now().checked_add_signed(d));
+        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+        .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
     sign_response(
         state,
         reject_trust_task(
@@ -2287,9 +2288,9 @@ pub(crate) async fn admit_carried_document(
     doc: &TrustTask<Value>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<vti_trust_task_server::Claim>, RejectReason> {
-    doc.validate_freshness(now, &freshness_policy())?;
+    doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())?;
     if let Some(recipient) = doc.recipient.as_deref() {
-        doc.validate_basic(now, recipient)?;
+        doc.validate_basic(std::time::SystemTime::from(now), recipient)?;
     }
     match state
         .accepted_ids()
@@ -2338,12 +2339,14 @@ async fn dispatch_trust_task_validated(
         // This was a hand-rolled `check_freshness_bounds` between #1117 and
         // this change, because `trust-tasks-rs` 0.12 — which ships the real
         // thing — was blocked on an external crate. It is the library's now.
-        if let Err(reason) = doc.validate_freshness(now, &freshness_policy()) {
+        if let Err(reason) =
+            doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+        {
             return reject_with(&doc, reason);
         }
         let vta_did = state.config.read().await.vta_did.clone();
         if let Some(my_vid) = vta_did.as_deref()
-            && let Err(reason) = doc.validate_basic(now, my_vid)
+            && let Err(reason) = doc.validate_basic(std::time::SystemTime::from(now), my_vid)
         {
             return reject_with(&doc, reason);
         }
@@ -5860,7 +5863,7 @@ mod freshness_bounds {
         let soon = (now + TimeDelta::seconds(30)).to_rfc3339();
         assert!(
             doc(Some(&soon), None)
-                .validate_freshness(now, &freshness_policy())
+                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
                 .is_ok(),
             "a modestly fast producer clock is the ordinary case, not a defect"
         );
@@ -5871,7 +5874,7 @@ mod freshness_bounds {
         let now = Utc::now();
         let far = (now + TimeDelta::seconds(600)).to_rfc3339();
         let err = doc(Some(&far), None)
-            .validate_freshness(now, &freshness_policy())
+            .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
             .expect_err("beyond the skew tolerance must be refused");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -5887,7 +5890,7 @@ mod freshness_bounds {
         let issued = now.to_rfc3339();
         for expiry in [now, now - TimeDelta::seconds(1)] {
             let err = doc(Some(&issued), Some(&expiry.to_rfc3339()))
-                .validate_freshness(now, &freshness_policy())
+                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
                 .expect_err("a validity interval containing no instant is malformed");
             assert!(
                 matches!(err, RejectReason::MalformedRequest { .. }),
@@ -5913,7 +5916,7 @@ mod freshness_bounds {
     #[test]
     fn a_document_with_no_timestamps_is_malformed_not_expired() {
         let err = doc(None, None)
-            .validate_freshness(Utc::now(), &freshness_policy())
+            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
             .expect_err("an unbounded document cannot sit in a bounded window");
         assert!(
             matches!(
@@ -5940,14 +5943,17 @@ mod freshness_bounds {
 
         assert!(
             doc(None, Some(&expires))
-                .validate_freshness(Utc::now(), &trust_tasks_rs::FreshnessPolicy::default())
+                .validate_freshness(
+                    std::time::SystemTime::from(Utc::now()),
+                    &trust_tasks_rs::FreshnessPolicy::default()
+                )
                 .is_ok(),
             "an `expiresAt` is enough to bound the record, so the library's \
              permissive default takes it"
         );
 
         let err = doc(None, Some(&expires))
-            .validate_freshness(Utc::now(), &freshness_policy())
+            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
             .expect_err("this service runs a replay guard, so it needs the window too");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -5964,7 +5970,7 @@ mod freshness_bounds {
         let policy = freshness_policy();
         assert_eq!(
             policy.max_age,
-            Some(TimeDelta::minutes(10)),
+            (Some(TimeDelta::minutes(10))).map(|d| d.to_std().unwrap()),
             "the acceptance window is also the replay record's retention \
              (SPEC §7.2); dropping it makes the guard's horizon load-dependent"
         );
@@ -6013,7 +6019,8 @@ mod record_retention {
         let policy = freshness_policy();
         let window = policy.max_age.expect("the window is set") + policy.skew;
         assert!(
-            chrono::TimeDelta::seconds(vti_trust_task_server::FALLBACK_RETENTION_SECS) >= window,
+            std::time::Duration::from_secs(vti_trust_task_server::FALLBACK_RETENTION_SECS as u64)
+                >= window,
             "FALLBACK_RETENTION_SECS must cover freshness_policy()'s window"
         );
     }
@@ -6045,8 +6052,11 @@ mod record_retention {
             Some(&day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         );
         assert!(
-            d.validate_freshness(now + TimeDelta::hours(1), &freshness_policy())
-                .is_ok(),
+            d.validate_freshness(
+                std::time::SystemTime::from(now + TimeDelta::hours(1)),
+                &freshness_policy()
+            )
+            .is_ok(),
             "precondition: an hour on, the document is still acceptable"
         );
         assert_eq!(

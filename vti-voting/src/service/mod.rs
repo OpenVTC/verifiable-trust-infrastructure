@@ -25,6 +25,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use chrono::{DateTime, Utc};
@@ -774,17 +775,23 @@ impl ElectionRecord {
 
     /// Run the election's clock up to `now`.
     fn advance(&mut self, now: DateTime<Utc>) -> Result<(), Failure> {
-        if self.state == State::Registered && now >= self.manifest.registration_opens_at {
+        // The manifest's instants, whatever offset its text spells them in;
+        // `time` writes each to the board as it always has (whole seconds, `Z`).
+        let instant = |t: SystemTime| DateTime::<Utc>::from(t);
+        let registration_opens_at = instant(self.manifest.registration_opens_at.system_time());
+        let voting_opens_at = instant(self.manifest.voting_opens_at.system_time());
+        let voting_closes_at = instant(self.manifest.voting_closes_at.system_time());
+        if self.state == State::Registered && now >= registration_opens_at {
             self.state = State::Registration;
         }
-        if self.state <= State::Registration && now >= self.manifest.voting_opens_at {
-            let at = self.manifest.voting_opens_at;
+        if self.state <= State::Registration && now >= voting_opens_at {
+            let at = voting_opens_at;
             self.ceremony_deadline()?;
             self.append(&json!({ "kind": "opened", "occurredAt": time(at) }))?;
             self.state = State::Voting;
         }
-        if self.state == State::Voting && now >= self.manifest.voting_closes_at {
-            self.close("closed", self.manifest.voting_closes_at)?;
+        if self.state == State::Voting && now >= voting_closes_at {
+            self.close("closed", voting_closes_at)?;
         }
         Ok(())
     }

@@ -361,10 +361,18 @@ fn build_account_update_document(
     mediator_did: &str,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     use trust_tasks_rs::TrustTask;
+    // This workspace's own generated `messaging/account/update/0.2`, not the
+    // SDK's: the document is only bytes here, and `TrustTask::for_payload`
+    // needs a payload of the workspace's `trust-tasks-rs`, which the SDK's
+    // generated types need not share. The ACL is the one
+    // `build_own_account_acl` defines, carried across by its JSON.
+    use crate::specs::messaging::account::update::v0_2 as own;
 
-    let payload: account::update::v0_2::Payload = account::update::v0_2::Payload::builder()
+    let acl: own::MediatorAcl =
+        serde_json::from_value(serde_json::to_value(build_own_account_acl())?)?;
+    let payload: own::Payload = own::Payload::builder()
         .did(client_acl_hash(client_did))
-        .acl(Some(build_own_account_acl()))
+        .acl(Some(acl))
         .try_into()
         .map_err(|e| format!("account/update payload: {e:?}"))?;
 

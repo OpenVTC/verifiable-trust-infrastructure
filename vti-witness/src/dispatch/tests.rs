@@ -96,6 +96,9 @@ fn error_code(reply: &Value) -> &str {
     reply["payload"]["code"].as_str().expect("an error code")
 }
 
+// trust-tasks-rs 0.45.3 marks trust-task-discovery/0.4 superseded by 0.5;
+// 0.4 is what this workspace speaks until it moves.
+#[allow(deprecated)]
 #[tokio::test]
 async fn discovery_is_answered_with_this_identitys_task_list_and_signed_by_it() {
     let identity = witness();

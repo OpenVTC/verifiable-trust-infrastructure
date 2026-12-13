@@ -446,9 +446,9 @@ fn chunked_reject(doc: &TrustTask<Value>, err: chunked::ChunkedError) -> TrustTa
             return reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(
+                    retry_after: Some(vta_sdk::tt_time::stamp(
                         chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                    ),
+                    )),
                 },
             );
         }

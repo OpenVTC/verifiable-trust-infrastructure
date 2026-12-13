@@ -933,7 +933,11 @@ async fn webvh_family_response_shapes_inner() {
     assert!(
         names.names.iter().any(|n| n.name == "coverage-agent"
             && n.enabled
-            && n.created_at.map(|t| t.timestamp()) == Some(1_767_225_600)),
+            && n.created_at
+                .as_ref()
+                .and_then(|t| t.system_time().duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                == Some(1_767_225_600)),
         "the host's RFC 3339 createdAt is relayed as RFC 3339: {names:?}"
     );
     client

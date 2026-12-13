@@ -507,9 +507,9 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-build",
+ "trust-tasks-build 0.3.1",
  "trust-tasks-proof",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.3",
  "url",
  "uuid",
  "zeroize",
@@ -535,7 +535,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.3",
  "zeroize",
 ]
 
@@ -662,9 +662,9 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
- "trust-tasks-build",
+ "trust-tasks-build 0.3.1",
  "trust-tasks-proof",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.3",
  "uuid",
 ]
 
@@ -900,6 +900,18 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-native-keyring-store",
+]
+
+[[package]]
+name = "affinidi-time"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23c893d120ac438ee3d0239fcf80a1753a73fdec787f7dbe04952118760f80af"
+dependencies = [
+ "js-sys",
+ "serde",
+ "thiserror 2.0.21",
+ "time",
 ]
 
 [[package]]
@@ -2775,7 +2787,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "url",
  "uuid",
  "vta-cli-common",
@@ -5871,25 +5883,26 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.63.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0802aebc749a4ef12e76aee083622b100249be0dc6d2103d84bbb2f7936a1ae"
+checksum = "c6721332ada72b7f5856796590e1b2f99983663135c59dd8e151989f4d7ecdb3"
 dependencies = [
  "ahash",
  "bytecount",
  "data-encoding",
  "email_address",
  "fancy-regex 0.20.2",
- "fraction",
  "getrandom 0.3.4",
  "idna",
  "itoa",
- "jsonschema-regex 0.63.2",
- "jsonschema-value 0.63.2",
+ "jsonschema-regex 0.64.1",
+ "jsonschema-value 0.64.1",
+ "num-bigint 0.4.8",
  "num-cmp",
+ "num-integer",
  "num-traits",
  "percent-encoding",
- "referencing 0.63.2",
+ "referencing 0.64.1",
  "regex",
  "serde",
  "serde_json",
@@ -5909,9 +5922,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.63.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba1527289dfcb1400df61b5c591218e8e30031376671f611faecb5b9a1ff4987"
+checksum = "8d513bd86526493cd60c1ff718e3d648289fb4f95e47f897bbecb1cae42d4ff2"
 dependencies = [
  "regex-syntax",
 ]
@@ -5935,13 +5948,12 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-value"
-version = "0.63.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a95285ab129d630f01cf2f1345c28662116340fac1a35eb0795e5dbbf0ef990d"
+checksum = "74afb691bf8e8dbd9b4aba7734be50012862ac330497c0d77df58509d48963db"
 dependencies = [
  "ahash",
  "bytecount",
- "fraction",
  "getrandom 0.3.4",
  "memchr",
  "num-cmp",
@@ -8735,9 +8747,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.63.2"
+version = "0.64.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "858eb92e3a3c1d120695a04d5c6e8861915ee4394b8f77c90adbf686d6ddbf6e"
+checksum = "eaa17476671ba3b2a03813bd53e8bc71bfa749a617abf5ab6f7fbdbbd6bbae63"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -9040,7 +9052,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trust-tasks-didcomm",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "trust-tasks-tsp",
  "uuid",
  "vta-sdk",
@@ -10855,43 +10867,61 @@ dependencies = [
 ]
 
 [[package]]
-name = "trust-tasks-capability-client"
-version = "0.44.3"
+name = "trust-tasks-build"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "750bbb7da97772c701e035a350f92d922c70f21597b566cc5d65e66fa14d962f"
+checksum = "9baa1429904c9ecf0a1120c0f409a67e7edeea509534c2f799c3cada0c1990e3"
 dependencies = [
- "chrono",
+ "anyhow",
+ "heck",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syn 2.0.119",
+ "toml",
+ "typify",
+]
+
+[[package]]
+name = "trust-tasks-capability-client"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d4ec8e6a3e41de9e278035f1210764821559250277a681ada245225502d2942"
+dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
 ]
 
 [[package]]
 name = "trust-tasks-didcomm"
-version = "0.46.0"
+version = "0.48.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da06f5dc310e16ecf42f99354e0fd7a3f34941bbe4ebaed411ab25d79303035b"
+checksum = "cc136020607c9106e699e955a94cb03da4464b28ce355729d6f60faec49e97d0"
 dependencies = [
  "affinidi-messaging-didcomm",
  "base64 0.23.1",
- "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
 ]
 
 [[package]]
 name = "trust-tasks-https"
-version = "0.45.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efcd4c1f128ba336bd9e38075c01f1ef7faaa97b5047a3ef439d7f254b2518c4"
+checksum = "9b50b98c5b7c2ccdb51084f3169f6782c448c315687012e4fa20f89943d88f47"
 dependencies = [
+ "affinidi-time",
  "axum",
- "chrono",
  "jsonwebtoken 12.0.0",
  "reqwest",
  "serde",
@@ -10899,7 +10929,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tower",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
 ]
 
@@ -10920,7 +10950,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.44.3",
 ]
 
 [[package]]
@@ -10931,7 +10961,22 @@ checksum = "ac92108f90d5ae584121bfe4ba080dd325d92174206fa1c21e715ca16110df14"
 dependencies = [
  "async-trait",
  "chrono",
- "jsonschema 0.63.2",
+ "regress 0.12.0",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "trust-tasks-rs"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91d2c878a2f5c101a8067a740db781643250a5861d813300d0d6e9ed235ec97"
+dependencies = [
+ "affinidi-time",
+ "async-trait",
+ "jsonschema 0.64.1",
  "regress 0.12.0",
  "serde",
  "serde_json",
@@ -10941,16 +10986,15 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-tsp"
-version = "0.45.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f9336f917ec20b1e87f963cd4634c32ba6f379ae93289bf70d9d4c50b07c92f"
+checksum = "099657fa334da2d4565d741c7b6e5665b1d97d7c7385e4709c7ab18858592c45"
 dependencies = [
  "affinidi-tsp",
- "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
@@ -11711,7 +11755,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "vta-sdk",
  "vtc-client",
  "vti-common",
@@ -11799,7 +11843,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "url",
  "uuid",
  "vta-audit",
@@ -11823,7 +11867,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "zeroize",
@@ -11835,13 +11879,13 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
- "jsonschema 0.63.2",
+ "jsonschema 0.64.1",
  "multibase",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vti-common",
@@ -11906,7 +11950,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-hcp",
  "vta-hcp-client",
@@ -11942,7 +11986,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uniffi",
  "uuid",
  "vta-sdk",
@@ -11967,7 +12011,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "ulid",
  "vta-keyspaces",
  "vti-common",
@@ -12009,6 +12053,7 @@ dependencies = [
  "affinidi-secrets-resolver",
  "affinidi-status-list",
  "affinidi-tdk",
+ "affinidi-time",
  "affinidi-vc",
  "agent-names",
  "apple-native-keyring-store",
@@ -12047,7 +12092,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "trust-tasks-tsp",
  "url",
  "utoipa",
@@ -12139,7 +12184,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trust-tasks-didcomm",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "trust-tasks-tsp",
  "url",
  "urlencoding",
@@ -12302,7 +12347,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vta-service",
@@ -12388,7 +12433,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "url",
  "vta-sdk",
  "vti-rooms",
@@ -12416,7 +12461,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "vta-sdk",
  "vtc-client",
  "vti-mcp-common",
@@ -12478,7 +12523,7 @@ dependencies = [
  "image",
  "include_dir",
  "ipnetwork",
- "jsonschema 0.63.2",
+ "jsonschema 0.64.1",
  "jsonwebtoken 12.0.0",
  "k256 0.14.0",
  "maxminddb",
@@ -12509,7 +12554,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "unicode-normalization",
  "url",
  "utoipa",
@@ -12594,7 +12639,7 @@ dependencies = [
  "tracing",
  "trust-tasks-capability-client",
  "trust-tasks-didcomm",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -12627,7 +12672,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-cli-common",
  "vta-sdk",
@@ -12679,7 +12724,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "url",
  "vti-common",
  "vti-specs-core",
@@ -12736,7 +12781,7 @@ dependencies = [
  "tls_codec",
  "tokio",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "unicode-normalization",
  "uuid",
  "vti-common",
@@ -12776,7 +12821,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vti-common",
  "vti-rooms",
@@ -12846,7 +12891,7 @@ dependencies = [
 name = "vti-specs"
 version = "0.29.0"
 dependencies = [
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "vti-specs-core",
  "vti-specs-hcp",
  "vti-specs-rooms",
@@ -12859,48 +12904,48 @@ dependencies = [
 name = "vti-specs-core"
 version = "0.12.0"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
 name = "vti-specs-hcp"
 version = "0.6.0"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
 name = "vti-specs-rooms"
 version = "0.15.0"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
 name = "vti-specs-vta"
 version = "0.21.0"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
 name = "vti-specs-vtc"
 version = "0.14.1"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
 name = "vti-specs-vtn"
 version = "0.6.1"
 dependencies = [
- "trust-tasks-build",
- "trust-tasks-rs",
+ "trust-tasks-build 0.4.0",
+ "trust-tasks-rs 0.46.0",
 ]
 
 [[package]]
@@ -12923,7 +12968,7 @@ dependencies = [
  "tower",
  "tracing",
  "trust-tasks-https",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vti-common",
@@ -12967,7 +13012,7 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2 0.11.3",
  "thiserror 2.0.21",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "vti-specs",
  "vti-vetting-pcs",
  "zeroize",
@@ -12998,7 +13043,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vti-common",
@@ -13027,7 +13072,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vti-specs-vtn",
@@ -13087,7 +13132,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "trust-tasks-rs",
+ "trust-tasks-rs 0.46.0",
  "uuid",
  "vta-sdk",
  "vti-common",

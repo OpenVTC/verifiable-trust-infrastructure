@@ -20,6 +20,8 @@
 //! than by two numbers kept equal by hand; each node pins it with a test that
 //! reads the window back out of its own discovery answer.
 
+use std::time::{Duration, SystemTime};
+
 use chrono::{DateTime, TimeDelta, Utc};
 use trust_tasks_rs::FreshnessPolicy;
 use trust_tasks_rs::freshness::{DEFAULT_EXPIRY_HORIZON, DEFAULT_SKEW};
@@ -59,9 +61,26 @@ pub struct AcceptanceWindow {
 /// [`crate::trust_task_push`], *Freshness*).
 pub const VTI_ACCEPTANCE_WINDOW: AcceptanceWindow = AcceptanceWindow {
     max_age: super::ACCEPTANCE_WINDOW,
-    clock_skew: DEFAULT_SKEW,
+    clock_skew: delta(DEFAULT_SKEW),
     expiry_horizon: Some(EXPIRY_HORIZON),
 };
+
+/// `trust-tasks-rs`'s `std::time::Duration` constants as this module's
+/// `TimeDelta`, at compile time.
+const fn delta(duration: Duration) -> TimeDelta {
+    match TimeDelta::from_std(duration) {
+        Ok(delta) => delta,
+        Err(_) => panic!("a trust-tasks-rs window constant exceeds TimeDelta"),
+    }
+}
+
+/// A window interval as `trust-tasks-rs` 0.46 takes it. A `Duration` cannot be
+/// negative, so a negative interval — which no VTI window states — becomes
+/// zero: no tolerance and no age, the narrowest window there is, never a
+/// wider one.
+fn std_duration(delta: TimeDelta) -> Duration {
+    delta.to_std().unwrap_or(Duration::ZERO)
+}
 
 /// A document's expiry horizon (**VTI-OPS-028**): thirty days after its
 /// `issuedAt`. A stated `expiresAt` later than that is applied as the horizon,
@@ -70,7 +89,7 @@ pub const VTI_ACCEPTANCE_WINDOW: AcceptanceWindow = AcceptanceWindow {
 /// Fixed by the specification rather than per node, because a sender has to
 /// know it without asking; it is also `trust_tasks_rs`'s
 /// [`DEFAULT_EXPIRY_HORIZON`], which a test pins.
-pub const EXPIRY_HORIZON: TimeDelta = DEFAULT_EXPIRY_HORIZON;
+pub const EXPIRY_HORIZON: TimeDelta = delta(DEFAULT_EXPIRY_HORIZON);
 
 /// How long a consumer applying `policy` must keep its record of having
 /// accepted `doc` (**VTI-OPS-029**): the document's acceptance end, plus the
@@ -93,11 +112,14 @@ pub fn retain_until<P>(
     doc: &trust_tasks_rs::TrustTask<P>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let end = policy.record_expiry(doc, now)?;
-    Some(match doc.expires_at {
-        Some(expires_at) if end == expires_at => expires_at + policy.skew,
+    let end = policy.record_expiry(doc, SystemTime::from(now))?;
+    // Compared as instants: the received `expiresAt` keeps its own spelling,
+    // and `record_expiry` returns the instant it names.
+    let end = match &doc.expires_at {
+        Some(expires_at) if end == expires_at.system_time() => end.checked_add(policy.skew)?,
         _ => end,
-    })
+    };
+    Some(DateTime::<Utc>::from(end))
 }
 
 /// The longest document `id` a VTI node accepts, in bytes.
@@ -130,10 +152,10 @@ impl AcceptanceWindow {
     /// on top (both VTI nodes add `requiring_issued_at`).
     pub fn freshness_policy(&self) -> FreshnessPolicy {
         let policy = FreshnessPolicy::default()
-            .with_max_age(self.max_age)
-            .with_skew(self.clock_skew);
+            .with_max_age(std_duration(self.max_age))
+            .with_skew(std_duration(self.clock_skew));
         match self.expiry_horizon {
-            Some(horizon) => policy.with_expiry_horizon(horizon),
+            Some(horizon) => policy.with_expiry_horizon(std_duration(horizon)),
             None => policy,
         }
     }
@@ -234,6 +256,7 @@ impl AcceptanceWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vta_sdk::tt_time::stamp;
 
     /// SEC-4254: the identifier forms the specification names are accepted;
     /// empty, oversized, whitespace and control characters are not.
@@ -337,7 +360,7 @@ mod tests {
         assert_eq!(EXPIRY_HORIZON, TimeDelta::days(30));
         assert_eq!(
             VTI_ACCEPTANCE_WINDOW.freshness_policy().expiry_horizon,
-            Some(EXPIRY_HORIZON)
+            Some(EXPIRY_HORIZON.to_std().unwrap())
         );
     }
 
@@ -355,24 +378,27 @@ mod tests {
                 "https://trusttasks.org/spec/acl/list/0.1".parse().unwrap(),
                 serde_json::json!({}),
             );
-            d.issued_at = Some(issued);
-            d.expires_at = Some(expires);
+            d.issued_at = Some(stamp(issued));
+            d.expires_at = Some(stamp(expires));
             d
         };
         let day = doc(issued + TimeDelta::days(1));
         assert!(
-            day.validate_freshness(issued + TimeDelta::hours(1), &policy)
+            day.validate_freshness(SystemTime::from(issued + TimeDelta::hours(1)), &policy)
                 .is_ok()
         );
         let year = doc(issued + TimeDelta::days(365));
-        assert!(year.validate_freshness(issued, &policy).is_ok());
         assert!(
-            year.validate_freshness(issued + EXPIRY_HORIZON, &policy)
+            year.validate_freshness(SystemTime::from(issued), &policy)
+                .is_ok()
+        );
+        assert!(
+            year.validate_freshness(SystemTime::from(issued + EXPIRY_HORIZON), &policy)
                 .is_ok()
         );
         assert!(
             year.validate_freshness(
-                issued + EXPIRY_HORIZON + DEFAULT_SKEW + TimeDelta::seconds(1),
+                SystemTime::from(issued + EXPIRY_HORIZON + DEFAULT_SKEW + TimeDelta::seconds(1)),
                 &policy
             )
             .is_err()
@@ -390,8 +416,8 @@ mod tests {
                 "https://trusttasks.org/spec/acl/list/0.1".parse().unwrap(),
                 serde_json::json!({}),
             );
-            d.issued_at = Some(issued);
-            d.expires_at = expires;
+            d.issued_at = Some(stamp(issued));
+            d.expires_at = expires.map(stamp);
             d
         };
         let skew = DEFAULT_SKEW;
@@ -445,8 +471,8 @@ mod tests {
     fn vti_trn_045_the_producer_predicates_agree_with_the_consumer_policy() {
         let w = VTI_ACCEPTANCE_WINDOW;
         let policy = w.freshness_policy();
-        assert_eq!(policy.max_age, Some(w.max_age));
-        assert_eq!(policy.skew, w.clock_skew);
+        assert_eq!(policy.max_age, Some(w.max_age.to_std().unwrap()));
+        assert_eq!(policy.skew, w.clock_skew.to_std().unwrap());
 
         let now = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
         let past_edge = now - w.max_age - w.clock_skew;
@@ -457,12 +483,20 @@ mod tests {
                 "https://trusttasks.org/spec/acl/list/0.1".parse().unwrap(),
                 serde_json::json!({}),
             );
-            d.issued_at = Some(issued);
+            d.issued_at = Some(stamp(issued));
             d
         };
-        assert!(doc(at_edge).validate_freshness(now, &policy).is_ok());
+        assert!(
+            doc(at_edge)
+                .validate_freshness(SystemTime::from(now), &policy)
+                .is_ok()
+        );
         assert!(!w.refuses(at_edge, now));
-        assert!(doc(past_edge).validate_freshness(now, &policy).is_err());
+        assert!(
+            doc(past_edge)
+                .validate_freshness(SystemTime::from(now), &policy)
+                .is_err()
+        );
         assert!(w.refuses(past_edge, now));
         assert!(w.past_max_age(now - w.max_age, now));
         assert!(!w.past_max_age(now - w.max_age + TimeDelta::seconds(1), now));

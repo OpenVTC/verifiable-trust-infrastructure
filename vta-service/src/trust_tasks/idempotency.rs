@@ -203,7 +203,7 @@ pub(crate) async fn claim(
             return Claim::Answer(Box::new(reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(retry_after),
+                    retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
                 },
             )));
         }
@@ -222,7 +222,7 @@ pub(crate) async fn claim(
             Claim::Answer(Box::new(reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(retry_after),
+                    retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
                 },
             )))
         }
@@ -472,8 +472,8 @@ mod tests {
                 Some(key),
             );
             d.id = id.into();
-            d.issued_at = Some(now);
-            d.expires_at = Some(now + TimeDelta::days(days));
+            d.issued_at = Some(vta_sdk::tt_time::stamp(now));
+            d.expires_at = Some(vta_sdk::tt_time::stamp(now + TimeDelta::days(days)));
             d
         };
         let record = || async {

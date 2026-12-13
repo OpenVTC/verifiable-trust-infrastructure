@@ -176,7 +176,7 @@ pub fn parse_auth_challenge_response(json: String) -> Result<AuthChallenge, FfiE
     Ok(AuthChallenge {
         challenge: doc.payload.challenge.to_string(),
         session_id: doc.payload.session_id.to_string(),
-        expires_at: doc.payload.expires_at.to_rfc3339(),
+        expires_at: vta_sdk::tt_time::to_chrono(&doc.payload.expires_at).to_rfc3339(),
     })
 }
 
@@ -343,8 +343,8 @@ pub fn parse_whoami_response(json: String) -> Result<SessionInfo, FfiError> {
     Ok(SessionInfo {
         session_id: session.id.to_string(),
         subject: session.subject.to_string(),
-        issued_at: session.issued_at.to_rfc3339(),
-        expires_at: session.expires_at.to_rfc3339(),
+        issued_at: vta_sdk::tt_time::to_chrono(&session.issued_at).to_rfc3339(),
+        expires_at: vta_sdk::tt_time::to_chrono(&session.expires_at).to_rfc3339(),
         acr: session.acr,
         amr: session
             .amr
@@ -508,7 +508,12 @@ fn envelope_doc<P: Payload>(env: &AuthEnvelope, payload: P) -> Result<TrustTask<
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     Ok(doc)
 }
 

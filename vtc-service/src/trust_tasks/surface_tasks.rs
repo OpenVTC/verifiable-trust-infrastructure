@@ -549,7 +549,7 @@ async fn handle_logo_show(state: &AppState, doc: TrustTask<Value>) -> TrustTaskO
     let built: Result<logo_show::Response, _> = logo_show::Response::builder()
         .logo(logo)
         .data(data)
-        .updated_at(snapshot.updated_at)
+        .updated_at(snapshot.updated_at.map(vta_sdk::tt_time::stamp))
         .try_into();
     match built {
         Ok(response) => success_response(&doc, response),
@@ -616,7 +616,7 @@ async fn handle_logo_update(
             let built: Result<logo_update::Response, _> = logo_update::Response::builder()
                 .logo(logo)
                 .stored(u.stored)
-                .updated_at(u.updated_at)
+                .updated_at(u.updated_at.map(vta_sdk::tt_time::stamp))
                 .try_into();
             match built {
                 Ok(response) => success_response(&doc, response),

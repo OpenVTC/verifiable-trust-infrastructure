@@ -131,7 +131,7 @@ pub(crate) async fn recognise_challenge(
     let expires_at = now + challenge::DEFAULT_CHALLENGE_TTL;
     RecogniseChallengeResponse::builder()
         .nonce(nonce)
-        .expires_at(expires_at)
+        .expires_at(vta_sdk::tt_time::stamp(expires_at))
         .try_into()
         .map_err(|e| AppError::Internal(format!("build recognise-challenge response: {e}")))
 }

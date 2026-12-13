@@ -1390,7 +1390,7 @@ fn hint_document(
         ($m:ident) => {{
             let mut builder = $m::Payload::builder()
                 .topic(topic.wire().parse::<$m::Topic>().ok()?)
-                .observed_at(at)
+                .observed_at(vta_sdk::tt_time::to_timestamp(at).ok()?)
                 .resume_token($m::ResumeToken::try_from(token).ok()?);
             if let Some(c) = count {
                 builder = builder.count(Some(c));
@@ -1401,7 +1401,7 @@ fn hint_document(
             doc.parent_thread_id = Some(grant.parent_thread.clone());
             doc.issuer = Some(grant.vtc_did.clone());
             doc.recipient = Some(grant.signer.clone());
-            doc.issued_at = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0);
+            doc.issued_at = Some(trust_tasks_rs::issued_at_now());
             serde_json::to_value(&doc).ok()
         }};
     }

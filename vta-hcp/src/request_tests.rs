@@ -569,7 +569,7 @@ async fn hcp_question_52_approval_registers_the_client_and_gives_a_four_hour_gra
     assert_eq!(reg.notice_vid, Vid::new(AGENT));
     assert_eq!(reg.name, shown_client_name(&key("t-approve")));
     assert_eq!(g.grant.client.name.as_str(), reg.name);
-    let expires = g.grant.expires_at.unwrap();
+    let expires = vta_sdk::tt_time::to_chrono(&g.grant.expires_at.unwrap());
     assert_eq!(g.token_expires_at, expires, "decision 21");
     let collected = now + Duration::seconds(25);
     let span = (expires - collected).num_seconds();

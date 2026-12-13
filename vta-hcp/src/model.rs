@@ -175,7 +175,10 @@ impl GrantRecord {
     /// The grant's `expiresAt`, or `None` for a persistent grant.
     #[must_use]
     pub fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.grant.expires_at
+        self.grant
+            .expires_at
+            .as_ref()
+            .map(vta_sdk::tt_time::to_chrono)
     }
 
     /// The grant as the wire carries it: the grant as issued, naming the
@@ -1212,7 +1215,7 @@ impl DirectiveRecord {
     /// When it was set.
     #[must_use]
     pub fn created_at(&self) -> DateTime<Utc> {
-        self.directive.created_at.0
+        vta_sdk::tt_time::to_chrono(&self.directive.created_at.0)
     }
 }
 
@@ -1240,6 +1243,6 @@ impl RuleRecord {
     /// When it was set.
     #[must_use]
     pub fn created_at(&self) -> DateTime<Utc> {
-        self.rule.created_at.0
+        vta_sdk::tt_time::to_chrono(&self.rule.created_at.0)
     }
 }

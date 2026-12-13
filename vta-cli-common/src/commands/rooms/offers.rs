@@ -200,8 +200,8 @@ pub(super) fn renewal_lines(r: &CommunityRenewal, target: &OfferTarget<'_>) -> S
         inert(r.label.as_str()),
         r.visibility,
         actions.join(","),
-        r.valid_until.to_rfc3339(),
-        r.renews_at.to_rfc3339(),
+        vta_sdk::tt_time::to_chrono(&r.valid_until).to_rfc3339(),
+        vta_sdk::tt_time::to_chrono(&r.renews_at).to_rfc3339(),
         renew_command(r.room_id.as_str(), target),
     )
 }
@@ -309,8 +309,8 @@ pub async fn cmd_rooms_offers_renew(
     println!(
         "Renewed {room_id} for {}: valid until {} (it was until {}).",
         target.member,
-        renewal.valid_until.to_rfc3339(),
-        renewal.renews_at.to_rfc3339(),
+        vta_sdk::tt_time::to_chrono(&renewal.valid_until).to_rfc3339(),
+        vta_sdk::tt_time::to_chrono(&renewal.renews_at).to_rfc3339(),
     );
     Ok(())
 }
@@ -328,7 +328,7 @@ pub(super) fn offer_lines(o: &CommunityOffer, target: &OfferTarget<'_>) -> Strin
         o.visibility,
         actions.join(","),
         o.state,
-        o.valid_until.to_rfc3339(),
+        vta_sdk::tt_time::to_chrono(&o.valid_until).to_rfc3339(),
     );
     if let Some(description) = &o.description {
         out.push_str(&format!("  about: {}\n", one_line(description.as_str())));

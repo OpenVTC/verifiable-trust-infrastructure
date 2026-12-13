@@ -145,7 +145,7 @@ pub async fn list_webvh_server_domains(
                 status: d.status.to_string(),
                 label: d.label,
                 created_at: Some(
-                    d.created_at
+                    vta_sdk::tt_time::to_chrono(&d.created_at)
                         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 ),
             })

@@ -82,6 +82,7 @@
 //! * [`specs`] — the generated Trust Task wire types, at the versions VTI pins
 
 pub mod error;
+pub mod tt_time;
 /// The Trust Task wire types, generated at build time from the specification
 /// versions VTI pins (`trust-tasks-build`), at the module paths the deprecated
 /// prebuilt `trust_tasks_rs::specs` gave them: `trust_tasks_rs::specs::vtc::…`

@@ -4088,7 +4088,7 @@ fn ping_document(
     );
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(vta_did.to_string());
-    doc.issued_at = Some(chrono::Utc::now());
+    doc.issued_at = Some(crate::tt_time::stamp(chrono::Utc::now()));
     Ok(doc)
 }
 
@@ -4105,7 +4105,7 @@ mod ping_document_tests {
     fn a_ping_survives_a_consequential_consumers_freshness_policy() {
         let doc = ping_document("did:key:zClient", "did:key:zVta").expect("a ping document");
         doc.validate_freshness(
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
             &trust_tasks_rs::FreshnessPolicy::consequential(),
         )
         .expect(

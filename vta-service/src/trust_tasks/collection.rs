@@ -480,7 +480,8 @@ pub(crate) async fn answer_collected(
         }
         let retry_after = chrono::Duration::from_std(refused.retry_after)
             .ok()
-            .and_then(|d| chrono::Utc::now().checked_add_signed(d));
+            .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+            .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
         let outcome = super::reject_trust_task(body, RejectReason::Unavailable { retry_after });
         return as_persona(me, recipient.as_deref(), outcome).await;
     }

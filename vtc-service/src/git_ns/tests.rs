@@ -6497,7 +6497,10 @@ async fn report_role_map_from(
         TEST_VTC_DID,
     )
     .unwrap();
-    doc.issued_at = doc.issued_at.map(|t| t - ago);
+    doc.issued_at = doc
+        .issued_at
+        .as_ref()
+        .map(|t| vta_sdk::tt_time::stamp(vta_sdk::tt_time::to_chrono(t) - ago));
     let key =
         vta_sdk::trust_task_sign::HolderKey::from_did_key(&bridge.did, &bridge.secret_multibase)
             .unwrap();

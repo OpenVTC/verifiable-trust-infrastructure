@@ -335,7 +335,9 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError, not_found: &str) ->
         ChunkedError::RateLimited { retry_after_secs } => reject_with(
             doc,
             RejectReason::Unavailable {
-                retry_after: Some(Utc::now() + chrono::Duration::seconds(retry_after_secs as i64)),
+                retry_after: Some(vta_sdk::tt_time::stamp(
+                    Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
+                )),
             },
         ),
         ChunkedError::App(e) => app_error_to_reject(doc, &e),

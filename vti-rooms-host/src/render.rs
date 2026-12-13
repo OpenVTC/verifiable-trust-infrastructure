@@ -47,9 +47,9 @@ pub(crate) fn refused<P>(doc: &TrustTask<P>, refusal: Refusal) -> TrustTaskOutco
         Refusal::Unavailable { retry_after_secs } => reject_with(
             doc,
             RejectReason::Unavailable {
-                retry_after: Some(
-                    chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                ),
+                retry_after: std::time::SystemTime::from(chrono::Utc::now())
+                    .checked_add(std::time::Duration::from_secs(retry_after_secs))
+                    .and_then(|at| at.try_into().ok()),
             },
         ),
         Refusal::TaskFailed(reason) => reject_with(

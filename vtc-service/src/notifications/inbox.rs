@@ -419,7 +419,10 @@ pub async fn receive(
     now: DateTime<Utc>,
 ) -> Result<Disposition, AppError> {
     let n = delivery.notification();
-    if n.valid_until.is_some_and(|u| u <= now) {
+    // The notification's `validUntil` as an instant, whatever offset it was
+    // written in; the record keeps it as one.
+    let valid_until = n.valid_until.as_ref().map(vta_sdk::tt_time::to_chrono);
+    if valid_until.is_some_and(|u| u <= now) {
         return Ok(Disposition::Lapsed);
     }
     match super::own_did(state).await {
@@ -435,9 +438,7 @@ pub async fn receive(
         n.status,
         vti_specs::notifications::notify::v0_1::Status::Withdrawn
     );
-    let keep_until = n
-        .valid_until
-        .unwrap_or(now + chrono::Duration::days(RELAY_RECORD_DAYS));
+    let keep_until = valid_until.unwrap_or(now + chrono::Duration::days(RELAY_RECORD_DAYS));
 
     let _guard = WRITE_LOCK.lock().await;
     if let Some(record_id) = ks.get::<String>(dkey.clone()).await?
@@ -453,7 +454,7 @@ pub async fn receive(
         rec.kind = n.kind.to_string();
         rec.relayable = n.relayable;
         rec.withdrawn = withdrawn;
-        rec.valid_until = n.valid_until;
+        rec.valid_until = valid_until;
         rec.received_at = now;
         rec.document = delivery.document().clone();
         // A record is never shortened below what an earlier revision promised the members.
@@ -484,7 +485,7 @@ pub async fn receive(
         kind: n.kind.to_string(),
         relayable: n.relayable,
         withdrawn,
-        valid_until: n.valid_until,
+        valid_until,
         received_at: now,
         document: delivery.document().clone(),
         relay_decisions: Vec::new(),

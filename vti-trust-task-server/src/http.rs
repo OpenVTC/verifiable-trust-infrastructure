@@ -105,7 +105,8 @@ impl RequestLimiter {
         let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
         let secs = secs.max(1);
         let at = chrono::Duration::try_seconds(i64::try_from(secs).unwrap_or(i64::MAX))
-            .and_then(|d| chrono::Utc::now().checked_add_signed(d));
+            .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+            .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
         let mut response = crate::reject::unrouted_error_response(
             RejectReason::Unavailable { retry_after: at }.into(),
         )

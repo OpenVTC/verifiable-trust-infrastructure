@@ -65,7 +65,7 @@ async fn a_proof_signed_as_value_verifies_against_the_typed_document() {
     );
     signed.issuer = Some(did.clone());
     signed.recipient = Some("did:key:zVtc".to_string());
-    signed.issued_at = Some(chrono::Utc::now());
+    signed.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_in_place(&mut signed, &did, &private_key)
         .await
         .expect("the holder signs its own document");
@@ -106,7 +106,7 @@ async fn a_tampered_typed_document_is_refused() {
     );
     signed.issuer = Some(did.clone());
     signed.recipient = Some("did:key:zVtc".to_string());
-    signed.issued_at = Some(chrono::Utc::now());
+    signed.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_in_place(&mut signed, &did, &private_key)
         .await
         .expect("sign");
@@ -151,7 +151,7 @@ async fn a_payload_field_the_type_does_not_know_breaks_typed_verification() {
     );
     signed.issuer = Some(did.clone());
     signed.recipient = Some("did:key:zVtc".to_string());
-    signed.issued_at = Some(chrono::Utc::now());
+    signed.issued_at = Some(trust_tasks_rs::issued_at_now());
     sign_in_place(&mut signed, &did, &private_key)
         .await
         .expect("sign");

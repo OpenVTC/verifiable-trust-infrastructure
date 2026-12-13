@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use vta_sdk::tt_time::to_chrono;
 
 use crate::audit::{PAGE_BYTES, latest, page_size};
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
@@ -77,8 +78,8 @@ fn filters(payload: &disclosures_summary::Payload) -> String {
     json!({
         "client": payload.client.as_ref().map(|c| c.as_str()),
         "category": payload.category.as_ref().map(|c| c.as_str()),
-        "from": payload.from.as_ref().map(|t| t.0.timestamp_micros()),
-        "to": payload.to.as_ref().map(|t| t.0.timestamp_micros()),
+        "from": payload.from.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
+        "to": payload.to.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
     })
     .to_string()
 }
@@ -144,8 +145,8 @@ async fn tallies(
             .client
             .as_ref()
             .is_some_and(|c| c.as_str() != client.as_str())
-            || payload.from.as_ref().is_some_and(|f| at < f.0)
-            || payload.to.as_ref().is_some_and(|t| at > t.0)
+            || payload.from.as_ref().is_some_and(|f| at < to_chrono(&f.0))
+            || payload.to.as_ref().is_some_and(|t| at > to_chrono(&t.0))
         {
             continue;
         }

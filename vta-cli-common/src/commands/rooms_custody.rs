@@ -553,7 +553,7 @@ pub async fn cmd_rooms_keys_key_package(
     println!(
         "{verb} for {room_id}: wrote {}, unused until {}.",
         out.display(),
-        crate::duration::format_local_datetime(resp.expires_at)
+        crate::duration::format_local_datetime(vta_sdk::tt_time::to_chrono(&resp.expires_at))
     );
     println!(
         "  Next: send it to the room's owner for `pnm rooms owner group-add --key-package {}`, \

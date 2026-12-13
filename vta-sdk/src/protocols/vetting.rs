@@ -631,14 +631,18 @@ impl CheckShape for vetters::profile::v0_1::Payload {
             if let Some(url) = &event.url {
                 shape::https_uri("events.url", url)?;
             }
-            let (start, end) = (event.start_date.0, event.end_date.0);
-            if end < start {
+            // Compared as instants (midnight UTC of each date), not as text.
+            let (start, end) = (
+                event.start_date.0.start_of_day_utc(),
+                event.end_date.0.start_of_day_utc(),
+            );
+            let Ok(span) = end.duration_since(start) else {
                 return Err(ShapeError::Field {
                     field: "events.endDate",
                     rule: "must not be before startDate",
                 });
-            }
-            if (end - start).num_days() > MAX_VETTER_EVENT_SPAN_DAYS {
+            };
+            if span.as_secs() / 86_400 > MAX_VETTER_EVENT_SPAN_DAYS.unsigned_abs() {
                 return Err(ShapeError::Field {
                     field: "events.endDate",
                     rule: "must be at most 31 days after startDate",
@@ -655,7 +659,7 @@ impl CheckShape for vetters::list::v0_1::Payload {
         // Conformance 1: a request whose `eventFrom` is after its `eventTo` is
         // refused with `malformedRequest`.
         if let (Some(from), Some(to)) = (&self.event_from, &self.event_to)
-            && to.0 < from.0
+            && to.0.start_of_day_utc() < from.0.start_of_day_utc()
         {
             return Err(ShapeError::Field {
                 field: "eventTo",
@@ -1441,7 +1445,7 @@ mod tests {
         );
         let r: vetters::resend::v0_2::Response = vetters::resend::v0_2::Response::builder()
             .credential_id("urn:uuid:5b0e1c2a-7d4f-4a51-9c6e-2f1b8d3a9e70")
-            .valid_until(Utc::now())
+            .valid_until(affinidi_time::Rfc3339Timestamp::now_secs().unwrap())
             .try_into()
             .unwrap();
         r.check_shape().unwrap();

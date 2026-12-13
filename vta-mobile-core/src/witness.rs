@@ -175,7 +175,12 @@ fn signed<P: Payload + Serialize + DeserializeOwned + ValidatedPayload>(
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());
-    doc.issued_at = Some(issued_at);
+    doc.issued_at =
+        Some(
+            vta_sdk::tt_time::to_timestamp(issued_at).map_err(|e| FfiError::InvalidInput {
+                reason: format!("issued_at cannot be written as RFC 3339: {e}"),
+            })?,
+        );
     attach_did_signed_proof(&mut doc, signer, &env.issued_at)?;
     serde_json::to_string(&doc).map_err(invalid)
 }

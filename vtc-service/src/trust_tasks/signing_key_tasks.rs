@@ -246,7 +246,7 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
             key: p.signing_key_did.to_string(),
             identity: p.identity_did.to_string(),
             label: p.device_label.as_ref().map(|l| l.to_string()),
-            expires_at: p.expires_at,
+            expires_at: p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
             replaces: p.replaces.as_ref().map(|k| k.to_string()),
             lists_active_keys: true,
         });
@@ -256,7 +256,7 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
         key: p.signing_key_did.to_string(),
         identity: p.identity_did.to_string(),
         label: p.device_label.as_ref().map(|l| l.to_string()),
-        expires_at: p.expires_at,
+        expires_at: p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
         replaces: p.replaces.as_ref().map(|k| k.to_string()),
         lists_active_keys: true,
     })
@@ -309,7 +309,7 @@ async fn handle_enroll(
         return reject_with(
             &doc,
             RejectReason::Unavailable {
-                retry_after: Some(retry_after),
+                retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
             },
         );
     }
@@ -578,7 +578,7 @@ async fn verify_authorization(
     // Its own acceptance window and recipient binding, as the spine applies
     // them to any document (SPEC §7.2 items 4, 5 and 13).
     if inner
-        .validate_freshness(now, &super::freshness_policy())
+        .validate_freshness(std::time::SystemTime::from(now), &super::freshness_policy())
         .is_err()
     {
         return Err(invalid("it is outside its acceptance window"));
@@ -586,7 +586,10 @@ async fn verify_authorization(
     let Some(vtc_did) = state.config.read().await.vtc_did.clone() else {
         return Err(invalid("this community has no DID to bind it to"));
     };
-    if inner.validate_basic(now, &vtc_did).is_err() {
+    if inner
+        .validate_basic(std::time::SystemTime::from(now), &vtc_did)
+        .is_err()
+    {
         return Err(invalid(
             "it is not addressed to this community, or has expired",
         ));

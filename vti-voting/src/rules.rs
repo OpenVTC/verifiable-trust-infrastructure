@@ -248,7 +248,13 @@ pub fn check_manifest_serving(
     } else {
         check_trustees(m)?;
     }
-    if !(m.registration_opens_at <= m.voting_opens_at && m.voting_opens_at < m.voting_closes_at) {
+    // As instants: the manifest's text may spell any of them with an offset.
+    let (registration_opens, voting_opens, voting_closes) = (
+        m.registration_opens_at.system_time(),
+        m.voting_opens_at.system_time(),
+        m.voting_closes_at.system_time(),
+    );
+    if !(registration_opens <= voting_opens && voting_opens < voting_closes) {
         return Err(bad_manifest(
             "the times must satisfy registrationOpensAt <= votingOpensAt < votingClosesAt",
         ));
@@ -352,7 +358,7 @@ pub fn check_new_manifest(
     let m: Manifest =
         serde_json::from_value(manifest.clone()).map_err(|e| bad_manifest(e.to_string()))?;
     check_manifest(&m, None)?;
-    if m.voting_closes_at <= now {
+    if m.voting_closes_at.system_time() <= std::time::SystemTime::from(now) {
         return Err(bad_manifest("votingClosesAt is already past"));
     }
     Ok(m)
