@@ -55,6 +55,7 @@
 //! [`next_version_time`].
 
 use std::future::Future;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
 
@@ -137,7 +138,16 @@ fn plan_version_time(
 /// comfortably in the past, or this being genesis — returns immediately. The
 /// wait is capped at [`MAX_WAIT_SECONDS`]; past that we stamp the target
 /// anyway and warn rather than park the caller (see the module docs).
-pub async fn next_version_time(previous: Option<DateTime<FixedOffset>>) -> DateTime<FixedOffset> {
+///
+/// Takes and returns the instant as `didwebvh-rs` 0.10 does (`SystemTime`:
+/// `LogEntry::get_version_time`, the builders' `version_time`); the policy
+/// itself works in `chrono`, converted here as the same instant.
+pub async fn next_version_time(previous: Option<SystemTime>) -> SystemTime {
+    let previous = previous.map(|t| DateTime::<Utc>::from(t).fixed_offset());
+    SystemTime::from(next_version_time_at(previous).await)
+}
+
+async fn next_version_time_at(previous: Option<DateTime<FixedOffset>>) -> DateTime<FixedOffset> {
     let now = Utc::now().fixed_offset();
     let (target, wait) = plan_version_time(previous, now);
     if wait > Duration::zero()
@@ -239,6 +249,12 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    /// [`next_version_time`] in this module's `chrono` terms, through the
+    /// `SystemTime` it takes and returns.
+    async fn stamp_after(previous: Option<DateTime<FixedOffset>>) -> DateTime<FixedOffset> {
+        DateTime::<Utc>::from(next_version_time(previous.map(Into::into)).await).fixed_offset()
+    }
+
     fn now() -> DateTime<FixedOffset> {
         Utc::now().fixed_offset()
     }
@@ -309,10 +325,10 @@ mod tests {
     /// wait it computed has elapsed.
     #[tokio::test(start_paused = true)]
     async fn waits_for_rapid_back_to_back_calls() {
-        let genesis = next_version_time(None).await;
+        let genesis = stamp_after(None).await;
 
         let started = tokio::time::Instant::now();
-        let update = next_version_time(Some(genesis)).await;
+        let update = stamp_after(Some(genesis)).await;
         let elapsed = started.elapsed();
 
         assert!(update > genesis, "update must be strictly after genesis");
@@ -339,8 +355,8 @@ mod tests {
     /// entry is no longer future-dated when the helper returns.
     #[tokio::test]
     async fn rapid_update_is_not_future_dated_when_returned() {
-        let genesis = next_version_time(None).await;
-        let update = next_version_time(Some(genesis)).await;
+        let genesis = stamp_after(None).await;
+        let update = stamp_after(Some(genesis)).await;
 
         assert!(update > genesis, "update must be strictly after genesis");
         assert!(
@@ -486,7 +502,7 @@ mod tests {
         let previous = Utc::now().fixed_offset() + Duration::hours(1);
 
         let started = std::time::Instant::now();
-        let next = next_version_time(Some(previous)).await;
+        let next = stamp_after(Some(previous)).await;
         let elapsed = started.elapsed();
 
         assert!(next > previous, "strict increase holds regardless");
@@ -505,7 +521,7 @@ mod tests {
     async fn clamps_against_a_legacy_previous_entry() {
         let legacy_genesis = Utc::now().fixed_offset() - Duration::seconds(30);
 
-        let next = next_version_time(Some(legacy_genesis)).await;
+        let next = stamp_after(Some(legacy_genesis)).await;
 
         assert!(next > legacy_genesis);
         assert_ne!(next.timestamp(), legacy_genesis.timestamp());
@@ -518,7 +534,7 @@ mod tests {
         let mut prev = Utc::now().fixed_offset() - Duration::seconds(5);
 
         for index in 1..=5 {
-            let next = next_version_time(Some(prev)).await;
+            let next = stamp_after(Some(prev)).await;
             assert!(
                 next > prev,
                 "entry {index} must be strictly after its predecessor"
@@ -537,12 +553,9 @@ mod tests {
     /// does append is stamping a valid entry.
     #[tokio::test(start_paused = true)]
     async fn concurrent_calls_against_the_same_previous_agree() {
-        let genesis = next_version_time(None).await;
+        let genesis = stamp_after(None).await;
 
-        let (a, b) = tokio::join!(
-            next_version_time(Some(genesis)),
-            next_version_time(Some(genesis)),
-        );
+        let (a, b) = tokio::join!(stamp_after(Some(genesis)), stamp_after(Some(genesis)),);
 
         assert_eq!(a.timestamp(), b.timestamp());
         assert!(a > genesis);

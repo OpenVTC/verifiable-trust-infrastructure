@@ -294,7 +294,7 @@ impl BootstrapRequest {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now);
+            .with_created(now.into());
 
         // Sign the document-with-null-proof. Verifiers must reconstruct
         // the same shape to re-derive the canonical bytes.
@@ -1565,7 +1565,7 @@ mod tests {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now);
+            .with_created(now.into());
         let proof = DataIntegrityProof::sign(&doc, &signer, sign_options)
             .await
             .expect("sign camelCase VP");
@@ -1642,7 +1642,7 @@ mod tests {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now);
+            .with_created(now.into());
         let proof = DataIntegrityProof::sign(&doc, &signer, sign_options)
             .await
             .expect("sign PascalCase VP");

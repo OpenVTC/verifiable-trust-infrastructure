@@ -318,7 +318,7 @@ impl TicketSigner for PersonaTicketSigner<'_> {
             &signer,
             affinidi_data_integrity::SignOptions::new()
                 .with_proof_purpose("authentication")
-                .with_created(Utc::now()),
+                .with_created(std::time::SystemTime::now()),
         )
         .await
         .map_err(|e| AppError::Internal(format!("sign the ticket request as {}: {e}", self.did)))?;

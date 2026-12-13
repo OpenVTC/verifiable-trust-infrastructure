@@ -305,7 +305,7 @@ mod tests {
             portable: Some(true),
             ..Default::default()
         };
-        let start = (chrono::Utc::now() - chrono::Duration::seconds(100)).fixed_offset();
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
         let mut state = DIDWebVHState::default();
         state
             .create_log_entry(Some(start), &doc, &params, &key)

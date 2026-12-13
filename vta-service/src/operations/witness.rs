@@ -426,7 +426,7 @@ async fn sign_as(
         &signer,
         affinidi_data_integrity::SignOptions::new()
             .with_proof_purpose(purpose.as_str())
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| {

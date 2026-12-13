@@ -316,7 +316,7 @@ pub async fn set_client_acl_over_tsp(
     channel: &str,
     client_name: &str,
 ) {
-    let doc = match build_account_update_document(client_did, mediator_did) {
+    let doc = match build_account_update_document(atm, client_did, mediator_did).await {
         Ok(doc) => doc,
         Err(e) => {
             debug!(
@@ -355,24 +355,20 @@ pub async fn set_client_acl_over_tsp(
 /// where DIDComm wraps it in a binding envelope whose `body` is the document.
 /// The mediator's TSP arm recognises a request by parsing the payload and
 /// matching its type, so what goes here has to be the document itself.
+///
+/// Signed by the client: mediator 0.62 refuses an unsigned `account/update`
+/// (`e.p.proofRequired`), and the DIDComm arm's SDK signs its copy too.
 #[cfg(feature = "tsp")]
-fn build_account_update_document(
+async fn build_account_update_document(
+    atm: &ATM,
     client_did: &str,
     mediator_did: &str,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     use trust_tasks_rs::TrustTask;
-    // This workspace's own generated `messaging/account/update/0.2`, not the
-    // SDK's: the document is only bytes here, and `TrustTask::for_payload`
-    // needs a payload of the workspace's `trust-tasks-rs`, which the SDK's
-    // generated types need not share. The ACL is the one
-    // `build_own_account_acl` defines, carried across by its JSON.
-    use crate::specs::messaging::account::update::v0_2 as own;
 
-    let acl: own::MediatorAcl =
-        serde_json::from_value(serde_json::to_value(build_own_account_acl())?)?;
-    let payload: own::Payload = own::Payload::builder()
+    let payload: account::update::v0_2::Payload = account::update::v0_2::Payload::builder()
         .did(client_acl_hash(client_did))
-        .acl(Some(acl))
+        .acl(Some(build_own_account_acl()))
         .try_into()
         .map_err(|e| format!("account/update payload: {e:?}"))?;
 
@@ -383,7 +379,42 @@ fn build_account_update_document(
     let mut doc = TrustTask::for_payload(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(mediator_did.to_string());
+    // Mediator 0.62 refuses a document without `issuedAt` (SPEC §7.2: its
+    // consumer policy bounds the duplicate-execution record by it), as
+    // `e.p.expired`. Whole seconds, never in the future.
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+
+    let mut doc: TrustTask<serde_json::Value> = serde_json::from_value(serde_json::to_value(doc)?)?;
+    let key = client_signing_key(atm, client_did).await?;
+    crate::trust_task_sign::sign_in_place_with(&mut doc, &key).await?;
     Ok(serde_json::to_vec(&doc)?)
+}
+
+/// The client's own Ed25519 key, as the ATM holds it: the first of its DID's
+/// `authentication` methods whose secret the ATM's resolver has. The same
+/// choice the SDK makes when it signs a Trust Task for a profile.
+#[cfg(feature = "tsp")]
+async fn client_signing_key(
+    atm: &ATM,
+    client_did: &str,
+) -> Result<crate::trust_task_sign::HolderKey, Box<dyn std::error::Error + Send + Sync>> {
+    use affinidi_did_common::DocumentExt as _;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    use affinidi_tdk::secrets_resolver::secrets::KeyType;
+
+    let tdk = atm.get_tdk();
+    let resolved = tdk.did_resolver().resolve(client_did).await?;
+    for kid in resolved.doc.find_authentication(None) {
+        if let Some(secret) = tdk.secrets_resolver().get_secret(kid).await
+            && secret.get_key_type() == KeyType::Ed25519
+        {
+            return Ok(crate::trust_task_sign::HolderKey::new(
+                kid,
+                secret.get_private_keymultibase()?,
+            )?);
+        }
+    }
+    Err(format!("no Ed25519 authentication key held for {client_did}").into())
 }
 
 /// SHA-256 hex of a DID — the mediator's per-account ACL key

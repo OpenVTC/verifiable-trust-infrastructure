@@ -135,7 +135,7 @@ async fn doc(
         &from.secret,
         SignOptions::new()
             .with_proof_purpose(purpose)
-            .with_created(chrono::Utc::now() - chrono::Duration::seconds(5)),
+            .with_created(std::time::SystemTime::now() - std::time::Duration::from_secs(5)),
     )
     .await
     .expect("sign");

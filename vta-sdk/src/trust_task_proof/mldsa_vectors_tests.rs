@@ -199,7 +199,7 @@ async fn the_mldsa87_jcs_2024_vector_agrees_across_implementations() {
         &tdk,
         SignOptions::new()
             .with_cryptosuite(CryptoSuite::MlDsa87Jcs2024)
-            .with_created(created.parse().unwrap())
+            .with_created(affinidi_time::parse_rfc3339(created).unwrap())
             .with_proof_purpose(vector["proof_purpose"].as_str().unwrap()),
     )
     .await
@@ -323,10 +323,9 @@ fn vta_signing_reproduces_and_verifies_the_w3c_mldsa65_jcs_2024_vector() {
 /// configuration (FIPS 204 deterministic signing), and VTI's verifier accepts
 /// the proof `vta-signing` makes, `proofValue` base64url.
 ///
-/// `affinidi-data-integrity` 0.10.1 writes an `mldsa44-*` `proofValue`
-/// base58btc (fixed in 0.10.2, affinidi-tdk-rs #1231), so the signatures are
-/// compared decoded; its `mldsa65-*` already writes base64url, so that proof is
-/// compared whole.
+/// `affinidi-data-integrity` 0.11 writes every ML-DSA-44 and -65 `proofValue`
+/// base64url, as `vta-signing` does, so the two proofs are compared whole
+/// (0.10 wrote `mldsa44-*` base58btc, and this test compared it decoded).
 #[tokio::test]
 async fn the_w3c_ml_dsa_suites_agree_across_implementations() {
     use vta_signing::Signer as _;
@@ -380,7 +379,7 @@ async fn the_w3c_ml_dsa_suites_agree_across_implementations() {
             &tdk,
             SignOptions::new()
                 .with_cryptosuite(tdk_suite)
-                .with_created("2026-12-11T00:00:00Z".parse().unwrap())
+                .with_created(affinidi_time::parse_rfc3339("2026-12-11T00:00:00Z").unwrap())
                 .with_proof_purpose("assertionMethod"),
         )
         .await
@@ -397,14 +396,11 @@ async fn the_w3c_ml_dsa_suites_agree_across_implementations() {
         let rebuilt = vta_signing::di::finish_proof(tdk_config, &vti.sign(&hash_data).unwrap());
         let rebuilt_value = rebuilt["proofValue"].as_str().unwrap();
         assert!(rebuilt_value.starts_with('u'), "{suite:?}");
+        assert!(tdk_value.starts_with('u'), "{suite:?}");
         assert_eq!(
-            multibase::decode(tdk_value).unwrap().1,
-            multibase::decode(rebuilt_value).unwrap().1,
+            tdk_proof, rebuilt,
             "{suite:?}: the same signature over the same hash data"
         );
-        if tdk_value.starts_with('u') {
-            assert_eq!(tdk_proof, rebuilt, "{suite:?}");
-        }
 
         let resolver = OneKey {
             vm: kid.clone(),

@@ -359,7 +359,7 @@ async-trait = { workspace = true }
 # the release built against that resolver, so a floor below it can resolve a
 # second, pre-host-policy resolver-cache copy into the graph through
 # `TDKSharedState`.
-affinidi-tdk-common = "0.9"
+affinidi-tdk-common = "0.10"
 affinidi-did-resolver-cache-sdk = { workspace = true }
 # A `did:peer` persona's document, derived from the identifier with no I/O
 # (`operations::persona`) — the shape of a pairwise relationship DID.

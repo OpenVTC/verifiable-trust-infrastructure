@@ -313,7 +313,7 @@ async fn proof_over(
         &signer,
         SignOptions::new()
             .with_proof_purpose(purpose)
-            .with_created(Utc::now()),
+            .with_created(std::time::SystemTime::now()),
     )
     .await
     .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;

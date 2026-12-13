@@ -914,7 +914,7 @@ async fn sign_pascalcase_bootstrap_request() -> Value {
         &signer,
         SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now),
+            .with_created(now.into()),
     )
     .await
     .expect("sign PascalCase VP");

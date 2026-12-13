@@ -197,7 +197,10 @@ uniffi = "0.33"
 # 0.53 is the coordinated breaking release that removed deprecated and dead
 # API (affinidi-tdk-rs #1204), with `affinidi-messaging-sdk` 0.54, crypto 0.5,
 # did-common 0.6, secrets-resolver 0.7 and data-integrity 0.10.
-affinidi-tdk = "0.53"
+# 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
+# `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
+# did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
+affinidi-tdk = "0.55"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
@@ -215,7 +218,8 @@ affinidi-vc = "0.3.4"
 # 0.8 carries `affinidi-bbs` 0.4 in its public API, so the two move together
 # (the `=0.7.13` pin that held 0.7.14's patch-level bbs bump off is gone).
 # 0.8.7: its public `KeyType` is affinidi-crypto 0.3's.
-affinidi-data-integrity = { version = "0.10.1", features = ["ml-dsa"] }
+# 0.11: the TDK 0.55 generation; an ML-DSA-44 `proofValue` is base64url.
+affinidi-data-integrity = { version = "0.11", features = ["ml-dsa"] }
 affinidi-status-list = "0.3"
 
 # Credential formats for the credential-centric VTI architecture
@@ -365,7 +369,9 @@ affinidi-messaging-core = "0.1.12"
 # 0.51 is on `trust-tasks-rs` 0.41, the workspace's copy (affinidi-tdk-rs #1189).
 # 0.53 is on `trust-tasks-rs` 0.44 (affinidi-tdk-rs #1197).
 # 0.54 is the TDK 0.53 generation (affinidi-tdk-rs #1204).
-affinidi-messaging-sdk = { version = "0.54.5", default-features = false }
+# 0.55.1 is the TDK 0.55 generation: trust-tasks-rs 0.46 (chrono-free) and
+# trust-tasks-proof 0.48.
+affinidi-messaging-sdk = { version = "0.55.1", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -466,7 +472,8 @@ pgp = { version = "0.21", default-features = false }
 # it moves with `affinidi-did-resolver-cache-sdk` 0.8.41, which resolves on it.
 # 0.8.1: `convert_scid_id_to_webvh_id` and `did_web::to_scid_did_document`, the
 # did:scid form of a log (VTI-KEY-160, VTI-KEY-161).
-didwebvh-rs = "0.8.5"
+# 0.10.1: on affinidi-data-integrity 0.11 only, with the TDK 0.55 generation.
+didwebvh-rs = "0.10.1"
 
 # URL parsing
 url = "2"
@@ -897,7 +904,7 @@ trust-tasks-didcomm = { version = "0.48", default-features = false }
 # keys in that shape; it signs through `operations::keys::sign_payload`, where
 # the context gates live. Using the crate's sealing API needs a signer seam
 # upstream, of the shape `affinidi_data_integrity::Signer` already provides.
-trust-tasks-tsp = { version = "0.47", default-features = false }
+trust-tasks-tsp = { version = "0.48", default-features = false }
 
 # Axum extras (typed headers for Bearer auth)
 axum-extra = { version = "0.12", features = ["typed-header"] }
@@ -1030,7 +1037,8 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # designation, a revocation, a delegation) stops counting as the identifier's.
 # 0.8.52 resolves with did-webs 0.13; did-webs 0.13.3 resolves a deactivated
 # identifier without keys and bounds verification work per stream.
-affinidi-did-resolver-cache-sdk = { version = "0.10.2", features = ["network", "did-webs"] }
+# 0.11: the TDK 0.55 generation (data-integrity 0.11).
+affinidi-did-resolver-cache-sdk = { version = "0.11", features = ["network", "did-webs"] }
 # The local-only resolvers, for methods that carry their keys in the identifier. Not a
 # second resolver: the cache SDK already depends on this and uses the same types, but does
 # not re-export them, and a verifier promising "no I/O" needs to reach them directly.
