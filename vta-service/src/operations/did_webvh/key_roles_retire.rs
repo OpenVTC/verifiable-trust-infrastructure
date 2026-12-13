@@ -16,11 +16,13 @@
 //! - **completes** it, retiring the predecessor — never before the successor
 //!   has switched in, which is never before the publishing change's cache
 //!   horizon (`vta/dids/keys/retire:notYetActive`, CONVENTIONS §10.2);
-//! - **aborts** it, retiring the successor. Before the switch the predecessor
-//!   stays the key in use; after it, the predecessor stays `retiring` (from
-//!   the successor's first use it never signs again, VTI-KEY-122), so such a
-//!   retirement is refused `vta/dids:wouldEmptyRole` unless another key of the
-//!   role is in use;
+//! - **aborts** it, retiring the successor. Before the switch — at least
+//!   [`ABORT_BEFORE_SWITCH_SECS`] before it, or refused — the successor goes
+//!   out of force while still `staged`, so the predecessor stays the key in
+//!   use however late the entry is published or resumed; after it, the
+//!   predecessor stays `retiring` (from the successor's first use it never
+//!   signs again, VTI-KEY-122), so such a retirement is refused
+//!   `vta/dids:wouldEmptyRole` unless another key of the role is in use;
 //! - or neither, for a key `keys/add` added.
 //!
 //! The role always keeps a key in use (`vta/dids:wouldEmptyRole`), counted at
@@ -33,13 +35,17 @@
 //! out), and is out of force from before the entry is published
 //! (`retire_pending:`). The rotation's schedule rows are ended in the same
 //! batch (`role_keys::end_schedules`). A retired key is used for nothing, at
-//! any door, and never comes back (VTI-KEY-125). A retired `attestation` or
-//! `messaging` key is **destroyed** (CONVENTIONS §10.3): at level 2 the key is
-//! derived, so its record — kept, so its past signatures stay attributable —
-//! is what holds it out of every door and its path out of every new record
-//! (`key_custody::refuse_retired_path`); `custody.destroyed: true`, audited
-//! `did.keys.destroy`. Copies in backups taken before persist until those
-//! backups expire (key-roles.md, *Retire*).
+//! any door, and never comes back (VTI-KEY-125).
+//!
+//! **Not destroyed.** The task asks a retired `attestation` or `messaging` key
+//! to be destroyed (*Conformance* item 4, CONVENTIONS §5.5 item 4,
+//! VTI-KEY-125). A level-2 key is derived, and the seed re-derives it, so it
+//! is not: its record — kept, so its past signatures stay attributable — is
+//! what holds it out of every door and its path out of every new record
+//! (`key_custody::refuse_retired_path`). The response never states
+//! `custody.destroyed`, no `did.keys.destroy` row is written, and the
+//! `did.keys.retire` row says `destroyed=false`. The divergence is in the
+//! specification's Appendix F (VTI-KEY-120 – VTI-KEY-127).
 //!
 //! **Refused, with a declared code where the task declares one:** `update` and
 //! `authenticator` keys (`notApplicableToRole`), a key not published in a
@@ -93,9 +99,6 @@ use crate::webvh_store;
 /// The audit action of a retirement (CONVENTIONS §12).
 pub const DID_KEYS_RETIRE_ACTION: &str = "did.keys.retire";
 
-/// The audit action of a retired key's destruction (CONVENTIONS §12).
-pub const DID_KEYS_DESTROY_ACTION: &str = "did.keys.destroy";
-
 const CHANNEL: &str = "trust-task";
 
 const NOT_FOUND: &str = "vta/dids:notFound";
@@ -128,6 +131,9 @@ pub enum KeyRoleRetireError {
     /// `permissionDenied`: the caller reaches the context but not the cell,
     /// or the plan's step-up was declined.
     Denied(String),
+    /// The VTA's own identity, which this build does not change
+    /// ([`OWN_IDENTITY_REFUSAL`]): the framework's `taskFailed` (`conflict`).
+    OwnIdentity,
     /// Anything else, mapped as every operation's errors are.
     App(AppError),
 }
@@ -219,22 +225,34 @@ pub async fn retire_key_role_key(
         .get("verificationMethod")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let mut role = raw
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let outcome = retire(deps, stores, auth, type_uri, did, raw, &mut role).await;
+    let mut seen = Seen {
+        role: raw
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        context_id: None,
+    };
+    let outcome = retire(deps, stores, auth, type_uri, did, raw, &mut seen).await;
+    let role = &seen.role;
     let (result, detail) = match &outcome {
         Ok(KeyRoleRetire::Applied(r)) => (
             "success",
             format!(
                 "role={role} verificationMethod={vm} previewId={} newVersionId={} rotationId={} \
-                 state={}",
+                 state={}{}",
                 raw.get("previewId").and_then(Value::as_str).unwrap_or(""),
                 r["newVersionId"].as_str().unwrap_or(""),
                 r["rotation"]["rotationId"].as_str().unwrap_or("-"),
                 r["rotation"]["state"].as_str().unwrap_or("-"),
+                // CONVENTIONS §5.5 item 4 asks a retired attestation or
+                // messaging key to be destroyed; a level-2 key is derived and
+                // is not (see `retired_view`), and the row says so.
+                if matches!(role.as_str(), "attestation" | "messaging") {
+                    " destroyed=false reason=derivedFromSeed"
+                } else {
+                    ""
+                },
             ),
         ),
         Ok(KeyRoleRetire::Previewed { held: true, .. } | KeyRoleRetire::AwaitingStepUp(_)) => (
@@ -255,7 +273,7 @@ pub async fn retire_key_role_key(
             "denied",
             format!("role={role} verificationMethod={vm} code=malformedRequest"),
         ),
-        Err(KeyRoleRetireError::App(AppError::Conflict(m))) if m == OWN_IDENTITY_REFUSAL => {
+        Err(KeyRoleRetireError::OwnIdentity) => {
             tracing::warn!(
                 security_alert = true,
                 actor = %auth.did,
@@ -290,7 +308,7 @@ pub async fn retire_key_role_key(
         Some(did),
         result,
         Some(CHANNEL),
-        None,
+        seen.context_id.as_deref(),
         Some(&detail),
     )
     .await;
@@ -346,14 +364,22 @@ struct Target {
     remaining: usize,
 }
 
-/// Find the key the request names, and decide what retiring it does now: the
-/// rotation rules and the role's keys in use (`notYetActive`,
-/// `wouldEmptyRole`), read afresh, so the apply checks them again.
-async fn target(
-    deps: &AppendDeps<'_>,
+/// How long before a rotation's switch an abort must be applied: the
+/// successor must go out of force while it is still `staged`, so that the
+/// predecessor is given back however late the entry is then published
+/// (`role_keys::end_schedules`). Closer to the switch than this, the request
+/// is refused; once the switch has passed it is an abort after it, which needs
+/// another key of the role in use (`wouldEmptyRole`).
+pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
+
+/// Find the key the request names: published in a role of the identity, a
+/// role the task retires, and the stated one if a role is stated. Nothing
+/// about its rotation is read here: that is [`judge`]'s, after the caller's
+/// authority over the key's role has been checked.
+fn find_key(
     request: &Request<'_>,
     head: &IdentityHead,
-) -> Result<Target, KeyRoleRetireError> {
+) -> Result<PublishedRoleKey, KeyRoleRetireError> {
     let Some(key) = published_key(&head.document, request.verification_method)? else {
         return Err(refused(
             vta_key_roles::rotate::KEY_NOT_FOUND,
@@ -375,9 +401,37 @@ async fn target(
             ),
         ));
     }
+    Ok(key)
+}
+
+/// Decide what retiring `key` does now: the rotation rules and the role's
+/// keys in use (`notYetActive`, `wouldEmptyRole`), read afresh, so the apply
+/// checks them again before anything is signed.
+async fn judge(
+    deps: &AppendDeps<'_>,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    key: PublishedRoleKey,
+) -> Result<Target, KeyRoleRetireError> {
     let now = Utc::now().timestamp();
     let schedule = schedule(deps.keys_ks, &key.verification_method).await?;
     let retirement = decide(schedule.as_ref(), request.rotation_id, now)?;
+    if let (
+        Retirement::Aborts {
+            before_switch: true,
+        },
+        Some(s),
+    ) = (retirement, &schedule)
+        && s.switch_at.saturating_sub(now) < ABORT_BEFORE_SWITCH_SECS
+    {
+        return Err(conflict(format!(
+            "the rotation {} switches to {} at {}, too soon to abort it before the switch; send \
+             the request again after it, when the role must keep another key in use",
+            s.rotation_id,
+            key.verification_method,
+            rfc3339(s.switch_at)
+        )));
+    }
     let mut remaining = 0;
     for other in role_keys(&head.document, key.role)
         .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
@@ -401,7 +455,7 @@ async fn target(
 
 /// What a plan holding a signed entry retires, read from its own previewed
 /// change: the entry is signed and may be published, so it is finished, never
-/// re-judged (R2.1).
+/// re-judged (R2.1). What it does to a rotation is the key's side in it.
 async fn target_of_plan(deps: &AppendDeps<'_>, plan: &Plan) -> Result<Target, KeyRoleRetireError> {
     let change = plan.preview["changes"]
         .as_array()
@@ -424,14 +478,48 @@ async fn target_of_plan(deps: &AppendDeps<'_>, plan: &Plan) -> Result<Target, Ke
         public_key_multibase: field("publicKeyMultibase")?,
     };
     let schedule = schedule(deps.keys_ks, &key.verification_method).await?;
-    let retirement =
-        decide(schedule.as_ref(), None, Utc::now().timestamp()).unwrap_or(Retirement::Plain);
+    let retirement = match schedule.as_ref().map(|s| s.side) {
+        Some(ScheduleSide::Predecessor) => Retirement::Completes,
+        Some(ScheduleSide::Successor) => Retirement::Aborts {
+            before_switch: false,
+        },
+        _ => Retirement::Plain,
+    };
     Ok(Target {
         key,
         schedule,
         retirement,
         remaining: 0,
     })
+}
+
+/// What the audit row of a request names, learnt as it is read.
+#[derive(Default)]
+struct Seen {
+    role: String,
+    context_id: Option<String>,
+}
+
+/// Whether `auth` may retire a key of `role` of an identity in `context_id`
+/// (CONVENTIONS §7): `operational` and `messaging` are a context `admin`'s or
+/// a super-admin's, `attestation` a super-admin's only. Read through the act
+/// scope, never the context list.
+fn may_retire(auth: &AuthClaims, role: IdentityKeyRole, context_id: &str) -> bool {
+    match role {
+        IdentityKeyRole::Attestation => auth.is_super_admin(),
+        _ => auth.role == Role::Admin && auth.has_context_access(context_id),
+    }
+}
+
+fn denied(role: IdentityKeyRole, did: &str, context_id: &str) -> KeyRoleRetireError {
+    KeyRoleRetireError::Denied(format!(
+        "retiring an `{role}` key of {did} needs {}",
+        if role == IdentityKeyRole::Attestation {
+            "the super-admin role".to_string()
+        } else {
+            format!("the admin role in context `{context_id}`")
+        }
+    ))
 }
 
 async fn retire(
@@ -441,7 +529,7 @@ async fn retire(
     type_uri: &str,
     did: &str,
     raw: &Value,
-    role_seen: &mut String,
+    seen: &mut Seen,
 ) -> Result<KeyRoleRetire, KeyRoleRetireError> {
     // §7: held and reachable, or `notFound` — the two answered alike.
     let Some(summary) = dids::get(stores, auth, did).await? else {
@@ -450,9 +538,23 @@ async fn retire(
     let Some(context_id) = summary.context_id.clone() else {
         return Err(not_found(did));
     };
+    seen.context_id = Some(context_id.clone());
     let request = read_request(raw, type_uri, did)?;
-    if let Some(role) = request.role {
-        retirable(role)?;
+    // The caller's authority comes before anything about the key — where it
+    // is, its rotation, its role's other keys — is read (#3271 review): over
+    // the stated role, or, with none stated, over the least a retirement
+    // needs (a context `admin`); the key's own role is checked once found.
+    match request.role {
+        Some(role) => {
+            retirable(role)?;
+            if !may_retire(auth, role, &context_id) {
+                return Err(denied(role, did, &context_id));
+            }
+        }
+        None if !may_retire(auth, IdentityKeyRole::Operational, &context_id) => {
+            return Err(denied(IdentityKeyRole::Operational, did, &context_id));
+        }
+        None => {}
     }
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
@@ -494,31 +596,21 @@ async fn retire(
         }
         None => None,
     };
-    let target = match &resuming {
-        Some(plan) => target_of_plan(deps, plan).await?,
-        None => target(deps, &request, &head).await?,
+    let resumed = match &resuming {
+        Some(plan) => Some(target_of_plan(deps, plan).await?),
+        None => None,
     };
-    let role = target.key.role;
-    *role_seen = role.to_string();
-    // §7: `operational` and `messaging` are a context `admin`'s or a
-    // super-admin's; `attestation` a super-admin's only. Read through the act
-    // scope, never the context list.
-    let may = match role {
-        IdentityKeyRole::Attestation => auth.is_super_admin(),
-        _ => auth.role == Role::Admin && auth.has_context_access(&context_id),
+    let key = match &resumed {
+        Some(t) => t.key.clone(),
+        None => find_key(&request, &head)?,
     };
-    if !may {
-        return Err(KeyRoleRetireError::Denied(format!(
-            "retiring an `{role}` key of {did} needs {}",
-            if role == IdentityKeyRole::Attestation {
-                "the super-admin role".to_string()
-            } else {
-                format!("the admin role in context `{context_id}`")
-            }
-        )));
+    let role = key.role;
+    seen.role = role.to_string();
+    if !may_retire(auth, role, &context_id) {
+        return Err(denied(role, did, &context_id));
     }
     if is_own_identity(deps, did, &log_did).await? {
-        return Err(conflict(OWN_IDENTITY_REFUSAL));
+        return Err(KeyRoleRetireError::OwnIdentity);
     }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not
@@ -531,19 +623,18 @@ async fn retire(
     }
     #[allow(deprecated)] // 1.1 is still served
     let before_shared_0_3 = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1;
-    if before_shared_0_3 && target.key.key_type == KeyType::Mldsa87 {
+    if before_shared_0_3 && key.key_type == KeyType::Mldsa87 {
         // 1.1 speaks `vta/dids/_shared/0.2`, whose `KeyType` cannot name it.
         return Err(conflict(format!(
             "{} is an mldsa87 key, which vta/dids/keys/retire/1.1 cannot name; send \
              vta/dids/keys/retire/1.2",
-            target.key.verification_method
+            key.verification_method
         )));
     }
-
-    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
-        return apply(deps, auth, &request, &head, preview_id, level, target).await;
-    }
-    if let Some(expected) = request.expected_version_id
+    // The precondition holds for every request but a resume, whose entry may
+    // already have moved the head (R2.1).
+    if resuming.is_none()
+        && let Some(expected) = request.expected_version_id
         && expected != head.version_id
     {
         return Err(refused(
@@ -553,6 +644,14 @@ async fn retire(
                 head.version_id
             ),
         ));
+    }
+    let target = match resumed {
+        Some(t) => t,
+        None => judge(deps, &request, &head, key).await?,
+    };
+
+    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
+        return apply(deps, auth, &request, &head, preview_id, level, target).await;
     }
     let response = preview(
         deps,
@@ -582,16 +681,17 @@ fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
         .map_err(|e| AppError::Internal(format!("request digest: {e}")).into())
 }
 
-/// Whether a retired key of `role` is destroyed (CONVENTIONS §10.3;
-/// `vta/dids/keys/retire/1.2`, *Conformance* item 4).
-fn destroyed_on_retirement(role: IdentityKeyRole) -> bool {
-    matches!(
-        role,
-        IdentityKeyRole::Attestation | IdentityKeyRole::Messaging
-    )
-}
-
 /// The retired key, as the response states it after the change.
+///
+/// `custody.destroyed` is never stated. The task (*Conformance* item 4,
+/// CONVENTIONS §5.5 item 4, VTI-KEY-125) asks a retired `attestation` or
+/// `messaging` key's private half to be destroyed and its record kept with
+/// `destroyed: true` — "true once the private half has been destroyed". A
+/// level-2 key is derived from the seed, which re-derives it, so nothing is
+/// destroyed: its record is retired and kept, which refuses it at every door
+/// and its path at `keys/create`, and that is all the response claims. The
+/// divergence is recorded in the specification's Appendix F (VTI-KEY-120 –
+/// VTI-KEY-127, "a derived key cannot be destroyed").
 fn retired_view(
     key: &PublishedRoleKey,
     level: KeyAssuranceLevel,
@@ -617,9 +717,6 @@ fn retired_view(
     });
     if let Some(version) = removed_in {
         custody["keyId"] = json!(key.verification_method);
-        if destroyed_on_retirement(key.role) {
-            custody["destroyed"] = json!(true);
-        }
         view["removedInVersionId"] = json!(version);
     }
     if let Some(r) = rotation_id {
@@ -834,15 +931,14 @@ async fn apply(
             "the plan holds no document to publish".into(),
         )),
     };
-    let (plan, appended) =
-        match key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await {
-            Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
-                return Ok(KeyRoleRetire::AwaitingStepUp(plan));
-            }
-            Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
-            Err(e) => return Err(apply_error(e, request.did)),
-        };
-    let did = &appended.entry.did;
+    let appended = match key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await
+    {
+        Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
+            return Ok(KeyRoleRetire::AwaitingStepUp(plan));
+        }
+        Ok(ApplyOutcome::Applied { appended, .. }) => appended,
+        Err(e) => return Err(apply_error(e, request.did)),
+    };
     let version = &appended.entry.version_id;
     let protection = derived_protection(deps.config);
     let key = &target.key;
@@ -868,14 +964,24 @@ async fn apply(
             ScheduleSide::Predecessor => (key.verification_method.clone(), s.counterpart.clone()),
             _ => (s.counterpart.clone(), key.verification_method.clone()),
         };
-        // The counterpart, as the change leaves it: the successor in use once
-        // the rotation completes; the predecessor in use again if it was
-        // aborted before the switch, `retiring` (then `retired`) after it.
+        // The counterpart, as the change left it — read back from what the
+        // activation stored, never inferred from the clock: the successor in
+        // use once the rotation completes; the predecessor in use again if
+        // the aborted successor was never usable, `retiring` (then `retired`)
+        // otherwise (`role_keys::end_schedules`).
         if let Ok(Some(other)) = published_key(&head.document, &s.counterpart) {
-            let state = match (s.side, now >= s.switch_at) {
-                (ScheduleSide::Successor, true) if now >= s.overlap_until => "retired",
-                (ScheduleSide::Successor, true) => "retiring",
-                _ => "active",
+            let row = schedule(deps.keys_ks, &s.counterpart)
+                .await?
+                .filter(|c| c.rotation_id == s.rotation_id);
+            let state = match &row {
+                Some(c) => c.state_at(now).as_str(),
+                None if key_out_of_force(deps.keys_ks, &s.counterpart)
+                    .await
+                    .is_none() =>
+                {
+                    "active"
+                }
+                None => "retired",
             };
             let relationship = vta_key_roles::registry::registration(other.role)
                 .and_then(|r| r.relationship_name());
@@ -897,8 +1003,8 @@ async fn apply(
                     "keyId": other.verification_method,
                 },
             });
-            if state == "retiring" {
-                view["retireAfter"] = json!(rfc3339(s.overlap_until));
+            if let Some(c) = row.as_ref().filter(|_| state == "retiring") {
+                view["retireAfter"] = json!(rfc3339(c.overlap_until));
             }
             keys.push(view);
         }
@@ -924,25 +1030,8 @@ async fn apply(
         response["rotation"] = rotation;
     }
     response["keys"] = json!(keys);
-    if destroyed_on_retirement(role) {
-        // At level 2 the key is derived: its record, retired with the change
-        // and kept, is what holds it — and its path — out of every door.
-        vta_audit::record_with_detail_best_effort(
-            deps.audit,
-            DID_KEYS_DESTROY_ACTION,
-            &auth.did,
-            Some(did),
-            "success",
-            Some(CHANNEL),
-            None,
-            Some(&format!(
-                "role={role} verificationMethod={} publicKeyMultibase={} previewId={} \
-                 removedInVersionId={version}",
-                key.verification_method, key.public_key_multibase, plan.preview_id
-            )),
-        )
-        .await;
-    }
+    // No `did.keys.destroy` row: nothing is destroyed at level 2 (see
+    // `retired_view`), and the `did.keys.retire` row says so.
     tracing::info!(
         did = %request.did,
         version = %version,

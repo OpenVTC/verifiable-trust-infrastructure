@@ -147,7 +147,18 @@ pub struct RetirementMark {
     pub preview_id: String,
     /// The identity (its log DID) the entry removes it from.
     pub did: String,
+    /// Unix seconds, read just before the mark was written: from then on the
+    /// key is out of force. Absent on a mark an earlier build wrote, which is
+    /// read as "not known", never as early (see [`end_schedules`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked_at: Option<i64>,
 }
+
+/// How long before a rotation's switch a successor must have gone out of
+/// force for an abort to give the role back its predecessor
+/// ([`end_schedules`]): the mark's time is read just before it is written,
+/// and this covers the write.
+pub const MARK_SLACK_SECS: i64 = 5;
 
 fn retire_pending_key(key_id: &str) -> String {
     format!("{RETIRE_PENDING_PREFIX}{key_id}")
@@ -243,6 +254,7 @@ pub async fn mark_pending_retirements(
     let mark = RetirementMark {
         preview_id: plan.preview_id.clone(),
         did: did.to_string(),
+        marked_at: Some(Utc::now().timestamp()),
     };
     let mut batch = Batch::new();
     for (_, _, record) in &scope.retire {
@@ -689,12 +701,18 @@ async fn schedule_switch(
 ///   too, once the switch has passed — it is the key in use from then — so the
 ///   role is no longer held by the rotation (`rotationInProgress`). Before the
 ///   switch it is kept, and the successor stays `staged` until it.
-/// - **Abort** (the key is the successor): the predecessor's row goes only
-///   while the switch is still ahead, so the predecessor, which never stopped
-///   being the key in use, stays it. From the switch on it is kept: from the
-///   successor's first use the predecessor may never sign again (VTI-KEY-122),
-///   so it stays `retiring`, then `retired` — availability given up, never
-///   the rule.
+/// - **Abort** (the key is the successor): the predecessor's row goes only if
+///   the successor can never have been used — it went out of force (its
+///   pending retirement for this plan, [`RetirementMark::marked_at`]) at least
+///   [`MARK_SLACK_SECS`] before the switch, so it was still `staged` — and
+///   the overlap has not ended. The predecessor is then the key in use again,
+///   however late the entry is published or resumed (#3271 review).
+///   Otherwise it is kept: from the successor's first use the predecessor may
+///   never sign again (VTI-KEY-122), and one past its overlap is retired
+///   (VTI-KEY-125), so it stays `retiring`, then `retired` — availability
+///   given up, never the rule. A mark of unknown time reads as late.
+///   `vta/dids/keys/retire` refuses an abort it cannot mark well before the
+///   switch, and one after it that would leave the role with no key in use.
 ///
 /// Each row is removed compare-and-set against what was read.
 async fn end_schedules(
@@ -740,7 +758,24 @@ async fn end_schedules(
         }
         let end_counterpart = match s.side {
             ScheduleSide::Predecessor => now >= s.switch_at,
-            ScheduleSide::Successor => now < s.switch_at,
+            ScheduleSide::Successor => {
+                let never_used = marked_at(keys_ks, &key_id, &plan.preview_id)
+                    .await?
+                    .is_some_and(|t| t.saturating_add(MARK_SLACK_SECS) <= s.switch_at);
+                let restore = never_used && now < s.overlap_until;
+                if !restore {
+                    tracing::warn!(
+                        security_alert = true,
+                        key_id = %key_id,
+                        predecessor = %s.counterpart,
+                        did,
+                        never_used,
+                        "a rotation was aborted after its successor may have been used, or \
+                         past its overlap: the predecessor is kept out of use"
+                    );
+                }
+                restore
+            }
             #[allow(unreachable_patterns)]
             _ => false,
         };
@@ -757,6 +792,22 @@ async fn end_schedules(
         }
     }
     Ok(())
+}
+
+/// When `key_id` went out of force for the plan `preview_id`: its pending
+/// retirement's time, if the mark is this plan's and records one.
+async fn marked_at(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    preview_id: &str,
+) -> Result<Option<i64>, AppError> {
+    let Some(raw) = keys_ks.get_raw(retire_pending_key(key_id)).await? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<RetirementMark>(&raw)
+        .ok()
+        .filter(|m| m.preview_id == preview_id)
+        .and_then(|m| m.marked_at))
 }
 
 /// The context the plan mints its keys in: the identity's own.
@@ -859,7 +910,10 @@ struct OwnKey {
 ///   entry is held, never published.
 /// - Records bound to this identity's roles that the change only binds (the
 ///   key `keep` binds, a re-attempt's own records: the change's `pending`
-///   keys) are neither. A record bound to this identity that the change takes
+///   keys) are neither; but another role key of this identity at the path of
+///   a key the change takes out — the same secret, left in the document — is
+///   `foreign`, and the change refused. A record bound to this identity that
+///   the change takes
 ///   **out** — named by id in `removed`, or holding the material of a key
 ///   `removed` names — is the identity's own and is retired with the change
 ///   (`vta/dids/keys/retire`; VTI-KEY-125), and its secret's other records
@@ -978,7 +1032,12 @@ pub async fn removal_scope(
             });
         if same_secret {
             match binding(keys_ks, &record.key_id).await? {
-                Some(b) if b.did == did => {}
+                // A role key — this identity's too — holding the secret of a
+                // key the change takes out, which the change does not take
+                // out itself: retiring it would leave a document naming a key
+                // the VTA refuses, and leaving it would leave the secret
+                // usable (VTI-KEY-125). Refused with the rest; the VTA never
+                // derives two role keys at one path (#3271 review).
                 Some(_) => scope.foreign.push(record),
                 None => scope.retire.push((raw_key, value, record)),
             }
