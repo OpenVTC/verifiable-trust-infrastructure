@@ -91,6 +91,24 @@ pub fn didcomm_service(mediator_did: &str) -> Result<Value, TemplateError> {
     )
 }
 
+/// The `accept` profile a DID publishes to receive the hybrid post-quantum
+/// DIDComm envelope (ECDH plus ML-KEM); the key's codec picks the parameter set.
+pub const PQ_HYBRID_ACCEPT: &str = "didcomm/v2;env=pq-hybrid";
+
+/// [`didcomm_service`] for a DID publishing an ML-KEM key-agreement key: the
+/// endpoint also accepts [`PQ_HYBRID_ACCEPT`], which is what makes a sender
+/// use that key. Plain `didcomm/v2` stays, so a classical sender still can.
+///
+/// # Errors
+///
+/// As [`didcomm_service`].
+pub fn didcomm_service_post_quantum(mediator_did: &str) -> Result<Value, TemplateError> {
+    let mut entry = didcomm_service(mediator_did)?;
+    let uri = entry["serviceEndpoint"].take();
+    entry["serviceEndpoint"] = json!([{ "uri": uri, "accept": ["didcomm/v2", PQ_HYBRID_ACCEPT] }]);
+    Ok(entry)
+}
+
 /// Build the `TSPTransport` entry routing through `mediator_did`.
 ///
 /// Same shape and the same mediator as [`didcomm_service`] — see the module
@@ -172,6 +190,18 @@ mod tests {
         assert_eq!(e["id"], "{DID}#didcomm");
         assert_eq!(e["type"], DIDCOMM_SERVICE_TYPE);
         assert_eq!(e["serviceEndpoint"], MEDIATOR);
+    }
+
+    #[test]
+    fn a_post_quantum_didcomm_entry_also_accepts_the_hybrid_profile() {
+        let e = didcomm_service_post_quantum(MEDIATOR).unwrap();
+        assert_eq!(e["id"], "{DID}#didcomm");
+        assert_eq!(e["serviceEndpoint"][0]["uri"], MEDIATOR);
+        assert_eq!(
+            e["serviceEndpoint"][0]["accept"],
+            json!(["didcomm/v2", PQ_HYBRID_ACCEPT])
+        );
+        assert!(didcomm_service_post_quantum("https://m.example").is_err());
     }
 
     #[test]

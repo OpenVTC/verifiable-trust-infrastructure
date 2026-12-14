@@ -42,7 +42,7 @@ use vta_key_roles::rotate::{KeySchedule, ScheduleSide};
 use vta_key_roles::sdk_key_type;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyPurpose;
-use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 

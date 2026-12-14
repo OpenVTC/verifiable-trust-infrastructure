@@ -5,9 +5,10 @@
 //! the dry run's `#response`, the two holds of *A step-up hold is a next step*
 //! ([`super::dids_step_up`]), the applied `#response`, and the family's codes.
 //!
-//! Both versions are served: 1.2 differs only in the `KeyType` its preview may
-//! name (`mldsa87`), which an update's preview never does, and 1.1 is the
-//! version every key-role client of create 1.2 was built against.
+//! All three versions are served: 1.2 and 1.3 differ only in the `KeyType`
+//! their preview may name (`mldsa87`, `mlkem1024`), which an update's preview
+//! never does, and 1.1 is the version every key-role client of create 1.2 was
+//! built against.
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -25,7 +26,12 @@ use crate::operations::dids::DidStores;
 
 /// Read `doc`'s payload against its version's generated type.
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    if doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 {
+    let uri = doc.type_uri.to_string();
+    if uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_3 {
+        super::helpers::parse_payload::<vti_specs::vta::dids::update::v1_3::Payload>(doc)
+            .map(|_| ())
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 {
+        #[allow(deprecated)]
         super::helpers::parse_payload::<vti_specs::vta::dids::update::v1_2::Payload>(doc)
             .map(|_| ())
     } else {
@@ -38,7 +44,12 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 {
+    let uri = doc.type_uri.to_string();
+    let checked = if uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_3 {
+        serde_json::from_value::<vti_specs::vta::dids::update::v1_3::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 {
+        #[allow(deprecated)]
         serde_json::from_value::<vti_specs::vta::dids::update::v1_2::Response>(response)
             .and_then(serde_json::to_value)
     } else {
@@ -71,7 +82,7 @@ pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     })
 }
 
-/// `vta/dids/update/1.1` and `1.2`.
+/// `vta/dids/update/1.1`, `1.2` and `1.3`.
 pub(super) async fn handle_update(
     state: &AppState,
     auth: &AuthClaims,

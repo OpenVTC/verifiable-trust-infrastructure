@@ -48,9 +48,12 @@ pub async fn cmd_key_create(
         "mldsa44" => KeyType::MlDsa44,
         "mldsa65" => KeyType::MlDsa65,
         "mldsa87" => KeyType::MlDsa87,
+        // Post-quantum key agreement (FIPS 203).
+        "mlkem1024" => KeyType::MlKem1024,
         other => {
             return Err(format!(
-                "unknown key type '{other}', expected ed25519, x25519, p256, mldsa44, mldsa65 or mldsa87"
+                "unknown key type '{other}', expected ed25519, x25519, p256, mldsa44, mldsa65, \
+                 mldsa87 or mlkem1024"
             )
             .into());
         }
@@ -157,10 +160,11 @@ pub async fn cmd_key_import(
         // the far end. Named explicitly so the refusal reads as "not supported
         // yet" rather than "no such algorithm", which is what the generic
         // message would imply.
-        "mldsa44" | "mldsa65" | "mldsa87" => {
+        "mldsa44" | "mldsa65" | "mldsa87" | "mlkem1024" => {
             return Err(format!(
                 "importing a post-quantum key ('{key_type}') is not supported yet — the VTA \
-                 validates imported key material per algorithm and has no checker for ML-DSA. \
+                 validates imported key material per algorithm and has no checker for ML-DSA \
+                 or ML-KEM. \
                  Use `keys create --type {key_type}` to have the VTA derive one instead."
             )
             .into());

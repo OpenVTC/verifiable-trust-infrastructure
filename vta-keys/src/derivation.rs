@@ -109,6 +109,15 @@ pub trait Bip32Extension {
     /// See [`Self::derive_ml_dsa_44`]; its own domain label keeps it
     /// independent of the other two parameter sets at one path.
     fn derive_ml_dsa_87(&self, path: &str) -> Result<Secret, AppError>;
+
+    /// Derive an ML-KEM-1024 (FIPS 203) key-agreement key pair from a seed and
+    /// BIP32 path.
+    ///
+    /// FIPS 203 KeyGen takes a 64-byte seed `d ‖ z`, so this takes the **whole**
+    /// HMAC-SHA512 output under the label `ml-kem-1024-key-derivation`
+    /// ([`ml_kem_1024_seed`]). The rule is permanent: a derived key is
+    /// recovered by re-deriving it.
+    fn derive_ml_kem_1024(&self, path: &str) -> Result<Secret, AppError>;
 }
 
 impl Bip32Extension for ExtendedSigningKey {
@@ -195,6 +204,26 @@ impl Bip32Extension for ExtendedSigningKey {
         let seed = ml_dsa_seed(self, path, MlDsaSet::MlDsa87)?;
         Ok(Secret::generate_ml_dsa_87(None, Some(&seed)))
     }
+
+    fn derive_ml_kem_1024(&self, path: &str) -> Result<Secret, AppError> {
+        let seed = ml_kem_1024_seed(self, path)?;
+        Ok(Secret::generate_ml_kem_1024(None, Some(&seed)))
+    }
+}
+
+/// The HMAC label that separates ML-KEM-1024 seeds from every other key's at
+/// the same path. Changing it changes every derived ML-KEM-1024 key.
+const ML_KEM_1024_LABEL: &[u8] = b"ml-kem-1024-key-derivation";
+
+/// The 64-byte FIPS 203 seed `d ‖ z` of the ML-KEM-1024 key at `path`: the
+/// full HMAC-SHA512 output, keyed by [`ML_KEM_1024_LABEL`], over the derived
+/// key and chain code. Held in zeroizing memory.
+pub(crate) fn ml_kem_1024_seed(
+    root: &ExtendedSigningKey,
+    path: &str,
+) -> Result<zeroize::Zeroizing<[u8; 64]>, AppError> {
+    root.domain_separated_hmac(path, ML_KEM_1024_LABEL)
+        .map(|out| zeroize::Zeroizing::new(*out))
 }
 
 /// The ML-DSA parameter sets the VTA derives.
@@ -241,10 +270,28 @@ pub(crate) fn ml_dsa_seed(
 /// signing key and chain code, keyed by the label, first 32 bytes taken.
 trait DomainSeparatedSeed {
     fn domain_separated_seed(&self, path: &str, label: &[u8]) -> Result<[u8; 32], AppError>;
+
+    /// The whole 64-byte HMAC-SHA512 output the 32-byte seed is cut from.
+    fn domain_separated_hmac(
+        &self,
+        path: &str,
+        label: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 64]>, AppError>;
 }
 
 impl DomainSeparatedSeed for ExtendedSigningKey {
     fn domain_separated_seed(&self, path: &str, label: &[u8]) -> Result<[u8; 32], AppError> {
+        let out = self.domain_separated_hmac(path, label)?;
+        out[..32].try_into().map_err(|_| {
+            key_derivation_error("HMAC-SHA512 output is shorter than 32 bytes".to_string())
+        })
+    }
+
+    fn domain_separated_hmac(
+        &self,
+        path: &str,
+        label: &[u8],
+    ) -> Result<zeroize::Zeroizing<[u8; 64]>, AppError> {
         use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha512;
 
@@ -261,9 +308,9 @@ impl DomainSeparatedSeed for ExtendedSigningKey {
         mac.update(&derived.chain_code);
         let out = mac.finalize().into_bytes();
 
-        out[..32].try_into().map_err(|_| {
-            key_derivation_error("HMAC-SHA512 output is shorter than 32 bytes".to_string())
-        })
+        let mut seed = zeroize::Zeroizing::new([0u8; 64]);
+        seed.copy_from_slice(&out);
+        Ok(seed)
     }
 }
 
@@ -821,6 +868,77 @@ mod tests {
         assert_eq!(public, again.get_public_keymultibase().unwrap());
     }
 
+    /// ML-KEM-1024 takes the full 64-byte HMAC output under its own label:
+    /// its key is the ML-KEM-1024 Multikey, independent of every other key at
+    /// the same path, and re-derives identically.
+    #[test]
+    fn ml_kem_1024_gets_the_full_seed_and_its_own_codec() {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha512;
+        let bip32 = get_bip32();
+        let path = "m/44'/0'/0'";
+
+        let kem = bip32.derive_ml_kem_1024(path).unwrap();
+        let public = kem.get_public_keymultibase().unwrap();
+        let (_base, bytes) = multibase::decode(&public).expect("valid multibase");
+        // mlkem-1024-pub (0x120d) varint, then the 1568-byte encapsulation key.
+        assert_eq!(&bytes[..2], &[0x8d, 0x24]);
+        assert_eq!(bytes.len() - 2, 1568);
+        assert_eq!(
+            vta_sdk::keys::KeyType::from_public_multibase(&public),
+            Some(vta_sdk::keys::KeyType::MlKem1024)
+        );
+
+        // The seed is the whole HMAC-SHA512 output: the same KeyGen from it
+        // gives the same key, and from its first half alone a different one.
+        let derived = bip32
+            .derive(&path.parse::<DerivationPath>().unwrap())
+            .unwrap();
+        let mut mac = Hmac::<Sha512>::new_from_slice(b"ml-kem-1024-key-derivation").unwrap();
+        mac.update(derived.signing_key.as_bytes());
+        mac.update(&derived.chain_code);
+        let full: [u8; 64] = mac.finalize().into_bytes().into();
+        let expected = Secret::generate_ml_kem_1024(None, Some(&full));
+        assert_eq!(public, expected.get_public_keymultibase().unwrap());
+        assert_eq!(
+            kem.get_private_keymultibase().unwrap(),
+            expected.get_private_keymultibase().unwrap()
+        );
+        // The public key depends on `d` (the first half) only; `z`, the second
+        // half, is in the decapsulation key.
+        let mut half = [0u8; 64];
+        half[..32].copy_from_slice(&full[..32]);
+        let truncated = Secret::generate_ml_kem_1024(None, Some(&half));
+        assert_ne!(
+            kem.get_private_keymultibase().unwrap(),
+            truncated.get_private_keymultibase().unwrap()
+        );
+
+        for other in [
+            bip32.derive_ml_dsa_44(path).unwrap(),
+            bip32.derive_ml_dsa_65(path).unwrap(),
+            bip32.derive_ml_dsa_87(path).unwrap(),
+            bip32.derive_ed25519(path).unwrap(),
+            bip32.derive_x25519(path).unwrap(),
+        ] {
+            assert_ne!(
+                seed_of(&kem.get_private_keymultibase().unwrap())[..32],
+                seed_of(&other.get_private_keymultibase().unwrap())[..32]
+            );
+        }
+
+        let again = get_bip32().derive_ml_kem_1024(path).unwrap();
+        assert_eq!(public, again.get_public_keymultibase().unwrap());
+        assert_ne!(
+            public,
+            bip32
+                .derive_ml_kem_1024("m/44'/0'/1'")
+                .unwrap()
+                .get_public_keymultibase()
+                .unwrap()
+        );
+    }
+
     /// Known answers for every derived algorithm at one path.
     ///
     /// A derived key is recovered from the mnemonic by re-deriving it, so any
@@ -865,6 +983,11 @@ mod tests {
                 "mldsa87",
                 pq(bip32.derive_ml_dsa_87(path)),
                 "6d5fec6f5d10d319db39fd99b1015496b19ee9992f456524289eb36ba8538509",
+            ),
+            (
+                "mlkem1024",
+                pq(bip32.derive_ml_kem_1024(path)),
+                "4a3869a2b5fdd0004edae3e205294bfac5743ab49cd712ec1d9d9d6016ebd707",
             ),
         ] {
             let got = hex::encode(Sha256::digest(public.as_bytes()));

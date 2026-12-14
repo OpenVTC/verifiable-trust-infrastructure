@@ -454,6 +454,9 @@ struct KeySlotPlan {
     /// (`vta_sdk::did_templates::XWING_ALGORITHM`): published from the `ka`
     /// slot's X25519 secret, never minted at a path of its own.
     xwing_slot: Option<String>,
+    /// An ML-KEM-1024 key-agreement slot, minted at a path of its own and
+    /// published beside the `ka` slot's X25519 key.
+    ml_kem_slot: Option<String>,
 }
 
 impl Default for KeySlotPlan {
@@ -463,6 +466,7 @@ impl Default for KeySlotPlan {
             signing: vec![KeyType::Ed25519],
             additional_signing: Vec::new(),
             xwing_slot: None,
+            ml_kem_slot: None,
         }
     }
 }
@@ -533,7 +537,9 @@ pub(in crate::operations::did_webvh) fn xwing_key_agreement_multibase(
 /// slot is refused here instead of silently ignored — a second `keyAgreement`
 /// entry changes which key an inbound JWE resolves to
 /// (`did_secrets::select_secret_kid`), and minting one without answering that is
-/// how a message becomes undecryptable at a mediator rather than here.
+/// how a message becomes undecryptable at a mediator rather than here. The
+/// exceptions are an X-Wing slot and one `["mlkem1024"]` slot: the VTA holds
+/// every secret behind them, so whichever key a sender picks opens.
 fn plan_key_slots(
     slots: &std::collections::BTreeMap<String, vta_sdk::did_templates::KeySlot>,
 ) -> Result<KeySlotPlan, AppError> {
@@ -564,6 +570,7 @@ fn plan_key_slots(
         signing: Vec::new(),
         additional_signing: Vec::new(),
         xwing_slot: None,
+        ml_kem_slot: None,
     };
 
     for (slot, spec) in slots {
@@ -582,6 +589,15 @@ fn plan_key_slots(
                 if spec.algorithms == [vta_sdk::did_templates::XWING_ALGORITHM] =>
             {
                 plan.xwing_slot = Some(slot.clone());
+            }
+            // A post-quantum key-agreement key beside the X25519 one. A sender
+            // that can use it picks it; any other still has the X25519 key,
+            // and the VTA holds both secrets, so either envelope opens.
+            (_, KeyPurpose::KeyAgreement)
+                if spec.algorithms == [KeyType::MlKem1024.to_string()]
+                    && plan.ml_kem_slot.is_none() =>
+            {
+                plan.ml_kem_slot = Some(slot.clone());
             }
             (_, KeyPurpose::KeyAgreement) => {
                 return Err(AppError::Validation(format!(
@@ -1394,13 +1410,14 @@ pub async fn create_did_webvh(
     // combination is refused by name. Without this the render fails anyway (the
     // slot's placeholder goes unresolved) but says only that a token was left
     // over, which does not point at the template/caller mismatch that caused it.
-    if !slot_plan.additional_signing.is_empty()
+    if (!slot_plan.additional_signing.is_empty() || slot_plan.ml_kem_slot.is_some())
         && (user_specified_keys || params.pre_derived.is_some())
     {
         let slots: Vec<&str> = slot_plan
             .additional_signing
             .iter()
             .map(|(s, _)| s.as_str())
+            .chain(slot_plan.ml_kem_slot.as_deref())
             .collect();
         return Err(AppError::Validation(format!(
             "template declares key slot(s) {slots:?} beyond the signing/key-agreement pair, but \
@@ -1414,6 +1431,7 @@ pub async fn create_did_webvh(
     // `{did}#key-1` record carries (not the signing key's): a record names
     // the generation its own key was derived under.
     let mut named_ka_seed_id: Option<Option<u32>> = None;
+    let mut ml_kem_key: Option<keys::DerivedSlotKey> = None;
     // Load or derive entity keys
     let (derived, active_seed_id) = if let Some(mut pre) = params.pre_derived.take() {
         // ── Caller-derived keys ─────────────────────────────────────
@@ -1544,6 +1562,19 @@ pub async fn create_did_webvh(
                 )
                 .await?;
             derived.additional_signing.push(key);
+        }
+        if let Some(slot) = &slot_plan.ml_kem_slot {
+            ml_kem_key = Some(
+                key_engine
+                    .ml_kem_1024_slot_key(
+                        keys_ks,
+                        active_seed_id,
+                        &ctx.base_path,
+                        slot,
+                        &format!("{label} {slot} key"),
+                    )
+                    .await?,
+            );
         }
 
         // Convert signing key ID to did:key format (required by didwebvh-rs)
@@ -1698,6 +1729,15 @@ pub async fn create_did_webvh(
         vars.insert_string("NOW", Utc::now().to_rfc3339());
         for (k, v) in &params.template_vars {
             vars.insert(k.clone(), v.clone());
+        }
+        // The ML-KEM-1024 key-agreement key this VTA minted — after the
+        // caller's variables, so a caller cannot publish a key of its own
+        // choosing under the slot.
+        if let Some(key) = &ml_kem_key {
+            vars.insert_string(
+                vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
+                key.public_multibase.clone(),
+            );
         }
         // The X-Wing key-agreement key, derived from the X25519 one — after
         // the caller's variables, so a caller cannot publish a key of its own
@@ -1855,9 +1895,12 @@ pub async fn create_did_webvh(
     // differently — `room` and `room-host` number from `#key-1` — stored records
     // under names its own document does not carry. See `document::minted_vm_ids`
     // for what that costs.
+    // The ML-KEM-1024 slot is found the same way, by public key; slot names
+    // are unique, so it shares the map.
     let additional_pubs: Vec<(String, String)> = derived
         .additional_signing
         .iter()
+        .chain(&ml_kem_key)
         .map(|k| (k.slot.clone(), k.public_multibase.clone()))
         .collect();
     let mut vm_ids = document::minted_vm_ids(
@@ -1919,7 +1962,7 @@ pub async fn create_did_webvh(
         // shape at authoring time, so reaching it here means the rendered
         // document and the template disagree, and storing the key under a
         // guessed id would hide that. Fail instead.
-        for key in &derived.additional_signing {
+        for key in derived.additional_signing.iter().chain(&ml_kem_key) {
             let vm_id = vm_ids.additional_signing.get(&key.slot).ok_or_else(|| {
                 AppError::Internal(format!(
                     "key slot '{}' was minted but the published document for '{final_did}' has \

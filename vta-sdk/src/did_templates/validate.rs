@@ -236,11 +236,18 @@ fn check_key_slots(tpl: &DidTemplate) -> Result<(), TemplateError> {
             // A signing algorithm cannot agree a key and vice versa. Caught
             // here because the alternative is a DID document that looks
             // well-formed and whose `keyAgreement` entry nothing can use.
+            // ML-KEM-1024 only in a second key-agreement slot: the `ka` slot
+            // stays X25519, so a classical sender still has a key to use.
             let usable = match spec.purpose {
-                super::KeyPurpose::Signing => !matches!(key_type, crate::keys::KeyType::X25519),
-                super::KeyPurpose::KeyAgreement => {
-                    matches!(key_type, crate::keys::KeyType::X25519)
-                }
+                super::KeyPurpose::Signing => !matches!(
+                    key_type,
+                    crate::keys::KeyType::X25519 | crate::keys::KeyType::MlKem1024
+                ),
+                super::KeyPurpose::KeyAgreement => match key_type {
+                    crate::keys::KeyType::X25519 => true,
+                    crate::keys::KeyType::MlKem1024 => slot != super::SLOT_KA,
+                    _ => false,
+                },
             };
             if !usable {
                 return Err(TemplateError::Invalid(format!(

@@ -16,7 +16,8 @@ use crate::operations::did_webvh::key_roles::APPLY_LEASE_SECS;
 use crate::operations::dids::plans::PlanStore;
 use crate::trust_tasks::step_up::handle_approve_response;
 
-const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.4";
+const CREATE_1_3: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const CREATE_1_2: &str = "https://trusttasks.org/spec/vta/dids/create/1.2";
 const NEXT_STEP: &str = "https://trusttasks.org/spec/trust-task-next-step/0.1";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
@@ -193,8 +194,8 @@ impl H {
 /// The response is the specification's: every member it declares, none it
 /// does not (the generated type denies unknown members).
 fn conforms(r: &Value) {
-    serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_3::Response>(r.clone())
-        .unwrap_or_else(|e| panic!("not a vta/dids/create/1.3 response: {e}\n{r:#}"));
+    serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_4::Response>(r.clone())
+        .unwrap_or_else(|e| panic!("not a vta/dids/create/1.4 response: {e}\n{r:#}"));
 }
 
 fn code(b: &Value) -> String {
@@ -667,7 +668,7 @@ async fn vti_key_223_a_builtin_template_binds_an_ml_dsa_44_attestation_key_besid
 /// response cannot name `mldsa87`, so the same layout is
 /// `vta/dids:unsupportedKeyType` there, before anything is minted.
 #[tokio::test]
-async fn vti_key_110_an_ml_dsa_87_attestation_key_is_created_at_1_3_only() {
+async fn vti_key_110_an_ml_dsa_87_attestation_key_is_created_at_1_3_and_later() {
     let h = H::new(104).await;
     store_variant(&h, "vtc-pq-attestation", |t| {
         t["keyRoles"][0] = json!({ "role": "attestation", "algorithms": ["mldsa87"] });
@@ -694,4 +695,120 @@ async fn vti_key_110_an_ml_dsa_87_attestation_key_is_created_at_1_3_only() {
             .any(|k| k["role"] == "attestation" && k["keyType"] == "mldsa87"),
         "{r}"
     );
+}
+
+/// CONVENTIONS §2.2 (`vta/dids/_shared/0.4`): the messaging role may hold an
+/// ML-KEM-1024 key beside its X25519 one, and 1.4 mints it. 1.3's response
+/// cannot name `mlkem1024`, so the same layout is refused there.
+#[tokio::test]
+async fn an_ml_kem_1024_messaging_key_is_created_at_1_4_only() {
+    let h = H::new(106).await;
+    store_variant(&h, "vtc-pq-messaging", |t| {
+        t["keyRoles"][2] = json!({ "role": "messaging", "algorithms": ["x25519", "mlkem1024"] });
+    })
+    .await;
+    let mut p = payload();
+    p["dryRun"] = json!(true);
+    p["template"] = json!("vtc-pq-messaging");
+
+    let auth = h.auth();
+    let out = handle_create(&h.state, &auth, doc_with(&auth.did, CREATE_1_3, p.clone())).await;
+    let b = body(&out);
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+
+    let (status, b) = h.send(p).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    conforms(r);
+    let messaging: Vec<&Value> = r["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["role"] == "messaging")
+        .collect();
+    assert!(messaging.iter().any(|k| k["keyType"] == "x25519"), "{r}");
+    assert!(messaging.iter().any(|k| k["keyType"] == "mlkem1024"), "{r}");
+}
+
+/// A DID from a template whose messaging role names X25519 and ML-KEM-1024
+/// publishes both under `keyAgreement`, and the VTA holds both secrets, so
+/// either envelope a sender picks opens.
+#[tokio::test]
+async fn a_pq_messaging_template_publishes_x25519_and_ml_kem_1024_key_agreement() {
+    let h = H::new(107).await;
+    store_variant(&h, "vtc-pq-messaging", |t| {
+        t["keyRoles"][2] = json!({ "role": "messaging", "algorithms": ["x25519", "mlkem1024"] });
+    })
+    .await;
+    let mut p = payload();
+    p["template"] = json!("vtc-pq-messaging");
+    let mut dry = p.clone();
+    dry["dryRun"] = json!(true);
+    let (_, b) = h.send(dry).await;
+    let preview_id = b["payload"]["preview"]["previewId"].clone();
+    p["previewId"] = preview_id;
+    let (status, b) = h.send(p.clone()).await;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{b}");
+    h.approve(&b["payload"]["expects"][0]["hint"]).await;
+    let (status, b) = h.send(p).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{b}");
+    let r = &b["payload"];
+    conforms(r);
+
+    let log = r["publication"]["artifacts"][0]["content"]
+        .as_str()
+        .unwrap();
+    let entry: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let doc = &entry["state"];
+    let methods = doc["verificationMethod"].as_array().unwrap();
+    let key_agreement: Vec<vta_sdk::keys::KeyType> = doc["keyAgreement"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            let id = id.as_str().unwrap();
+            let m = methods
+                .iter()
+                .find(|m| {
+                    m["id"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(id.rsplit('#').next().unwrap())
+                })
+                .unwrap_or_else(|| panic!("no method {id}: {doc}"));
+            let (_, bytes) = multibase::decode(m["publicKeyMultibase"].as_str().unwrap()).unwrap();
+            [
+                vta_sdk::keys::KeyType::X25519,
+                vta_sdk::keys::KeyType::MlKem1024,
+            ]
+            .into_iter()
+            .find(|t| bytes.starts_with(t.multicodec_public()))
+            .unwrap_or_else(|| panic!("not a key-agreement Multikey: {m}"))
+        })
+        .collect();
+    assert_eq!(
+        key_agreement,
+        [
+            vta_sdk::keys::KeyType::X25519,
+            vta_sdk::keys::KeyType::MlKem1024
+        ],
+        "{doc}"
+    );
+
+    for k in r["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["role"] == "messaging")
+    {
+        let id = k["verificationMethod"].as_str().unwrap();
+        let record: crate::keys::KeyRecord = h
+            .state
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no key record for {id}"));
+        assert_eq!(record.key_type.to_string(), k["keyType"].as_str().unwrap());
+    }
 }

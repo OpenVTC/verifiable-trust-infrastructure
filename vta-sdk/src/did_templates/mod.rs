@@ -63,7 +63,8 @@ pub use sign_in_portal::{
     trust_task_https_service,
 };
 pub use transports::{
-    DIDCOMM_SERVICE_VAR, TSP_SERVICE_VAR, didcomm_service, tsp_service, tsp_transport_service,
+    DIDCOMM_SERVICE_VAR, PQ_HYBRID_ACCEPT, TSP_SERVICE_VAR, didcomm_service,
+    didcomm_service_post_quantum, tsp_service, tsp_transport_service,
 };
 pub use trust_registry::{
     TRQP_PROFILE_URI, TRUST_REGISTRY_SERVICE_TYPE, TRUST_REGISTRY_SERVICE_VAR, referral_service,
@@ -100,9 +101,9 @@ pub const KEY_MEMBERS: &[&str] = &[
     "keyRoles",
 ];
 
-/// One role's keys in a key-role template, as `vta/did-templates/*` 3.3
+/// One role's keys in a key-role template, as `vta/did-templates/*` 3.4
 /// specifies it (the generated type).
-pub type RoleLayout = crate::specs::vta::did_templates::create::v3_3::RoleLayout;
+pub type RoleLayout = crate::specs::vta::did_templates::create::v3_4::RoleLayout;
 
 /// The `schemaVersion` at which the `keys` block became expressible.
 pub const SCHEMA_VERSION_KEYS_BLOCK: u32 = 2;

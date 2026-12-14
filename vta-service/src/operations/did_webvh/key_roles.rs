@@ -50,8 +50,8 @@ use vta_key_roles::role_keys::{
 use vta_key_roles::{Assurance, KeyRoleRefusal, RoleKey};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus};
-use vta_sdk::specs::vta::dids::create::v1_3 as spec;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4 as spec;
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint};
@@ -526,17 +526,22 @@ fn layout_requests(
 }
 
 /// `vta/dids/create/1.2` speaks `vta/dids/_shared/0.2`, whose `KeyType` has no
-/// `mldsa87`: its response could not name such a key. A layout asking for one
-/// is `vta/dids:unsupportedKeyType` there, before anything is minted; 1.3
-/// (`vta/dids/_shared/0.3`, CONVENTIONS §2.2) creates it.
+/// `mldsa87`, and 1.2 and 1.3 speak no `_shared` with `mlkem1024`: their
+/// response could not name such a key. A layout asking for one is
+/// `vta/dids:unsupportedKeyType` there, before anything is minted; 1.3
+/// (`vta/dids/_shared/0.3`) creates `mldsa87`, 1.4 (`0.4`) `mlkem1024`.
 fn refuse_unlisted_key_types(
     type_uri: &str,
     requests: &[RoleKeyRequest],
 ) -> Result<(), KeyRoleCreateError> {
     #[allow(deprecated)] // superseded by 1.3, still served
     let before_shared_0_3 = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_2;
-    match requests.iter().find(|r| r.key_type == KeyType::Mldsa87) {
-        Some(r) if before_shared_0_3 => Err(RoleKeyRefusal::UnsupportedKeyType {
+    let before_shared_0_4 = type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4;
+    match requests.iter().find(|r| {
+        (before_shared_0_3 && r.key_type == KeyType::Mldsa87)
+            || (before_shared_0_4 && r.key_type == KeyType::Mlkem1024)
+    }) {
+        Some(r) => Err(RoleKeyRefusal::UnsupportedKeyType {
             role: r.role.to_string(),
             key_type: r.key_type.to_string(),
         }

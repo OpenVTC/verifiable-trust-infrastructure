@@ -7,7 +7,7 @@ use vta_sdk::key_assurance::{
     Cap, History, KeyAssuranceLevel, RecoveryCommitment, VersionFacts, WitnessFact,
     establish_levels,
 };
-use vta_sdk::specs::vta::dids::create::v1_3::{
+use vta_sdk::specs::vta::dids::create::v1_4::{
     DidVerificationRelationship, IdentityKeyRole, KeyType,
 };
 
@@ -22,6 +22,7 @@ fn key(role: IdentityKeyRole, key_type: KeyType, fill: u8) -> RoleKey {
         KeyType::Mldsa44 => 1312,
         KeyType::Mldsa65 => 1952,
         KeyType::Mldsa87 => 2592,
+        KeyType::Mlkem1024 => 1568,
         _ => 32,
     };
     let mut public_key = vec![fill; len];
@@ -111,10 +112,10 @@ fn vti_key_075_no_role_permits_a_capability_relationship() {
     }
 }
 
-/// `vta/dids/_shared/0.3` CONVENTIONS §2.2: every signing role, `attestation`
+/// `vta/dids/_shared/0.4` CONVENTIONS §2.2: every signing role, `attestation`
 /// included (an `mldsa87` key signs `mldsa87-jcs-2024` proofs), takes ed25519,
-/// p256, mldsa44, mldsa65 and mldsa87; `messaging` takes x25519 only, and no
-/// signing role takes x25519.
+/// p256, mldsa44, mldsa65 and mldsa87; `messaging` takes x25519 and
+/// mlkem1024, and no signing role takes either.
 #[test]
 fn conventions_2_2_algorithms_by_role() {
     let signing = [
@@ -132,9 +133,10 @@ fn conventions_2_2_algorithms_by_role() {
         let reg = registry::registration(role).unwrap();
         assert!(signing.iter().all(|k| reg.accepts(*k)), "{role}");
         assert!(!reg.accepts(KeyType::X25519), "{role}");
+        assert!(!reg.accepts(KeyType::Mlkem1024), "{role}");
     }
     let messaging = registry::registration(IdentityKeyRole::Messaging).unwrap();
-    assert_eq!(messaging.key_types(), [KeyType::X25519]);
+    assert_eq!(messaging.key_types(), [KeyType::X25519, KeyType::Mlkem1024]);
     assert!(
         registry::registration(IdentityKeyRole::Authenticator)
             .unwrap()
@@ -758,6 +760,7 @@ fn the_step_3_codes_are_declared_by_the_pinned_tasks() {
     for create in [
         <vti_specs::vta::dids::create::v1_2::Payload as Payload>::TYPE_URI,
         <vti_specs::vta::dids::create::v1_3::Payload as Payload>::TYPE_URI,
+        <vti_specs::vta::dids::create::v1_4::Payload as Payload>::TYPE_URI,
     ] {
         assert!(codes(create).iter().any(|d| d.code == UNSUPPORTED_KEY_TYPE));
     }

@@ -127,9 +127,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-crypto"
-version = "0.5.2"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b148aee7299d1e9355d8c89d3f6aeba97451ab71c774aa80b3f6290e3d567dad"
+checksum = "bfe821a7724c73b8221c7e76ef561ed01e9ea585423474eb191251b0ad2b240d"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -183,9 +183,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-authentication"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed713438834cfdc27d22eaa4e0501b4013d9d4527e4e6f9c9247820fe5eb983f"
+checksum = "cf506d9c25b0d71ec0941b7c7c4ba0828267042513d7307f226b6a6e0af17886"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -207,9 +207,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-common"
-version = "0.6.3"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3468963a97632808dde31ba3ec237fe85b83e5cd157b4554e6a3381df5a5c8f5"
+checksum = "6ca4981cef4741b8d1303c9de336b42c2e9a9df87e16b09731e68d6fdac774e7"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -311,10 +311,11 @@ dependencies = [
 
 [[package]]
 name = "affinidi-encoding"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd947547313b2b20a762dc7a135bc902ab59861e4fff55eebc01f956580fb695"
+checksum = "5bc06f83d9795d9848b83380a5dbb94acd681af386478c91c31ba53929cf6c67"
 dependencies = [
+ "base64 0.23.1",
  "bs58",
  "serde",
  "thiserror 2.0.21",
@@ -433,9 +434,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-didcomm"
-version = "0.17.2"
+version = "0.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af3c41df785959917e432175ab6a589d6dc48b522ffa123714326894d4c5583c"
+checksum = "446924436685ea0f1871e6ab5f14c0a69951e1fabe02ecd2819f5aa90f9210eb"
 dependencies = [
  "affinidi-crypto",
  "base64ct",
@@ -631,9 +632,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.1"
+version = "0.55.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ed1d22e4d0eb3699d21d6123ae5168151c3b19e32036c99318a19473d6c6a6a"
+checksum = "967a069c8e65a7171611ad4da49a801b2007f3dcbf1e35c7c918691238df7399"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -801,9 +802,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-secrets-resolver"
-version = "0.7.2"
+version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84f1e06f78b4a5fe585421fb6717450dd127ca8604fcb22ca7844b403501f11d"
+checksum = "1dfe8e86a5dfc62e0d39bdfed74b6b4e11aaf43e9c635156c6dd7ace22f538b3"
 dependencies = [
  "affinidi-crypto",
  "affinidi-encoding",
@@ -878,9 +879,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-tdk-common"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "576e10fd78000adb5eee5fdc5b522a7ff7508aa4634c680d40efa1ac46a81888"
+checksum = "3c5ecf146e934196e0bf26490b9b839ca74444cc5fea5d37e09243b3f517b624"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-authentication",

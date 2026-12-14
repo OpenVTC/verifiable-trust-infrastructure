@@ -3182,6 +3182,9 @@ dispatch_table! {
     // Over `keys/_shared/0.3`: lists `mldsa87` keys, which 0.2 / 0.3 leave out.
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_4 => keys::handle_list
         [ None Metadata false ],
+    // Over `keys/_shared/0.4`: lists `mlkem1024` keys, which 0.2 – 0.4 leave out.
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_5 => keys::handle_list
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_1 => keys::handle_create
         [ Mutating None false ],
     // The same task under owner namespaces (VTI-B084).
@@ -3189,6 +3192,9 @@ dispatch_table! {
         [ Mutating None false ],
     // Over `keys/_shared/0.3`: an `mldsa87` key may be created.
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3 => keys::handle_create
+        [ Mutating None false ],
+    // Over `keys/_shared/0.4`: an `mlkem1024` key may be created.
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_4 => keys::handle_create
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_1 => keys::handle_import
         [ Mutating None false ],
@@ -3199,6 +3205,9 @@ dispatch_table! {
         [ Mutating None false ],
     // 0.3 over `keys/_shared/0.3`.
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4 => keys::handle_import
+        [ Mutating None false ],
+    // 0.4 over `keys/_shared/0.4`.
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5 => keys::handle_import
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1 => keys::handle_import_wrapping_key
         [ None Metadata false ],
@@ -3211,6 +3220,9 @@ dispatch_table! {
         [ None Metadata false ],
     // Over `keys/_shared/0.3`: shows an `mldsa87` key.
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_3 => keys::handle_get
+        [ None Metadata false ],
+    // Over `keys/_shared/0.4`: shows an `mlkem1024` key.
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_4 => keys::handle_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_RENAME_0_1 => keys::handle_rename
         [ Mutating None false ],
@@ -3234,6 +3246,9 @@ dispatch_table! {
     // Over `keys/_shared/0.3`.
     vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3 => keys::handle_set_exportability
         [ Mutating Metadata false ],
+    // Over `keys/_shared/0.4`.
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4 => keys::handle_set_exportability
+        [ Mutating Metadata false ],
     // `None Secret false`: it reads existing material and changes nothing, and
     // what it discloses is a private key. Same classification as
     // `vta/contexts/secrets`, for the same reason — the act is disclosure.
@@ -3244,6 +3259,9 @@ dispatch_table! {
         [ None Secret false ],
     // Over `keys/_shared/0.3`.
     vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3 => keys::handle_export_secret
+        [ None Secret false ],
+    // Over `keys/_shared/0.4`.
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4 => keys::handle_export_secret
         [ None Secret false ],
     // ─── Health + restore slice ─────────────────────────────────
     // The public flags (any caller, `vta_sdk::trust_tasks::PUBLIC_URIS`) and
@@ -4264,19 +4282,23 @@ dispatch_table! {
     // version can say (`max_template_schema_version`).
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_1
         | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_2
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_3 => did_templates::handle_list
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_3
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_LIST_3_4 => did_templates::handle_list
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_1
         | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_2
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_3 => did_templates::handle_create
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_3
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_CREATE_3_4 => did_templates::handle_create
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_1
         | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_2
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_3 => did_templates::handle_get
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_3
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_GET_3_4 => did_templates::handle_get
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_1
         | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_2
-        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_3 => did_templates::handle_update
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_3
+        | vta_sdk::trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_4 => did_templates::handle_update
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0 => did_templates::handle_delete
         [ Mutating None false ],
@@ -4382,12 +4404,19 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_3 => dids_create::handle_create
         [ Mutating None false ],
+    // 1.3 over `vta/dids/_shared/0.4`: `messaging` may hold `mlkem1024`.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4 => dids_create::handle_create
+        [ Mutating None false ],
     // A key-role identity's keys, role by role (key-roles plan, step 8): a
     // read of its log and custodian records. The custody projection discloses
     // the custody layout to the identity's administrators only (CONVENTIONS
     // §11), hence Metadata.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1 => dids_keys::handle_keys_list
+        [ None Metadata false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2 => dids_keys::handle_keys_list
         [ None Metadata false ],
     // A key-role identity's non-key members (key-roles plan, step 8b): one
     // did:webvh log entry, which also moves the update key to its committed
@@ -4398,6 +4427,9 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_2 => dids_update::handle_update
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPDATE_1_3 => dids_update::handle_update
         [ Destructive None false ],
     // A key joins a role of a key-role identity (key-roles plan, step 8c):
     // one did:webvh log entry, which also moves the update key — the
@@ -4418,7 +4450,13 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2 => dids_upgrade::handle_upgrade
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3 => dids_upgrade::handle_upgrade
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_3 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4 => dids_keys_add::handle_keys_add
         [ Destructive None false ],
     // A role of a key-role identity rotated (key-roles plan, step 9): one
     // did:webvh log entry that moves the update key, and for every role but
@@ -4451,6 +4489,9 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3 => dids_keys_rotate::handle_keys_rotate
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
