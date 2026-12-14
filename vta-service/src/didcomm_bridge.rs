@@ -232,13 +232,31 @@ impl DIDCommBridge {
             if let Some(end) = &wiring.end {
                 end.cancel();
             }
+            if ended {
+                // The session is over, and its ATM is never used again: the
+                // next connect builds its own. Its authentication task is
+                // stopped, and waited for — authentications in flight are
+                // cancelled with it, so none started before the swap caches a
+                // token afterwards, and whatever still holds this ATM can no
+                // longer authenticate at all (#3284 re-review, L7).
+                wiring.atm.get_tdk().authentication().terminate().await;
+                return ended;
+            }
+            // A harness's wiring, kept (#3284 review, L3): its cached token is
+            // invalidated, and the invalidation waited for — the
+            // authentication task handles commands in order, so its answer to
+            // the query after it says the invalidation is done. An
+            // authentication already in flight can still cache its result
+            // afterwards; only a harness, which holds no session to end, keeps
+            // its ATM that way (L7).
             match wiring.profile.dids() {
                 Ok((profile_did, mediator_did)) => {
-                    wiring
-                        .atm
-                        .get_tdk()
-                        .authentication()
+                    let authentication = wiring.atm.get_tdk().authentication();
+                    authentication
                         .invalidate(profile_did.to_string(), mediator_did.to_string())
+                        .await;
+                    let _ = authentication
+                        .authenticated(profile_did.to_string(), mediator_did.to_string())
                         .await;
                 }
                 Err(e) => {
@@ -402,15 +420,56 @@ impl DIDCommBridge {
     /// it published would have callers queue sends onto a dead socket that can
     /// only fail. Failing fast is the honest signal.
     pub fn clear_messaging(&self) {
-        // The session's end signal goes with it: a later
-        // [`end_session`](Self::end_session) has no session to end.
-        self.session_end
+        // The session's end signal goes with it, cancelled — never just
+        // dropped — so every copy of its transport an in-flight request or
+        // handler still holds refuses to send, whatever ended the session
+        // (#3284 re-review, S2b). A later [`end_session`](Self::end_session)
+        // has no session to end.
+        if let Some(end) = self
+            .session_end
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if self.write_inner().take().is_some() {
+            .take()
+        {
+            end.cancel();
+        }
+        if let Some(wiring) = self.write_inner().take() {
+            if let Some(end) = &wiring.end {
+                end.cancel();
+            }
             debug!("DIDComm bridge wiring cleared (mediator session ended)");
         }
+    }
+
+    /// Tear down a session that is over, whatever ended it (#3284 re-review,
+    /// S2b, L7): unpublish its wiring with its end signal cancelled
+    /// ([`Self::clear_messaging`]), stop its ATM's authentication task —
+    /// cancelling any authentication in flight, so no token is cached after
+    /// this and nothing still holding the ATM can authenticate again — and
+    /// take this VTA's own keys (`own_key_ids`) out of the ATM's own copy of
+    /// them. A rotation of those keys that runs after the wiring is cleared
+    /// no longer reaches this ATM through the holders; this way it holds no
+    /// key to reach. Called by the supervisor before it stops the socket.
+    pub async fn tear_down_session(&self, atm: &ATM, own_key_ids: &[&str]) {
+        self.clear_messaging();
+        atm.get_tdk().authentication().terminate().await;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let resolver = atm.get_tdk().secrets_resolver();
+        for id in own_key_ids {
+            resolver.remove_secret(id).await;
+        }
+    }
+
+    /// The resolver the bridge signs outbound documents from: the VTA's
+    /// shared one, as the daemon installs it.
+    pub(crate) fn signer_resolver(
+        &self,
+    ) -> Option<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        self.signer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(resolver, _)| (**resolver).clone())
     }
 
     /// The live [`MessagingService`] handle, or `None` before
@@ -732,8 +791,10 @@ mod tests {
 
     /// Key-roles step 10d: ending the session cancels the end signal of the
     /// session begun last, once; with no session live — none begun, or the
-    /// supervisor cleared it — there is nothing to end, and a cleared
-    /// session's signal is never cancelled after the fact.
+    /// supervisor cleared it — there is nothing to end. A cleared session's
+    /// signal is cancelled by the clearing itself, whatever ended it, so a
+    /// copy of its transport still held refuses to send (#3284 re-review,
+    /// S2b).
     #[tokio::test]
     async fn ending_a_session_cancels_its_signal_once() {
         let bridge = DIDCommBridge::placeholder();
@@ -745,8 +806,71 @@ mod tests {
         let second = bridge.begin_session();
         assert!(!second.is_cancelled(), "a new session's signal is its own");
         bridge.clear_messaging();
+        assert!(second.is_cancelled(), "cleared: its signal is cancelled");
         assert!(!bridge.end_session().await, "cleared: nothing to end");
-        assert!(!second.is_cancelled());
+    }
+
+    /// #3284 re-review, S2b and L7: the supervisor's teardown of a session
+    /// that ended on its own — before any rotation could reach it — cancels
+    /// its end signal, stops its ATM's authentication task (so nothing
+    /// holding the ATM authenticates again, and no authentication in flight
+    /// caches a token afterwards) and takes this VTA's own keys out of the
+    /// ATM's copy: a rotation after it has no key there to miss.
+    #[tokio::test]
+    async fn a_torn_down_session_keeps_no_key_and_cannot_authenticate() {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::common::config::TDKConfig;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let tdk = TDKSharedState::new(
+            TDKConfig::builder()
+                .with_load_environment(false)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), Arc::new(tdk))
+            .await
+            .unwrap();
+        let (did, _) = crate::test_support::did_for_seed(43);
+        let id = format!("{did}#key-0");
+        atm.get_tdk()
+            .secrets_resolver()
+            .insert(
+                affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(Some(&id), None),
+            )
+            .await;
+        let bridge = DIDCommBridge::placeholder();
+        let end = bridge.begin_session();
+        bridge.tear_down_session(&atm, &[id.as_str()]).await;
+        assert!(end.is_cancelled(), "the end signal is cancelled");
+        assert!(
+            atm.get_tdk()
+                .secrets_resolver()
+                .get_secret(&id)
+                .await
+                .is_none(),
+            "the ATM's copy of the own key is gone"
+        );
+        let (mediator, _) = crate::test_support::did_for_seed(44);
+        let refused = atm
+            .get_tdk()
+            .authentication()
+            .authenticate(
+                did.clone(),
+                mediator,
+                0,
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("no authentication after the teardown");
+        assert!(
+            refused.to_string().to_lowercase().contains("task")
+                || refused.to_string().to_lowercase().contains("unavailable"),
+            "the authentication task is stopped, not merely failing: {refused}"
+        );
+        assert!(!bridge.end_session().await, "nothing left to end");
     }
 
     /// The status the operator actually receives — drive the real

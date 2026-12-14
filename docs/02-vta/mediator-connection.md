@@ -101,19 +101,33 @@ Frames sent to the new key meanwhile wait at the mediator — unless
 `drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
 that loads the key deletes them first.
 
-A reconnect after a `did:webvh` rotation is refused until the entry is
-published and the mediator resolves the new document — past its DID-resolution
-cache, which can hold the old document for up to its TTL; the backoff covers
-it. The publish itself needs no mediator session: the rotation's session is
-ended at the commit, and a session taken before it is never used again (every
-TSP send through it refuses, and its cached mediator authorization is
-invalidated), so the entry goes to the host over its Trust-Task HTTPS binding.
-A rotation of the VTA's own hosted DID is therefore refused, before anything
-is minted, when the host advertises no HTTPS endpoint (`TrustTaskHTTPS`, or
-`WebVHHosting` at an `https://` origin). If the publish fails anyway, a
-`security_alert` names the recovery: any update of the DID sent over HTTPS,
-which republishes the unconfirmed head first, for example `pnm --transport rest
-did-mgmt dids edit --did <did> --ttl <seconds> --yes`.
+A rotation of the VTA's own hosted `did:webvh` is remote first (R2.1). The
+hosting service verifies every request's proof against the document it serves,
+so the entry is published signed by the key that document still lists — over
+whichever transport the host advertises, the live session included — and only
+once the host has it are the successors promoted, swapped into every holder and
+the session ended. That publish is the replaced key's last use: it is retired
+by the entry naming its successor. Until then the successors are inert staging
+records. If the publish is not confirmed, the VTA keeps the keys the published
+document lists, and a `security_alert` names the recovery: any update of the
+DID, for example `pnm --transport rest did-mgmt dids edit --did <did> --ttl
+<seconds> --yes`, which completes the rotation before anything else
+(`complete_own_rotation`: it asks the host which version it serves, publishes
+the entry again with the held keys if the host lacks it, then swaps), or a
+restart, which holds the rotation at boot, loads the held keys and completes it
+before connecting. When the host already serves the rotation — a lost reply, or
+a crash between its confirmation and the swap — it refuses the held key, its
+`did/info` included, so the completion reads the DID's published document as a
+resolver does and swaps without publishing again. A reconnect after the swap is
+refused until the mediator resolves the new document, past its DID-resolution
+cache; the backoff covers it.
+
+Whatever ends a session — a rotation, a dropped socket, an inbox watch — its
+teardown cancels its end signal, so every copy of its transport refuses to
+send, stops its ATM's authentication task (any authentication in flight is
+cancelled, so none caches a token afterwards, and nothing still holding the ATM
+authenticates again), and takes the VTA's own keys out of the ATM's copy
+(`DIDCommBridge::tear_down_session`).
 
 Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
 sent over DIDComm or TSP is answered on the session the rotation ends, so its

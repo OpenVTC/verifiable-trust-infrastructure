@@ -29,6 +29,7 @@ mod servers;
 pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
+pub(crate) use update::complete_own_rotation;
 pub(crate) mod webvh_keys;
 
 pub(crate) use host::{
@@ -54,11 +55,11 @@ pub use servers::{
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
 pub use update::{
-    AgentNameVerb, Commit, DID_NOT_REACHABLE, RotateDidWebvhKeysOptions, StagedRotationRecovery,
-    UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op,
-    check_agent_name, list_agent_names, plan_did_webvh_update, recover_staged_rotations,
-    resolve_webvh_did, rotate_did_webvh_keys, state_from_jsonl_pub, update_did_webvh,
-    update_did_webvh_reporting_commit,
+    AgentNameVerb, Commit, DID_NOT_REACHABLE, OWN_ROTATION_PENDING, RotateDidWebvhKeysOptions,
+    StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
+    UpdatePlan, agent_name_op, check_agent_name, list_agent_names, plan_did_webvh_update,
+    recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys, state_from_jsonl_pub,
+    update_did_webvh, update_did_webvh_reporting_commit,
 };
 
 use std::sync::Arc;

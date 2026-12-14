@@ -1254,6 +1254,19 @@ async fn run_update(
     // the next attempt starts clean. That is what makes a failed attempt
     // self-recover instead of wedging the DID.
     if mode == Mode::Execute && record.server_id != "serverless" {
+        // This VTA's own DID with a rotation staged and not confirmed
+        // published: completed first, remote first (#3284 re-review, M1) —
+        // the head is confirmed or republished signed by the keys the served
+        // document lists, and only then are the successors swapped in, so
+        // this update's own publish, signed after the swap, verifies against
+        // the document the host then serves. A plain republish here would be
+        // refused once the host served the rotation (a reply lost), and a
+        // publish without the swap after it would sign with the replaced key
+        // against a document that no longer lists it.
+        if vta_did == Some(record.did.as_str()) {
+            super::rotate::complete_own_rotation(deps, &record.did, &**deps.didcomm_bridge, true)
+                .await?;
+        }
         let confirmed = webvh_store::get_published_version(webvh_ks, &record.did)
             .await
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_published_version: {e}")))?;

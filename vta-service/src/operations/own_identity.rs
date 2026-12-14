@@ -78,6 +78,30 @@ impl OwnSecretHolders for crate::server::AppState {
     }
 }
 
+/// The bridge: the resolver it signs outbound documents from (the shared
+/// one) and the live session's own copy, and that session. What an update of
+/// the VTA's own DID reaches the holders through when it completes a held
+/// rotation (#3284 re-review, M1): the webvh operations take no `AppState`.
+impl OwnSecretHolders for crate::didcomm_bridge::DIDCommBridge {
+    fn holders(&self) -> Vec<ThreadedSecretsResolver> {
+        let mut out: Vec<ThreadedSecretsResolver> = self.signer_resolver().into_iter().collect();
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        if let Some(atm) = self.atm() {
+            out.push(atm.get_tdk().secrets_resolver().clone());
+        }
+        out
+    }
+
+    fn end_sessions(&self) -> EndSessions<'_> {
+        Box::pin(async move {
+            #[cfg(any(feature = "didcomm", feature = "tsp"))]
+            return self.end_session().await;
+            #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
+            false
+        })
+    }
+}
+
 /// A list of resolvers: holders of secrets, never of a session.
 impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
     fn holders(&self) -> Vec<ThreadedSecretsResolver> {

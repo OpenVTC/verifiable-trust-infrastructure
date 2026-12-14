@@ -762,8 +762,19 @@ pub async fn build_app_state(
     // promotion — before the VTA loads its own keys, which a rotation of its own
     // DID may have replaced. A failure here must not become a boot loop: the
     // staging records are inert and the next boot retries.
+    //
+    // A rotation of this VTA's own hosted DID whose entry is not confirmed
+    // published is held: its replaced keys load, as the served document still
+    // lists them, and the supervisor completes it before connecting
+    // (`complete_pending_own_rotation`; #3284 re-review, M1).
     #[cfg(feature = "webvh")]
-    match crate::operations::did_webvh::recover_staged_rotations(&keys_ks, &webvh_ks).await {
+    match crate::operations::did_webvh::recover_staged_rotations(
+        &keys_ks,
+        &webvh_ks,
+        config.vta_did.as_deref(),
+    )
+    .await
+    {
         Ok(report) if report == Default::default() => {}
         Ok(report) => warn!(?report, "recovered interrupted did:webvh key rotations"),
         Err(e) => warn!(error = %e, "could not recover interrupted did:webvh key rotations"),
@@ -3959,6 +3970,37 @@ async fn find_vta_key_records(
     Ok((signing, ka))
 }
 
+/// Complete a rotation of this VTA's own hosted DID that waits for its entry
+/// to be confirmed published (`OWN_ROTATION_PENDING`): ask the host, publish
+/// again with the keys held if it lacks it, then swap the successors in. A
+/// failure leaves the replaced keys in use — the served document still lists
+/// them — and is retried before the next connect attempt (#3284 re-review,
+/// M1).
+#[cfg(feature = "webvh")]
+pub(crate) async fn complete_pending_own_rotation(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    if !crate::operations::did_webvh::OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
+        return;
+    };
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return;
+    };
+    let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(state, resolver);
+    match crate::operations::did_webvh::complete_own_rotation(&deps, &vta_did, state, false).await {
+        Ok(promoted) if promoted.is_empty() => {}
+        Ok(promoted) => warn!(?promoted, "completed a held rotation of this VTA's own DID"),
+        Err(e) => error!(
+            security_alert = true,
+            error = %e,
+            "a rotation of this VTA's own DID is still not confirmed published; this VTA keeps \
+             the keys its published document lists and retries before its next connect"
+        ),
+    }
+}
+
 /// Who a custody refusal of the VTA's own identity keys is audited against.
 const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 
@@ -4095,6 +4137,12 @@ impl MessagingConnect {
             // `SELF_RESOLUTION_FRESH_FOR` answers without a fetch; a failure is
             // never remembered, so an unresolvable VTA re-probes on every
             // attempt, paced by the backoff below.
+            // A rotation of this VTA's own DID held for its publish is
+            // completed before connecting (#3284 re-review, M1): the session
+            // must open with the keys the served document lists.
+            #[cfg(feature = "webvh")]
+            complete_pending_own_rotation(&self.app_state).await;
+
             if probe.is_resolvable().await {
                 match self.connect_once().await {
                     Ok((messaging, end)) => {
@@ -4123,12 +4171,31 @@ impl MessagingConnect {
                             account.abort();
                         }
 
+                        // Read before the teardown, which cancels the end
+                        // signal whatever ended the session (#3284 re-review,
+                        // S2b): whether a rotation of this VTA's own keys
+                        // ended it.
+                        let ended_for_rotation = end.is_cancelled();
+
                         // Session over. Unpublish before tearing down so no
                         // caller packs onto a socket we're about to stop, then
                         // stop it — the mediator allows one socket per DID, so a
                         // reconnect while the old socket still auto-reconnects
-                        // would have the two duel over the slot.
-                        self.app_state.didcomm_bridge.clear_messaging();
+                        // would have the two duel over the slot. The teardown
+                        // also stops its authentication and empties its copy
+                        // of this VTA's keys, so no holder of it acts as this
+                        // VTA again (S2b, L7).
+                        let own_key_ids: Vec<&str> = [
+                            self.app_state.signing_vm_id.as_deref(),
+                            self.app_state.ka_vm_id.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        self.app_state
+                            .didcomm_bridge
+                            .tear_down_session(&messaging.atm, &own_key_ids)
+                            .await;
                         messaging.atm.graceful_shutdown().await;
 
                         if self.shutdown.is_cancelled() {
@@ -4136,7 +4203,7 @@ impl MessagingConnect {
                         }
 
                         let lasted = session_started.elapsed();
-                        if end.is_cancelled() {
+                        if ended_for_rotation {
                             warn!(
                                 session_secs = lasted.as_secs(),
                                 "mediator session ended for a replacement of this VTA's own \

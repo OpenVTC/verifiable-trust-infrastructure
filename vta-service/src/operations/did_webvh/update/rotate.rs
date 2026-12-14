@@ -141,39 +141,18 @@ pub async fn rotate_did_webvh_keys(
     )
     .await?;
 
-    // The VTA's own DID, hosted: the rotation ends the mediator session its
-    // replaced keys authenticated, at the commit (VTI-KEY-125), so the entry
-    // publishing the new keys has to reach the host on a path that needs no
-    // such session — the Trust-Task HTTPS binding. A host reachable only over
-    // TSP or DIDComm could never be sent the entry, and the mediator would
-    // refuse the new keys until it was: the VTA cut off with no way back.
-    // Refused here, before anything is minted (#3284 review, S1).
+    // The VTA's own DID, hosted: remote-first (R2.1; #3284 re-review, M1).
+    // The hosting service verifies the publish's request proof against the
+    // document it serves (`did-hosting-common`'s `TransportBoundVerifier`),
+    // which lists the replaced keys until this entry is published — so the
+    // entry is published signed by the key that document still lists, and
+    // only once the host has it do the successors replace the live secrets
+    // and the session they authenticated end. Until then the successors are
+    // inert staging records nothing uses, and the replaced keys work as
+    // before: they are retired by the publish that names their successors,
+    // and that publish is their last use (VTI-KEY-122, VTI-KEY-125).
     let own_identity = vta_did == Some(record.did.as_str());
-    if own_identity && record.server_id != "serverless" {
-        let server = webvh_store::get_server(deps.webvh_ks, &record.server_id)
-            .await
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_server: {e}")))?
-            .ok_or_else(|| {
-                UpdateDidWebvhError::Publish(format!(
-                    "webvh server `{}` referenced by DID is missing",
-                    record.server_id
-                ))
-            })?;
-        let host = crate::operations::did_webvh::host::host_client(deps, &record.did, &server)
-            .await
-            .map_err(|e| UpdateDidWebvhError::publish_failed("resolve the hosting server", e))?;
-        if !host.reachable_over_https() {
-            return Err(UpdateDidWebvhError::Conflict(format!(
-                "{} is this VTA's own DID, hosted by {}, which advertises no HTTPS endpoint \
-                 (TrustTaskHTTPS, or WebVHHosting at an https:// origin). Rotating this VTA's own \
-                 keys ends its mediator session, which the replaced keys authenticated, so the \
-                 entry publishing the new keys could reach that host over neither TSP nor \
-                 DIDComm, and the mediator would refuse the new keys until it did. Add an HTTPS \
-                 endpoint to the host, or move the DID to a host that has one, then rotate",
-                record.did, server.did
-            )));
-        }
-    }
+    let deferred = own_identity && record.server_id != "serverless";
 
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
         .await
@@ -324,7 +303,7 @@ pub async fn rotate_did_webvh_keys(
     //    sent to it after the rotation published, and swapping the shared
     //    resolver alone left the session on the retired keys until it
     //    reconnected (#3253 review).
-    let own_identity = if own_identity {
+    let own_secrets = if own_identity {
         match identity_secrets {
             Some(holders) => Some((
                 holders,
@@ -343,7 +322,10 @@ pub async fn rotate_did_webvh_keys(
     } else {
         None
     };
-    let on_commit: OnCommit = {
+    // The promotion and the swap: at the commit for every DID but this VTA's
+    // own hosted one, whose are deferred until its entry is published (see
+    // `deferred` above).
+    let finish: OnCommit = {
         let keys_ks = deps.keys_ks.clone();
         let rotated = rotated.clone();
         let prior_version_id = prior_version_id.clone();
@@ -372,11 +354,12 @@ pub async fn rotate_did_webvh_keys(
                     _ => promoted,
                 };
                 // Whatever the promotion returned: the entry publishing the
-                // new keys is committed, so the replaced ones leave every
-                // holder now. A failed promotion is finished by the boot
-                // recovery; returning before the swap left the live session
-                // on the retired keys until a restart (#3268 review).
-                if let Some((holders, secrets)) = own_identity {
+                // new keys is committed (published, for this VTA's own), so
+                // the replaced ones leave every holder now. A failed
+                // promotion is finished by the boot recovery; returning
+                // before the swap left the live session on the retired keys
+                // until a restart (#3268 review).
+                if let Some((holders, secrets)) = own_secrets {
                     install_own_identity(&*holders, &rotated, secrets).await;
                 }
                 if promoted.is_err() {
@@ -386,6 +369,8 @@ pub async fn rotate_did_webvh_keys(
             })
         })
     };
+
+    let mut finish_slot = Some(finish);
 
     // 6. Drive the generic update path. The doc-bearing branch rotates the
     //    authorization keys + pre-rotation as a side effect (see the note above
@@ -409,10 +394,37 @@ pub async fn rotate_did_webvh_keys(
         },
         vta_did,
         channel,
-        Some(on_commit),
+        if deferred { None } else { finish_slot.take() },
     )
     .await;
     let result = match result {
+        // This VTA's own, hosted: the host has the entry, signed by the key
+        // its served document listed. Now the promotion and the swap, in a
+        // task of their own so a request dropped from here still finishes
+        // them; a crash before they run is finished at boot
+        // ([`complete_own_rotation`]).
+        Ok(result) if deferred => {
+            let finish = finish_slot
+                .take()
+                .expect("the deferred finish is not handed to the update");
+            match tokio::spawn(finish()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        did = %record.did, error = %e,
+                        "this VTA's own rotation was published but its records were not \
+                         promoted; the boot recovery promotes them"
+                    );
+                    return Err(e);
+                }
+                Err(e) => {
+                    return Err(UpdateDidWebvhError::Persistence(format!(
+                        "the promotion task failed: {e}"
+                    )));
+                }
+            }
+            result
+        }
         Ok(result) => result,
         Err((e, Commit::NotCommitted)) => {
             // Nothing was written: unstage, leaving the active records as
@@ -431,22 +443,33 @@ pub async fn rotate_did_webvh_keys(
             // case the staging records stay for the boot recovery to promote;
             // unstaging here would leave published keys nobody can re-derive.
             // The next update's reconcile republishes the head.
-            if vta_did == Some(record.did.as_str()) {
-                // This VTA's own: its mediator session was ended at the
-                // commit, and the mediator refuses the new keys until the
-                // entry is published, so the VTA stays off its mediator until
-                // then (#3284 review, S1). The publish needs no session: any
-                // update of the DID sent to this VTA over HTTPS republishes
-                // the unconfirmed head first (the reconcile) and then appends.
+            if deferred {
+                // This VTA's own, hosted, and its entry not confirmed
+                // published: it keeps the keys the served document lists —
+                // the successors stay inert staging records — so its session
+                // and its signatures go on verifying. Completing it asks the
+                // host what it serves, republishes the entry signed by those
+                // keys if the host lacks it, and only then swaps
+                // ([`complete_own_rotation`]): the next update of the DID
+                // does that before anything else, as does a restart, before
+                // it connects (#3284 re-review, M1).
+                OWN_ROTATION_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
                 tracing::error!(
                     security_alert = true,
                     did = %record.did, error = %e,
-                    "a rotation of this VTA's own DID committed locally but did not finish: if \
-                     its entry was not published, the mediator refuses the new keys and this VTA \
-                     stays off its mediator until it is. Publish it over HTTPS with any update of \
-                     the DID, for example `pnm --transport rest did-mgmt dids edit --did {} --ttl \
-                     <seconds> --yes`",
+                    "a rotation of this VTA's own DID committed locally but its entry is not \
+                     confirmed published; this VTA keeps its current keys, which the published \
+                     document still lists, until it is. Complete it with any update of the DID, \
+                     for example `pnm --transport rest did-mgmt dids edit --did {} --ttl \
+                     <seconds> --yes` (it republishes the entry, then swaps the keys), or by \
+                     restarting the VTA",
                     record.did
+                );
+            } else if own_identity {
+                tracing::error!(
+                    security_alert = true,
+                    did = %record.did, error = %e,
+                    "a rotation of this VTA's own DID committed locally but a later step failed"
                 );
             } else {
                 tracing::warn!(
@@ -599,7 +622,20 @@ pub struct StagedRotationRecovery {
     pub retired: Vec<String>,
     /// Staging records removed because the log never published their key.
     pub removed: Vec<String>,
+    /// Method ids of this VTA's own hosted DID whose staged key its local log
+    /// publishes but whose entry is not confirmed published: left staged, the
+    /// replaced keys still active, until [`complete_own_rotation`] confirms
+    /// it (#3284 re-review, M1).
+    pub held: Vec<String>,
 }
+
+/// Set while a rotation of this VTA's own hosted DID waits for its entry to
+/// be confirmed published ([`complete_own_rotation`]): by the boot recovery
+/// that held one, and by a rotation whose publish went unconfirmed. Read by
+/// the messaging supervisor before it connects, so a restart completes the
+/// rotation before its first connect.
+pub static OWN_ROTATION_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Finish, at boot, every rotation a crash interrupted between its log write
 /// and its promotion.
@@ -616,9 +652,37 @@ pub struct StagedRotationRecovery {
 /// A staging record is left untouched — and logged — when the method's active
 /// record belongs to another context, or the DID's log cannot be parsed: those
 /// need an operator, not a guess.
+///
+/// `own_did` is this VTA's own DID. A rotation of it that its local log
+/// commits but whose entry is not confirmed published (its hosting server's
+/// `published` marker short of the local head) is held, not promoted: the
+/// served document still lists the replaced keys, which the VTA keeps until
+/// [`complete_own_rotation`] confirms the entry — promoting at boot would
+/// load successors the host and the mediator refuse, and sign the republish
+/// with a key the served document does not list (#3284 re-review, M1).
 pub async fn recover_staged_rotations(
     keys_ks: &KeyspaceHandle,
     webvh_ks: &KeyspaceHandle,
+    own_did: Option<&str>,
+) -> Result<StagedRotationRecovery, AppError> {
+    let report = recover(keys_ks, webvh_ks, own_did, None, true).await?;
+    if !report.held.is_empty() {
+        OWN_ROTATION_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(report)
+}
+
+/// [`recover_staged_rotations`], taking each DID's update lock unless the
+/// caller holds it (`lock`). With `only`, for that DID alone and promotion
+/// only: a staging record its local head does not publish is a rotation still
+/// in progress — the completion runs inside an update, the rotation's own
+/// included — and is left as it is.
+async fn recover(
+    keys_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    own_did: Option<&str>,
+    only: Option<&str>,
+    lock: bool,
 ) -> Result<StagedRotationRecovery, AppError> {
     let mut report = StagedRotationRecovery::default();
     // Per DID: the (versionId, document) of every log entry, or `None` for a
@@ -634,11 +698,20 @@ pub async fn recover_staged_rotations(
         };
         let vm_id = vm_id.to_string();
         let Some((did, _)) = vm_id.split_once('#') else {
-            keys_ks.remove(store_key(&staged.key_id)).await?;
-            report.removed.push(staged.key_id.clone());
+            if only.is_none() {
+                keys_ks.remove(store_key(&staged.key_id)).await?;
+                report.removed.push(staged.key_id.clone());
+            }
             continue;
         };
-        let _guard = DID_UPDATE_LOCKS.acquire(did).await;
+        if only.is_some_and(|o| o != did) {
+            continue;
+        }
+        let _guard = if lock {
+            Some(DID_UPDATE_LOCKS.acquire(did).await)
+        } else {
+            None
+        };
 
         if !logs.contains_key(did) {
             let entries = match webvh_store::get_did_log(webvh_ks, did).await? {
@@ -676,6 +749,18 @@ pub async fn recover_staged_rotations(
         let publishes = |k: &Option<String>| k.as_deref() == Some(staged.public_key.as_str());
 
         if history.last().is_some_and(|(_, k)| publishes(k)) {
+            if own_did == Some(did)
+                && let Some((head, _)) = history.last()
+                && !own_head_confirmed(webvh_ks, did, head).await?
+            {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    "a rotation of this VTA's own DID is not confirmed published; its replaced \
+                     key stays in use until it is"
+                );
+                report.held.push(vm_id);
+                continue;
+            }
             let active: Option<KeyRecord> = keys_ks.get(store_key(&vm_id)).await?;
             let already = active
                 .as_ref()
@@ -715,6 +800,8 @@ pub async fn recover_staged_rotations(
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");
             report.promoted.push(vm_id);
+        } else if only.is_some() {
+            continue;
         } else if let Some(last) = history.iter().rposition(|(_, k)| publishes(k)) {
             let retired_id = format!("{vm_id}@{}", history[last].0);
             if keys_ks
@@ -736,6 +823,292 @@ pub async fn recover_staged_rotations(
         }
     }
     Ok(report)
+}
+
+/// Whether the entry `head` of this VTA's own DID `did` is confirmed on its
+/// hosting server (the `published` marker names it); always for a DID no
+/// server hosts.
+async fn own_head_confirmed(
+    webvh_ks: &KeyspaceHandle,
+    did: &str,
+    head: &str,
+) -> Result<bool, AppError> {
+    let Some(record) = webvh_store::get_did(webvh_ks, did).await? else {
+        return Ok(true);
+    };
+    if record.server_id == "serverless" {
+        return Ok(true);
+    }
+    Ok(webvh_store::get_published_version(webvh_ks, did)
+        .await?
+        .as_deref()
+        == Some(head))
+}
+
+/// Finish a rotation of this VTA's own hosted DID that is staged but not
+/// confirmed published (#3284 re-review, M1), remote first (R2.1):
+///
+/// 1. Unless the `published` marker already names the local head, ask the
+///    host which version it serves. When it serves the head (a publish that
+///    landed before a crash, or whose reply was lost), the marker is healed.
+///    Otherwise the head is published again, signed by the keys the served
+///    document still lists — the ones the VTA still holds — and the marker
+///    set once the host has it. A failure returns here with nothing changed.
+/// 2. Only then are the staged records promoted (the replaced ones retired
+///    to history), and the successors swapped into every holder of the
+///    VTA's live secrets, the session the replaced keys authenticated ended
+///    ([`replace_own_secrets`](crate::operations::own_identity::replace_own_secrets)).
+///
+/// Run before anything else by every update of the DID (the reconcile, with
+/// `locked`, as the update holds the DID's lock), by a restart before it
+/// connects, and so by the recovery command a stalled rotation's alert names.
+/// Returns the method ids promoted; none when nothing was staged.
+pub(crate) async fn complete_own_rotation(
+    deps: &super::super::WebvhDeps<'_>,
+    vta_did: &str,
+    holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    locked: bool,
+) -> Result<Vec<String>, UpdateDidWebvhError> {
+    let persistence =
+        |what: &str, e: AppError| UpdateDidWebvhError::Persistence(format!("{what}: {e}"));
+    let _guard = if locked {
+        None
+    } else {
+        Some(DID_UPDATE_LOCKS.acquire(vta_did).await)
+    };
+    let staged = own_staged(deps.keys_ks, vta_did)
+        .await
+        .map_err(|e| persistence("read staged rotations", e))?;
+    if staged.is_empty() {
+        OWN_ROTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Ok(Vec::new());
+    }
+    let Some(record) = webvh_store::get_did(deps.webvh_ks, vta_did)
+        .await
+        .map_err(|e| persistence("get_did", e))?
+    else {
+        return Ok(Vec::new());
+    };
+    let log = webvh_store::get_did_log(deps.webvh_ks, vta_did)
+        .await
+        .map_err(|e| persistence("get_did_log", e))?
+        .ok_or_else(|| UpdateDidWebvhError::Library(format!("DID log missing for {vta_did}")))?;
+    let head = state_from_jsonl(&log)?
+        .log_entries()
+        .last()
+        .map(|e| e.get_version_id().to_string())
+        .ok_or_else(|| UpdateDidWebvhError::Library(format!("{vta_did} has no log entries")))?;
+
+    if !own_head_confirmed(deps.webvh_ks, vta_did, &head)
+        .await
+        .map_err(|e| persistence("get_published_version", e))?
+    {
+        let server = webvh_store::get_server(deps.webvh_ks, &record.server_id)
+            .await
+            .map_err(|e| persistence("get_server", e))?
+            .ok_or_else(|| {
+                UpdateDidWebvhError::Publish(format!(
+                    "webvh server `{}` referenced by DID is missing",
+                    record.server_id
+                ))
+            })?;
+        let asked = crate::operations::did_webvh::host::latest_version_on_server(
+            deps,
+            vta_did,
+            &server,
+            &record.mnemonic,
+            None,
+        )
+        .await;
+        let served = match asked {
+            Ok(served) => served,
+            // The host verifies every request against the document it serves,
+            // so once that document is the rotation it refuses the replaced
+            // key — its `did/info` included — and nothing the VTA could sign
+            // with the keys it holds would reach it. What it publishes is read
+            // instead the way the mediator and every peer read it: resolved,
+            // anonymously, never from the copy this VTA seeded from its local
+            // log. If it lists every staged key, the rotation is published.
+            Err(e) => {
+                let doc = published_own_document(deps.did_resolver, vta_did)
+                    .await
+                    .map_err(|r| {
+                        UpdateDidWebvhError::publish_failed(
+                            "did/info",
+                            AppError::Internal(format!("{e}; resolving it: {r}")),
+                        )
+                    })?;
+                if !publishes_staged(deps.keys_ks, &doc, vta_did, &staged)
+                    .await
+                    .map_err(|e| persistence("read staged rotations", e))?
+                {
+                    return Err(UpdateDidWebvhError::publish_failed("did/info", e));
+                }
+                Some(head.clone())
+            }
+        };
+        if served.as_deref() != Some(head.as_str()) {
+            // Signed by the keys the served document lists: the ones held.
+            crate::operations::did_webvh::host::publish_log_to_server(
+                deps,
+                vta_did,
+                &server,
+                &record.mnemonic,
+                &log,
+                None,
+            )
+            .await
+            .map_err(|e| UpdateDidWebvhError::publish_failed("republish own rotation", e))?;
+        }
+        webvh_store::set_published_version(deps.webvh_ks, vta_did, &head)
+            .await
+            .map_err(|e| persistence("set_published_version", e))?;
+    }
+
+    let report = recover(
+        deps.keys_ks,
+        deps.webvh_ks,
+        Some(vta_did),
+        Some(vta_did),
+        false,
+    )
+    .await
+    .map_err(|e| persistence("promote own rotation", e))?;
+    if report.promoted.is_empty() {
+        // Staged by a rotation still in progress: nothing committed to finish.
+        return Ok(Vec::new());
+    }
+    let mut retired = Vec::new();
+    let mut secrets = Vec::new();
+    for vm_id in &report.promoted {
+        let Some(promoted) = deps
+            .keys_ks
+            .get::<KeyRecord>(store_key(vm_id))
+            .await
+            .map_err(|e| persistence("read promoted key", e))?
+        else {
+            continue;
+        };
+        retired.push(vm_id.clone());
+        if !resolver_holds(&promoted.key_type) {
+            continue;
+        }
+        match own_record_secret(deps, &promoted).await {
+            Ok(mut secret) => {
+                secret.id = vm_id.clone();
+                secrets.push(secret);
+            }
+            Err(e) => tracing::error!(
+                security_alert = true,
+                vm_id = %vm_id, error = %e,
+                "a rotated key of this VTA's own DID could not be derived for its live \
+                 secrets; it was taken out of them with no successor: restart the VTA"
+            ),
+        }
+    }
+    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
+    OWN_ROTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    tracing::warn!(
+        did = %vta_did,
+        promoted = ?report.promoted,
+        "completed a rotation of this VTA's own DID once its entry was confirmed published"
+    );
+    Ok(report.promoted)
+}
+
+/// What a resolver reads for this VTA's own DID now, as a JSON document:
+/// fetched afresh, never the copy this VTA seeded into its cache from its
+/// local log at the commit.
+async fn published_own_document(
+    resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
+    did: &str,
+) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(doc) = published_hook::get(did) {
+        return Ok(doc);
+    }
+    resolver.remove(did).await;
+    let resolved = resolver.resolve(did).await.map_err(|e| e.to_string())?;
+    serde_json::to_value(&resolved.doc).map_err(|e| e.to_string())
+}
+
+/// Whether `doc` publishes the key of every staging record in `staged`.
+async fn publishes_staged(
+    keys_ks: &KeyspaceHandle,
+    doc: &Value,
+    did: &str,
+    staged: &[String],
+) -> Result<bool, AppError> {
+    for id in staged {
+        let Some(record) = keys_ks.get::<KeyRecord>(store_key(id)).await? else {
+            return Ok(false);
+        };
+        let Some((vm_id, _)) = id.split_once(STAGING_MARK) else {
+            return Ok(false);
+        };
+        if published_key(doc, did, vm_id).as_deref() != Some(record.public_key.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(!staged.is_empty())
+}
+
+/// Test seam: the document [`published_own_document`] answers for a DID,
+/// standing for the network resolution a unit test cannot make.
+#[cfg(test)]
+pub(crate) mod published_hook {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static PUBLISHED: LazyLock<Mutex<HashMap<String, serde_json::Value>>> =
+        LazyLock::new(Default::default);
+
+    pub(crate) fn set(did: &str, doc: serde_json::Value) {
+        PUBLISHED.lock().unwrap().insert(did.to_string(), doc);
+    }
+
+    pub(super) fn get(did: &str) -> Option<serde_json::Value> {
+        PUBLISHED.lock().unwrap().get(did).cloned()
+    }
+}
+
+/// The staging records of rotations of `did`'s methods.
+async fn own_staged(keys_ks: &KeyspaceHandle, did: &str) -> Result<Vec<String>, AppError> {
+    let prefix = format!("{did}#");
+    let mut out = Vec::new();
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Ok(staged) = serde_json::from_slice::<KeyRecord>(&value) else {
+            continue;
+        };
+        if staged.key_id.starts_with(&prefix) && staged.key_id.contains(STAGING_MARK) {
+            out.push(staged.key_id);
+        }
+    }
+    Ok(out)
+}
+
+/// A promoted own key's secret, derived under its record's context and seed
+/// generation.
+async fn own_record_secret(
+    deps: &super::super::WebvhDeps<'_>,
+    record: &KeyRecord,
+) -> Result<Secret, AppError> {
+    let context_id = record
+        .context_id
+        .as_deref()
+        .ok_or_else(|| AppError::Internal(format!("{} names no context", record.key_id)))?;
+    let context = crate::contexts::get_context(deps.contexts_ks, context_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("context `{context_id}` is missing")))?;
+    crate::keys::custody::derive_secret_in_base(
+        deps.keys_ks,
+        deps.key_engine,
+        record.seed_id,
+        &context.base_path,
+        &record.derivation_path,
+        &record.key_type,
+    )
+    .await
 }
 
 /// The `publicKeyMultibase` `doc` publishes under `vm_id`, declared or

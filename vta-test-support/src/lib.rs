@@ -36,6 +36,13 @@ pub const STUB_WEBVH_DID_URL: &str = "https://webvh-host.test/dids/persona/did.j
 /// - a request without a proof made for `authentication` is refused with
 ///   `proofRequired` / `proofInvalid`, so a VTA that stopped signing would fail
 ///   every round-trip rather than pass against a lenient stub;
+/// - a request whose issuer is a DID this host serves has its proof verified
+///   against the issuer's document **as this host serves it** — the head of
+///   the log it holds — as the real control plane's `TransportBoundVerifier`
+///   does: a key the served document does not list under `authentication` is
+///   `proofInvalid`, however valid the new log being published (#3284
+///   re-review, M1). An issuer it does not serve (the test VTA's `did:key`) is
+///   checked for its proof's purpose only;
 /// - each request payload must parse as the generated type for its task
 ///   (unknown members refused), so a wrong shape is `malformedRequest`;
 /// - every answer is a `#response` threaded to the request, addressed back to
@@ -276,6 +283,11 @@ impl StubWebvhHost {
             .insert(slot.to_string(), log.to_string());
     }
 
+    /// The log the host serves for `slot`, if any.
+    pub fn served_log(&self, slot: &str) -> Option<String> {
+        self.logs.lock().unwrap().get(slot).cloned()
+    }
+
     /// How many `did/delete` requests the host has accepted.
     pub fn deletes(&self) -> usize {
         self.deletes.load(std::sync::atomic::Ordering::SeqCst)
@@ -290,6 +302,42 @@ impl StubWebvhHost {
 
 /// The `versionId` of the last log each slot was published with.
 type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+/// The document `did` has at the head of a log this host serves, if it serves
+/// one for it.
+fn served_document(logs: &StubHeads, did: &str) -> Option<serde_json::Value> {
+    logs.lock().unwrap().values().find_map(|log| {
+        let head: serde_json::Value =
+            serde_json::from_str(log.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
+        (head["state"]["id"] == did).then(|| head["state"].clone())
+    })
+}
+
+/// Verify `doc`'s proof against `served`, the issuer's document as this host
+/// serves it, and bind the proven signer to the issuer.
+async fn verify_against_served(
+    doc: &serde_json::Value,
+    issuer: &str,
+    served: serde_json::Value,
+) -> Result<(), String> {
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    let document: affinidi_tdk::did_common::Document =
+        serde_json::from_value(served).map_err(|e| format!("served document: {e}"))?;
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .map_err(|e| format!("resolver: {e}"))?;
+    resolver.add_did_document(issuer, document).await;
+    let signer = vta_sdk::trust_task_proof::verify_trust_task_proof_value(
+        doc,
+        &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
+    )
+    .await
+    .map_err(|e| format!("the proof does not verify against the issuer's served document: {e}"))?;
+    if signer != issuer {
+        return Err(format!("signed by {signer}, not the issuer {issuer}"));
+    }
+    Ok(())
+}
 
 /// The `versionId` of a `did.jsonl`'s last entry.
 fn last_version_id(did_log: &str) -> Option<String> {
@@ -402,6 +450,13 @@ async fn stub_host_answer(
     }
     if doc["recipient"] != STUB_WEBVH_SERVER_DID {
         return error("malformedRequest", "not addressed to this service");
+    }
+    // An issuer this host serves: its proof, against the document served now.
+    if doc.get("proof").is_some()
+        && let Some(served) = served_document(logs, &requester)
+        && let Err(e) = verify_against_served(doc, &requester, served).await
+    {
+        return error("proofInvalid", &e);
     }
 
     let payload = doc["payload"].clone();

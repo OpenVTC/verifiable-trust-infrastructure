@@ -1987,21 +1987,71 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     re-opens a websocket (`send_message_inner` posts over REST when the
     profile's socket channel is gone), so no late handler puts a second socket
     beside the new session.
-- **The publish of the VTA's own rotated `did:webvh`** (#3284 review, S1).
-  The swap and the end run at the local commit, before the publish, and the
-  old key must not authenticate the transport afterwards. So the publish goes
-  over a path that needs no session: the request's seam was built before the
-  rotation, its TSP sender is now dead and dropped, DIDComm is unpublished,
-  and the host is reached over its Trust-Task HTTPS binding. A hosted own DID
-  whose host advertises no HTTPS endpoint is refused before anything is minted
-  (`Conflict`): its entry could never be published, and the mediator would
-  refuse the new keys for good. A publish that fails anyway is a
-  `security_alert` naming the recovery (`pnm --transport rest did-mgmt dids
-  edit --did <did> --ttl <seconds> --yes`, whose reconcile republishes the
-  head). Ordering the end after a confirmed publish was rejected: it would
-  have the retired key's session carry traffic after the swap. Building a TSP
-  sender from a reconnected session was rejected: no session can authenticate
-  with the new key until the entry is published.
+- **The publish of the VTA's own rotated `did:webvh` comes first** (#3284
+  re-review, M1, R2.1). The hosting service checks every request's proof
+  against the issuer's document as it serves it (`did-hosting-common`'s
+  `TransportBoundVerifier`, with one forced re-resolution that fetches the same
+  served log). Its log-entry proof, made with the webvh update keys,
+  authorises the entry, not the Trust Task. #3268's swap at the local commit
+  therefore signed the publish with the successor, which the served document
+  does not list, so it was refused over every transport. #3284 then added the
+  session end, which made that a permanent lockout: the recovery and a restart
+  were signed the same way, and the mediator refused the successor too. The
+  HTTPS pre-check of the previous round is removed: the path was never the
+  problem. Now:
+  - for the VTA's own hosted DID, the commit stages only. The entry is
+    published signed by the key the served document lists, over whatever
+    transport the seam picks, the live session included;
+  - only once the host has it are the records promoted (the replaced ones
+    retired to history), the successors swapped into every holder and the
+    session ended (`rotate_did_webvh_keys`'s deferred `finish`, in a task of
+    its own). The trust-task handler runs the whole rotation in a task of its
+    own too, so a dropped request cannot stop it between the publish and the
+    swap;
+  - that publish is the replaced key's last use. It is retired by the entry
+    naming its successor, and retired at the swap in every holder
+    (VTI-KEY-125). Before the confirmation nothing uses the successor (an
+    inert staging record), and the replaced key works as before;
+  - an unconfirmed publish keeps the replaced keys and staging records, sets
+    `OWN_ROTATION_PENDING`, and raises a `security_alert` naming a recovery
+    that works: any update of the DID, or a restart.
+    `complete_own_rotation`, run by every update's reconcile before anything
+    else and by the supervisor before each connect while pending, works like
+    this:
+    - unless the `published` marker names the head, it asks the host
+      (`did/info`, signed with the held key) and publishes again if the host
+      lacks the head;
+    - when the host already serves the rotation (a lost reply, or a crash
+      between its confirmation and the swap), it refuses the held key, its
+      `did/info` included. The completion then reads the published document
+      as a resolver does (the local seed evicted) and confirms if it lists
+      every staged key. It never signs with the successor to find out;
+    - then it promotes and swaps;
+  - at boot, `recover_staged_rotations` holds the VTA's own unconfirmed
+    rotation (`held`) instead of promoting it, so the held keys load, and the
+    supervisor completes it before its first connect. Promotion-only from the
+    completion leaves an in-progress rotation's staging records alone: it runs
+    inside the rotation's own update;
+  - `did:webs` was reviewed for the same ordering and already publishes first
+    (`rotate_did_webs_role_keys`: "Publish, then commit"). Its replaced keys
+    leave the holders only after the publish.
+- **Every teardown reaches the session's ATM** (#3284 re-review, S2b, L7).
+  `clear_messaging` dropped the end signal without cancelling it, so a session
+  that ended on its own just before a rotation kept a live-looking transport,
+  the retired keys in its ATM's resolver, and its cached token. Now:
+  - every clear cancels the signal (the supervisor reads "ended for rotation"
+    before the teardown);
+  - the supervisor's teardown (`DIDCommBridge::tear_down_session`) stops the
+    ATM's authentication task (`AuthenticationCache::terminate`, which waits
+    for it and cancels authentications in flight, so none caches a token
+    afterwards and nothing holding the ATM authenticates again);
+  - it also takes the own keys out of the ATM's copy;
+  - `end_session` terminates an ended session's authentication the same way.
+    A harness's kept wiring is invalidated, and the invalidation is waited
+    for: an `authenticated()` query after it is answered in order. Only there
+    can an authentication already in flight still cache, as documented;
+  - the transient mediator-switch prover holds `OWN_SECRETS_LOCK` for its
+    whole life, so no rotation coexists with it.
 - **The reply of a rotation sent over DIDComm or TSP is lost** (#3284 review,
   L1): it is answered on the session the rotation ends. Documented: send an
   own-identity rotation over REST (`docs/02-vta/mediator-connection.md`).
@@ -2009,14 +2059,14 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   guaranteed send stays in the outbox for the next session, as for any
   reconnect. The connection state reads from the transport, so it goes false
   with the socket. Nothing is latched.
-- **The cost.** The swap of the VTA's own `did:webvh` runs at the local
-  commit, before the entry is published, so the mediator can refuse the new
-  key until the entry is published and it resolves the new document — and,
-  past the publish, for as long as its DID-resolution cache holds the old
-  document (up to its TTL; #3284 review, N2). The reconnect backoff (cap
-  `reconnect_backoff_cap_secs`, default never giving up) covers that. It is
-  availability given up in the key's favour, the same trade-off the swap
-  itself makes.
+- **The cost.** The swap of the VTA's own `did:webvh` runs once the host
+  confirms the entry. The session it ends reconnects with the successor,
+  which the mediator refuses for as long as its DID-resolution cache holds
+  the old document (up to its TTL; #3284 review, N2). The reconnect backoff
+  (cap `reconnect_backoff_cap_secs`, default never giving up) covers that.
+  It is availability given up in the key's favour, the same trade-off the
+  swap itself makes. An unconfirmed publish costs nothing more: the VTA keeps
+  the keys the published document lists until it is confirmed.
 - **The holder trait** (#3284 review, L2, L3, N3). `end_sessions` is a
   required method returning a future, with no default: a holder that forgot
   it would silently keep a session a retired key authenticated (a breaking
@@ -2038,6 +2088,16 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   - `didcomm_bridge::tests::ending_a_session_cancels_its_signal_once`.
   - The two connect-race tests, which now also assert that the session is
     ended.
+  - `an_own_hosted_rotation_publishes_with_the_served_key_then_swaps`,
+    against the stub host, which now verifies the request proof of a DID it
+    serves against the document it serves. With the old ordering this test
+    fails with `proofInvalid`.
+  - `an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it`:
+    a refused publish keeps the keys, a restart holds the rotation, and a
+    `ttl` update completes it and then publishes signed by the successor.
+  - `a_served_but_unconfirmed_own_rotation_is_completed_without_a_republish`
+    (a lost reply).
+  - `didcomm_bridge::tests::a_torn_down_session_keeps_no_key_and_cannot_authenticate`.
   - No test runs a live mediator reconnect. The supervisor's teardown and
     reconnect path is the one every ended session already takes.
 

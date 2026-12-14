@@ -171,8 +171,14 @@ When adding a flow, add it here and a line to the root index.
   copies stay dead too: every `TspTransport` taken from it refuses to send,
   the inbound handlers check its end signal before replying, and its cached
   mediator token is invalidated, so nothing sends on the retired key's
-  authorization (#3284 review). A rotation of the VTA's own hosted `did:webvh`
-  publishes over HTTPS and is refused when the host has no HTTPS endpoint.
+  authorization (#3284 review); every teardown cancels the end signal, stops
+  the ATM's authentication task and empties its copy of the own keys
+  (`DIDCommBridge::tear_down_session`). A rotation of the VTA's own hosted
+  `did:webvh` publishes first, signed by the key the served document lists,
+  and swaps only once the host has it (`complete_own_rotation` finishes one
+  left unconfirmed: on the next update of the DID, or at boot before the
+  connect) — never sign the publish with the successor, which the host
+  refuses (#3284 re-review, M1).
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,
