@@ -13,15 +13,31 @@
 //!
 //! | Purpose | Key-role document (`keyRoles`) | Otherwise |
 //! |---|---|---|
+//! | attestation artefacts (credentials, status lists) | every `keyRoles.attestation` key, in document order | none listed: the one signing key signs them |
 //! | signing (credentials, proofs) | `keyRoles.attestation[0]` | `assertionMethod[0]`, else `authentication[0]` |
-//! | authentication (DIDComm, sessions) | `keyRoles.operational[0]` | `authentication[0]` |
+//! | authentication (Trust Tasks, DIDComm, sessions) | `keyRoles.operational[0]`, else `authentication[0]` | `authentication[0]` |
 //! | key agreement | `keyRoles.messaging[0]` | `keyAgreement[0]` |
-//! | sealed-transfer producer assertion | `keyRoles.attestation[0]` | the `assertionMethod` entry whose fragment is `sealed-transfer-0`, as a VTA's own `did:webvh` publishes it |
+//! | sealed-transfer producer assertion | the authentication (`operational`) key | the `assertionMethod` entry whose fragment is `sealed-transfer-0`, as a VTA's own `did:webvh` publishes it |
 //!
 //! For a `did:webvh` node minted by this workspace these are exactly
 //! `#key-0`, `#key-0`, `#key-1` and `#sealed-transfer-0`, so nothing a webvh
 //! peer sees changes. A node's secrets must be held under the same ids, which
 //! is what a peer and a mediator match on.
+//!
+//! # Key roles
+//!
+//! A key-role identity (level 2 or 3) signs by role (VTI-KEY-072): its
+//! `attestation` keys sign attestation artefacts (VTI-KEY-080, VTI-KEY-082)
+//! and nothing else (VTI-VTA-009), and its `operational` key signs everything
+//! else it signs (VTI-KEY-081, VTI-KEY-082). A sealed-transfer producer
+//! assertion tells the bundle's one recipient which node sealed it: it asserts
+//! no decision about anyone's membership, standing, authority or status, so
+//! under VTI-KEY-082 it is not an attestation artefact and is signed with the
+//! `operational` key. A key-role document that offers only an `attestation`
+//! key for authentication is refused ([`NodeKeyError::NoOperationalKey`])
+//! rather than that key being used for operational material. An `update` key
+//! is no verification method of the document (VTI-KEY-072), so no id here is
+//! one.
 
 use serde_json::Value;
 
@@ -29,14 +45,22 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NodeKeyIds {
-    /// The key that signs credentials and Data-Integrity proofs.
+    /// The key that signs credentials and Data-Integrity proofs: a key-role
+    /// identity's first `attestation` key.
     pub signing: String,
-    /// The key that authenticates the node (DIDComm, sessions).
+    /// The key that authenticates the node (Trust Tasks, DIDComm, sessions):
+    /// a key-role identity's `operational` key (VTI-KEY-081).
     pub authentication: String,
     /// The key agreement key, if the document lists one.
     pub key_agreement: Option<String>,
-    /// The key that signs sealed-transfer producer assertions, if any.
+    /// The key that signs sealed-transfer producer assertions, if any: a
+    /// key-role identity's `operational` key (VTI-KEY-082).
     pub sealed_transfer: Option<String>,
+    /// Every key the document binds to the `attestation` role, in document
+    /// order: an Ed25519 key and its ML-DSA-44 sibling alike (VTI-KEY-080,
+    /// VTI-KEY-103). Empty for a document without key roles, whose one
+    /// signing key ([`Self::signing`]) signs its attestation artefacts.
+    pub attestation: Vec<String>,
 }
 
 /// Why a document gives no key ids.
@@ -46,6 +70,15 @@ pub enum NodeKeyError {
     /// The document lists no signing key in any relationship.
     #[error("the DID document of {0} lists no signing key")]
     NoSigningKey(String),
+    /// A key-role document gives no `operational` key to authenticate and
+    /// sign operational material with, only a key bound to `attestation`,
+    /// which signs nothing but attestation artefacts (VTI-KEY-081,
+    /// VTI-KEY-082, VTI-VTA-009).
+    #[error(
+        "the DID document of {0} binds key roles but gives no operational key that is not an \
+         attestation key"
+    )]
+    NoOperationalKey(String),
 }
 
 /// The sealed-transfer key's fragment in a VTA's own `did:webvh`.
@@ -59,14 +92,17 @@ impl NodeKeyIds {
     /// [`NodeKeyError::NoSigningKey`] if the document lists no signing key.
     pub fn from_document(did: &str, document: &Value) -> Result<Self, NodeKeyError> {
         let roles = document.get("keyRoles").filter(|r| r.is_object());
-        let role = |name: &str| -> Option<String> {
-            roles?
-                .get(name)?
-                .as_array()?
-                .iter()
-                .find_map(|v| v.as_str())
-                .map(|id| absolute(did, id))
+        let role_keys = |name: &str| -> Vec<String> {
+            roles
+                .and_then(|r| r.get(name))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(entry_id)
+                .map(|id| absolute(did, &id))
+                .collect()
         };
+        let role = |name: &str| -> Option<String> { role_keys(name).into_iter().next() };
         let first = |relationship: &str| -> Option<String> {
             document
                 .get(relationship)?
@@ -77,16 +113,25 @@ impl NodeKeyIds {
         };
 
         if roles.is_some() {
-            let signing = role("attestation")
+            let attestation = role_keys("attestation");
+            let signing = attestation
+                .first()
+                .cloned()
                 .or_else(|| first("assertionMethod"))
                 .ok_or_else(|| NodeKeyError::NoSigningKey(did.to_string()))?;
+            // Operational material (Trust Tasks, messaging, the sealed-transfer
+            // producer assertion) is signed with the `operational` key, never
+            // with an `attestation` key (VTI-KEY-081, VTI-KEY-082, VTI-VTA-009).
+            let authentication = role("operational")
+                .or_else(|| first("authentication"))
+                .filter(|id| !attestation.contains(id))
+                .ok_or_else(|| NodeKeyError::NoOperationalKey(did.to_string()))?;
             return Ok(Self {
-                authentication: role("operational")
-                    .or_else(|| first("authentication"))
-                    .unwrap_or_else(|| signing.clone()),
                 key_agreement: role("messaging").or_else(|| first("keyAgreement")),
-                sealed_transfer: Some(signing.clone()),
+                sealed_transfer: Some(authentication.clone()),
+                authentication,
                 signing,
+                attestation,
             });
         }
 
@@ -106,6 +151,7 @@ impl NodeKeyIds {
             key_agreement: first("keyAgreement"),
             sealed_transfer,
             signing,
+            attestation: Vec::new(),
         })
     }
 
@@ -118,6 +164,7 @@ impl NodeKeyIds {
             authentication: format!("{did}#key-0"),
             key_agreement: Some(format!("{did}#key-1")),
             sealed_transfer: Some(format!("{did}#{SEALED_TRANSFER_FRAGMENT}")),
+            attestation: Vec::new(),
         }
     }
 }
@@ -273,15 +320,101 @@ mod tests {
         });
         let ids = NodeKeyIds::from_document(did, &doc).unwrap();
         assert_eq!(ids.signing, format!("{did}#DAttest"));
+        assert_eq!(ids.attestation, vec![format!("{did}#DAttest")]);
         assert_eq!(ids.authentication, format!("{did}#DOper"));
         assert_eq!(
             ids.key_agreement.as_deref(),
             Some(format!("{did}#CMsg").as_str())
         );
+    }
+
+    /// A key-role document as the `vta-key-roles` template shapes it: an
+    /// Ed25519 and an ML-DSA-44 `attestation` key, an `operational` key and a
+    /// `messaging` key.
+    fn level_two_document(did: &str) -> Value {
+        json!({
+            "id": did,
+            "assertionMethod": ["#DAttest", "#MlDsaAttest"],
+            "authentication": ["#DOper"],
+            "keyAgreement": ["#CMsg"],
+            "keyRoles": {
+                "attestation": ["#DAttest", "#MlDsaAttest"],
+                "operational": ["#DOper"],
+                "messaging": ["#CMsg"],
+            },
+        })
+    }
+
+    /// VTI-VTA-009, VTI-KEY-082: a sealed-transfer producer assertion tells
+    /// the bundle's one recipient which node sealed it, asserting no decision
+    /// about anyone's membership, standing, authority or status, so it is
+    /// operational material: signed with the `operational` key, never an
+    /// `attestation` key.
+    #[test]
+    fn vti_vta_009_sealed_transfer_is_operational() {
+        let did = "did:webs:host.example:EAid";
+        let ids = NodeKeyIds::from_document(did, &level_two_document(did)).unwrap();
         assert_eq!(
             ids.sealed_transfer.as_deref(),
-            Some(format!("{did}#DAttest").as_str())
+            Some(format!("{did}#DOper").as_str())
         );
+        assert_eq!(
+            ids.sealed_transfer.as_deref(),
+            Some(ids.authentication.as_str())
+        );
+        for attestation in &ids.attestation {
+            assert_ne!(ids.sealed_transfer.as_ref(), Some(attestation));
+            assert_ne!(&ids.authentication, attestation);
+        }
+    }
+
+    /// VTI-KEY-080, VTI-KEY-103: every `attestation` key is listed, in
+    /// document order, the post-quantum one included; `signing` stays the
+    /// first.
+    #[test]
+    fn vti_key_103_every_attestation_key_is_listed() {
+        let did = "did:webvh:QmScid:vta.example";
+        let ids = NodeKeyIds::from_document(did, &level_two_document(did)).unwrap();
+        assert_eq!(
+            ids.attestation,
+            vec![format!("{did}#DAttest"), format!("{did}#MlDsaAttest")]
+        );
+        assert_eq!(ids.signing, ids.attestation[0]);
+    }
+
+    /// VTI-KEY-081, VTI-VTA-009: a key-role document whose only candidate for
+    /// operational material is an `attestation` key is refused, rather than
+    /// that key being used to authenticate and seal.
+    #[test]
+    fn vti_key_081_a_key_role_document_without_an_operational_key_is_refused() {
+        let did = "did:webs:host.example:EAid";
+        for doc in [
+            json!({
+                "id": did,
+                "assertionMethod": ["#DAttest"],
+                "authentication": ["#DAttest"],
+                "keyRoles": { "attestation": ["#DAttest"] },
+            }),
+            json!({
+                "id": did,
+                "assertionMethod": ["#DAttest"],
+                "keyRoles": { "attestation": ["#DAttest"] },
+            }),
+        ] {
+            assert_eq!(
+                NodeKeyIds::from_document(did, &doc),
+                Err(NodeKeyError::NoOperationalKey(did.to_string())),
+                "{doc}"
+            );
+        }
+    }
+
+    /// A document without key roles binds nothing to `attestation`: its one
+    /// signing key signs its attestation artefacts.
+    #[test]
+    fn a_document_without_key_roles_lists_no_attestation_key() {
+        let ids = NodeKeyIds::from_document(DID, &webvh_vta_document()).unwrap();
+        assert!(ids.attestation.is_empty());
     }
 
     #[test]

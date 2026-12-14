@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `attestation` | an attestation artefact of its own identity, parsed as one by the attestation operation (VTI-VTA-009) — and nothing else |
 //! | `update` | an entry in its own identity's verifiable history (VTI-KEY-113) — and nothing else |
-//! | `operational` | the node's own operational material: the general signing doors, and its own identity's messaging. Never a history entry (VTI-KEY-113) and never an attestation artefact (VTI-VTA-009) |
+//! | `operational` | the node's own operational material: the general signing doors, its own identity's messaging, and what the node signs as itself that is no attestation artefact (VTI-KEY-081, VTI-KEY-082). Never a history entry (VTI-KEY-113) and never an attestation artefact (VTI-VTA-009) |
 //! | `messaging` | key agreement for its own identity's messaging only; it signs nothing |
 //! | `authenticator` | nothing at a VTA: the person's authenticator holds it (VTI-KEY-154) |
 //!
@@ -61,6 +61,16 @@ pub enum KeyUse<'a> {
         /// The identity the artefact is issued as.
         did: &'a str,
     },
+    /// Operational material `did` signs as itself that no caller drives and
+    /// that is no attestation artefact (VTI-KEY-081, VTI-KEY-082): a
+    /// sealed-transfer producer assertion, which tells the bundle's one
+    /// recipient which node sealed it. Only `did`'s own `operational` key
+    /// serves it; never an `attestation` key (VTI-VTA-009) or an `update` key
+    /// (VTI-KEY-113).
+    OperationalMaterial {
+        /// The identity signing it.
+        did: &'a str,
+    },
     /// The one entry that raises `did` from key assurance level 1 to level 2
     /// (`vta/dids/upgrade`, CONVENTIONS §3.5), signed by the level-1 head's
     /// own update key — a key no role holds. **No role serves it**: every
@@ -83,6 +93,9 @@ impl fmt::Display for KeyUse<'_> {
             Self::IdentityMessaging { did } => write!(f, "{did}'s own messaging"),
             Self::AttestationArtefact { did } => {
                 write!(f, "an attestation artefact of {did}")
+            }
+            Self::OperationalMaterial { did } => {
+                write!(f, "{did}'s own operational material")
             }
             Self::RaiseEntry { did } => {
                 write!(f, "the entry raising {did} from key assurance level 1")
@@ -172,6 +185,7 @@ pub fn check_use(binding: &RoleBinding, requested: KeyUse<'_>) -> Result<(), Key
         (IdentityKeyRole::Attestation, KeyUse::AttestationArtefact { did }) => own(did),
         (IdentityKeyRole::Update, KeyUse::HistoryEntry { did }) => own(did),
         (IdentityKeyRole::Operational, KeyUse::GeneralSigning) => Ok(()),
+        (IdentityKeyRole::Operational, KeyUse::OperationalMaterial { did }) => own(did),
         // A raise is signed by the level-1 key, which no role holds: no bound
         // key serves it, its own identity's `update` key included.
         (_, KeyUse::RaiseEntry { .. }) => Err(wrong_role()),
