@@ -122,7 +122,47 @@ still served) and raises a `security_alert` on each attempt once it has been
 pending a minute. Any update of the DID also completes it, for example
 `pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
 as does a restart, which holds the rotation at boot and loads the held keys. A
-boot that cannot read its staged rotations treats one as pending.
+boot that cannot read its staged rotations treats one as pending. Because it
+cannot tell which keys such a rotation replaced, it refuses every key that
+could be its own, at every door, until the first completion attempt has read
+the staged rotations. That attempt runs in the background within seconds of
+boot, and REST is already serving by then.
+
+Which keys could be its own is decided from the VTA's DID alone, without
+reading the store, since a failed store read is what put the boot here:
+
+- every key named under the DID;
+- every key named under a DID that carries the same SCID. This is where a
+  `did:scid` VTA's keys are named, under its `did:webvh` log.
+- any key holding the same material as one of those, whatever it is named.
+
+A `did:scid` that carries no SCID refuses every key. While the refusal stands,
+a key whose record cannot be read is refused too.
+
+The refusal covers keys loaded from the store (issued credentials, the
+authorization credential, the sealed-transfer producer key) as well as those
+it signs replies and requests with. If the attempt finds nothing staged, it
+clears the pending rotation and the refusal. If it finds a staged rotation and
+reads every key that rotation replaces, the refusal narrows to those keys,
+which is what a boot that could read them presumes. If it cannot read one of
+them, the wider refusal stays and the attempt is retried. A staging record
+that cannot be decoded is never taken to mean nothing is staged: if it belongs
+to the VTA's own DID, the boot recovery and the completion both fail, so the
+refusal stays.
+
+A `did:scid` VTA and its `did:webvh` log are one identity. The pending rotation
+and the refusal apply under either DID, and the completion reads the log's
+records. If the log cannot be found, or its DID record is missing, the refusal
+stays and an alert is raised.
+
+What the completion does not do for a `did:scid` VTA is complete a staged
+rotation of its own keys. Its live secrets are held under the `did:scid`'s
+method ids, which the swap does not reach. Such a rotation stays pending and
+refused, with an alert, until a restart, whose boot recovery promotes it.
+
+A rotation of a `did:scid` VTA's own keys is also not held for its publish the
+way a `did:webvh` VTA's is: it swaps at once, as before. Bringing `did:scid`
+VTAs the remote-first rotation is open work.
 
 While a rotation is pending, the supervisor opens a session with the keys held
 only if the host answered `did/info` with the version before the rotation:

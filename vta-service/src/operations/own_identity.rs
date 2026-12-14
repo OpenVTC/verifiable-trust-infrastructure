@@ -37,6 +37,71 @@ struct Refusal {
     /// the key records active at the methods the pending rotation replaces —
     /// so the store's doors refuse that material and not its successors.
     material: std::collections::BTreeSet<String>,
+    /// Key records refused by name, whatever their material: set when a boot
+    /// could not read its staged rotations, so which material is held is not
+    /// known. Narrowed to `material` by the first completion attempt that
+    /// reads them ([`narrow_presumed_own_refusal`]), or cleared with the rest.
+    records: Option<RecordsRefused>,
+}
+
+/// The key records refused by name after a boot that could not read its
+/// staged rotations ([`presume_all_own_keys_refused`]).
+///
+/// A record is named by its key id, `<DID>#<fragment>`: every key record
+/// the VTA loads as its own identity is (`SelfKeys`' record ids, for every
+/// method). A record of the same material under another id — imported, or
+/// minted at an explicit path — is refused by the store's door while these
+/// stand, by comparing material with the records named here
+/// (`key_custody::own_refused_material`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecordsRefused {
+    /// Records named under one of these DIDs.
+    pub dids: std::collections::BTreeSet<String>,
+    /// Records named under a `did:webvh` or `did:scid` carrying one of these
+    /// SCIDs: a `did:scid` VTA's records are named under its `did:webvh` log,
+    /// which a boot that cannot read its store may not be able to name.
+    pub scids: std::collections::BTreeSet<String>,
+    /// Every record, of every DID: the VTA's own DID could not be read for
+    /// what names its records (a `did:scid` with no SCID).
+    pub every_record: bool,
+}
+
+impl RecordsRefused {
+    /// The records that could be the VTA's own for `did`, named from the DID
+    /// alone, with no store read (the read that failed is what put the boot
+    /// here): those under `did`, and under any `did:webvh` or `did:scid`
+    /// carrying its SCID — which is where a `did:scid` VTA's records are
+    /// named, under its `did:webvh` log, whether or not that log can be read
+    /// now. A `did:scid` carrying no SCID could name its records anywhere, so
+    /// every record is refused, and a `security_alert` raised.
+    pub fn of_own_did(did: &str) -> Self {
+        let mut out = Self::default();
+        out.dids.insert(did.to_string());
+        match vta_sdk::did_scid::scid_of(did) {
+            Some(scid) => {
+                out.scids.insert(scid.to_string());
+            }
+            None if vta_sdk::did_scid::is_scid(did) => {
+                tracing::error!(
+                    security_alert = true,
+                    did,
+                    "this VTA's did:scid carries no SCID, so which key records are its own is \
+                     not known: every key record is refused until the first completion attempt \
+                     reads the staged rotations"
+                );
+                out.every_record = true;
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// Whether a record named under `key_did` is refused.
+    fn names(&self, key_did: &str) -> bool {
+        self.every_record
+            || self.dids.contains(key_did)
+            || vta_sdk::did_scid::scid_of(key_did).is_some_and(|s| self.scids.contains(s))
+    }
 }
 
 /// The DIDs of this VTA whose held keys are refused: its host refused them,
@@ -53,13 +118,32 @@ struct Refusal {
 /// them — reply proofs, originated requests and pushes, consent and step-up
 /// requests, the first-enable handshake, audit checkpoints, a session's keys —
 /// and every load from the key store goes through
-/// `key_custody::require_key_in_force`, which refuses the material refused —
+/// `key_custody::require_key_in_force`, which refuses the material refused
+/// (or, after a boot that could not read its staged rotations, every record
+/// of the DID: [`presume_all_own_keys_refused`]) —
 /// issued credentials, the authorization VC, the sealed-transfer producer
 /// assertion. The REST and TSP push drains send nothing already signed. The
 /// one exception is [`asking_the_host`]: one `did/info` to the DID's host.
 static OWN_KEYS_REFUSED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Refusal>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// The key a refusal and a pending own rotation are held under for `did`:
+/// one identity whatever form names it. A `did:scid` VTA is configured by
+/// its `did:scid`, signs as it, and its records and log are its `did:webvh`
+/// log DID's — the same log, by the SCID both carry (a SCID is the
+/// self-certifying hash of the log's genesis entry). So a DID carrying a
+/// SCID is held under it; any other (a `did:webs`, a `did:key`) under
+/// itself. Without this a refusal recorded by the rotation code under the
+/// log DID was never seen by a door asking under the `did:scid`, and the
+/// reverse (#3292 re-review, N-S1).
+pub fn own_identity_key(did: &str) -> String {
+    let did = did.split('#').next().unwrap_or(did);
+    match vta_sdk::did_scid::scid_of(did) {
+        Some(scid) => format!("scid:{scid}"),
+        None => did.to_string(),
+    }
+}
 
 fn refusals() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Refusal>> {
     OWN_KEYS_REFUSED.lock().unwrap_or_else(|p| p.into_inner())
@@ -68,7 +152,7 @@ fn refusals() -> std::sync::MutexGuard<'static, std::collections::HashMap<String
 /// Whether the keys this VTA holds for `did` are refused
 /// ([`OWN_KEYS_REFUSED`]): they sign nothing.
 pub fn own_keys_refused(did: &str) -> bool {
-    refusals().contains_key(did)
+    refusals().contains_key(&own_identity_key(did))
 }
 
 /// Whether `public_key` (a `KeyRecord::public_key`) is material refused for
@@ -77,10 +161,25 @@ pub fn own_material_refused(public_key: &str) -> bool {
     refusals().values().any(|r| r.material.contains(public_key))
 }
 
-/// Whether any material is refused: the store's door reads a record only
-/// then.
-pub fn any_own_material_refused() -> bool {
-    refusals().values().any(|r| !r.material.is_empty())
+/// Whether the key record `key_id` is refused by name ([`RecordsRefused`]):
+/// answered from the id alone, before any read.
+pub fn own_record_named_refused(key_id: &str) -> bool {
+    let did = key_id.split('#').next().unwrap_or_default();
+    refusals()
+        .values()
+        .any(|r| r.records.as_ref().is_some_and(|n| n.names(did)))
+}
+
+/// Whether any key record is refused by name ([`RecordsRefused`]).
+pub fn any_own_records_refused() -> bool {
+    refusals().values().any(|r| r.records.is_some())
+}
+
+/// Whether the store's door has anything to refuse.
+pub fn any_own_store_refusal() -> bool {
+    refusals()
+        .values()
+        .any(|r| !r.material.is_empty() || r.records.is_some())
 }
 
 /// Record that the host refused the keys held for `did`, whose material is
@@ -98,7 +197,7 @@ pub fn set_own_keys_refused(did: &str, refused: bool) {
 /// this moment.
 pub fn confirm_own_keys_refused(did: &str, material: &[String]) {
     let mut all = refusals();
-    let r = all.entry(did.to_string()).or_default();
+    let r = all.entry(own_identity_key(did)).or_default();
     r.asked_at = Some(std::time::Instant::now());
     r.material.extend(material.iter().cloned());
 }
@@ -108,21 +207,95 @@ pub fn confirm_own_keys_refused(did: &str, material: &[String]) {
 /// already recorded as it is.
 pub fn presume_own_keys_refused(did: &str, material: &[String]) {
     let mut all = refusals();
-    let r = all.entry(did.to_string()).or_default();
+    let r = all.entry(own_identity_key(did)).or_default();
     r.material.extend(material.iter().cloned());
+}
+
+/// A boot could not read its staged rotations, so a rotation of `did` may be
+/// held and which keys it holds is not known: every key record `records`
+/// names is refused at the store's door, as are `did`'s keys at the
+/// resolver's, until the first completion attempt reads the staged
+/// rotations. Finding none, it clears the refusal with the pending rotation;
+/// finding some, it narrows it to the material they replace
+/// ([`narrow_presumed_own_refusal`]). The names add to any already refused.
+pub fn presume_all_own_keys_refused(did: &str, records: RecordsRefused) {
+    let mut all = refusals();
+    let r = all.entry(own_identity_key(did)).or_default();
+    let held = r.records.get_or_insert_with(Default::default);
+    held.dids.extend(records.dids);
+    held.scids.extend(records.scids);
+    held.every_record |= records.every_record;
+    NAMES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Bumped whenever the records refused by name change, so a cache of their
+/// material ([`named_material_cached`]) is never read across a change.
+static NAMES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The material of the records refused by name, as last scanned, the
+/// [`NAMES_GENERATION`] it was scanned at, and the key store's write ticket
+/// (`KeyspaceHandle::cache_ticket`) it was read under.
+type NamedMaterial = (u64, u64, std::collections::BTreeSet<String>);
+static NAMED_MATERIAL: std::sync::Mutex<Option<NamedMaterial>> = std::sync::Mutex::new(None);
+
+/// The generation of the records refused by name now: read before a scan
+/// of their material, and handed to [`cache_named_material`] with it.
+pub fn names_generation() -> u64 {
+    NAMES_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The material of the records refused by name, if scanned since they last
+/// changed and since the key store was last written (`ticket`, its current
+/// write ticket) (#3292 re-review, N-L1: one scan per refusal state, not one
+/// per key load).
+pub fn named_material_cached(ticket: u64) -> Option<std::collections::BTreeSet<String>> {
+    let cache = NAMED_MATERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    cache
+        .as_ref()
+        .filter(|(g, t, _)| *g == names_generation() && *t == ticket)
+        .map(|(_, _, m)| m.clone())
+}
+
+/// Keep `material`, a complete scan made at `generation` under the key
+/// store's write ticket `ticket`. Never keep a scan that failed: a failed
+/// scan refuses, and the next load scans again.
+pub fn cache_named_material(
+    generation: u64,
+    ticket: u64,
+    material: std::collections::BTreeSet<String>,
+) {
+    *NAMED_MATERIAL.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((generation, ticket, material));
+}
+
+/// The completion has read the staged rotations of `did`, and every record
+/// they replace: a refusal by name ([`presume_all_own_keys_refused`])
+/// becomes a refusal of `material`, the keys held at the methods they
+/// replace — what a boot that read them presumes. Only a complete read may
+/// narrow it: a caller that failed to read one of them keeps the refusal by
+/// name. A refusal by material alone is left as it is.
+pub fn narrow_presumed_own_refusal(did: &str, material: &[String]) {
+    if let Some(r) = refusals().get_mut(&own_identity_key(did))
+        && r.records.take().is_some()
+    {
+        r.material.extend(material.iter().cloned());
+        NAMES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The keys held for `did` are no longer refused: a completion replaced
 /// them, or the host answered them.
 pub fn clear_own_keys_refused(did: &str) {
-    refusals().remove(did);
+    if refusals().remove(&own_identity_key(did)).is_some() {
+        NAMES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Whether the keys refused for `did` are due to be put to the host once
 /// ([`asking_the_host`]): never yet (presumed at boot), or not for
 /// [`OWN_REFUSAL_REASK_AFTER`] (L19). `false` when not refused.
 pub fn own_reask_due(did: &str) -> bool {
-    refusals().get(did).is_some_and(|r| {
+    refusals().get(&own_identity_key(did)).is_some_and(|r| {
         r.asked_at
             .is_none_or(|t| t.elapsed() >= OWN_REFUSAL_REASK_AFTER)
     })
@@ -131,7 +304,7 @@ pub fn own_reask_due(did: &str) -> bool {
 /// The host did not answer the ask: a confirmed refusal waits for the next
 /// re-ask from now; a presumed one stays due, since nothing was learned.
 pub fn own_reask_unanswered(did: &str) {
-    if let Some(r) = refusals().get_mut(did)
+    if let Some(r) = refusals().get_mut(&own_identity_key(did))
         && r.asked_at.is_some()
     {
         r.asked_at = Some(std::time::Instant::now());
@@ -148,13 +321,16 @@ tokio::task_local! {
 /// that a refusal can end (#3284 sixth review, L19, L20). Its callers are
 /// the completion's, and only when [`own_reask_due`].
 pub async fn asking_the_host<F: std::future::Future>(did: &str, ask: F) -> F::Output {
-    ASKING_THE_HOST.scope(did.to_string(), ask).await
+    ASKING_THE_HOST.scope(own_identity_key(did), ask).await
 }
 
 /// Whether a signature by this VTA's own key for `did` is refused now: its
 /// keys are refused, outside [`asking_the_host`].
 pub fn own_signature_refused(did: &str) -> bool {
-    own_keys_refused(did) && !ASKING_THE_HOST.try_with(|d| d == did).unwrap_or(false)
+    own_keys_refused(did)
+        && !ASKING_THE_HOST
+            .try_with(|d| *d == own_identity_key(did))
+            .unwrap_or(false)
 }
 
 /// The refusal a signature by a retired own key meets
@@ -426,6 +602,33 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// #3292 review, S2: the records named for a failed boot recovery come
+    /// from the DID alone. A `did:scid`'s include its `did:webvh` log's by
+    /// the SCID; a `did:scid` with no SCID names every record. Read off the
+    /// value, never recorded: a refusal of every record would reach other
+    /// tests sharing the process.
+    #[test]
+    fn records_refused_for_a_failed_recovery_are_named_from_the_did_alone() {
+        let scid = RecordsRefused::of_own_did("did:scid:vh:1:QmScid");
+        assert!(scid.names("did:scid:vh:1:QmScid"));
+        assert!(scid.names("did:webvh:QmScid:vta.example"));
+        assert!(scid.names("did:webvh:QmScid:moved.example:path"));
+        assert!(!scid.names("did:webvh:QmOther:vta.example"));
+        assert!(!scid.every_record);
+
+        let webvh = RecordsRefused::of_own_did("did:webvh:QmScid:vta.example");
+        assert!(webvh.names("did:webvh:QmScid:vta.example"));
+        assert!(!webvh.names("did:webvh:QmOther:vta.example"));
+
+        let webs = RecordsRefused::of_own_did("did:webs:vta.example:EAbc");
+        assert!(webs.names("did:webs:vta.example:EAbc"));
+        assert!(!webs.names("did:webvh:QmScid:vta.example"));
+
+        let malformed = RecordsRefused::of_own_did("did:scid:zz:nothing");
+        assert!(malformed.every_record, "fails closed");
+        assert!(malformed.names("did:webvh:QmAnything:anywhere.example"));
+    }
+
     fn secret(id: &str, seed: u8) -> Secret {
         let mut s = Secret::generate_ed25519(Some(id), Some(&[seed; 32]));
         s.id = id.to_string();
@@ -608,8 +811,10 @@ mod tests {
         assert!(!own_reask_due(&did), "a confirmed refusal waits");
         own_reask_unanswered(&did);
         assert!(!own_reask_due(&did));
-        refusals().get_mut(&did).unwrap().asked_at =
-            Some(std::time::Instant::now() - OWN_REFUSAL_REASK_AFTER);
+        refusals()
+            .get_mut(&own_identity_key(&did))
+            .unwrap()
+            .asked_at = Some(std::time::Instant::now() - OWN_REFUSAL_REASK_AFTER);
         assert!(own_reask_due(&did), "and is asked again after the interval");
 
         clear_own_keys_refused(&did);

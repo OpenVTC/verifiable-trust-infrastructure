@@ -54,7 +54,7 @@ pub(crate) use rotate::{
     HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub use rotate::{
-    StagedRotationRecovery, any_own_rotation_pending, own_rotation_pending,
+    StagedRotationRecovery, any_own_rotation_pending, own_recovery_failed, own_rotation_pending,
     recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
 };
 pub use state::resolve_webvh_did;
@@ -3453,6 +3453,413 @@ mod pre_rotation_e2e_tests {
             .is_ok(),
             "the successor loads"
         );
+    }
+
+    /// Whether `key_id` passes the key store's door
+    /// (`key_custody::require_key_in_force`), which every load of a stored
+    /// key goes through: the issuer and VC signers, the sealed-transfer key.
+    async fn store_door_admits(ts: &TestStore, key_id: &str) -> bool {
+        crate::operations::key_custody::require_key_in_force(
+            &ts.keys_ks,
+            &ts.audit.clone(),
+            "test",
+            key_id,
+            "test",
+        )
+        .await
+        .is_ok()
+    }
+
+    /// #3290 follow-up (VTI-KEY-125; the retired-key rule): a boot whose
+    /// recovery of staged rotations failed does not know which keys a held
+    /// rotation of its own DID replaced, and REST serves before the first
+    /// completion attempt. So every key record of the DID is refused at the
+    /// store's door, not only the resolver's, until that attempt reads the
+    /// staged rotations; another DID's keys are not touched. The attempt
+    /// narrows the refusal to the keys replaced, so the successors load and
+    /// the rotation completes.
+    #[tokio::test]
+    async fn a_failed_boot_recovery_refuses_every_own_key_record_until_the_completion_reads() {
+        let ctx_id = "ctx-rotate-self-recovery-failed";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (other, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 1).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+
+        // A rotation of the VTA's own DID left unconfirmed: its publish and
+        // its immediate completion's republish refused.
+        host.fail_next_publishes(2);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the publish was refused");
+        // The host answered the held keys, so nothing is refused yet.
+        crate::operations::own_identity::clear_own_keys_refused(&did);
+        assert!(store_door_admits(&ts, &id).await);
+
+        // The restart's recovery fails.
+        crate::operations::did_webvh::own_recovery_failed(&did);
+        assert!(crate::operations::did_webvh::own_rotation_pending(&did));
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        for key in [format!("{did}#key-0"), format!("{did}#key-1")] {
+            assert!(
+                !store_door_admits(&ts, &key).await,
+                "{key} is not loaded from the store before the completion runs"
+            );
+        }
+        assert!(
+            store_door_admits(&ts, &format!("{other}#key-0")).await,
+            "another DID's keys are not refused"
+        );
+        // #3292 review, L2: the held key's material under an id outside
+        // `did#…` (as an import or an explicit path would record it) is
+        // refused while the records are refused by name.
+        let mut dup: vta_sdk::keys::KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        dup.key_id = "dup-of-the-held-key".into();
+        ts.keys_ks
+            .insert(crate::keys::store_key(&dup.key_id), &dup)
+            .await
+            .unwrap();
+        assert!(!store_door_admits(&ts, &dup.key_id).await);
+        // #3292 re-review, N-L1: the scan is kept for the refusal state, but
+        // a write to the key store discards it, so a copy made after it is
+        // refused too; and a record of another DID that cannot be decoded
+        // is not read, so it fails nothing.
+        assert!(
+            !store_door_admits(&ts, &dup.key_id).await,
+            "from the kept scan"
+        );
+        let mut dup2 = dup.clone();
+        dup2.key_id = "a-later-copy-of-the-held-key".into();
+        ts.keys_ks
+            .insert(crate::keys::store_key(&dup2.key_id), &dup2)
+            .await
+            .unwrap();
+        assert!(!store_door_admits(&ts, &dup2.key_id).await);
+        ts.keys_ks
+            .insert_raw(
+                crate::keys::store_key(&format!("{other}#key-9")),
+                b"not a key record".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store_door_admits(&ts, &format!("{other}#key-0")).await,
+            "another DID's undecodable record fails nothing"
+        );
+        for gone in [format!("{other}#key-9"), dup2.key_id.clone()] {
+            ts.keys_ks
+                .remove(crate::keys::store_key(&gone))
+                .await
+                .unwrap();
+        }
+
+        // #3292 review, S1: a completion attempt that cannot read a record
+        // the staged rotation replaces fails, and the refusal by name stands.
+        crate::operations::key_custody::test_hooks::fail("held-material", &id);
+        super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+            .await
+            .expect_err("a record it replaces could not be read");
+        assert!(crate::operations::own_identity::own_record_named_refused(
+            &id
+        ));
+        for key in [
+            format!("{did}#key-0"),
+            format!("{did}#key-1"),
+            dup.key_id.clone(),
+        ] {
+            assert!(!store_door_admits(&ts, &key).await, "{key} still refused");
+        }
+
+        // #3292 review, L3: read in full, the refusal narrows to the held
+        // material — the held key and its copy refused — and not the staged
+        // successors'.
+        let staged: Vec<vta_sdk::keys::KeyRecord> = ts
+            .keys_ks
+            .prefix_iter_raw("key:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<vta_sdk::keys::KeyRecord>(&v).ok())
+            .filter(|r| r.key_id.starts_with(&did) && r.key_id.contains("@rotating-"))
+            .collect();
+        assert!(!staged.is_empty(), "the rotation is staged");
+        let staged_ids: Vec<String> = staged.iter().map(|r| r.key_id.clone()).collect();
+        super::rotate::narrow_after_staging_read(&ts.keys_ks, &did, &staged_ids)
+            .await
+            .unwrap();
+        assert!(!crate::operations::own_identity::own_record_named_refused(
+            &id
+        ));
+        assert!(!store_door_admits(&ts, &id).await, "the held key");
+        assert!(!store_door_admits(&ts, &dup.key_id).await, "its copy");
+        for s in &staged {
+            assert!(
+                !crate::operations::own_identity::own_material_refused(&s.public_key),
+                "the successor {} is not refused",
+                s.key_id
+            );
+            assert!(!crate::operations::own_identity::own_record_named_refused(
+                &s.key_id
+            ));
+        }
+        ts.keys_ks
+            .remove(crate::keys::store_key(&dup.key_id))
+            .await
+            .unwrap();
+
+        // The first completion attempt reads the staged rotation: the host
+        // takes the republish, the successors are installed, and they load.
+        let promoted =
+            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .expect("the rotation completes");
+        assert!(promoted.contains(&id), "{promoted:?}");
+        assert!(host.served_version(&mnemonic).is_some());
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted");
+        assert_eq!(held, recorded, "swapped");
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        assert!(store_door_admits(&ts, &id).await, "the successor loads");
+    }
+
+    /// #3290 follow-up: with nothing staged, the first completion attempt
+    /// after a failed boot recovery clears the refusal of every record with
+    /// the pending rotation.
+    #[tokio::test]
+    async fn a_failed_boot_recovery_with_nothing_staged_clears_at_the_first_completion() {
+        let ctx_id = "ctx-rotate-self-recovery-failed-none";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (_host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+
+        crate::operations::did_webvh::own_recovery_failed(&did);
+        assert!(!store_door_admits(&ts, &id).await, "refused before it runs");
+
+        // #3292 review, L3: an attempt that fails before reading the staging
+        // records leaves the refusal as it is.
+        crate::operations::key_custody::test_hooks::fail("own-staged", &did);
+        super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+            .await
+            .expect_err("the staging records could not be read");
+        assert!(crate::operations::did_webvh::own_rotation_pending(&did));
+        assert!(!store_door_admits(&ts, &id).await, "still refused");
+
+        let promoted =
+            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .expect("nothing to complete");
+        assert!(promoted.is_empty());
+        assert!(!crate::operations::did_webvh::own_rotation_pending(&did));
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        assert!(store_door_admits(&ts, &id).await, "loads once it has run");
+    }
+
+    /// #3292 review, S2: a `did:scid` VTA's key records are named under its
+    /// `did:webvh` log. A failed boot recovery refuses them by the SCID, from
+    /// the DID alone, so a log DID the boot cannot read for is no gap; a
+    /// record of another SCID is not refused.
+    #[tokio::test]
+    async fn a_failed_boot_recovery_of_a_did_scid_refuses_its_log_records_by_scid() {
+        let ctx_id = "ctx-rotate-self-recovery-failed-scid";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (other, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 1).await;
+        let _ = seed_store;
+        let (scid_did, _) = vta_sdk::did_scid::scid_forms(&did).expect("a did:webvh");
+        // `own_recovery_failed` is handed no store: the records it refuses are
+        // named from the did:scid alone, so a log-DID lookup that fails (as
+        // the store read that failed the recovery may) cannot narrow them.
+        crate::operations::did_webvh::own_recovery_failed(&scid_did);
+        for key in [format!("{did}#key-0"), format!("{did}#key-1")] {
+            assert!(!store_door_admits(&ts, &key).await, "{key} is refused");
+        }
+        assert!(
+            store_door_admits(&ts, &format!("{other}#key-0")).await,
+            "another SCID's keys are not refused"
+        );
+        // The did:scid and its log DID are one identity: the pending rotation
+        // and the refusal are seen under either.
+        assert!(crate::operations::did_webvh::own_rotation_pending(&did));
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+
+        crate::operations::did_webvh::set_own_rotation_pending(&scid_did, false);
+        assert!(store_door_admits(&ts, &format!("{did}#key-0")).await);
+    }
+
+    /// #3292 re-review, N-S1: the completion a did:scid VTA runs (under its
+    /// configured did:scid) reads its did:webvh log's records: the refusal
+    /// stands until the staging records are read — through a failed lookup
+    /// of the log DID and a failed staging read — and then clears, with
+    /// nothing staged.
+    #[tokio::test]
+    async fn a_did_scid_completion_reads_its_log_before_the_refusal_clears() {
+        let ctx_id = "ctx-rotate-self-recovery-failed-scid-run";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (_host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (scid_did, _) = vta_sdk::did_scid::scid_forms(&did).expect("a did:webvh");
+        let id = format!("{did}#key-0");
+        let holders = vec![shared.clone()];
+        let complete =
+            || super::rotate::complete_own_rotation_checked(&deps, &scid_did, &holders, false);
+
+        crate::operations::did_webvh::own_recovery_failed(&scid_did);
+        crate::operations::key_custody::test_hooks::fail("log-did-for", &scid_did);
+        complete()
+            .await
+            .expect_err("the log DID could not be looked up");
+        assert!(!store_door_admits(&ts, &id).await, "still refused");
+
+        crate::operations::key_custody::test_hooks::fail("own-staged", &scid_did);
+        complete()
+            .await
+            .expect_err("the staging records could not be read");
+        assert!(!store_door_admits(&ts, &id).await, "still refused");
+
+        // Before the fix the lookup under the did:scid found no record and
+        // cleared at once; now it reads the log's staging records.
+        assert!(complete().await.expect("nothing staged").is_empty());
+        assert!(!crate::operations::did_webvh::own_rotation_pending(
+            &scid_did
+        ));
+        assert!(store_door_admits(&ts, &id).await, "loads once it has read");
+    }
+
+    /// #3292 re-review, N-S1: a staged rotation of a did:scid VTA's own keys
+    /// is not completed here (its live secrets are held under the
+    /// did:scid's ids, which the swap does not reach): the attempt fails and
+    /// the refusal stands, for a restart's boot recovery to promote it.
+    #[tokio::test]
+    async fn a_staged_rotation_of_a_did_scid_vta_stays_refused() {
+        let ctx_id = "ctx-rotate-self-recovery-failed-scid-staged";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (scid_did, _) = vta_sdk::did_scid::scid_forms(&did).expect("a did:webvh");
+        let id = format!("{did}#key-0");
+
+        // A rotation left staged and unconfirmed.
+        host.fail_next_publishes(2);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the publish was refused");
+        crate::operations::own_identity::clear_own_keys_refused(&did);
+
+        crate::operations::did_webvh::own_recovery_failed(&scid_did);
+        let failed = super::rotate::complete_own_rotation_checked(
+            &deps,
+            &scid_did,
+            &vec![shared.clone()],
+            false,
+        )
+        .await
+        .expect_err("not completed for a did:scid");
+        assert_eq!(failed.held, super::HeldKeys::Unknown, "{failed:?}");
+        assert!(crate::operations::did_webvh::own_rotation_pending(
+            &scid_did
+        ));
+        assert!(!store_door_admits(&ts, &id).await, "still refused");
+    }
+
+    /// #3292 re-review, N-L2: a staging record of the VTA's own DID that
+    /// cannot be decoded is never read as nothing staged — by the completion
+    /// or by the boot recovery; another DID's is left, and recovery goes on.
+    #[tokio::test]
+    async fn an_undecodable_own_staging_record_fails_closed() {
+        let ctx_id = "ctx-rotate-self-undecodable-staging";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (other, _) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 1).await;
+        let (_host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let bad = crate::keys::store_key(&format!(
+            "{did}#key-0@rotating-00000000-0000-0000-0000-000000000000"
+        ));
+        ts.keys_ks
+            .insert_raw(bad.clone(), b"not a key record".to_vec())
+            .await
+            .unwrap();
+
+        crate::operations::did_webvh::recover_staged_rotations(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            Some(&did),
+        )
+        .await
+        .expect_err("the boot recovery fails, and the boot holds the rotation");
+        crate::operations::did_webvh::recover_staged_rotations(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            Some(&other),
+        )
+        .await
+        .expect("another DID's recovery is not failed by it");
+
+        crate::operations::did_webvh::own_recovery_failed(&did);
+        super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+            .await
+            .expect_err("an undecodable staging record is not nothing staged");
+        assert!(crate::operations::did_webvh::own_rotation_pending(&did));
+        assert!(!store_door_admits(&ts, &id).await, "still refused");
+
+        ts.keys_ks.remove(bad).await.unwrap();
+        crate::operations::did_webvh::set_own_rotation_pending(&did, false);
     }
 
     /// Answer what the stub host serves for `did` as its published document
