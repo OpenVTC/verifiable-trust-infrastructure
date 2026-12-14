@@ -2,6 +2,233 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.103.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.102.0...vta-service-v0.103.0) — 2026-12-14
+
+
+### Added
+
+- **key-roles**: The live mediator session follows a rotation of this VTA's own keys, and no copy of it sends again (VTI-KEY-125, step 10d) ([#3284](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3284))
+
+* feat(key-roles): the live mediator session follows a rotation of this VTA's own keys (VTI-KEY-125, step 10d)
+
+  A rotation of this VTA's own keys (did:webs's, and the legacy
+  webvh/dids/rotate-keys of its own did:webvh) takes the replaced keys out
+  of every holder through own_identity::replace_own_secrets, but left the
+  mediator connection authenticated by a replaced key until it next
+  reconnected. A retired key is used for nothing, a session it opened
+  included (VTI-KEY-125).
+
+  replace_own_secrets now ends the live session once the replaced keys
+  are gone, still under OWN_SECRETS_LOCK (OwnSecretHolders::end_sessions,
+  DIDCommBridge::end_session): the session's wiring is unpublished and its
+  end signal cancelled. connect_once starts that signal with the session's
+  install under the same lock (DIDCommBridge::begin_session), so the
+  session ended is the one installed. The supervisor's inbound loop
+  (run_inbound_loop_until) returns on it and the supervisor tears the
+  session down as for any ended session, stopping the old socket before it
+  connects again: one socket per DID, one reconnect loop.
+
+  A reconnect copies the own keys held then (own_identity::session_secrets):
+  the successors after the did:webvh rotation; after a did:webs rotation,
+  which loads none until the restart, the connect refuses rather than
+  authenticate with nothing or come up unable to decrypt, retrying at the
+  capped backoff until the restart.
+
+  Across the gap sends fail fast and guaranteed sends wait in the outbox,
+  as for any reconnect (R1.1); the connection state goes false with the
+  socket (R6.2).
+
+- **key-roles**: Vta/dids/keys/revoke for compromise, never blocked (VTI-KEY-123, VTI-KEY-126, VTI-KEY-182) ([#3279](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3279))
+
+* feat(key-roles)!: vta/dids/keys/revoke for compromise, never blocked (VTI-KEY-123, VTI-KEY-126, VTI-KEY-182)
+
+  Serve vta/dids/keys/revoke/1.1 and 1.2 at level 2: one did:webvh entry
+  through the shared append for ChangePurpose::CompromiseRevocation. The
+  method stays in verificationMethod with revoked set to compromisedSince
+  (VTI-KEY-121, VTI-KEY-126); a compromisedSince after issuedAt is
+  compromiseTimeInFuture. The key is out of force from the approved
+  apply's mark, and mark_pending_retirements skips refuse_late_abort for
+  a compromise revocation (#3275 review N3/L4). A rotation the key is on
+  is aborted in the activating batch; a staged successor of a revoked
+  predecessor leaves the document in the same change and never activates
+  (VTI-KEY-182, CONVENTIONS §6.4). An emergency replacement is minted at a
+  fresh path when asked or when the role would have no key in use (§9.3).
+  update with scope key moves the authority to its committed successor
+  and revokes the exposed routine keys, or is noSoundSuccessor; scope
+  boundary below level 3 is assuranceLevelMismatch (§9.4). The VTA's own
+  identity is refused as keys/rotate and keys/retire refuse it. followUp
+  is not reported (as vta/dids/upgrade); the preview warns
+  attestationReissuanceRequired.
+
+- **key-roles**: Auto-retire a rotation's predecessor at overlapUntil on the initiator's authority ([#3275](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3275))
+
+* feat(key-roles)!: auto-retire a rotation's predecessor at overlapUntil on the initiator's authority
+
+  Key-roles step 10b (CONVENTIONS §10.2 phase 4, §7, §12; VTI-KEY-122,
+  VTI-KEY-125). When a rotation records autoRetire and its overlapUntil has
+  passed, the VTA itself makes vta/dids/keys/retire/1.2 of the predecessor
+  through the same operation as a request (Mode::Scheduled: no second
+  step-up, audited did.keys.autoRetire), so the predecessor leaves the
+  published DID, its record is retired and the rotation's schedule rows end.
+
+  KeySchedule records the initiator (initiated_by). Each pass reads the
+  initiator's ACL entry live and the retirement passes every check a request
+  of theirs would; with no initiator recorded, or their authority removed,
+  narrowed or expired, nothing is retired (fail closed, audited and alerted at
+  most daily). Runs in the key-role reconciler's pass (boot catch-up after
+  30 s, then every 60 s), after stalled plans are settled; defers while any
+  other change to the identity is in flight or outstanding; resumable from
+  its own plan (R2.1).
+
+
+
+### Build & CI
+
+- Split the mediator-backed feature combos and compile the VTA half once ([#3274](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3274))
+
+`Feature combos (mediator-backed)` reached ~44 minutes and was cancelled
+  once at its 60-minute timeout. Its time was compiles: four VTA steps each
+  built vta-service with a different feature set, one after another.
+
+  - `Feature combos (mediator-backed VTA)`: the four vta-service, vta-mcp and
+    vta-test-support steps as one cargo-nextest invocation over the union of
+    their features, with a filter selecting exactly the tests they selected
+    (228 both ways, same names). The old transport-harness step had selected
+    0 tests since its module moved to vta-test-support ([#2730](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/2730)).
+  - `Feature combos (mediator-backed room-host, VTC)`: room-host and the VTC
+    steps, commands unchanged, soak-target check kept.
+  - Each is gated on its own packages through ci-feature-combo-pkgs.sh.
+  - One shared rust-cache entry (key `features-mediator`), saved by the VTC
+    half and restored by the VTA half, so the split shrinks the cache total
+    instead of growing it. rust-cache and feature-combos-setup gain
+    pass-through `shared-key` / `save` inputs.
+
+
+
+### Changed
+
+- Affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common ([#3282](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3282))
+
+* refactor!: affinidi-did-webs 0.17; drop chrono from vta-sdk and vti-common
+
+  Moves the did:webs stack to affinidi-did-webs 0.17 (affinidi-keri 0.11,
+  did-scid 0.8, affinidi-did-resolver-cache-sdk 0.11.1) and affinidi-vc 0.4,
+  and removes chrono from vta-sdk and vti-common, so a consumer of those two
+  (webvh-service, trust-registry) no longer needs the RUSTSEC-2026-0543 ignore
+  on VTI's account. Time is std `SystemTime` / `Duration` and the first-party
+  `affinidi-time` crate.
+
+  affinidi-tdk stays at 0.55: 0.56 changes only the optional did-webs / did-scid
+  dependencies VTI does not enable, and test-mediator 0.62 (a dev-dependency)
+  needs ^0.55, so 0.56 would put two affinidi-tdk copies in the graph. VTI takes
+  did-webs 0.17 directly; every crate above resolves to one copy, with no new
+  cargo-deny skip. deploy/nitro/enclave-proxy moves with it.
+
+  Wire formats are unchanged:
+  - Trust Task `issuedAt` / `expiresAt` and every `_secs` stamp keep whole
+    seconds with `Z`; serde timestamps keep chrono's form (`Z`, 0/3/6/9
+    fractional digits).
+  - Audit chain digests, checkpoint signatures, audit storage keys and the
+    audit-log `recordedAt` keep chrono's `to_rfc3339` form (`+00:00`), so
+    existing chains and checkpoints verify unchanged.
+  - Response bodies built with `json!` (chunked backup and HCP transfer,
+    room blob targets, website uploads, the MCP bridge's `retryAfter`) write
+    RFC 3339, never `SystemTime`'s own serde form.
+  - Expiry, freshness and window checks compare instants and refuse on
+    overflow (fail closed): card and statement windows, auth retry windows,
+    provisioning credential and request validity, the acceptance window,
+    presigned-URL reuse, idempotency grace.
+
+  Behaviour changes:
+  - Timestamps are parsed as strict RFC 3339: chrono's lenient forms (a space
+    for `T`) are refused. An HTTP-date `Retry-After` is read by a std parser
+    (IMF-fixdate and `+hhmm` offsets; RFC 850 and asctime forms are refused).
+  - A timestamp past year 9999 cannot be written: where a request states one,
+    it is refused (`BadIssuedAt`, `Validation`) instead of formatted as
+    `+10000-…`.
+  - `VtaError::Unavailable` / `RateLimited` and `TaskConsentError::Expired`
+    display their instant as RFC 3339 instead of chrono's `… UTC` form.
+  - provision/integration refuses a `vcValiditySeconds` that is not positive
+    rather than issuing an already-expired credential, and the VTA's
+    `--vc-validity-hours` refuses one that is not positive and finite.
+
+  Breaking API changes (vta-sdk, vti-common and the crates on them):
+  - Every `chrono::DateTime<Utc>` in a public type, field or signature is
+    `std::time::SystemTime`; every `chrono::Duration` is `std::time::Duration`.
+    This includes the SDK's wire and client types, `VtaError::Unavailable` /
+    `RateLimited` (`retry_after`), `TaskConsentError::Expired`,
+    `vetting::card::{MAX_CARD_VALIDITY, CLOCK_SKEW}`,
+    `vetting::max_statement_age` / `parse_iso8601_duration`,
+    `provision_integration::{DEFAULT_VALIDITY, VtaAuthorizationParams::with_validity}`,
+    `ProvisionRequestBuilder::validity`, `BootstrapRequest::sign`,
+    `verify_template_bootstrap`, vti-common's `trust_task::ACCEPTANCE_WINDOW`,
+    `AcceptanceWindow { max_age, clock_skew, expiry_horizon }`,
+    `acceptance::retain_until`, `IdempotencyStore::claim_retained`'s grace,
+    `blob_store` presigned requests, the telemetry filter and the backup
+    bundle records.
+  - `vta_sdk::tt_time`: `to_chrono`, `to_naive_date` and `to_rfc3339_date` are
+    gone; `to_timestamp` / `stamp` take `impl Into<SystemTime>`; new
+    `rfc3339_secs`, `stamp_secs`, `now_rfc3339_secs`, `rfc3339_offset`,
+    `now_rfc3339_offset`, `truncate_to_seconds` and `parse_http_date`.
+  - `vti_common::backup_transfer::sweeper::RETENTION_DURATION_HOURS` is `u64`.
+  - vta-sdk's `vetting` feature still pulls chrono through dtg-credentials 0.18,
+    whose API is chrono's; it is used only at that boundary. vti-common's
+    `policy` (regorus) and `blob-s3` / `blob-gcs` (object_store) features pull it
+    through those crates.
+  - vta-audit, vti-trust-task-server, vti-oob-server, vta-test-support and
+    vta-webvh drop chrono too. The other crates keep it internally and convert
+    at the SDK boundary.
+
+
+
+### Fixed
+
+- **key-roles**: Boot recovery releases only the claims written before a rotation staged ([#3286](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3286))
+
+* fix(key-roles): boot recovery releases only the claims written before a rotation staged
+
+  #3283 final review, V1.
+
+  When the boot recovery of an interrupted level-1 rotation finds the
+  successor already installed with its staging record still present, it
+  released the whole pending-retirement row. The staging record can
+  survive into a serving VTA: promote can fail in-process after the
+  install (its own release hitting a conflict or an I/O error), or a boot
+  can fail its recovery and serve anyway. From the install on, the id
+  names the successor, and a claim written since is a new, legitimate one,
+  for example an approved revocation for compromise of the successor.
+  Releasing it returned an approved-compromised key to force.
+
+  release_replaced_key_mark now takes written_no_later_than. The recovery's
+  already-installed branch passes the staging record's created_at and
+  releases only claims whose markedAt is no later. A later claim, a claim
+  of unknown time, or an unreadable row is kept and alerted, so the key
+  stays out of force. The release at the install itself, under the
+  identity's update lock, and the recovery's not-yet-installed branch,
+  where the replaced material goes to its revoked history copy, still
+  take every claim.
+
+- **key-roles**: A compromise plan's marks outlive it and every spent raise is set aside; the whole-mark lift is test-only (#3279 final review) ([#3283](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3283))
+
+* fix(key-roles)!: a stopped upgrade revocation is set aside, never left to a resend that cannot finish; the whole-mark lift is test-only (#3279 final review)
+
+  An approved vta/dids/upgrade with previousKeys: revoke that stops after
+  marking its keys and before holding its entry has signed it already: a
+  raise marks only after signing, and the signature spends the level-1
+  update key's one admission. The reconciler's settle kept its marks (the
+  revoked keys stay out of force, Conformance item 1) but handed the plan
+  back with an alert saying to send the same request again, which the
+  door can only refuse: the identity was stuck. settle now sets such a
+  plan aside (Reconciled::SetAside), as a raise whose signature is spent
+  is ([#3241](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3241)), and the alert names the way on: rotate the level-1 update
+  key with vta/webvh/dids/rotate-keys, then preview the upgrade again.
+  Its marks are kept: the set-aside plan still exists, so they are not
+  orphans (fail closed). vta/dids/keys/revoke is unchanged.
+
+- **key-roles**: Fit every step-up reason to 500 characters; class the report dedup by error variant (#3278 review) ([#3281](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3281))
+- **key-roles**: Auto-retire re-review follow-ups ([#3275](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3275)) ([#3278](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3278))
+
+
 ## [0.102.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.101.0...vta-service-v0.102.0) — 2026-12-13
 
 
