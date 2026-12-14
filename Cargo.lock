@@ -12308,7 +12308,6 @@ dependencies = [
  "affinidi-messaging-sdk",
  "affinidi-messaging-test-mediator",
  "affinidi-tdk",
- "affinidi-time",
  "axum",
  "base64 0.23.1",
  "ed25519-dalek 3.0.0",
