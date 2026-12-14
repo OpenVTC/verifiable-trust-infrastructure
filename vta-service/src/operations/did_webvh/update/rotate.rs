@@ -847,6 +847,16 @@ async fn recover(
                 promoted.status = KeyStatus::Active;
                 promoted.updated_at = Utc::now();
                 keys_ks.insert(store_key(&vm_id), &promoted).await?;
+                if active.is_some() {
+                    release_replaced_mark(keys_ks, &vm_id).await?;
+                }
+            } else {
+                // Installed before the process stopped, but the staging
+                // record survived — so the release after the install may not
+                // have run. The staging record is the proof the replaced
+                // material went to its history copy: release the mark, or it
+                // holds the successor out of force (#3283 re-review, L2).
+                release_replaced_mark(keys_ks, &vm_id).await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");
@@ -1434,11 +1444,29 @@ async fn promote(
             )
             .await
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("install rotated key: {e}")))?;
+        if r.previous.is_some() {
+            release_replaced_mark(keys_ks, &r.vm_id)
+                .await
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("release a mark: {e}")))?;
+        }
         let _ = keys_ks
             .remove(store_key(&staging_id(&r.vm_id, rotation_id)))
             .await;
     }
     Ok(())
+}
+
+/// A pending retirement on `vm_id` (a revocation for compromise set aside or
+/// lapsed, its marks kept: #3283 review, S1) named the material this rotation
+/// replaced. That material is now only in the revoked history copy
+/// (`<id>@<prior version>`, VTI-KEY-125), so the mark is released rather than
+/// left to hold the successor out of force: the rotation is the recovery the
+/// set-aside raise's alert names. Released only after the successor is
+/// installed, so the replaced material is never in force meanwhile.
+async fn release_replaced_mark(keys_ks: &KeyspaceHandle, vm_id: &str) -> Result<(), AppError> {
+    crate::operations::dids::role_keys::release_replaced_key_mark(keys_ks, vm_id)
+        .await
+        .map(|_| ())
 }
 
 /// After a failed promotion (#3268 review): each method record still holding

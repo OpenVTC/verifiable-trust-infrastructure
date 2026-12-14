@@ -1351,10 +1351,45 @@ async fn the_offline_lift_refuses_while_any_plan_holding_the_mark_exists() {
     );
 }
 
+/// The `raised:` marker the raise door writes once the level-1 update key is
+/// admitted for `preview_id` (`require_raise_key_use`): the raise signed.
+async fn spend_admission(h: &H, did: &str, preview_id: &str) {
+    use crate::operations::key_custody::{RaiseMarker, raise_marker};
+    h.state
+        .dids_plans_ks
+        .insert(
+            raise_marker(did, "z6MkTestLevelOneKey"),
+            &RaiseMarker {
+                base_version_id: "1-test".into(),
+                preview_id: preview_id.to_string(),
+                at: chrono::Utc::now().timestamp(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// One pass of the plan sweep at `now`.
+async fn sweep_at(h: &H, now: i64) -> crate::operations::dids::plans::SweepReport {
+    crate::operations::dids::plans::sweep(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.audit_sink,
+        now,
+    )
+    .await
+    .unwrap()
+}
+
 /// #3279 third review, L1 (*Conformance* item 1): an upgrade's
 /// `previousKeys: revoke` that stops between its marks and holding its entry
 /// keeps its keys out of force, as `vta/dids/keys/revoke` does: `settle`
-/// keys on the change (`revokeKey`), not the task.
+/// keys on the change (`revokeKey`), not the task. Its `raised:` marker says
+/// the level-1 key's one admission is spent, so it is set aside rather than
+/// handed back to a request that could only be refused (#3279 final review,
+/// #3241; #3283 review, L1). And the sweep that reaps the set-aside plan
+/// leaves its marks (#3283 review, S1): the key is still out of force after
+/// it, and the orphan resolver keeps the mark while the identity lists it.
 #[tokio::test]
 async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
     use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
@@ -1365,6 +1400,106 @@ async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
     let pk = record(&h, &added).await.public_key;
     let log_did = h.head(&did).await.record.did;
     let claimed = claimed_removal(&h, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, true)
+        .await
+        .unwrap();
+    let preview_id = claimed.plan().preview_id.clone();
+    drop(claimed);
+    spend_admission(&h, &log_did, &preview_id).await;
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let r =
+        crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            r,
+            Some(crate::operations::did_webvh::key_role_reconcile::Reconciled::SetAside)
+        ),
+        "{r:?}"
+    );
+    assert!(
+        matches!(
+            h.plans().get(&preview_id).await.unwrap().unwrap().state,
+            vta_key_roles::plan::PlanState::Aborted { .. }
+        ),
+        "set aside"
+    );
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == &added),
+        "the mark is kept"
+    );
+    assert!(!in_force(&h, &added).await);
+    // Not orphaned while the set-aside plan stands: the resolver keeps it.
+    let orphans =
+        crate::operations::did_webvh::key_role_reconcile::resolve_orphaned_marks(&deps, "test")
+            .await
+            .unwrap();
+    assert!(orphans.is_empty(), "{orphans:?}");
+    assert!(!in_force(&h, &added).await);
+
+    // The sweep reaps the set-aside plan and leaves its marks (#3283
+    // review, S1): the key is still out of force.
+    let swept = sweep_at(&h, later()).await;
+    assert!(
+        swept.reaped.iter().any(|(id, _)| id == &preview_id),
+        "{:?}",
+        swept.reaped
+    );
+    assert!(
+        h.plans().get(&preview_id).await.unwrap().is_none(),
+        "reaped"
+    );
+    assert!(
+        pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == &added),
+        "the mark outlives the plan"
+    );
+    assert!(!in_force(&h, &added).await, "still out of force");
+    // An orphan now, kept while the identity lists the key.
+    let orphans =
+        crate::operations::did_webvh::key_role_reconcile::resolve_orphaned_marks(&deps, "test")
+            .await
+            .unwrap();
+    assert!(
+        orphans.iter().any(|(id, r)| id == &added
+            && matches!(
+                r,
+                crate::operations::did_webvh::key_role_reconcile::MarkResolution::Kept
+            )),
+        "{orphans:?}"
+    );
+    assert!(!in_force(&h, &added).await, "still out of force");
+}
+
+/// #3283 review, S1: a `vta/dids/keys/revoke` that stopped before holding
+/// its entry is handed back with its marks kept (no one-shot admission), and
+/// if it then lapses the sweep reaps it without lifting them: the key stays
+/// out of force (*Conformance* item 1). The same gap was open since #3279.
+#[tokio::test]
+async fn a_lapsed_revocation_keeps_its_keys_out_of_force_past_the_sweep() {
+    use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let claimed =
+        claimed_removal_as(&h, REVOKE, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
     mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, true)
         .await
         .unwrap();
@@ -1388,13 +1523,191 @@ async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
         ),
         "{r:?}"
     );
+    assert!(!in_force(&h, &added).await, "kept on release");
+    // Lapsed: reaped, its marks left.
+    let swept = sweep_at(&h, later() + 86_400).await;
+    assert!(
+        swept
+            .reaped
+            .iter()
+            .any(|(id, lapsed)| id == &preview_id && *lapsed),
+        "{:?}",
+        swept.reaped
+    );
     assert!(
         pending_retirements(&h.state.keys_ks)
             .await
             .unwrap()
             .iter()
             .any(|(id, _)| id == &added),
-        "the mark is kept"
+        "the mark outlives the lapsed plan"
     );
+    assert!(!in_force(&h, &added).await, "still out of force");
+}
+
+/// #3283 review, L1 (#3241): every raise that spent its admission is set
+/// aside — the signal is its `raised:` marker, not whether it holds marks — a
+/// `previousKeys: retire` raise included, whose marks are lifted (a routine
+/// change); and an upgrade that never reached the raise door is handed back.
+#[tokio::test]
+async fn every_spent_raise_is_set_aside_and_an_unspent_one_released() {
+    use crate::operations::did_webvh::key_role_reconcile::{Reconciled, reconcile_one};
+    use crate::operations::dids::role_keys::mark_pending_retirements;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let config = h.state.config.read().await.clone();
+    let deps = append::AppendDeps::from_app_state(
+        &h.state,
+        &config,
+        h.state.did_resolver.as_ref().unwrap(),
+    );
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+
+    // Spent, retiring: set aside, its marks lifted.
+    let spent = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk.clone())]).await;
+    mark_pending_retirements(&h.state.keys_ks, spent.plan(), &log_did, false)
+        .await
+        .unwrap();
+    let spent_id = spent.plan().preview_id.clone();
+    drop(spent);
+    spend_admission(&h, &log_did, &spent_id).await;
+    let r = reconcile_one(&deps, &spent_id, &later).await.unwrap();
+    assert!(matches!(r, Some(Reconciled::SetAside)), "{r:?}");
+    assert!(
+        in_force(&h, &added).await,
+        "a routine change's marks are lifted"
+    );
+
+    // Unspent, revoking: handed back, its marks kept.
+    let unspent = claimed_removal(&h, &log_did, "revokeKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, unspent.plan(), &log_did, true)
+        .await
+        .unwrap();
+    let unspent_id = unspent.plan().preview_id.clone();
+    drop(unspent);
+    let r = reconcile_one(&deps, &unspent_id, &later).await.unwrap();
+    assert!(matches!(r, Some(Reconciled::Released)), "{r:?}");
+    assert!(!in_force(&h, &added).await, "a compromise's marks are kept");
+}
+
+/// #3283 re-review, L1: the one rule every automatic drop of a plan follows
+/// — the sweep's reap and both of the reconciler's supersedes
+/// (`role_keys::lift_unless_compromise`): a revocation for compromise's
+/// claims are left, a routine change's are lifted.
+#[tokio::test]
+async fn a_dropped_compromise_plan_keeps_its_marks_and_a_routine_one_lifts_them() {
+    use crate::operations::dids::role_keys::{lift_unless_compromise, mark_pending_retirements};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+
+    let revoking = claimed_removal_as(
+        &h,
+        REVOKE,
+        &log_did,
+        "revokeKey",
+        &[(added.clone(), pk.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, revoking.plan(), &log_did, true)
+        .await
+        .unwrap();
+    assert!(
+        !lift_unless_compromise(&h.state.keys_ks, revoking.plan())
+            .await
+            .unwrap()
+    );
+    assert!(!in_force(&h, &added).await, "a compromise's marks are kept");
+    h.plans().release(revoking).await.unwrap();
+
+    let retiring = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, retiring.plan(), &log_did, false)
+        .await
+        .unwrap();
+    assert!(
+        lift_unless_compromise(&h.state.keys_ks, retiring.plan())
+            .await
+            .unwrap()
+    );
+    // Its own claim lifted; the compromise's still holds the key.
+    assert!(!in_force(&h, &added).await, "the other claim stands");
+}
+
+/// #3283 re-review, L3: whether a raise spent its admission is read from its
+/// own identity's `raised:` markers only — another identity's unreadable
+/// marker does not set it aside; its own does (fail closed).
+#[tokio::test]
+async fn only_the_identitys_own_raise_markers_are_read() {
+    use crate::operations::key_custody::{RAISE_MARKER_PREFIX, raise_admitted_for};
+    let h = H::new().await;
+    let ks = &h.state.dids_plans_ks;
+    let mine = "did:webvh:Qmmine:example.com".to_string();
+    ks.insert_raw(
+        format!("{RAISE_MARKER_PREFIX}did:webvh:Qmother:example.com\0z6Mk").into_bytes(),
+        b"not a marker".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_x")
+            .await
+            .unwrap()
+    );
+    spend_admission(&h, &mine, "pv_x").await;
+    assert!(
+        raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_x")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_y")
+            .await
+            .unwrap()
+    );
+    ks.insert_raw(
+        format!("{RAISE_MARKER_PREFIX}{mine}\0z6MkOther").into_bytes(),
+        b"not a marker".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_y")
+            .await
+            .unwrap(),
+        "its own unreadable marker refuses"
+    );
+}
+
+/// #3283 review, S1: a routine change's marks are still lifted with its
+/// reaped plan — only a revocation for compromise's outlive it.
+#[tokio::test]
+async fn a_lapsed_routine_retirement_is_lifted_by_the_sweep() {
+    use crate::operations::dids::role_keys::mark_pending_retirements;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+    let claimed = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &log_did, false)
+        .await
+        .unwrap();
     assert!(!in_force(&h, &added).await);
+    let preview_id = claimed.plan().preview_id.clone();
+    h.plans().release(claimed).await.unwrap();
+    let swept = sweep_at(&h, chrono::Utc::now().timestamp() + 2 * 86_400).await;
+    assert!(
+        swept.reaped.iter().any(|(id, _)| id == &preview_id),
+        "{:?}",
+        swept.reaped
+    );
+    assert!(in_force(&h, &added).await, "lifted with its plan");
 }

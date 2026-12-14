@@ -125,7 +125,10 @@ pub async fn schedules_for(
 /// never to be committed: the apply did not hold it (and the plan, read again,
 /// holds no signed entry from another attempt), the reconciler hands back a
 /// plan that signed nothing, the sweep reaps a plan, the host never took it,
-/// it was superseded, or its identity is gone. A plan whose fate is unknown
+/// it was superseded, or its identity is gone — except, for the hand-back and
+/// the sweep, a revocation for compromise's ([`is_compromise_plan`]), which
+/// are never lifted automatically: they outlive the plan as orphans (#3283
+/// review, S1; *Conformance* item 1). A plan whose fate is unknown
 /// (stalled, quarantined) keeps them: its keys stay refused until it is
 /// adopted or discarded — availability is given up, never the rule.
 ///
@@ -134,7 +137,9 @@ pub async fn schedules_for(
 /// crash between two writes — is **resolved** by the reconciler, every pass
 /// and shortly after boot (`key_role_reconcile::resolve_orphaned_marks`): if
 /// the identity's document no longer lists the key, its record is retired;
-/// otherwise the mark is lifted. Offline, `vta key-roles marks list` shows
+/// otherwise the mark is kept, alerted — never lifted automatically. A
+/// level-1 rotation that replaces the key under its id releases it
+/// (`release_replaced_key_mark`). Offline, `vta key-roles marks list` shows
 /// every mark and `vta key-roles marks lift <keyId>` lifts one whose plan is
 /// gone, audited with `security_alert`.
 pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
@@ -380,8 +385,74 @@ pub async fn lift_orphaned_mark(
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
 }
 
-/// Lift the pending retirement of `key_id`, whatever it names.
-pub async fn lift_pending_retirement(
+/// Lift `plan`'s own claims on pending retirements, once its entry is known
+/// never to be committed — unless its change revokes a key for compromise
+/// ([`is_compromise_plan`]): from that revocation's approval the key is used
+/// for nothing (*Conformance* item 1), so its claims are left to outlive the
+/// plan as orphans, which `resolve_orphaned_marks` keeps while the identity
+/// lists the key and revokes once it does not (#3283 review, S1; re-review,
+/// L1). The one rule for every automatic path that drops a plan: the sweep's
+/// reap and the reconciler's supersedes. `true` when the claims were lifted.
+pub async fn lift_unless_compromise(
+    keys_ks: &KeyspaceHandle,
+    plan: &vta_key_roles::plan::Plan,
+) -> Result<bool, AppError> {
+    if is_compromise_plan(plan) {
+        tracing::warn!(
+            security_alert = true,
+            preview_id = %plan.preview_id,
+            "a revocation for compromise was dropped before its entry was committed; its keys \
+             stay out of force (vta key-roles marks list)"
+        );
+        return Ok(false);
+    }
+    clear_pending_retirements(keys_ks, &plan.preview_id).await?;
+    Ok(true)
+}
+
+/// Release the pending retirement of `key_id` once a level-1 rotation
+/// (`webvh/dids/rotate-keys`) has replaced the key under that id: the
+/// material it held out of force is now only in the revoked history copy the
+/// rotation wrote (`<id>@<prior version>`), and the id names the successor,
+/// which the mark must not hold out of force (#3283 review, S1). This is the
+/// recovery the reconciler names for a set-aside raise. Compare-and-set
+/// against the row as read. Every claim goes: the rotation runs under the
+/// identity's update lock and is refused while any plan for it is in flight
+/// (`refuse_in_flight`), and the material every claim held out of force is
+/// revoked in the history copy, whatever becomes of the plans. The released mark, if any.
+#[cfg(feature = "webvh")] // the level-1 rotation, its one caller
+pub async fn release_replaced_key_mark(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let key = retire_pending_key(key_id);
+    let Some(raw) = keys_ks.get_raw(key.clone()).await? else {
+        return Ok(None);
+    };
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw.to_vec());
+    batch.remove(key);
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "the pending retirement of {key_id} changed while its replaced key was released"
+        )));
+    }
+    tracing::warn!(
+        security_alert = true,
+        key_id,
+        "a pending retirement was released: a level-1 rotation replaced its key, whose \
+         material is now only in the revoked history copy"
+    );
+    Ok(Some(raw.to_vec()))
+}
+
+/// Lift the pending retirement of `key_id`, whatever it names: a test's
+/// stand-in for the operator's lift. Never for the running VTA, which gives up
+/// only its own plan's claim on a mark ([`release_in`]), nor for the
+/// break-glass `vta key-roles marks lift`, which lifts only a mark every
+/// claim of which is an orphan ([`lift_orphaned_mark`]; #3279 final review).
+#[cfg(test)]
+pub(crate) async fn lift_pending_retirement(
     keys_ks: &KeyspaceHandle,
     key_id: &str,
 ) -> Result<(), AppError> {
@@ -1597,6 +1668,15 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
             }
         })
         .collect()
+}
+
+/// Whether `plan` raises a level-1 identity (`vta/dids/upgrade`), whose entry
+/// is signed by the level-1 update key's one admission.
+#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+pub(crate) fn is_raise_plan(plan: &Plan) -> bool {
+    let task = vta_key_roles::plan::bare(&plan.type_uri);
+    task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
 }
 
 /// Whether `plan` is a revocation for compromise: its change revokes a key
