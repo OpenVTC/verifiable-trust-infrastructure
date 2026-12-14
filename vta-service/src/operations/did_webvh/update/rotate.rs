@@ -151,6 +151,9 @@ pub async fn rotate_did_webvh_keys(
     // inert staging records nothing uses, and the replaced keys work as
     // before: they are retired by the publish that names their successors,
     // and that publish is their last use (VTI-KEY-122, VTI-KEY-125).
+    // A did:scid VTA's own log is not deferred: its live secrets are held
+    // under the did:scid's method ids, which the swap here does not reach
+    // (a gap recorded in docs/02-vta/mediator-connection.md).
     let own_identity = vta_did == Some(record.did.as_str());
     let deferred = own_identity && record.server_id != "serverless";
 
@@ -683,9 +686,12 @@ pub struct StagedRotationRecovery {
 /// confirmed published ([`complete_own_rotation`]): set by the boot recovery
 /// that held one, by a boot whose recovery failed, and by a rotation whose
 /// publish went unconfirmed; cleared by the completion. Read by the messaging
-/// supervisor before it connects and by the background retry. Keyed by DID,
-/// so VTAs sharing a process (tests) do not see each other's (#3284 fourth
-/// review, L16).
+/// supervisor before it connects and by the background retry. Keyed by
+/// identity (`own_identity::own_identity_key`: a `did:scid` and its
+/// `did:webvh` log are one), so VTAs sharing a process (tests) do not see
+/// each other's (#3284 fourth review, L16) and a `did:scid` VTA's
+/// configured DID and its log DID see the same rotation (#3292 re-review,
+/// N-S1).
 static OWN_ROTATIONS_PENDING: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -696,7 +702,7 @@ pub fn own_rotation_pending(did: &str) -> bool {
     OWN_ROTATIONS_PENDING
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(did)
+        .contains(&crate::operations::own_identity::own_identity_key(did))
 }
 
 /// Whether any rotation of this VTA's own DID is pending.
@@ -713,9 +719,9 @@ pub fn set_own_rotation_pending(did: &str, pending: bool) {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if pending {
-        set.insert(did.to_string());
+        set.insert(crate::operations::own_identity::own_identity_key(did));
     } else {
-        set.remove(did);
+        set.remove(&crate::operations::own_identity::own_identity_key(did));
         // The completion replaced the keys the host refused, if it did
         // (#3284 fifth review, L18). Under the pending set's lock, so a
         // refusal learned concurrently cannot be recorded after this.
@@ -783,7 +789,7 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
     let set = OWN_ROTATIONS_PENDING
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if !set.contains(did) {
+    if !set.contains(&crate::operations::own_identity::own_identity_key(did)) {
         return false;
     }
     match material {
@@ -866,8 +872,30 @@ async fn recover(
     // DID with no log.
     let mut logs: HashMap<String, Option<Vec<(String, Value)>>> = HashMap::new();
 
-    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+    for (key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(staged) = serde_json::from_slice::<KeyRecord>(&value) else {
+            // A staging record that cannot be decoded: never read as
+            // nothing staged (#3292 re-review, N-L2). One of this VTA's own
+            // DID fails the recovery, so the boot holds the rotation and
+            // refuses its keys (`own_recovery_failed`); another DID's is
+            // left, alerted, and its other rotations still recovered.
+            if let Some(key_id) = undecodable_staging_id(&key) {
+                let own = own_did.is_some_and(|own| {
+                    crate::operations::own_identity::own_identity_key(own)
+                        == crate::operations::own_identity::own_identity_key(&key_id)
+                });
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    own,
+                    "a staging record cannot be decoded; leaving it for an operator"
+                );
+                if own {
+                    return Err(AppError::Internal(format!(
+                        "the staging record {key_id} of this VTA's own DID cannot be decoded"
+                    )));
+                }
+            }
             continue;
         };
         let Some((vm_id, _)) = staged.key_id.split_once(STAGING_MARK) else {
@@ -1299,6 +1327,25 @@ async fn ask_the_host(
     }
 }
 
+/// A completion for a did:scid VTA that cannot go on (`why`): the pending
+/// rotation and the refusal stand, and the attempt fails for the retry,
+/// alerted (#3292 re-review, N-S1).
+fn own_scid_refused(vta_did: &str, why: &str) -> OwnCompletionFailed {
+    tracing::error!(
+        security_alert = true,
+        did = %vta_did,
+        "a rotation of this VTA's own did:scid may be pending and cannot be completed: {why}. \
+         Its keys stay refused"
+    );
+    OwnCompletionFailed {
+        error: UpdateDidWebvhError::Conflict(format!(
+            "a rotation of this VTA's own DID {vta_did} cannot be completed: {why}"
+        )),
+        held: HeldKeys::Unknown,
+        refused_now: None,
+    }
+}
+
 async fn try_complete_own_rotation(
     deps: &super::super::WebvhDeps<'_>,
     vta_did: &str,
@@ -1320,19 +1367,64 @@ async fn try_complete_own_rotation(
     } else {
         Some(DID_UPDATE_LOCKS.acquire(vta_did).await)
     };
-    let Some(record) = webvh_store::get_did(deps.webvh_ks, vta_did)
+    // A did:scid VTA's DID record, log and key records are its did:webvh
+    // log DID's, never the did:scid's: looked up under the did:scid, the
+    // record is never found, and "no record" would clear the pending
+    // rotation and the refusal unread (#3292 re-review, N-S1). So the log DID
+    // is found first, and a lookup that fails, or finds none, is never read
+    // as "nothing to complete".
+    let scid_vta = vta_sdk::did_scid::is_scid(vta_did);
+    let store_did = if scid_vta {
+        let looked_up = webvh_store::log_did_for(deps.webvh_ks, vta_did).await;
+        #[cfg(test)]
+        let looked_up =
+            if crate::operations::key_custody::test_hooks::should_fail("log-did-for", vta_did) {
+                Err(AppError::Internal("test: the lookup failed".into()))
+            } else {
+                looked_up
+            };
+        match looked_up {
+            Ok(Some(log_did)) => log_did,
+            Ok(None) => {
+                return Err(own_scid_refused(
+                    vta_did,
+                    "no did:webvh log is recorded for it",
+                ));
+            }
+            Err(e) => {
+                tracing::error!(
+                    security_alert = true,
+                    did = %vta_did,
+                    error = %e,
+                    "the did:webvh log of this VTA's did:scid could not be looked up: its keys \
+                     stay refused"
+                );
+                return Err(persistence("look up the did:webvh log of the did:scid", e));
+            }
+        }
+    } else {
+        vta_did.to_string()
+    };
+    let store_did = store_did.as_str();
+    let Some(record) = webvh_store::get_did(deps.webvh_ks, store_did)
         .await
         .map_err(|e| persistence("get_did", e))?
     else {
+        if scid_vta {
+            return Err(own_scid_refused(
+                vta_did,
+                "its did:webvh log's DID record is missing",
+            ));
+        }
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     };
-    let log = webvh_store::get_did_log(deps.webvh_ks, vta_did)
+    let log = webvh_store::get_did_log(deps.webvh_ks, store_did)
         .await
         .map_err(|e| persistence("get_did_log", e))?
         .ok_or_else(|| {
             failed(
-                UpdateDidWebvhError::Library(format!("DID log missing for {vta_did}")),
+                UpdateDidWebvhError::Library(format!("DID log missing for {store_did}")),
                 HeldKeys::Unknown,
             )
         })?;
@@ -1348,7 +1440,7 @@ async fn try_complete_own_rotation(
         })
         .ok_or_else(|| {
             failed(
-                UpdateDidWebvhError::Library(format!("{vta_did} has no readable head entry")),
+                UpdateDidWebvhError::Library(format!("{store_did} has no readable head entry")),
                 HeldKeys::Unknown,
             )
         })?;
@@ -1364,12 +1456,25 @@ async fn try_complete_own_rotation(
             AppError::Internal("test: the staging records cannot be read".into()),
         ));
     }
-    let staged = own_staged(deps.keys_ks, vta_did, &head_doc)
+    let staged = own_staged(deps.keys_ks, store_did, &head_doc)
         .await
         .map_err(|e| persistence("read staged rotations", e))?;
     if staged.is_empty() {
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
+    }
+    // Completing a staged rotation of a did:scid VTA's own keys is not
+    // supported: its live secrets are held under the did:scid's method ids,
+    // which the swap below does not reach, so it would leave the replaced
+    // keys live. It stays pending and refused; a restart's boot recovery,
+    // which promotes it like any DID's, is the way out (a gap recorded in
+    // docs/02-vta/mediator-connection.md).
+    if scid_vta {
+        return Err(own_scid_refused(
+            vta_did,
+            "a rotation of its keys is staged, and completing one of a did:scid VTA's own keys \
+             here is not supported: restart the VTA, whose boot recovery promotes it",
+        ));
     }
     // A boot that could not read the staged rotations refused every record
     // that could be its own: now that they are read, and every record they
@@ -1776,6 +1881,14 @@ pub(crate) mod published_hook {
 /// The staging records of rotations of `did`'s methods whose key `head_doc`
 /// (the local head's document) publishes under that method: the rotation
 /// that wrote the head (#3284 third review, L12).
+/// The key id of a `key:` row that names a staging record
+/// (`{method id}@rotating-{uuid}`), read from the row's key alone — for a row
+/// whose value cannot be decoded.
+fn undecodable_staging_id(store_key: &[u8]) -> Option<String> {
+    let key_id = std::str::from_utf8(store_key).ok()?.strip_prefix("key:")?;
+    key_id.contains(STAGING_MARK).then(|| key_id.to_string())
+}
+
 async fn own_staged(
     keys_ks: &KeyspaceHandle,
     did: &str,
@@ -1783,8 +1896,24 @@ async fn own_staged(
 ) -> Result<Vec<String>, AppError> {
     let prefix = format!("{did}#");
     let mut out = Vec::new();
-    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+    for (key, value) in keys_ks.prefix_iter_raw("key:").await? {
         let Ok(staged) = serde_json::from_slice::<KeyRecord>(&value) else {
+            // A staging record of this DID that cannot be decoded may be the
+            // rotation's: never read as "nothing staged" (#3292 re-review,
+            // N-L2).
+            if let Some(key_id) = undecodable_staging_id(&key)
+                && key_id.starts_with(&prefix)
+            {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    "a staging record of this VTA's own DID cannot be decoded; the rotation \
+                     stays pending and its keys refused"
+                );
+                return Err(AppError::Internal(format!(
+                    "the staging record {key_id} cannot be decoded"
+                )));
+            }
             continue;
         };
         if !staged.key_id.starts_with(&prefix) {

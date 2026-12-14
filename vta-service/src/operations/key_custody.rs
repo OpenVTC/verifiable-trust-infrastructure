@@ -1282,23 +1282,50 @@ async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<
 }
 
 /// Whether `public_key` is the material of a key record refused by name
-/// (`own_identity::own_record_named_refused`). A scan of every record, made
-/// only while a refusal by name stands — the moments after a boot that could
-/// not read its staged rotations.
+/// (`own_identity::own_record_named_refused`). Asked only while a refusal by
+/// name stands — the moments after a boot that could not read its staged
+/// rotations — and answered from one scan per refusal state
+/// (`own_identity::named_material_cached`; #3292 re-review, N-L1). The scan
+/// decodes only the records named refused, chosen by the row's key: a record
+/// of another DID that cannot be decoded refuses nothing, and one named
+/// refused that cannot be decoded fails the scan, which refuses.
 async fn material_of_a_record_named_refused(
     keys_ks: &KeyspaceHandle,
     public_key: &str,
 ) -> Result<bool, AppError> {
-    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
-        let record: KeyRecord = serde_json::from_slice(&value)
-            .map_err(|e| AppError::Internal(format!("unreadable key record: {e}")))?;
-        if record.public_key == public_key
-            && crate::operations::own_identity::own_record_named_refused(&record.key_id)
-        {
-            return Ok(true);
-        }
+    use crate::operations::own_identity as own;
+    // Keyed by the names' generation and the keyspace's write ticket: a
+    // write to any key record (a new copy of refused material) or a change
+    // of the names discards it; with a write in flight nothing is cached.
+    let ticket = keys_ks.cache_ticket();
+    if let Some(ticket) = ticket
+        && let Some(material) = own::named_material_cached(ticket)
+    {
+        return Ok(material.contains(public_key));
     }
-    Ok(false)
+    let generation = own::names_generation();
+    let mut material = std::collections::BTreeSet::new();
+    for (key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Some(key_id) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|k| k.strip_prefix("key:"))
+        else {
+            return Err(AppError::Internal("a key record's key is not text".into()));
+        };
+        if !own::own_record_named_refused(key_id) {
+            continue;
+        }
+        let record: KeyRecord = serde_json::from_slice(&value)
+            .map_err(|e| AppError::Internal(format!("unreadable key record {key_id}: {e}")))?;
+        material.insert(record.public_key);
+    }
+    let found = material.contains(public_key);
+    if let Some(ticket) = ticket
+        && keys_ks.ticket_is_current(ticket)
+    {
+        own::cache_named_material(generation, ticket, material);
+    }
+    Ok(found)
 }
 
 /// Whether two derivation paths derive the same key: compared parsed, never
