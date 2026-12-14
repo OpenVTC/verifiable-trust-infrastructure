@@ -475,50 +475,133 @@ fn own_id_refused(secret_id: &str) -> bool {
 /// the SDK path. Fails closed: when `shared` cannot answer, nothing is
 /// answered either. Writes and removals pass through to `shared` in order,
 /// so the store stays one store; the SDK's `Terminate` ends only this task.
+///
+/// An end of the task other than by `Terminate` is raised as a security
+/// alert ([`gated_sdk_resolver_audited`] also audits it).
 pub async fn gated_sdk_resolver(shared: ThreadedSecretsResolver) -> ThreadedSecretsResolver {
-    use affinidi_tdk::secrets_resolver::task::SecretTaskCommand as Cmd;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Cmd>(32);
+    gated_sdk_resolver_audited(shared, None).await
+}
+
+/// The audit action recorded when the task behind [`gated_sdk_resolver`]
+/// ends unexpectedly (#3298 review, low 2): every secret read the messaging
+/// SDK makes through it now fails, closed, so unpacking, packing and mediator
+/// authentication stop until the VTA restarts.
+pub const SDK_RESOLVER_STOPPED_ACTION: &str = "own_identity.sdk_resolver_stopped";
+
+/// [`gated_sdk_resolver`], with the audit sink an unexpected end of its task
+/// is recorded to (#3298 review, low 2).
+///
+/// The task fails closed whatever ends it, but a dead door must not be a
+/// silent one: an end other than by the SDK's `Terminate` is logged with
+/// `security_alert = true` and, when `audit` is given, recorded as
+/// [`SDK_RESOLVER_STOPPED_ACTION`]. The task's channel closing is not such an
+/// end: it closes only once every handle to this resolver is dropped, when
+/// nothing is left to read through it.
+pub async fn gated_sdk_resolver_audited(
+    shared: ThreadedSecretsResolver,
+    audit: Option<vta_audit::SharedAuditSink>,
+) -> ThreadedSecretsResolver {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let proxy = tokio::spawn(serve_gated_sdk_resolver(shared, rx));
     tokio::spawn(async move {
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                Cmd::GetSecret { key_id, tx } => {
-                    let answer = if own_id_refused(&key_id) {
-                        tracing::error!(
-                            security_alert = true,
-                            key_id = %key_id,
-                            "the messaging SDK asked for a retired key of this VTA's own; refused"
-                        );
-                        None
-                    } else {
-                        shared.try_get_secret(&key_id).await.unwrap_or(None)
-                    };
-                    let _ = tx.send(answer);
-                }
-                Cmd::FindSecrets { keys, tx } => {
-                    let open: Vec<String> =
-                        keys.into_iter().filter(|k| !own_id_refused(k)).collect();
-                    let _ = tx.send(shared.try_find_secrets(&open).await.unwrap_or_default());
-                }
-                Cmd::AddSecret { secret } => {
-                    let _ = shared.try_insert_vec(&[secret]).await;
-                }
-                Cmd::AddSecrets { secrets } => {
-                    let _ = shared.try_insert_vec(&secrets).await;
-                }
-                Cmd::RemoveSecret { key_id } => {
-                    let _ = shared.try_remove_secret(&key_id).await;
-                }
-                Cmd::SecretsStored { tx } => {
-                    // Dropping `tx` on a failure fails the caller's wait.
-                    if let Ok(n) = shared.try_len().await {
-                        let _ = tx.send(n);
-                    }
-                }
-                Cmd::Terminate => break,
-            }
-        }
+        report_gated_resolver_end(proxy.await, audit.as_ref()).await;
     });
     ThreadedSecretsResolver::new(Some(tx)).await.0
+}
+
+/// How the task behind [`gated_sdk_resolver`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatedResolverEnd {
+    /// The SDK sent `Terminate`.
+    Terminated,
+    /// Every handle to the resolver was dropped.
+    Closed,
+}
+
+async fn serve_gated_sdk_resolver(
+    shared: ThreadedSecretsResolver,
+    mut rx: tokio::sync::mpsc::Receiver<affinidi_tdk::secrets_resolver::task::SecretTaskCommand>,
+) -> GatedResolverEnd {
+    use affinidi_tdk::secrets_resolver::task::SecretTaskCommand as Cmd;
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::GetSecret { key_id, tx } => {
+                let answer = if own_id_refused(&key_id) {
+                    tracing::error!(
+                        security_alert = true,
+                        key_id = %key_id,
+                        "the messaging SDK asked for a retired key of this VTA's own; refused"
+                    );
+                    None
+                } else {
+                    shared.try_get_secret(&key_id).await.unwrap_or(None)
+                };
+                let _ = tx.send(answer);
+            }
+            Cmd::FindSecrets { keys, tx } => {
+                let open: Vec<String> = keys.into_iter().filter(|k| !own_id_refused(k)).collect();
+                let _ = tx.send(shared.try_find_secrets(&open).await.unwrap_or_default());
+            }
+            Cmd::AddSecret { secret } => {
+                let _ = shared.try_insert_vec(&[secret]).await;
+            }
+            Cmd::AddSecrets { secrets } => {
+                let _ = shared.try_insert_vec(&secrets).await;
+            }
+            Cmd::RemoveSecret { key_id } => {
+                let _ = shared.try_remove_secret(&key_id).await;
+            }
+            Cmd::SecretsStored { tx } => {
+                // Dropping `tx` on a failure fails the caller's wait.
+                if let Ok(n) = shared.try_len().await {
+                    let _ = tx.send(n);
+                }
+            }
+            Cmd::Terminate => return GatedResolverEnd::Terminated,
+        }
+    }
+    GatedResolverEnd::Closed
+}
+
+/// Raise an unexpected end of the gated resolver's task: a security alert
+/// and, when a sink is given, an audit entry. `true` when it alerted.
+async fn report_gated_resolver_end(
+    end: Result<GatedResolverEnd, tokio::task::JoinError>,
+    audit: Option<&vta_audit::SharedAuditSink>,
+) -> bool {
+    let cause = match end {
+        Ok(GatedResolverEnd::Terminated) => {
+            tracing::debug!("the messaging SDK's secrets resolver was terminated");
+            return false;
+        }
+        Ok(GatedResolverEnd::Closed) => {
+            tracing::debug!("every handle to the messaging SDK's secrets resolver was dropped");
+            return false;
+        }
+        Err(e) if e.is_panic() => "panicked",
+        Err(_) => "was cancelled",
+    };
+    tracing::error!(
+        security_alert = true,
+        cause,
+        "the messaging SDK's secrets resolver task {cause}; every own-key read the SDK makes \
+         (unpack, authcrypt pack, mediator authentication) now fails closed until the VTA \
+         restarts"
+    );
+    if let Some(sink) = audit {
+        vta_audit::record_with_detail_best_effort(
+            sink,
+            SDK_RESOLVER_STOPPED_ACTION,
+            "system:own-identity",
+            None,
+            "failure",
+            Some("messaging-sdk"),
+            None,
+            Some(&format!("the gated secrets resolver task {cause}")),
+        )
+        .await;
+    }
+    true
 }
 
 /// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
@@ -803,7 +886,7 @@ mod tests {
     /// retired key; another DID's keys are untouched, writes and removals
     /// reach the shared store, and the key answers again once the refusal
     /// ends. The startup queue recovery, which authenticates to the mediator
-    /// as the VTA, is held back meanwhile.
+    /// as the VTA, may not run meanwhile.
     #[tokio::test]
     async fn the_sdk_resolver_refuses_an_own_key_while_it_is_refused() {
         let own = "did:webvh:QmSdkGate:vta.example";
@@ -838,6 +921,62 @@ mod tests {
         assert!(sdk.get_secret(&ids[0]).await.is_some(), "answers again");
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         assert!(crate::server::startup_recovery_may_run(own));
+    }
+
+    /// #3298 review, low 2: the gated resolver's task ending other than by
+    /// the SDK's `Terminate` is raised and audited, so a dead SDK door is
+    /// diagnosable; `Terminate` and every handle dropped are not.
+    #[tokio::test]
+    async fn an_unexpected_end_of_the_sdk_resolver_is_audited() {
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>>);
+        #[async_trait::async_trait]
+        impl vta_audit::AuditSink for Recording {
+            async fn record(
+                &self,
+                entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+            ) -> Result<(), vti_common::error::AppError> {
+                self.0.lock().unwrap().push(entry.clone());
+                Ok(())
+            }
+        }
+        let recording = std::sync::Arc::new(Recording::default());
+        let sink: vta_audit::SharedAuditSink = recording.clone();
+
+        assert!(!report_gated_resolver_end(Ok(GatedResolverEnd::Terminated), Some(&sink)).await);
+        assert!(!report_gated_resolver_end(Ok(GatedResolverEnd::Closed), Some(&sink)).await);
+        assert!(recording.0.lock().unwrap().is_empty(), "nothing to raise");
+
+        let panicked = tokio::spawn(async { panic!("the proxy task died") })
+            .await
+            .map(|()| GatedResolverEnd::Closed);
+        assert!(report_gated_resolver_end(panicked, Some(&sink)).await);
+        let entries = recording.0.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, SDK_RESOLVER_STOPPED_ACTION);
+        assert_eq!(entries[0].outcome, "failure");
+        assert!(entries[0].detail.as_deref().unwrap().contains("panicked"));
+
+        // Without a sink it still raises the alert.
+        let cancelled = {
+            let h = tokio::spawn(std::future::pending::<GatedResolverEnd>());
+            h.abort();
+            h.await
+        };
+        assert!(report_gated_resolver_end(cancelled, None).await);
+
+        // The task itself reports how it returned.
+        let (shared, _t) = ThreadedSecretsResolver::new(None).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(serve_gated_sdk_resolver(shared.clone(), rx));
+        tx.send(affinidi_tdk::secrets_resolver::task::SecretTaskCommand::Terminate)
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap(), GatedResolverEnd::Terminated);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(serve_gated_sdk_resolver(shared, rx));
+        drop(tx);
+        assert_eq!(task.await.unwrap(), GatedResolverEnd::Closed);
     }
 
     /// #3292 review, L-a: the push re-issue is due for an identity, so a

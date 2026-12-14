@@ -152,7 +152,8 @@ fn every_resolver_handed_to_the_sdk_is_gated() {
         }
         let text = production_part(&std::fs::read_to_string(&file).unwrap());
         let handed = count_calls(&text, ".with_secrets_resolver(");
-        let gated = count_calls(&text, "gated_sdk_resolver(");
+        let gated = count_calls(&text, "gated_sdk_resolver(")
+            + count_calls(&text, "gated_sdk_resolver_audited(");
         if handed > gated {
             problems.push(format!(
                 "  UNGATED {rel}: {handed} with_secrets_resolver, {gated} gated_sdk_resolver"
@@ -283,12 +284,44 @@ fn production_part(text: &str) -> String {
     out
 }
 
-/// Occurrences of `pattern` outside `//` comments.
+/// Occurrences of `pattern` outside `//` comments, whatever the whitespace
+/// between its tokens (#3298 review, low 3): the code is read with its
+/// comments dropped and every whitespace character removed, so a call chain
+/// rustfmt splits across lines (`.secrets_resolver()` on one, `.insert(` on
+/// the next) counts as the one-line form does. `pattern` itself holds no
+/// whitespace.
 fn count_calls(text: &str, pattern: &str) -> usize {
-    text.lines()
+    debug_assert!(
+        !pattern.chars().any(char::is_whitespace),
+        "a census pattern is matched against code with its whitespace removed"
+    );
+    let code: String = text
+        .lines()
         .map(|l| l.split("//").next().unwrap_or(""))
-        .map(|code| code.matches(pattern).count())
-        .sum()
+        .flat_map(|code| code.chars())
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    code.matches(pattern).count()
+}
+
+/// The census reads a call however rustfmt lays it out: a chain split across
+/// lines, or with spaces inside it, counts once, and a commented-out call not
+/// at all (#3298 review, low 3).
+#[test]
+fn the_census_matches_a_call_split_across_lines() {
+    let split = "        atm.get_tdk()\n            .secrets_resolver()\n            .insert(\n                secret,\n            )\n            .await;\n";
+    assert_eq!(count_calls(split, ".secrets_resolver().insert"), 1);
+    let one_line = "tdk.secrets_resolver().insert(secret).await;\n";
+    assert_eq!(count_calls(one_line, ".secrets_resolver().insert"), 1);
+    let spaced = "tdk.secrets_resolver ( )\n    . insert(secret).await;\n";
+    assert_eq!(count_calls(spaced, ".secrets_resolver().insert"), 1);
+
+    let handed = "TDKConfig::builder()\n    .with_secrets_resolver(\n        own_identity::gated_sdk_resolver(\n            shared,\n        )\n        .await,\n    )\n";
+    assert_eq!(count_calls(handed, ".with_secrets_resolver("), 1);
+    assert_eq!(count_calls(handed, "gated_sdk_resolver("), 1);
+
+    let commented = "// tdk.secrets_resolver()\n//     .insert(secret);\n";
+    assert_eq!(count_calls(commented, ".secrets_resolver().insert"), 0);
 }
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {

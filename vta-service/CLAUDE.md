@@ -193,10 +193,16 @@ When adding a flow, add it here and a line to the root index.
   The messaging SDK reads own keys where `own_secret` never sees it (unpack,
   authcrypt pack, mediator authentication), so every TDK given the shared
   resolver gets `own_identity::gated_sdk_resolver`, which answers nothing for
-  a refused own key (#3298 review, M1); `own_secret_census` fails on an
-  ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`.
+  a refused own key (#3298 review, M1), and whose task ending other than by
+  the SDK's `Terminate` is a `security_alert` (audited when built by
+  `gated_sdk_resolver_audited`); `own_secret_census` fails on an
+  ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`,
+  however rustfmt splits the chain across lines.
   The startup queue recovery runs inside `supervise`, past the own-rotation
-  gate, and never while the keys are refused (`startup_recovery_may_run`).
+  gate, and never while the keys are refused (`startup_recovery_may_run`);
+  the first connect attempt claims it whether or not it ran
+  (`claim_startup_recovery`), so it never runs before a later reconnect and
+  deletes live traffic.
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,
