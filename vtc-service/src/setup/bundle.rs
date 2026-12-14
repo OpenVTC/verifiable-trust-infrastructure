@@ -369,8 +369,12 @@ impl VtcKeyBundle {
     /// VTC's document, so they are the document's own ids, read from local
     /// state rather than resolved: the same shape
     /// [`vta_sdk::node_keys::NodeKeyIds::from_document`] reads from a key-role
-    /// document (the attestation key signs and seals, the operational key
-    /// authenticates, the messaging key agrees).
+    /// document (the attestation keys sign credentials, the operational key
+    /// authenticates and seals — a sealed-transfer assertion is operational
+    /// material, VTI-KEY-082 — and the messaging key agrees). Its
+    /// `attestation` keys are the signing key and each additional signing key
+    /// (the ML-DSA-44 sibling), as a key-role document lists them under
+    /// `assertionMethod`, which only `attestation` binds (VTI-KEY-072).
     ///
     /// A **level-1 `did:webs`** (VTI-KEY-146) has no key roles but names its
     /// keys by themselves (`<did>#<CESR key>` for the one signing key, in both
@@ -389,7 +393,14 @@ impl VtcKeyBundle {
         let mut ids = vta_sdk::node_keys::NodeKeyIds::conventional(vtc_did);
         ids.authentication = method_under(vtc_did, &authentication.key_id);
         ids.key_agreement = Some(method_under(vtc_did, &self.x25519_key_id));
-        ids.sealed_transfer = Some(signing.clone());
+        ids.sealed_transfer = Some(ids.authentication.clone());
+        ids.attestation = std::iter::once(signing.clone())
+            .chain(
+                self.additional_signing_keys
+                    .iter()
+                    .map(|k| method_under(vtc_did, &k.key_id)),
+            )
+            .collect();
         ids.signing = signing;
         Some(ids)
     }

@@ -20,8 +20,10 @@ fn bound(role: &str) -> RoleBinding {
     }
 }
 
-const ALL_USES: [KeyUse<'static>; 9] = [
+const ALL_USES: [KeyUse<'static>; 11] = [
     KeyUse::GeneralSigning,
+    KeyUse::OperationalMaterial { did: DID },
+    KeyUse::OperationalMaterial { did: OTHER },
     KeyUse::IdentityMessaging { did: DID },
     KeyUse::IdentityMessaging { did: OTHER },
     KeyUse::HistoryEntry { did: DID },
@@ -89,6 +91,37 @@ fn vti_key_113_an_update_key_signs_only_its_own_identitys_history() {
         check_use(&b, KeyUse::AttestationArtefact { did: DID }),
         Err(KeyUseRefusal::WrongRole { .. })
     ));
+}
+
+/// VTI-KEY-082, VTI-VTA-009: a node's own operational material (a
+/// sealed-transfer producer assertion) is served by its own `operational` key
+/// alone: an `attestation` key, an `update` key and a `messaging` key are
+/// refused it, and so is another identity's `operational` key.
+#[test]
+fn vti_vta_009_only_its_own_operational_key_signs_a_nodes_operational_material() {
+    assert_eq!(
+        check_use(
+            &bound("operational"),
+            KeyUse::OperationalMaterial { did: DID }
+        ),
+        Ok(())
+    );
+    assert!(matches!(
+        check_use(
+            &bound("operational"),
+            KeyUse::OperationalMaterial { did: OTHER }
+        ),
+        Err(KeyUseRefusal::OtherIdentity { .. })
+    ));
+    for role in ["attestation", "update", "messaging"] {
+        assert!(
+            matches!(
+                check_use(&bound(role), KeyUse::OperationalMaterial { did: DID }),
+                Err(KeyUseRefusal::WrongRole { .. })
+            ),
+            "{role}"
+        );
+    }
 }
 
 #[test]

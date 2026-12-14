@@ -58,8 +58,16 @@ pub struct SelfKeys {
     /// Key agreement; `None` for a `did:key` VTA, whose X25519 key is converted
     /// from its signing key rather than stored.
     pub key_agreement: Option<SelfKey>,
-    /// Signs sealed-transfer producer assertions, if the identity has one.
+    /// Signs sealed-transfer producer assertions, if the identity has one: a
+    /// key-role identity's `operational` key, the same as
+    /// [`Self::authentication`] — the assertion is operational material
+    /// (VTI-KEY-082), never signed with an `attestation` key (VTI-VTA-009).
     pub sealed_transfer: Option<SelfKey>,
+    /// Every key a key-role identity binds to `attestation`, in document
+    /// order, the ML-DSA-44 sibling included (VTI-KEY-080, VTI-KEY-103).
+    /// These sign the identity's attestation artefacts and nothing else
+    /// (VTI-VTA-009). Empty for an identity without key roles.
+    pub attestation: Vec<SelfKey>,
 }
 
 impl SelfKeys {
@@ -79,6 +87,31 @@ impl SelfKeys {
             authentication: key(&ids.authentication),
             key_agreement: ids.key_agreement.as_deref().map(key),
             sealed_transfer: ids.sealed_transfer.as_deref().map(key),
+            attestation: ids.attestation.iter().map(|id| key(id)).collect(),
+        }
+    }
+
+    /// Whether `record_id` is one of this identity's `attestation` keys.
+    pub fn is_attestation(&self, record_id: &str) -> bool {
+        self.attestation.iter().any(|k| k.record_id == record_id)
+    }
+
+    /// Keys that name no record: what a VTA whose own key-role document gives
+    /// no usable key serves with. Every id is the DID with an empty fragment,
+    /// which no minting path gives a key, so every signer, decrypter and
+    /// sealed-transfer assertion fails closed with "not found" instead of
+    /// falling back to a key the document does not list.
+    pub fn unusable(vta_did: &str, key_record_did: &str) -> Self {
+        let none = SelfKey {
+            record_id: format!("{key_record_did}#"),
+            vm_id: format!("{vta_did}#"),
+        };
+        Self {
+            signing: none.clone(),
+            authentication: none,
+            key_agreement: None,
+            sealed_transfer: None,
+            attestation: Vec::new(),
         }
     }
 
@@ -97,6 +130,7 @@ impl SelfKeys {
                 record_id: format!("{vta_did}#{}", node_keys::SEALED_TRANSFER_FRAGMENT),
                 vm_id: format!("{vta_did}#{}", node_keys::SEALED_TRANSFER_FRAGMENT),
             }),
+            attestation: Vec::new(),
         }
     }
 }
@@ -156,10 +190,24 @@ pub async fn self_keys(
     let ids = match own_document(&key_record_did, webvh_ks, webs_ks).await {
         Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
             Ok(ids) => ids,
+            // A key-role document names its keys by role and no convention
+            // stands in for them: a `#key-0` record left from before a raise
+            // is a key the document no longer lists. Serve no key at all
+            // (VTI-KEY-072, VTI-VTA-009).
+            Err(e) if document.get("keyRoles").is_some_and(|r| r.is_object()) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own DID document binds key roles but gives no usable key for \
+                     them; the VTA signs, decrypts and asserts with no key until its document \
+                     is corrected"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
+            }
             Err(e) => {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
-                    "this VTA's own DID document gives no signing key; using the did:webvh convention"
+                    "this VTA's own DID document lists no signing key; using the did:webvh \
+                     convention (#key-0, #key-1, #sealed-transfer-0)"
                 );
                 NodeKeyIds::conventional(&key_record_did)
             }
@@ -187,6 +235,7 @@ pub async fn is_own_record(state: &crate::server::AppState, record_id: &str) -> 
     ]
     .into_iter()
     .flatten()
+    .chain(&own.attestation)
     .any(|k| k.record_id == record_id)
 }
 
@@ -297,7 +346,9 @@ pub(crate) mod tests {
         let attest = format!("{did}#{}", attestation.to_cesr().unwrap());
         let oper = format!("{did}#{}", operational.to_cesr().unwrap());
         assert_eq!(ids.signing, attest);
-        assert_eq!(ids.sealed_transfer.as_deref(), Some(attest.as_str()));
+        assert_eq!(ids.attestation, vec![attest.clone()]);
+        // The producer assertion is operational material (VTI-KEY-082).
+        assert_eq!(ids.sealed_transfer.as_deref(), Some(oper.as_str()));
         assert_eq!(ids.authentication, oper);
         let ka = ids.key_agreement.expect("messaging key");
         assert!(ka.starts_with(&format!("{did}#")), "{ka}");
@@ -387,9 +438,18 @@ pub(crate) mod tests {
         assert_ne!(keys.signing, keys.authentication);
         assert_eq!(
             keys.sealed_transfer.as_ref().map(|k| k.vm_id.as_str()),
-            Some(attest.as_str()),
-            "a key-role identity's sealed transfer is its attestation key (VTI-KEY-072)"
+            Some(oper.as_str()),
+            "a key-role identity's sealed transfer is its operational key (VTI-KEY-082)"
         );
+        assert_eq!(
+            keys.attestation
+                .iter()
+                .map(|k| k.vm_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![attest.as_str()]
+        );
+        assert!(keys.is_attestation(&keys.signing.record_id));
+        assert!(!keys.is_attestation(&keys.authentication.record_id));
     }
 
     /// A webvh VTA authenticates and attests with the same `#key-0`, as it
