@@ -108,73 +108,16 @@ pub fn truncate_to_seconds(instant: SystemTime) -> SystemTime {
 }
 
 /// An HTTP-date (RFC 9110 §5.6.7: `Sun, 06 Nov 1994 08:49:37 GMT`, the form of
-/// `Retry-After` and `Date`) or an RFC 2822 date with a numeric offset
-/// (`Sun, 06 Nov 1994 08:49:37 +0000`), as the instant it names.
+/// `Retry-After` and `Date`), as the instant it names.
 ///
-/// The day name is optional and, as RFC 5322 §3.3 allows, not checked against
-/// the date; seconds are optional. The zone is `GMT`, `UT`, `UTC`, `Z` or
-/// `±hhmm`. Anything else — the obsolete two-digit years, the North American
-/// zone names, RFC 850 and asctime forms — is `None`, as is a date that does
-/// not exist. The fields are validated by [`affinidi_time::parse_rfc3339`].
+/// A recipient's reading, through [`affinidi_time::parse_http_date_lenient`]:
+/// IMF-fixdate, plus the obsolete RFC 850 and asctime forms RFC 9110 requires a
+/// recipient to accept. Surrounding whitespace is trimmed first, as a header
+/// field value's optional whitespace is. Names and `GMT` are case-sensitive, the
+/// day name must match the date, and anything else — numeric offsets, other
+/// zones, a date that does not exist — is `None`.
 pub fn parse_http_date(text: &str) -> Option<SystemTime> {
-    let text = text.trim();
-    // An optional "Day," prefix.
-    let rest = match text.split_once(',') {
-        Some((day, rest))
-            if day.trim().len() == 3 && day.trim().chars().all(|c| c.is_ascii_alphabetic()) =>
-        {
-            rest
-        }
-        Some(_) => return None,
-        None => text,
-    };
-    let mut parts = rest.split_ascii_whitespace();
-    let day = parts.next()?;
-    let month = parts.next()?;
-    let year = parts.next()?;
-    let time = parts.next()?;
-    let zone = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    if !(1..=2).contains(&day.len()) || !day.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let month = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(month))? + 1;
-    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut hms = time.split(':');
-    let (hh, mm, ss) = (hms.next()?, hms.next()?, hms.next().unwrap_or("00"));
-    if hms.next().is_some()
-        || ![hh, mm, ss]
-            .iter()
-            .all(|f| f.len() == 2 && f.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    let offset = if ["GMT", "UT", "UTC", "Z"]
-        .iter()
-        .any(|z| z.eq_ignore_ascii_case(zone))
-    {
-        "Z".to_owned()
-    } else {
-        let (sign, digits) = zone.split_at_checked(1)?;
-        if !matches!(sign, "+" | "-")
-            || digits.len() != 4
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        format!("{sign}{}:{}", &digits[..2], &digits[2..])
-    };
-    affinidi_time::parse_rfc3339(&format!(
-        "{year}-{month:02}-{day:0>2}T{hh}:{mm}:{ss}{offset}"
-    ))
-    .ok()
+    affinidi_time::parse_http_date_lenient(text.trim()).ok()
 }
 
 #[cfg(test)]
@@ -240,20 +183,12 @@ mod tests {
         let t = at(784_111_777, 0); // Sun, 06 Nov 1994 08:49:37 GMT
         for text in [
             "Sun, 06 Nov 1994 08:49:37 GMT",
-            "Sun, 6 Nov 1994 08:49:37 GMT",
-            "06 Nov 1994 08:49:37 GMT",
-            "Sun, 06 Nov 1994 08:49:37 +0000",
-            "Sun, 06 Nov 1994 09:49:37 +0100",
-            "Sun, 06 Nov 1994 03:49:37 -0500",
-            "sun, 06 nov 1994 08:49:37 gmt",
-            "  Sun,  06 Nov 1994 08:49:37 UT ",
+            "  Sun, 06 Nov 1994 08:49:37 GMT ",
+            "Sunday, 06-Nov-94 08:49:37 GMT", // RFC 850, which a recipient accepts
+            "Sun Nov  6 08:49:37 1994",       // asctime, likewise
         ] {
             assert_eq!(parse_http_date(text), Some(t), "{text}");
         }
-        assert_eq!(
-            parse_http_date("Sun, 06 Nov 1994 08:49 GMT"),
-            Some(t - Duration::from_secs(37))
-        );
     }
 
     #[test]
@@ -261,15 +196,17 @@ mod tests {
         for text in [
             "",
             "120",
-            "Sunday, 06-Nov-94 08:49:37 GMT", // RFC 850
-            "Sun Nov  6 08:49:37 1994",       // asctime
-            "Sun, 06 Nov 94 08:49:37 GMT",    // two-digit year
+            "Sun, 06 Nov 1994 08:49:37 +0000", // a numeric offset is RFC 5322, not HTTP
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "sun, 06 nov 1994 08:49:37 gmt",
+            "Mon, 06 Nov 1994 08:49:37 GMT", // the day name does not match
+            "06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49 GMT",
             "Sun, 06 Nov 1994 08:49:37 EST",
             "Sun, 06 Nov 1994 08:49:37",
             "Sun, 31 Feb 1994 08:49:37 GMT",
             "Sun, 06 Nov 1994 25:49:37 GMT",
             "Sun, 06 Foo 1994 08:49:37 GMT",
-            "Sun, 06 Nov 1994 08:49:37 +00:00",
             "Sun, 06 Nov 1994 08:49:37 GMT extra",
             "2026-12-13T05:00:00Z",
         ] {

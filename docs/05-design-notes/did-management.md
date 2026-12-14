@@ -101,7 +101,7 @@ Each is now one rule, in one place:
 |---|---|---|
 | A DID in a context the caller cannot reach (get, update, rotate, realign, delete) | webvh: Forbidden; webs: NotFound | NotFound — existence is not disclosed |
 | A list filtered to a context the caller cannot reach | webvh: empty; webs: Forbidden | An empty page (the registry's list rule) |
-| May this DID be its context's DID? | webs create: class and node-identity checks; webvh create and `update-did`: none | One guard (`operations/dids/primary.rs`) for every create, provisioning and `update-did/1.2`, which also refuses a DID the VTA does not hold (`notHeld`) |
+| May this DID be its context's DID? | webs create: class and node-identity checks; webvh create and `update-did`: none | One guard (`operations/dids/primary.rs`) for every create, provisioning, `update-did/1.2` and a `did` sent through `contexts/update`, which also refuses a DID the VTA does not hold (`notHeld`) |
 | Deleting a context | webvh DIDs deleted with host clean-up; webs rows purged locally, host slots left; the preview counted webvh only | Every engine's DIDs, through `delete_for_context`, counted in the preview |
 | Host reconcile, retire-orphan, server remove | Compared the host against webvh records only — a webs slot looked like an orphan | Every engine's records |
 | Deleting a context's DID | webvh refused; webs did not | Both refuse |

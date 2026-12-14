@@ -252,9 +252,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-time"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23c893d120ac438ee3d0239fcf80a1753a73fdec787f7dbe04952118760f80af"
+checksum = "faab9399a0800ce0a15b1345f6c4af906d94dcecf676c6b4778d242a266a115d"
 dependencies = [
  "js-sys",
  "serde",

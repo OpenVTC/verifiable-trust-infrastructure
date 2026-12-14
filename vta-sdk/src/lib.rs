@@ -88,6 +88,12 @@ pub mod tt_time;
 /// prebuilt `trust_tasks_rs::specs` gave them: `trust_tasks_rs::specs::vtc::…`
 /// is `vta_sdk::specs::vtc::…`. [`specs::schema_index`] is the drop-in for
 /// `trust_tasks_rs::schema_index` over exactly those versions.
+///
+/// Each family is a feature — `specs-core`, `specs-vta`, `specs-vtc`,
+/// `specs-vtn`, `specs-hcp`, `specs-rooms` — and the default (`specs-all`)
+/// turns all of them on. A family that is off is absent here and from
+/// `schema_index`. The README's "Spec families" section lists what each
+/// feature brings and which features turn one on.
 pub use vti_specs as specs;
 pub mod hex;
 pub mod rate_limit;
@@ -146,6 +152,7 @@ pub mod did_peer;
 pub mod did_refresh;
 pub mod did_scid;
 pub mod did_secrets;
+#[cfg(feature = "specs-vta")]
 pub mod did_templates;
 /// Compact-JWS verification over a resolved key — EdDSA, ES256, ES256K.
 #[cfg(feature = "proof-verify")]
@@ -155,7 +162,7 @@ pub mod key_assurance;
 pub mod node_keys;
 /// Notifications (`notifications/*`, VTI-NTF-001 – 063): verifying a delivered notification
 /// and every relay around it.
-#[cfg(feature = "proof-verify")]
+#[cfg(all(feature = "proof-verify", feature = "specs-core"))]
 pub mod notifications;
 /// Which identifier methods a party resolves (VTI-KEY-003, VTI-KEY-009).
 pub mod resolved_methods;
@@ -261,6 +268,7 @@ pub mod schema_cache;
 pub mod session_hub;
 /// The approver's side of task consent: the match code, request verification,
 /// and the decision payload.
+#[cfg(feature = "specs-core")]
 pub mod task_consent;
 /// Holder-signing for Trust Task documents — the shared `eddsa-jcs-2022`
 /// primitive both services' holder surfaces verify against.

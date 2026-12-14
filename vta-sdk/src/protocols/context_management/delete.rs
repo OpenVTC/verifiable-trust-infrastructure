@@ -108,6 +108,16 @@ pub enum HostCleanupRefusal {
     Unreadable { why: String },
 }
 
+/// `vta/contexts/delete`'s declared `hostCleanupFailed` code. A literal, so
+/// [`host_cleanup_refusal`] is here without the `vta` family (`specs-vta`);
+/// with it, the assertion below holds it to the generated code.
+const HOST_CLEANUP_FAILED_CODE: &str = "vta/contexts/delete:hostCleanupFailed";
+#[cfg(feature = "specs-vta")]
+const _: () = assert!(crate::trust_tasks::same_str(
+    HOST_CLEANUP_FAILED_CODE,
+    vti_specs::vta::contexts::delete::v1_2::error_codes::HOST_CLEANUP_FAILED.code
+));
+
 /// Classify `err` as a `vta/contexts/delete:hostCleanupFailed` refusal, or
 /// `None` when it is any other error.
 ///
@@ -118,11 +128,10 @@ pub enum HostCleanupRefusal {
 /// are ignored rather than refused, so an addition the schema later makes does
 /// not hide the DIDs it came with.
 pub fn host_cleanup_refusal(err: &crate::error::VtaError) -> Option<HostCleanupRefusal> {
-    use vti_specs::vta::contexts::delete::v1_2::error_codes::HOST_CLEANUP_FAILED;
     let crate::error::VtaError::Rejected { code, details, .. } = err else {
         return None;
     };
-    if code != HOST_CLEANUP_FAILED.code {
+    if code != HOST_CLEANUP_FAILED_CODE {
         return None;
     }
     Some(match read_failures(details.as_ref()) {
