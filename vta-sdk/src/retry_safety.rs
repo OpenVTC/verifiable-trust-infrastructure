@@ -186,15 +186,18 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_LIST_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_LIST_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_LIST_0_4, ReadOnly),
+    (trust_tasks::TASK_KEYS_LIST_0_5, ReadOnly),
     // The orphan-key case the OpenVTC retry helper already documents: a lost
     // reply mints a second key nobody references.
     (trust_tasks::TASK_KEYS_CREATE_0_1, Keyed),
     (trust_tasks::TASK_KEYS_CREATE_0_2, Keyed),
     (trust_tasks::TASK_KEYS_CREATE_0_3, Keyed),
+    (trust_tasks::TASK_KEYS_CREATE_0_4, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_1, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_2, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_3, Keyed),
     (trust_tasks::TASK_KEYS_IMPORT_0_4, Keyed),
+    (trust_tasks::TASK_KEYS_IMPORT_0_5, Keyed),
     // A repeat mints a second wrapping key, held only in memory, single-use,
     // gone in 60 seconds: the inert, self-expiring duplicate `RetrySafe` names.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_1, RetrySafe),
@@ -204,6 +207,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_3, ReadOnly),
+    (trust_tasks::TASK_KEYS_SHOW_0_4, ReadOnly),
     (trust_tasks::TASK_KEYS_RENAME_0_1, RetrySafe),
     (trust_tasks::TASK_KEYS_RENAME_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_REVOKE_0_1, RetrySafe),
@@ -216,6 +220,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_1, RetrySafe),
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_2, RetrySafe),
     (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_3, RetrySafe),
+    (trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4, RetrySafe),
     // `ReadOnly`, for the same reason as `vta/contexts/secrets` above: it reads
     // one key and changes nothing, so it needs no dedup record and therefore
     // parks no secret in one. The URI it replaces was classified `KeyedSecret`
@@ -225,6 +230,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_3, ReadOnly),
+    (trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4, ReadOnly),
     // Signing is a pure function of key + payload; the same request signs the
     // same bytes. No durable effect beyond the audit row.
     (trust_tasks::TASK_KEYS_SIGN_0_1, ReadOnly),
@@ -412,8 +418,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // and replayed (the response carries public material only).
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_CREATE_1_4, Keyed),
     // A read of the identity's log and custodian records; changes nothing.
     (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2, ReadOnly),
     // As create: a preview writes only a plan (a repeat supersedes it, and the
     // sweep destroys the first plan's successor key), and an apply spends its
     // plan, so a repeat cannot append a second entry: it resumes the same one
@@ -422,6 +430,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // keyed, and replayed (public material only).
     (trust_tasks::TASK_VTA_DIDS_UPDATE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPDATE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_UPDATE_1_3, Keyed),
     // As update: a preview writes only a plan (a repeat supersedes it, and the
     // sweep destroys the first plan's pending keys), and an apply spends its
     // plan, so a repeat cannot add a second key: it resumes the same entry or
@@ -431,6 +440,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4, Keyed),
     // As keys/add: a preview writes only a plan (a repeat supersedes it, and
     // the sweep destroys the first plan's pending successors), and an apply
     // spends its plan, so a repeat cannot rotate twice: it resumes the same
@@ -439,6 +449,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // switch time: keyed, and replayed (public material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3, Keyed),
     // As keys/rotate: a preview writes only a plan, and an apply spends it, so
     // a repeat cannot retire twice — it resumes the same entry or is refused
     // `previewStale`. A lost reply to an apply leaves the caller without the
@@ -454,6 +465,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
@@ -513,6 +525,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_3, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_GET_3_3, ReadOnly),
     (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_3, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_LIST_3_4, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_CREATE_3_4, RetrySafe),
+    (trust_tasks::TASK_DID_TEMPLATES_GET_3_4, ReadOnly),
+    (trust_tasks::TASK_DID_TEMPLATES_UPDATE_3_4, RetrySafe),
     (trust_tasks::TASK_DID_TEMPLATES_DELETE_2_0, RetrySafe),
     // Render is a pure function of template + variables.
     (trust_tasks::TASK_DID_TEMPLATES_RENDER_2_0, ReadOnly),

@@ -30,7 +30,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use crate::add::{AddKeyError, add_key, held_keys};
 use crate::key_use::{KeyUse, KeyUseRefusal};

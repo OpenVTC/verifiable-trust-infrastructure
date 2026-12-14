@@ -115,7 +115,7 @@ pub(super) async fn handle_list(
 /// `schemaVersion` 3 (CONVENTIONS §4); a version this does not recognise gets
 /// the narrow one.
 fn max_template_schema_version(type_uri: &str) -> u32 {
-    if type_uri.ends_with("/3.2") || type_uri.ends_with("/3.3") {
+    if type_uri.ends_with("/3.2") || type_uri.ends_with("/3.3") || type_uri.ends_with("/3.4") {
         vta_sdk::did_templates::SCHEMA_VERSION_KEY_ROLES
     } else if type_uri.ends_with("/3.1") {
         2
@@ -134,26 +134,42 @@ fn version_for(schema_version: u32) -> &'static str {
     }
 }
 
-/// Whether the dispatching version speaks `vta/_shared/0.11`, whose template
-/// algorithms list `mldsa87`. 3.2 and earlier do not, so a template naming it
-/// is neither accepted nor returned there — the same two-way rule as
-/// `schemaVersion`.
-fn lists_mldsa87(type_uri: &str) -> bool {
-    type_uri.ends_with("/3.3")
+/// Template algorithms a task version's vocabulary may not list, each with
+/// the first version that does: `mldsa87` arrived with 3.3
+/// (`vta/_shared/0.11`), `mlkem1024` with 3.4 (`vta/_shared/0.12`). A template
+/// naming one is neither accepted nor returned below that version — the same
+/// two-way rule as `schemaVersion`.
+const GATED_ALGORITHMS: [(&str, &[&str], &str); 2] = [
+    ("mldsa87", &["/3.3", "/3.4"], "3.3"),
+    ("mlkem1024", &["/3.4"], "3.4"),
+];
+
+/// The first algorithm `template` names that the dispatching version cannot
+/// express, and the version that can.
+fn unlisted_algorithm(
+    type_uri: &str,
+    template: &vta_sdk::did_templates::DidTemplate,
+) -> Option<(&'static str, &'static str)> {
+    GATED_ALGORITHMS
+        .iter()
+        .find(|(alg, listed_in, _)| {
+            !listed_in.iter().any(|v| type_uri.ends_with(v)) && names_algorithm(template, alg)
+        })
+        .map(|(alg, _, version)| (*alg, *version))
 }
 
-/// Whether `template` names `mldsa87` in a key slot or a key-role layout.
-fn names_mldsa87(template: &vta_sdk::did_templates::DidTemplate) -> bool {
+/// Whether `template` names `alg` in a key slot or a key-role layout.
+fn names_algorithm(template: &vta_sdk::did_templates::DidTemplate, alg: &str) -> bool {
     let in_slots = template
         .keys
         .iter()
         .flat_map(|slots| slots.values())
-        .any(|slot| slot.algorithms.iter().any(|a| a == "mldsa87"));
+        .any(|slot| slot.algorithms.iter().any(|a| a == alg));
     let in_layouts = template
         .key_roles
         .iter()
         .flatten()
-        .any(|layout| layout.algorithms.iter().any(|a| a.to_string() == "mldsa87"));
+        .any(|layout| layout.algorithms.iter().any(|a| a.to_string() == alg));
     in_slots || in_layouts
 }
 
@@ -163,13 +179,14 @@ fn check_template_schema_version(
     doc: &TrustTask<Value>,
     template: &vta_sdk::did_templates::DidTemplate,
 ) -> Option<TrustTaskOutcome> {
-    if !lists_mldsa87(&doc.type_uri.to_string()) && names_mldsa87(template) {
+    if let Some((alg, version)) = unlisted_algorithm(&doc.type_uri.to_string(), template) {
         return Some(reject_with(
             doc,
             RejectReason::MalformedRequest {
-                reason: "the template names mldsa87, which this task version cannot express \
-                         — send it to the 3.3 task URI"
-                    .to_string(),
+                reason: format!(
+                    "the template names {alg}, which this task version cannot express — send \
+                     it to the {version} task URI"
+                ),
             },
         ));
     }
@@ -227,23 +244,23 @@ fn check_record_schema_version(
     ))
 }
 
-/// Refuse to return a template naming `mldsa87` through a version whose
-/// schema cannot carry it — refused, not filtered, for the reason
+/// Refuse to return a template naming a gated algorithm through a version
+/// whose schema cannot carry it — refused, not filtered, for the reason
 /// [`check_record_schema_version`] gives.
 fn check_record_algorithms<'a>(
     doc: &TrustTask<Value>,
     templates: impl IntoIterator<Item = &'a vta_sdk::did_templates::DidTemplate>,
 ) -> Option<TrustTaskOutcome> {
-    if lists_mldsa87(&doc.type_uri.to_string()) {
-        return None;
-    }
-    let named = templates.into_iter().find(|t| names_mldsa87(t))?;
+    let type_uri = doc.type_uri.to_string();
+    let (named, (alg, version)) = templates
+        .into_iter()
+        .find_map(|t| unlisted_algorithm(&type_uri, t).map(|hit| (t, hit)))?;
     Some(reject_with(
         doc,
         RejectReason::TaskFailed {
             reason: format!(
-                "template `{}` names mldsa87, which this task version cannot return — read it \
-                 through the 3.3 task URI, which can",
+                "template `{}` names {alg}, which this task version cannot return — read it \
+                 through the {version} task URI, which can",
                 named.name
             ),
             details: Some(serde_json::json!({ "reason": "algorithmNotExpressible" })),

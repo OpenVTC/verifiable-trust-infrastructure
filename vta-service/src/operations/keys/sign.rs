@@ -592,23 +592,29 @@ pub(super) async fn ensure_may_protocol_sign(
 
 /// Which `keys/_shared` vocabulary a `keys/*` version speaks: the key types and
 /// signing algorithms its schemas list. `keys/_shared/0.3` added `mldsa87` and
-/// `ML-DSA-87`, so a version before it can neither name such a key's type nor
-/// carry its signature, and a door at that version refuses or leaves out an
-/// `mldsa87` key rather than answer with one.
+/// `ML-DSA-87`, and `0.4` added `mlkem1024`, so a version before either can
+/// not name such a key's type, and a door at that version refuses or leaves
+/// out the key rather than answer with one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeysVocabulary {
     /// `keys/_shared/0.1` or `0.2`: no `mldsa87`, no `ML-DSA-87`.
     Before0_3,
-    /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included.
+    /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included; no `mlkem1024`.
     Shared0_3,
+    /// `keys/_shared/0.4`: `mlkem1024` included.
+    Shared0_4,
 }
 
 impl KeysVocabulary {
     /// Whether this vocabulary lists `key_type`.
     #[must_use]
     pub fn lists(self, key_type: &KeyType) -> bool {
-        self == Self::Shared0_3 || key_type.listed_before_keys_shared_0_3()
+        match self {
+            Self::Before0_3 => key_type.listed_before_keys_shared_0_3(),
+            Self::Shared0_3 => key_type.listed_before_keys_shared_0_4(),
+            Self::Shared0_4 => true,
+        }
     }
 }
 
@@ -3468,6 +3474,7 @@ pub async fn sign_raise_entry(
     let upgrade = |uri: &str| {
         uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
             || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
     };
     let fits = plan.as_ref().is_some_and(|p| {
         matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)

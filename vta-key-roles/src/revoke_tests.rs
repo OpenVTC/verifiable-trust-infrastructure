@@ -4,7 +4,7 @@
 use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::{Assurance, RoleKey, check_key_role_identity, render};

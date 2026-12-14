@@ -231,6 +231,7 @@ impl KeyEngine {
             KeyType::MlDsa44 => mb(root.derive_ml_dsa_44(path)?.get_public_keymultibase()),
             KeyType::MlDsa65 => mb(root.derive_ml_dsa_65(path)?.get_public_keymultibase()),
             KeyType::MlDsa87 => mb(root.derive_ml_dsa_87(path)?.get_public_keymultibase()),
+            KeyType::MlKem1024 => mb(root.derive_ml_kem_1024(path)?.get_public_keymultibase()),
             // `KeyType` is `#[non_exhaustive]`: refuse rather than mint a key
             // of some other algorithm wearing this label.
             other => Err(AppError::Validation(format!(
@@ -290,6 +291,22 @@ impl KeyEngine {
     ) -> Result<DerivedSlotKey, AppError> {
         let seed = self.seed(keys_ks, seed_id).await?;
         crate::derive_additional_signing_key(&seed, base, slot, label, keys_ks, preference)
+            .await
+            .map_err(internal)
+    }
+
+    /// An ML-KEM-1024 key-agreement key for `slot`, at a path allocated under
+    /// `base`.
+    pub async fn ml_kem_1024_slot_key(
+        &self,
+        keys_ks: &KeyspaceHandle,
+        seed_id: u32,
+        base: &str,
+        slot: &str,
+        label: &str,
+    ) -> Result<DerivedSlotKey, AppError> {
+        let seed = self.seed(keys_ks, seed_id).await?;
+        crate::derive_ml_kem_1024_slot_key(&seed, base, slot, label, keys_ks)
             .await
             .map_err(internal)
     }

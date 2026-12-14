@@ -7,7 +7,7 @@
 //! no default registration to fall back on.
 
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_3::{
+use vta_sdk::specs::vta::dids::create::v1_4::{
     DidVerificationRelationship, IdentityKeyRole, KeyType,
 };
 
@@ -150,10 +150,14 @@ static OPERATIONAL: RoleRegistration = RoleRegistration {
     on_service_identity: true,
 };
 
+/// The key-agreement algorithms (`vta/dids/_shared/0.4` CONVENTIONS §2.2):
+/// X25519, and ML-KEM-1024 beside it for the hybrid DIDComm envelope.
+const KEY_AGREEMENT: &[KeyType] = &[KeyType::X25519, KeyType::Mlkem1024];
+
 static MESSAGING: RoleRegistration = RoleRegistration {
     role: IdentityKeyRole::Messaging,
     relationship: Some(DidVerificationRelationship::KeyAgreement),
-    key_types: &[KeyType::X25519],
+    key_types: KEY_AGREEMENT,
     custody: Custody::VtaOrServiceProcess,
     on_service_identity: true,
 };

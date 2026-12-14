@@ -14,13 +14,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use multibase::Base;
 use serde_json::{Value, json};
 use trust_tasks_rs::Proof;
-use vta_sdk::specs::vta::dids::keys::list::v1_1 as spec;
+use vta_sdk::specs::vta::dids::keys::list::v1_2 as spec;
 
 use super::*;
 use crate::acl::Role;
 
-const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
-const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
+const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.4";
+const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.2";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
 
@@ -132,7 +132,7 @@ impl H {
         body(&out)
     }
 
-    /// A level-2 key-role identity, created by `vta/dids/create/1.3` through
+    /// A level-2 key-role identity, created by `vta/dids/create/1.4` through
     /// its preview, its plan-bound step-up and its apply, self-published.
     /// Returns the DID and the applied response.
     async fn create(&self) -> (String, Value) {
@@ -185,7 +185,7 @@ impl H {
 
 fn conforms(r: &Value) {
     serde_json::from_value::<spec::Response>(r.clone())
-        .unwrap_or_else(|e| panic!("not a vta/dids/keys/list/1.1 response: {e}\n{r:#}"));
+        .unwrap_or_else(|e| panic!("not a vta/dids/keys/list/1.2 response: {e}\n{r:#}"));
 }
 
 fn role<'a>(r: &'a Value, name: &str) -> &'a Value {

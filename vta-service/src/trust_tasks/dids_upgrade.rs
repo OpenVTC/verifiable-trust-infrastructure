@@ -6,9 +6,10 @@
 //! hold is a next step* ([`super::dids_step_up`]), the applied `#response`, and
 //! the family's codes.
 //!
-//! Both versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
-//! `KeyType` adds `mldsa87`; 1.1, whose schema cannot name it, refuses a
-//! layout naming one as a malformed request.
+//! All three versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! `KeyType` adds `mldsa87`, and 1.3 speaks `0.4`, which adds `mlkem1024`.
+//! An older version's schema refuses a layout naming a type it cannot name as
+//! a malformed request.
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -28,9 +29,18 @@ fn is_1_2(doc: &TrustTask<Value>) -> bool {
     doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
 }
 
+fn is_1_3(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+}
+
 /// Read `doc`'s payload against its version's generated type.
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
+    if is_1_3(doc) {
+        return super::helpers::parse_payload::<vti_specs::vta::dids::upgrade::v1_3::Payload>(doc)
+            .map(|_| ());
+    }
     if is_1_2(doc) {
+        #[allow(deprecated)]
         return super::helpers::parse_payload::<vti_specs::vta::dids::upgrade::v1_2::Payload>(doc)
             .map(|_| ());
     }
@@ -43,7 +53,11 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if is_1_2(doc) {
+    let checked = if is_1_3(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is_1_2(doc) {
+        #[allow(deprecated)]
         serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_2::Response>(response)
             .and_then(serde_json::to_value)
     } else {

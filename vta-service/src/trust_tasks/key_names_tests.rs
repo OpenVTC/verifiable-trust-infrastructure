@@ -728,6 +728,111 @@ async fn an_ml_dsa_87_key_is_served_only_over_keys_shared_0_3() {
     assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
 }
 
+/// `keys/_shared/0.4`: an ML-KEM-1024 key is created at `keys/create/0.4`,
+/// listed by `keys/list/0.5` and shown by `keys/show/0.4`. A version before it
+/// cannot name `mlkem1024`: `keys/create/0.3` refuses it, `keys/list/0.4`
+/// leaves the key out, `keys/show/0.3` answers it absent, and
+/// `keys/export-secret/0.3` and `keys/set-exportability/0.3` refuse it
+/// `notFound`. It never signs. Every answer conforms to its pinned schema.
+#[tokio::test]
+#[allow(deprecated)] // the superseded versions, still served
+async fn an_ml_kem_1024_key_is_served_only_over_keys_shared_0_4() {
+    use vta_sdk::trust_tasks as t;
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    let conforms = |out: &crate::trust_tasks::helpers::TrustTaskOutcome, what: &str| {
+        assert_eq!(
+            crate::test_support::response_conformance::observe(out.status, &out.body)
+                .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            None,
+            "{what} conforms to its response schema"
+        );
+    };
+    let create = |uri: &'static str, key_id: &'static str| {
+        keys::handle_create(
+            &state,
+            &admin,
+            doc(
+                uri,
+                json!({
+                    "keyId": key_id,
+                    "keyType": "mlkem1024",
+                    "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                }),
+            ),
+        )
+    };
+
+    let refused = body(&create(t::TASK_KEYS_CREATE_0_3, "kem-early").await);
+    assert_eq!(code(&refused), Some("keys:invalidArgument"), "{refused}");
+
+    let out = create(t::TASK_KEYS_CREATE_0_4, "kem").await;
+    conforms(&out, "keys/create/0.4");
+    let created = body(&out);
+    assert_eq!(
+        created["payload"]["key"]["keyType"], "mlkem1024",
+        "{created}"
+    );
+
+    let out = keys::handle_sign(
+        &state,
+        &admin,
+        doc(
+            t::TASK_KEYS_SIGN_0_3,
+            json!({ "keyId": "kem", "payload": "aGVsbG8" }),
+        ),
+    )
+    .await;
+    assert!(
+        code(&body(&out)).is_some(),
+        "an ML-KEM key signed: {}",
+        body(&out)
+    );
+
+    let listed = |uri: &'static str| {
+        let state = &state;
+        let admin = &admin;
+        async move {
+            let out = keys::handle_list(state, admin, doc(uri, json!({}))).await;
+            conforms(&out, uri);
+            body(&out)["payload"]["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["keyId"] == "kem")
+        }
+    };
+    assert!(listed(t::TASK_KEYS_LIST_0_5).await);
+    assert!(!listed(t::TASK_KEYS_LIST_0_4).await);
+
+    let show =
+        |uri: &'static str| keys::handle_get(&state, &admin, doc(uri, json!({ "keyId": "kem" })));
+    let out = show(t::TASK_KEYS_SHOW_0_4).await;
+    conforms(&out, "keys/show/0.4");
+    assert_eq!(body(&out)["payload"]["key"]["keyType"], "mlkem1024");
+    let out = show(t::TASK_KEYS_SHOW_0_3).await;
+    conforms(&out, "keys/show/0.3");
+    assert!(body(&out)["payload"]["key"].is_null(), "{}", body(&out));
+
+    let out = keys::handle_set_exportability(
+        &state,
+        &admin,
+        doc(
+            t::TASK_KEYS_SET_EXPORTABILITY_0_3,
+            json!({ "keyId": "kem", "exportable": true }),
+        ),
+    )
+    .await;
+    assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
+    let out = keys::handle_export_secret(
+        &state,
+        &admin,
+        doc(t::TASK_KEYS_EXPORT_SECRET_0_3, json!({ "keyId": "kem" })),
+    )
+    .await;
+    assert_eq!(code(&body(&out)), Some("keys:notFound"), "{}", body(&out));
+}
+
 // ── keys/rename/0.2 consumer item 3a ────────────────────────────────────
 
 /// A `keys/rename` request at `uri` from `caller`.

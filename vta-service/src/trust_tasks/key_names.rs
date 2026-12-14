@@ -63,12 +63,17 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4,
 ];
 
 /// The `keys/*` versions over `keys/_shared/0.3`, whose `KeyType` lists
-/// `mldsa87` and whose `SignAlgorithm` lists `ML-DSA-87`. Every other `keys/*`
-/// version leaves an `mldsa87` key out of what it answers, since its schema
-/// cannot carry one.
+/// `mldsa87` and whose `SignAlgorithm` lists `ML-DSA-87`, but not `mlkem1024`.
+/// A `keys/*` version leaves out a key its schema cannot carry.
 const KEYS_SHARED_0_3: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_3,
@@ -83,11 +88,24 @@ const KEYS_SHARED_0_3: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
 ];
 
+/// The `keys/*` versions over `keys/_shared/0.4`, whose `KeyType` lists
+/// `mlkem1024`. The signing tasks have none: an ML-KEM key never signs.
+const KEYS_SHARED_0_4: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_KEYS_LIST_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4,
+];
+
 /// The `keys/_shared` vocabulary `doc`'s version speaks: what key types and
 /// signing algorithms its schemas list.
 pub(super) fn vocabulary(doc: &TrustTask<Value>) -> operations::keys::KeysVocabulary {
     let uri = doc.type_uri.to_string();
-    if KEYS_SHARED_0_3.contains(&uri.as_str()) {
+    if KEYS_SHARED_0_4.contains(&uri.as_str()) {
+        operations::keys::KeysVocabulary::Shared0_4
+    } else if KEYS_SHARED_0_3.contains(&uri.as_str()) {
         operations::keys::KeysVocabulary::Shared0_3
     } else {
         operations::keys::KeysVocabulary::Before0_3

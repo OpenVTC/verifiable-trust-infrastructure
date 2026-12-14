@@ -2893,3 +2893,44 @@ fn no_builtin_template_declares_an_xwing_slot() {
         );
     }
 }
+
+// ── ML-KEM-1024 key-agreement slots (`keys/_shared/0.4`) ─────────────────────
+
+fn ml_kem_document() -> Value {
+    json!({
+        "id": "{DID}",
+        "verificationMethod": [
+            { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+            { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{KA_KEY_MB}" },
+            { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+              "publicKeyMultibase": "{PQ_KA_KEY_MB}" },
+        ],
+        "keyAgreement": ["{DID}#key-1", "{DID}#key-2"],
+    })
+}
+
+/// An ML-KEM-1024 key agrees keys in a second slot beside the X25519 `ka`
+/// one; it never takes the `ka` slot and never signs.
+#[test]
+fn an_ml_kem_1024_slot_is_a_second_key_agreement_slot_only() {
+    let keys = |ka: &str, pq_purpose: &str| {
+        json!({
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": [ka] },
+            "pq-ka": { "purpose": pq_purpose, "algorithms": ["mlkem1024"] },
+        })
+    };
+    DidTemplate::from_json(xwing_template(
+        keys("x25519", "keyAgreement"),
+        ml_kem_document(),
+    ))
+    .expect("an ML-KEM-1024 slot beside the X25519 one is valid");
+
+    for (ka, pq_purpose) in [("mlkem1024", "keyAgreement"), ("x25519", "signing")] {
+        let err = DidTemplate::from_json(xwing_template(keys(ka, pq_purpose), ml_kem_document()))
+            .expect_err("ML-KEM-1024 in the ka slot or a signing slot");
+        assert!(err.to_string().contains("cannot serve"), "{err}");
+    }
+}
