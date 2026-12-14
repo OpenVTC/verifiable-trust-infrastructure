@@ -496,7 +496,7 @@ mod tests {
             slot: vta_key_roles::role_keys::KeySlot::Current,
             assurance_level: 2,
             export: vta_key_roles::role_keys::ExportPolicy::of(
-                vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole::Attestation,
+                vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole::Attestation,
                 vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
             ),
             preview_id: "pv_role".into(),

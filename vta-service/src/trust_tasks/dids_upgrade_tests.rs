@@ -1046,7 +1046,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::keys::{KeyRecord, KeyStatus};
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
 
     let h = H::new().await;
     let did = h.level_one(1).await;

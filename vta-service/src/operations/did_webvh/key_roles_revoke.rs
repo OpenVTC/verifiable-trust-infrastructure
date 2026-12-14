@@ -87,7 +87,7 @@ use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyRecord;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryChange,
@@ -223,6 +223,18 @@ fn not_found(did: &str) -> KeyRoleRevokeError {
 
 fn conflict(why: impl Into<String>) -> KeyRoleRevokeError {
     KeyRoleRevokeError::App(AppError::Conflict(why.into()))
+}
+
+/// `vta/dids/keys/revoke` 1.1 and 1.2 speak `vta/dids/_shared` 0.2 and 0.3,
+/// whose `KeyType` has no `mlkem1024`: neither request nor response can name
+/// such a key, so one is refused rather than answered.
+fn refuse_mlkem1024(what: &str, key_type: KeyType) -> Result<(), KeyRoleRevokeError> {
+    if key_type == KeyType::Mlkem1024 {
+        return Err(conflict(format!(
+            "{what} is an mlkem1024 key, which vta/dids/keys/revoke/1.1 and 1.2 cannot name"
+        )));
+    }
+    Ok(())
 }
 
 /// What a refusal to revoke a key of the VTA's own identity says, on the wire
@@ -548,6 +560,9 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
         ));
     }
+    if let Some(Some(replacement)) = request.replacement {
+        refuse_mlkem1024("the replacement", replacement)?;
+    }
     // An apply resuming its own signed entry finishes what was checked and
     // signed: the entry may already be published (R2.1), and the key may
     // already be gone from its role. Only this caller's plan for this very
@@ -626,6 +641,9 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
             key.verification_method
         )));
+    }
+    if let Target::Key { key, .. } = &target {
+        refuse_mlkem1024(&key.verification_method, key.key_type)?;
     }
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         return apply(
@@ -1470,5 +1488,30 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleRevokeError {
         )),
         ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
         ApplyError::App(e) => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod mlkem1024_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn test_refuse_mlkem1024_names_what_and_conflicts() {
+        match refuse_mlkem1024("the replacement", KeyType::Mlkem1024) {
+            Err(KeyRoleRevokeError::App(AppError::Conflict(why))) => {
+                assert!(
+                    why.contains("the replacement") && why.contains("mlkem1024"),
+                    "{why}"
+                );
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_refuse_mlkem1024_leaves_other_key_types_alone() {
+        for t in [KeyType::Ed25519, KeyType::Mldsa87] {
+            assert!(refuse_mlkem1024("k", t).is_ok());
+        }
     }
 }

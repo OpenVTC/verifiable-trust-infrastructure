@@ -77,7 +77,7 @@ use vta_key_roles::retire::{
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
@@ -214,6 +214,18 @@ fn not_found(did: &str) -> KeyRoleRetireError {
 
 fn conflict(why: impl Into<String>) -> KeyRoleRetireError {
     KeyRoleRetireError::App(AppError::Conflict(why.into()))
+}
+
+/// `vta/dids/keys/retire` 1.1 and 1.2 speak `vta/dids/_shared` 0.2 and 0.3,
+/// whose `KeyType` has no `mlkem1024`: the response cannot name such a key, so
+/// retiring one is refused rather than answered.
+fn refuse_mlkem1024(key: &str, key_type: KeyType) -> Result<(), KeyRoleRetireError> {
+    if key_type == KeyType::Mlkem1024 {
+        return Err(conflict(format!(
+            "{key} is an mlkem1024 key, which vta/dids/keys/retire/1.1 and 1.2 cannot name"
+        )));
+    }
+    Ok(())
 }
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
@@ -792,6 +804,7 @@ async fn retire(
             key.verification_method
         )));
     }
+    refuse_mlkem1024(&key.verification_method, key.key_type)?;
     // The precondition holds for every request but a resume, whose entry may
     // already have moved the head (R2.1).
     if resuming.is_none()
@@ -1309,5 +1322,30 @@ fn apply_error(e: ApplyError, did: &str) -> KeyRoleRetireError {
         )),
         ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
         ApplyError::App(e) => e.into(),
+    }
+}
+
+#[cfg(test)]
+mod mlkem1024_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn test_refuse_mlkem1024_names_the_key_and_conflicts() {
+        match refuse_mlkem1024("did:webvh:x#k", KeyType::Mlkem1024) {
+            Err(KeyRoleRetireError::App(AppError::Conflict(why))) => {
+                assert!(
+                    why.contains("did:webvh:x#k") && why.contains("mlkem1024"),
+                    "{why}"
+                );
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_refuse_mlkem1024_leaves_other_key_types_alone() {
+        for t in [KeyType::Ed25519, KeyType::Mldsa87] {
+            assert!(refuse_mlkem1024("k", t).is_ok());
+        }
     }
 }
