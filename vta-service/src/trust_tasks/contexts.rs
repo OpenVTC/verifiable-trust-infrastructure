@@ -277,8 +277,10 @@ pub(super) async fn handle_update(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match operations::contexts::update_context(
-        &state.contexts_ks,
+    let config = state.config.read().await;
+    match operations::contexts::update_context_held(
+        operations::dids::DidStores::from_state(state),
+        &config,
         auth,
         &req.id,
         operations::contexts::UpdateContextParams {
@@ -292,6 +294,11 @@ pub(super) async fn handle_update(
     .await
     {
         Ok(body) => success_response(&doc, body),
+        // 1.0 declares only `notFound`, so these ride out as standard codes.
+        Err(
+            e @ (operations::contexts::ContextError::NotHeld(_)
+            | operations::contexts::ContextError::DidClassConflict { .. }),
+        ) => app_error_to_reject(&doc, e.into()),
         Err(e) => reject_context_error(&doc, e),
     }
 }
