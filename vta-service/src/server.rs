@@ -3699,9 +3699,13 @@ async fn init_auth(
     let atm = {
         // Through the refusal gate: the SDK reads own keys inside its own
         // code (unpack, authcrypt pack, mediator authentication), where
-        // `own_secret` never sees the read (#3298 review, M1).
-        let sdk_resolver =
-            crate::operations::own_identity::gated_sdk_resolver((*secrets_resolver).clone()).await;
+        // `own_secret` never sees the read (#3298 review, M1). An unexpected
+        // end of the gate's task is audited (#3298 review, low 2).
+        let sdk_resolver = crate::operations::own_identity::gated_sdk_resolver_audited(
+            (*secrets_resolver).clone(),
+            Some(audit_sink.clone()),
+        )
+        .await;
         let tdk_config = TDKConfig::builder()
             .with_did_resolver(did_resolver.clone())
             .with_secrets_resolver(sdk_resolver)
@@ -4211,7 +4215,8 @@ impl MessagingConnect {
         // One-shot, *before* the first connect attempt and never repeated. Both
         // parts delete queued messages at the mediator, so re-running them on
         // every retry would keep destroying traffic that arrived between
-        // attempts.
+        // attempts. Claimed by the first attempt whether or not it ran
+        // (`claim_startup_recovery`).
         let mut startup_recovered = false;
 
         loop {
@@ -4261,8 +4266,9 @@ impl MessagingConnect {
                 // the recovery's mediator authentication uses no retired key
                 // (#3298 review, M1). It ran before the gate, at boot, when a
                 // refusal presumed there was already in force.
-                if !startup_recovered && startup_recovery_may_run(&self.vta_did) {
-                    startup_recovered = true;
+                if claim_startup_recovery(&mut startup_recovered, || {
+                    startup_recovery_may_run(&self.vta_did)
+                }) {
                     self.run_startup_recovery().await;
                 }
                 match self.connect_once().await {
@@ -4584,11 +4590,36 @@ impl MessagingConnect {
 /// Whether the one-shot startup queue recovery may run now: never while this
 /// VTA's own keys are refused (#3298 review, M1). It authenticates to the
 /// mediator as the VTA, and a retired key authenticates nothing — a mediator
-/// still caching the old document would accept it. Held back, it runs before
-/// the first connect after the refusal ends.
+/// still caching the old document would accept it. Refused at the first
+/// connect attempt, it is skipped for the life of the process
+/// ([`claim_startup_recovery`]).
 #[cfg(any(feature = "didcomm", feature = "tsp"))]
 pub(crate) fn startup_recovery_may_run(vta_did: &str) -> bool {
     !crate::operations::own_identity::own_keys_refused(vta_did)
+}
+
+/// Whether this connect attempt runs the one-shot startup queue recovery.
+///
+/// The first attempt past the own-rotation gate and the self-resolution probe
+/// claims it, whether or not `may_run` lets it run then (#3298 review, low 1):
+/// the recovery deletes queued messages at the mediator, so it belongs before
+/// the *first* connect or nowhere. Held back to a later attempt, it would run
+/// before a reconnect and delete traffic queued for a VTA that had been live.
+/// A recovery `may_run` refuses at the first attempt is skipped, with a
+/// warning, never deferred.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+fn claim_startup_recovery(claimed: &mut bool, may_run: impl FnOnce() -> bool) -> bool {
+    if std::mem::replace(claimed, true) {
+        return false;
+    }
+    let run = may_run();
+    if !run {
+        warn!(
+            "startup queue recovery skipped: this VTA's own keys are refused at the first \
+             connect attempt, and it never runs after one"
+        );
+    }
+    run
 }
 
 /// Best-effort REST drain of this DID's mediator inbox, run at startup when
@@ -5442,6 +5473,39 @@ mod tests {
             result.is_err(),
             "malformed preload input should not seed resolver cache"
         );
+    }
+}
+
+/// #3298 review, low 1: the startup queue recovery is claimed by the first
+/// connect attempt, so it never runs before a later reconnect, where it would
+/// delete traffic queued for a VTA that had been live.
+#[cfg(all(test, any(feature = "didcomm", feature = "tsp")))]
+mod startup_recovery_tests {
+    use super::claim_startup_recovery;
+
+    #[test]
+    fn the_startup_recovery_runs_at_the_first_connect_attempt_or_never() {
+        // Allowed at the first attempt: it runs, once.
+        let mut claimed = false;
+        assert!(claim_startup_recovery(&mut claimed, || true));
+        assert!(claimed);
+        assert!(
+            !claim_startup_recovery(&mut claimed, || true),
+            "never again"
+        );
+
+        // Refused at the first attempt: claimed all the same, so a later
+        // attempt, once the refusal has ended, does not run it.
+        let mut claimed = false;
+        assert!(!claim_startup_recovery(&mut claimed, || false));
+        assert!(claimed, "the first attempt claims it whether or not it ran");
+        assert!(
+            !claim_startup_recovery(&mut claimed, || true),
+            "not before a reconnect"
+        );
+
+        // Once claimed, whether it may run is not even asked.
+        assert!(!claim_startup_recovery(&mut claimed, || unreachable!()));
     }
 }
 
