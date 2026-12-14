@@ -185,6 +185,34 @@ An answer clears the refusal, and the rotation is republished. A restart puts
 them to the host at once, so a restart is the way out of a refusal that should
 not stand. The refused alert says so.
 
+After a restart with a rotation of its own keys pending, the VTA signs nothing
+until its host answers — except the one `did/info` it sends that host to ask:
+the boot presumes the held keys refused, and only the host's answer clears
+that (or confirms it). While the host is unreachable, every Trust Task the VTA
+would answer with a success gets instead an unsigned `trust-task-error` with
+HTTP status 500, code `internalError` and `retryable: false`. Its message names
+the verification method it would not sign with and says the request was
+completed and its answer withheld. So the work is done: a client must not
+retry a change on this error. Errors are still sent, unsigned. This is
+deliberate. It fails closed: the
+held keys may already be retired by an entry the host took before the restart,
+and a retired key is used for nothing, so the VTA gives up availability until
+the host can say which keys are current. Restore the host's reachability (or
+its egress path) rather than looking for a way around the refusal.
+
+When the boot's recovery of staged rotations itself fails, the VTA cannot read
+which keys a pending rotation replaces. It still treats a rotation of its own
+DID as pending, but it records the refusal with no key material, so only the
+resolver's door is closed: reply proofs, originated requests and pushes,
+consent and step-up requests, the first-enable handshake, checkpoints and the
+session's keys. The key store's door — issued credentials, the authorization
+credential and the sealed-transfer producer key — is not reached, because it
+refuses by material. That narrower block lasts until the first completion
+attempt, which scans the staging records and decides: with nothing staged it
+clears the pending rotation and the refusal; otherwise the rotation goes on as
+any pending one does, and the resolver's door stays closed until the host
+answers the keys held or the rotation completes.
+
 A rotation attempted while one is pending is refused, naming
 the pending one. A reconnect after the swap is refused until the mediator
 resolves the new document, past its DID-resolution cache; the backoff covers
