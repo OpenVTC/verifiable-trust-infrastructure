@@ -46,7 +46,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.110", features = [
   "tsp",
   "crypto-provider",
 ] }
-vti-secrets = { path = "../vti-secrets", version = "0.58" }
+vti-secrets = { path = "../vti-secrets", version = "0.59" }
 trust-tasks-rs = { workspace = true }
 # The receive pipeline every Trust Task service shares (#2576): size, freshness, recipient, the
 # task's own published policy, proof, sender binding, the duplicate-id record, signed answers.

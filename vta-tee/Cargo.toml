@@ -28,8 +28,8 @@ tenant-overlay = ["dep:tokio-vsock"]
 
 [dependencies]
 vti-common = { path = "../vti-common", version = "0.86", features = ["encryption", "openapi"] }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.59" }
-vta-config = { path = "../vta-config", version = "0.62", features = ["tee"] }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.60" }
+vta-config = { path = "../vta-config", version = "0.63", features = ["tee"] }
 vta-keys = { path = "../vta-keys", version = "0.64" }
 vta-support = { path = "../vta-support", version = "0.61" }
 aes-gcm = { workspace = true }

@@ -1,7 +1,7 @@
 [package]
 name = "vti-rooms-host"
 description = "The rooms/* Trust Task handlers a data-room host serves, shared by every host behind one RoomHost trait"
-version = "0.21.1"
+version = "0.22.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ readme = "README.md"
 # `signal_delay`, `watch`, `revocation_tasks`) and the wire types.
 vti-rooms = { path = "../vti-rooms", version = "0.57" }
 # The one chain verifier, and nomination checks for `rooms/owner/claim`.
-vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.58" }
+vti-rooms-dtg = { path = "../vti-rooms-dtg", version = "0.59" }
 # `AppError`, `KeyspaceHandle` and the verification-method resolver.
 vti-common = { path = "../vti-common", version = "0.86" }
 # The outcome every handler returns and the refusal helpers, so a host's spine

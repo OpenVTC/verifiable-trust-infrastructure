@@ -11737,7 +11737,7 @@ dependencies = [
 
 [[package]]
 name = "vta-config"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "affinidi-crypto",
  "ipnetwork",
@@ -11772,7 +11772,7 @@ dependencies = [
 
 [[package]]
 name = "vta-external"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -11828,7 +11828,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp-client"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "async-trait",
@@ -11900,7 +11900,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keyspaces"
-version = "0.59.1"
+version = "0.60.0"
 dependencies = [
  "vti-common",
 ]
@@ -11972,7 +11972,7 @@ dependencies = [
 
 [[package]]
 name = "vta-persona"
-version = "0.63.1"
+version = "0.64.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -11993,7 +11993,7 @@ dependencies = [
 
 [[package]]
 name = "vta-policy"
-version = "0.58.1"
+version = "0.59.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12331,7 +12331,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.61.1"
+version = "0.62.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12379,7 +12379,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-audit"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "chrono",
  "hex",
@@ -12708,7 +12708,7 @@ dependencies = [
 
 [[package]]
 name = "vti-passkey"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -12766,7 +12766,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-dtg"
-version = "0.58.1"
+version = "0.59.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -12789,7 +12789,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-host"
-version = "0.21.1"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12830,7 +12830,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.58.1"
+version = "0.59.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -12973,7 +12973,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.39.1"
+version = "0.40.0"
 dependencies = [
  "ark-serialize",
  "chacha20poly1305 0.11.0",
