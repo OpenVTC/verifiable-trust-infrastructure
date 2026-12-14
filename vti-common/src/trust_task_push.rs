@@ -1727,6 +1727,74 @@ async fn abandon_attempt(outbox: &crate::outbox_store::VtiOutboxStore, attempt_k
     }
 }
 
+/// Replace the document of every push `issuer` signed whose attempt is not
+/// yet handed off with a new attempt at it, signed by `reissuer` with the key
+/// it holds now, after `issuer`'s keys were rotated: the document already
+/// signed carries a proof by a retired key, which every recipient resolving
+/// the current DID document refuses. A TSP or REST attempt loads the
+/// document from the record when it sends, so the queued attempt sends the
+/// new one; a DIDComm attempt was queued sealed, so it is settled `Failed`
+/// and [`sweep`] escalates with the new document. An attempt already handed
+/// off is out of this node's hands, as for a copy a mediator holds.
+///
+/// Not counted against [`MAX_REISSUES`]: a key rotation, not the window,
+/// makes the new attempt necessary. A push whose new attempt cannot be
+/// signed is left as it was. Returns how many pushes were re-issued.
+pub async fn reissue_unsent(
+    records: &KeyspaceHandle,
+    outbox: &KeyspaceHandle,
+    reissuer: &dyn PushReissuer,
+    issuer: &str,
+) -> Result<usize, AppError> {
+    use affinidi_messaging_delivery::OutboxStore as _;
+    let outbox = crate::outbox_store::VtiOutboxStore::new(outbox.clone());
+    let mut reissued = 0;
+    for (_, bytes) in records
+        .prefix_iter_raw(RECORD_PREFIX.as_bytes().to_vec())
+        .await?
+    {
+        let Ok(mut record) = serde_json::from_slice::<PushRecord>(&bytes) else {
+            continue;
+        };
+        if record.outcome.is_some()
+            || record.document.get("issuer").and_then(Value::as_str) != Some(issuer)
+        {
+            continue;
+        }
+        let state = outbox
+            .get(&record.attempt_key)
+            .await
+            .map_err(|e| AppError::Internal(format!("read push delivery state: {e}")))?
+            .map(|e| e.state);
+        if !matches!(state, None | Some(OutboxState::Queued)) {
+            continue;
+        }
+        let mut next = match new_attempt(&record.document, Utc::now()) {
+            Ok(next) => next,
+            Err(e) => {
+                warn!(push = %record.id, error = %e, "cannot issue a new attempt at the push");
+                continue;
+            }
+        };
+        if let Err(e) = reissuer.sign_new_attempt(&record.document, &mut next).await {
+            warn!(push = %record.id, error = %e, "could not sign a new attempt at the push");
+            continue;
+        }
+        record.document = next;
+        records.insert(record_key(&record.id), &record).await?;
+        if record.current == Protocol::Didcomm && state == Some(OutboxState::Queued) {
+            abandon_attempt(&outbox, &record.attempt_key).await;
+        }
+        info!(
+            push = %record.id,
+            recipient = %record.recipient,
+            "a push signed by a rotated key was re-issued, signed by its successor"
+        );
+        reissued += 1;
+    }
+    Ok(reissued)
+}
+
 /// The [`PushOutcome::evidence`] of an attempt that had no evidence path.
 pub const UNCONFIRMABLE: &str = "unconfirmable";
 
@@ -3193,6 +3261,68 @@ mod receipt_tests {
                 .unwrap()
                 .next_at_ms
                 .is_some()
+        );
+    }
+
+    /// #3284 sixth review, L21: after its keys are rotated, a node re-issues
+    /// every push it signed whose attempt is not yet handed off — a sealed
+    /// DIDComm attempt settled `Failed`, so the sweep escalates with the new
+    /// document — and leaves alone one already handed off, and one another
+    /// issuer signed.
+    #[tokio::test]
+    async fn pushes_not_yet_handed_off_are_reissued_after_a_key_rotation() {
+        use affinidi_messaging_delivery::OutboxStore as _;
+        let f = fixture(HashMap::new()).await;
+        f.sent_push(DeliveryScope::Relayed, false).await;
+        let mut record = f.record().await;
+        record.document["issuer"] = json!("did:example:vta");
+        record.document["proof"] = json!({ "proofValue": "old" });
+        f.records.insert(record_key("p1"), &record).await.unwrap();
+
+        // Handed off: out of this node's hands.
+        let n = reissue_unsent(
+            &f.records,
+            &f.outbox_ks,
+            &Node { owed: true },
+            "did:example:vta",
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "a handed-off attempt is not re-issued");
+        assert_eq!(f.record().await.document["proof"]["proofValue"], "old");
+
+        // Queued: re-issued, and its sealed attempt settled.
+        let mut entry = f.outbox.get("p1:0:didcomm").await.unwrap().unwrap();
+        entry.state = OutboxState::Queued;
+        f.outbox.put(entry).await.unwrap();
+        let n = reissue_unsent(
+            &f.records,
+            &f.outbox_ks,
+            &Node { owed: true },
+            "did:example:other",
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 0, "another issuer's push is not re-issued");
+        let n = reissue_unsent(
+            &f.records,
+            &f.outbox_ks,
+            &Node { owed: true },
+            "did:example:vta",
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let document = f.record().await.document;
+        assert_eq!(document["proof"]["proofValue"], "fresh", "signed afresh");
+        assert_ne!(
+            document["id"], "urn:uuid:doc",
+            "a new attempt, with its own id"
+        );
+        assert_eq!(
+            f.state().await,
+            OutboxState::Failed,
+            "the sealed attempt is settled"
         );
     }
 

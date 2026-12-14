@@ -784,6 +784,10 @@ pub async fn build_app_state(
         Err(e) => {
             if let Some(did) = config.vta_did.as_deref() {
                 crate::operations::did_webvh::set_own_rotation_pending(did, true);
+                // And its keys refused until the host answers (#3284 sixth
+                // review, L20); which material is not known, so the store's
+                // door is not reached, only the resolver's.
+                crate::operations::own_identity::presume_own_keys_refused(did, &[]);
             }
             error!(
                 security_alert = true,
@@ -2094,6 +2098,7 @@ pub async fn run_with(
                         outbox_ks.clone(),
                         app_state.trust_task_pushes_ks.clone(),
                         Some(vta_did.clone()),
+                        std::sync::Arc::new(app_state.clone()),
                         didcomm_shutdown.clone(),
                     );
                     // Durable Trust Task pushes, reading the current session

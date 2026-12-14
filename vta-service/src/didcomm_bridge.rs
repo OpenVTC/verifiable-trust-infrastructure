@@ -372,10 +372,16 @@ impl DIDCommBridge {
             tracing::warn!("no signing key installed; an outbound request cannot be signed");
             return false;
         };
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-        let Some(secret) = resolver.get_secret(&vm_id).await else {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
-            return false;
+        let secret = match crate::operations::own_identity::own_secret(&*resolver, &vm_id).await {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                tracing::error!(%vm_id, "no resident secret for the signing key");
+                return false;
+            }
+            Err(refused) => {
+                tracing::error!(%vm_id, "{refused}");
+                return false;
+            }
         };
         crate::trust_tasks::sign_as_authentication(
             &secret,

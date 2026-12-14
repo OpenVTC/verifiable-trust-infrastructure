@@ -19,50 +19,199 @@ use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolv
 /// authenticates, encrypts or signs with a retired key.
 pub static OWN_SECRETS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The DIDs of this VTA whose held keys its host has refused: a rotation of
-/// the DID is published, so the keys held are retired, and the rotation has
-/// not been completed (#3284 fifth review, L18). Set where the refusal is
-/// learned (`complete_own_rotation_checked`), cleared with the pending
-/// rotation when the completion installs the successors. Keyed by DID, like
-/// the pending set, so VTAs sharing a process do not see each other's.
-///
-/// While a DID is here its held keys sign nothing: every document this VTA
-/// signs as that DID — a request it originates (pushes included), a reply on
-/// any transport, a consent or step-up request — is refused at
-/// `trust_tasks::sign_as_authentication` and `load_operational_secret`, and
-/// the REST push drain sends nothing already signed. A retired key is refused
-/// for every use, at every door.
-static OWN_KEYS_REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
+/// How long a refusal the host confirmed stands before the keys held are put
+/// to it once more (#3284 sixth review, L19): one `did/info` signed with
+/// them, the request the host already refuses, so a refusal that resolution
+/// never confirms (a host-side verifier fault, say) does not hold the VTA
+/// until a restart.
+pub const OWN_REFUSAL_REASK_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// Whether the host has refused the keys this VTA holds for `did`
-/// ([`OWN_KEYS_REFUSED`]): they are retired and sign nothing.
+/// One DID's refusal ([`OWN_KEYS_REFUSED`]).
+#[derive(Debug, Default)]
+struct Refusal {
+    /// When the host was last asked with the keys held while refused. `None`
+    /// for a refusal presumed at boot and not put to the host yet (#3284
+    /// sixth review, L20).
+    asked_at: Option<std::time::Instant>,
+    /// The public keys (`KeyRecord::public_key`) of the material refused —
+    /// the key records active at the methods the pending rotation replaces —
+    /// so the store's doors refuse that material and not its successors.
+    material: std::collections::BTreeSet<String>,
+}
+
+/// The DIDs of this VTA whose held keys are refused: its host refused them,
+/// so a rotation of the DID is published and the keys held are retired; or a
+/// boot found a rotation of the DID held and presumes so until the host
+/// answers (#3284 sixth review, L20). Cleared with the pending rotation when
+/// the completion installs the successors, or when the host answers the keys
+/// held (they are current). Keyed by DID, like the pending set, so VTAs
+/// sharing a process do not see each other's.
+///
+/// While a DID is here its held keys sign nothing (fifth review, L18; sixth,
+/// S8): every read of an own secret from a resolver goes through
+/// [`own_secret`] (pinned by `tests/it/own_secret_census.rs`), which refuses
+/// them — reply proofs, originated requests and pushes, consent and step-up
+/// requests, the first-enable handshake, audit checkpoints, a session's keys —
+/// and every load from the key store goes through
+/// `key_custody::require_key_in_force`, which refuses the material refused —
+/// issued credentials, the authorization VC, the sealed-transfer producer
+/// assertion. The REST and TSP push drains send nothing already signed. The
+/// one exception is [`asking_the_host`]: one `did/info` to the DID's host.
+static OWN_KEYS_REFUSED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Refusal>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn refusals() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Refusal>> {
+    OWN_KEYS_REFUSED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether the keys this VTA holds for `did` are refused
+/// ([`OWN_KEYS_REFUSED`]): they sign nothing.
 pub fn own_keys_refused(did: &str) -> bool {
-    OWN_KEYS_REFUSED
+    refusals().contains_key(did)
+}
+
+/// Whether `public_key` (a `KeyRecord::public_key`) is material refused for
+/// any of this VTA's DIDs.
+pub fn own_material_refused(public_key: &str) -> bool {
+    refusals().values().any(|r| r.material.contains(public_key))
+}
+
+/// Whether any material is refused: the store's door reads a record only
+/// then.
+pub fn any_own_material_refused() -> bool {
+    refusals().values().any(|r| !r.material.is_empty())
+}
+
+/// Record that the host refused the keys held for `did`, whose material is
+/// `material`, or (`false`) that they are no longer refused. A test's
+/// shorthand for [`confirm_own_keys_refused`] and [`clear_own_keys_refused`].
+pub fn set_own_keys_refused(did: &str, refused: bool) {
+    if refused {
+        confirm_own_keys_refused(did, &[]);
+    } else {
+        clear_own_keys_refused(did);
+    }
+}
+
+/// The host refused the keys held for `did` (their material `material`) at
+/// this moment.
+pub fn confirm_own_keys_refused(did: &str, material: &[String]) {
+    let mut all = refusals();
+    let r = all.entry(did.to_string()).or_default();
+    r.asked_at = Some(std::time::Instant::now());
+    r.material.extend(material.iter().cloned());
+}
+
+/// A boot found a rotation of `did` held: its keys are presumed refused
+/// until the host answers (#3284 sixth review, L20). Leaves a refusal
+/// already recorded as it is.
+pub fn presume_own_keys_refused(did: &str, material: &[String]) {
+    let mut all = refusals();
+    let r = all.entry(did.to_string()).or_default();
+    r.material.extend(material.iter().cloned());
+}
+
+/// The keys held for `did` are no longer refused: a completion replaced
+/// them, or the host answered them.
+pub fn clear_own_keys_refused(did: &str) {
+    refusals().remove(did);
+}
+
+/// Whether the keys refused for `did` are due to be put to the host once
+/// ([`asking_the_host`]): never yet (presumed at boot), or not for
+/// [`OWN_REFUSAL_REASK_AFTER`] (L19). `false` when not refused.
+pub fn own_reask_due(did: &str) -> bool {
+    refusals().get(did).is_some_and(|r| {
+        r.asked_at
+            .is_none_or(|t| t.elapsed() >= OWN_REFUSAL_REASK_AFTER)
+    })
+}
+
+/// The host did not answer the ask: a confirmed refusal waits for the next
+/// re-ask from now; a presumed one stays due, since nothing was learned.
+pub fn own_reask_unanswered(did: &str) {
+    if let Some(r) = refusals().get_mut(did)
+        && r.asked_at.is_some()
+    {
+        r.asked_at = Some(std::time::Instant::now());
+    }
+}
+
+tokio::task_local! {
+    /// The DID whose refused keys may sign inside [`asking_the_host`].
+    static ASKING_THE_HOST: String;
+}
+
+/// Run `ask` — one `did/info` to `did`'s host — with the keys held for `did`
+/// allowed to sign though refused: the one signature a refusal permits, so
+/// that a refusal can end (#3284 sixth review, L19, L20). Its callers are
+/// the completion's, and only when [`own_reask_due`].
+pub async fn asking_the_host<F: std::future::Future>(did: &str, ask: F) -> F::Output {
+    ASKING_THE_HOST.scope(did.to_string(), ask).await
+}
+
+/// Whether a signature by this VTA's own key for `did` is refused now: its
+/// keys are refused, outside [`asking_the_host`].
+pub fn own_signature_refused(did: &str) -> bool {
+    own_keys_refused(did) && !ASKING_THE_HOST.try_with(|d| d == did).unwrap_or(false)
+}
+
+/// The refusal a signature by a retired own key meets
+/// ([`own_keys_refused`]): what the operator reads names the cause, and the
+/// way out (L19).
+pub fn own_key_refused_message(did: &str) -> String {
+    format!(
+        "this VTA's key for {did} is retired: a rotation of the DID is published, or held at \
+         boot, and not yet completed here. Nothing is signed with it until the rotation \
+         completes, or the host answers it again; a refusal the published document never \
+         confirms is put to the host again hourly, and a restart asks at once"
+    )
+}
+
+/// The DIDs of this VTA whose own keys were replaced while pushes it signed
+/// with them may still be queued (#3284 sixth review, L21): set by
+/// [`replace_own_secrets`], cleared by the REST push drain once it has
+/// re-issued them (`trust_task_push::reissue_unsent`). The push drains send
+/// nothing for a DID here.
+static OWN_PUSH_REISSUE_DUE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether the pushes `did` signed are due to be re-issued
+/// ([`OWN_PUSH_REISSUE_DUE`]).
+pub fn own_push_reissue_due(did: &str) -> bool {
+    OWN_PUSH_REISSUE_DUE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains(did)
 }
 
-/// Record that the host refused the keys held for `did`, or (`false`) that a
-/// completion replaced them.
-pub fn set_own_keys_refused(did: &str, refused: bool) {
-    let mut set = OWN_KEYS_REFUSED.lock().unwrap_or_else(|p| p.into_inner());
-    if refused {
+/// Mark the pushes `did` signed due to be re-issued, or done.
+pub fn set_own_push_reissue_due(did: &str, due: bool) {
+    let mut set = OWN_PUSH_REISSUE_DUE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if due {
         set.insert(did.to_string());
     } else {
         set.remove(did);
     }
 }
 
-/// The refusal a signature by a retired own key meets
-/// ([`own_keys_refused`]): what the operator reads names the cause.
-pub fn own_key_refused_message(did: &str) -> String {
-    format!(
-        "this VTA's key for {did} is retired: its host refused it, because a rotation of the \
-         DID is published and not yet completed here. Nothing is signed with it until the \
-         rotation completes"
-    )
+/// Every read of this VTA's own secret `vm_id` from a resolver: `Err` with
+/// the refusal when the keys of its DID are refused ([`own_signature_refused`]),
+/// `Ok(None)` when the resolver does not hold it. The one door, pinned by
+/// `tests/it/own_secret_census.rs` (#3284 sixth review, S8).
+pub async fn own_secret<R: affinidi_tdk::secrets_resolver::SecretsResolver + ?Sized>(
+    resolver: &R,
+    vm_id: &str,
+) -> Result<Option<Secret>, String> {
+    let did = vm_id.split('#').next().unwrap_or_default();
+    if own_signature_refused(did) {
+        return Err(own_key_refused_message(did));
+    }
+    Ok(resolver.get_secret(vm_id).await)
 }
 
 /// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
@@ -203,6 +352,14 @@ pub async fn replace_own_secrets(
             }
         }
     }
+    // Pushes queued and not yet handed off carry proofs by the keys just
+    // retired: the push drains hold them until they are re-issued, signed by
+    // the successors (#3284 sixth review, L21).
+    for id in retired {
+        if let Some((did, _)) = id.split_once('#') {
+            set_own_push_reissue_due(did, true);
+        }
+    }
     let ending = end_session && !retired.is_empty();
     #[cfg(test)]
     let ended = ending
@@ -245,7 +402,10 @@ pub async fn session_secrets<R: affinidi_tdk::secrets_resolver::SecretsResolver 
 ) -> Result<Vec<Secret>, String> {
     let mut secrets = Vec::new();
     for id in [signing_vm_id, ka_vm_id].into_iter().flatten() {
-        match sr.get_secret(id).await {
+        // A refused key opens no session (#3284 sixth review, S8); the
+        // supervisor's gate holds the connect before this, so this is the
+        // belt.
+        match own_secret(sr, id).await? {
             Some(s) => secrets.push(s),
             None => {
                 return Err(format!(
@@ -406,5 +566,57 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #3284 sixth review, S8, L19, L20: while the keys of a DID are refused,
+    /// `own_secret` hands none of them out, except inside `asking_the_host`
+    /// (the one `did/info` a refusal allows); a refusal presumed at boot is
+    /// due to be asked at once, a confirmed one only after
+    /// `OWN_REFUSAL_REASK_AFTER`; and an unanswered ask leaves a presumed
+    /// refusal due.
+    #[tokio::test]
+    async fn a_refused_own_key_is_handed_out_only_to_ask_the_host() {
+        let did = format!("did:example:own-{}", uuid::Uuid::new_v4());
+        let id = format!("{did}#key-0");
+        let (resolver, _h) = ThreadedSecretsResolver::new(None).await;
+        resolver.insert(secret(&id, 7)).await;
+        assert!(
+            own_secret(&resolver, &id).await.unwrap().is_some(),
+            "not refused"
+        );
+
+        presume_own_keys_refused(&did, &["z6MkHeld".to_string()]);
+        assert!(own_secret(&resolver, &id).await.is_err(), "refused");
+        assert!(own_material_refused("z6MkHeld"));
+        assert!(!own_material_refused("z6MkSuccessor"));
+        assert!(own_reask_due(&did), "a presumed refusal is asked at once");
+        let inside = asking_the_host(&did, async { own_secret(&resolver, &id).await }).await;
+        assert!(inside.unwrap().is_some(), "the one ask may sign");
+        let other = format!("{did}x");
+        let elsewhere = asking_the_host(&other, async { own_secret(&resolver, &id).await }).await;
+        assert!(
+            elsewhere.is_err(),
+            "an ask for another DID does not lift it"
+        );
+        own_reask_unanswered(&did);
+        assert!(
+            own_reask_due(&did),
+            "unanswered, a presumed refusal stays due"
+        );
+
+        confirm_own_keys_refused(&did, &[]);
+        assert!(!own_reask_due(&did), "a confirmed refusal waits");
+        own_reask_unanswered(&did);
+        assert!(!own_reask_due(&did));
+        refusals().get_mut(&did).unwrap().asked_at =
+            Some(std::time::Instant::now() - OWN_REFUSAL_REASK_AFTER);
+        assert!(own_reask_due(&did), "and is asked again after the interval");
+
+        clear_own_keys_refused(&did);
+        assert!(
+            own_secret(&resolver, &id).await.unwrap().is_some(),
+            "cleared"
+        );
+        assert!(!own_material_refused("z6MkHeld"));
     }
 }

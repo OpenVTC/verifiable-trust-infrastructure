@@ -268,6 +268,7 @@ pub(crate) fn register_transports(
     #[cfg_attr(not(feature = "tsp"), allow(unused))] atm: &Arc<ATM>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] profile: &Arc<ATMProfile>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] mediator_did: &str,
+    #[cfg_attr(not(feature = "tsp"), allow(unused))] own_did: &str,
     #[cfg_attr(not(feature = "tsp"), allow(unused))]
     tasks: &crate::messaging::service::SessionTasks,
 ) {
@@ -281,12 +282,16 @@ pub(crate) fn register_transports(
             primary.connection_state(),
         ));
         service.add_transport(trust_task_push::TSP_TRANSPORT_ID.into(), tsp.clone());
-        let drain = tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
+        // Held, like the REST drain, while this VTA's own keys are refused
+        // or the pushes its replaced keys signed wait to be re-issued (#3284
+        // sixth review, L21): the REST drain re-issues them.
+        let drain = spawn_drain_via(
             outbox.clone(),
-            trust_task_push::TSP_TRANSPORT_ID.into(),
+            trust_task_push::TSP_TRANSPORT_ID,
             tsp,
-            DRAIN_INTERVAL,
-        ));
+            own_keys_gate(Some(own_did.to_string())),
+            tokio_util::sync::CancellationToken::new(),
+        );
         tasks.push(drain.abort_handle());
     }
     // The REST transport is registered on each session's service, so a push
@@ -323,45 +328,108 @@ fn rest_transport(pushes: KeyspaceHandle) -> Arc<dyn MessageTransport> {
 /// outage, a pending rotation of its own DID), their delivery windows
 /// closing. The TSP drain, bound to the session's ATM, stays the session's.
 ///
-/// Every push this VTA queues is signed as its own DID, `own_did`. While the
-/// host has refused the keys held for it (`own_identity::own_keys_refused`:
-/// a rotation of the DID is published and not yet completed), the drain
-/// sends nothing: what is queued was signed by a retired key, and stays
-/// queued, its attempts not counted, until the rotation completes (fifth
-/// review, L18). A push whose delivery window closes meanwhile is settled
-/// `Failed` by the confirmation sweep, as one whose transport never returns.
+/// Every push this VTA queues is signed as its own DID, `own_did`, and the
+/// drain sends none signed by a key that is retired:
+///
+/// - while the keys held for it are refused (`own_identity::own_keys_refused`:
+///   a rotation of the DID is published and not yet completed), it sends
+///   nothing, and what is queued stays queued, its attempts not counted
+///   (fifth review, L18);
+/// - once its keys are replaced (`own_identity::own_push_reissue_due`), it
+///   first re-issues every push not yet handed off, signed by the successors
+///   (`trust_task_push::reissue_unsent` through `reissuer`), and sends only
+///   then (sixth review, L21).
+///
+/// A push whose delivery window closes meanwhile is settled `Failed` by the
+/// confirmation sweep, as one whose transport never returns.
 pub fn spawn_rest_push_drain(
     outbox: KeyspaceHandle,
     pushes: KeyspaceHandle,
     own_did: Option<String>,
+    reissuer: Arc<dyn PushReissuer>,
     stop: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     spawn_drain_via(
-        Arc::new(vti_common::outbox_store::VtiOutboxStore::new(outbox)),
+        Arc::new(vti_common::outbox_store::VtiOutboxStore::new(
+            outbox.clone(),
+        )),
         trust_task_push::REST_TRANSPORT_ID,
-        rest_transport(pushes),
-        held_while_refused(own_did),
+        rest_transport(pushes.clone()),
+        reissuing_gate(own_did, pushes, outbox, reissuer),
         stop,
     )
 }
 
-/// The REST drain's hold: while the host refuses the keys held for
-/// `own_did`.
-fn held_while_refused(own_did: Option<String>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+/// Whether a drain pass may run; checked before every pass.
+pub(crate) type DrainGate =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
+/// A drain's gate for pushes signed as `own_did`: closed while its keys are
+/// refused, or while the pushes they signed wait to be re-issued (the TSP
+/// drain: the REST drain re-issues them).
+pub(crate) fn own_keys_gate(own_did: Option<String>) -> DrainGate {
     Arc::new(move || {
-        own_did
-            .as_deref()
-            .is_some_and(crate::operations::own_identity::own_keys_refused)
+        let open = own_did.as_deref().is_none_or(|did| {
+            !crate::operations::own_identity::own_keys_refused(did)
+                && !crate::operations::own_identity::own_push_reissue_due(did)
+        });
+        Box::pin(async move { open })
+    })
+}
+
+/// [`own_keys_gate`], re-issuing the pushes signed by replaced keys when they
+/// are due, and opening once that is done.
+fn reissuing_gate(
+    own_did: Option<String>,
+    pushes: KeyspaceHandle,
+    outbox: KeyspaceHandle,
+    reissuer: Arc<dyn PushReissuer>,
+) -> DrainGate {
+    Arc::new(move || {
+        let (own_did, pushes, outbox, reissuer) = (
+            own_did.clone(),
+            pushes.clone(),
+            outbox.clone(),
+            reissuer.clone(),
+        );
+        Box::pin(async move {
+            let Some(did) = own_did else {
+                return true;
+            };
+            if crate::operations::own_identity::own_keys_refused(&did) {
+                return false;
+            }
+            if !crate::operations::own_identity::own_push_reissue_due(&did) {
+                return true;
+            }
+            match trust_task_push::reissue_unsent(&pushes, &outbox, &*reissuer, &did).await {
+                Ok(n) => {
+                    crate::operations::own_identity::set_own_push_reissue_due(&did, false);
+                    if n > 0 {
+                        tracing::info!(
+                            reissued = n,
+                            "pushes signed by this VTA's replaced keys were re-issued, signed by \
+                             their successors"
+                        );
+                    }
+                    true
+                }
+                Err(e) => {
+                    warn!(error = %e, "could not re-issue pushes signed by replaced keys; holding them");
+                    false
+                }
+            }
+        })
     })
 }
 
 /// The drain of one named transport over `outbox`, until `stop`, skipping
-/// every pass while `held()`: nothing is sent, and nothing queued is touched.
-fn spawn_drain_via(
+/// every pass `gate` closes: nothing is sent, and nothing queued is touched.
+pub(crate) fn spawn_drain_via(
     outbox: Arc<dyn OutboxStore>,
     transport_id: &str,
     transport: Arc<dyn MessageTransport>,
-    held: Arc<dyn Fn() -> bool + Send + Sync>,
+    gate: DrainGate,
     stop: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let transport_id = transport_id.to_string();
@@ -374,12 +442,12 @@ fn spawn_drain_via(
                 _ = stop.cancelled() => return,
                 _ = ticker.tick() => {}
             }
-            if held() {
+            if !gate().await {
                 if !was_held {
                     warn!(
                         transport = %transport_id,
-                        "this VTA's own keys are retired, a rotation of its DID not yet \
-                         completed: queued pushes, signed with them, are held until it completes"
+                        "queued pushes are held: this VTA's own keys are refused, or pushes \
+                         signed by keys it replaced wait to be re-issued"
                     );
                 }
                 was_held = true;
@@ -481,7 +549,7 @@ mod tests {
             outbox.clone(),
             trust_task_push::REST_TRANSPORT_ID,
             transport.clone(),
-            Arc::new(|| false),
+            own_keys_gate(None),
             stop.clone(),
         );
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -543,7 +611,7 @@ mod tests {
             outbox.clone(),
             trust_task_push::REST_TRANSPORT_ID,
             transport.clone(),
-            held_while_refused(Some(did.clone())),
+            own_keys_gate(Some(did.clone())),
             stop.clone(),
         );
         // Three drain passes.

@@ -2091,8 +2091,10 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   - while a rotation is pending, a daemon task (`retry_pending_own_rotation`,
     spawned by `server::run`) retries it from 5 s, doubling to 5 min. Once it
     has been pending 60 s, a failed attempt is a `security_alert`: the first,
-    then one on each change in what is known of the keys held, and otherwise
-    at most hourly, on a clock of its own (`alert_every`; fifth review, S7).
+    then one on a change into `Refused` (naming the way out of a refusal),
+    and otherwise at most hourly, on a clock of its own (`alert_every`;
+    fifth review, S7; sixth review, nit: a host flapping between no answer
+    and `Served` no longer alerts on every change).
     It is the only alert of a pending rotation: the rotation's own failure and
     the supervisor's attempts warn (fourth review, L14);
   - **S3.** A failed completion reports what is known of the keys held
@@ -2119,33 +2121,95 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     kept: the keys may well be current. The stub host now signs its
     `proofInvalid` refusal, as the real host signs refusals, since the client
     does not believe an unsigned one (SEC-4254 VTI-B086);
-  - **L18** (fifth review). A refused key signs nothing, at any door, until
-    the rotation completes (the retired-key rule). The refusal is recorded per
-    DID (`own_identity::own_keys_refused`), and cleared with the pending
-    rotation when the completion installs the successors. While it holds:
-    - `trust_tasks::sign_as_authentication`, which every document the VTA
-      signs as itself passes through (`sign_outbound_request` on the bridge
-      and the spine, push composition and new push attempts, replies on every
-      transport), refuses;
-    - `sign_response` answers a success with the `cannot_sign` error naming
-      the retired key, unsigned;
-    - `load_operational_secret` (consent and step-up requests) refuses with a
-      503;
-    - the REST push drain skips its passes: what is queued was signed by the
-      retired key, so it stays queued, its attempts uncounted, until the
-      rotation completes;
-    - the completion asks the host nothing signed and reads the published
-      document only by resolving it.
+  - **L18** (fifth review; sixth review, S8). A refused key signs nothing, at
+    any door, until the rotation completes (the retired-key rule). The refusal
+    is recorded per DID (`own_identity::own_keys_refused`), with the material
+    refused: the public keys of the records active at the methods the pending
+    rotation replaces. It is cleared with the pending rotation when the
+    completion installs the successors, or when the host answers the keys held
+    (below). Two doors hold it:
+    - **The resolver's:** `own_identity::own_secret`, the one production read
+      of a secret from a resolver. `tests/it/own_secret_census.rs` pins every
+      direct read to it; the only other reads are `connect_once`'s presence
+      checks, which sign nothing. Through it, these refuse:
+      - reply proofs: `sign_response` answers a success with the `cannot_sign`
+        error naming the retired key, unsigned;
+      - originated requests: `sign_outbound_request` on the bridge and the
+        spine, including push composition and new push attempts. Their
+        chokepoint, `trust_tasks::sign_as_authentication`, refuses too;
+      - consent and step-up requests: `load_operational_secret` refuses with a
+        503;
+      - the first-enable handshake, which also refuses while the rotation is
+        pending (S8);
+      - audit checkpoints, skipped for the interval (S8);
+      - a session's keys (`session_secrets`).
+    - **The store's:** `key_custody::require_key_in_force`, which both
+      internal-authority loaders pass (`get_key_secret_internal`,
+      `get_key_signer_internal`). It refuses a record whose public key is
+      material refused (S8), covering:
+      - the `credentials/issue` signer;
+      - the VtaAuthorization VC signer;
+      - the sealed-transfer producer key.
 
-    The record is in memory: after a restart it is learned again from the
-    first completion attempt after the boot sets the rotation pending (the
-    daemon's, within seconds);
-  - **L13.** On *entering* `Served` the retry's wait goes back to 5 s: the
-    supervisor connects on that answer, and a republish the host was still
-    processing can retire the keys at any moment. Only on entering it (fifth
-    review, S7): an answer that stays `Served` (a host refusing the republished
-    entry while it serves the old document) backs off to 5 min like any other,
-    rather than republish every 5 s;
+      The check is by material, not by id: until the completion promotes the
+      successor to the method id, the record there is the held key, and the
+      successor must load for the completion to install it. The census pins
+      that both loaders pass the check, and that the check consults the
+      material.
+    - **Drains:** the REST push drain skips its passes, and so does the TSP
+      drain of a session. What is queued stays queued, its attempts uncounted.
+  - **L20: refused at boot until the host answers** (sixth review). The
+    record lives in memory, so a restart lost it, and for the seconds before
+    the first completion attempt the held key signed again. Now:
+    - A boot that holds a rotation of the VTA's own DID presumes its keys
+      refused (`presume_own_keys_refused`), with the held records' material.
+    - A boot whose recovery failed does the same with no material known. Only
+      the resolver's door then applies.
+  - **L19: a refusal can end without a restart** (sixth review). A refused
+    completion first resolves the published document, which needs no
+    signature. It completes if that document lists every staged key.
+    Otherwise, when a re-ask is due, it puts the held keys to the host once:
+    one `did/info` signed with them, inside `own_identity::asking_the_host`,
+    the one signature a refusal allows. A re-ask is due:
+    - never yet asked, for a refusal presumed at boot (L20);
+    - otherwise after `OWN_REFUSAL_REASK_AFTER` (1 h).
+
+    The host has no unsigned `did/info` (only `server/info` is anonymous), so
+    this ask is the only way to learn of a false refusal. It is one request
+    the host already refuses, so it gains an attacker nothing.
+    - **An answer** clears the refusal: the host verified the keys against
+      what it serves. The completion then republishes as before.
+    - **A refusal** confirms it.
+    - **No answer** leaves a presumed refusal due at the next attempt, and
+      makes a confirmed one wait the interval.
+
+    The refused alert says this, and that a restart asks at once.
+  - **L21: pushes are re-issued after a key rotation** (sixth review).
+    Pushes queued before a swap carry proofs by the replaced key, which
+    recipients refuse.
+    - `replace_own_secrets` marks the DID's pushes due to be re-issued
+      (`own_push_reissue_due`).
+    - The REST drain then re-issues every push the DID signed whose attempt
+      is not yet handed off, signed by the successors, before it sends
+      anything (`trust_task_push::reissue_unsent`). The TSP drain holds until
+      that is done.
+    - A TSP or REST attempt loads the document from the record, so it sends
+      the new attempt. A sealed DIDComm attempt is settled `Failed`, and the
+      sweep escalates with the new document.
+    - What is not covered: an attempt already handed off is out of reach, as
+      a copy a mediator holds always was. A sealed DIDComm attempt that a new
+      session's main drain sends before the REST drain's next pass (2 s) goes
+      out with the old proof, and its recipient refuses it.
+  - **L13.** On a `Served` answer when none came within twice the cap
+    (10 min), the retry's wait goes back to 5 s: the supervisor connects on
+    that answer, and a republish the host was still processing can retire the
+    keys at any moment. Only then (fifth review, S7; sixth review, nit). These
+    back off to 5 min like any other, rather than republish every 5 s:
+    - an answer that stays `Served` (a host refusing the republished entry
+      while it serves the old document);
+    - a host flapping between no answer and `Served`. At the cap, alternating
+      answers bring a `Served` every two waits, hence the window of twice the
+      cap;
   - **L15.** A connect held off by a pending rotation is re-checked every
     15 s, and that wait is not counted toward the reconnect horizon, so a
     rotation pending longer than it does not stop the supervisor for good;
@@ -2268,9 +2332,25 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     classification disabled. `webvh_host::tests::only_a_refused_proof_reads_as_the_key_refused`
     holds the classification itself.
   - `messaging::push::tests::rest_pushes_drain_while_no_session_is_up` (S6).
-  - `rotate::tests::the_own_rotation_retry_backs_off_while_served_and_alerts_on_change`
-    (S7): the waits and alerts of a scripted run. It fails with the reset
-    on every `Served` answer, or with an alert on every attempt.
+  - `rotate::tests::the_own_rotation_retry_backs_off_while_served_and_alerts_on_refusal`
+    (S7, sixth review nit): the waits and alerts of two scripted runs, one
+    with a refusal and one with a host flapping between no answer and
+    `Served`. It fails with the reset on every `Served` answer, or with an
+    alert on every attempt.
+  - `own_identity::tests::a_refused_own_key_is_handed_out_only_to_ask_the_host`
+    (S8, L19, L20): `own_secret` refuses outside `asking_the_host`, a presumed
+    refusal is due to be asked at once, and a confirmed one only after the
+    interval.
+  - `tests/it/own_secret_census.rs` (S8) pins every direct resolver read to
+    `own_secret`, and pins that both store loaders pass
+    `require_key_in_force`, which consults the material refused.
+  - `an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it`
+    also holds L20. After the restart the held key is refused at both doors.
+    The update's completion asks the host once, the host answers, the refusal
+    is cleared, and the successor loads. It fails with the boot presumption
+    removed, and with the store's check removed.
+  - `trust_task_push::…::pushes_not_yet_handed_off_are_reissued_after_a_key_rotation`
+    (L21).
   - `rotate::tests::a_refusal_is_recorded_only_while_the_rotation_is_pending`
     (L17).
   - `a_pending_own_rotation_is_completed_in_the_background` also holds L18:

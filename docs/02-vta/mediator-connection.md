@@ -132,7 +132,20 @@ unknown, no session is opened, since a mediator still caching the old document
 would accept the retired keys. The supervisor re-checks every 15 seconds, and
 that wait does not count toward the reconnect horizon. When the host refused
 the held keys, which shows they are retired, the live session is ended as well.
-If the host did not answer, the live session is kept. A rotation attempted while one is pending is refused, naming
+If the host did not answer, the live session is kept.
+
+Once the host has refused the held keys, they sign nothing until the rotation
+completes: no reply, request, push, credential, checkpoint or session. So the
+VTA answers no request it must sign. The same holds after a restart, until the
+host answers the held keys. Each completion attempt first resolves the
+published document, and completes as soon as that document lists the rotation.
+If the published document never lists it (the host refused the keys
+in error), the held keys are put to the host once an hour by one `did/info`.
+An answer clears the refusal, and the rotation is republished. A restart puts
+them to the host at once, so a restart is the way out of a refusal that should
+not stand. The refused alert says so.
+
+A rotation attempted while one is pending is refused, naming
 the pending one. A reconnect after the swap is refused until the mediator
 resolves the new document, past its DID-resolution cache; the backoff covers
 it.

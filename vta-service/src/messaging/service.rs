@@ -361,6 +361,7 @@ pub async fn build_messaging(
         &atm,
         &profile,
         mediator_did,
+        vta_did,
         &background,
     );
 

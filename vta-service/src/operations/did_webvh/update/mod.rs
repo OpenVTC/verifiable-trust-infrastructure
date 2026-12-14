@@ -3392,8 +3392,32 @@ mod pre_rotation_e2e_tests {
         assert!(report.promoted.is_empty(), "{report:?}");
         assert!(report.held.contains(&id), "{report:?}");
         assert_eq!(held_and_recorded(&ts, &shared, &id).await.1, old);
+        // #3284 sixth review, L20: refused until the host answers — the held
+        // key signs nothing, from the resolver or the store.
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        assert!(
+            crate::operations::own_identity::own_secret(&shared, &id)
+                .await
+                .is_err(),
+            "the held key is not handed out"
+        );
+        let audit = ts.audit.clone();
+        assert!(
+            crate::operations::key_custody::require_key_in_force(
+                &ts.keys_ks,
+                &audit,
+                "test",
+                &id,
+                "test"
+            )
+            .await
+            .is_err(),
+            "nor loaded from the store"
+        );
 
-        // The recovery command: any update of the DID.
+        // The recovery command: any update of the DID. Its completion puts
+        // the held key to the host once; the host still serves the document
+        // listing it, so the refusal is cleared and the republish signed.
         sleep(VERSION_TIME_GAP).await;
         let updated = update_did_webvh(
             &deps,
@@ -3415,6 +3439,19 @@ mod pre_rotation_e2e_tests {
         let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
         assert_ne!(recorded, old, "promoted");
         assert_eq!(held, recorded, "swapped");
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        assert!(
+            crate::operations::key_custody::require_key_in_force(
+                &ts.keys_ks,
+                &audit,
+                "test",
+                &id,
+                "test"
+            )
+            .await
+            .is_ok(),
+            "the successor loads"
+        );
     }
 
     /// Answer what the stub host serves for `did` as its published document
@@ -3574,7 +3611,19 @@ mod pre_rotation_e2e_tests {
         .expect_err("the reply was lost");
         assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
         assert!(super::own_rotation_pending(&did));
+        // The rotation's own immediate completion has already learned the
+        // refusal (and ended no counted session). Forget it, so this attempt
+        // puts the held key to the host as the first one did; an attempt
+        // finding the refusal recorded asks nothing (#3284 sixth review, L19).
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
         let counting = CountingHolders(vec![shared.clone()], Default::default());
+        let failed = super::rotate::complete_own_rotation_checked(&deps, &did, &counting, false)
+            .await
+            .expect_err("still refused");
+        assert_eq!(failed.held, super::HeldKeys::Refused);
+        assert!(failed.refused_now.is_none(), "not put to the host again");
+        assert_eq!(counting.1.load(Ordering::SeqCst), 0, "nothing new to end");
+        crate::operations::own_identity::clear_own_keys_refused(&did);
         let failed = super::rotate::complete_own_rotation_checked(&deps, &did, &counting, false)
             .await
             .expect_err("the held key is refused and the DID does not resolve");

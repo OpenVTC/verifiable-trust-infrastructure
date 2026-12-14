@@ -1120,6 +1120,7 @@ impl MockVta {
             ctx.outbox_ks.clone(),
             ctx.state.trust_task_pushes_ks.clone(),
             Some(vta_did.clone()),
+            Arc::new(ctx.state.clone()),
             shutdown.clone(),
         );
         let loop_handle = tokio::spawn({

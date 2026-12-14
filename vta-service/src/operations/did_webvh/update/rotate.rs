@@ -719,7 +719,7 @@ pub fn set_own_rotation_pending(did: &str, pending: bool) {
         // The completion replaced the keys the host refused, if it did
         // (#3284 fifth review, L18). Under the pending set's lock, so a
         // refusal learned concurrently cannot be recorded after this.
-        crate::operations::own_identity::set_own_keys_refused(did, false);
+        crate::operations::own_identity::clear_own_keys_refused(did);
     }
 }
 
@@ -729,14 +729,14 @@ pub fn set_own_rotation_pending(did: &str, pending: bool) {
 /// concurrent completion finished is never recorded after it, against the
 /// successor (#3284 fifth review, L17). `false` when no rotation is pending:
 /// the keys the host refused are already replaced.
-fn refuse_own_keys_if_pending(did: &str) -> bool {
+fn refuse_own_keys_if_pending(did: &str, material: &[String]) -> bool {
     let set = OWN_ROTATIONS_PENDING
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if !set.contains(did) {
         return false;
     }
-    crate::operations::own_identity::set_own_keys_refused(did, true);
+    crate::operations::own_identity::confirm_own_keys_refused(did, material);
     true
 }
 
@@ -773,6 +773,17 @@ pub async fn recover_staged_rotations(
         && let Some(did) = own_did
     {
         set_own_rotation_pending(did, true);
+        // Refused until the host answers (#3284 sixth review, L20): a refusal
+        // learned before the restart is not kept, and the keys held may well
+        // be retired. The completion's first attempt resolves the published
+        // document, then puts them to the host once.
+        let mut material = Vec::new();
+        for vm_id in &report.held {
+            if let Some(active) = keys_ks.get::<KeyRecord>(store_key(vm_id)).await? {
+                material.push(active.public_key);
+            }
+        }
+        crate::operations::own_identity::presume_own_keys_refused(did, &material);
     }
     Ok(report)
 }
@@ -997,6 +1008,11 @@ pub(crate) async fn complete_own_rotation(
 pub(crate) struct OwnCompletionFailed {
     pub(crate) error: UpdateDidWebvhError,
     pub(crate) held: HeldKeys,
+    /// The material of the keys held, when the host refused them in this
+    /// attempt: what [`complete_own_rotation_checked`] records refused. `None`
+    /// for a refusal already recorded, which this attempt did not put to the
+    /// host (#3284 sixth review, L19).
+    pub(crate) refused_now: Option<Vec<String>>,
 }
 
 /// What a failed completion knows of the keys this VTA holds, from what its
@@ -1032,7 +1048,7 @@ pub(crate) async fn complete_own_rotation_checked(
 ) -> Result<Vec<String>, OwnCompletionFailed> {
     let result = try_complete_own_rotation(deps, vta_did, holders, locked).await;
     if let Err(f) = &result
-        && f.held == HeldKeys::Refused
+        && let Some(material) = &f.refused_now
     {
         // Under the lock a connect holds from copying the secrets to
         // installing its session, so no session being opened outlives this.
@@ -1044,7 +1060,7 @@ pub(crate) async fn complete_own_rotation_checked(
         // is theirs, and must not be ended on a refusal of the keys it
         // replaced (#3284 fifth review, L17). Otherwise the held keys are
         // retired, and sign nothing from here on (L18).
-        if !refuse_own_keys_if_pending(vta_did) {
+        if !refuse_own_keys_if_pending(vta_did, material) {
             tracing::debug!(
                 did = %vta_did,
                 "the host refused keys a concurrent completion has since replaced"
@@ -1074,16 +1090,129 @@ pub(crate) async fn complete_own_rotation_checked(
     result
 }
 
+/// The public keys of the records active at the methods `staged` replaces:
+/// the keys this VTA holds, refused with them.
+async fn held_material(keys_ks: &KeyspaceHandle, staged: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in staged {
+        let Some((vm_id, _)) = id.split_once(STAGING_MARK) else {
+            continue;
+        };
+        if let Ok(Some(active)) = keys_ks.get::<KeyRecord>(store_key(vm_id)).await {
+            out.push(active.public_key);
+        }
+    }
+    out
+}
+
+/// Ask the host which version of `vta_did` it serves (`did/info`, signed
+/// with the keys held), and read the answer: the version, or — when it
+/// refused or did not answer — the head if the published document, resolved,
+/// lists every staged key. `refused`: the keys are refused, and this is the
+/// one ask a refusal allows ([`own_identity::asking_the_host`]); an answer
+/// clears the refusal (#3284 sixth review, L19, L20).
+async fn ask_the_host(
+    deps: &super::super::WebvhDeps<'_>,
+    vta_did: &str,
+    server: &vta_sdk::webvh::WebvhServerRecord,
+    mnemonic: &str,
+    head: &str,
+    staged: &[String],
+    refused: bool,
+) -> Result<Option<String>, OwnCompletionFailed> {
+    let persistence = |what: &str, e: AppError| OwnCompletionFailed {
+        error: UpdateDidWebvhError::Persistence(format!("{what}: {e}")),
+        held: HeldKeys::Unknown,
+        refused_now: None,
+    };
+    let ask = crate::operations::did_webvh::host::latest_version_on_server(
+        deps, vta_did, server, mnemonic, None,
+    );
+    let asked = if refused {
+        crate::operations::own_identity::asking_the_host(vta_did, ask).await
+    } else {
+        ask.await
+    };
+    if refused {
+        match &asked {
+            Ok(_) => {
+                crate::operations::own_identity::clear_own_keys_refused(vta_did);
+                tracing::warn!(
+                    did = %vta_did,
+                    "the host answered the keys this VTA holds: they are not refused, and sign \
+                     again"
+                );
+            }
+            Err(e) if crate::webvh_host::refused_the_proof(e) => {}
+            Err(_) => crate::operations::own_identity::own_reask_unanswered(vta_did),
+        }
+    }
+    match asked {
+        Ok(served) => Ok(served),
+        // The host verifies every request against the document it serves, so
+        // once that document is the rotation it refuses the replaced key —
+        // its `did/info` included — and nothing the VTA could sign with the
+        // keys it holds would reach it. What it publishes is read instead the
+        // way the mediator and every peer read it: resolved, anonymously,
+        // never from the copy this VTA seeded from its local log. If it lists
+        // every staged key, the rotation is published.
+        Err(e) => {
+            // Refused (the key is retired) or unanswered (S5); still refused
+            // if it was and the host did not answer.
+            let refused_by_host = crate::webvh_host::refused_the_proof(&e);
+            let held = if refused_by_host || refused {
+                HeldKeys::Refused
+            } else {
+                HeldKeys::Unknown
+            };
+            let refused_now = if refused_by_host {
+                Some(held_material(deps.keys_ks, staged).await)
+            } else {
+                None
+            };
+            let doc = match published_own_document(deps.did_resolver, vta_did).await {
+                Ok(doc) => doc,
+                Err(r) => {
+                    return Err(OwnCompletionFailed {
+                        error: UpdateDidWebvhError::publish_failed(
+                            "did/info",
+                            AppError::Internal(format!("{e}; resolving it: {r}")),
+                        ),
+                        held,
+                        refused_now,
+                    });
+                }
+            };
+            if !publishes_staged(deps.keys_ks, &doc, vta_did, staged)
+                .await
+                .map_err(|e| persistence("read staged rotations", e))?
+            {
+                return Err(OwnCompletionFailed {
+                    error: UpdateDidWebvhError::publish_failed("did/info", e),
+                    held,
+                    refused_now,
+                });
+            }
+            Ok(Some(head.to_string()))
+        }
+    }
+}
+
 async fn try_complete_own_rotation(
     deps: &super::super::WebvhDeps<'_>,
     vta_did: &str,
     holders: &dyn crate::operations::own_identity::OwnSecretHolders,
     locked: bool,
 ) -> Result<Vec<String>, OwnCompletionFailed> {
-    let failed = |error: UpdateDidWebvhError, held: HeldKeys| OwnCompletionFailed { error, held };
+    let failed = |error: UpdateDidWebvhError, held: HeldKeys| OwnCompletionFailed {
+        error,
+        held,
+        refused_now: None,
+    };
     let persistence = |what: &str, e: AppError| OwnCompletionFailed {
         error: UpdateDidWebvhError::Persistence(format!("{what}: {e}")),
         held: HeldKeys::Unknown,
+        refused_now: None,
     };
     let _guard = if locked {
         None
@@ -1151,62 +1280,42 @@ async fn try_complete_own_rotation(
                     HeldKeys::Unknown,
                 )
             })?;
-        // Keys the host has already refused sign nothing, its `did/info`
-        // included (#3284 fifth review, L18): what it publishes is read only
-        // by resolving it, below.
-        let already_refused = crate::operations::own_identity::own_keys_refused(vta_did);
-        let asked = if already_refused {
-            Err(AppError::Forbidden(
-                crate::operations::own_identity::own_key_refused_message(vta_did),
-            ))
+        // Keys already refused sign nothing (#3284 fifth review, L18), so
+        // what the host publishes is read first by resolving it. Only when
+        // that does not show the rotation published, and a re-ask is due —
+        // never yet for a refusal presumed at boot (sixth review, L20), else
+        // hourly (L19) — are the keys held put to the host once more, by one
+        // `did/info` signed with them inside `asking_the_host`. An answer
+        // clears the refusal: the host verified them against what it serves.
+        let refused = crate::operations::own_identity::own_keys_refused(vta_did);
+        let published = refused
+            && match published_own_document(deps.did_resolver, vta_did).await {
+                Ok(doc) => publishes_staged(deps.keys_ks, &doc, vta_did, &staged)
+                    .await
+                    .map_err(|e| persistence("read staged rotations", e))?,
+                Err(_) => false,
+            };
+        if refused && !published && !crate::operations::own_identity::own_reask_due(vta_did) {
+            return Err(failed(
+                UpdateDidWebvhError::Publish(
+                    crate::operations::own_identity::own_key_refused_message(vta_did),
+                ),
+                HeldKeys::Refused,
+            ));
+        }
+        let served = if published {
+            Some(head.clone())
         } else {
-            crate::operations::did_webvh::host::latest_version_on_server(
+            ask_the_host(
                 deps,
                 vta_did,
                 &server,
                 &record.mnemonic,
-                None,
+                &head,
+                &staged,
+                refused,
             )
-            .await
-        };
-        let served = match asked {
-            Ok(served) => served,
-            // The host verifies every request against the document it serves,
-            // so once that document is the rotation it refuses the replaced
-            // key — its `did/info` included — and nothing the VTA could sign
-            // with the keys it holds would reach it. What it publishes is read
-            // instead the way the mediator and every peer read it: resolved,
-            // anonymously, never from the copy this VTA seeded from its local
-            // log. If it lists every staged key, the rotation is published.
-            Err(e) => {
-                // Refused (the key is retired) or unanswered (S5).
-                let held = if already_refused || crate::webvh_host::refused_the_proof(&e) {
-                    HeldKeys::Refused
-                } else {
-                    HeldKeys::Unknown
-                };
-                let doc = published_own_document(deps.did_resolver, vta_did)
-                    .await
-                    .map_err(|r| {
-                        failed(
-                            UpdateDidWebvhError::publish_failed(
-                                "did/info",
-                                AppError::Internal(format!("{e}; resolving it: {r}")),
-                            ),
-                            held,
-                        )
-                    })?;
-                if !publishes_staged(deps.keys_ks, &doc, vta_did, &staged)
-                    .await
-                    .map_err(|e| persistence("read staged rotations", e))?
-                {
-                    return Err(failed(
-                        UpdateDidWebvhError::publish_failed("did/info", e),
-                        held,
-                    ));
-                }
-                Some(head.clone())
-            }
+            .await?
         };
         if served.as_deref() != Some(head.as_str()) {
             // Signed by the keys the served document lists: the ones held.
@@ -1231,15 +1340,19 @@ async fn try_complete_own_rotation(
                     None,
                 )
                 .await;
-                let held = match &still {
-                    Ok(Some(v)) if v.as_str() != head.as_str() => HeldKeys::Served,
-                    Err(e) if crate::webvh_host::refused_the_proof(e) => HeldKeys::Refused,
-                    _ => HeldKeys::Unknown,
+                let (held, refused_now) = match &still {
+                    Ok(Some(v)) if v.as_str() != head.as_str() => (HeldKeys::Served, None),
+                    Err(e) if crate::webvh_host::refused_the_proof(e) => (
+                        HeldKeys::Refused,
+                        Some(held_material(deps.keys_ks, &staged).await),
+                    ),
+                    _ => (HeldKeys::Unknown, None),
                 };
-                return Err(failed(
-                    UpdateDidWebvhError::publish_failed("republish own rotation", e),
+                return Err(OwnCompletionFailed {
+                    error: UpdateDidWebvhError::publish_failed("republish own rotation", e),
                     held,
-                ));
+                    refused_now,
+                });
             }
         }
         webvh_store::set_published_version(deps.webvh_ks, vta_did, &head)
@@ -1308,8 +1421,8 @@ pub(crate) struct OwnRotationRetry {
     /// The longest wait between attempts.
     pub(crate) cap: std::time::Duration,
     /// Pending longer than this, a failed attempt raises a `security_alert`:
-    /// on the first such attempt, on each change in what is known of the
-    /// keys held, and otherwise at most once every `alert_every`.
+    /// on the first such attempt, on a change into [`HeldKeys::Refused`], and
+    /// otherwise at most once every `alert_every`.
     pub(crate) alert_after: std::time::Duration,
     /// The alert's own clock (#3284 fifth review, S7): how often an
     /// unchanged pending rotation is alerted again, whatever the attempts'
@@ -1319,8 +1432,8 @@ pub(crate) struct OwnRotationRetry {
 
 impl OwnRotationRetry {
     /// The daemon's: an attempt within seconds, at most every five minutes,
-    /// alerting once a rotation has been pending a minute, then on each
-    /// change and at most hourly.
+    /// alerting once a rotation has been pending a minute, then on a refusal
+    /// and at most hourly.
     pub(crate) const DAEMON: Self = Self {
         idle: std::time::Duration::from_secs(1),
         first: std::time::Duration::from_secs(5),
@@ -1338,19 +1451,20 @@ impl OwnRotationRetry {
 /// keys it retired, and a healthy session can last days.
 ///
 /// `attempt` answers what is known of the keys held when the rotation stays
-/// pending (`None` once it is done). On entering [`HeldKeys::Served`] the
-/// wait goes back to `first` (fourth review, L13): the supervisor may
-/// connect on that answer, and a republish the host was still processing can
-/// retire those keys at any moment, so the next look comes soon. Only on
-/// entering it (fifth review, S7): an answer that stays `Served` (a host that
-/// keeps refusing the republished entry while serving the old document)
-/// backs off like any other, to `cap`, rather than republish every `first`
-/// for as long as it lasts.
+/// pending (`None` once it is done). On a [`HeldKeys::Served`] answer when
+/// none came within twice `cap`, the wait goes back to `first` (fourth review,
+/// L13): the supervisor may connect on that answer, and a republish the host
+/// was still processing can retire those keys at any moment, so the next
+/// look comes soon. Only then (fifth review, S7; sixth review, nit): an
+/// answer that stays `Served` (a host that keeps refusing the republished
+/// entry while serving the old document), or one that flaps between no
+/// answer and `Served`, backs off like any other, to `cap`.
 ///
 /// This loop is the alert: pending past `alert_after`, a failed attempt
 /// raises one `security_alert` when none has been raised for this pending
-/// rotation, when what is known of the keys held changed since the last, or
-/// when `alert_every` has passed since it, and nothing before (L14, S7).
+/// rotation, on a change into [`HeldKeys::Refused`] (naming the way out), or
+/// when `alert_every` has passed since the last, and nothing before (L14,
+/// S7).
 /// Returns when `shutdown` is cancelled.
 pub(crate) async fn retry_pending_own_rotation<P, F, Fut>(
     policy: OwnRotationRetry,
@@ -1364,13 +1478,13 @@ pub(crate) async fn retry_pending_own_rotation<P, F, Fut>(
 {
     let mut pending_since: Option<tokio::time::Instant> = None;
     let mut wait = policy.first;
-    let mut last_held: Option<HeldKeys> = None;
+    let mut last_served: Option<tokio::time::Instant> = None;
     let mut last_alert: Option<(tokio::time::Instant, Option<HeldKeys>)> = None;
     loop {
         if !pending() {
             pending_since = None;
             wait = policy.first;
-            last_held = None;
+            last_served = None;
             last_alert = None;
             tokio::select! {
                 _ = shutdown.cancelled() => return,
@@ -1383,26 +1497,52 @@ pub(crate) async fn retry_pending_own_rotation<P, F, Fut>(
             continue;
         }
         let pending_for = since.elapsed();
+        // Only a change *into* `Refused` is alert-worthy at once (#3284
+        // sixth review, nit): a host flapping between no answer and `Served`
+        // would otherwise alert on every attempt.
+        let refused = held == Some(HeldKeys::Refused);
         let alert_due = match last_alert {
             None => true,
-            Some((at, alerted)) => alerted != held || at.elapsed() >= policy.alert_every,
+            Some((at, alerted)) => {
+                (refused && alerted != Some(HeldKeys::Refused))
+                    || at.elapsed() >= policy.alert_every
+            }
         };
-        if pending_for >= policy.alert_after && alert_due {
+        let alerting = pending_for >= policy.alert_after && alert_due;
+        if alerting {
             last_alert = Some((tokio::time::Instant::now(), held));
-            tracing::error!(
-                security_alert = true,
-                pending_secs = pending_for.as_secs(),
-                ?held,
-                "a rotation of this VTA's own DID is still not confirmed published; the keys \
-                 it holds may already be retired by its host. Retrying"
-            );
+            if refused {
+                tracing::error!(
+                    security_alert = true,
+                    pending_secs = pending_for.as_secs(),
+                    "a rotation of this VTA's own DID is not confirmed published, and the keys \
+                     it holds are refused: they sign nothing, so it answers no request it must \
+                     sign. It completes once the published document lists the rotation; a \
+                     refusal that document never confirms is put to the host again hourly, \
+                     and a restart puts it at once (#3284 sixth review, L19)"
+                );
+            } else {
+                tracing::error!(
+                    security_alert = true,
+                    pending_secs = pending_for.as_secs(),
+                    ?held,
+                    "a rotation of this VTA's own DID is still not confirmed published; the \
+                     keys it holds may already be retired by its host. Retrying"
+                );
+            }
         }
-        if held == Some(HeldKeys::Served) && last_held != Some(HeldKeys::Served) {
-            wait = policy.first;
+        // Back to `first` only on a `Served` answer when none came within
+        // twice `cap` (sixth review, nit): a host whose answers flap stays
+        // backed off — at `cap`, answers alternating with silence bring a
+        // `Served` every two waits.
+        if held == Some(HeldKeys::Served) {
+            if last_served.is_none_or(|t| t.elapsed() > policy.cap * 2) {
+                wait = policy.first;
+            }
+            last_served = Some(tokio::time::Instant::now());
         }
-        last_held = held;
         #[cfg(test)]
-        retry_cadence::record(wait, pending_for >= policy.alert_after && alert_due);
+        retry_cadence::record(wait, alerting);
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep(wait) => {}
@@ -1912,25 +2052,11 @@ mod tests {
         assert_eq!(ids, want);
     }
 
-    /// #3284 fifth review, S7: an answer that stays `Served` backs off like
-    /// any other — the wait goes back to `first` only on entering it — and
-    /// the alert keeps its own clock: raised on the first failed attempt
-    /// past `alert_after` and on each change in what is known of the keys
-    /// held, not on every attempt.
-    #[tokio::test]
-    async fn the_own_rotation_retry_backs_off_while_served_and_alerts_on_change() {
+    /// The waits and alerts of [`retry_pending_own_rotation`] over `script`,
+    /// one answer per attempt.
+    async fn cadence_of(script: &[HeldKeys]) -> (Vec<std::time::Duration>, Vec<bool>) {
         use std::time::Duration;
         let ms = Duration::from_millis;
-        let script = [
-            HeldKeys::Served,
-            HeldKeys::Served,
-            HeldKeys::Served,
-            HeldKeys::Served,
-            HeldKeys::Unknown,
-            HeldKeys::Unknown,
-            HeldKeys::Served,
-            HeldKeys::Served,
-        ];
         let shutdown = tokio_util::sync::CancellationToken::new();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let recorded = retry_cadence::RECORDED
@@ -1958,17 +2084,49 @@ mod tests {
                 retry_cadence::RECORDED.with(|r| r.borrow().clone())
             })
             .await;
-        let waits: Vec<Duration> = recorded.iter().map(|(w, _)| *w).collect();
-        let alerts: Vec<bool> = recorded.iter().map(|(_, a)| *a).collect();
+        (
+            recorded.iter().map(|(w, _)| *w).collect(),
+            recorded.iter().map(|(_, a)| *a).collect(),
+        )
+    }
+
+    /// #3284 fifth review, S7, and sixth review, nit: an answer that stays
+    /// `Served` backs off like any other — the wait goes back to `first` only
+    /// on a `Served` answer when none came for a while — and the alert keeps
+    /// its own clock: raised on the first failed attempt past `alert_after`
+    /// and on a change into `Refused`, not on every attempt or every change.
+    #[tokio::test]
+    async fn the_own_rotation_retry_backs_off_while_served_and_alerts_on_refusal() {
+        let ms = std::time::Duration::from_millis;
+        use HeldKeys::{Refused, Served, Unknown};
+        let (waits, alerts) = cadence_of(&[
+            Served, Served, Served, Served, Refused, Refused, Served, Served,
+        ])
+        .await;
         assert_eq!(
             waits,
             [10, 20, 40, 80, 80, 80, 10, 20].map(ms),
-            "back to first only on entering Served"
+            "back to first only on a Served answer after a while without one"
         );
         assert_eq!(
             alerts,
-            [true, false, false, false, true, false, true, false],
-            "alerted first, then on each change, not on every attempt"
+            [true, false, false, false, true, false, false, false],
+            "alerted first, then on the refusal, not on every attempt or change"
+        );
+
+        // A host flapping between no answer and `Served` stays backed off,
+        // and alerts once.
+        let (waits, alerts) =
+            cadence_of(&[Served, Unknown, Served, Unknown, Served, Unknown]).await;
+        assert_eq!(
+            waits,
+            [10, 20, 40, 80, 80, 80].map(ms),
+            "flapping stays backed off"
+        );
+        assert_eq!(
+            alerts,
+            [true, false, false, false, false, false],
+            "alerted once"
         );
     }
 
@@ -1980,14 +2138,17 @@ mod tests {
     fn a_refusal_is_recorded_only_while_the_rotation_is_pending() {
         use crate::operations::own_identity::own_keys_refused;
         let did = format!("did:example:own-{}", uuid::Uuid::new_v4());
-        assert!(!refuse_own_keys_if_pending(&did), "nothing pending");
+        assert!(!refuse_own_keys_if_pending(&did, &[]), "nothing pending");
         assert!(!own_keys_refused(&did));
         set_own_rotation_pending(&did, true);
-        assert!(refuse_own_keys_if_pending(&did));
+        assert!(refuse_own_keys_if_pending(&did, &[]));
         assert!(own_keys_refused(&did));
         set_own_rotation_pending(&did, false);
         assert!(!own_keys_refused(&did), "the completion cleared it");
-        assert!(!refuse_own_keys_if_pending(&did), "and it cannot return");
+        assert!(
+            !refuse_own_keys_if_pending(&did, &[]),
+            "and it cannot return"
+        );
         assert!(!own_keys_refused(&did));
     }
 }
