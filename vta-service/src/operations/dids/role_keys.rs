@@ -416,14 +416,41 @@ pub async fn lift_unless_compromise(
 /// rotation wrote (`<id>@<prior version>`), and the id names the successor,
 /// which the mark must not hold out of force (#3283 review, S1). This is the
 /// recovery the reconciler names for a set-aside raise. Compare-and-set
-/// against the row as read. Every claim goes: the rotation runs under the
-/// identity's update lock and is refused while any plan for it is in flight
+/// against the row as read. Unbounded (`None`), every claim goes: the
+/// rotation runs (normally) under the identity's update lock and is refused
+/// while any plan for it is in flight
 /// (`refuse_in_flight`), and the material every claim held out of force is
 /// revoked in the history copy, whatever becomes of the plans. The released mark, if any.
+///
+/// `written_no_later_than` bounds which claims go, for every release the boot
+/// recovery makes (#3283 final review, V1; #3286 review, L1). The staging
+/// record can survive into a serving VTA (a promotion that failed in-process,
+/// or a boot whose recovery failed), and a claim written since it was staged
+/// — a revocation for compromise of the successor, approved meanwhile — is a
+/// new, legitimate one that must stay: on the successor's id once it is
+/// installed, and on the method id (marks are by id) even while the replaced
+/// record still holds it. So only claims whose `markedAt` is no later than
+/// the bound (the staging record's time) are released. A claim of unknown
+/// time, or a row that cannot be read, is kept, alerted: the key stays out of
+/// force rather than risk returning an approved-compromised one to it.
+///
+/// The bound assumes this VTA's wall clock never runs backwards between the
+/// staging and a later claim: an NTP step, a VM snapshot resume, or a `keys`
+/// backup restored onto a node whose clock is behind could date a later
+/// claim before the staging and release it (#3286 review, L2). Matching
+/// claims by the material they hold out of force would not depend on the
+/// clock; it needs that material recorded in each claim, and is a follow-up.
+///
+/// `None` releases every claim: only the release `promote` makes right after
+/// installing the successor, normally under the identity's update lock,
+/// before anything can mark it. (A request dropped while its write task runs
+/// lets `promote` finish without the lock; marking the successor in that
+/// window would need a whole preview, approval and apply; #3286 review, N1.)
 #[cfg(feature = "webvh")] // the level-1 rotation, its one caller
 pub async fn release_replaced_key_mark(
     keys_ks: &KeyspaceHandle,
     key_id: &str,
+    written_no_later_than: Option<i64>,
 ) -> Result<Option<Vec<u8>>, AppError> {
     let key = retire_pending_key(key_id);
     let Some(raw) = keys_ks.get_raw(key.clone()).await? else {
@@ -431,7 +458,56 @@ pub async fn release_replaced_key_mark(
     };
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), raw.to_vec());
-    batch.remove(key);
+    let kept: Vec<MarkOwner> = match written_no_later_than {
+        None => Vec::new(),
+        Some(bound) => {
+            let Ok(mark) = serde_json::from_slice::<RetirementMark>(&raw) else {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    "a pending retirement on a rotated key cannot be read; it is kept, and the \
+                     key stays out of force (vta key-roles marks list)"
+                );
+                return Ok(None);
+            };
+            let owners = mark.owners();
+            let kept: Vec<MarkOwner> = owners
+                .iter()
+                .filter(|o| o.marked_at.is_none_or(|at| at > bound))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    kept = ?kept.iter().map(|o| &o.preview_id).collect::<Vec<_>>(),
+                    "claims on a rotated key written after its rotation staged, or at an unknown \
+                     time, are kept: the key stays out of force (vta key-roles marks list)"
+                );
+            }
+            if kept.len() == owners.len() {
+                return Ok(None);
+            }
+            kept
+        }
+    };
+    let mut rest = kept.into_iter();
+    match rest.next() {
+        None => {
+            batch.remove(key);
+        }
+        Some(first) => {
+            batch.insert(
+                key,
+                &RetirementMark {
+                    preview_id: first.preview_id,
+                    did: first.did,
+                    marked_at: first.marked_at,
+                    also: rest.collect(),
+                },
+            )?;
+        }
+    }
     if !keys_ks.apply_batch(batch).await?.is_applied() {
         return Err(AppError::Conflict(format!(
             "the pending retirement of {key_id} changed while its replaced key was released"

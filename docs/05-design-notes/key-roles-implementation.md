@@ -1946,7 +1946,27 @@ records `autoRetire` (absent in the request reads as true) and its
   staging record proves the replaced material reached its history copy, and
   the release after the install may not have run, re-review L2), so the mark never
   holds the successor out of force and the compromised material is never
-  active again (`rotate_keys_recovers_a_set_aside_compromise_raise`,
+  active again. In that already-installed case the recovery releases only
+  the claims whose `markedAt` is no later than the staging record's time:
+  the staging record can survive into a serving VTA (a promotion that failed
+  in-process after the install, or a boot whose recovery failed), and a claim
+  written since is on the successor — a revocation for compromise of it,
+  which must stay. A claim of unknown time, or an unreadable row, is kept,
+  alerted (final review, V1). The recovery's not-yet-installed branch takes
+  the same bound: marks are by id, so a claim on the method id written since
+  the staging names the successor's key even while the replaced record still
+  holds the id (#3286 review, L1). Everything the recovery releases is
+  bounded. Only the release `promote` makes right after the install, normally
+  under the identity's update lock, takes every claim; a request dropped
+  while its write task runs lets that finish without the lock, and marking
+  the successor in that window would need a whole preview, approval and apply
+  (N1). The bound assumes the wall clock never runs backwards between the
+  staging and a later claim (an NTP step, a VM snapshot resume, a `keys`
+  backup restored onto a node whose clock is behind could date a later claim
+  before the staging and release it; L2). Matching claims by the material
+  they hold out of force would remove that assumption; it needs the material
+  recorded in each claim, and is a follow-up
+  (`rotate_keys_recovers_a_set_aside_compromise_raise`,
   `a_released_upgrade_revocation_keeps_its_keys_out_of_force`,
   `a_lapsed_revocation_keeps_its_keys_out_of_force_past_the_sweep`).
   Whether a stopped raise spent its admission is read from its own
