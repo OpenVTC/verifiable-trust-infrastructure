@@ -1946,7 +1946,15 @@ records `autoRetire` (absent in the request reads as true) and its
   staging record proves the replaced material reached its history copy, and
   the release after the install may not have run, re-review L2), so the mark never
   holds the successor out of force and the compromised material is never
-  active again (`rotate_keys_recovers_a_set_aside_compromise_raise`,
+  active again. In that already-installed case the recovery releases only
+  the claims whose `markedAt` is no later than the staging record's time:
+  the staging record can survive into a serving VTA (a promotion that failed
+  in-process after the install, or a boot whose recovery failed), and a claim
+  written since is on the successor — a revocation for compromise of it,
+  which must stay. A claim of unknown time, or an unreadable row, is kept,
+  alerted (final review, V1). The release at the install itself, under the
+  identity's update lock, still takes every claim
+  (`rotate_keys_recovers_a_set_aside_compromise_raise`,
   `a_released_upgrade_revocation_keeps_its_keys_out_of_force`,
   `a_lapsed_revocation_keeps_its_keys_out_of_force_past_the_sweep`).
   Whether a stopped raise spent its admission is read from its own

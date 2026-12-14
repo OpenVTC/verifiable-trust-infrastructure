@@ -420,10 +420,24 @@ pub async fn lift_unless_compromise(
 /// identity's update lock and is refused while any plan for it is in flight
 /// (`refuse_in_flight`), and the material every claim held out of force is
 /// revoked in the history copy, whatever becomes of the plans. The released mark, if any.
+///
+/// `written_no_later_than` bounds which claims go, for a release made after
+/// the successor was installed (the boot recovery of a promotion that
+/// installed it and stopped, its staging record kept; #3283 final review,
+/// V1). From the install on, the id names the successor, and a claim written
+/// since — a revocation for compromise of the successor, approved while the
+/// staging record survived into a serving VTA — is a new, legitimate one
+/// that must stay. So only claims whose `markedAt` is no later than the
+/// bound (the staging record's time) are released. A claim of unknown time,
+/// or a row that cannot be read, is kept, alerted: the key stays out of force
+/// rather than risk returning an approved-compromised one to it. `None`
+/// releases every claim: the release made at the install itself, under the
+/// update lock, before anything can mark the successor.
 #[cfg(feature = "webvh")] // the level-1 rotation, its one caller
 pub async fn release_replaced_key_mark(
     keys_ks: &KeyspaceHandle,
     key_id: &str,
+    written_no_later_than: Option<i64>,
 ) -> Result<Option<Vec<u8>>, AppError> {
     let key = retire_pending_key(key_id);
     let Some(raw) = keys_ks.get_raw(key.clone()).await? else {
@@ -431,7 +445,56 @@ pub async fn release_replaced_key_mark(
     };
     let mut batch = Batch::new();
     batch.require_unchanged(key.clone(), raw.to_vec());
-    batch.remove(key);
+    let kept: Vec<MarkOwner> = match written_no_later_than {
+        None => Vec::new(),
+        Some(bound) => {
+            let Ok(mark) = serde_json::from_slice::<RetirementMark>(&raw) else {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    "a pending retirement on a rotated key cannot be read; it is kept, and the \
+                     key stays out of force (vta key-roles marks list)"
+                );
+                return Ok(None);
+            };
+            let owners = mark.owners();
+            let kept: Vec<MarkOwner> = owners
+                .iter()
+                .filter(|o| o.marked_at.is_none_or(|at| at > bound))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                tracing::error!(
+                    security_alert = true,
+                    key_id,
+                    kept = ?kept.iter().map(|o| &o.preview_id).collect::<Vec<_>>(),
+                    "claims on a rotated key written after its rotation staged, or at an unknown \
+                     time, are kept: the key stays out of force (vta key-roles marks list)"
+                );
+            }
+            if kept.len() == owners.len() {
+                return Ok(None);
+            }
+            kept
+        }
+    };
+    let mut rest = kept.into_iter();
+    match rest.next() {
+        None => {
+            batch.remove(key);
+        }
+        Some(first) => {
+            batch.insert(
+                key,
+                &RetirementMark {
+                    preview_id: first.preview_id,
+                    did: first.did,
+                    marked_at: first.marked_at,
+                    also: rest.collect(),
+                },
+            )?;
+        }
+    }
     if !keys_ks.apply_batch(batch).await?.is_applied() {
         return Err(AppError::Conflict(format!(
             "the pending retirement of {key_id} changed while its replaced key was released"

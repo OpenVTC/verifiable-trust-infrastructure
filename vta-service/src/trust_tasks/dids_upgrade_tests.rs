@@ -1242,7 +1242,8 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             &crate::operations::dids::role_keys::RetirementMark {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
-                marked_at: Some(chrono::Utc::now().timestamp()),
+                // Written before the rotation staged its successor.
+                marked_at: Some(staged.created_at.timestamp() - 60),
                 also: vec![],
             },
         )
@@ -1265,6 +1266,100 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             .is_none(),
         "staging record removed"
     );
+
+    // #3283 final review, V1: the staging record can survive into a serving
+    // VTA, where a revocation for compromise of the successor — the id's key
+    // since the install — is a new, legitimate claim. The boot recovery
+    // releases only the claims written no later than the staging record;
+    // the later claim stays, and the successor stays out of force.
+    use crate::operations::dids::role_keys::{MarkOwner, RETIRE_PENDING_PREFIX, RetirementMark};
+    let mark_key = format!("{RETIRE_PENDING_PREFIX}{vm_id}");
+    let stage_again = || {
+        let mut staged = successor.clone();
+        staged.key_id = format!("{vm_id}@rotating-{}", uuid::Uuid::new_v4());
+        staged.status = KeyStatus::Revoked;
+        staged
+    };
+    let later = MarkOwner {
+        preview_id: "a-later-compromise".into(),
+        did: did.clone(),
+        marked_at: Some(successor.created_at.timestamp() + 60),
+    };
+    let staged = stage_again();
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&staged.key_id), &staged)
+        .await
+        .unwrap();
+    h.state
+        .keys_ks
+        .insert(
+            mark_key.clone(),
+            &RetirementMark {
+                preview_id: preview_id.clone(),
+                did: did.clone(),
+                marked_at: Some(staged.created_at.timestamp() - 60),
+                also: vec![later.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
+        .await
+        .unwrap();
+    let kept: RetirementMark = h
+        .state
+        .keys_ks
+        .get(mark_key.clone())
+        .await
+        .unwrap()
+        .expect("the later claim survives the recovery");
+    assert_eq!(
+        kept.owners(),
+        vec![later.clone()],
+        "only the earlier claim went"
+    );
+    assert!(
+        key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some(),
+        "the successor stays out of force"
+    );
+
+    // And a mark holding only later claims, or claims of unknown time, is
+    // left whole.
+    let staged = stage_again();
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&staged.key_id), &staged)
+        .await
+        .unwrap();
+    let unknown = MarkOwner {
+        preview_id: "an-unknown-time".into(),
+        did: did.clone(),
+        marked_at: None,
+    };
+    let whole = RetirementMark {
+        preview_id: later.preview_id.clone(),
+        did: did.clone(),
+        marked_at: later.marked_at,
+        also: vec![unknown],
+    };
+    h.state
+        .keys_ks
+        .insert(mark_key.clone(), &whole)
+        .await
+        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.state
+            .keys_ks
+            .get::<RetirementMark>(mark_key)
+            .await
+            .unwrap(),
+        Some(whole)
+    );
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
 }
 
 // ---- The level-1 update path beside a raise (#3238 review) ----

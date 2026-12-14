@@ -657,7 +657,7 @@ pub async fn recover_staged_rotations(
                 promoted.updated_at = Utc::now();
                 keys_ks.insert(store_key(&vm_id), &promoted).await?;
                 if active.is_some() {
-                    release_replaced_mark(keys_ks, &vm_id).await?;
+                    release_replaced_mark(keys_ks, &vm_id, None).await?;
                 }
             } else {
                 // Installed before the process stopped, but the staging
@@ -665,7 +665,13 @@ pub async fn recover_staged_rotations(
                 // have run. The staging record is the proof the replaced
                 // material went to its history copy: release the mark, or it
                 // holds the successor out of force (#3283 re-review, L2).
-                release_replaced_mark(keys_ks, &vm_id).await?;
+                // Only the claims written no later than the staging record:
+                // the staging record can survive into a serving VTA (a
+                // promotion failing in-process after the install, or a boot
+                // whose recovery failed), and a claim written since then is
+                // on the successor — a revocation for compromise of it,
+                // which must stay (#3283 final review, V1).
+                release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp())).await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");
@@ -741,7 +747,7 @@ async fn promote(
             .await
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("install rotated key: {e}")))?;
         if r.previous.is_some() {
-            release_replaced_mark(keys_ks, &r.vm_id)
+            release_replaced_mark(keys_ks, &r.vm_id, None)
                 .await
                 .map_err(|e| UpdateDidWebvhError::Persistence(format!("release a mark: {e}")))?;
         }
@@ -759,10 +765,18 @@ async fn promote(
 /// left to hold the successor out of force: the rotation is the recovery the
 /// set-aside raise's alert names. Released only after the successor is
 /// installed, so the replaced material is never in force meanwhile.
-async fn release_replaced_mark(keys_ks: &KeyspaceHandle, vm_id: &str) -> Result<(), AppError> {
-    crate::operations::dids::role_keys::release_replaced_key_mark(keys_ks, vm_id)
-        .await
-        .map(|_| ())
+async fn release_replaced_mark(
+    keys_ks: &KeyspaceHandle,
+    vm_id: &str,
+    written_no_later_than: Option<i64>,
+) -> Result<(), AppError> {
+    crate::operations::dids::role_keys::release_replaced_key_mark(
+        keys_ks,
+        vm_id,
+        written_no_later_than,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// After a failed promotion (#3268 review): each method record still holding
