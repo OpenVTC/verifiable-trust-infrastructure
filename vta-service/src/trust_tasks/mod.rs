@@ -1123,14 +1123,30 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
     ) else {
         return outcome;
     };
-    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let Some(secret) = resolver.get_secret(vm_id).await else {
-        tracing::error!(%vm_id, "no resident secret for the signing key");
-        return if is_success {
-            cannot_sign(vm_id, "its signing key is not resident")
-        } else {
-            outcome
-        };
+    // A retired own key signs no reply, and no refusal of one either (#3284
+    // fifth review, L18): the caller is told why, unsigned, as it is when the
+    // key is not resident.
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            tracing::error!(%vm_id, "no resident secret for the signing key");
+            return if is_success {
+                cannot_sign(vm_id, "its signing key is not resident")
+            } else {
+                outcome
+            };
+        }
+        Err(refused) => {
+            tracing::error!(%vm_id, "{refused}");
+            return if is_success {
+                cannot_sign(
+                    vm_id,
+                    "its key is retired: a rotation of its DID is published and not yet completed",
+                )
+            } else {
+                outcome
+            };
+        }
     };
 
     match attach_proof(&secret, &outcome.body).await {
@@ -1243,10 +1259,16 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
         tracing::warn!("no signing key configured; an outbound request cannot be signed");
         return false;
     };
-    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let Some(secret) = resolver.get_secret(vm_id).await else {
-        tracing::error!(%vm_id, "no resident secret for the signing key");
-        return false;
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            tracing::error!(%vm_id, "no resident secret for the signing key");
+            return false;
+        }
+        Err(refused) => {
+            tracing::error!(%vm_id, "{refused}");
+            return false;
+        }
     };
     sign_as_authentication(&secret, doc, EnvelopeRole::Request).await
 }
@@ -1264,10 +1286,16 @@ pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_jso
         tracing::warn!("no signing key configured; an outbound response cannot be signed");
         return false;
     };
-    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-    let Some(secret) = resolver.get_secret(vm_id).await else {
-        tracing::error!(%vm_id, "no resident secret for the signing key");
-        return false;
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            tracing::error!(%vm_id, "no resident secret for the signing key");
+            return false;
+        }
+        Err(refused) => {
+            tracing::error!(%vm_id, "{refused}");
+            return false;
+        }
     };
     sign_as_authentication(&secret, doc, EnvelopeRole::Response).await
 }
@@ -1281,14 +1309,25 @@ pub(crate) async fn load_operational_secret(
     vta_did: &str,
     purpose: &'static str,
 ) -> Result<affinidi_secrets_resolver::secrets::Secret, crate::error::AppError> {
+    // A retired own key is not handed out to sign (#3284 fifth review, L18),
+    // from the resolver or, below, from the store.
+    let refused = |message: String| crate::error::AppError::ServiceError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        message,
+    };
+    if crate::operations::own_identity::own_signature_refused(vta_did) {
+        return Err(refused(
+            crate::operations::own_identity::own_key_refused_message(vta_did),
+        ));
+    }
     if let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
         state.signing_vm_id.as_ref(),
-    ) {
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-        if let Some(secret) = resolver.get_secret(vm_id).await {
-            return Ok(secret);
-        }
+    ) && let Some(secret) = crate::operations::own_identity::own_secret(&**resolver, vm_id)
+        .await
+        .map_err(refused)?
+    {
+        return Ok(secret);
     }
     crate::operations::credentials::load_vta_operational_secret(state, vta_did, purpose).await
 }
@@ -1306,6 +1345,19 @@ pub(crate) async fn sign_as_authentication(
     role: EnvelopeRole,
 ) -> bool {
     let signer_did = secret.id.split('#').next().unwrap_or_default();
+    // A key of this VTA's own DID that its host has refused is retired: it
+    // signs nothing, at any door (#3284 fifth review, L18). Every document
+    // this VTA signs as itself — a request it originates, a push, a reply on
+    // any transport — passes here.
+    if crate::operations::own_identity::own_signature_refused(signer_did) {
+        tracing::error!(
+            did = %signer_did,
+            ?role,
+            "{}",
+            crate::operations::own_identity::own_key_refused_message(signer_did)
+        );
+        return false;
+    }
     if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
         tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
         return false;

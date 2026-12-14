@@ -1205,8 +1205,11 @@ pub async fn require_key_in_force(
     channel: &str,
 ) -> Result<(), AppError> {
     let reason = match key_out_of_force(keys_ks, key_id).await {
-        None => return Ok(()),
         Some(reason) => reason,
+        None => match own_refused_material(keys_ks, key_id).await {
+            None => return Ok(()),
+            Some(reason) => reason,
+        },
     };
     error!(
         audit = true,
@@ -1231,6 +1234,28 @@ pub async fn require_key_in_force(
     Err(AppError::Forbidden(format!(
         "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
     )))
+}
+
+/// Why `key_id`'s material is refused, when it is the material of this VTA's
+/// own keys that its host refused, or a boot presumes refused, while a
+/// rotation of its DID is pending (`own_identity::own_material_refused`;
+/// #3284 sixth review, S8). By material, not by id: the record at the method
+/// id is the held key until the completion promotes its successor there, and
+/// the successor must load for the completion to install it. Every load from
+/// the key store passes here — the issuer and VC-issuance signers, the
+/// sealed-transfer producer key — so a retired own key signs nothing from it.
+async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    if !crate::operations::own_identity::any_own_material_refused() {
+        return None;
+    }
+    let record: KeyRecord = keys_ks.get(crate::keys::store_key(key_id)).await.ok()??;
+    if !crate::operations::own_identity::own_material_refused(&record.public_key) {
+        return None;
+    }
+    let did = key_id.split('#').next().unwrap_or_default();
+    Some(crate::operations::own_identity::own_key_refused_message(
+        did,
+    ))
 }
 
 /// Whether two derivation paths derive the same key: compared parsed, never

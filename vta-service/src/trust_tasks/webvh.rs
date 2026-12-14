@@ -716,25 +716,43 @@ pub(super) async fn handle_dids_rotate_keys(
         pre_rotation_count: req.body.pre_rotation_count,
         label: req.body.label,
     };
-    let deps = operations::did_webvh::WebvhDeps::from_app_state(state, did_resolver);
-    match operations::did_webvh::rotate_did_webvh_keys(
-        &deps,
-        auth,
-        &log_did,
-        options,
-        vta_did.as_deref(),
-        // Every holder of the VTA's own secrets, read when the rotation
-        // installs its keys (the live messaging session among them).
-        Some(std::sync::Arc::new(state.clone())
-            as std::sync::Arc<
-                dyn operations::own_identity::OwnSecretHolders,
-            >),
-        TRANSPORT_TRUST_TASK,
-    )
-    .await
-    {
-        Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, AppError::from(e)),
+    let _ = did_resolver;
+    // In a task of its own, so a request dropped mid-way (a client that hangs
+    // up, a transport timeout) cannot stop a rotation of this VTA's own DID
+    // between its publish and the swap that must follow it: the publish
+    // retires the replaced keys, and the swap is what stops their use
+    // (#3284 re-review, M1).
+    let rotation = {
+        let state = state.clone();
+        let auth = auth.clone();
+        tokio::spawn(async move {
+            let Some(resolver) = state.did_resolver.as_ref() else {
+                return Err(AppError::Internal("DID resolver not available".into()));
+            };
+            let deps = operations::did_webvh::WebvhDeps::from_app_state(&state, resolver);
+            operations::did_webvh::rotate_did_webvh_keys(
+                &deps,
+                &auth,
+                &log_did,
+                options,
+                vta_did.as_deref(),
+                // Every holder of the VTA's own secrets, read when the
+                // rotation installs its keys (the live messaging session
+                // among them).
+                Some(std::sync::Arc::new(state.clone())
+                    as std::sync::Arc<
+                        dyn operations::own_identity::OwnSecretHolders,
+                    >),
+                TRANSPORT_TRUST_TASK,
+            )
+            .await
+            .map_err(AppError::from)
+        })
+    };
+    match rotation.await {
+        Ok(Ok(body)) => success_response(&doc, body),
+        Ok(Err(e)) => app_error_to_reject(&doc, e),
+        Err(e) => app_error_to_reject(&doc, AppError::Internal(format!("rotation task: {e}"))),
     }
 }
 

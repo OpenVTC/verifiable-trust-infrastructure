@@ -84,6 +84,91 @@ The teardown is not optional: the mediator permits **one socket per DID**, so
 reconnecting while the old socket is still auto-reconnecting would have the two
 duel over the slot (each evicting the other as `duplicate-channel`).
 
+A rotation of the VTA's own keys ends the session the same way (key-roles step
+10d): the session was authenticated to the mediator by a key now retired, and a
+retired key is used for nothing, a session it opened included. The rotation
+takes the replaced keys out of every holder and then, under the same lock a
+connect holds from copying the secrets to installing its session
+(`own_identity::OWN_SECRETS_LOCK`), unpublishes the session's wiring and signals
+its inbound loop (`DIDCommBridge::end_session`). The supervisor tears it down as
+above — the old socket is stopped before any new one opens — and reconnects with
+the keys held then: the successors for the legacy `webvh/dids/rotate-keys` of
+the VTA's own `did:webvh`, which installs them under the same ids. A `did:webs`
+rotation loads no successor until the restart, so the connect refuses to start
+without the key (`own_identity::session_secrets`) and keeps retrying at the
+capped backoff until the restart, with a `security_alert` on every attempt.
+Frames sent to the new key meanwhile wait at the mediator — unless
+`drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
+that loads the key deletes them first.
+
+A rotation of the VTA's own hosted `did:webvh` is remote first (R2.1). The
+hosting service verifies every request's proof against the document it serves,
+so the entry is published signed by the key that document still lists — over
+whichever transport the host advertises, the live session included — and only
+once the host has it are the successors promoted, swapped into every holder and
+the session ended. That publish is the replaced key's last use: it is retired
+by the entry naming its successor. Until then the successors are inert staging
+records. If the publish is not confirmed, the VTA keeps the keys it holds and
+completes the rotation at once, in the rotation's own task
+(`complete_own_rotation`: it asks the host which version it serves, publishes
+the entry again with the held keys if the host lacks it, then swaps). When the
+host already serves the rotation — a lost reply, the `published` marker failing
+to write, or a crash between the confirmation and the swap — it refuses the
+held key, its `did/info` included, so the completion reads the DID's published
+document as a resolver does and swaps without publishing again. While the
+completion keeps failing, a background task retries it with backoff (from 5
+seconds to 5 minutes, back to 5 seconds after an answer that the keys held are
+still served) and raises a `security_alert` on each attempt once it has been
+pending a minute. Any update of the DID also completes it, for example
+`pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
+as does a restart, which holds the rotation at boot and loads the held keys. A
+boot that cannot read its staged rotations treats one as pending.
+
+While a rotation is pending, the supervisor opens a session with the keys held
+only if the host answered `did/info` with the version before the rotation:
+the host verifies that request against the document it serves, so its answer
+shows the keys held are current. If the host refused them or the outcome is
+unknown, no session is opened, since a mediator still caching the old document
+would accept the retired keys. The supervisor re-checks every 15 seconds, and
+that wait does not count toward the reconnect horizon. When the host refused
+the held keys, which shows they are retired, the live session is ended as well.
+If the host did not answer, the live session is kept.
+
+Once the host has refused the held keys, they sign nothing until the rotation
+completes: no reply, request, push, credential, checkpoint or session. So the
+VTA answers no request it must sign. The same holds after a restart, until the
+host answers the held keys. Each completion attempt first resolves the
+published document, and completes as soon as that document lists the rotation.
+If the published document never lists it (the host refused the keys
+in error), the held keys are put to the host once an hour by one `did/info`.
+An answer clears the refusal, and the rotation is republished. A restart puts
+them to the host at once, so a restart is the way out of a refusal that should
+not stand. The refused alert says so.
+
+A rotation attempted while one is pending is refused, naming
+the pending one. A reconnect after the swap is refused until the mediator
+resolves the new document, past its DID-resolution cache; the backoff covers
+it.
+
+Whatever ends a session — a rotation, a dropped socket, an inbox watch — its
+teardown cancels its end signal, so every copy of its transport refuses to
+send, stops its ATM's authentication task (any authentication in flight is
+cancelled, so none caches a token afterwards, and nothing still holding the ATM
+authenticates again), and takes the VTA's own keys out of the ATM's copy
+(`DIDCommBridge::tear_down_session`). Before that, it aborts the session's
+outbox loops (drain, outbox poll, confirmation sweep, reaper and the Trust Task
+push drain). The delivery crate's loops never end on their own, and an ended
+session's loops kept draining the shared outbox over the dead transport: each
+failed send counted as an attempt and pushed the entry's next try back. The
+entries stay queued for the next session's loops. The REST push drain uses no
+mediator session, so it runs once for the process and keeps delivering REST
+pushes while the VTA is off its mediator.
+
+Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
+sent over DIDComm or TSP is answered on the session the rotation ends, so its
+reply is lost and the caller sees a timeout although the rotation committed.
+Both tasks are keyed, so sending it again is safe.
+
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed
 attempt, so a flapping mediator escalates the backoff instead of being retried at

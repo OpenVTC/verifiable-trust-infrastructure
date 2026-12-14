@@ -25,6 +25,14 @@ const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
 
+/// `instant` in whole Unix seconds, the unit of a mark's `markedAt`.
+fn unix_secs(instant: std::time::SystemTime) -> i64 {
+    instant
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs() as i64
+}
+
 fn did_key(sk: &SigningKey) -> (String, String) {
     let mut mc = vec![0xed, 0x01];
     mc.extend_from_slice(sk.verifying_key().as_bytes());
@@ -1243,16 +1251,20 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
                 // Written before the rotation staged its successor.
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(unix_secs(staged.created_at) - 60),
                 also: vec![],
             },
         )
         .await
         .unwrap();
     assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         key_out_of_force(&h.state.keys_ks, &vm_id).await.is_none(),
         "the boot recovery released the mark"
@@ -1283,7 +1295,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     let later = MarkOwner {
         preview_id: "a-later-compromise".into(),
         did: did.clone(),
-        marked_at: Some(successor.created_at.timestamp() + 60),
+        marked_at: Some(unix_secs(successor.created_at) + 60),
     };
     let staged = stage_again();
     h.state
@@ -1298,15 +1310,19 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             &RetirementMark {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(unix_secs(staged.created_at) - 60),
                 also: vec![later.clone()],
             },
         )
         .await
         .unwrap();
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     let kept: RetirementMark = h
         .state
         .keys_ks
@@ -1348,9 +1364,13 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         .insert(mark_key.clone(), &whole)
         .await
         .unwrap();
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         h.state
             .keys_ks
@@ -1386,16 +1406,19 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             &RetirementMark {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(unix_secs(staged.created_at) - 60),
                 also: vec![later.clone()],
             },
         )
         .await
         .unwrap();
-    let report =
-        crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-            .await
-            .unwrap();
+    let report = crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(report.promoted.contains(&vm_id), "{report:?}");
     let installed: KeyRecord = h
         .state

@@ -76,6 +76,12 @@ struct BridgeInner {
     profile: Arc<ATMProfile>,
     /// The VTA's own DID — the `from` on every packed outbound message.
     vta_did: String,
+    /// The session's end signal ([`DIDCommBridge::begin_session`]), carried
+    /// with the wiring so a TSP transport taken from one snapshot is gated by
+    /// that session's own signal, never another's
+    /// ([`TspTransport`](crate::messaging::tsp_transport::TspTransport)).
+    /// `None` for wiring published with no session begun (a test harness).
+    end: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Outbound DIDComm adapter over the reliable-messaging delivery layer.
@@ -130,6 +136,10 @@ pub struct DIDCommBridge {
     /// DIDComm is wired, without a mediator.
     #[cfg(test)]
     pretend_sender: RwLock<Option<String>>,
+    /// The live mediator session's end signal ([`Self::begin_session`],
+    /// [`Self::end_session`]): the supervisor's inbound loop ends when it is
+    /// cancelled, tears the session down and reconnects.
+    session_end: RwLock<Option<tokio_util::sync::CancellationToken>>,
 }
 
 impl DIDCommBridge {
@@ -142,7 +152,124 @@ impl DIDCommBridge {
             listener_id: listener_id.into(),
             #[cfg(test)]
             pretend_sender: RwLock::new(None),
+            session_end: RwLock::new(None),
         }
+    }
+
+    /// Start the end signal of the session just published
+    /// ([`Self::set_messaging`]) and hand it to the supervisor, whose inbound
+    /// loop runs until it is cancelled. `server::MessagingConnect` calls this
+    /// under `own_identity::OWN_SECRETS_LOCK`, with the session's install, so
+    /// [`Self::end_session`] — which a rotation of this VTA's own keys calls
+    /// under the same lock — always ends the session it means. The signal is
+    /// also put on the published wiring, so every TSP transport taken from it
+    /// refuses to send once the session is ended (#3284 review, S2).
+    pub(crate) fn begin_session(&self) -> tokio_util::sync::CancellationToken {
+        let end = tokio_util::sync::CancellationToken::new();
+        {
+            let mut guard = self.write_inner();
+            if let Some(inner) = guard.as_ref() {
+                *guard = Some(Arc::new(BridgeInner {
+                    service: inner.service.clone(),
+                    atm: inner.atm.clone(),
+                    profile: inner.profile.clone(),
+                    vta_did: inner.vta_did.clone(),
+                    end: Some(end.clone()),
+                }));
+            }
+        }
+        *self.session_end.write().unwrap_or_else(|p| p.into_inner()) = Some(end.clone());
+        end
+    }
+
+    /// End the live mediator session now (key-roles step 10d): unpublish its
+    /// wiring, so no send packs onto its socket from here, and signal its
+    /// inbound loop, so the supervisor stops the socket — the mediator's one
+    /// socket for this DID — before it connects again with the secrets held
+    /// then. For a rotation of this VTA's own keys: the session was
+    /// authenticated to its mediator by a key now retired, and a retired key is
+    /// used for nothing, a session it opened included (VTI-KEY-125). `false`
+    /// when no session is live (the next connect copies the secrets as they
+    /// are now).
+    ///
+    /// Copies of the session held outside the bridge — the TSP transport an
+    /// in-flight request or inbound handler took, the service and ATM a push
+    /// or a wake took — are reached two ways (#3284 review, S2):
+    ///
+    /// - **The end signal.** Every TSP send goes through
+    ///   [`TspTransport`](crate::messaging::tsp_transport::TspTransport),
+    ///   which refuses once its session's signal is cancelled, and the
+    ///   inbound loop's DIDComm reply checks it; an outbound seam drops an
+    ///   ended transport from selection.
+    /// - **The mediator authorization.** Every send through the session's
+    ///   ATM that is not a websocket frame — a TSP post, or a DIDComm send
+    ///   once the websocket is stopped, which falls back to the mediator's
+    ///   REST API and never re-opens a socket — carries the access token the
+    ///   SDK cached for the session's profile, obtained by a challenge the
+    ///   retired key signed. That token is invalidated here, so whatever still
+    ///   holds the ATM must authenticate again with the keys held now: never
+    ///   the retired key's authorization.
+    ///
+    /// Wiring published with no session begun (a test harness that never
+    /// called [`Self::begin_session`]) is left in place, its token
+    /// invalidated all the same (#3284 review, L3).
+    pub async fn end_session(&self) -> bool {
+        let end = self
+            .session_end
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let wiring = self.snapshot();
+        let ended = match end {
+            Some(end) => {
+                end.cancel();
+                self.clear_messaging();
+                true
+            }
+            None => false,
+        };
+        if let Some(wiring) = wiring {
+            if let Some(end) = &wiring.end {
+                end.cancel();
+            }
+            if ended {
+                // The session is over, and its ATM is never used again: the
+                // next connect builds its own. Its authentication task is
+                // stopped, and waited for — authentications in flight are
+                // cancelled with it, so none started before the swap caches a
+                // token afterwards, and whatever still holds this ATM can no
+                // longer authenticate at all (#3284 re-review, L7).
+                wiring.atm.get_tdk().authentication().terminate().await;
+                return ended;
+            }
+            // A harness's wiring, kept (#3284 review, L3): its cached token is
+            // invalidated, and the invalidation waited for — the
+            // authentication task handles commands in order, so its answer to
+            // the query after it says the invalidation is done. An
+            // authentication already in flight can still cache its result
+            // afterwards; only a harness, which holds no session to end, keeps
+            // its ATM that way (L7).
+            match wiring.profile.dids() {
+                Ok((profile_did, mediator_did)) => {
+                    let authentication = wiring.atm.get_tdk().authentication();
+                    authentication
+                        .invalidate(profile_did.to_string(), mediator_did.to_string())
+                        .await;
+                    let _ = authentication
+                        .authenticated(profile_did.to_string(), mediator_did.to_string())
+                        .await;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        security_alert = true,
+                        error = %e,
+                        "the ended session's profile names no mediator; its cached authorization \
+                         could not be invalidated"
+                    );
+                }
+            }
+        }
+        ended
     }
 
     /// Create a placeholder bridge for test/CLI contexts that never send.
@@ -245,10 +372,16 @@ impl DIDCommBridge {
             tracing::warn!("no signing key installed; an outbound request cannot be signed");
             return false;
         };
-        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
-        let Some(secret) = resolver.get_secret(&vm_id).await else {
-            tracing::error!(%vm_id, "no resident secret for the signing key");
-            return false;
+        let secret = match crate::operations::own_identity::own_secret(&*resolver, &vm_id).await {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                tracing::error!(%vm_id, "no resident secret for the signing key");
+                return false;
+            }
+            Err(refused) => {
+                tracing::error!(%vm_id, "{refused}");
+                return false;
+            }
         };
         crate::trust_tasks::sign_as_authentication(
             &secret,
@@ -276,6 +409,7 @@ impl DIDCommBridge {
                     atm,
                     profile,
                     vta_did,
+                    end: None,
                 }))
                 .is_some()
         };
@@ -292,9 +426,56 @@ impl DIDCommBridge {
     /// it published would have callers queue sends onto a dead socket that can
     /// only fail. Failing fast is the honest signal.
     pub fn clear_messaging(&self) {
-        if self.write_inner().take().is_some() {
+        // The session's end signal goes with it, cancelled — never just
+        // dropped — so every copy of its transport an in-flight request or
+        // handler still holds refuses to send, whatever ended the session
+        // (#3284 re-review, S2b). A later [`end_session`](Self::end_session)
+        // has no session to end.
+        if let Some(end) = self
+            .session_end
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            end.cancel();
+        }
+        if let Some(wiring) = self.write_inner().take() {
+            if let Some(end) = &wiring.end {
+                end.cancel();
+            }
             debug!("DIDComm bridge wiring cleared (mediator session ended)");
         }
+    }
+
+    /// Tear down a session that is over, whatever ended it (#3284 re-review,
+    /// S2b, L7): unpublish its wiring with its end signal cancelled
+    /// ([`Self::clear_messaging`]), stop its ATM's authentication task —
+    /// cancelling any authentication in flight, so no token is cached after
+    /// this and nothing still holding the ATM can authenticate again — and
+    /// take this VTA's own keys (`own_key_ids`) out of the ATM's own copy of
+    /// them. A rotation of those keys that runs after the wiring is cleared
+    /// no longer reaches this ATM through the holders; this way it holds no
+    /// key to reach. Called by the supervisor before it stops the socket.
+    pub async fn tear_down_session(&self, atm: &ATM, own_key_ids: &[&str]) {
+        self.clear_messaging();
+        atm.get_tdk().authentication().terminate().await;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let resolver = atm.get_tdk().secrets_resolver();
+        for id in own_key_ids {
+            resolver.remove_secret(id).await;
+        }
+    }
+
+    /// The resolver the bridge signs outbound documents from: the VTA's
+    /// shared one, as the daemon installs it.
+    pub(crate) fn signer_resolver(
+        &self,
+    ) -> Option<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        self.signer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(resolver, _)| (**resolver).clone())
     }
 
     /// The live [`MessagingService`] handle, or `None` before
@@ -327,6 +508,21 @@ impl DIDCommBridge {
     /// combination that works.
     pub fn profile(&self) -> Option<Arc<ATMProfile>> {
         self.snapshot().map(|i| i.profile.clone())
+    }
+
+    /// The ATM, profile and end signal of **one** session, taken together —
+    /// what a [`TspTransport`](crate::messaging::tsp_transport::TspTransport)
+    /// is built from, so it is gated by its own session's signal.
+    #[cfg(feature = "tsp")]
+    pub(crate) fn tsp_wiring(
+        &self,
+    ) -> Option<(
+        ATM,
+        Arc<ATMProfile>,
+        Option<tokio_util::sync::CancellationToken>,
+    )> {
+        self.snapshot()
+            .map(|i| (i.atm.clone(), i.profile.clone(), i.end.clone()))
     }
 
     /// The ATM and its mediator-registered profile of **one** session, taken
@@ -598,6 +794,90 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    /// Key-roles step 10d: ending the session cancels the end signal of the
+    /// session begun last, once; with no session live — none begun, or the
+    /// supervisor cleared it — there is nothing to end. A cleared session's
+    /// signal is cancelled by the clearing itself, whatever ended it, so a
+    /// copy of its transport still held refuses to send (#3284 re-review,
+    /// S2b).
+    #[tokio::test]
+    async fn ending_a_session_cancels_its_signal_once() {
+        let bridge = DIDCommBridge::placeholder();
+        assert!(!bridge.end_session().await, "no session begun");
+        let first = bridge.begin_session();
+        assert!(bridge.end_session().await);
+        assert!(first.is_cancelled());
+        assert!(!bridge.end_session().await, "ended once");
+        let second = bridge.begin_session();
+        assert!(!second.is_cancelled(), "a new session's signal is its own");
+        bridge.clear_messaging();
+        assert!(second.is_cancelled(), "cleared: its signal is cancelled");
+        assert!(!bridge.end_session().await, "cleared: nothing to end");
+    }
+
+    /// #3284 re-review, S2b and L7: the supervisor's teardown of a session
+    /// that ended on its own — before any rotation could reach it — cancels
+    /// its end signal, stops its ATM's authentication task (so nothing
+    /// holding the ATM authenticates again, and no authentication in flight
+    /// caches a token afterwards) and takes this VTA's own keys out of the
+    /// ATM's copy: a rotation after it has no key there to miss.
+    #[tokio::test]
+    async fn a_torn_down_session_keeps_no_key_and_cannot_authenticate() {
+        use affinidi_tdk::common::TDKSharedState;
+        use affinidi_tdk::common::config::TDKConfig;
+        use affinidi_tdk::messaging::config::ATMConfig;
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let tdk = TDKSharedState::new(
+            TDKConfig::builder()
+                .with_load_environment(false)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let atm = ATM::new(ATMConfig::builder().build().unwrap(), Arc::new(tdk))
+            .await
+            .unwrap();
+        let (did, _) = crate::test_support::did_for_seed(43);
+        let id = format!("{did}#key-0");
+        atm.get_tdk()
+            .secrets_resolver()
+            .insert(
+                affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(Some(&id), None),
+            )
+            .await;
+        let bridge = DIDCommBridge::placeholder();
+        let end = bridge.begin_session();
+        bridge.tear_down_session(&atm, &[id.as_str()]).await;
+        assert!(end.is_cancelled(), "the end signal is cancelled");
+        assert!(
+            atm.get_tdk()
+                .secrets_resolver()
+                .get_secret(&id)
+                .await
+                .is_none(),
+            "the ATM's copy of the own key is gone"
+        );
+        let (mediator, _) = crate::test_support::did_for_seed(44);
+        let refused = atm
+            .get_tdk()
+            .authentication()
+            .authenticate(
+                did.clone(),
+                mediator,
+                0,
+                Some(std::time::Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("no authentication after the teardown");
+        assert!(
+            refused.to_string().to_lowercase().contains("task")
+                || refused.to_string().to_lowercase().contains("unavailable"),
+            "the authentication task is stopped, not merely failing: {refused}"
+        );
+        assert!(!bridge.end_session().await, "nothing left to end");
+    }
 
     /// The status the operator actually receives — drive the real
     /// `IntoResponse` rather than re-asserting the variant, so a future

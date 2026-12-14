@@ -1277,9 +1277,9 @@ in `retry_safety`.
   key-agreement key, which the VTA no longer decrypts with, and verifies
   against the replaced signing key, which no longer signs — availability given
   up across the publish, the remote-first trade-off made in the key's favour.
-  **Follow-up:** the swap changes the secrets the live session holds but not
-  its mediator connection, which stays authenticated by the replaced key until
-  it next reconnects; forcing a reconnect at the swap is not done yet.
+  The swap also ends the live mediator session, which a replaced key
+  authenticated, so it reconnects with the successors (*Step 10d, as
+  built*).
   The first-enable DIDComm handshake's short-lived session, which no holder
   list reaches, holds the lock from its copy of the secrets until it ends,
   with each of its two caller-timed network stages capped at 20 s in code
@@ -1404,7 +1404,7 @@ every schedule its key is on in the activating batch so a staged successor of
 a revoked key never activates (VTI-KEY-182, §6.4 `aborted`) (built: *Step
 10c, as built*); **10d** forcing
 the live mediator session to reconnect after an own-identity key swap (the
-follow-up of #3268 below), if it fits safely.
+follow-up of #3268 below) (built: *Step 10d, as built*).
 
 **Step 10a, as built (`keys/retire` at level 2).** `vta/dids/keys/retire/1.1`
 and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
@@ -1891,8 +1891,10 @@ records `autoRetire` (absent in the request reads as true) and its
   `reason=ownIdentity`, as `keys/rotate` and `keys/retire` refuse it. The
   VTA signs as itself with keys loaded at boot and does not follow a change
   to them. The refusal tells the operator to take the VTA out of service and
-  provision a successor. Step 10d (forcing the live session to follow an
-  own-identity key swap) is what would lift this.
+  provision a successor. Step 10d forces the live session to reconnect
+  after an own-identity key swap, but lifting this refusal also needs the
+  new method ids carried into `signing_vm_id` and the bridge's signer, which
+  only a restart does today.
 - **Step-up words** (*Consent/purpose*; #3279 review, S1, L8). They state
   the compromise time — the revoked method's `revoked` in the plan's
   document, or for an `update` key the request's `compromisedSince`, which
@@ -1995,6 +1997,394 @@ records `autoRetire` (absent in the request reads as true) and its
   caller-written members are bounded and stripped of control characters
   (#3279 review, N4, L9). Every applied revocation and every refusal is
   alerted `security_alert`, once (N3).
+
+**Step 10d, as built (the live session follows an own-identity key swap).**
+The rotations of this VTA's own keys — `did:webs`'s
+(`rotate_did_webs_role_keys`) and the legacy `webvh/dids/rotate-keys` of its
+own `did:webvh` — take the replaced keys out of every holder through
+`own_identity::replace_own_secrets`. That left the mediator connection
+authenticated by a replaced key until it next reconnected, and a retired key
+is used for nothing, a session it opened included (VTI-KEY-125).
+
+- **The session is ended at the swap.** `replace_own_secrets`, still under
+  `OWN_SECRETS_LOCK` and after both passes over the holders, calls
+  `OwnSecretHolders::end_sessions`. For the running VTA that is
+  `DIDCommBridge::end_session`: it unpublishes the session's wiring, so no
+  send packs onto its socket from here, and cancels the session's end signal.
+- **The session ended is the one installed.** `connect_once` starts the
+  signal (`DIDCommBridge::begin_session`) with the session's install, under
+  the same lock, so a connect racing the rotation is either installed first
+  and ended, or copies the secrets after the swap. The rotation tests that
+  race a connect assert the session installed meanwhile is ended.
+- **One socket per DID, no duel.** The supervisor's inbound loop
+  (`run_inbound_loop_until`) returns on the signal, and the supervisor tears
+  the session down as for any ended session — unpublish, then
+  `graceful_shutdown` — before it connects again. No second socket is
+  opened beside the old one, and there is still one reconnect loop.
+- **A reconnect authenticates with the new keys only.** `connect_once`
+  copies the own keys held at that moment (`own_identity::session_secrets`).
+  After the `did:webvh` rotation those are the successors under the same ids.
+  After a `did:webs` rotation, which loads no successor until the restart, an
+  own key named is missing, and the connect refuses rather than
+  authenticate with nothing or come up unable to decrypt. The supervisor
+  retries at the capped backoff until the restart, with a `security_alert`
+  on every attempt (#3284 review, L5); frames for the new key wait at the
+  mediator, unless `drain_inbox_on_start` deletes them at that restart. Its
+  rotation alert says whether a session was ended: a rotation of the
+  attestation key alone ends none (N1).
+- **No copy of the ended session is used again** (#3284 review, S2). The
+  bridge is not the only holder: an in-flight request's TSP sender, up to 32
+  inbound handlers, and a push or a wake hold the session's transport, its
+  ATM or its service. Two chokepoints reach them all:
+  - the session's end signal travels with its wiring
+    (`DIDCommBridge::tsp_wiring`), so every `TspTransport` taken from it
+    refuses every send once it is cancelled (`a_transport_taken_before_its_session_ended_sends_nothing`),
+    an outbound seam drops it from selection
+    (`an_ended_sessions_tsp_sender_is_not_initiable`), and the inbound loop's
+    handlers check it before a DIDComm reply or a relationship accept;
+  - `end_session` invalidates the mediator access token the SDK cached for
+    the session's profile (`AuthenticationCache::invalidate`). Every send
+    through the session's ATM that is not a websocket frame — a TSP post
+    (`send_raw`), or a DIDComm send once the websocket is stopped, which falls
+    back to the mediator's REST API — carries that token, which a challenge
+    signed by the retired key obtained. Invalidated, any holder must
+    authenticate again with the keys held now. The SDK's send path never
+    re-opens a websocket (`send_message_inner` posts over REST when the
+    profile's socket channel is gone), so no late handler puts a second socket
+    beside the new session.
+- **The publish of the VTA's own rotated `did:webvh` comes first** (#3284
+  re-review, M1, R2.1). The hosting service checks every request's proof
+  against the issuer's document as it serves it (`did-hosting-common`'s
+  `TransportBoundVerifier`, with one forced re-resolution that fetches the same
+  served log). Its log-entry proof, made with the webvh update keys,
+  authorises the entry, not the Trust Task. #3268's swap at the local commit
+  therefore signed the publish with the successor, which the served document
+  does not list, so it was refused over every transport. #3284 then added the
+  session end, which made that a permanent lockout: the recovery and a restart
+  were signed the same way, and the mediator refused the successor too. The
+  HTTPS pre-check of the previous round is removed: the path was never the
+  problem. Now:
+  - for the VTA's own hosted DID, the commit stages only. The entry is
+    published signed by the key the served document lists, over whatever
+    transport the seam picks, the live session included;
+  - only once the host has it are the records promoted (the replaced ones
+    retired to history), the successors swapped into every holder and the
+    session ended (`rotate_did_webvh_keys`'s deferred `finish`, in a task of
+    its own). The trust-task handler runs the whole rotation in a task of its
+    own too, so a dropped request cannot stop it between the publish and the
+    swap;
+  - that publish is the replaced key's last use. It is retired by the entry
+    naming its successor, and retired at the swap in every holder
+    (VTI-KEY-125). Before the confirmation nothing uses the successor (an
+    inert staging record), and the replaced key works as before;
+  - an unconfirmed publish keeps the replaced keys and staging records, marks
+    the rotation pending (`own_rotation_pending`, per DID), and names a
+    recovery that works: any update of the DID, or a restart.
+    `complete_own_rotation`, run by every update's reconcile before anything
+    else and by the supervisor before each connect while pending, works like
+    this:
+    - unless the `published` marker names the head, it asks the host
+      (`did/info`, signed with the held key) and publishes again if the host
+      lacks the head;
+    - when the host already serves the rotation (a lost reply, or a crash
+      between its confirmation and the swap), it refuses the held key, its
+      `did/info` included. The completion then reads the published document
+      as a resolver does (the local seed evicted) and confirms if it lists
+      every staged key. It never signs with the successor to find out;
+    - then it promotes and swaps;
+  - at boot, `recover_staged_rotations` holds the VTA's own unconfirmed
+    rotation (`held`) instead of promoting it, so the held keys load, and the
+    supervisor completes it before its first connect. Promotion-only from the
+    completion leaves an in-progress rotation's staging records alone: it runs
+    inside the rotation's own update;
+  - `did:webs` was reviewed for the same ordering and already publishes first
+    (`rotate_did_webs_role_keys`: "Publish, then commit"). Its replaced keys
+    leave the holders only after the publish.
+- **A publish that landed unconfirmed is completed without waiting** (#3284
+  third review, M2). A lost reply, or the `published` marker failing to write,
+  leaves the host serving the rotation while the VTA holds the keys it
+  retired. Before this change only a reconnect, an update or a restart ran the
+  completion, and a healthy session can last days. Now:
+  - the rotation's own task runs `complete_own_rotation` as soon as its update
+    returns (the DID lock is free then). In the deterministic case (the marker
+    failed to write) it succeeds at once;
+  - while a rotation is pending, a daemon task (`retry_pending_own_rotation`,
+    spawned by `server::run`) retries it from 5 s, doubling to 5 min. Once it
+    has been pending 60 s, a failed attempt is a `security_alert`: the first,
+    then one on a change into `Refused` (naming the way out of a refusal),
+    and otherwise at most hourly, on a clock of its own (`alert_every`;
+    fifth review, S7; sixth review, nit: a host flapping between no answer
+    and `Served` no longer alerts on every change).
+    It is the only alert of a pending rotation: the rotation's own failure and
+    the supervisor's attempts warn (fourth review, L14);
+  - **S3.** A failed completion reports what is known of the keys held
+    (`OwnCompletionFailed::held`, a `HeldKeys`). They are `Served` only when
+    the host answered `did/info` (which it verifies against what it serves)
+    with a version short of the head, re-asked after a failed republish. The
+    supervisor connects with the keys held only then. A refusal, a failed
+    resolution or any unknown outcome holds the connect and backs off,
+    because a mediator still caching the old document would accept the retired
+    keys;
+  - **S5** (fourth review). A host that *refused* the held key's proof
+    (`webvh_host::refused_the_proof`: a signed `proofInvalid` or
+    `proofRequired` refusal; `permissionDenied` is standing, not the key, and
+    a bare `unauthorized` is the host's answer to bearer or session auth only,
+    so neither is one) shows the key is retired, so the failure is `Refused`,
+    and `complete_own_rotation_checked` also ends every live session the keys
+    authenticated, under `OWN_SECRETS_LOCK`, raising one alert when it ended
+    one. Under that lock it first re-checks that the rotation is still
+    pending: a completion that finished while it waited has installed the
+    successors, and the session up now is theirs (fifth review, L17). The
+    check and the recording of the refusal take the pending set's lock, the
+    one its clearing holds, so a refusal answered before a concurrent
+    completion is never recorded after it. A host that did not answer leaves `Unknown`, and the live session is
+    kept: the keys may well be current. The stub host now signs its
+    `proofInvalid` refusal, as the real host signs refusals, since the client
+    does not believe an unsigned one (SEC-4254 VTI-B086);
+  - **L18** (fifth review; sixth review, S8). A refused key signs nothing, at
+    any door, until the rotation completes (the retired-key rule). The refusal
+    is recorded per DID (`own_identity::own_keys_refused`), with the material
+    refused: the public keys of the records active at the methods the pending
+    rotation replaces. It is cleared with the pending rotation when the
+    completion installs the successors, or when the host answers the keys held
+    (below). Two doors hold it:
+    - **The resolver's:** `own_identity::own_secret`, the one production read
+      of a secret from a resolver. `tests/it/own_secret_census.rs` pins every
+      direct read to it; the only other reads are `connect_once`'s presence
+      checks, which sign nothing. Through it, these refuse:
+      - reply proofs: `sign_response` answers a success with the `cannot_sign`
+        error naming the retired key, unsigned;
+      - originated requests: `sign_outbound_request` on the bridge and the
+        spine, including push composition and new push attempts. Their
+        chokepoint, `trust_tasks::sign_as_authentication`, refuses too;
+      - consent and step-up requests: `load_operational_secret` refuses with a
+        503;
+      - the first-enable handshake, which also refuses while the rotation is
+        pending (S8);
+      - audit checkpoints, skipped for the interval (S8);
+      - a session's keys (`session_secrets`).
+    - **The store's:** `key_custody::require_key_in_force`, which both
+      internal-authority loaders pass (`get_key_secret_internal`,
+      `get_key_signer_internal`). It refuses a record whose public key is
+      material refused (S8), covering:
+      - the `credentials/issue` signer;
+      - the VtaAuthorization VC signer;
+      - the sealed-transfer producer key.
+
+      The check is by material, not by id: until the completion promotes the
+      successor to the method id, the record there is the held key, and the
+      successor must load for the completion to install it. The census pins
+      that both loaders pass the check, and that the check consults the
+      material.
+    - **Drains:** the REST push drain skips its passes, and so does the TSP
+      drain of a session. What is queued stays queued, its attempts uncounted.
+  - **L20: refused at boot until the host answers** (sixth review). The
+    record lives in memory, so a restart lost it, and for the seconds before
+    the first completion attempt the held key signed again. Now:
+    - A boot that holds a rotation of the VTA's own DID presumes its keys
+      refused (`presume_own_keys_refused`), with the held records' material.
+    - A boot whose recovery failed does the same with no material known. Only
+      the resolver's door then applies.
+  - **L19: a refusal can end without a restart** (sixth review). A refused
+    completion first resolves the published document, which needs no
+    signature. It completes if that document lists every staged key.
+    Otherwise, when a re-ask is due, it puts the held keys to the host once:
+    one `did/info` signed with them, inside `own_identity::asking_the_host`,
+    the one signature a refusal allows. A re-ask is due:
+    - never yet asked, for a refusal presumed at boot (L20);
+    - otherwise after `OWN_REFUSAL_REASK_AFTER` (1 h).
+
+    The host has no unsigned `did/info` (only `server/info` is anonymous), so
+    this ask is the only way to learn of a false refusal. It is one request
+    the host already refuses, so it gains an attacker nothing.
+    - **An answer** clears the refusal: the host verified the keys against
+      what it serves. The completion then republishes as before.
+    - **A refusal** confirms it.
+    - **No answer** leaves a presumed refusal due at the next attempt, and
+      makes a confirmed one wait the interval.
+
+    The refused alert says this, and that a restart asks at once.
+  - **L21: pushes are re-issued after a key rotation** (sixth review).
+    Pushes queued before a swap carry proofs by the replaced key, which
+    recipients refuse.
+    - `replace_own_secrets` marks the DID's pushes due to be re-issued
+      (`own_push_reissue_due`).
+    - The REST drain then re-issues every push the DID signed whose attempt
+      is not yet handed off, signed by the successors, before it sends
+      anything (`trust_task_push::reissue_unsent`). The TSP drain holds until
+      that is done.
+    - A TSP or REST attempt loads the document from the record, so it sends
+      the new attempt. A sealed DIDComm attempt is settled `Failed`, and the
+      sweep escalates with the new document.
+    - What is not covered: an attempt already handed off is out of reach, as
+      a copy a mediator holds always was. A sealed DIDComm attempt that a new
+      session's main drain sends before the REST drain's next pass (2 s) goes
+      out with the old proof, and its recipient refuses it.
+  - **L13.** On a `Served` answer when none came within twice the cap
+    (10 min), the retry's wait goes back to 5 s: the supervisor connects on
+    that answer, and a republish the host was still processing can retire the
+    keys at any moment. Only then (fifth review, S7; sixth review, nit). These
+    back off to 5 min like any other, rather than republish every 5 s:
+    - an answer that stays `Served` (a host refusing the republished entry
+      while it serves the old document);
+    - a host flapping between no answer and `Served`. At the cap, alternating
+      answers bring a `Served` every two waits, hence the window of twice the
+      cap;
+  - **L15.** A connect held off by a pending rotation is re-checked every
+    15 s, and that wait is not counted toward the reconnect horizon, so a
+    rotation pending longer than it does not stop the supervisor for good;
+  - **L16.** The pending flag is a per-DID set (`own_rotation_pending`,
+    `set_own_rotation_pending`, `any_own_rotation_pending` for the daemon),
+    so VTAs and tests sharing a process do not see each other's;
+  - **L9.** A boot whose `recover_staged_rotations` fails sets the flag and
+    alerts. The completion then decides; it is a staging scan when nothing is
+    staged;
+  - **L10.** The deferred finish takes the DID lock and runs only while its
+    own rotation's staging records remain. A completion that took the lock in
+    between has already promoted and swapped, and a second swap would end the
+    session the successors opened;
+  - **L11.** A rotation attempted while one is held is refused (`Conflict`),
+    naming the pending rotation, instead of advising a realign;
+  - **L12.** The completion considers only the staging records the local head
+    publishes. A leftover from a rotation that never committed (its unstaging
+    is best effort) no longer blocks the resolution path;
+  - **L8, noted, not changed.** While a rotation is pending, this VTA's own
+    local resolver entry is the unpublished head (seeded at the commit, and at
+    boot from the local log), so a local self-resolution sees successor keys
+    the VTA does not use. The completion evicts the entry before resolving, so
+    it is unaffected. Seeding from the published version while pending would
+    need the published log, which the VTA does not keep apart from its own.
+- **A session's outbox loops end with it** (#3284 third review, S4).
+  `build_messaging` spawned the drain, outbox poll, confirmation sweep, reaper
+  and the push drains per session. `affinidi-messaging-delivery` 0.3.5's loops
+  have no exit (`loop { ticker.tick() … }`). Every ended session left them
+  draining the shared outbox over its dead transport, which now fails every
+  send (`TaskUnavailable` after `terminate`). In 0.3.5 a transient failure
+  counts as an attempt: `attempts` is bumped and the next try backs off
+  exponentially (capped). There is no attempt limit; the entry's
+  `deliver_by_ms` is the bound. So stale loops delayed the live session's
+  sends, possibly past their window, and raced it to settle them. The session
+  now keeps their abort handles (`VtaMessaging::background`, a
+  `SessionTasks`). The REST push drain is not the session's: it uses no
+  mediator session, so it runs once per messaging generation (`push::spawn_rest_push_drain`,
+  started by `server::run` and by `vta-test-support`'s transport harness),
+  and REST pushes go out while the VTA is off its mediator (fourth review,
+  S6). Only the TSP push drain, bound to the session's ATM, is in
+  `SessionTasks`. The supervisor stops them before `tear_down_session`, and
+  dropping the session stops them too. Nothing durable is lost: an entry stays
+  queued until a transition settles it. A send in flight when aborted may be
+  sent again by the next session, which the outbox's at-least-once contract
+  allows. Adding the public field is breaking; the PR is already marked `!`.
+- **Every teardown reaches the session's ATM** (#3284 re-review, S2b, L7).
+  `clear_messaging` dropped the end signal without cancelling it, so a session
+  that ended on its own just before a rotation kept a live-looking transport,
+  the retired keys in its ATM's resolver, and its cached token. Now:
+  - every clear cancels the signal (the supervisor reads "ended for rotation"
+    before the teardown);
+  - the supervisor's teardown (`DIDCommBridge::tear_down_session`) stops the
+    ATM's authentication task (`AuthenticationCache::terminate`, which waits
+    for it and cancels authentications in flight, so none caches a token
+    afterwards and nothing holding the ATM authenticates again);
+  - it also takes the own keys out of the ATM's copy;
+  - `end_session` terminates an ended session's authentication the same way.
+    A harness's kept wiring is invalidated, and the invalidation is waited
+    for: an `authenticated()` query after it is answered in order. Only there
+    can an authentication already in flight still cache, as documented;
+  - the transient mediator-switch prover holds `OWN_SECRETS_LOCK` for its
+    whole life, so no rotation coexists with it.
+- **The reply of a rotation sent over DIDComm or TSP is lost** (#3284 review,
+  L1): it is answered on the session the rotation ends. Documented: send an
+  own-identity rotation over REST (`docs/02-vta/mediator-connection.md`).
+- **R1.1, R6.2.** Across the gap, a send fails fast ("not initialized"), and a
+  guaranteed send stays in the outbox for the next session, as for any
+  reconnect. The connection state reads from the transport, so it goes false
+  with the socket. Nothing is latched.
+- **The cost.** The swap of the VTA's own `did:webvh` runs once the host
+  confirms the entry. The session it ends reconnects with the successor,
+  which the mediator refuses for as long as its DID-resolution cache holds
+  the old document (up to its TTL; #3284 review, N2). The reconnect backoff
+  (cap `reconnect_backoff_cap_secs`, default never giving up) covers that.
+  It is availability given up in the key's favour, the same trade-off the
+  swap itself makes. An unconfirmed publish costs nothing more: the VTA keeps
+  the keys the published document lists until it is confirmed.
+- **The holder trait** (#3284 review, L2, L3, N3). `end_sessions` is a
+  required method returning a future, with no default: a holder that forgot
+  it would silently keep a session a retired key authenticated (a breaking
+  change to the public `OwnSecretHolders`). The `Vec` of resolvers holds no
+  session and says so. `end_session` clears the wiring only for a session
+  begun, so a harness that publishes wiring without one (`vta-test-support`'s
+  `MockVta`) keeps it, its token invalidated all the same; `begin_session` is
+  `pub(crate)`.
+- **Not done.** The own-identity refusal of `keys/rotate`, `keys/retire`,
+  `keys/revoke` and `dids/upgrade` stands: following new method ids needs
+  `signing_vm_id` and the bridge's signer to change, which a restart does.
+- **Tests.**
+  - `own_identity::tests::replacing_own_keys_ends_the_session_after_they_are_gone`:
+    under the lock — read from a task-local `replace_own_secrets` sets around
+    the call, exact where a `try_lock` on the process-wide lock was not (L6)
+    — and after both passes.
+  - `the_app_state_ends_the_bridges_session`: the production holder.
+  - `a_session_is_not_built_without_an_own_key`.
+  - `didcomm_bridge::tests::ending_a_session_cancels_its_signal_once`.
+  - The two connect-race tests, which now also assert that the session is
+    ended.
+  - `an_own_hosted_rotation_publishes_with_the_served_key_then_swaps`,
+    against the stub host, which now verifies the request proof of a DID it
+    serves against the document it serves. With the old ordering this test
+    fails with `proofInvalid`.
+  - `an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it`:
+    a refused publish keeps the keys. A failed completion reports the keys
+    held as current (S3: the host answered `did/info` with the old head), and
+    another rotation is refused naming the pending one (L11). A restart holds
+    the rotation, and a `ttl` update completes it and then publishes signed by
+    the successor.
+  - `a_lost_publish_reply_is_completed_by_the_rotation_itself` (M2, L12): with
+    a leftover staging record present, a lost reply is completed by the
+    rotation's own task, with no reconnect, update or restart. It fails with
+    the immediate completion removed.
+  - `a_pending_own_rotation_is_completed_in_the_background` (M2, S3): the host
+    refuses the held key and the DID does not resolve, so the completion
+    reports the keys held as not known current. Once the DID resolves,
+    `retry_pending_own_rotation` completes it.
+  - `messaging::service::tests::a_torn_down_session_stops_its_loops` (S4).
+  - `a_pending_own_rotation_is_completed_in_the_background` also holds S5: the
+    refusal is `Refused` and the live session is ended. It fails with the
+    classification disabled. `webvh_host::tests::only_a_refused_proof_reads_as_the_key_refused`
+    holds the classification itself.
+  - `messaging::push::tests::rest_pushes_drain_while_no_session_is_up` (S6).
+  - `rotate::tests::the_own_rotation_retry_backs_off_while_served_and_alerts_on_refusal`
+    (S7, sixth review nit): the waits and alerts of two scripted runs, one
+    with a refusal and one with a host flapping between no answer and
+    `Served`. It fails with the reset on every `Served` answer, or with an
+    alert on every attempt.
+  - `own_identity::tests::a_refused_own_key_is_handed_out_only_to_ask_the_host`
+    (S8, L19, L20): `own_secret` refuses outside `asking_the_host`, a presumed
+    refusal is due to be asked at once, and a confirmed one only after the
+    interval.
+  - `tests/it/own_secret_census.rs` (S8) pins every direct resolver read to
+    `own_secret`, and pins that both store loaders pass
+    `require_key_in_force`, which consults the material refused.
+  - `an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it`
+    also holds L20. After the restart the held key is refused at both doors.
+    The update's completion asks the host once, the host answers, the refusal
+    is cleared, and the successor loads. It fails with the boot presumption
+    removed, and with the store's check removed.
+  - `trust_task_push::…::pushes_not_yet_handed_off_are_reissued_after_a_key_rotation`
+    (L21).
+  - `rotate::tests::a_refusal_is_recorded_only_while_the_rotation_is_pending`
+    (L17).
+  - `a_pending_own_rotation_is_completed_in_the_background` also holds L18:
+    after the refusal the held key signs no request and no response, and
+    after the completion the successor signs.
+    `messaging::push::tests::rest_pushes_wait_while_the_own_keys_are_refused`
+    holds the REST drain: nothing is sent and the entry stays queued with no
+    attempt counted, then it goes once the refusal is cleared.
+  - The resolution fallback's real path (evict, then resolve over the
+    network) still has no test; the tests answer it through
+    `published_hook`.
+  - `didcomm_bridge::tests::a_torn_down_session_keeps_no_key_and_cannot_authenticate`.
+  - No test runs a live mediator reconnect. The supervisor's teardown and
+    reconnect path is the one every ended session already takes.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

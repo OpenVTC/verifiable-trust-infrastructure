@@ -29,6 +29,9 @@ mod servers;
 pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
+pub(crate) use update::{
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+};
 pub(crate) mod webvh_keys;
 
 pub(crate) use host::{
@@ -56,8 +59,9 @@ pub use servers::{
 pub use update::{
     AgentNameVerb, Commit, DID_NOT_REACHABLE, RotateDidWebvhKeysOptions, StagedRotationRecovery,
     UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op,
-    check_agent_name, list_agent_names, plan_did_webvh_update, recover_staged_rotations,
-    resolve_webvh_did, rotate_did_webvh_keys, state_from_jsonl_pub, update_did_webvh,
+    any_own_rotation_pending, check_agent_name, list_agent_names, own_rotation_pending,
+    plan_did_webvh_update, recover_staged_rotations, resolve_webvh_did, rotate_did_webvh_keys,
+    set_own_rotation_pending, state_from_jsonl_pub, update_did_webvh,
     update_did_webvh_reporting_commit,
 };
 

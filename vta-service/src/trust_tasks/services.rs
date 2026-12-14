@@ -111,7 +111,6 @@ async fn run_first_enable_handshake(
         TransientHandshakeContext, run_transient_handshake,
     };
     use affinidi_tdk::common::config::TDKConfig;
-    use affinidi_tdk::secrets_resolver::SecretsResolver;
 
     let missing = |name: &str| HandshakeError::Failed {
         stage: HandshakeStage::Connect,
@@ -162,12 +161,30 @@ async fn run_first_enable_handshake(
     let _own_secrets = crate::operations::own_identity::OWN_SECRETS_LOCK
         .lock()
         .await;
-    let mut secrets = Vec::with_capacity(2);
-    if let Some(secret) = secrets_resolver.get_secret(signing_vm_id).await {
-        secrets.push(secret);
+    // Not with keys that may be retired (#3284 sixth review, S8): a transient
+    // session authenticated with them is what the supervisor's gate keeps
+    // from opening while a rotation of this VTA's own DID is pending, and a
+    // refused key signs nothing.
+    #[cfg(feature = "webvh")]
+    if crate::operations::did_webvh::own_rotation_pending(&vta_did) {
+        return Err(HandshakeError::Failed {
+            stage: HandshakeStage::Connect,
+            cause: "a rotation of this VTA's own DID is pending; the keys it holds may be \
+                    retired, so no mediator session is opened with them until it completes"
+                .into(),
+        });
     }
-    if let Some(secret) = secrets_resolver.get_secret(ka_vm_id).await {
-        secrets.push(secret);
+    let mut secrets = Vec::with_capacity(2);
+    for vm_id in [signing_vm_id, ka_vm_id] {
+        let held = crate::operations::own_identity::own_secret(&**secrets_resolver, vm_id)
+            .await
+            .map_err(|cause| HandshakeError::Failed {
+                stage: HandshakeStage::Connect,
+                cause,
+            })?;
+        if let Some(secret) = held {
+            secrets.push(secret);
+        }
     }
     if secrets.is_empty() {
         return Err(missing("VTA signing and key-agreement secrets"));

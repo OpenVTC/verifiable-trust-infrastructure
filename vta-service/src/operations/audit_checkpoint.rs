@@ -50,10 +50,19 @@ impl CheckpointDeps {
 
 /// The resident authentication key and its verification method, if this VTA
 /// has one.
+/// None while the key is refused (#3284 sixth review, S8): a checkpoint
+/// signed by a retired key would verify against nothing current, and a
+/// retired key signs nothing; the interval's checkpoint is skipped.
 async fn signer(deps: &CheckpointDeps) -> Option<(SigningKey, String)> {
-    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
     let vm = deps.signing_vm_id.clone()?;
-    let secret = deps.secrets_resolver.as_ref()?.get_secret(&vm).await?;
+    let resolver = deps.secrets_resolver.as_ref()?;
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm).await {
+        Ok(held) => held?,
+        Err(refused) => {
+            warn!(vm = %vm, "audit checkpoint skipped: {refused}");
+            return None;
+        }
+    };
     let bytes: [u8; 32] = secret.get_private_bytes().try_into().ok()?;
     Some((SigningKey::from_bytes(&bytes), vm))
 }

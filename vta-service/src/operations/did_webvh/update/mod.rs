@@ -50,7 +50,13 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
-pub use rotate::{StagedRotationRecovery, recover_staged_rotations, rotate_did_webvh_keys};
+pub(crate) use rotate::{
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+};
+pub use rotate::{
+    StagedRotationRecovery, any_own_rotation_pending, own_rotation_pending,
+    recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
+};
 pub use state::resolve_webvh_did;
 
 /// Cross-module accessor for `state_from_jsonl`. `passkey_vms` uses
@@ -3148,15 +3154,590 @@ mod pre_rotation_e2e_tests {
         }
     }
 
+    /// A serverless DID moved onto the stub hosting service, which serves its
+    /// log as it stands, the published marker at its head — and the live
+    /// secrets this VTA would hold for it as its own: its real `#key-0` and
+    /// `#key-1`, which the returned bridge signs outbound documents with, as
+    /// the daemon's does. The stub host verifies every request proof of a DID
+    /// it serves against the document it serves (#3284 re-review, M1).
+    async fn host_as_own(
+        ts: &TestStore,
+        engine: &crate::keys::engine::KeyEngine,
+        resolver: &mut DIDCacheClient,
+        did: &str,
+    ) -> (
+        vta_test_support::StubWebvhHost,
+        Arc<DIDCommBridge>,
+        affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+        String,
+    ) {
+        use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolver};
+        let host = vta_test_support::StubWebvhHost::start().await;
+        let doc: affinidi_tdk::did_common::Document = serde_json::from_value(
+            vta_test_support::StubWebvhHost::server_did_document(host.base_url()),
+        )
+        .unwrap();
+        resolver
+            .add_did_document(vta_test_support::STUB_WEBVH_SERVER_DID, doc)
+            .await;
+        crate::test_support::seed_webvh_server(
+            &ts.webvh_ks,
+            "stub-host",
+            vta_test_support::STUB_WEBVH_SERVER_DID,
+        )
+        .await;
+        let mut record = crate::webvh_store::get_did(&ts.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        record.server_id = "stub-host".into();
+        // A serverless DID names no slot; a hosted one does.
+        record.mnemonic = "own-vta".into();
+        crate::webvh_store::store_did(&ts.webvh_ks, &record)
+            .await
+            .unwrap();
+        let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        host.serve_log_late(&record.mnemonic, &log);
+        let head = state_from_jsonl(&log)
+            .unwrap()
+            .log_entries()
+            .last()
+            .unwrap()
+            .get_version_id()
+            .to_string();
+        crate::webvh_store::set_published_version(&ts.webvh_ks, did, &head)
+            .await
+            .unwrap();
+        let (shared, _t) = ThreadedSecretsResolver::new(None).await;
+        for f in ["#key-0", "#key-1"] {
+            let id = format!("{did}{f}");
+            let rec: vta_sdk::keys::KeyRecord = ts
+                .keys_ks
+                .get(crate::keys::store_key(&id))
+                .await
+                .unwrap()
+                .unwrap();
+            let base =
+                crate::contexts::get_context(&ts.contexts_ks, rec.context_id.as_deref().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .base_path;
+            let mut secret = crate::keys::custody::derive_secret_in_base(
+                &ts.keys_ks,
+                engine,
+                rec.seed_id,
+                &base,
+                &rec.derivation_path,
+                &rec.key_type,
+            )
+            .await
+            .unwrap();
+            secret.id = id;
+            shared.insert(secret).await;
+        }
+        let bridge = Arc::new(DIDCommBridge::placeholder());
+        bridge.set_document_signer(Arc::new(shared.clone()), format!("{did}#key-0"));
+        (host, bridge, shared, record.mnemonic)
+    }
+
+    /// The public key `holder` holds under `id`, and the one `id`'s active
+    /// record names.
+    async fn held_and_recorded(
+        ts: &TestStore,
+        holder: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+        id: &str,
+    ) -> (String, String) {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let held = holder
+            .get_secret(id)
+            .await
+            .unwrap()
+            .get_public_keymultibase()
+            .unwrap();
+        let recorded = ts
+            .keys_ks
+            .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.status, vta_sdk::keys::KeyStatus::Active);
+        (held, recorded.public_key)
+    }
+
+    /// #3284 re-review, M1 (R2.1, VTI-KEY-125): a rotation of this VTA's own
+    /// hosted DID publishes its entry signed by the key the served document
+    /// still lists — the host verifies the request proof against what it
+    /// serves, and refused the publish signed by the successor — and only
+    /// once the host has it are the records promoted and the successors
+    /// swapped into the live secrets.
+    #[tokio::test]
+    async fn an_own_hosted_rotation_publishes_with_the_served_key_then_swaps() {
+        let ctx_id = "ctx-rotate-self-hosted";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+
+        sleep(VERSION_TIME_GAP).await;
+        let result = rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect("published with the served key, then swapped");
+        assert_eq!(
+            host.served_version(&mnemonic).as_deref(),
+            Some(result.new_version_id.as_str()),
+            "the host serves the rotation"
+        );
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted");
+        assert_eq!(held, recorded, "the successor is the live key");
+    }
+
+    /// #3284 re-review, M1: an own rotation whose publish is refused keeps
+    /// the keys the served document lists — live and active — and its
+    /// successors staged; the recovery command the alert names (any update
+    /// of the DID) completes it: the entry republished signed by the held
+    /// key, then the swap, and the update itself then published signed by
+    /// the successor, which the document the host now serves lists. And a
+    /// restart in between holds it rather than loading the successors.
+    #[tokio::test]
+    async fn an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it() {
+        let ctx_id = "ctx-rotate-self-unconfirmed";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+        let served_before = host.served_version(&mnemonic);
+
+        // The rotation's publish, its own immediate completion's republish
+        // (third review, M2), and the completion asked below.
+        host.fail_next_publishes(3);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the publish was refused");
+        assert_eq!(host.served_version(&mnemonic), served_before);
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_eq!(held, old, "the served key stays live");
+        assert_eq!(recorded, old, "and active: the successor is not promoted");
+        // Third review, S3: the host answered the held key's `did/info` with
+        // the version before the rotation, so the keys held are current and
+        // a session may open with them.
+        let failed =
+            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .expect_err("the republish was refused");
+        assert_eq!(failed.held, super::HeldKeys::Served, "{failed:?}");
+        assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
+        // Third review, L11: another rotation meanwhile is refused naming
+        // the pending one, not sent to realign the records.
+        match rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        {
+            Err(UpdateDidWebvhError::Conflict(m)) => {
+                assert!(m.contains("not yet confirmed published"), "{m}");
+                assert!(!m.contains("realign"), "{m}");
+            }
+            other => panic!("expected the pending rotation named, got {other:?}"),
+        }
+
+        // A restart now: the rotation is held, the replaced keys load.
+        let report = crate::operations::did_webvh::recover_staged_rotations(
+            &ts.keys_ks,
+            &ts.webvh_ks,
+            Some(&did),
+        )
+        .await
+        .unwrap();
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert!(report.held.contains(&id), "{report:?}");
+        assert_eq!(held_and_recorded(&ts, &shared, &id).await.1, old);
+        // #3284 sixth review, L20: refused until the host answers — the held
+        // key signs nothing, from the resolver or the store.
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        assert!(
+            crate::operations::own_identity::own_secret(&shared, &id)
+                .await
+                .is_err(),
+            "the held key is not handed out"
+        );
+        let audit = ts.audit.clone();
+        assert!(
+            crate::operations::key_custody::require_key_in_force(
+                &ts.keys_ks,
+                &audit,
+                "test",
+                &id,
+                "test"
+            )
+            .await
+            .is_err(),
+            "nor loaded from the store"
+        );
+
+        // The recovery command: any update of the DID. Its completion puts
+        // the held key to the host once; the host still serves the document
+        // listing it, so the refusal is cleared and the republish signed.
+        sleep(VERSION_TIME_GAP).await;
+        let updated = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                ttl: Some(600),
+                ..Default::default()
+            },
+            Some(&did),
+            "test",
+        )
+        .await
+        .expect("the rotation completes, then the update publishes");
+        assert_eq!(
+            host.served_version(&mnemonic).as_deref(),
+            Some(updated.new_version_id.as_str())
+        );
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted");
+        assert_eq!(held, recorded, "swapped");
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        assert!(
+            crate::operations::key_custody::require_key_in_force(
+                &ts.keys_ks,
+                &audit,
+                "test",
+                &id,
+                "test"
+            )
+            .await
+            .is_ok(),
+            "the successor loads"
+        );
+    }
+
+    /// Answer what the stub host serves for `did` as its published document
+    /// — the head of the log it serves, as a resolver reads it — while
+    /// `resolvable` holds, and an unresolvable DID otherwise.
+    fn published_from_host(
+        host: Arc<vta_test_support::StubWebvhHost>,
+        mnemonic: String,
+        did: &str,
+        resolvable: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        super::rotate::published_hook::set_with(did, move || {
+            if !resolvable.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let served = host.served_log(&mnemonic)?;
+            let head: serde_json::Value =
+                serde_json::from_str(served.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
+            Some(head["state"].clone())
+        });
+    }
+
+    /// A leftover staging record for `id`, as a rotation that never
+    /// committed can leave behind (its unstaging is best effort).
+    async fn leave_a_staging_record(ts: &TestStore, id: &str) {
+        let mut leftover: vta_sdk::keys::KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap();
+        leftover.key_id = format!("{id}@rotating-{}", uuid::Uuid::new_v4());
+        leftover.public_key = "z6MkleftoverFromAFailedRotation".into();
+        leftover.status = vta_sdk::keys::KeyStatus::Revoked;
+        ts.keys_ks
+            .insert(crate::keys::store_key(&leftover.key_id), &leftover)
+            .await
+            .unwrap();
+    }
+
+    /// #3284 third review, M2 and L12: a publish that landed but whose reply
+    /// was lost leaves the host serving the rotation, which retires the keys
+    /// this VTA holds. The rotation completes it itself, at once — no
+    /// reconnect, update or restart: the host refuses the held key's
+    /// `did/info` (it verifies against the rotation it now serves), so the
+    /// completion reads what the DID publishes as a resolver would, finds the
+    /// staged keys listed, and swaps without republishing. A staging record
+    /// left behind by an earlier rotation that never committed does not hold
+    /// it up.
+    #[tokio::test]
+    async fn a_lost_publish_reply_is_completed_by_the_rotation_itself() {
+        use std::sync::atomic::AtomicBool;
+        let ctx_id = "ctx-rotate-self-lost-reply";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let host = Arc::new(host);
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+        let head_before = host.served_version(&mnemonic);
+        leave_a_staging_record(&ts, &id).await;
+        published_from_host(
+            host.clone(),
+            mnemonic.clone(),
+            &did,
+            Arc::new(AtomicBool::new(true)),
+        );
+
+        host.lose_next_publish_replies(1);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the reply was lost");
+        assert_ne!(host.served_version(&mnemonic), head_before, "it landed");
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted by the rotation's own completion");
+        assert_eq!(held, recorded, "and swapped in");
+        assert!(!super::own_rotation_pending(&did));
+        // Nothing left to complete.
+        assert!(
+            super::rotate::complete_own_rotation(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Holders that count the sessions they are asked to end.
+    struct CountingHolders(
+        Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+        std::sync::atomic::AtomicUsize,
+    );
+
+    impl crate::operations::own_identity::OwnSecretHolders for CountingHolders {
+        fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+            self.0.clone()
+        }
+
+        fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { true })
+        }
+    }
+
+    /// #3284 third review, M2 and S3; fourth review, S5: when the rotation's
+    /// own completion fails too — the host refuses the held key and the DID
+    /// cannot be resolved — the rotation stays pending. The host's refusal
+    /// shows the keys held are retired, so the completion says so and ends
+    /// the live session they authenticated, as well as keeping new ones from
+    /// opening. The background retry completes it once the published
+    /// document can be read, with no reconnect and no update of the DID.
+    #[tokio::test]
+    async fn a_pending_own_rotation_is_completed_in_the_background() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ctx_id = "ctx-rotate-self-background";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let host = Arc::new(host);
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+        let resolvable = Arc::new(AtomicBool::new(false));
+        published_from_host(host.clone(), mnemonic.clone(), &did, resolvable.clone());
+
+        host.lose_next_publish_replies(1);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the reply was lost");
+        assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
+        assert!(super::own_rotation_pending(&did));
+        // The rotation's own immediate completion has already learned the
+        // refusal (and ended no counted session). Forget it, so this attempt
+        // puts the held key to the host as the first one did; an attempt
+        // finding the refusal recorded asks nothing (#3284 sixth review, L19).
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        let counting = CountingHolders(vec![shared.clone()], Default::default());
+        let failed = super::rotate::complete_own_rotation_checked(&deps, &did, &counting, false)
+            .await
+            .expect_err("still refused");
+        assert_eq!(failed.held, super::HeldKeys::Refused);
+        assert!(failed.refused_now.is_none(), "not put to the host again");
+        assert_eq!(counting.1.load(Ordering::SeqCst), 0, "nothing new to end");
+        crate::operations::own_identity::clear_own_keys_refused(&did);
+        let failed = super::rotate::complete_own_rotation_checked(&deps, &did, &counting, false)
+            .await
+            .expect_err("the held key is refused and the DID does not resolve");
+        assert_eq!(
+            failed.held,
+            super::HeldKeys::Refused,
+            "a refused did/info: the keys held are retired: {}",
+            failed.error
+        );
+        assert_eq!(
+            counting.1.load(Ordering::SeqCst),
+            1,
+            "the live session they authenticated is ended"
+        );
+        // #3284 fifth review, L18: and the refused key signs nothing — no
+        // request this VTA originates (a push), no reply.
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        let held_secret = {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            shared.get_secret(&id).await.expect("still held")
+        };
+        let envelope = || {
+            serde_json::json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                // Any type: what is held is that nothing signs it.
+                "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+                "issuer": did,
+                "recipient": "did:example:peer",
+                "issuedAt": "2026-12-14T00:00:00Z",
+                "payload": {},
+            })
+        };
+        for role in [
+            vti_common::trust_task::envelope::EnvelopeRole::Request,
+            vti_common::trust_task::envelope::EnvelopeRole::Response,
+        ] {
+            let mut doc = envelope();
+            assert!(
+                !crate::trust_tasks::sign_as_authentication(&held_secret, &mut doc, role).await,
+                "a refused key signs no {role:?}"
+            );
+            assert!(doc.get("proof").is_none(), "no proof attached ({role:?})");
+        }
+
+        resolvable.store(true, Ordering::SeqCst);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let holders = vec![shared.clone()];
+        let retry = super::retry_pending_own_rotation(
+            super::OwnRotationRetry {
+                idle: std::time::Duration::from_millis(10),
+                first: std::time::Duration::from_millis(10),
+                cap: std::time::Duration::from_millis(100),
+                alert_after: std::time::Duration::from_millis(50),
+                alert_every: std::time::Duration::from_secs(3600),
+            },
+            shutdown.clone(),
+            || super::own_rotation_pending(&did),
+            || async {
+                super::rotate::complete_own_rotation_checked(&deps, &did, &holders, false)
+                    .await
+                    .err()
+                    .map(|f| f.held)
+            },
+        );
+        let completed = async {
+            while super::own_rotation_pending(&did) {
+                sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                _ = retry => panic!("the retry ends only at shutdown"),
+                _ = completed => {}
+            }
+        })
+        .await
+        .expect("completed in the background");
+        shutdown.cancel();
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted");
+        assert_eq!(held, recorded, "swapped");
+        // The completion cleared the refusal: the successor signs.
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        let successor = {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            shared.get_secret(&id).await.expect("the successor is held")
+        };
+        let mut doc = envelope();
+        assert!(
+            crate::trust_tasks::sign_as_authentication(
+                &successor,
+                &mut doc,
+                vti_common::trust_task::envelope::EnvelopeRole::Request,
+            )
+            .await,
+            "the successor signs"
+        );
+    }
+
     /// Holders that change while a test runs, as the bridge's installed
     /// session does on a reconnect.
     struct InstalledHolders(
         std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+        crate::didcomm_bridge::DIDCommBridge,
     );
 
     impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
         fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
             self.0.lock().unwrap().clone()
+        }
+
+        fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+            Box::pin(self.1.end_session())
         }
     }
 
@@ -3166,7 +3747,9 @@ mod pre_rotation_e2e_tests {
     /// (`OWN_SECRETS_LOCK`), then reaches the installed session: once the
     /// rotation returns, neither the shared resolver nor the session holds
     /// the retired `#key-0` / `#key-1`, and both hold the successors under the
-    /// same ids.
+    /// same ids. And the session installed meanwhile, authenticated to its
+    /// mediator by a retired key, is ended so it reconnects with the
+    /// successors (key-roles step 10d).
     #[tokio::test]
     async fn an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
         use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
@@ -3208,9 +3791,11 @@ mod pre_rotation_e2e_tests {
             shared.insert(s.clone()).await;
             session.insert(s.clone()).await;
         }
-        let installed = Arc::new(InstalledHolders(std::sync::Mutex::new(vec![
-            shared.clone(),
-        ])));
+        let installed = Arc::new(InstalledHolders(
+            std::sync::Mutex::new(vec![shared.clone()]),
+            crate::didcomm_bridge::DIDCommBridge::placeholder(),
+        ));
+        let session_end = std::sync::OnceLock::new();
 
         // The connect: it holds the lock while it copies the secrets and
         // builds its session.
@@ -3251,10 +3836,15 @@ mod pre_rotation_e2e_tests {
             // The session is installed (`set_messaging`), then the lock
             // released.
             installed.0.lock().unwrap().push(session.clone());
+            session_end.set(installed.1.begin_session()).unwrap();
             drop(connecting);
         };
         let (rotated, ()) = tokio::join!(rotation, connect);
         rotated.expect("rotate own DID");
+        assert!(
+            session_end.get().unwrap().is_cancelled(),
+            "the session installed during the rotation is ended"
+        );
 
         for (id, old) in ids.iter().zip(&old_secrets) {
             let new_public = public_of(id.clone()).await;
@@ -3419,7 +4009,7 @@ mod pre_rotation_e2e_tests {
             .unwrap();
 
         let report =
-            crate::operations::did_webvh::recover_staged_rotations(&ts.keys_ks, &ts.webvh_ks)
+            crate::operations::did_webvh::recover_staged_rotations(&ts.keys_ks, &ts.webvh_ks, None)
                 .await
                 .expect("recover");
         let mut promoted = report.promoted.clone();
@@ -3451,7 +4041,7 @@ mod pre_rotation_e2e_tests {
         );
 
         let again =
-            crate::operations::did_webvh::recover_staged_rotations(&ts.keys_ks, &ts.webvh_ks)
+            crate::operations::did_webvh::recover_staged_rotations(&ts.keys_ks, &ts.webvh_ks, None)
                 .await
                 .expect("recover again");
         assert_eq!(again, Default::default(), "recovery is idempotent");

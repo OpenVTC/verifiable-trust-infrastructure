@@ -162,7 +162,29 @@ When adding a flow, add it here and a line to the root index.
   keeps auto-reconnecting while holding the mediator's one-socket-per-DID slot,
   so a retry loop without teardown leaks one duelling socket per attempt;
   (3) a session must last `MIN_HEALTHY_SESSION` before it resets the backoff,
-  else a flapping mediator gets retried at full rate.
+  else a flapping mediator gets retried at full rate; (4) a rotation of the
+  VTA's own keys ends the live session (`own_identity::replace_own_secrets` →
+  `DIDCommBridge::end_session`, under `OWN_SECRETS_LOCK`, key-roles step 10d),
+  and a connect never starts with an own key missing
+  (`own_identity::session_secrets`) — never re-open a socket beside the old
+  one, never keep a session a retired key authenticated. An ended session's
+  copies stay dead too: every `TspTransport` taken from it refuses to send,
+  the inbound handlers check its end signal before replying, and its cached
+  mediator token is invalidated, so nothing sends on the retired key's
+  authorization (#3284 review); every teardown cancels the end signal, stops
+  the ATM's authentication task and empties its copy of the own keys
+  (`DIDCommBridge::tear_down_session`). A rotation of the VTA's own hosted
+  `did:webvh` publishes first, signed by the key the served document lists,
+  and swaps only once the host has it (`complete_own_rotation` finishes one
+  left unconfirmed: at once in the rotation's own task, then from the
+  background retry while it is pending (`own_rotation_pending`), on the next update of
+  the DID, and at boot before the connect) — never sign the publish with the
+  successor, which the host refuses (#3284 re-review, M1; third review, M2).
+  While one is pending, the supervisor connects with the keys held only when
+  the host answered `did/info` with the version before the rotation (S3); a
+  host that refused the held key's proof ends the live session too (S5). A
+  session's outbox loops are aborted at its teardown (`SessionTasks`, S4);
+  the REST push drain is the process's (`push::spawn_rest_push_drain`, S6).
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,
