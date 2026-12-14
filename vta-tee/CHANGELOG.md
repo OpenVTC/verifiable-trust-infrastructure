@@ -2,6 +2,38 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.47.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.47.2...vta-tee-v0.47.3) — 2026-12-14
+
+
+### Fixed
+
+- **vta-tee**: Keep the enclave clock on the hypervisor's time (Fig backport of #3215) (#3222)
+
+* fix(vta-tee): keep the enclave clock on the hypervisor's time (#3215)
+
+  * feat(tee): keep the enclave clock on the hypervisor's time
+
+  A Nitro enclave's clock is set once, when the enclave starts, and then
+  runs free: it has no network and no time service. The VTA stamps and
+  checks every timestamp from that clock, so a long-running enclave ends up
+  producing times its peers refuse, starting with a did:webvh log entry
+  whose versionTime is in the future.
+
+  Every attestation document from /dev/nsm carries a millisecond timestamp
+  written by the hypervisor, which the parent instance cannot set. The new
+  vta_tee::clock_sync samples it (three requests, tightest round trip),
+  steps the clock once at boot when it is more than 100 ms off, and then
+  feeds the kernel's phase-locked loop every 60 s, which also learns the
+  drift rate. Later steps happen only above 500 ms. Only the wall clock
+  moves; monotonic timers never jump.
+
+  It does nothing outside an enclave, never fails the boot, and stops with
+  one warning when the process may not set the clock.
+
+  Proof of concept: compiled and unit-tested, not yet run in an enclave.
+  The method follows nitro-timesync (MIT OR Apache-2.0).
+
+
 ## [0.47.2](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.47.1...vta-tee-v0.47.2) — 2026-11-30
 
 

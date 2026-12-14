@@ -12152,7 +12152,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.87.3"
+version = "0.87.4"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12328,7 +12328,7 @@ dependencies = [
 
 [[package]]
 name = "vta-tee"
-version = "0.47.2"
+version = "0.47.3"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -12510,7 +12510,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.35.3"
+version = "0.35.4"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12868,7 +12868,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.43.2"
+version = "0.43.3"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
