@@ -4493,6 +4493,14 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3 => dids_keys_rotate::handle_keys_rotate
         [ Destructive None false ],
+    // Over `vta/dids/_shared/0.4`: an `mlkem1024` key may be retired or
+    // revoked, which 1.1 and 1.2 refuse (`vta/dids:unsupportedKeyType`).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3 => dids_keys_retire::handle_keys_retire
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],

@@ -485,35 +485,6 @@ fn refuse_unlisted_key_type(
     Ok(())
 }
 
-/// `autoRetire: false` keeps a predecessor until a retire request names it,
-/// and no `vta/dids/keys/retire` yet can name an `mlkem1024` key (retire 1.2
-/// speaks `_shared` 0.3). A rotation that replaces one, or mints one, would
-/// leave a key nothing can retire, so it is refused
-/// (`vta/dids:notApplicableToRole`; rotate 1.3, CONVENTIONS §14 item 6).
-fn refuse_kept_ml_kem(
-    request: &Request<'_>,
-    predecessors: &[PublishedKey],
-    successors: &[KeyType],
-) -> Result<(), KeyRoleRotateError> {
-    if request.auto_retire {
-        return Ok(());
-    }
-    let ml_kem = predecessors
-        .iter()
-        .map(|p| p.key_type)
-        .chain(successors.iter().copied())
-        .any(|t| t == KeyType::Mlkem1024);
-    if ml_kem {
-        return Err(refused(
-            vta_key_roles::role_keys::NOT_APPLICABLE_TO_ROLE,
-            "`autoRetire: false` is not accepted for a rotation involving an mlkem1024 key: no \
-             vta/dids/keys/retire version can name that key yet, so it would never be retired; \
-             omit autoRetire or send true",
-        ));
-    }
-    Ok(())
-}
-
 async fn rotate(
     deps: &AppendDeps<'_>,
     stores: DidStores<'_>,
@@ -720,7 +691,6 @@ async fn preview(
         let predecessors = choose_predecessors(request.role, &active, request.replace.as_deref())?;
         let types = successor_types(request.role, &predecessors, request.key_type)?;
         refuse_unlisted_key_type(request, &types)?;
-        refuse_kept_ml_kem(request, &predecessors, &types)?;
         check_requested_schedule(now, horizon, request.activates_at, request.overlap_until)?;
         (predecessors, types)
     };

@@ -1,4 +1,4 @@
-//! `vta/dids/keys/revoke/1.1` and `1.2` — a key of a key-role identity
+//! `vta/dids/keys/revoke/1.1`, `1.2` and `1.3` — a key of a key-role identity
 //! revoked for compromise under the did:webvh profile (key-roles plan, step
 //! 10c). The operation is `operations::did_webvh::key_roles_revoke`, over the
 //! shared log append (`operations::did_webvh::key_role_append`); this module
@@ -6,9 +6,13 @@
 //! a next step* ([`super::dids_step_up`]), the applied `#response`, and the
 //! family's codes.
 //!
-//! Both versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
-//! `KeyType` adds `mldsa87`; 1.1, which cannot name it, is refused revoking or
-//! minting one.
+//! All three versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! `KeyType` adds `mldsa87`, and 1.3 speaks `0.4`, which adds `mlkem1024`. A
+//! version that cannot name a key's type is refused revoking or minting one
+//! (1.1: `mldsa87`, a conflict; 1.1 and 1.2: `mlkem1024`,
+//! `vta/dids:unsupportedKeyType`, CONVENTIONS 0.4 §14 item 6). At 1.3 a
+//! revoked ML-KEM key's replacement is an ML-KEM key of the same or a higher
+//! parameter set (§14 item 7).
 
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
@@ -28,9 +32,17 @@ fn is_1_2(doc: &TrustTask<Value>) -> bool {
     doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
 }
 
+fn is_1_3(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+}
+
 /// Read `doc`'s payload against its version's generated type.
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    if is_1_2(doc) {
+    if is_1_3(doc) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::keys::revoke::v1_3::Payload>(doc)
+            .map(|_| ())
+    } else if is_1_2(doc) {
+        #[allow(deprecated)]
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::revoke::v1_2::Payload>(doc)
             .map(|_| ())
     } else {
@@ -43,7 +55,11 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if is_1_2(doc) {
+    let checked = if is_1_3(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::keys::revoke::v1_3::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is_1_2(doc) {
+        #[allow(deprecated)]
         serde_json::from_value::<vti_specs::vta::dids::keys::revoke::v1_2::Response>(response)
             .and_then(serde_json::to_value)
     } else {
@@ -146,7 +162,7 @@ pub(crate) fn step_up_reason(
     })
 }
 
-/// `vta/dids/keys/revoke/1.1` and `1.2`.
+/// `vta/dids/keys/revoke/1.1`, `1.2` and `1.3`.
 pub(super) async fn handle_keys_revoke(
     state: &AppState,
     auth: &AuthClaims,

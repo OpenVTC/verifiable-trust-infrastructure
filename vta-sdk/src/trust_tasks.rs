@@ -586,6 +586,7 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/retire/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded by 1.3, still served
 pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::retire::v1_2::Payload,
@@ -606,6 +607,7 @@ pub const TASK_VTA_DIDS_KEYS_REVOKE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/revoke/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded by 1.3, still served
 pub const TASK_VTA_DIDS_KEYS_REVOKE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::revoke::v1_2::Payload,
@@ -672,6 +674,23 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_3::Payload,
     "https://trusttasks.org/spec/vta/dids/keys/rotate/1.3"
+);
+
+/// `spec/vta/dids/keys/retire/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
+/// `mlkem1024` key may be retired, completing or aborting its rotation.
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.3"
+);
+
+/// `spec/vta/dids/keys/revoke/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
+/// `mlkem1024` key may be revoked, and its replacement is an ML-KEM key of
+/// the same or a higher parameter set (CONVENTIONS §14 item 7).
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.3"
 );
 
 /// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
@@ -5468,6 +5487,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+    TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,

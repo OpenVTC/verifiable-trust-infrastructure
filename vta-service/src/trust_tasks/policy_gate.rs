@@ -386,12 +386,13 @@ async fn decide(
 /// revocation for compromise (`vta/dids/keys/revoke/*`; CONVENTIONS §6.5, "a
 /// quorum MUST NOT be required"; *Conformance* item 6). Each is held for its
 /// plan-bound step-up by its own handler, whatever the policy says.
-#[allow(deprecated)] // 1.1 is still served
+#[allow(deprecated)] // 1.1 and 1.2 are still served
 pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
     matches!(
         type_uri,
         vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
             | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+            | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
     )
 }
 
@@ -1885,6 +1886,7 @@ mod tests {
         for uri in [
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
         ] {
             let d = doc(uri);
             if let Some(o) = policy_gate(&state, &auth, uri, &d, &mut Vec::new()).await {

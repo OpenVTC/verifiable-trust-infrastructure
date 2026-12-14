@@ -8272,6 +8272,38 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 applied
             ),
         ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key retired.
+        let mlkem_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "role": "messaging",
+            "expectedVersionId": "3-QmEntry",
+        });
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "retired",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": custody("zMlkemOld"),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+            checked!(
+                specs::vta::dids::keys::retire::v1_3::Payload,
+                specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
+            ),
+        ));
     }
 
     // ─── vta/dids/keys/revoke/1.1 and 1.2: a key revoked (step 10c) ─
@@ -8390,6 +8422,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::dids::keys::revoke::v1_2::Response,
                 request,
                 applied
+            ),
+        ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key revoked and
+        // replaced by another (CONVENTIONS §14 item 7).
+        let mlkem_request = json!({
+            "did": DID,
+            "role": "messaging",
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "compromisedSince": "2026-12-13T00:00:00Z",
+            "replacement": { "keyType": "mlkem1024" },
+        });
+        let mut mlkem_active = custody(false);
+        mlkem_active["keyId"] = json!(format!("{DID}#zMlkemNew"));
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "revoked",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "compromisedSince": "2026-12-13T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "active",
+                "publicKeyMultibase": "zMlkemNew",
+                "verificationMethod": format!("{DID}#zMlkemNew"),
+                "relationships": ["keyAgreement"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": mlkem_active,
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_3::Payload,
+                specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
             ),
         ));
     }

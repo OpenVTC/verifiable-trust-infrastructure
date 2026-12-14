@@ -288,6 +288,79 @@ fn with_terms(context: Option<&Value>) -> Value {
     Value::Array(entries)
 }
 
+/// Whether `key_type` is an ML-KEM key-agreement key (`vta/dids/_shared/0.4`
+/// CONVENTIONS §2.2).
+pub fn is_ml_kem(key_type: KeyType) -> bool {
+    matches!(key_type, KeyType::Mlkem768 | KeyType::Mlkem1024)
+}
+
+/// Whether `t` names the DIDComm messaging service type.
+fn is_didcomm_type(t: &Value) -> bool {
+    match t {
+        Value::String(s) => s == "DIDCommMessaging",
+        Value::Array(a) => a.iter().any(|t| t.as_str() == Some("DIDCommMessaging")),
+        _ => false,
+    }
+}
+
+/// Remove [`vta_sdk::did_templates::PQ_HYBRID_ACCEPT`] from `holder`'s
+/// `accept` list, if it has one; whether anything was removed.
+fn drop_accept_entry(holder: &mut Value) -> bool {
+    let Some(accept) = holder.get_mut("accept").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let before = accept.len();
+    accept.retain(|a| a.as_str() != Some(vta_sdk::did_templates::PQ_HYBRID_ACCEPT));
+    accept.len() != before
+}
+
+/// Remove the post-quantum DIDComm `accept` profile
+/// ([`vta_sdk::did_templates::PQ_HYBRID_ACCEPT`]) from every
+/// `DIDCommMessaging` service of `document` — on the service itself and on
+/// each endpoint object — leaving plain `didcomm/v2` and every other member as
+/// they are. Whether anything was removed.
+///
+/// A change that removes an identity's last ML-KEM key calls this
+/// (`vta/dids/_shared/0.4` CONVENTIONS §14 item 8): a sender following the
+/// profile would find no key to encapsulate to, which `keys/_shared/0.4` §8.2
+/// makes an error rather than a fallback to X25519.
+pub fn drop_pq_hybrid_accept(document: &mut Value) -> bool {
+    let services: Vec<&mut Value> = match document.get_mut("service") {
+        Some(Value::Array(a)) => a.iter_mut().collect(),
+        Some(v @ Value::Object(_)) => vec![v],
+        _ => return false,
+    };
+    let mut dropped = false;
+    for service in services {
+        if !service.get("type").is_some_and(is_didcomm_type) {
+            continue;
+        }
+        dropped |= drop_accept_entry(service);
+        match service.get_mut("serviceEndpoint") {
+            Some(Value::Array(endpoints)) => {
+                for e in endpoints {
+                    dropped |= drop_accept_entry(e);
+                }
+            }
+            Some(e @ Value::Object(_)) => dropped |= drop_accept_entry(e),
+            _ => {}
+        }
+    }
+    dropped
+}
+
+/// [`drop_pq_hybrid_accept`] when a change removed an ML-KEM key (`removed`)
+/// and `kept` — the role keys the document binds after it — holds none.
+pub(crate) fn drop_pq_accept_if_last_ml_kem(
+    document: &mut Value,
+    removed: &[KeyType],
+    kept: &[RoleKey],
+) {
+    if removed.iter().copied().any(is_ml_kem) && !kept.iter().any(|k| is_ml_kem(k.key_type)) {
+        drop_pq_hybrid_accept(document);
+    }
+}
+
 /// Render `keys` into `document` at `assurance`.
 ///
 /// Replaces `verificationMethod`, all five verification relationships,

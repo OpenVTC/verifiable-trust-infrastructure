@@ -1,4 +1,4 @@
-//! `vta/dids/keys/revoke/1.1` and `1.2` end to end through the handler, over
+//! `vta/dids/keys/revoke/1.1`, `1.2` and `1.3` end to end through the handler, over
 //! identities `vta/dids/create/1.3` created and roles `keys/add` and
 //! `keys/rotate` changed (key-roles plan, step 10c; CONVENTIONS §6.4, §7, §9,
 //! §12). A child of the rotation tests, whose harness it shares.
@@ -1710,4 +1710,74 @@ async fn a_lapsed_routine_retirement_is_lifted_by_the_sweep() {
         swept.reaped
     );
     assert!(in_force(&h, &added).await, "lifted with its plan");
+}
+
+async fn call_revoke_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Value {
+    body(
+        &crate::trust_tasks::dids_keys_revoke::handle_keys_revoke(
+            &h.state,
+            &caller.auth,
+            doc_with(&caller.auth.did, type_uri, payload),
+        )
+        .await,
+    )
+}
+
+/// CONVENTIONS 0.4 §14 items 6 and 7: revoke 1.2 cannot name an ML-KEM key
+/// (`vta/dids:unsupportedKeyType`); revoke 1.3 revokes one, replaced — when
+/// asked — only by an ML-KEM key of the same or a higher parameter set, never
+/// by X25519; an X25519 key is never replaced by an ML-KEM one.
+#[tokio::test]
+async fn an_ml_kem_1024_key_is_revoked_by_1_3_and_refused_by_1_2() {
+    const REVOKE_1_3: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.3";
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let key = super::retire::added_ml_kem(&h, &sa, &did).await;
+    let base = json!({
+        "did": did, "role": "messaging", "verificationMethod": key,
+        "compromisedSince": SINCE, "dryRun": true,
+    });
+    let b = call_revoke_as(&h, &sa, REVOKE, base.clone()).await;
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+
+    let mut to_x25519 = base.clone();
+    to_x25519["replacement"] = json!({ "keyType": "x25519" });
+    let b = call_revoke_as(&h, &sa, REVOKE_1_3, to_x25519).await;
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+
+    let b = call_revoke_as(&h, &sa, REVOKE_1_3, base.clone()).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(b["payload"]["keys"][0]["keyType"], "mlkem1024", "{b}");
+
+    let mut replaced = base.clone();
+    replaced["replacement"] = json!({ "keyType": "mlkem1024" });
+    let b = call_revoke_as(&h, &sa, REVOKE_1_3, replaced).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert!(
+        b["payload"]["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["state"] == "pending" && k["keyType"] == "mlkem1024"),
+        "{b}"
+    );
+
+    // The X25519 messaging key is not replaced by an ML-KEM one.
+    let x25519 = role_ids(&h.head(&did).await.document, "messaging")
+        .into_iter()
+        .find(|vm| *vm != key)
+        .unwrap();
+    let b = call_revoke_as(
+        &h,
+        &sa,
+        REVOKE_1_3,
+        json!({
+            "did": did, "role": "messaging", "verificationMethod": x25519,
+            "compromisedSince": SINCE, "replacement": { "keyType": "mlkem1024" },
+            "dryRun": true,
+        }),
+    )
+    .await;
+    assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
 }

@@ -1,4 +1,4 @@
-//! `vta/dids/keys/retire/1.1` and `1.2` end to end through the handler, over
+//! `vta/dids/keys/retire/1.1`, `1.2` and `1.3` end to end through the handler, over
 //! identities `vta/dids/create/1.3` created and roles `keys/add` and
 //! `keys/rotate` changed (key-roles plan, step 10; CONVENTIONS §7, §9.1,
 //! §10.2, §10.3, §12). A child of the rotation tests, whose harness it shares.
@@ -13,6 +13,8 @@ use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";
+const RETIRE_1_3: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.3";
+const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";
 
 async fn call_retire(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Value {
     body(
@@ -1873,4 +1875,127 @@ async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
         "vta/dids:previewStale",
         "never applied again: {b}"
     );
+}
+
+/// An `mlkem1024` `messaging` key `keys/add/1.4` added to `did`, beside its
+/// X25519 key.
+pub(super) async fn added_ml_kem(h: &H, sa: &Caller, did: &str) -> String {
+    let (_, applied) = h
+        .through(
+            sa,
+            json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+            |p| async move {
+                body(
+                    &crate::trust_tasks::dids_keys_add::handle_keys_add(
+                        &h.state,
+                        &sa.auth,
+                        doc_with(&sa.auth.did, ADD_1_4, p),
+                    )
+                    .await,
+                )
+            },
+        )
+        .await;
+    applied["keys"][0]["verificationMethod"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// CONVENTIONS 0.4 §14 item 6: retire 1.2 cannot name an ML-KEM key and
+/// refuses one `vta/dids:unsupportedKeyType`; retire 1.3 retires it — out of
+/// `keyAgreement`, `keyRoles` and `verificationMethod`, its record retired.
+#[tokio::test]
+async fn an_ml_kem_1024_key_is_retired_by_1_3_and_refused_by_1_2() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let key = added_ml_kem(&h, &sa, &did).await;
+    let payload = json!({ "did": did, "verificationMethod": key, "dryRun": true });
+    for older in [RETIRE_1_1, RETIRE] {
+        let b = call_retire(&h, &sa, older, payload.clone()).await;
+        assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{older}: {b}");
+    }
+    let b = call_retire(&h, &sa, RETIRE_1_3, payload).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(b["payload"]["keys"][0]["keyType"], "mlkem1024", "{b}");
+    let document = &b["payload"]["preview"]["document"];
+    assert!(
+        !document
+            .to_string()
+            .contains(key.split_once('#').unwrap().1),
+        "{document}"
+    );
+
+    let (_, applied) = h
+        .through(&sa, json!({ "did": did, "verificationMethod": key }), |p| {
+            call_retire(&h, &sa, RETIRE_1_3, p)
+        })
+        .await;
+    assert_eq!(applied["keys"][0]["state"], "retired", "{applied}");
+    let after = h.head(&did).await.document;
+    assert!(!role_ids(&after, "messaging").contains(&key));
+    assert!(!after.to_string().contains(key.split_once('#').unwrap().1));
+    assert!(!in_force(&h, &key).await);
+}
+
+/// Rotate 1.3 no longer refuses `autoRetire: false` for an ML-KEM rotation:
+/// the predecessor it keeps is completed by a retire 1.3 request.
+#[tokio::test]
+async fn an_ml_kem_rotation_kept_with_auto_retire_false_is_completed_by_retire_1_3() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let old = added_ml_kem(&h, &sa, &did).await;
+    let (_, rotated) = h
+        .rotate(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            json!({ "did": did, "role": "messaging", "replace": [old], "autoRetire": false }),
+        )
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
+        .await;
+    let (_, applied) = h
+        .through(
+            &sa,
+            json!({ "did": did, "verificationMethod": old, "rotationId": rotation_id }),
+            |p| call_retire(&h, &sa, RETIRE_1_3, p),
+        )
+        .await;
+    assert_eq!(applied["rotation"]["state"], "completed", "{applied}");
+    assert!(!role_ids(&h.head(&did).await.document, "messaging").contains(&old));
+}
+
+/// `autoRetire` of an ML-KEM predecessor: the VTA's own retirement names it
+/// (no wire version is involved), so the overlap's end retires it.
+#[tokio::test]
+async fn auto_retire_retires_an_ml_kem_predecessor() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let old = added_ml_kem(&h, &sa, &did).await;
+    let (_, rotated) = h
+        .rotate(
+            &sa,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+            json!({ "did": did, "role": "messaging", "replace": [old] }),
+        )
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
+    h.advance(
+        &rotation_id,
+        overlap_until - chrono::Utc::now().timestamp() + 1,
+    )
+    .await;
+    let done = auto_retire_pass(&h).await;
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert!(matches!(done[0].1, AutoRetired::Applied { .. }), "{done:?}");
+    assert!(!role_ids(&h.head(&did).await.document, "messaging").contains(&old));
 }
