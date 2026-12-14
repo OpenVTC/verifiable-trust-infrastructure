@@ -2,6 +2,26 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.35.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.3...vtc-service-v0.35.4) — 2026-12-14
+
+
+### Fixed
+
+- **setup**: VTA and VTC setup offer only seed backends they accept, an encrypted file by default (Fig backport of #3181, #3199) (#3208)
+
+* fix(vta): add the cleartext seed-backend classifier the setup wizard uses (backport prep)
+
+  The VTA setup wizard fix (#3181) withholds cleartext seed backends unless
+  VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1 and checks its result with
+  hardened_bootstrap::insecure_seed_backend. Both came to main with
+  #3071 (SEC-4254), a breaking change that is not on release/fig.
+
+  Carry only the additive part: the environment-variable name and the pure
+  classifier, copied from main. Nothing here refuses a cleartext seed at
+  setup or boot on Fig; the variable gates the interactive wizard's menu
+  only. Additive (minor-level) API on vta-service.
+
+
 ## [0.35.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.35.2...vtc-service-v0.35.3) — 2026-11-30
 
 

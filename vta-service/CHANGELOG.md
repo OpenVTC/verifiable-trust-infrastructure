@@ -2,6 +2,66 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.4](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.3...vta-service-v0.87.4) — 2026-12-14
+
+
+### Fixed
+
+- **setup**: VTA and VTC setup offer only seed backends they accept, an encrypted file by default (Fig backport of #3181, #3199) (#3208)
+
+* fix(vta): add the cleartext seed-backend classifier the setup wizard uses (backport prep)
+
+  The VTA setup wizard fix (#3181) withholds cleartext seed backends unless
+  VTA_HARDENED_ALLOW_INSECURE_SEED_BACKEND=1 and checks its result with
+  hardened_bootstrap::insecure_seed_backend. Both came to main with
+  #3071 (SEC-4254), a breaking change that is not on release/fig.
+
+  Carry only the additive part: the environment-variable name and the pure
+  classifier, copied from main. Nothing here refuses a cleartext seed at
+  setup or boot on Fig; the variable gates the interactive wizard's menu
+  only. Additive (minor-level) API on vta-service.
+
+
+
+### Security
+
+- **vta-service**: Stop passkey login disclosing enrolment (VTI-SES-007) (#3188)
+
+* security(vta-service): stop passkey login disclosing enrolment (VTI-SES-007) (#3016)
+
+  * security(vta-service): stop passkey login disclosing enrolment (VTI-SES-007)
+
+  `POST /auth/passkey-login/start` answered 403 "DID not in ACL" for a subject
+  with no ACL entry and 200 for one with an entry, so an unauthenticated caller
+  could test whether a DID is enrolled. #1405 closed this on the challenge
+  operation; the passkey route kept the old gate.
+
+  Start now answers every DID with a challenge and stores a session only for an
+  enrolled subject, through the same `validate_did` and `has_effective_entry`
+  hooks the challenge operation uses. A challenge issued to anyone else cannot be
+  redeemed.
+
+  Finish gave a distinct 401 message per cause ("session not found", "challenge
+  expired", "assertion verification failed: ..."), which told the two apart one
+  request later. Every failure reachable before the assertion verifies now
+  answers "authentication failed"; the cause goes to the log. Its configuration
+  is read before the session lookup, so a VTA without `public_url` answers every
+  caller alike.
+
+  What a caller sees differently:
+  - an unenrolled DID gets 200 at start and 401 at finish, not 403 at start;
+  - finish gives one message for every refusal;
+  - start refuses a DID method outside `allowed_did_methods` on TEE builds, and
+    fails when no JWT keys are configured.
+
+  Not changed here: this route has no per-DID cap on outstanding challenges
+  (VTI-SES-005). The branch is a copy of `handle_challenge`'s, not a call to it,
+  because that handler also attests the challenge and marks the session
+  `tee_attested`, which this route has never done.
+
+  Refs FTL-30737.
+
+
 ## [0.87.3](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.87.2...vta-service-v0.87.3) — 2026-11-30
 
 
