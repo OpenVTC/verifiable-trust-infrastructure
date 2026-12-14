@@ -10,7 +10,11 @@ pub mod secret;
 pub mod set_exportability;
 pub mod sign;
 
+#[cfg(feature = "specs-core")]
 pub mod sign_csr;
+#[cfg(feature = "specs-core")]
 pub mod sign_document;
+#[cfg(feature = "specs-core")]
 pub mod sign_jws;
+#[cfg(feature = "specs-core")]
 pub mod sign_sshsig;
