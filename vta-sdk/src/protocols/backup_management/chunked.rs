@@ -13,6 +13,9 @@
 //! caller passes the 32 raw SHA-256 bytes in. The encoding — a sha2-256
 //! multihash, base58btc multibase — lives here so there is one of it.
 
+// The generated `vta/backup/*` wire types (`specs-vta`). The constants and
+// digest helpers below need no spec family.
+#[cfg(feature = "specs-vta")]
 pub use vti_specs::vta::backup::{
     finalize_import::v1_1 as finalize_import_1_1, get_chunk::v1_0 as get_chunk,
     initiate_export::v1_1 as initiate_export_1_1, initiate_import::v1_1 as initiate_import_1_1,

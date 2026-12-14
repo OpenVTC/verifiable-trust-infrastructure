@@ -3,6 +3,7 @@ pub mod create;
 pub mod delete;
 pub mod get;
 pub mod list;
+#[cfg(feature = "specs-vta")]
 pub mod passkey_vms;
 pub mod realign;
 pub mod servers;

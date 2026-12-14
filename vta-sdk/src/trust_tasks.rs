@@ -54,6 +54,89 @@
 //! Remaining slices (keys, contexts, ACL, services, etc., ~70 more
 //! URIs) land in Phase 3 of the migration initiative.
 
+// ─── URIs of generated types ─────────────────────────────────────────────
+//
+// A constant for a task VTI generates a type for is that type's `TYPE_URI`,
+// not a second spelling of it. The spec families are optional (`specs-*`), and
+// this catalog is not: `retry_safety`, `budget`, `approvals` and every consumer
+// that only names a task need the URI whether or not its family's types are
+// compiled. So the constant is the literal, and with the family on a
+// compile-time assertion holds it to the generated type's `TYPE_URI` — a
+// literal that drifts from the pinned version fails the build of every
+// configuration that has the type to compare against (the default has all).
+macro_rules! spec_uri {
+    (core, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-core")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+    (vta, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-vta")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+    (vtc, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-vtc")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+    (vtn, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-vtn")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+    (hcp, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-hcp")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+    (rooms, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-rooms")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
+}
+
+/// Fails const evaluation unless `uri` is `P::TYPE_URI`, byte for byte.
+// Only the families this catalog names a generated type from.
+#[cfg(any(
+    feature = "specs-core",
+    feature = "specs-vta",
+    feature = "specs-hcp",
+    feature = "specs-rooms"
+))]
+const fn assert_type_uri<P: trust_tasks_rs::Payload>(uri: &str) {
+    assert!(
+        same_str(uri, P::TYPE_URI),
+        "a trust_tasks constant is not its generated type's TYPE_URI"
+    );
+}
+
+/// `a == b`, in a const context. For holding a literal to the generated value
+/// it stands in for when that value's family is compiled (`spec_uri!`, and the
+/// declared error codes the always-compiled modules name).
+#[cfg(any(
+    feature = "specs-core",
+    feature = "specs-vta",
+    feature = "specs-vtc",
+    feature = "specs-hcp",
+    feature = "specs-rooms"
+))]
+pub(crate) const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 // ─── Auth slice — canonical cross-cutting specs ──────────────────────────
 //
 // These point at the framework's `spec/auth/*/0.1` canonical specs in the
@@ -84,8 +167,11 @@ pub const TASK_AUTH_CHALLENGE_0_1: &str = "https://trusttasks.org/spec/auth/chal
 /// Superseded by [`TASK_AUTH_AUTHENTICATE_0_4`] and still served: a
 /// self-authenticating document is the same at both.
 #[allow(deprecated)] // 0.3 is superseded by 0.4 and still served beside it.
-pub const TASK_AUTH_AUTHENTICATE_0_3: &str =
-    <vti_specs::auth::authenticate::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_AUTHENTICATE_0_3: &str = spec_uri!(
+    core,
+    vti_specs::auth::authenticate::v0_3::Payload,
+    "https://trusttasks.org/spec/auth/authenticate/0.3"
+);
 
 /// `spec/auth/authenticate/0.4` — 0.3 with a `principal` and a `sessionKey` of
 /// up to 4,096 characters each (trust-tasks-tf #1552), so a post-quantum
@@ -93,15 +179,21 @@ pub const TASK_AUTH_AUTHENTICATE_0_3: &str =
 /// (at most 64 tags of at most 256 characters) — which is why 0.4 does not
 /// extend 0.3. Refused and honoured as 0.3 is. Pre-session; see
 /// [`TASK_AUTH_CHALLENGE_0_1`].
-pub const TASK_AUTH_AUTHENTICATE_0_4: &str =
-    <vti_specs::auth::authenticate::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_AUTHENTICATE_0_4: &str = spec_uri!(
+    core,
+    vti_specs::auth::authenticate::v0_4::Payload,
+    "https://trusttasks.org/spec/auth/authenticate/0.4"
+);
 
 /// `spec/auth/refresh/0.2` — exchange a refresh token for a fresh access
 /// token. Scope-monotonic. Supersedes 0.1, which this VTA no longer serves.
 /// Carries no proof — the opaque refresh token is the credential.
 /// Pre-session; see [`TASK_AUTH_CHALLENGE_0_1`].
-pub const TASK_AUTH_REFRESH_0_2: &str =
-    <vti_specs::auth::refresh::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_REFRESH_0_2: &str = spec_uri!(
+    core,
+    vti_specs::auth::refresh::v0_2::Payload,
+    "https://trusttasks.org/spec/auth/refresh/0.2"
+);
 
 /// `spec/auth/revoke-session/0.2` — end one named session, every session of
 /// the caller (`all: true`), or every session of a `subject` the caller may
@@ -111,14 +203,20 @@ pub const TASK_AUTH_REFRESH_0_2: &str =
 ///
 /// Superseded by [`TASK_AUTH_REVOKE_SESSION_0_3`] and still served.
 #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served beside it.
-pub const TASK_AUTH_REVOKE_SESSION_0_2: &str =
-    <vti_specs::auth::revoke_session::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_REVOKE_SESSION_0_2: &str = spec_uri!(
+    core,
+    vti_specs::auth::revoke_session::v0_2::Payload,
+    "https://trusttasks.org/spec/auth/revoke-session/0.2"
+);
 
 /// `spec/auth/revoke-session/0.3` — 0.2 with a `subject` of up to 4,096
 /// characters (trust-tasks-tf #1552), so the sessions of a subject whose DID
 /// is a post-quantum `did:key` can be revoked. Extends 0.2.
-pub const TASK_AUTH_REVOKE_SESSION_0_3: &str =
-    <vti_specs::auth::revoke_session::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_REVOKE_SESSION_0_3: &str = spec_uri!(
+    core,
+    vti_specs::auth::revoke_session::v0_3::Payload,
+    "https://trusttasks.org/spec/auth/revoke-session/0.3"
+);
 
 /// `spec/auth/whoami/0.1` — introspect the caller's current session: the
 /// live `acr`/`amr` (reflecting any step-up since the token was minted) plus
@@ -156,8 +254,11 @@ pub const TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2: &str =
 /// assertion is the evidence), never counts a delegated key's proof as the
 /// approver's, and still requires the approver's proof on a `didSigned`
 /// answer and on every denial.
-pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7: &str =
-    <vti_specs::auth::step_up::approve_response::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7: &str = spec_uri!(
+    core,
+    vti_specs::auth::step_up::approve_response::v0_7::Payload,
+    "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
+);
 
 // ─── Device slice (spec/device/*) ────────────────────────────────────────
 // Canonical Trust Task registry shapes (dtgwg `device/*`). Companion/Service
@@ -300,15 +401,21 @@ pub const TASK_CONTEXTS_UPDATE_1_0: &str = "https://trusttasks.org/spec/vta/cont
 /// that context (`notHeld`) of a class that may be its identity
 /// (`didClassConflict`). The only way to retire a context's last DID: a DID's
 /// delete refuses one a context still acts as. Auth: Admin with context access.
-pub const TASK_CONTEXTS_UPDATE_DID_1_2: &str =
-    <vti_specs::vta::contexts::update_did::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_CONTEXTS_UPDATE_DID_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::contexts::update_did::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/contexts/update-did/1.2"
+);
 
 /// `spec/vta/contexts/preview-delete/2.0` — preview resources affected
 /// by deletion, every DID of every method in `dids`. Payload:
 /// [`crate::protocols::context_management::delete::DeleteContextPreviewBody`].
 /// Auth: Admin with context access.
-pub const TASK_CONTEXTS_PREVIEW_DELETE_2_0: &str =
-    <vti_specs::vta::contexts::preview_delete::v2_0::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_CONTEXTS_PREVIEW_DELETE_2_0: &str = spec_uri!(
+    vta,
+    vti_specs::vta::contexts::preview_delete::v2_0::Payload,
+    "https://trusttasks.org/spec/vta/contexts/preview-delete/2.0"
+);
 
 /// `spec/vta/contexts/delete/1.2` — delete a context and its associated
 /// resources, every DID of every method deleted as its own delete task
@@ -317,8 +424,11 @@ pub const TASK_CONTEXTS_PREVIEW_DELETE_2_0: &str =
 /// settled before anything local goes, and anything unconfirmed refuses the
 /// deletion (`vta/contexts/delete:hostCleanupFailed`) unless
 /// `abandonHostCopies` is set.
-pub const TASK_CONTEXTS_DELETE_1_2: &str =
-    <vti_specs::vta::contexts::delete::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_CONTEXTS_DELETE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::contexts::delete::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/contexts/delete/1.2"
+);
 
 // ─── Method-neutral DIDs (spec/vta/dids/*) ──────────────────────────────
 //
@@ -328,20 +438,29 @@ pub const TASK_CONTEXTS_DELETE_1_2: &str =
 
 /// `spec/vta/dids/list/0.1` — every identity the caller may see, any method
 /// and level, as one `DidSummary` each, paged. Auth: context access per DID.
-pub const TASK_VTA_DIDS_LIST_0_1: &str =
-    <vti_specs::vta::dids::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/list/0.1"
+);
 
 /// `spec/vta/dids/get/0.1` — one identity's `DidSummary`; `notFound` for one
 /// the VTA holds no record of or the caller cannot reach. Its `did` admits
 /// 2,048 characters, so an ML-DSA-65 or -87 `did:key` is asked for at 0.2.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_VTA_DIDS_GET_0_1: &str =
-    <vti_specs::vta::dids::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_GET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::get::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/get/0.1"
+);
 
 /// `spec/vta/dids/get/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// (trust-tasks-tf #1552), which every `did:key` fits, ML-DSA-87's included.
-pub const TASK_VTA_DIDS_GET_0_2: &str =
-    <vti_specs::vta::dids::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_GET_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::get::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/get/0.2"
+);
 
 /// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
 /// level 2 or 3 from a key-role template (`schemaVersion` 3), under preview and
@@ -350,14 +469,20 @@ pub const TASK_VTA_DIDS_GET_0_2: &str =
 /// request with the `previewId`, once its bound step-up is approved, applies
 /// it. Auth: context access and key minting (CONVENTIONS §4, §6, §7).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_VTA_DIDS_CREATE_1_2: &str =
-    <vti_specs::vta::dids::create::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_CREATE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.2"
+);
 
 /// `spec/vta/dids/create/1.3` — as 1.2 over `vta/dids/_shared/0.3`: a signing
 /// role may hold an `mldsa87` key (CONVENTIONS §2.2), and the request's arrays
 /// are bounded.
-pub const TASK_VTA_DIDS_CREATE_1_3: &str =
-    <vti_specs::vta::dids::create::v1_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_CREATE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.3"
+);
 
 /// `spec/vta/dids/keys/list/1.1` — a key-role identity's keys, role by role:
 /// each role's keys and states, the update authority and whether a recovery
@@ -366,8 +491,11 @@ pub const TASK_VTA_DIDS_CREATE_1_3: &str =
 /// identity's context, the `custody` projection for its administrators
 /// (CONVENTIONS §7, §11). `vta/dids:notKeyRoleIdentity` for a level-1
 /// identity.
-pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str =
-    <vti_specs::vta::dids::keys::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::list::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/list/1.1"
+);
 
 /// `spec/vta/dids/update/1.1` — change a key-role identity's non-key members
 /// (services, `alsoKnownAs`, method parameters), under preview and a step-up
@@ -376,12 +504,18 @@ pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str =
 /// and `keyAssurance` are refused (`vta/dids/update:keyMembersManaged`).
 /// Auth: context `admin` or `super-admin` (CONVENTIONS §7).
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_UPDATE_1_1: &str =
-    <vti_specs::vta::dids::update::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_UPDATE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::update::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/update/1.1"
+);
 
 /// `spec/vta/dids/update/1.2` — as 1.1 over `vta/dids/_shared/0.3`.
-pub const TASK_VTA_DIDS_UPDATE_1_2: &str =
-    <vti_specs::vta::dids::update::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_UPDATE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::update::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/update/1.2"
+);
 
 /// `spec/vta/dids/keys/add/1.1` — add a newly minted key to the
 /// `attestation`, `operational` or `messaging` role of a key-role identity,
@@ -389,19 +523,28 @@ pub const TASK_VTA_DIDS_UPDATE_1_2: &str =
 /// moves the update key to its committed successor. Auth: context `admin` or
 /// `super-admin`; `super-admin` for `attestation` (CONVENTIONS §7).
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_KEYS_ADD_1_1: &str =
-    <vti_specs::vta::dids::keys::add::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_ADD_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::add::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/add/1.1"
+);
 
 /// `spec/vta/dids/keys/add/1.2` — as 1.1 over `vta/dids/_shared/0.3`, whose
 /// `KeyType` adds `mldsa87`.
 #[allow(deprecated)] // superseded by 1.3, still served
-pub const TASK_VTA_DIDS_KEYS_ADD_1_2: &str =
-    <vti_specs::vta::dids::keys::add::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_ADD_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::add::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/add/1.2"
+);
 
 /// `spec/vta/dids/keys/add/1.3` — as 1.2, declaring the family codes it
 /// reaches: `vta/dids:methodNotEligible` and `vta/dids:assuranceLevelMismatch`.
-pub const TASK_VTA_DIDS_KEYS_ADD_1_3: &str =
-    <vti_specs::vta::dids::keys::add::v1_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_ADD_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::add::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/add/1.3"
+);
 
 /// `spec/vta/dids/keys/rotate/1.1` — the planned rotation of one role of a
 /// key-role identity, under preview and a step-up bound to it: the `update`
@@ -410,13 +553,19 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_3: &str =
 /// horizon. Auth: context `admin` or `super-admin`; `super-admin` for
 /// `attestation` and `update` (CONVENTIONS §7).
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_KEYS_ROTATE_1_1: &str =
-    <vti_specs::vta::dids::keys::rotate::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_ROTATE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::rotate::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/rotate/1.1"
+);
 
 /// `spec/vta/dids/keys/rotate/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
-pub const TASK_VTA_DIDS_KEYS_ROTATE_1_2: &str =
-    <vti_specs::vta::dids::keys::rotate::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_ROTATE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::rotate::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/rotate/1.2"
+);
 
 /// `spec/vta/dids/keys/retire/1.1` — retire a sound key of a key-role
 /// identity on schedule, under preview and a step-up bound to it: completing
@@ -424,13 +573,19 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_2: &str =
 /// successor), or removing a key `keys/add` added. Auth: context `admin` or
 /// `super-admin`; `super-admin` for `attestation` (CONVENTIONS §7).
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_KEYS_RETIRE_1_1: &str =
-    <vti_specs::vta::dids::keys::retire::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.1"
+);
 
 /// `spec/vta/dids/keys/retire/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
-pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str =
-    <vti_specs::vta::dids::keys::retire::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.2"
+);
 
 /// `spec/vta/dids/keys/revoke/1.1` — revoke a key of a key-role identity for
 /// compromise: no overlap, `revoked` set to `compromisedSince`, an emergency
@@ -438,30 +593,45 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str =
 /// committed routine successor (CONVENTIONS §9). Auth: context `admin` or
 /// `super-admin`; `super-admin` for `update` (CONVENTIONS §7).
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_KEYS_REVOKE_1_1: &str =
-    <vti_specs::vta::dids::keys::revoke::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.1"
+);
 
 /// `spec/vta/dids/keys/revoke/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
-pub const TASK_VTA_DIDS_KEYS_REVOKE_1_2: &str =
-    <vti_specs::vta::dids::keys::revoke::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.2"
+);
 
 /// `spec/vta/dids/upgrade/1.1` — raise an identity's key assurance level,
 /// from level 1 by splitting its single key into roles (CONVENTIONS §3.5).
 /// Auth: `super-admin`.
 #[allow(deprecated)] // superseded by 1.2, still served
-pub const TASK_VTA_DIDS_UPGRADE_1_1: &str =
-    <vti_specs::vta::dids::upgrade::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_UPGRADE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::upgrade::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/upgrade/1.1"
+);
 
 /// `spec/vta/dids/upgrade/1.2` — as 1.1 over `vta/dids/_shared/0.3`, whose
 /// `KeyType` adds `mldsa87`.
-pub const TASK_VTA_DIDS_UPGRADE_1_2: &str =
-    <vti_specs::vta::dids::upgrade::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_UPGRADE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::upgrade::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/upgrade/1.2"
+);
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
 /// will create now, and the tasks that serve each. Auth: any authenticated.
-pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
-    <vti_specs::vta::dids::methods::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::methods::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/methods/list/0.1"
+);
 
 /// `spec/vta/dids/resolve/0.1` — resolve **any** DID through the caller's own
 /// VTA, under its public-hosts-only egress policy, and get the W3C DID
@@ -471,14 +641,20 @@ pub const TASK_VTA_DIDS_METHODS_LIST_0_1: &str =
 /// Its `did` admits 2,048 characters, so an ML-DSA-65 or -87 `did:key` is
 /// resolved at 0.2.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_VTA_DIDS_RESOLVE_0_1: &str =
-    <vti_specs::vta::dids::resolve::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_RESOLVE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::resolve::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/resolve/0.1"
+);
 
 /// `spec/vta/dids/resolve/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// and a request of up to 32,768 bytes (trust-tasks-tf #1552), so an
 /// ML-DSA-87 `did:key` is resolved and a request signed by one fits.
-pub const TASK_VTA_DIDS_RESOLVE_0_2: &str =
-    <vti_specs::vta::dids::resolve::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_DIDS_RESOLVE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::resolve::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/resolve/0.2"
+);
 
 // ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
 //
@@ -489,72 +665,114 @@ pub const TASK_VTA_DIDS_RESOLVE_0_2: &str =
 
 /// `keys/list/0.3` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_LIST_0_3: &str =
-    <vti_specs::keys::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_LIST_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::list::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/list/0.3"
+);
 
 /// `keys/create/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_CREATE_0_2: &str =
-    <vti_specs::keys::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_CREATE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::create::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/create/0.2"
+);
 
 /// `keys/show/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_SHOW_0_2: &str =
-    <vti_specs::keys::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SHOW_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::show::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/show/0.2"
+);
 
 /// `keys/import/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_IMPORT_0_2: &str =
-    <vti_specs::keys::import::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_IMPORT_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::import::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/import/0.2"
+);
 
 /// `keys/import/0.3` — 0.2 without the `privateKeyJwe` carrier: a key arrives
 /// sealed (`privateKeySealed`, v1 or the post-quantum v2) or not at all. 0.1
 /// and 0.2 are still served, and with them the JWE opener; it goes when they
 /// are unpinned.
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_IMPORT_0_3: &str =
-    <vti_specs::keys::import::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_IMPORT_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::import::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/import/0.3"
+);
 
 /// `keys/rename/0.2` — owner namespaces (CONVENTIONS §6).
-pub const TASK_KEYS_RENAME_0_2: &str =
-    <vti_specs::keys::rename::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_RENAME_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::rename::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/rename/0.2"
+);
 
 /// `keys/revoke/0.2` — owner namespaces (CONVENTIONS §6).
-pub const TASK_KEYS_REVOKE_0_2: &str =
-    <vti_specs::keys::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_REVOKE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::revoke::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/revoke/0.2"
+);
 
 /// `keys/set-exportability/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_SET_EXPORTABILITY_0_2: &str =
-    <vti_specs::keys::set_exportability::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SET_EXPORTABILITY_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::set_exportability::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/set-exportability/0.2"
+);
 
 /// `keys/export-secret/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_EXPORT_SECRET_0_2: &str =
-    <vti_specs::keys::export_secret::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_EXPORT_SECRET_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::export_secret::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/export-secret/0.2"
+);
 
 /// `keys/sign/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_SIGN_0_2: &str =
-    <vti_specs::keys::sign::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/sign/0.2"
+);
 
 /// `keys/sign-sshsig/0.2` — owner namespaces (CONVENTIONS §6).
-pub const TASK_KEYS_SIGN_SSHSIG_0_2: &str =
-    <vti_specs::keys::sign_sshsig::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_SSHSIG_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_sshsig::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/sign-sshsig/0.2"
+);
 
 /// `keys/sign-jws/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_SIGN_JWS_0_2: &str =
-    <vti_specs::keys::sign_jws::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_JWS_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_jws::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/sign-jws/0.2"
+);
 
 /// `keys/sign-csr/0.2` — owner namespaces (CONVENTIONS §6).
-pub const TASK_KEYS_SIGN_CSR_0_2: &str =
-    <vti_specs::keys::sign_csr::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_CSR_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_csr::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/sign-csr/0.2"
+);
 
 /// `keys/sign-document/0.2` — owner namespaces (CONVENTIONS §6).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str =
-    <vti_specs::keys::sign_document::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.2"
+);
 
 // ─── Keys over keys/_shared/0.3: ML-DSA-87 ─────────────────────────────────
 //
@@ -564,47 +782,74 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str =
 // `mldsa87` key or an `ML-DSA-87` signature, since its schema lists neither.
 
 /// `keys/list/0.4` — `keys/list/0.3` over `keys/_shared/0.3`.
-pub const TASK_KEYS_LIST_0_4: &str =
-    <vti_specs::keys::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_LIST_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::list::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/list/0.4"
+);
 
 /// `keys/create/0.3` — `keys/create/0.2` over `keys/_shared/0.3`.
-pub const TASK_KEYS_CREATE_0_3: &str =
-    <vti_specs::keys::create::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_CREATE_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::create::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/create/0.3"
+);
 
 /// `keys/show/0.3` — `keys/show/0.2` over `keys/_shared/0.3`.
-pub const TASK_KEYS_SHOW_0_3: &str =
-    <vti_specs::keys::show::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SHOW_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::show::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/show/0.3"
+);
 
 /// `keys/import/0.4` — `keys/import/0.3` over `keys/_shared/0.3`.
-pub const TASK_KEYS_IMPORT_0_4: &str =
-    <vti_specs::keys::import::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_IMPORT_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::import::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/import/0.4"
+);
 
 /// `keys/set-exportability/0.3` — `keys/set-exportability/0.2` over
 /// `keys/_shared/0.3`.
-pub const TASK_KEYS_SET_EXPORTABILITY_0_3: &str =
-    <vti_specs::keys::set_exportability::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SET_EXPORTABILITY_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::set_exportability::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/set-exportability/0.3"
+);
 
 /// `keys/export-secret/0.3` — `keys/export-secret/0.2` over `keys/_shared/0.3`.
-pub const TASK_KEYS_EXPORT_SECRET_0_3: &str =
-    <vti_specs::keys::export_secret::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_EXPORT_SECRET_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::export_secret::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/export-secret/0.3"
+);
 
 /// `keys/sign/0.3` — `keys/sign/0.2`, and an ML-DSA-87 key signs as
 /// `ML-DSA-87`.
-pub const TASK_KEYS_SIGN_0_3: &str =
-    <vti_specs::keys::sign::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/sign/0.3"
+);
 
 /// `keys/sign-jws/0.3` — `keys/sign-jws/0.2`, and an ML-DSA-87 key signs with
 /// `alg` `ML-DSA-87` (RFC 9964).
-pub const TASK_KEYS_SIGN_JWS_0_3: &str =
-    <vti_specs::keys::sign_jws::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_JWS_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_jws::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/sign-jws/0.3"
+);
 
 /// `keys/sign-document/0.3` — `keys/sign-document/0.2`, and an ML-DSA-87 key
 /// signs as `mldsa87-jcs-2024` (ML-DSA-87 over JCS hash data with SHA-512,
 /// `proofValue` base58btc). A signer DID over the 2,048 characters `signerDid`
 /// admits is refused `failedPrecondition` before signing.
 #[allow(deprecated)] // superseded by 0.4, still served
-pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str =
-    <vti_specs::keys::sign_document::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.3"
+);
 
 /// `keys/sign-document/0.4` — `keys/sign-document/0.3`, and an ML-DSA-44 or
 /// ML-DSA-65 key signs as the W3C Quantum-Resistant `mldsa44-jcs-2024`
@@ -615,16 +860,22 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_3: &str =
 /// addition. A signer DID over the 2,048 characters its `signerDid` admits is
 /// refused `failedPrecondition` before signing.
 #[allow(deprecated)] // superseded by 0.5, still served
-pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str =
-    <vti_specs::keys::sign_document::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.4"
+);
 
 /// `keys/sign-document/0.5` — `keys/sign-document/0.4` (which it extends), with
 /// `signerDid` admitting 4,096 characters instead of 2,048, so an ML-DSA-65 or
 /// ML-DSA-87 key's own `did:key` (at most 3,552 characters) may sign. A signer
 /// DID over 4,096 characters is still refused `failedPrecondition` before
 /// signing.
-pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str =
-    <vti_specs::keys::sign_document::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_5::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.5"
+);
 
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
 
@@ -696,16 +947,22 @@ pub const TASK_KEYS_IMPORT_0_1: &str = "https://trusttasks.org/spec/keys/import/
 /// unverified wrapping key is one the transport's intermediary may have chosen.
 /// Replaces `GET /keys/import/wrapping-key`.
 #[allow(deprecated)] // superseded, still served
-pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_1: &str =
-    <vti_specs::keys::import_wrapping_key::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::import_wrapping_key::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/import-wrapping-key/0.1"
+);
 
 /// `spec/keys/import-wrapping-key/0.2` — [`TASK_KEYS_IMPORT_WRAPPING_KEY_0_1`]
 /// plus `kemKey`, an X-Wing key generated with the wrapping key for this
 /// response alone. A client seals to it under the post-quantum sealed transfer
 /// v2; the VTA opens a bundle of either version with the one key pair's
 /// private halves.
-pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_2: &str =
-    <vti_specs::keys::import_wrapping_key::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_2: &str = spec_uri!(
+    core,
+    vti_specs::keys::import_wrapping_key::v0_2::Payload,
+    "https://trusttasks.org/spec/keys/import-wrapping-key/0.2"
+);
 
 /// `spec/vta/keys/rename/1.0` — rename a key's identifier.
 /// Payload: [`crate::protocols::key_management::rename::RenameKeyBody`].
@@ -773,8 +1030,11 @@ pub const TASK_KEYS_SIGN_0_1: &str = "https://trusttasks.org/spec/keys/sign/0.1"
 // The 0.1 version, superseded by 0.2: named directly, since the SDK's
 // `sign_sshsig` types are 0.2's.
 #[allow(deprecated)]
-pub const TASK_KEYS_SIGN_SSHSIG_0_1: &str =
-    <vti_specs::keys::sign_sshsig::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_SSHSIG_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_sshsig::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-sshsig/0.1"
+);
 
 /// `keys/sign-jws/0.1` — a compact JWS from a key the VTA holds. The VTA sets
 /// `alg` from the key and builds the signing input itself, so the result
@@ -784,8 +1044,11 @@ pub const TASK_KEYS_SIGN_SSHSIG_0_1: &str =
 // The 0.1 version, superseded by 0.2: named directly, since the SDK's
 // `sign_jws` types are 0.2's.
 #[allow(deprecated)]
-pub const TASK_KEYS_SIGN_JWS_0_1: &str =
-    <vti_specs::keys::sign_jws::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_JWS_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_jws::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-jws/0.1"
+);
 
 /// `keys/sign-csr/0.1` — a PKCS#10 certificate signing request for a key the
 /// VTA holds, built by the VTA from a structured subject and the key's own
@@ -795,8 +1058,11 @@ pub const TASK_KEYS_SIGN_JWS_0_1: &str =
 // The 0.1 version, superseded by 0.2: named directly, since the SDK's
 // `sign_csr` types are 0.2's.
 #[allow(deprecated)]
-pub const TASK_KEYS_SIGN_CSR_0_1: &str =
-    <vti_specs::keys::sign_csr::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_CSR_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_csr::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-csr/0.1"
+);
 
 /// `keys/sign-document/0.1` — an `eddsa-jcs-2022` proof over a JSON document
 /// that names its signer, from a key the VTA holds, made only as the DID the
@@ -806,8 +1072,11 @@ pub const TASK_KEYS_SIGN_CSR_0_1: &str =
 // The 0.1 version, superseded by 0.2: named directly, since the SDK's
 // `sign_document` types are 0.2's.
 #[allow(deprecated)]
-pub const TASK_KEYS_SIGN_DOCUMENT_0_1: &str =
-    <vti_specs::keys::sign_document::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_KEYS_SIGN_DOCUMENT_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.1"
+);
 
 /// `spec/vta/keys/derive-and-sign/1.0` — derive a key at a BIP-32 path from the
 /// seed, sign a base64url payload, and return `{ public_key, signature }`
@@ -858,21 +1127,30 @@ pub const TASK_SEEDS_ROTATE_1_0: &str = "https://trusttasks.org/spec/vta/seeds/r
 ///
 /// A kind absent from the answer has never been configured; a kind present
 /// with `enabled: false` is known and deliberately not advertised.
-pub const TASK_SERVICES_LIST_1_1: &str =
-    <vti_specs::vta::services::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_LIST_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::list::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/services/list/1.1"
+);
 
 /// `spec/vta/services/get/1.1` — one transport's current state.
 /// Payload: `{ service }`. Auth: super-admin.
-pub const TASK_SERVICES_GET_1_1: &str =
-    <vti_specs::vta::services::get::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_GET_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::get::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/services/get/1.1"
+);
 
 /// `spec/vta/services/enable/1.1` — advertise a transport.
 /// Payload: `{ service, config }`. Auth: super-admin.
 ///
 /// Not idempotent on purpose: enabling one already enabled is a conflict, so a
 /// typo cannot quietly re-point a working transport.
-pub const TASK_SERVICES_ENABLE_1_1: &str =
-    <vti_specs::vta::services::enable::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_ENABLE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::enable::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/services/enable/1.1"
+);
 
 /// `spec/vta/services/update/1.2` — replace the settings on a transport that
 /// is already advertised. Payload: `{ service, config, drainTtlSeconds? }`.
@@ -881,8 +1159,11 @@ pub const TASK_SERVICES_ENABLE_1_1: &str =
 /// delivery; one mediator carrying both drains once for both.
 ///
 /// Refused when the transport is not enabled — that case is `enable`.
-pub const TASK_SERVICES_UPDATE_1_2: &str =
-    <vti_specs::vta::services::update::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_UPDATE_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::update::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/services/update/1.2"
+);
 
 /// `spec/vta/services/disable/1.1` — stop advertising a transport.
 /// Payload: `{ service, drainTtlSeconds? }`. Auth: super-admin.
@@ -891,8 +1172,11 @@ pub const TASK_SERVICES_UPDATE_1_2: &str =
 /// TTL is a request rather than an instruction: over a DIDComm-carried task the
 /// agent enforces a floor, because tearing down the mediator the request
 /// arrived through would discard the reply. Read `drainEndsAt` in the result.
-pub const TASK_SERVICES_DISABLE_1_1: &str =
-    <vti_specs::vta::services::disable::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_DISABLE_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::disable::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/services/disable/1.1"
+);
 
 /// `spec/vta/services/rollback/1.2` — restore a transport's previous settings
 /// by writing a NEW log entry. Payload: `{ service, drainTtlSeconds? }`. Auth:
@@ -901,14 +1185,20 @@ pub const TASK_SERVICES_DISABLE_1_1: &str =
 /// May legitimately write nothing: if the previous state already equals the
 /// current one it answers `kind: noOp` with no `logEntryVersionId`, which is a
 /// success — the requested state holds.
-pub const TASK_SERVICES_ROLLBACK_1_2: &str =
-    <vti_specs::vta::services::rollback::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_ROLLBACK_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::rollback::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/services/rollback/1.2"
+);
 
 /// `spec/vta/services/drain/list/1.1` — DIDComm mediators still accepting
 /// delivery after being unadvertised, each with its `drainEndsAt`. Payload:
 /// empty. Auth: super-admin.
-pub const TASK_SERVICES_DRAIN_LIST_1_1: &str =
-    <vti_specs::vta::services::drain::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_DRAIN_LIST_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::drain::list::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/services/drain/list/1.1"
+);
 
 /// `spec/vta/services/drain/cancel/1.0` — end a drain early.
 /// Payload: `{ mediatorDid }`. Auth: super-admin.
@@ -922,8 +1212,11 @@ pub const TASK_SERVICES_DRAIN_CANCEL_1_0: &str =
 /// sender's last-seen mediator over a window, across every mediated transport.
 /// Payload: `{ since?, until? }`. Auth: super-admin — it is a contact log of
 /// other parties' DIDs.
-pub const TASK_SERVICES_REPORT_0_2: &str =
-    <vti_specs::vta::services::report::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_SERVICES_REPORT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::services::report::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/services/report/0.2"
+);
 
 // ─── Audit slice (canonical spec/audit/*, plus spec/vta/audit/*) ─────────
 
@@ -945,8 +1238,11 @@ pub const TASK_AUDIT_VERIFY_0_1: &str = "https://trusttasks.org/spec/audit/verif
 ///
 /// Auth: unrestricted admin for the whole-log tail; a context-scoped
 /// admin must supply `contextId` within their own scope.
-pub const TASK_AUDIT_LIST_0_2: &str =
-    <vti_specs::audit::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_AUDIT_LIST_0_2: &str = spec_uri!(
+    core,
+    vti_specs::audit::list::v0_2::Payload,
+    "https://trusttasks.org/spec/audit/list/0.2"
+);
 
 /// `spec/vta/audit/get-retention/1.0` — read the current retention
 /// period. Payload:
@@ -1206,63 +1502,93 @@ pub const TASK_VTA_MEMORY_LIST_0_1: &str = "https://trusttasks.org/spec/vta/memo
 /// precondition is `versionConflict` carrying the current version and value
 /// (#2115). Auth: `memoryWrite` + context access.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent
-pub const TASK_VTA_MEMORY_PUT_0_2: &str =
-    <vti_specs::vta::memory::put::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_PUT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::put::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/memory/put/0.2"
+);
 
 /// `spec/vta/memory/delete/0.2` — forget a memory item, leaving a tombstone the
 /// change feed carries; optionally conditional on its version. Auth:
 /// `memoryWrite` + context access.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent
-pub const TASK_VTA_MEMORY_DELETE_0_2: &str =
-    <vti_specs::vta::memory::delete::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_DELETE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::delete::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/memory/delete/0.2"
+);
 
 /// `spec/vta/memory/list/0.2` — a page of a context's memory: a snapshot
 /// (prefix, cursor) or the change feed from `sinceVersion`, tombstones
 /// included. Auth: `memoryRead` + context access.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent
-pub const TASK_VTA_MEMORY_LIST_0_2: &str =
-    <vti_specs::vta::memory::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_LIST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::list::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/memory/list/0.2"
+);
 
 /// `spec/vta/memory/get/0.1` — up to 256 named memory items, each answered in
 /// `items`, `missing` or `deferred`. Auth: `memoryRead` + context access.
 #[allow(deprecated)] // superseded by 0.2, and still served and sent
-pub const TASK_VTA_MEMORY_GET_0_1: &str =
-    <vti_specs::vta::memory::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_GET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::get::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/memory/get/0.1"
+);
 
 /// `spec/vta/memory/put/0.3` — 0.2's put, with the `purpose` the caller will
 /// use a conflict's disclosed value for (VTI-ACL-100 – 110); a purpose its
 /// entry does not grant is `purposeNotGranted`.
-pub const TASK_VTA_MEMORY_PUT_0_3: &str =
-    <vti_specs::vta::memory::put::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_PUT_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::put::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/memory/put/0.3"
+);
 
 /// `spec/vta/memory/delete/0.3` — 0.2's delete, with a `purpose` as
 /// [`TASK_VTA_MEMORY_PUT_0_3`].
-pub const TASK_VTA_MEMORY_DELETE_0_3: &str =
-    <vti_specs::vta::memory::delete::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_DELETE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::delete::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/memory/delete/0.3"
+);
 
 /// `spec/vta/memory/list/0.3` — 0.2's list, with the `purpose` the caller will
 /// use the values for; a listing with values is refused for a purpose the
 /// caller's entry does not grant.
 #[allow(deprecated)] // superseded by 0.4, and still served and sent
-pub const TASK_VTA_MEMORY_LIST_0_3: &str =
-    <vti_specs::vta::memory::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_LIST_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::list::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/memory/list/0.3"
+);
 
 /// `spec/vta/memory/get/0.2` — 0.1's get, with the `purpose` the caller will
 /// use the items for; every recall is purpose-bound.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent
-pub const TASK_VTA_MEMORY_GET_0_2: &str =
-    <vti_specs::vta::memory::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_GET_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::get::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/memory/get/0.2"
+);
 
 /// `spec/vta/memory/list/0.4` — 0.3's list, each item naming its `writer`:
 /// the DID the VTA authenticated as the caller of the write that produced it,
 /// or null where it holds no record.
-pub const TASK_VTA_MEMORY_LIST_0_4: &str =
-    <vti_specs::vta::memory::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_LIST_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::list::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/memory/list/0.4"
+);
 
 /// `spec/vta/memory/get/0.3` — 0.2's get, each item naming its `writer`, as
 /// [`TASK_VTA_MEMORY_LIST_0_4`].
-pub const TASK_VTA_MEMORY_GET_0_3: &str =
-    <vti_specs::vta::memory::get::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_MEMORY_GET_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::memory::get::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/memory/get/0.3"
+);
 
 /// `spec/rooms/keys/present/0.2` — an agent asks the VTA holding its
 /// principal's room credentials to mint a presentation for **one** room
@@ -1279,8 +1605,11 @@ pub const TASK_ROOMS_KEYS_PRESENT_0_2: &str = "https://trusttasks.org/spec/rooms
 /// identifier recorded in the VTA's audit row and nothing else. Neither affects
 /// authorization. Auth: `roomPresent` capability, plus context access for the principal's
 /// key.
-pub const TASK_ROOMS_KEYS_PRESENT_0_3: &str =
-    <vti_specs::rooms::keys::present::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_PRESENT_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::present::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/present/0.3"
+);
 
 /// `spec/rooms/keys/open/0.2` — an agent sends a sealed record and gets its
 /// plaintext; the key never crosses. `unknownEpoch` declares its `details`:
@@ -1288,22 +1617,31 @@ pub const TASK_ROOMS_KEYS_PRESENT_0_3: &str =
 /// chain does not reach the epoch) or `removed` (never retry).
 /// Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by 0.3, and still served
-pub const TASK_ROOMS_KEYS_OPEN_0_2: &str =
-    <vti_specs::rooms::keys::open::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_OPEN_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::open::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/open/0.2"
+);
 
 /// `spec/rooms/keys/open/0.3` — 0.2's, with the `purpose` the caller will use what
 /// it opens for (VTI-ACL-100 – 110); a purpose its entry does not grant is
 /// `purposeNotGranted`.
-pub const TASK_ROOMS_KEYS_OPEN_0_3: &str =
-    <vti_specs::rooms::keys::open::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_OPEN_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::open::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/open/0.3"
+);
 
 /// `spec/rooms/keys/key-package/0.2` — mint an MLS KeyPackage so a room's owner has
 /// something to add; the KeyPackage already held for the same room, member and
 /// invitation is returned (`alreadyMinted: true`) while it is outstanding, so any
 /// surface can finish an acceptance another began. Auth: a valid invitation for that
 /// room, required.
-pub const TASK_ROOMS_KEYS_KEY_PACKAGE_0_2: &str =
-    <vti_specs::rooms::keys::key_package::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_KEY_PACKAGE_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::key_package::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/key-package/0.2"
+);
 
 /// `spec/rooms/keys/welcome/0.1` — a room's owner delivers an MLS Welcome and
 /// this VTA joins the group. Auth: the invitation, consumed.
@@ -1364,21 +1702,30 @@ pub const TASK_ROOMS_KEYS_READ_0_1: &str = "https://trusttasks.org/spec/rooms/ke
 /// within the response's size or time budget. Repairs are made once per request. Auth:
 /// `roomOpen` capability. The version this SDK sends.
 #[allow(deprecated)] // superseded by 0.3, and still served
-pub const TASK_ROOMS_KEYS_READ_0_2: &str =
-    <vti_specs::rooms::keys::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read/0.2"
+);
 
 /// `spec/rooms/keys/read/0.3` — 0.2's, with the `purpose` the caller will use what
 /// it opens for (VTI-ACL-100 – 110); a purpose its entry does not grant is
 /// `purposeNotGranted`.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_READ_0_3: &str =
-    <vti_specs::rooms::keys::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read/0.3"
+);
 
 /// `spec/rooms/keys/read/0.4` — [`TASK_ROOMS_KEYS_READ_0_3`], its `createdBy` admitting a 4,096-character DID
 /// (`rooms/_shared/0.4`), so a record written by a member identified by an ML-DSA-65 or
 /// ML-DSA-87 `did:key` is answered (trust-tasks-tf #1552).
-pub const TASK_ROOMS_KEYS_READ_0_4: &str =
-    <vti_specs::rooms::keys::read::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_0_4: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read::v0_4::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read/0.4"
+);
 
 /// `spec/rooms/keys/browse/0.3` — list a room's records at its host, and check the
 /// listing against what the host committed to, with the room's `lastPrune` passed through
@@ -1388,16 +1735,22 @@ pub const TASK_ROOMS_KEYS_READ_0_4: &str =
 /// Never returns bodies; that is a property of the task rather than of the tier,
 /// and is why browsing and reading are two. Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by 0.4, and still served
-pub const TASK_ROOMS_KEYS_BROWSE_0_3: &str =
-    <vti_specs::rooms::keys::browse::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_BROWSE_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::browse::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/browse/0.3"
+);
 
 /// `spec/rooms/keys/browse/0.4` — [`TASK_ROOMS_KEYS_BROWSE_0_3`], its rows the
 /// `RecordMetadataV3` the host's `rooms/records/list/0.6` serves, passed through exactly as
 /// served: `createdAt` and `bodyStoredAt`, `createdBy` (`open` and `attributed`), `kind`
 /// (`open`) and `blobs`. Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by 0.5, and still served
-pub const TASK_ROOMS_KEYS_BROWSE_0_4: &str =
-    <vti_specs::rooms::keys::browse::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_BROWSE_0_4: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::browse::v0_4::Payload,
+    "https://trusttasks.org/spec/rooms/keys/browse/0.4"
+);
 
 /// `spec/rooms/keys/browse/0.5` — [`TASK_ROOMS_KEYS_BROWSE_0_4`], and `order` passed
 /// through to the host's `rooms/records/list/0.7` (`newestFirst` opens a conversation at
@@ -1405,8 +1758,11 @@ pub const TASK_ROOMS_KEYS_BROWSE_0_4: &str =
 /// come back for the next (trust-tasks-tf #1088). Auth: `roomOpen` capability. Sent to a
 /// VTA that predates 0.6.
 #[allow(deprecated)] // superseded by 0.6, and still served
-pub const TASK_ROOMS_KEYS_BROWSE_0_5: &str =
-    <vti_specs::rooms::keys::browse::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_BROWSE_0_5: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::browse::v0_5::Payload,
+    "https://trusttasks.org/spec/rooms/keys/browse/0.5"
+);
 
 /// `spec/rooms/keys/browse/0.6` — [`TASK_ROOMS_KEYS_BROWSE_0_5`], and `beforeVersion`
 /// passed through to the host's `rooms/records/list/0.8`: an exclusive upper bound on
@@ -1414,14 +1770,20 @@ pub const TASK_ROOMS_KEYS_BROWSE_0_5: &str =
 /// keeping the host's cursor (trust-tasks-tf #1289). A host that cannot apply it is
 /// `hostRefused`. Auth: `roomOpen` capability. Sent to a VTA that predates 0.7.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_BROWSE_0_6: &str =
-    <vti_specs::rooms::keys::browse::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_BROWSE_0_6: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::browse::v0_6::Payload,
+    "https://trusttasks.org/spec/rooms/keys/browse/0.6"
+);
 
 /// `spec/rooms/keys/browse/0.7` — [`TASK_ROOMS_KEYS_BROWSE_0_6`], its member and `createdBy` admitting a
 /// 4,096-character DID (`rooms/_shared/0.4`, trust-tasks-tf #1552). Auth: `roomOpen`
 /// capability. The version this SDK sends.
-pub const TASK_ROOMS_KEYS_BROWSE_0_7: &str =
-    <vti_specs::rooms::keys::browse::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_BROWSE_0_7: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::browse::v0_7::Payload,
+    "https://trusttasks.org/spec/rooms/keys/browse/0.7"
+);
 
 /// `spec/rooms/keys/seal/0.2` — seal one record body with the room's current epoch key;
 /// it does not write. With `signAsPrincipal` the VTA signs the
@@ -1429,16 +1791,22 @@ pub const TASK_ROOMS_KEYS_BROWSE_0_7: &str =
 /// record is attributed to the member rather than to the client that wrote it. Auth:
 /// `roomOpen` capability; `signAsPrincipal` is refused to a delegate.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent
-pub const TASK_ROOMS_KEYS_SEAL_0_2: &str =
-    <vti_specs::rooms::keys::seal::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_SEAL_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::seal::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/seal/0.2"
+);
 
 /// `spec/rooms/keys/seal/0.3` — [`TASK_ROOMS_KEYS_SEAL_0_2`], accepting under
 /// `signAsPrincipal` a body carrying `kind`, `inReplyTo`, `writtenAt` or `editedAt`, or a
 /// file with `width`, `height` or `preview`, which 0.2 refuses `bodyInvalid`. The key holder
 /// does not check them against the room's `recordMembers`: that is the writer's rule. A VTA
 /// serves both; this SDK still sends 0.2.
-pub const TASK_ROOMS_KEYS_SEAL_0_3: &str =
-    <vti_specs::rooms::keys::seal::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_SEAL_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::seal::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/seal/0.3"
+);
 
 /// `spec/rooms/keys/act/0.8` — the member's own client hands the VTA an unsigned
 /// host-bound room request, or a request to a community about the rooms it offers the
@@ -1450,15 +1818,21 @@ pub const TASK_ROOMS_KEYS_SEAL_0_3: &str =
 /// `rooms/records/retention/set/0.1` as `admin`. Auth: `roomPresent` capability; refused to
 /// a delegate, which uses `present`.
 #[allow(deprecated)] // superseded by 0.9, and still served: pnm-browser-plugin sends 0.8
-pub const TASK_ROOMS_KEYS_ACT_0_8: &str =
-    <vti_specs::rooms::keys::act::v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_8: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_8::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.8"
+);
 
 /// `spec/rooms/keys/act/0.9` — [`TASK_ROOMS_KEYS_ACT_0_8`], with `rooms/records/put/0.4`
 /// in its table, so a member writes an open room's file record. Superseded by 0.10, and
 /// still served for a client not yet moved.
 #[allow(deprecated)] // superseded by 0.10, and still served: a client not yet moved sends 0.9
-pub const TASK_ROOMS_KEYS_ACT_0_9: &str =
-    <vti_specs::rooms::keys::act::v0_9::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_9: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_9::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.9"
+);
 
 /// `spec/rooms/keys/act/0.10` — [`TASK_ROOMS_KEYS_ACT_0_9`], with
 /// `vtc/rooms/memberships/list/0.2` among its community types, so a member reads where each
@@ -1466,16 +1840,22 @@ pub const TASK_ROOMS_KEYS_ACT_0_9: &str =
 /// their admissions are `suspended`. The version this SDK sends; a VTA still serves 0.9,
 /// and 0.8, which `pnm-browser-plugin` sends.
 #[allow(deprecated)] // superseded by 0.11, and still served and sent
-pub const TASK_ROOMS_KEYS_ACT_0_10: &str =
-    <vti_specs::rooms::keys::act::v0_10::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_10: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_10::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.10"
+);
 
 /// `spec/rooms/keys/act/0.11` — [`TASK_ROOMS_KEYS_ACT_0_10`], with
 /// `rooms/records/put/0.5` (`write`), `rooms/records/list/0.6` and `rooms/records/get/0.3`
 /// (`read`) in its table, so a member writes a message, a reply or a reaction to an open
 /// room. A VTA serves it beside 0.10, which this SDK still sends.
 #[allow(deprecated)] // superseded by 0.12, and still served and sent
-pub const TASK_ROOMS_KEYS_ACT_0_11: &str =
-    <vti_specs::rooms::keys::act::v0_11::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_11: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_11::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.11"
+);
 
 /// `spec/rooms/keys/act/0.12` — [`TASK_ROOMS_KEYS_ACT_0_11`], with `rooms/watch/0.1`
 /// (`read`) in its table, for a client that receives Trust Task documents at an address of
@@ -1483,22 +1863,31 @@ pub const TASK_ROOMS_KEYS_ACT_0_11: &str =
 /// member's (Producer item 6). A client with no such address asks its VTA to watch for it
 /// with [`TASK_ROOMS_KEYS_WATCH_0_1`].
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_ACT_0_12: &str =
-    <vti_specs::rooms::keys::act::v0_12::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_12: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_12::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.12"
+);
 
 /// `spec/rooms/keys/act/0.13` — [`TASK_ROOMS_KEYS_ACT_0_12`], the document's `issuer` and `recipient` and the
 /// response's `principal` admitting a 4,096-character DID, so a member identified by an
 /// ML-DSA-65 or ML-DSA-87 `did:key` acts (trust-tasks-tf #1552). The table is 0.12's.
-pub const TASK_ROOMS_KEYS_ACT_0_13: &str =
-    <vti_specs::rooms::keys::act::v0_13::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_ACT_0_13: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::act::v0_13::Payload,
+    "https://trusttasks.org/spec/rooms/keys/act/0.13"
+);
 
 /// `spec/rooms/keys/watch/0.1` — a member's own client asks its VTA to watch up to 64 rooms
 /// at one host for it: the VTA arms `rooms/watch/0.1` at the host for each room as the
 /// member, at an address of its own used for that one watch, and passes each signal on to
 /// the client with [`TASK_ROOMS_KEYS_CHANGED_0_1`]. One outcome per room.
 #[allow(deprecated)] // superseded by 0.2, and still served and sent for one-shot watches
-pub const TASK_ROOMS_KEYS_WATCH_0_1: &str =
-    <vti_specs::rooms::keys::watch::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_WATCH_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::watch::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/watch/0.1"
+);
 
 /// `spec/rooms/keys/watch/0.2` — [`TASK_ROOMS_KEYS_WATCH_0_1`], and `live: true`: the VTA
 /// arms `rooms/watch/0.2` live at the host and passes on **every** signal, not just the
@@ -1506,13 +1895,19 @@ pub const TASK_ROOMS_KEYS_WATCH_0_1: &str =
 /// Only on a room whose signal delay is `none`; the host's refusal is reported as
 /// `hostRefused` with `hostCode` `rooms/watch:liveNotPermitted` (trust-tasks-tf #1087).
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_WATCH_0_2: &str =
-    <vti_specs::rooms::keys::watch::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_WATCH_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::watch::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/watch/0.2"
+);
 
 /// `spec/rooms/keys/watch/0.3` — [`TASK_ROOMS_KEYS_WATCH_0_2`], its `member` and `host` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552).
-pub const TASK_ROOMS_KEYS_WATCH_0_3: &str =
-    <vti_specs::rooms::keys::watch::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_WATCH_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::watch::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/watch/0.3"
+);
 
 /// `spec/rooms/keys/changed/0.1` — the VTA passes a room host's signal on to the client that
 /// armed the watch with [`TASK_ROOMS_KEYS_WATCH_0_1`]: the room, the member, the host and the
@@ -1520,21 +1915,30 @@ pub const TASK_ROOMS_KEYS_WATCH_0_3: &str =
 /// `task-consent/granted` is. Not in [`ALL_URIS`]: a VTA sends it and serves nothing under
 /// it.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_CHANGED_0_1: &str =
-    <vti_specs::rooms::keys::changed::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_CHANGED_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::changed::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/changed/0.1"
+);
 
 /// `spec/rooms/keys/changed/0.2` — [`TASK_ROOMS_KEYS_CHANGED_0_1`], its `member` and `host` admitting a 4,096-character
 /// DID. Sent in place of 0.1 only where 0.1 cannot carry the member or host (a watch armed
 /// at [`TASK_ROOMS_KEYS_WATCH_0_3`] for such a member). Not in [`ALL_URIS`]: sent, never
 /// served.
-pub const TASK_ROOMS_KEYS_CHANGED_0_2: &str =
-    <vti_specs::rooms::keys::changed::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_CHANGED_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::changed::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/changed/0.2"
+);
 
 /// `rooms/changed/0.1` — a room's host tells a watch's address that the room moved past
 /// the version its member had read to: the room and its latest version, nothing about what
 /// changed, and no response. A VTA receives it when its own DID is the address.
-pub const TASK_ROOMS_CHANGED_0_1: &str =
-    <vti_specs::rooms::changed::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_CHANGED_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::changed::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/changed/0.1"
+);
 
 /// `spec/rooms/keys/file-key/0.2` — one file's key, for the member's own client to
 /// seal or open that file itself, so file bytes never pass through the VTA. A third
@@ -1542,35 +1946,50 @@ pub const TASK_ROOMS_CHANGED_0_1: &str =
 /// after the member's removal, which no commit will make derivable. Auth: `roomOpen`
 /// capability.
 #[allow(deprecated)] // superseded by 0.3, and still served
-pub const TASK_ROOMS_KEYS_FILE_KEY_0_2: &str =
-    <vti_specs::rooms::keys::file_key::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_FILE_KEY_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::file_key::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/file-key/0.2"
+);
 
 /// `spec/rooms/keys/file-key/0.3` — 0.2's, with the `purposeOfUse` the caller will use what
 /// it opens for (VTI-ACL-100 – 110); a purpose its entry does not grant is
 /// `purposeNotGranted`.
-pub const TASK_ROOMS_KEYS_FILE_KEY_0_3: &str =
-    <vti_specs::rooms::keys::file_key::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_FILE_KEY_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::file_key::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/file-key/0.3"
+);
 
 /// `spec/rooms/keys/list/0.2` — which rooms this VTA can open, and how far back each
 /// reads: one entry per room **and member** (each names its `member`), for the members
 /// the caller may act as; `includePersonal` adds each entry's personal label
 /// (`rooms/keys/label/0.1`). Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by 0.3, still served for older clients.
-pub const TASK_ROOMS_KEYS_LIST_0_2: &str =
-    <vti_specs::rooms::keys::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_LIST_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::list::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/list/0.2"
+);
 
 /// `spec/rooms/keys/list/0.3` — [`TASK_ROOMS_KEYS_LIST_0_2`], with `includePersonal` also
 /// adding each entry's read marker ([`TASK_ROOMS_KEYS_READ_MARKER_SET_0_1`]) where one is
 /// held. Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_LIST_0_3: &str =
-    <vti_specs::rooms::keys::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_LIST_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::list::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/keys/list/0.3"
+);
 
 /// `spec/rooms/keys/list/0.4` — [`TASK_ROOMS_KEYS_LIST_0_3`], each entry's `member` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552). Older versions leave out an entry whose member they cannot
 /// carry. Auth: `roomOpen` capability.
-pub const TASK_ROOMS_KEYS_LIST_0_4: &str =
-    <vti_specs::rooms::keys::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_LIST_0_4: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::list::v0_4::Payload,
+    "https://trusttasks.org/spec/rooms/keys/list/0.4"
+);
 
 /// `spec/rooms/keys/read-marker/set/0.1` — tell the VTA where the member has now seen one
 /// room's conversation up to, so every one of their devices agrees on what is unread. Only
@@ -1579,65 +1998,95 @@ pub const TASK_ROOMS_KEYS_LIST_0_4: &str =
 /// the member's own clients. Auth: `roomOpen` capability, and acting as the named `member`;
 /// a delegate is refused.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_1: &str =
-    <vti_specs::rooms::keys::read_marker::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read_marker::set::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read-marker/set/0.1"
+);
 
 /// `spec/rooms/keys/read-marker/set/0.2` — [`TASK_ROOMS_KEYS_READ_MARKER_SET_0_1`], its `member` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552).
-pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_2: &str =
-    <vti_specs::rooms::keys::read_marker::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_MARKER_SET_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read_marker::set::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read-marker/set/0.2"
+);
 
 /// `spec/rooms/keys/read-marker/moved/0.1` — the VTA tells the member's other clients
 /// watching a room ([`TASK_ROOMS_KEYS_WATCH_0_1`]) that the member's read marker moved: the
 /// room, the member and the marker in force, no response. Not in [`ALL_URIS`]: a VTA sends
 /// it and serves nothing under it.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1: &str =
-    <vti_specs::rooms::keys::read_marker::moved::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read_marker::moved::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read-marker/moved/0.1"
+);
 
 /// `spec/rooms/keys/read-marker/moved/0.2` — [`TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_1`], its `member` admitting a 4,096-character DID.
 /// Sent in place of 0.1 only where 0.1 cannot carry the member. Not in [`ALL_URIS`].
-pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2: &str =
-    <vti_specs::rooms::keys::read_marker::moved::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_READ_MARKER_MOVED_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::read_marker::moved::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/read-marker/moved/0.2"
+);
 
 /// `spec/rooms/keys/label/0.1` — set, change or remove the member's own private
 /// name, description, notes and tags for one room they hold, kept by this VTA
 /// beside the group state and sent nowhere else. Auth: `roomOpen` capability, and
 /// acting as the named `member`; a delegate is refused.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_LABEL_0_1: &str =
-    <vti_specs::rooms::keys::label::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_LABEL_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::label::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/label/0.1"
+);
 
 /// `spec/rooms/keys/label/0.2` — [`TASK_ROOMS_KEYS_LABEL_0_1`], its `member` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552). Auth: as 0.1.
-pub const TASK_ROOMS_KEYS_LABEL_0_2: &str =
-    <vti_specs::rooms::keys::label::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_LABEL_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::label::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/label/0.2"
+);
 
 /// `spec/rooms/keys/profile/read/0.1` — what a room calls itself: the agent finds the
 /// room's profile where only a key holder can compute it (`profile_key(E)`, from the epoch's
 /// storage key), fetches and opens it as the member, and returns the newest one whose
 /// author held `curate` or `admin` — reporting any it ignored. Auth: `roomOpen` capability.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_PROFILE_READ_0_1: &str =
-    <vti_specs::rooms::keys::profile::read::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_PROFILE_READ_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::profile::read::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/profile/read/0.1"
+);
 
 /// `spec/rooms/keys/profile/read/0.2` — [`TASK_ROOMS_KEYS_PROFILE_READ_0_1`], its `host` and each statement's `author` admitting
 /// a 4,096-character DID (trust-tasks-tf #1552).
-pub const TASK_ROOMS_KEYS_PROFILE_READ_0_2: &str =
-    <vti_specs::rooms::keys::profile::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_PROFILE_READ_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::profile::read::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/profile/read/0.2"
+);
 
 /// `spec/rooms/keys/profile/write/0.1` — name a room for its members: the agent signs the
 /// profile as the member, with their authority chain inside it, seals it under the current
 /// epoch and stores it at the host as the member; or retracts it (`clear`). Auth:
 /// `roomOpen` capability, and never a delegate — it signs as the principal.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_1: &str =
-    <vti_specs::rooms::keys::profile::write::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::profile::write::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/keys/profile/write/0.1"
+);
 
 /// `spec/rooms/keys/profile/write/0.2` — [`TASK_ROOMS_KEYS_PROFILE_WRITE_0_1`], its `host` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552).
-pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_2: &str =
-    <vti_specs::rooms::keys::profile::write::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_KEYS_PROFILE_WRITE_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::keys::profile::write::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/keys/profile/write/0.2"
+);
 
 /// `spec/rooms/owner/invite/0.1` — mint a Verifiable Invitation Credential in the
 /// room's own name. Joining is consent, and this is the artefact.
@@ -1652,16 +2101,22 @@ pub const TASK_ROOMS_OWNER_INVITE_0_1: &str = "https://trusttasks.org/spec/rooms
 /// (`inForce`, `pending` or `refused`). Anything but `inForce` is a room its host serves
 /// without its withdrawals; the agent goes on delivering a `pending` list on its own.
 #[allow(deprecated)] // superseded by 0.3, and still served and sent when 0.3 adds nothing
-pub const TASK_ROOMS_OWNER_REGISTER_0_2: &str =
-    <vti_specs::rooms::owner::register::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_REGISTER_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::register::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/owner/register/0.2"
+);
 
 /// `spec/rooms/owner/register/0.3` — [`TASK_ROOMS_OWNER_REGISTER_0_2`], with the room's
 /// `recordRetention` and `signalDelay` passed through to the host's `rooms/create` 0.3, so
 /// a room meant as a conversation states `signalDelay: none` from its first message. An
 /// agent whose host does not accept `rooms/create` 0.3 refuses `hostRefused` rather than
 /// register the room without them (trust-tasks-tf #1084).
-pub const TASK_ROOMS_OWNER_REGISTER_0_3: &str =
-    <vti_specs::rooms::owner::register::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_REGISTER_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::register::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/owner/register/0.3"
+);
 
 /// `spec/rooms/owner/issue-membership/0.1` — mint the membership credential a member
 /// presents on every subsequent room operation. The room has no roster; this
@@ -1697,8 +2152,11 @@ pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_1: &str =
 
 /// `spec/rooms/owner/group/create/0.2` — [`TASK_ROOMS_OWNER_GROUP_CREATE_0_1`], its DIDs admitting 4,096 characters
 /// (trust-tasks-tf #1552).
-pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_2: &str =
-    <vti_specs::rooms::owner::group::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::create::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/create/0.2"
+);
 
 /// `spec/rooms/owner/group/add/0.3` — admit a member's KeyPackage to a room's group:
 /// advance the room's epoch at its host first, then this agent's group, and return the
@@ -1714,14 +2172,20 @@ pub const TASK_ROOMS_OWNER_GROUP_CREATE_0_2: &str =
 /// Auth: `credentialWrite` capability, plus the caller's `admin` authority credential for
 /// the room in this agent's vault.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_OWNER_GROUP_ADD_0_3: &str =
-    <vti_specs::rooms::owner::group::add::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_ADD_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::add::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/add/0.3"
+);
 
 /// `spec/rooms/owner/group/add/0.4` — [`TASK_ROOMS_OWNER_GROUP_ADD_0_3`], its `member` and `host` admitting a 4,096-character
 /// DID, so a member identified by an ML-DSA-65 or ML-DSA-87 `did:key` is admitted
 /// (trust-tasks-tf #1552). An earlier removal is settled as at 0.3.
-pub const TASK_ROOMS_OWNER_GROUP_ADD_0_4: &str =
-    <vti_specs::rooms::owner::group::add::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_ADD_0_4: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::add::v0_4::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/add/0.4"
+);
 
 /// `spec/rooms/owner/group/remove/0.4` — remove a member from a sealed room, either tier.
 /// On an `attributed` room, withdraw first: the agent signs the room's next revocation list
@@ -1737,13 +2201,19 @@ pub const TASK_ROOMS_OWNER_GROUP_ADD_0_4: &str =
 /// room in this agent's vault, and — on an `attributed` room — control of the room's signing
 /// key (`signingKeyId`, refused `noSigningKey` when absent there).
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_4: &str =
-    <vti_specs::rooms::owner::group::remove::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_4: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::remove::v0_4::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/remove/0.4"
+);
 
 /// `spec/rooms/owner/group/remove/0.5` — [`TASK_ROOMS_OWNER_GROUP_REMOVE_0_4`], its `member` and `host` admitting a
 /// 4,096-character DID (trust-tasks-tf #1552). Settles an earlier removal as 0.4 does.
-pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_5: &str =
-    <vti_specs::rooms::owner::group::remove::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_5: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::remove::v0_5::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/remove/0.5"
+);
 
 /// `spec/rooms/owner/revoke/0.1` — withdraw credentials a room issued: the agent signs the
 /// room's next revocation list as the room, keeps it, and delivers it to each host serving
@@ -1751,13 +2221,19 @@ pub const TASK_ROOMS_OWNER_GROUP_REMOVE_0_5: &str =
 /// it holds. Auth: `credentialWrite`, control of the room's signing key, and the caller's
 /// `admin` authority credential for the room in this agent's vault.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_OWNER_REVOKE_0_1: &str =
-    <vti_specs::rooms::owner::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_REVOKE_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::revoke::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/owner/revoke/0.1"
+);
 
 /// `spec/rooms/owner/revoke/0.2` — [`TASK_ROOMS_OWNER_REVOKE_0_1`], each `subject` and host admitting a 4,096-character DID
 /// (trust-tasks-tf #1552).
-pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str =
-    <vti_specs::rooms::owner::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::revoke::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/owner/revoke/0.2"
+);
 
 /// `spec/rooms/owner/group/renew/0.2` — renew a sealed room: advance its group with a
 /// commit that adds and removes nobody, and the room's epoch at its host with that commit
@@ -1769,13 +2245,19 @@ pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str =
 /// Auth: `credentialWrite` capability, plus the caller's `admin` authority credential for
 /// the room in this agent's vault.
 #[allow(deprecated)] // superseded by the DID-length version (trust-tasks-tf #1552), and still served
-pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_2: &str =
-    <vti_specs::rooms::owner::group::renew::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_2: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::renew::v0_2::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/renew/0.2"
+);
 
 /// `spec/rooms/owner/group/renew/0.3` — [`TASK_ROOMS_OWNER_GROUP_RENEW_0_2`], its `host` admitting a 4,096-character DID
 /// (trust-tasks-tf #1552). Settles an earlier removal as 0.2 does.
-pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_3: &str =
-    <vti_specs::rooms::owner::group::renew::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ROOMS_OWNER_GROUP_RENEW_0_3: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::group::renew::v0_3::Payload,
+    "https://trusttasks.org/spec/rooms/owner/group/renew/0.3"
+);
 
 /// `spec/vta/memory/delete/0.1` — remove one entry by key (`not_found` if
 /// absent). Auth: context access. Payload:
@@ -2226,8 +2708,11 @@ pub const TASK_MANAGEMENT_RELOAD_SERVICES_1_0: &str =
 /// operational counters, not a public read. Was `GET /metrics`, a documented
 /// `REST_EXCEPTIONS` keep (a Prometheus scrape target) until this spec
 /// landed.
-pub const TASK_METRICS_SHOW_0_1: &str =
-    <vti_specs::vta::metrics::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_METRICS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::metrics::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/metrics/show/0.1"
+);
 
 // ─── Passkey-VMs slice (spec/vta/passkey-vms/*) ──────────────────────────
 //
@@ -2252,8 +2737,11 @@ pub const TASK_METRICS_SHOW_0_1: &str =
 /// [`crate::protocols::did_management::passkey_vms::EnrollPasskeyChallengeBody`].
 /// Auth: Admin role on the DID's context.
 #[allow(deprecated)] // superseded by 0.2, and still served for wallets not yet moved
-pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1: &str =
-    <vti_specs::vta::passkey_vms::enroll_challenge::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::passkey_vms::enroll_challenge::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.1"
+);
 
 /// `spec/vta/passkey-vms/enroll-challenge/0.2` — request a fresh
 /// WebAuthn registration challenge for a DID (canonical version). The
@@ -2262,8 +2750,11 @@ pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_1: &str =
 /// Payload:
 /// [`crate::protocols::did_management::passkey_vms::EnrollPasskeyChallengeBody`].
 /// Auth: Admin role on the DID's context.
-pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2: &str =
-    <vti_specs::vta::passkey_vms::enroll_challenge::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_PASSKEY_VMS_ENROLL_CHALLENGE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::passkey_vms::enroll_challenge::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/passkey-vms/enroll-challenge/0.2"
+);
 
 /// `spec/vta/passkey-vms/enroll-submit/0.2` — finalise enrolment with
 /// the browser-supplied attestation bundle (canonical version).
@@ -2322,8 +2813,11 @@ pub const TASK_PROVISION_INTEGRATION_0_3: &str =
 /// seals the bundle to it under the post-quantum sealed transfer v2 and the
 /// holder refuses a v1 bundle, so a relay cannot downgrade the seal. Served
 /// beside 0.3, whose response is the same shape.
-pub const TASK_PROVISION_INTEGRATION_0_4: &str =
-    <vti_specs::provision::integration::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_PROVISION_INTEGRATION_0_4: &str = spec_uri!(
+    core,
+    vti_specs::provision::integration::v0_4::Payload,
+    "https://trusttasks.org/spec/provision/integration/0.4"
+);
 
 // ─── WebVH-DID-lifecycle slice (spec/vta/webvh/*) ────────────────────────
 //
@@ -2451,28 +2945,46 @@ pub const TASK_WEBVH_DIDS_ROTATE_KEYS_1_0: &str =
 
 /// `vta/webs/dids/create/0.1` — derive the keys, incept a did:webs (KERI v2), designate its aliases, key agreement key and services, and publish it to a did-hosting server.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_VTA_WEBS_DIDS_CREATE_0_1: &str =
-    <vti_specs::vta::webs::dids::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/create/0.1"
+);
 
 /// `vta/webs/dids/create/0.2` — create a did:webs relationship, persona or service DID in a stated class, from explicit members or a DID template, and publish it to a did-hosting server.
-pub const TASK_VTA_WEBS_DIDS_CREATE_0_2: &str =
-    <vti_specs::vta::webs::dids::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_CREATE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::create::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/create/0.2"
+);
 
 /// `vta/webs/dids/get/0.1` — the VTA's record of one did:webs it holds, optionally with its `keri.cesr`.
-pub const TASK_VTA_WEBS_DIDS_GET_0_1: &str =
-    <vti_specs::vta::webs::dids::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_GET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::get::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/get/0.1"
+);
 
 /// `vta/webs/dids/update/0.1` — replace a did:webs DID's designated services, key agreement key or aliases, without changing its keys.
-pub const TASK_VTA_WEBS_DIDS_UPDATE_0_1: &str =
-    <vti_specs::vta::webs::dids::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_UPDATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::update::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/update/0.1"
+);
 
 /// `vta/webs/dids/rotate-keys/0.1` — rotate a did:webs DID to its committed successor key and commit a fresh one.
-pub const TASK_VTA_WEBS_DIDS_ROTATE_KEYS_0_1: &str =
-    <vti_specs::vta::webs::dids::rotate_keys::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_ROTATE_KEYS_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::rotate_keys::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/rotate-keys/0.1"
+);
 
 /// `vta/webs/dids/delete/0.1` — deactivate a did:webs DID (a rotation to no next keys) and remove its slot from the host.
-pub const TASK_VTA_WEBS_DIDS_DELETE_0_1: &str =
-    <vti_specs::vta::webs::dids::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WEBS_DIDS_DELETE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webs::dids::delete::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/webs/dids/delete/0.1"
+);
 
 /// `spec/vta/webvh/dids/realign-keys/1.0` — rename a DID's key
 /// records onto the verification-method ids its published document
@@ -2509,8 +3021,11 @@ pub const TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0: &str =
 /// cannot offer "resume" without making the user retype the name from
 /// memory. Read-only. Auth: any authenticated caller on the DID's
 /// context.
-pub const TASK_WEBVH_AGENT_NAME_LIST_1_1: &str =
-    <vti_specs::vta::webvh::agent_name::list::v1_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_WEBVH_AGENT_NAME_LIST_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webvh::agent_name::list::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/webvh/agent-name/list/1.1"
+);
 
 /// `spec/vta/webvh/agent-name/check/1.0` — ask whether a name is free
 /// on the DID's host before signing anything. Payload:
@@ -2620,44 +3135,68 @@ pub const TASK_DID_TEMPLATES_UPDATE_3_1: &str =
 /// `spec/vta/did-templates/list/3.2` — as 3.1, and a record may be a key-role
 /// template (`schemaVersion` 3, `keyRoles`; CONVENTIONS §4).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_DID_TEMPLATES_LIST_3_2: &str =
-    <vti_specs::vta::did_templates::list::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_LIST_3_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::list::v3_2::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/list/3.2"
+);
 
 /// `spec/vta/did-templates/create/3.2` — as 3.1, and the template may be a
 /// key-role template (`schemaVersion` 3, `keyRoles`, no key members).
 #[allow(deprecated)] // superseded, still served
-pub const TASK_DID_TEMPLATES_CREATE_3_2: &str =
-    <vti_specs::vta::did_templates::create::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_CREATE_3_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::create::v3_2::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/create/3.2"
+);
 
 /// `spec/vta/did-templates/get/3.2` — as 3.1, and the record may be a key-role
 /// template.
 #[allow(deprecated)] // superseded, still served
-pub const TASK_DID_TEMPLATES_GET_3_2: &str =
-    <vti_specs::vta::did_templates::get::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_GET_3_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::get::v3_2::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/get/3.2"
+);
 
 /// `spec/vta/did-templates/update/3.2` — as 3.1, and the template may be a
 /// key-role template.
 #[allow(deprecated)] // superseded, still served
-pub const TASK_DID_TEMPLATES_UPDATE_3_2: &str =
-    <vti_specs::vta::did_templates::update::v3_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_UPDATE_3_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::update::v3_2::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/update/3.2"
+);
 
 /// `spec/vta/did-templates/list/3.3` — as 3.2 over `vta/_shared/0.11`: a
 /// template's `algorithms` may list `mldsa87`, and its arrays are bounded.
-pub const TASK_DID_TEMPLATES_LIST_3_3: &str =
-    <vti_specs::vta::did_templates::list::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_LIST_3_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::list::v3_3::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/list/3.3"
+);
 
 /// `spec/vta/did-templates/create/3.3` — as 3.2 over `vta/_shared/0.11`
 /// (`mldsa87` in `algorithms`; bounded arrays).
-pub const TASK_DID_TEMPLATES_CREATE_3_3: &str =
-    <vti_specs::vta::did_templates::create::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_CREATE_3_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::create::v3_3::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/create/3.3"
+);
 
 /// `spec/vta/did-templates/get/3.3` — as 3.2 over `vta/_shared/0.11`.
-pub const TASK_DID_TEMPLATES_GET_3_3: &str =
-    <vti_specs::vta::did_templates::get::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_GET_3_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::get::v3_3::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/get/3.3"
+);
 
 /// `spec/vta/did-templates/update/3.3` — as 3.2 over `vta/_shared/0.11`.
-pub const TASK_DID_TEMPLATES_UPDATE_3_3: &str =
-    <vti_specs::vta::did_templates::update::v3_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_DID_TEMPLATES_UPDATE_3_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::update::v3_3::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/update/3.3"
+);
 
 /// `spec/vta/did-templates/delete/2.0` — delete a template from one
 /// scope. Payload:
@@ -2763,27 +3302,39 @@ pub const TASK_BACKUP_PUT_CHUNK_1_0: &str = "https://trusttasks.org/spec/vta/bac
 
 /// `spec/vta/attestation/status/0.1` — which TEE the VTA detected at boot.
 /// Public. TEE-feature-gated.
-pub const TASK_ATTESTATION_STATUS_0_1: &str =
-    <vti_specs::vta::attestation::status::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ATTESTATION_STATUS_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::status::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/attestation/status/0.1"
+);
 
 /// `spec/vta/attestation/report/0.1` — fresh evidence binding the verifier's
 /// 32-byte nonce and the VTA's DID. Public. TEE-feature-gated.
-pub const TASK_ATTESTATION_REPORT_0_1: &str =
-    <vti_specs::vta::attestation::report::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ATTESTATION_REPORT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::report::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/attestation/report/0.1"
+);
 
 /// `spec/vta/attestation/config-report/0.1` — fresh evidence binding the
 /// verifier's nonce and the SHA-384 of the secret-free view of the config the
 /// enclave booted. Public. TEE-feature-gated.
-pub const TASK_ATTESTATION_CONFIG_REPORT_0_1: &str =
-    <vti_specs::vta::attestation::config_report::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ATTESTATION_CONFIG_REPORT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::config_report::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/attestation/config-report/0.1"
+);
 
 /// `spec/vta/attestation/mnemonic-status/0.2` — the export window's current
 /// state: active?, already exported?, entropy still held?, seconds
 /// remaining. Super-admin only, same as the export it watches over; carries
 /// no secret. TEE-feature-gated. Was `GET /attestation/mnemonic`, a
 /// documented `REST_EXCEPTIONS` keep until this spec landed.
-pub const TASK_ATTESTATION_MNEMONIC_STATUS_0_2: &str =
-    <vti_specs::vta::attestation::mnemonic_status::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ATTESTATION_MNEMONIC_STATUS_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::mnemonic_status::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/attestation/mnemonic-status/0.2"
+);
 
 // ─── Health + restore slice (spec/vta/{health,restore}/*) ──────────────
 //
@@ -2797,15 +3348,21 @@ pub const TASK_ATTESTATION_MNEMONIC_STATUS_0_2: &str =
 /// **Public** ([`PUBLIC_URIS`]): the same answer for every asker, never the
 /// software version or the restore record. The response is the VTA's signed
 /// document.
-pub const TASK_VTA_HEALTH_DETAILS_0_1: &str =
-    <vti_specs::vta::health::details::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_HEALTH_DETAILS_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::health::details::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/health/details/0.1"
+);
 
 /// `spec/vta/restore/status/0.1` — the VTA's software version and whether its
 /// state derives from a backup restore, with the VTI-VTA-051 restore record
 /// when it does. Administrators of the VTA only; the request proof is
 /// REQUIRED.
-pub const TASK_VTA_RESTORE_STATUS_0_1: &str =
-    <vti_specs::vta::restore::status::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_RESTORE_STATUS_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::restore::status::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/restore/status/0.1"
+);
 
 /// `spec/vta/attestation/mnemonic-export/1.1` — release a TEE VTA's BIP-39 seed
 /// mnemonic once, inside the first-boot export window, **sealed** to the
@@ -2826,8 +3383,11 @@ pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_1: &str =
 /// `spec/vta/attestation/mnemonic-export/1.2` — 1.1 plus the requester's
 /// `kemKey`: the mnemonic is sealed to it under the post-quantum sealed
 /// transfer v2, and the requester refuses a v1 answer.
-pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_2: &str =
-    <vti_specs::vta::attestation::mnemonic_export::v1_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::mnemonic_export::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.2"
+);
 
 // ─── Consent slice (spec/consent/*) ──────────────────────────────────────
 //
@@ -2860,8 +3420,11 @@ pub const TASK_CONSENT_DECISION_1_0: &str = "https://trusttasks.org/spec/consent
 /// valid 0.2 payload. 0.2's optional `actionId` names a VTC action, which a
 /// VTA request never belongs to (`actionMismatch`), and this VTA verifies no
 /// `evidence` kind, so a decision carrying one is refused (`evidenceInvalid`).
-pub const TASK_TASK_CONSENT_DECISION_0_2: &str =
-    <vti_specs::task_consent::decision::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_TASK_CONSENT_DECISION_0_2: &str = spec_uri!(
+    core,
+    vti_specs::task_consent::decision::v0_2::Payload,
+    "https://trusttasks.org/spec/task-consent/decision/0.2"
+);
 
 /// `consent/revoke/1.0` — an operator withdraws a standing grant, reverting the
 /// conversation to default-deny.
@@ -2894,8 +3457,11 @@ pub const TASK_CONSENT_APPROVER_LIST_1_0: &str =
 /// `policy/list/0.3` — enumerate stored policy modules, optionally filtered to
 /// a context or to enabled rows. Auth: admin. Supersedes 0.2 (`pageSize` →
 /// `limit`, `truncated`/`cursor` → `nextCursor`), which is no longer served.
-pub const TASK_POLICY_LIST_0_3: &str =
-    <vti_specs::policy::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_POLICY_LIST_0_3: &str = spec_uri!(
+    core,
+    vti_specs::policy::list::v0_3::Payload,
+    "https://trusttasks.org/spec/policy/list/0.3"
+);
 
 /// `policy/get/0.1` — read one policy module by id. Auth: admin.
 pub const TASK_POLICY_GET_0_1: &str = "https://trusttasks.org/spec/policy/get/0.1";
@@ -2905,8 +3471,11 @@ pub const TASK_POLICY_GET_0_1: &str = "https://trusttasks.org/spec/policy/get/0.
 /// carries its rules in `ext` and is byte-compared against them.
 /// Auth: **super-admin** — whoever can write policy can remove their own gate.
 /// Supersedes 0.2 (response `created` → `wasCreated`), which is no longer served.
-pub const TASK_POLICY_UPSERT_0_3: &str =
-    <vti_specs::policy::upsert::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_POLICY_UPSERT_0_3: &str = spec_uri!(
+    core,
+    vti_specs::policy::upsert::v0_3::Payload,
+    "https://trusttasks.org/spec/policy/upsert/0.3"
+);
 
 /// `policy/delete/0.1` — remove a policy module. Auth: super-admin.
 pub const TASK_POLICY_DELETE_0_1: &str = "https://trusttasks.org/spec/policy/delete/0.1";
@@ -2946,73 +3515,124 @@ pub const TASK_MESSAGING_PING_0_2: &str = "https://trusttasks.org/spec/messaging
 // docs/05-design-notes/vta-external-accounts.md.
 
 /// `external/accounts/list/0.2` — list a context's external accounts — settings, bindings and public material, never a secret.
-pub const TASK_EXTERNAL_ACCOUNTS_LIST_0_2: &str =
-    <vti_specs::external::accounts::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_LIST_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::list::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/list/0.2"
+);
 
 /// `external/accounts/get/0.2` — one external account.
-pub const TASK_EXTERNAL_ACCOUNTS_GET_0_2: &str =
-    <vti_specs::external::accounts::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_GET_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::get::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/get/0.2"
+);
 
 /// `external/accounts/create/0.2` — create an external account and derive or generate its key. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_CREATE_0_2: &str =
-    <vti_specs::external::accounts::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_CREATE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::create::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/create/0.2"
+);
 
 /// `external/accounts/update/0.2` — change an account's label or settings. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_UPDATE_0_2: &str =
-    <vti_specs::external::accounts::update::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_UPDATE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::update::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/update/0.2"
+);
 
 /// `external/accounts/secret/set/0.1` — set a static model's secret from a sealed-transfer bundle; write-only, the answer is a keyed fingerprint. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_SECRET_SET_0_1: &str =
-    <vti_specs::external::accounts::secret::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_SECRET_SET_0_1: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::secret::set::v0_1::Payload,
+    "https://trusttasks.org/spec/external/accounts/secret/set/0.1"
+);
 
 /// `external/accounts/bindings/grant/0.2` — bind a consumer DID to an account, with a scope ceiling, a TTL ceiling and a rate. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_BINDINGS_GRANT_0_2: &str =
-    <vti_specs::external::accounts::bindings::grant::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_BINDINGS_GRANT_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::bindings::grant::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/bindings/grant/0.2"
+);
 
 /// `external/accounts/bindings/revoke/0.2` — remove a consumer's binding. Never consent-gated: taking authority away must be fast.
-pub const TASK_EXTERNAL_ACCOUNTS_BINDINGS_REVOKE_0_2: &str =
-    <vti_specs::external::accounts::bindings::revoke::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_BINDINGS_REVOKE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::bindings::revoke::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/bindings/revoke/0.2"
+);
 
 /// `external/accounts/setup/0.1` — the provider-side setup for an account, generated.
-pub const TASK_EXTERNAL_ACCOUNTS_SETUP_0_1: &str =
-    <vti_specs::external::accounts::setup::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_SETUP_0_1: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::setup::v0_1::Payload,
+    "https://trusttasks.org/spec/external/accounts/setup/0.1"
+);
 
 /// `external/accounts/probe/0.2` — exercise an account end to end and report each step.
-pub const TASK_EXTERNAL_ACCOUNTS_PROBE_0_2: &str =
-    <vti_specs::external::accounts::probe::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_PROBE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::probe::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/probe/0.2"
+);
 
 /// `external/accounts/keys/rotate/0.2` — stage, confirm or abandon a replacement key. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_KEYS_ROTATE_0_2: &str =
-    <vti_specs::external::accounts::keys::rotate::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_KEYS_ROTATE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::keys::rotate::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/keys/rotate/0.2"
+);
 
 /// `external/accounts/suspend/0.2` — the kill switch: refuse every issuance at once. Never consent-gated.
-pub const TASK_EXTERNAL_ACCOUNTS_SUSPEND_0_2: &str =
-    <vti_specs::external::accounts::suspend::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_SUSPEND_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::suspend::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/suspend/0.2"
+);
 
 /// `external/accounts/resume/0.2` — return a suspended account to service. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_RESUME_0_2: &str =
-    <vti_specs::external::accounts::resume::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_RESUME_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::resume::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/resume/0.2"
+);
 
 /// `external/accounts/archive/0.2` — retire an account from service, keeping its record.
-pub const TASK_EXTERNAL_ACCOUNTS_ARCHIVE_0_2: &str =
-    <vti_specs::external::accounts::archive::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_ARCHIVE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::archive::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/archive/0.2"
+);
 
 /// `external/accounts/restore/0.2` — bring an archived account back, suspended.
-pub const TASK_EXTERNAL_ACCOUNTS_RESTORE_0_2: &str =
-    <vti_specs::external::accounts::restore::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_RESTORE_0_2: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::restore::v0_2::Payload,
+    "https://trusttasks.org/spec/external/accounts/restore/0.2"
+);
 
 /// `external/accounts/delete/0.1` — delete an archived account for good; its id is never reused. Consent-gated by default.
-pub const TASK_EXTERNAL_ACCOUNTS_DELETE_0_1: &str =
-    <vti_specs::external::accounts::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_ACCOUNTS_DELETE_0_1: &str = spec_uri!(
+    core,
+    vti_specs::external::accounts::delete::v0_1::Payload,
+    "https://trusttasks.org/spec/external/accounts/delete/0.1"
+);
 
 /// `external/credentials/issue/0.3` — a session or token under `scope`, or up to 64 presigned requests on one object under `presign` (each write bound to its length and SHA-256, multipart included), sealed to the caller; `responseTooLarge` (counted against no rate) for a batch whose sealed answer would not fit.
 #[allow(deprecated)] // superseded, still served
-pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3: &str =
-    <vti_specs::external::credentials::issue::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3: &str = spec_uri!(
+    core,
+    vti_specs::external::credentials::issue::v0_3::Payload,
+    "https://trusttasks.org/spec/external/credentials/issue/0.3"
+);
 
 /// `external/credentials/issue/0.4` — 0.3's request and response, sealed with the post-quantum sealed transfer v2 to the caller's `XWingKeyAgreementKey2026` key-agreement method when its DID document publishes one (keys/_shared/0.2 CONVENTIONS §7), else v1 to its X25519 key; a caller that publishes one refuses a v1 answer.
-pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str =
-    <vti_specs::external::credentials::issue::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str = spec_uri!(
+    core,
+    vti_specs::external::credentials::issue::v0_4::Payload,
+    "https://trusttasks.org/spec/external/credentials/issue/0.4"
+);
 
 // ─── Hidden-vetting PCS engine (`vta/pcs/*`, trust-tasks-tf #756) ──────────
 // The VTA holds its principal's PCS keys and runs every member-side
@@ -3020,57 +3640,96 @@ pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str =
 // Design: openvtc `vetting-hidden-vetters-pcs.md` §13 C7; docs/02-vta/pcs-engine.md.
 
 /// `vta/pcs/applications/create/0.1` — start a hidden-vetting application: a fresh PCS key in the VTA, and the identifier vetters attest to.
-pub const TASK_VTA_PCS_APPLICATIONS_CREATE_0_1: &str =
-    <vti_specs::vta::pcs::applications::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_APPLICATIONS_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::applications::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/applications/create/0.1"
+);
 
 /// `vta/pcs/applications/show/0.1` — read an application back, never its key.
-pub const TASK_VTA_PCS_APPLICATIONS_SHOW_0_1: &str =
-    <vti_specs::vta::pcs::applications::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_APPLICATIONS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::applications::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/applications/show/0.1"
+);
 
 /// `vta/pcs/applications/delete/0.1` — forget an application, its key and its attestations.
-pub const TASK_VTA_PCS_APPLICATIONS_DELETE_0_1: &str =
-    <vti_specs::vta::pcs::applications::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_APPLICATIONS_DELETE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::applications::delete::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/applications/delete/0.1"
+);
 
 /// `vta/pcs/verify-attestation/0.1` — check an attestation a vetter sent, and keep it for the proof.
-pub const TASK_VTA_PCS_VERIFY_ATTESTATION_0_1: &str =
-    <vti_specs::vta::pcs::verify_attestation::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VERIFY_ATTESTATION_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::verify_attestation::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/verify-attestation/0.1"
+);
 
 /// `vta/pcs/prove/0.1` — the proof a hidden-vetting join submission carries.
-pub const TASK_VTA_PCS_PROVE_0_1: &str =
-    <vti_specs::vta::pcs::prove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_PROVE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::prove::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/prove/0.1"
+);
 
 /// `vta/pcs/root-request/0.1` — a vetter's blinded enrolment request; creates the vetter's engine on first use.
-pub const TASK_VTA_PCS_ROOT_REQUEST_0_1: &str =
-    <vti_specs::vta::pcs::root_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_ROOT_REQUEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::root_request::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/root-request/0.1"
+);
 
 /// `vta/pcs/root-accept/0.1` — unblind the community's answer into the vetter's class credential.
-pub const TASK_VTA_PCS_ROOT_ACCEPT_0_1: &str =
-    <vti_specs::vta::pcs::root_accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_ROOT_ACCEPT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::root_accept::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/root-accept/0.1"
+);
 
 /// `vta/pcs/tokens/request/0.1` — one draw of a vetter's attestation-token drip.
-pub const TASK_VTA_PCS_TOKENS_REQUEST_0_1: &str =
-    <vti_specs::vta::pcs::tokens::request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TOKENS_REQUEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::tokens::request::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/tokens/request/0.1"
+);
 
 /// `vta/pcs/tokens/accept/0.1` — take the community's answer to a draw into the wallet.
-pub const TASK_VTA_PCS_TOKENS_ACCEPT_0_1: &str =
-    <vti_specs::vta::pcs::tokens::accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TOKENS_ACCEPT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::tokens::accept::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/tokens/accept/0.1"
+);
 
 /// `vta/pcs/tokens/abandon/0.1` — discard a draw the community refused.
-pub const TASK_VTA_PCS_TOKENS_ABANDON_0_1: &str =
-    <vti_specs::vta::pcs::tokens::abandon::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TOKENS_ABANDON_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::tokens::abandon::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/tokens/abandon/0.1"
+);
 
 /// `vta/pcs/attest/0.1` — spend a token and attest, after the human check, for an applicant.
-pub const TASK_VTA_PCS_ATTEST_0_1: &str =
-    <vti_specs::vta::pcs::attest::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_ATTEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::attest::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/attest/0.1"
+);
 
 /// `vta/pcs/vetter/show/0.1` — read a vetter engine back: labels and counts, never its key or tokens.
-pub const TASK_VTA_PCS_VETTER_SHOW_0_1: &str =
-    <vti_specs::vta::pcs::vetter::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VETTER_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vetter::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vetter/show/0.1"
+);
 
 /// `vta/pcs/vetter/recover/0.1` — restore the vetter key a community bound the member to, after
 /// the engine record that named it was lost or replaced.
-pub const TASK_VTA_PCS_VETTER_RECOVER_0_1: &str =
-    <vti_specs::vta::pcs::vetter::recover::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VETTER_RECOVER_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vetter::recover::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vetter/recover/0.1"
+);
 
 // ─── Voter role of the PCS engine (trust-tasks-tf #834, VTI-VOT-020 – 053) ──
 // The VTA holds a voter key per election, unblinds the community's ticket and
@@ -3078,103 +3737,160 @@ pub const TASK_VTA_PCS_VETTER_RECOVER_0_1: &str =
 
 /// `vta/pcs/voter/register/0.2` — this election's voter key and the blinded ticket request.
 #[allow(deprecated)] // superseded by vta/pcs/voter/register/0.3, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTER_REGISTER_0_2: &str =
-    <vti_specs::vta::pcs::voter::register::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_REGISTER_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::register::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/register/0.2"
+);
 
 /// `vta/pcs/voter/register/0.3` — [`TASK_VTA_PCS_VOTER_REGISTER_0_2`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/voter/register/0.5, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTER_REGISTER_0_3: &str =
-    <vti_specs::vta::pcs::voter::register::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_REGISTER_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::register::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/register/0.3"
+);
 
 /// `vta/pcs/voter/register/0.5` — [`TASK_VTA_PCS_VOTER_REGISTER_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025): the `ticketDocument` is a `vtc/elections/tickets/issue/0.3` request carrying, under a credential roll, the member's presentation of `membershipCredential`. The version this SDK sends.
-pub const TASK_VTA_PCS_VOTER_REGISTER_0_5: &str =
-    <vti_specs::vta::pcs::voter::register::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_REGISTER_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::register::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/register/0.5"
+);
 
 /// `vta/pcs/voter/read/0.2` — `vtc/elections/list` or `show`, signed as the member.
 #[allow(deprecated)] // superseded by vta/pcs/voter/read/0.3, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTER_READ_0_2: &str =
-    <vti_specs::vta::pcs::voter::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_READ_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.2"
+);
 
 /// `vta/pcs/voter/read/0.3` — [`TASK_VTA_PCS_VOTER_READ_0_2`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Signs `vtc/elections/list/0.3`
 /// or `vtc/elections/show/0.3`. Still served.
 #[allow(deprecated)] // superseded by vta/pcs/voter/read/0.6, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTER_READ_0_3: &str =
-    <vti_specs::vta::pcs::voter::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_READ_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.3"
+);
 
 /// `vta/pcs/voter/read/0.6` — [`TASK_VTA_PCS_VOTER_READ_0_3`] signing `vtc/elections/list/0.5` or `vtc/elections/show/0.6`, the show carrying the member's presentation of `membershipCredential`, issued by `memberOf` (VTI-VOT-015, VTI-VOT-016). Still served, and the version this SDK sends for a `list` or `show`.
 #[allow(deprecated)] // superseded by vta/pcs/voter/read/0.7, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTER_READ_0_6: &str =
-    <vti_specs::vta::pcs::voter::read::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_READ_0_6: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_6::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.6"
+);
 
 /// `vta/pcs/voter/read/0.7` — [`TASK_VTA_PCS_VOTER_READ_0_6`] that also signs
 /// `vtc/elections/tombstones/show/0.1`, what a community keeps of an election once its board is
 /// deleted (VTI-BRD-009). The version this SDK sends for a `tombstone` read.
-pub const TASK_VTA_PCS_VOTER_READ_0_7: &str =
-    <vti_specs::vta::pcs::voter::read::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_READ_0_7: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::read::v0_7::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/read/0.7"
+);
 
 /// `vta/pcs/member/enrol-request/0.1` — blinded requests for the community's event classes,
 /// as a `vtc/events/classes/enrol` request signed as the member (VTI-EVT-212). Superseded by
 /// 0.2, still served.
 #[allow(deprecated)]
-pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1: &str =
-    <vti_specs::vta::pcs::member::enrol_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::enrol_request::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/enrol-request/0.1"
+);
 
 /// `vta/pcs/member/enrol-request/0.2` — as 0.1, or given `form` the blinded request for an
 /// anonymous feedback form's class, as a `vtc/events/feedback/enrol` request (VTI-EVT-295).
-pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2: &str =
-    <vti_specs::vta::pcs::member::enrol_request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ENROL_REQUEST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::enrol_request::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/enrol-request/0.2"
+);
 
 /// `vta/pcs/member/enrol-accept/0.1` — unblind the community's answer into class credentials.
 /// Superseded by 0.2, still served.
 #[allow(deprecated)]
-pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1: &str =
-    <vti_specs::vta::pcs::member::enrol_accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::enrol_accept::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/enrol-accept/0.1"
+);
 
 /// `vta/pcs/member/enrol-accept/0.2` — as 0.1, or the answer to `vtc/events/feedback/enrol`:
 /// a feedback form's credential, kept until the form closes (VTI-EVT-295).
-pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2: &str =
-    <vti_specs::vta::pcs::member::enrol_accept::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ENROL_ACCEPT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::enrol_accept::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/enrol-accept/0.2"
+);
 
 /// `vta/pcs/member/attest/0.1` — an anonymous or persona events document, with its attestation
 /// to the event's identity (VTI-EVT-213 – 215, 230). Superseded by 0.2, still served.
 #[allow(deprecated)]
-pub const TASK_VTA_PCS_MEMBER_ATTEST_0_1: &str =
-    <vti_specs::vta::pcs::member::attest::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ATTEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::attest::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/attest/0.1"
+);
 
 /// `vta/pcs/member/attest/0.2` — as 0.1, and the attestation for a post to an anonymous
 /// event's board (VTI-EVT-253).
-pub const TASK_VTA_PCS_MEMBER_ATTEST_0_2: &str =
-    <vti_specs::vta::pcs::member::attest::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_MEMBER_ATTEST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::member::attest::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/member/attest/0.2"
+);
 
 /// `vta/pcs/voter/accept/0.1` — unblind the community's answer into the ticket.
-pub const TASK_VTA_PCS_VOTER_ACCEPT_0_1: &str =
-    <vti_specs::vta::pcs::voter::accept::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_ACCEPT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::accept::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/accept/0.1"
+);
 
 /// `vta/pcs/vote/0.2` — validate a ballot and build the signed cast document.
 #[allow(deprecated)] // superseded by vta/pcs/vote/0.3, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTE_0_2: &str =
-    <vti_specs::vta::pcs::vote::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote/0.2"
+);
 
 /// `vta/pcs/vote/0.3` — [`TASK_VTA_PCS_VOTE_0_2`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/vote/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTE_0_3: &str =
-    <vti_specs::vta::pcs::vote::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote/0.3"
+);
 
 /// `vta/pcs/vote/0.4` — [`TASK_VTA_PCS_VOTE_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_VOTE_0_4: &str =
-    <vti_specs::vta::pcs::vote::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote/0.4"
+);
 
 /// `vta/pcs/voter/receipt/0.1` — keep a cast's receipt and check its inclusion.
-pub const TASK_VTA_PCS_VOTER_RECEIPT_0_1: &str =
-    <vti_specs::vta::pcs::voter::receipt::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_RECEIPT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::receipt::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/receipt/0.1"
+);
 
 /// `vta/pcs/voter/receipts/list/0.1` — the receipts kept for an election and its ballot box, to
 /// check each against the head the community kept at close (VTI-VOT-053).
-pub const TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1: &str =
-    <vti_specs::vta::pcs::voter::receipts::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::voter::receipts::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/pcs/voter/receipts/list/0.1"
+);
 
 // ─── The encrypted levels (trust-tasks-tf #845, VTI-VOT-060 – 064) ──────────
 // The voter's sealed or tallied-encrypted cast, and the trustee role: the VTA
@@ -3183,99 +3899,156 @@ pub const TASK_VTA_PCS_VOTER_RECEIPTS_LIST_0_1: &str =
 
 /// `vta/pcs/vote-encrypted/0.3` — a sealed or tallied-encrypted cast document.
 #[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_3: &str =
-    <vti_specs::vta::pcs::vote_encrypted::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.3"
+);
 
 /// `vta/pcs/vote-encrypted/0.4` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_3`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/vote-encrypted/0.5, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_4: &str =
-    <vti_specs::vta::pcs::vote_encrypted::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.4"
+);
 
 /// `vta/pcs/vote-encrypted/0.5` — [`TASK_VTA_PCS_VOTE_ENCRYPTED_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str =
-    <vti_specs::vta::pcs::vote_encrypted::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_VOTE_ENCRYPTED_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::vote_encrypted::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/vote-encrypted/0.5"
+);
 
 /// `vta/pcs/trustee/enrol/0.2` — the trustee's transport key and its enrolment, signed as it.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/enrol/0.3, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_2: &str =
-    <vti_specs::vta::pcs::trustee::enrol::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::enrol::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/enrol/0.2"
+);
 
 /// `vta/pcs/trustee/enrol/0.3` — [`TASK_VTA_PCS_TRUSTEE_ENROL_0_2`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/enrol/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_3: &str =
-    <vti_specs::vta::pcs::trustee::enrol::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::enrol::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/enrol/0.3"
+);
 
 /// `vta/pcs/trustee/enrol/0.4` — [`TASK_VTA_PCS_TRUSTEE_ENROL_0_3`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_4: &str =
-    <vti_specs::vta::pcs::trustee::enrol::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_ENROL_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::enrol::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/enrol/0.4"
+);
 
 /// `vta/pcs/trustee/deal/0.3` — the trustee's dealing, signed as it.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/deal/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_3: &str =
-    <vti_specs::vta::pcs::trustee::deal::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::deal::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/deal/0.3"
+);
 
 /// `vta/pcs/trustee/deal/0.4` — [`TASK_VTA_PCS_TRUSTEE_DEAL_0_3`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/deal/0.5, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_4: &str =
-    <vti_specs::vta::pcs::trustee::deal::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::deal::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/deal/0.4"
+);
 
 /// `vta/pcs/trustee/deal/0.5` — [`TASK_VTA_PCS_TRUSTEE_DEAL_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_5: &str =
-    <vti_specs::vta::pcs::trustee::deal::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_DEAL_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::deal::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/deal/0.5"
+);
 
 /// `vta/pcs/trustee/keys/0.3` — check the shares dealt, confirm, and keep the key share.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/keys/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_3: &str =
-    <vti_specs::vta::pcs::trustee::keys::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::keys::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/keys/0.3"
+);
 
 /// `vta/pcs/trustee/keys/0.4` — [`TASK_VTA_PCS_TRUSTEE_KEYS_0_3`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/keys/0.5, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_4: &str =
-    <vti_specs::vta::pcs::trustee::keys::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::keys::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/keys/0.4"
+);
 
 /// `vta/pcs/trustee/keys/0.5` — [`TASK_VTA_PCS_TRUSTEE_KEYS_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_5: &str =
-    <vti_specs::vta::pcs::trustee::keys::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_KEYS_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::keys::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/keys/0.5"
+);
 
 /// `vta/pcs/trustee/justify/0.3` — answer a complaint with the share that was dealt.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/justify/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_3: &str =
-    <vti_specs::vta::pcs::trustee::justify::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::justify::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/justify/0.3"
+);
 
 /// `vta/pcs/trustee/justify/0.4` — [`TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_3`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Still served.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/justify/0.5, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4: &str =
-    <vti_specs::vta::pcs::trustee::justify::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::justify::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/justify/0.4"
+);
 
 /// `vta/pcs/trustee/justify/0.5` — [`TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_4`] over the voting/_shared/0.4 manifest, whose roll may be `credential` (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5: &str =
-    <vti_specs::vta::pcs::trustee::justify::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_JUSTIFY_0_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::justify::v0_5::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/justify/0.5"
+);
 
 /// `vta/pcs/trustee/decrypt/0.1` — the trustee's partial decryptions, signed as it.
-pub const TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2: &str =
-    <vti_specs::vta::pcs::trustee::decrypt::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_DECRYPT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::decrypt::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/decrypt/0.2"
+);
 
 /// `vta/pcs/trustee/read/0.2` — `voting/trustees/status` or `voting/election/show`, signed as
 /// the trustee.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/read/0.3, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_READ_0_2: &str =
-    <vti_specs::vta::pcs::trustee::read::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_READ_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::read::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/read/0.2"
+);
 
 /// `vta/pcs/trustee/read/0.3` — [`TASK_VTA_PCS_TRUSTEE_READ_0_2`] over the voting/_shared/0.3 manifest, whose
 /// `textReleaseThreshold` may be as low as 1 (VTI-VOT-065). Signs
 /// `voting/trustees/status/0.1` or `voting/election/show/0.3`. Still served.
 #[allow(deprecated)] // superseded by vta/pcs/trustee/read/0.4, and still served: clients that send it keep working
-pub const TASK_VTA_PCS_TRUSTEE_READ_0_3: &str =
-    <vti_specs::vta::pcs::trustee::read::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_READ_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::read::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/read/0.3"
+);
 
 /// `vta/pcs/trustee/read/0.4` — [`TASK_VTA_PCS_TRUSTEE_READ_0_3`] signing `voting/trustees/status/0.1` or `voting/election/show/0.4`, whose manifest may carry a `credential` roll (VTI-VOT-025). The version this SDK sends.
-pub const TASK_VTA_PCS_TRUSTEE_READ_0_4: &str =
-    <vti_specs::vta::pcs::trustee::read::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_PCS_TRUSTEE_READ_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::pcs::trustee::read::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/pcs/trustee/read/0.4"
+);
 
 // ─── Witnessed party (`vta/witness/*/0.2`, trust-tasks-tf #779, #799) ──────
 // The VTA is the participating party of a `witness/session` for its principal:
@@ -3285,20 +4058,32 @@ pub const TASK_VTA_PCS_TRUSTEE_READ_0_4: &str =
 // docs/02-vta/witness-party.md.
 
 /// `vta/witness/open/0.2` — check custody and the credentials, open a session record, and return the `witness/session/0.2` document signed as the relationship DID.
-pub const TASK_VTA_WITNESS_OPEN_0_2: &str =
-    <vti_specs::vta::witness::open::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WITNESS_OPEN_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::witness::open::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/witness/open/0.2"
+);
 
 /// `vta/witness/present/0.2` — verify the witness's session answer, build the presentations, and return the signed `witness/session/submit/0.2` document, the member presentation in its `memberPresentation`.
-pub const TASK_VTA_WITNESS_PRESENT_0_2: &str =
-    <vti_specs::vta::witness::present::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WITNESS_PRESENT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::witness::present::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/witness/present/0.2"
+);
 
 /// `vta/witness/accept/0.2` — verify the Verifiable Witness Credential the witness returned and store it with its evidence.
-pub const TASK_VTA_WITNESS_ACCEPT_0_2: &str =
-    <vti_specs::vta::witness::accept::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WITNESS_ACCEPT_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::witness::accept::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/witness/accept/0.2"
+);
 
 /// `vta/witness/list/0.2` — read back the stored Verifiable Witness Credentials, each with its outcome evidence exactly as stored; paged by `limit` and `nextCursor`.
-pub const TASK_VTA_WITNESS_LIST_0_2: &str =
-    <vti_specs::vta::witness::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_WITNESS_LIST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::witness::list::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/witness/list/0.2"
+);
 
 // ─── Notifications (`notifications/*`, `vta/notifications/*`, VTI-NTF-001 – 063) ──
 // An originator tells a DID that a thing exists which it, or the parties it
@@ -3309,319 +4094,544 @@ pub const TASK_VTA_WITNESS_LIST_0_2: &str =
 // trust-tasks-tf #1012, #1017. Docs: docs/02-vta/notifications.md.
 
 /// `notifications/notify/0.1` — an originator's signed notification, addressed to one DID: where a thing is held, how to open it, whom it concerns.
-pub const TASK_NOTIFICATIONS_NOTIFY_0_1: &str =
-    <vti_specs::notifications::notify::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_NOTIFICATIONS_NOTIFY_0_1: &str = spec_uri!(
+    core,
+    vti_specs::notifications::notify::v0_1::Payload,
+    "https://trusttasks.org/spec/notifications/notify/0.1"
+);
 
 /// `notifications/relay/0.1` — a relayer passes a notification it was addressed to on to one party it stands for, carrying the received document whole.
-pub const TASK_NOTIFICATIONS_RELAY_0_1: &str =
-    <vti_specs::notifications::relay::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_NOTIFICATIONS_RELAY_0_1: &str = spec_uri!(
+    core,
+    vti_specs::notifications::relay::v0_1::Payload,
+    "https://trusttasks.org/spec/notifications/relay/0.1"
+);
 
 // ─── The member's calendar (`vta/calendar/*`, VTI-CAL-001 – 071) ───
 
 #[allow(deprecated)] // still served beside 0.3
 /// `vta/calendar/list/0.1` — the principal's calendar across every trust context the caller has standing in: events they registered for (`mine`) and events they hold only a notification of (`notified`).
-pub const TASK_VTA_CALENDAR_LIST_0_1: &str =
-    <vti_specs::vta::calendar::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/list/0.1"
+);
 
 /// `vta/calendar/list/0.3` — the principal's calendar across the trust contexts the caller has standing in, with the events the principal hosts, events a person invited them to, and their action items.
 #[allow(deprecated)] // 0.3 is still served beside 0.4
-pub const TASK_VTA_CALENDAR_LIST_0_3: &str =
-    <vti_specs::vta::calendar::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_LIST_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::list::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/list/0.3"
+);
 
 /// `vta/calendar/sync/0.1` — read the principal's communities now, as the membership identifier held at each, where the context's setting allows.
-pub const TASK_VTA_CALENDAR_SYNC_0_1: &str =
-    <vti_specs::vta::calendar::sync::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_SYNC_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::sync::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/sync/0.1"
+);
 
 /// `vta/calendar/settings/show/0.1` — one trust context's calendar settings.
-pub const TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1: &str =
-    <vti_specs::vta::calendar::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_SETTINGS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::settings::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/settings/show/0.1"
+);
 
 /// `vta/calendar/settings/update/0.1` — change one trust context's calendar settings: sync, default reminders, quiet hours.
-pub const TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1: &str =
-    <vti_specs::vta::calendar::settings::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_SETTINGS_UPDATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::settings::update::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/settings/update/0.1"
+);
 
 /// `vta/calendar/alerts/set/0.1` — the principal's own reminders for one event.
-pub const TASK_VTA_CALENDAR_ALERTS_SET_0_1: &str =
-    <vti_specs::vta::calendar::alerts::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_ALERTS_SET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::alerts::set::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/alerts/set/0.1"
+);
 
 /// `vta/calendar/alerts/clear/0.1` — drop the principal's own reminders for one event.
-pub const TASK_VTA_CALENDAR_ALERTS_CLEAR_0_1: &str =
-    <vti_specs::vta::calendar::alerts::clear::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_ALERTS_CLEAR_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::alerts::clear::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/alerts/clear/0.1"
+);
 
 /// `vta/calendar/feeds/create/0.1` — a private iCalendar feed for a calendar application; its address is returned once.
-pub const TASK_VTA_CALENDAR_FEEDS_CREATE_0_1: &str =
-    <vti_specs::vta::calendar::feeds::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_FEEDS_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::feeds::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/feeds/create/0.1"
+);
 
 /// `vta/calendar/feeds/list/0.1` — the calendar feeds, never with an address.
-pub const TASK_VTA_CALENDAR_FEEDS_LIST_0_1: &str =
-    <vti_specs::vta::calendar::feeds::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_FEEDS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::feeds::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/feeds/list/0.1"
+);
 
 /// `vta/calendar/feeds/revoke/0.1` — end a calendar feed at once.
-pub const TASK_VTA_CALENDAR_FEEDS_REVOKE_0_1: &str =
-    <vti_specs::vta::calendar::feeds::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_FEEDS_REVOKE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::feeds::revoke::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/feeds/revoke/0.1"
+);
 
 /// `vta/calendar/export/0.1` — the principal's events as iCalendar, and the receipts kept.
-pub const TASK_VTA_CALENDAR_EXPORT_0_1: &str =
-    <vti_specs::vta::calendar::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_EXPORT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::export::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/export/0.1"
+);
 
 /// `vta/calendar/receipts/list/0.1` — the communities' signed replies kept for the principal, as received.
-pub const TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1: &str =
-    <vti_specs::vta::calendar::receipts::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_RECEIPTS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::receipts::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/receipts/list/0.1"
+);
 
 /// `vta/calendar/receipts/deposit/0.1` — a client hands over a community's signed reply about a registration, exactly as received.
-pub const TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1: &str =
-    <vti_specs::vta::calendar::receipts::deposit::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_RECEIPTS_DEPOSIT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::receipts::deposit::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/receipts/deposit/0.1"
+);
 
 /// `vta/calendar/busy/share/0.1` — the principal's choice to share busy times with one booking page.
-pub const TASK_VTA_CALENDAR_BUSY_SHARE_0_1: &str =
-    <vti_specs::vta::calendar::busy::share::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_BUSY_SHARE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::busy::share::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/busy/share/0.1"
+);
 
 /// `vta/calendar/list/0.4` — the principal's calendar, with the sessions on their personal agenda (VTI-CAL-082).
-pub const TASK_VTA_CALENDAR_LIST_0_4: &str =
-    <vti_specs::vta::calendar::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_LIST_0_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::list::v0_4::Payload,
+    "https://trusttasks.org/spec/vta/calendar/list/0.4"
+);
 
 /// `vta/calendar/agenda/add/0.1` — put a session of an event the principal is going to on their personal agenda, held by the VTA alone (VTI-CAL-080, 081, 083).
-pub const TASK_VTA_CALENDAR_AGENDA_ADD_0_1: &str =
-    <vti_specs::vta::calendar::agenda::add::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_AGENDA_ADD_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::agenda::add::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/agenda/add/0.1"
+);
 
 /// `vta/calendar/agenda/remove/0.1` — take a session off the principal's personal agenda, releasing a held seat unless asked to keep it (VTI-CAL-083).
-pub const TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1: &str =
-    <vti_specs::vta::calendar::agenda::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_AGENDA_REMOVE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::agenda::remove::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/agenda/remove/0.1"
+);
 
 /// `vta/calendar/agenda/list/0.1` — the sessions on the principal's personal agenda in one context; sends nothing to any community.
-pub const TASK_VTA_CALENDAR_AGENDA_LIST_0_1: &str =
-    <vti_specs::vta::calendar::agenda::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_AGENDA_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::agenda::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/agenda/list/0.1"
+);
 
 /// `vta/calendar/connectors/create/0.1` — connect the principal's calendar to a provider calendar (Google, Microsoft or CalDAV), choosing what is written per community and whether free/busy is read back (VTI-CAL-100 – 118).
 #[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
-pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1: &str =
-    <vti_specs::vta::calendar::connectors::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/create/0.1"
+);
 
 /// `vta/calendar/connectors/authorize/complete/0.1` — relay the authorization code a provider redirected the principal's browser back with; the VTA redeems it with the PKCE verifier only it holds (VTI-CAL-101, 102).
-pub const TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1: &str =
-    <vti_specs::vta::calendar::connectors::authorize::complete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_AUTHORIZE_COMPLETE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::authorize::complete::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/authorize/complete/0.1"
+);
 
 /// `vta/calendar/connectors/list/0.1` — the principal's calendar connectors the caller may see; never a credential.
 #[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
-pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1: &str =
-    <vti_specs::vta::calendar::connectors::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/list/0.1"
+);
 
 /// `vta/calendar/connectors/show/0.1` — one calendar connector; never a credential.
 #[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
-pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1: &str =
-    <vti_specs::vta::calendar::connectors::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/show/0.1"
+);
 
 /// `vta/calendar/connectors/update/0.1` — change a connector's label, write modes or free/busy choice, ask for a new grant, or replace a CalDAV password.
 #[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
-pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1: &str =
-    <vti_specs::vta::calendar::connectors::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::update::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/update/0.1"
+);
 
 /// `vta/calendar/connectors/create/0.2` — connect the principal's calendar: Google, Microsoft (an authorization code or a device code), CalDAV, or busy read from a private iCalendar address (VTI-CAL-100 – 126).
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2: &str =
-    <vti_specs::vta::calendar::connectors::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::create::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/create/0.2"
+);
 
 /// `vta/calendar/connectors/list/0.2` — the principal's calendar connectors the caller may see, with the way each was signed in; never a credential.
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2: &str =
-    <vti_specs::vta::calendar::connectors::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::list::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/list/0.2"
+);
 
 /// `vta/calendar/connectors/show/0.2` — one calendar connector; never a credential.
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2: &str =
-    <vti_specs::vta::calendar::connectors::show::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::show::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/show/0.2"
+);
 
 /// `vta/calendar/connectors/update/0.2` — change a connector, ask for a new grant by either flow, or replace a CalDAV password or an iCalendar address.
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2: &str =
-    <vti_specs::vta::calendar::connectors::update::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::update::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/update/0.2"
+);
 
 /// `vta/calendar/connectors/providers/list/0.1` — the providers this VTA offers and the ways in to each, so a client offers only what can be completed (VTI-CAL-119, 125); never a client id or secret.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1: &str =
-    <vti_specs::vta::calendar::connectors::providers::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::providers::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/providers/list/0.1"
+);
 
 /// `vta/calendar/connectors/remove/0.1` — remove a connector: the VTA deletes the calendar it created at the provider, revokes the grant where it can and erases the credential (VTI-CAL-116).
 #[allow(deprecated)] // superseded by 0.2, still served (the browser plugin sends 0.1)
-pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str =
-    <vti_specs::vta::calendar::connectors::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::remove::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.1"
+);
 
 /// `vta/calendar/connectors/remove/0.2` — remove a connector of any kind, an `icsBusy` one included, answered in the 0.2 connector shape; also closes an open device authorization (VTI-CAL-116, 122).
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2: &str =
-    <vti_specs::vta::calendar::connectors::remove::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::remove::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.2"
+);
 
 /// `vta/calendar/connectors/create/0.3` — connect the principal's calendar once for several trust contexts: a calendar of its own at the provider for each context written (VTI-CAL-127 – 131).
-pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3: &str =
-    <vti_specs::vta::calendar::connectors::create::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_CREATE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::create::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/create/0.3"
+);
 
 /// `vta/calendar/connectors/list/0.3` — the principal's calendar connectors the caller may see, each once however many contexts it serves, with each context's calendar (VTI-CAL-130).
-pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3: &str =
-    <vti_specs::vta::calendar::connectors::list::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_LIST_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::list::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/list/0.3"
+);
 
 /// `vta/calendar/connectors/show/0.3` — one calendar connector with each context's calendar; never a credential.
-pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3: &str =
-    <vti_specs::vta::calendar::connectors::show::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_SHOW_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::show::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/show/0.3"
+);
 
 /// `vta/calendar/connectors/update/0.3` — change a connector, a context added getting its own calendar and one dropped having its calendar deleted (VTI-CAL-127 – 129).
-pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3: &str =
-    <vti_specs::vta::calendar::connectors::update::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_UPDATE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::update::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/update/0.3"
+);
 
 /// `vta/calendar/connectors/remove/0.3` — remove a connector and every context's calendar it made, unless kept (VTI-CAL-116, 129).
-pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3: &str =
-    <vti_specs::vta::calendar::connectors::remove::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_REMOVE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::remove::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/remove/0.3"
+);
 
 /// `vta/calendar/connectors/providers/list/0.2` — the providers this VTA offers, and for what it does not offer the precise reason (VTI-CAL-125, 132); never a client id or secret.
-pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2: &str =
-    <vti_specs::vta::calendar::connectors::providers::list::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_CONNECTORS_PROVIDERS_LIST_0_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::connectors::providers::list::v0_2::Payload,
+    "https://trusttasks.org/spec/vta/calendar/connectors/providers/list/0.2"
+);
 
 /// `vta/calendar/polls/settings/set/0.1` — the principal's choice to let the VTA answer one community's scheduling polls from their calendar (VTI-CAL-062).
-pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str =
-    <vti_specs::vta::calendar::polls::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::polls::settings::set::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/polls/settings/set/0.1"
+);
 
 /// `vta/calendar/polls/settings/show/0.1` — the communities whose scheduling polls the VTA answers for the principal, in one context.
-pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1: &str =
-    <vti_specs::vta::calendar::polls::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_CALENDAR_POLLS_SETTINGS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::calendar::polls::settings::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/calendar/polls/settings/show/0.1"
+);
 
 /// `vta/events/create/0.1` — a client creates a draft event the VTA holds for its principal under one of the principal's persona identifiers, outside any community.
-pub const TASK_VTA_EVENTS_CREATE_0_1: &str =
-    <vti_specs::vta::events::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/create/0.1"
+);
 
 /// `vta/events/update/0.1` — a client changes an event its VTA holds for the principal.
-pub const TASK_VTA_EVENTS_UPDATE_0_1: &str =
-    <vti_specs::vta::events::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_UPDATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::update::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/update/0.1"
+);
 
 /// `vta/events/publish/0.1` — a client publishes a draft event its VTA holds, fixing its roster setting.
-pub const TASK_VTA_EVENTS_PUBLISH_0_1: &str =
-    <vti_specs::vta::events::publish::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_PUBLISH_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::publish::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/publish/0.1"
+);
 
 /// `vta/events/cancel/0.1` — a client cancels a published event its VTA holds, keeping it and its registrations.
-pub const TASK_VTA_EVENTS_CANCEL_0_1: &str =
-    <vti_specs::vta::events::cancel::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_CANCEL_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::cancel::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/cancel/0.1"
+);
 
 /// `vta/events/delete/0.1` — a client deletes a draft event its VTA holds.
-pub const TASK_VTA_EVENTS_DELETE_0_1: &str =
-    <vti_specs::vta::events::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_DELETE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::delete::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/delete/0.1"
+);
 
 /// `vta/events/list/0.1` — the events a VTA holds for its principal in the contexts the caller has standing in, without access details.
-pub const TASK_VTA_EVENTS_LIST_0_1: &str =
-    <vti_specs::vta::events::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/list/0.1"
+);
 
 /// `vta/events/show/0.1` — one event a VTA holds, with its access details and invitations.
-pub const TASK_VTA_EVENTS_SHOW_0_1: &str =
-    <vti_specs::vta::events::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/show/0.1"
+);
 
 /// `vta/events/invitations/send/0.1` — a client invites contacts of an event's host; the VTA records each invitation and sends an event notification as the host.
-pub const TASK_VTA_EVENTS_INVITATIONS_SEND_0_1: &str =
-    <vti_specs::vta::events::invitations::send::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITATIONS_SEND_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitations::send::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitations/send/0.1"
+);
 
 /// `vta/events/invitations/revoke/0.1` — a client revokes an invitation, withdrawing its notification.
-pub const TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1: &str =
-    <vti_specs::vta::events::invitations::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITATIONS_REVOKE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitations::revoke::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitations/revoke/0.1"
+);
 
 /// `vta/events/registrations/list/0.1` — the registrations of an event the VTA holds, with their answers.
-pub const TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1: &str =
-    <vti_specs::vta::events::registrations::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_REGISTRATIONS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::registrations::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/registrations/list/0.1"
+);
 
 /// `vta/events/registrations/decide/0.1` — a client accepts, declines or removes a registration.
-pub const TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1: &str =
-    <vti_specs::vta::events::registrations::decide::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_REGISTRATIONS_DECIDE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::registrations::decide::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/registrations/decide/0.1"
+);
 
 /// `vta/events/invitee/show/0.1` — an invitee reads the event it was invited to, from its host.
-pub const TASK_VTA_EVENTS_INVITEE_SHOW_0_1: &str =
-    <vti_specs::vta::events::invitee::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITEE_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitee::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitee/show/0.1"
+);
 
 /// `vta/events/invitee/register/0.1` — an invitee registers for, or changes its registration for, the event it was invited to.
-pub const TASK_VTA_EVENTS_INVITEE_REGISTER_0_1: &str =
-    <vti_specs::vta::events::invitee::register::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITEE_REGISTER_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitee::register::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitee/register/0.1"
+);
 
 /// `vta/events/invitee/withdraw/0.1` — a registrant withdraws its registration.
-pub const TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1: &str =
-    <vti_specs::vta::events::invitee::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITEE_WITHDRAW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitee::withdraw::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitee/withdraw/0.1"
+);
 
 /// `vta/events/invitee/access/show/0.1` — a registrant who is going reads the event's access details.
-pub const TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1: &str =
-    <vti_specs::vta::events::invitee::access::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITEE_ACCESS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitee::access::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitee/access/show/0.1"
+);
 
 /// `vta/events/invitee/mine/list/0.1` — an invitee's VTA reads the invited identifier's registrations at a host.
-pub const TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1: &str =
-    <vti_specs::vta::events::invitee::mine::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITEE_MINE_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invitee::mine::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invitee/mine/list/0.1"
+);
 
 /// `vta/events/invited/list/0.1` — the invitations the VTA holds for its principal from people hosting events (VTI-PEV-032); sends nothing to any host.
-pub const TASK_VTA_EVENTS_INVITED_LIST_0_1: &str =
-    <vti_specs::vta::events::invited::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITED_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invited::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invited/list/0.1"
+);
 
 /// `vta/events/invited/show/0.1` — open an invitation: read the event from its host as the invited identifier (VTI-PEV-033, 034).
-pub const TASK_VTA_EVENTS_INVITED_SHOW_0_1: &str =
-    <vti_specs::vta::events::invited::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITED_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invited::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invited/show/0.1"
+);
 
 /// `vta/events/invited/respond/0.1` — answer an invitation (`going`, `maybe` or `withdraw`) as the invited identifier, keeping the host's reply (VTI-PEV-034, 035).
-pub const TASK_VTA_EVENTS_INVITED_RESPOND_0_1: &str =
-    <vti_specs::vta::events::invited::respond::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_EVENTS_INVITED_RESPOND_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::events::invited::respond::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/events/invited/respond/0.1"
+);
 
 /// `vta/findtime/create/0.1` — a request to find a time with the principal's contacts, held under a host persona (VTI-PEV-050, 051).
-pub const TASK_VTA_FINDTIME_CREATE_0_1: &str =
-    <vti_specs::vta::findtime::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_CREATE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::create::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/create/0.1"
+);
 
 /// `vta/findtime/show/0.1` — one request to find a time, with every invitee's answers as its voters setting allows the host (VTI-PEV-055).
-pub const TASK_VTA_FINDTIME_SHOW_0_1: &str =
-    <vti_specs::vta::findtime::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/show/0.1"
+);
 
 /// `vta/findtime/list/0.1` — the requests to find a time held in one trust context (VTI-PEV-050).
-pub const TASK_VTA_FINDTIME_LIST_0_1: &str =
-    <vti_specs::vta::findtime::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/list/0.1"
+);
 
 /// `vta/findtime/close/0.1` — close a request to find a time, optionally making a draft event of the time chosen (VTI-PEV-056).
-pub const TASK_VTA_FINDTIME_CLOSE_0_1: &str =
-    <vti_specs::vta::findtime::close::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_CLOSE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::close::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/close/0.1"
+);
 
 /// `vta/findtime/delete/0.1` — delete a request to find a time and its answers (VTI-PEV-050).
-pub const TASK_VTA_FINDTIME_DELETE_0_1: &str =
-    <vti_specs::vta::findtime::delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_DELETE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::delete::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/delete/0.1"
+);
 
 /// `vta/findtime/invitee/show/0.1` — an invitee reads a request to find a time from its host (VTI-PEV-052, 053).
-pub const TASK_VTA_FINDTIME_INVITEE_SHOW_0_1: &str =
-    <vti_specs::vta::findtime::invitee::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_INVITEE_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::invitee::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/invitee/show/0.1"
+);
 
 /// `vta/findtime/invitee/answer/0.1` — an invitee, or an invitee's agent, answers a request to find a time (VTI-PEV-052 – 054).
-pub const TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1: &str =
-    <vti_specs::vta::findtime::invitee::answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_INVITEE_ANSWER_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::invitee::answer::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/invitee/answer/0.1"
+);
 
 /// `vta/findtime/invited/list/0.1` — the requests to find a time held for the principal, from their notifications alone; sends nothing to any host (VTI-PEV-063).
-pub const TASK_VTA_FINDTIME_INVITED_LIST_0_1: &str =
-    <vti_specs::vta::findtime::invited::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_INVITED_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::invited::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/invited/list/0.1"
+);
 
 /// `vta/findtime/invited/show/0.1` — read a held request to find a time from its host as the invited identifier (VTI-PEV-061, 063).
-pub const TASK_VTA_FINDTIME_INVITED_SHOW_0_1: &str =
-    <vti_specs::vta::findtime::invited::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_INVITED_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::invited::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/invited/show/0.1"
+);
 
 /// `vta/findtime/invited/answer/0.1` — answer a held request to find a time as the invited identifier, stated as the principal's (VTI-PEV-063).
-pub const TASK_VTA_FINDTIME_INVITED_ANSWER_0_1: &str =
-    <vti_specs::vta::findtime::invited::answer::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_INVITED_ANSWER_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::invited::answer::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/invited/answer/0.1"
+);
 
 /// `vta/findtime/settings/set/0.1` — let, or stop, the VTA answering one host's requests to find a time from the calendar (VTI-PEV-060).
-pub const TASK_VTA_FINDTIME_SETTINGS_SET_0_1: &str =
-    <vti_specs::vta::findtime::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_SETTINGS_SET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::settings::set::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/settings/set/0.1"
+);
 
 /// `vta/findtime/settings/show/0.1` — the hosts whose requests to find a time the VTA answers in one trust context (VTI-PEV-060).
-pub const TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1: &str =
-    <vti_specs::vta::findtime::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_FINDTIME_SETTINGS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::findtime::settings::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/findtime/settings/show/0.1"
+);
 
 /// `vta/notifications/list/0.1` — the notifications the VTA holds for the principal in one trust context, filtered by kind or holder; paged by `limit` and `nextCursor`.
-pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str =
-    <vti_specs::vta::notifications::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_NOTIFICATIONS_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::notifications::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/notifications/list/0.1"
+);
 
 /// `vta/notifications/show/0.1` — one held notification, with the document that delivered it exactly as received.
-pub const TASK_VTA_NOTIFICATIONS_SHOW_0_1: &str =
-    <vti_specs::vta::notifications::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_NOTIFICATIONS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::notifications::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/notifications/show/0.1"
+);
 
 /// `vta/notifications/dismiss/0.1` — take one held notification out of the principal's default list, telling nobody.
-pub const TASK_VTA_NOTIFICATIONS_DISMISS_0_1: &str =
-    <vti_specs::vta::notifications::dismiss::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_NOTIFICATIONS_DISMISS_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::notifications::dismiss::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/notifications/dismiss/0.1"
+);
 
 /// `vta/notifications/deposit/0.1` — a client hands its VTA a notify or relay it received for a DID the VTA holds keys of (a persona DID whose mediator socket the client holds), exactly as received; the VTA verifies and holds it as a direct delivery (VTI-NTF-054 – 056).
-pub const TASK_VTA_NOTIFICATIONS_DEPOSIT_0_1: &str =
-    <vti_specs::vta::notifications::deposit::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_NOTIFICATIONS_DEPOSIT_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::notifications::deposit::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/notifications/deposit/0.1"
+);
 
 // ── Collection for the principal's identifiers (`vta/collection/*`) ────────
 // VTI-NTF-080 – 098: which party — the VTA or one client under a lease — holds
@@ -3630,24 +4640,39 @@ pub const TASK_VTA_NOTIFICATIONS_DEPOSIT_0_1: &str =
 // trust-tasks-tf #1023, #1024, #1049. Docs: docs/02-vta/collection.md.
 
 /// `vta/collection/claim/0.1` — a client asks its VTA to make it, until a stated end, the one collector of a persona DID's messages at the mediator, or renews the claim it holds (VTI-NTF-082).
-pub const TASK_VTA_COLLECTION_CLAIM_0_1: &str =
-    <vti_specs::vta::collection::claim::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_COLLECTION_CLAIM_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::collection::claim::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/collection/claim/0.1"
+);
 
 /// `vta/collection/release/0.1` — a client releases the collection claim for a persona DID: its own ends at once, another client's becomes unrenewable and ends at its stated end (VTI-NTF-084).
-pub const TASK_VTA_COLLECTION_RELEASE_0_1: &str =
-    <vti_specs::vta::collection::release::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_COLLECTION_RELEASE_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::collection::release::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/collection/release/0.1"
+);
 
 /// `vta/collection/list/0.1` — who collects for each of a context's persona DIDs: the VTA, a claimant and until when, or nobody and why (VTI-NTF-091).
-pub const TASK_VTA_COLLECTION_LIST_0_1: &str =
-    <vti_specs::vta::collection::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_COLLECTION_LIST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::collection::list::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/collection/list/0.1"
+);
 
 /// `vta/collection/settings/show/0.1` — a context's collection-by-default setting, who last changed it and when, and whether the operator has suspended collection (VTI-NTF-096).
-pub const TASK_VTA_COLLECTION_SETTINGS_SHOW_0_1: &str =
-    <vti_specs::vta::collection::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_COLLECTION_SETTINGS_SHOW_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::collection::settings::show::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/collection/settings/show/0.1"
+);
 
 /// `vta/collection/settings/set/0.1` — a context administrator enables or disables collection by default for one context, applied before the answer and audited (VTI-NTF-095).
-pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str =
-    <vti_specs::vta::collection::settings::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::collection::settings::set::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/collection/settings/set/0.1"
+);
 
 // ── The Human Context Protocol (`hcp/*`, the VTA's `hcp` feature) ─────────
 //
@@ -3661,71 +4686,104 @@ pub const TASK_VTA_COLLECTION_SETTINGS_SET_0_1: &str =
 /// (HCP 6.1). Sent by the agent client, which holds no ACL entry.
 /// Superseded by [`TASK_HCP_GRANTS_REQUEST_0_3`] and still served.
 #[allow(deprecated)] // 0.1 is superseded and still served.
-pub const TASK_HCP_GRANTS_REQUEST_0_1: &str =
-    <vti_specs::hcp::grants::request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_REQUEST_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::request::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/request/0.1"
+);
 
 /// `hcp/grants/request/0.2` — 0.1's request, whose response also says how
 /// the person's election of persistence ended (`election`, HCP 6.1.4). Sent
 /// by the agent client, which holds no ACL entry. Superseded by
 /// [`TASK_HCP_GRANTS_REQUEST_0_3`] and still served.
 #[allow(deprecated)] // 0.2 is superseded by 0.3 and still served.
-pub const TASK_HCP_GRANTS_REQUEST_0_2: &str =
-    <vti_specs::hcp::grants::request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_REQUEST_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::request::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/grants/request/0.2"
+);
 
 /// `hcp/grants/request/0.3` — 0.2's request, refused at once with
 /// `managementClientNotConfigured` when the provider cannot choose a
 /// Management Client to ask, and whose next step names `electBy` while the
 /// person's persistence election is pending (the suite's question 74, 75).
-pub const TASK_HCP_GRANTS_REQUEST_0_3: &str =
-    <vti_specs::hcp::grants::request::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_REQUEST_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::request::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/grants/request/0.3"
+);
 
 /// `hcp/management-client/get/0.1` — an administrator reads which Management
 /// Client grant requests are put to, where that choice comes from, when it was
 /// last seen on each transport, and whether a request could reach it now.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str =
-    <vti_specs::hcp::management_client::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::get::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/get/0.1"
+);
 
 /// `hcp/management-client/get/0.2` — 0.1 with every DID it answers bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
-pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_2: &str =
-    <vti_specs::hcp::management_client::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_GET_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::get::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/get/0.2"
+);
 
 /// `hcp/management-client/set/0.1` — an administrator unrestricted in scope
 /// names the Management Client grant requests are put to; replacing a
 /// different one needs that Management Client's own act.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str =
-    <vti_specs::hcp::management_client::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::set::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/set/0.1"
+);
 
 /// `hcp/management-client/set/0.2` — 0.1 with `did` and every DID it answers bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
-pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_2: &str =
-    <vti_specs::hcp::management_client::set::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_SET_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::set::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/set/0.2"
+);
 
 /// `hcp/grants/elect/0.1` — the person's Management Client sends their
 /// election of persistence for a request they approved (HCP 6.1.4).
-pub const TASK_HCP_GRANTS_ELECT_0_1: &str =
-    <vti_specs::hcp::grants::elect::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_ELECT_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::elect::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/elect/0.1"
+);
 
 /// `hcp/grants/renew/0.1` — a Context Client asks for a new access token
 /// under a grant it holds, signed by its own key, in place of a refresh token
 /// (HCP 13.4). Sent by the agent client, which holds no ACL entry.
-pub const TASK_HCP_GRANTS_RENEW_0_1: &str =
-    <vti_specs::hcp::grants::renew::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_RENEW_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::renew::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/renew/0.1"
+);
 
 /// `hcp/grants/revoke/0.1` — the person's Management Client revokes a grant
 /// (HCP 6.2). Never rate-limited or conditioned (HCP 6.2.1, 6.2.3).
-pub const TASK_HCP_GRANTS_REVOKE_0_1: &str =
-    <vti_specs::hcp::grants::revoke::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_REVOKE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::revoke::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/revoke/0.1"
+);
 
 /// `hcp/grants/revoked/0.1` — the provider's revocation notice to a Context
 /// Client (HCP 6.2.3). **Sent** by the VTA, never served by it; the client's
 /// acknowledgement (`#response`) is what the VTA receives.
-pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
-    <vti_specs::hcp::grants::revoked::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_REVOKED_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::revoked::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/revoked/0.1"
+);
 
 /// `hcp/management-client/removal-notice/0.1` — the provider tells each of the
 /// person's Management Client keys, and the target, of a removal from the list:
@@ -3733,14 +4791,20 @@ pub const TASK_HCP_GRANTS_REVOKED_0_1: &str =
 /// #1512). **Sent** by the VTA, never served by it; the key's acknowledgement
 /// (`#response`) is what the VTA receives.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str =
-    <vti_specs::hcp::management_client::removal_notice::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::removal_notice::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.1"
+);
 
 /// `hcp/management-client/removal-notice/0.2` — 0.1 with every DID it names bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
-pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str =
-    <vti_specs::hcp::management_client::removal_notice::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::management_client::removal_notice::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/management-client/removal-notice/0.2"
+);
 
 /// `hcp/grants/fetch-request/0.1` — the person's Management Client asks the
 /// provider to fetch a site's signed `hcp/grants/request` from the site, after
@@ -3749,238 +4813,367 @@ pub const TASK_HCP_MANAGEMENT_CLIENT_REMOVAL_NOTICE_0_2: &str =
 /// person's consent as a request whose issuer is the site, and answers with
 /// its `threadId`.
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_1: &str =
-    <vti_specs::hcp::grants::fetch_request::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::fetch_request::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1"
+);
 
 /// `hcp/grants/fetch-request/0.2` — 0.1 with `sitePeerDid` bounded at 4,096
 /// characters rather than 2,048, so an ML-DSA-65 or -87 `did:key` fits
 /// (trust-tasks-tf #1543, under #1541).
-pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_2: &str =
-    <vti_specs::hcp::grants::fetch_request::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_FETCH_REQUEST_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::fetch_request::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/grants/fetch-request/0.2"
+);
 
 /// `hcp/grants/issued/0.1` — the provider pushes a grant the person approved,
 /// with its access token, to the Context Client whose request it was, at its
 /// notice VID (the suite's question 78). **Sent** by the VTA for a request it
 /// fetched, never served by it; the client's acknowledgement (`#response`) is
 /// what the VTA receives.
-pub const TASK_HCP_GRANTS_ISSUED_0_1: &str =
-    <vti_specs::hcp::grants::issued::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_ISSUED_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::issued::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/issued/0.1"
+);
 
 /// `hcp/entries/query/0.1` — a Context Client reads the person's context under
 /// its grant (HCP 5.2.1).
-pub const TASK_HCP_ENTRIES_QUERY_0_1: &str =
-    <vti_specs::hcp::entries::query::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_QUERY_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::query::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/query/0.1"
+);
 
 /// `hcp/entries/create/0.1` — an entry written into the person's context: the
 /// person's own write through the Management Client, or a client's under its
 /// grant (HCP 5.2.2).
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_ENTRIES_CREATE_0_1: &str =
-    <vti_specs::hcp::entries::create::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_CREATE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::create::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/create/0.1"
+);
 
 /// `hcp/entries/create/0.2` — as 0.1, with a required `purpose`: checked
 /// against a client's grant, recorded for the Management Client (the suite's
 /// question 70); the response may be the completion-only result (HCP 5.6).
-pub const TASK_HCP_ENTRIES_CREATE_0_2: &str =
-    <vti_specs::hcp::entries::create::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_CREATE_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::create::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/entries/create/0.2"
+);
 
 /// `hcp/audit/read/0.1` — the person reads the provider's HCP audit log
 /// (HCP 8.1).
-pub const TASK_HCP_AUDIT_READ_0_1: &str =
-    <vti_specs::hcp::audit::read::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_AUDIT_READ_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::audit::read::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/audit/read/0.1"
+);
 
 /// `hcp/disclosures/summary/0.1` — the person reads what each client received,
 /// with the notice state of the most recent revocation (HCP 6.2.4).
 /// Superseded by [`TASK_HCP_DISCLOSURES_SUMMARY_0_2`] and still served.
 #[allow(deprecated)] // 0.1 is superseded by 0.2 and still served.
-pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str =
-    <vti_specs::hcp::disclosures::summary::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_DISCLOSURES_SUMMARY_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::disclosures::summary::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/disclosures/summary/0.1"
+);
 
 /// `hcp/disclosures/summary/0.2` — 0.1's summary, each revoked grant with how
 /// its revocation notice is being delivered (`notice`, the suite's question
 /// 76).
-pub const TASK_HCP_DISCLOSURES_SUMMARY_0_2: &str =
-    <vti_specs::hcp::disclosures::summary::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_DISCLOSURES_SUMMARY_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::disclosures::summary::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/disclosures/summary/0.2"
+);
 
 /// `hcp/directives/set/0.1` — the person sets a directive, delivered with every
 /// query result it applies to (HCP 6.4).
-pub const TASK_HCP_DIRECTIVES_SET_0_1: &str =
-    <vti_specs::hcp::directives::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_DIRECTIVES_SET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::directives::set::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/directives/set/0.1"
+);
 
 /// `hcp/rules/set/0.1` — the Management Client sets a standing rule (HCP 6.3).
-pub const TASK_HCP_RULES_SET_0_1: &str =
-    <vti_specs::hcp::rules::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_RULES_SET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::rules::set::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/rules/set/0.1"
+);
 
 /// `hcp/rules/list/0.1` — the Management Client reads the standing rules (HCP 6.3).
-pub const TASK_HCP_RULES_LIST_0_1: &str =
-    <vti_specs::hcp::rules::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_RULES_LIST_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::rules::list::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/rules/list/0.1"
+);
 
 /// `hcp/rules/remove/0.1` — the Management Client removes a standing rule (HCP 6.3).
-pub const TASK_HCP_RULES_REMOVE_0_1: &str =
-    <vti_specs::hcp::rules::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_RULES_REMOVE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::rules::remove::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/rules/remove/0.1"
+);
 
 /// `hcp/entries/get/0.1` — a Context Client reads one entry it was disclosed,
 /// by its `ref`, for a purpose (HCP 5.2.2).
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_ENTRIES_GET_0_1: &str =
-    <vti_specs::hcp::entries::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_GET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::get::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/get/0.1"
+);
 
 /// `hcp/entries/get/0.2` — as 0.1, and the Management Client reads an
 /// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
 /// question 56).
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_HCP_ENTRIES_GET_0_2: &str =
-    <vti_specs::hcp::entries::get::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_GET_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::get::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/entries/get/0.2"
+);
 
 /// `hcp/entries/get/0.3` — as 0.2, and the Management Client's tokenless
 /// read may omit `purpose`; a request with a token still states it (the
 /// suite's question 60).
-pub const TASK_HCP_ENTRIES_GET_0_3: &str =
-    <vti_specs::hcp::entries::get::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_GET_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::get::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/entries/get/0.3"
+);
 
 /// `hcp/entries/revise/0.1` — a Context Client writes the next version of an
 /// entry, if the version it read is still current (HCP 5.2.4).
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_ENTRIES_REVISE_0_1: &str =
-    <vti_specs::hcp::entries::revise::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_REVISE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::revise::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/revise/0.1"
+);
 
 /// `hcp/entries/revise/0.2` — as 0.1, and the Management Client revises an
 /// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
 /// question 56).
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_HCP_ENTRIES_REVISE_0_2: &str =
-    <vti_specs::hcp::entries::revise::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_REVISE_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::revise::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/entries/revise/0.2"
+);
 
 /// `hcp/entries/revise/0.3` — as 0.2, with a required `purpose`; the response
 /// may be the completion-only result (HCP 5.6).
-pub const TASK_HCP_ENTRIES_REVISE_0_3: &str =
-    <vti_specs::hcp::entries::revise::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_REVISE_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::revise::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/entries/revise/0.3"
+);
 
 /// `hcp/entries/withdraw/0.1` — a Context Client withdraws an entry; never a
 /// hard delete (HCP 5.2.5).
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_ENTRIES_WITHDRAW_0_1: &str =
-    <vti_specs::hcp::entries::withdraw::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_WITHDRAW_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::withdraw::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/withdraw/0.1"
+);
 
 /// `hcp/entries/withdraw/0.2` — as 0.1, and the Management Client withdraws an
 /// entry by `entryId` with no `accessToken`, proven by its DID (the suite's
 /// question 56).
 #[allow(deprecated)] // superseded by 0.3, still served
-pub const TASK_HCP_ENTRIES_WITHDRAW_0_2: &str =
-    <vti_specs::hcp::entries::withdraw::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_WITHDRAW_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::withdraw::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/entries/withdraw/0.2"
+);
 
 /// `hcp/entries/withdraw/0.3` — as 0.2, with a required `purpose`; the
 /// response may be the completion-only result (HCP 5.6).
-pub const TASK_HCP_ENTRIES_WITHDRAW_0_3: &str =
-    <vti_specs::hcp::entries::withdraw::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_WITHDRAW_0_3: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::withdraw::v0_3::Payload,
+    "https://trusttasks.org/spec/hcp/entries/withdraw/0.3"
+);
 
 /// `hcp/grants/read-own/0.1` — a Context Client reads the grant it acts under,
 /// with its directives (HCP 5.2.6).
-pub const TASK_HCP_GRANTS_READ_OWN_0_1: &str =
-    <vti_specs::hcp::grants::read_own::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_READ_OWN_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::read_own::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/read-own/0.1"
+);
 
 /// `hcp/grants/relinquish/0.1` — a Context Client gives up its own grant: a
 /// revocation, never rate-limited or conditioned (HCP 5.2.7, 6.2.1).
-pub const TASK_HCP_GRANTS_RELINQUISH_0_1: &str =
-    <vti_specs::hcp::grants::relinquish::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_RELINQUISH_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::relinquish::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/relinquish/0.1"
+);
 
 /// `hcp/shares/report/0.1` — a Context Client reports that it shared disclosed
 /// entries onward (HCP 5.2.8).
-pub const TASK_HCP_SHARES_REPORT_0_1: &str =
-    <vti_specs::hcp::shares::report::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_SHARES_REPORT_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::shares::report::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/shares/report/0.1"
+);
 
 /// `hcp/export/0.1` — the Management Client's export of the person's context:
 /// every entry in every state, with its `id` (HCP 5.4.1).
-pub const TASK_HCP_EXPORT_0_1: &str =
-    <vti_specs::hcp::export::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_EXPORT_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::export::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/export/0.1"
+);
 
 /// `hcp/import/0.1` — the Management Client loads an HCP export into the
 /// person's instance, one outcome per entry (HCP 5.4.3).
 #[allow(deprecated)] // superseded by 0.2, still served
-pub const TASK_HCP_IMPORT_0_1: &str =
-    <vti_specs::hcp::import::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_IMPORT_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::import::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/import/0.1"
+);
 
 /// `hcp/import/0.2` — as 0.1; a non-dry-run import's result may be the
 /// completion-only result (HCP 5.6).
-pub const TASK_HCP_IMPORT_0_2: &str =
-    <vti_specs::hcp::import::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_IMPORT_0_2: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::import::v0_2::Payload,
+    "https://trusttasks.org/spec/hcp/import/0.2"
+);
 
 /// `hcp/entries/hard-delete/0.1` — the Management Client erases an entry and
 /// every version (HCP 5.4.2).
-pub const TASK_HCP_ENTRIES_HARD_DELETE_0_1: &str =
-    <vti_specs::hcp::entries::hard_delete::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_HARD_DELETE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::hard_delete::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/hard-delete/0.1"
+);
 
 /// `hcp/entries/confirm/0.1` — the person confirms or rejects the current
 /// version of an entry (HCP 3.8).
-pub const TASK_HCP_ENTRIES_CONFIRM_0_1: &str =
-    <vti_specs::hcp::entries::confirm::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_CONFIRM_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::confirm::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/confirm/0.1"
+);
 
 /// `hcp/entries/set-categories/0.1` — the person replaces an entry's
 /// categories (HCP 4.2.1, 4.5).
-pub const TASK_HCP_ENTRIES_SET_CATEGORIES_0_1: &str =
-    <vti_specs::hcp::entries::set_categories::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_SET_CATEGORIES_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::set_categories::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/set-categories/0.1"
+);
 
 /// `hcp/entries/restrict-purposes/0.1` — the person narrows an entry's
 /// purposes, or removes the narrowing (HCP 4.2.6).
-pub const TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1: &str =
-    <vti_specs::hcp::entries::restrict_purposes::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_ENTRIES_RESTRICT_PURPOSES_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::entries::restrict_purposes::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/entries/restrict-purposes/0.1"
+);
 
 /// `hcp/directives/list/0.1` — the Management Client reads every directive
 /// the person set (HCP 6.4, 9.4.15).
-pub const TASK_HCP_DIRECTIVES_LIST_0_1: &str =
-    <vti_specs::hcp::directives::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_DIRECTIVES_LIST_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::directives::list::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/directives/list/0.1"
+);
 
 /// `hcp/directives/remove/0.1` — the Management Client removes a directive,
 /// which no result carries from then on (HCP 6.4, 9.4.15).
-pub const TASK_HCP_DIRECTIVES_REMOVE_0_1: &str =
-    <vti_specs::hcp::directives::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_DIRECTIVES_REMOVE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::directives::remove::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/directives/remove/0.1"
+);
 
 /// `hcp/grants/list/0.1` — the Management Client lists the person's grants by
 /// status; a Context Client presenting its own token is listed its own grant
 /// (HCP 9.4.6, the suite's question 19).
-pub const TASK_HCP_GRANTS_LIST_0_1: &str =
-    <vti_specs::hcp::grants::list::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_GRANTS_LIST_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::grants::list::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/grants/list/0.1"
+);
 
 /// `hcp/export/initiate/0.1` — the Management Client asks for its export staged
 /// for retrieval in chunks: the bytes `hcp/export/0.1` answers, too large for
 /// one document (trust-tasks-tf #1486).
-pub const TASK_HCP_EXPORT_INITIATE_0_1: &str =
-    <vti_specs::hcp::export::initiate::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_EXPORT_INITIATE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::export::initiate::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/export/initiate/0.1"
+);
 
 /// `hcp/import/initiate/0.1` — the Management Client opens a chunked import,
 /// committing the upload's digest, size and per-chunk digests, `dryRun` and
 /// `categoryMap` before any chunk moves.
-pub const TASK_HCP_IMPORT_INITIATE_0_1: &str =
-    <vti_specs::hcp::import::initiate::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_IMPORT_INITIATE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::import::initiate::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/import/initiate/0.1"
+);
 
 /// `hcp/transfer/put-chunk/0.1` — one chunk of a chunked import, checked
 /// against the committed manifest.
-pub const TASK_HCP_TRANSFER_PUT_CHUNK_0_1: &str =
-    <vti_specs::hcp::transfer::put_chunk::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_TRANSFER_PUT_CHUNK_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::transfer::put_chunk::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/transfer/put-chunk/0.1"
+);
 
 /// `hcp/transfer/get-chunk/0.1` — one chunk of a staged export or import
 /// result, non-consuming.
-pub const TASK_HCP_TRANSFER_GET_CHUNK_0_1: &str =
-    <vti_specs::hcp::transfer::get_chunk::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_TRANSFER_GET_CHUNK_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::transfer::get_chunk::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/transfer/get-chunk/0.1"
+);
 
 /// `hcp/import/finalize/0.1` — assemble and verify a chunked import, run
 /// `hcp/import/0.1`'s import on it, and stage its result for retrieval.
-pub const TASK_HCP_IMPORT_FINALIZE_0_1: &str =
-    <vti_specs::hcp::import::finalize::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_IMPORT_FINALIZE_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::import::finalize::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/import/finalize/0.1"
+);
 
 /// `hcp/context-sources/set/0.1` — the Management Client names which VTA
 /// context is the person's HCP context, and how its keys map to categories.
-pub const TASK_HCP_CONTEXT_SOURCES_SET_0_1: &str =
-    <vti_specs::hcp::context_sources::set::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_CONTEXT_SOURCES_SET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::context_sources::set::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/context-sources/set/0.1"
+);
 
 /// `hcp/context-sources/get/0.1` — the Management Client, or an
 /// administrator, reads the person's HCP context sources.
-pub const TASK_HCP_CONTEXT_SOURCES_GET_0_1: &str =
-    <vti_specs::hcp::context_sources::get::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_CONTEXT_SOURCES_GET_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::context_sources::get::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/context-sources/get/0.1"
+);
 
 /// `hcp/transfer/end/0.1` — discard a chunked transfer now.
-pub const TASK_HCP_TRANSFER_END_0_1: &str =
-    <vti_specs::hcp::transfer::end::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+pub const TASK_HCP_TRANSFER_END_0_1: &str = spec_uri!(
+    hcp,
+    vti_specs::hcp::transfer::end::v0_1::Payload,
+    "https://trusttasks.org/spec/hcp/transfer/end/0.1"
+);
 
 /// Every `hcp/*` URI in this module: the tasks a VTA with the `hcp` feature
 /// serves, and the revocation notice and grant push it sends.

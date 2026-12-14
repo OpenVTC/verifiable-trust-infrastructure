@@ -11,6 +11,36 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+# The Trust Task spec families (`vti-specs`), one feature each. A family is one
+# large generated crate — rustc peaks at about 8.5 GB on `vti-specs-vtc`,
+# 6.5 GB on `vti-specs-core` and 6 GB on `vti-specs-vta` — so a consumer that
+# uses part of this SDK turns the default off and lists only the features it
+# uses: every feature below that needs a family enables it itself (`client`
+# brings `specs-core` + `specs-vta`, for instance), and the always-compiled
+# modules that need one are gated on it. The default keeps every family, which
+# is what this crate always compiled. See README.md § Spec families.
+default = ["specs-all"]
+specs-all = [
+  "specs-core",
+  "specs-vta",
+  "specs-vtc",
+  "specs-vtn",
+  "specs-hcp",
+  "specs-rooms",
+]
+# Every family `vti-specs-core` generates: auth, keys, acl, persona, external,
+# vault, notifications, task-consent, vetting, provision, …
+specs-core = ["vti-specs/core"]
+# `vta/*`.
+specs-vta = ["vti-specs/vta"]
+# `vtc/*`.
+specs-vtc = ["vti-specs/vtc"]
+# `vtn/*`.
+specs-vtn = ["vti-specs/vtn"]
+# `hcp/*` — the Human Context Protocol.
+specs-hcp = ["vti-specs/hcp"]
+# `rooms/*`.
+specs-rooms = ["vti-specs/rooms"]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test
 # drive the real client methods and observe the payloads they build without a
 # VTA, a mediator, or a socket — the producer side was otherwise unreachable
@@ -118,6 +148,11 @@ agent-names = [
 http = ["dep:reqwest", "dep:tokio"]
 client = [
   "http",
+  # `VtaClient` speaks the VTA's own tasks (`vta/*`) and the shared ones (auth,
+  # keys, acl, vault, persona, …). Its `rooms/*` and `hcp/*` methods are there
+  # only with `specs-rooms` + `specs-vtc` and `specs-hcp`.
+  "specs-core",
+  "specs-vta",
   # A client verifies the responses it receives; see `trust_task_proof`.
   "proof-verify",
   "dep:reqwest",
@@ -265,6 +300,9 @@ vp = ["dep:affinidi-data-integrity", "dep:affinidi-secrets-resolver"]
 # the commitment salt needs a CSPRNG.
 vetting = [
   "vp",
+  # `protocols::vetting`: the `vetting/*` tasks and the VTC's join manifest.
+  "specs-core",
+  "specs-vtc",
   "proof-verify",
   "dep:dtg-credentials",
   # `dtg-credentials` 0.18 still takes and returns chrono instants; this
@@ -290,7 +328,12 @@ arbitrary = ["dep:arbitrary", "sealed-transfer"]
 # types (`protocols::*`, request/response/query shapes) the VTA + VTC services
 # expose, so their `OpenApiRouter` can emit a `/openapi.json` referencing them.
 # Off by default and zero-cost when off — only the services turn it on.
-openapi = ["dep:utoipa"]
+openapi = [
+  "dep:utoipa",
+  # `openapi` renders the schemas of the `vtc/*` and shared tasks it serves.
+  "specs-core",
+  "specs-vtc",
+]
 
 [dependencies]
 serde = { workspace = true }
@@ -357,13 +400,15 @@ affinidi-secrets-resolver = { workspace = true, optional = true }
 didwebvh-rs = { workspace = true, optional = true }
 # The Trust Task framework (the workspace dependency enables `validate`) and
 # the wire types generated at the versions VTI pins (`trust-tasks-build`).
-# Required, not feature-gated: the always-compiled `protocols` modules re-export
-# the generated payload and response types as this crate's wire layer, and check
-# values against the schemas those types embed. `vti-specs` is re-exported as
+# Always a dependency (the framework types and `schema_index`), but each spec
+# family in it is a `specs-*` feature: the `protocols` modules that re-export a
+# family's generated payload and response types are gated on that family. `vti-specs` is re-exported as
 # `vta_sdk::specs`, so a consumer's imports move from `trust_tasks_rs::specs` by
 # find-and-replace.
 trust-tasks-rs = { workspace = true }
-vti-specs = { path = "../vti-specs", version = "0.30" }
+# The families are this crate's `specs-*` features; none is on unless one is
+# asked for (the default asks for all of them).
+vti-specs = { path = "../vti-specs", version = "0.30", default-features = false }
 # The TSP binding (`tsp` feature). Carries `ENVELOPE_TYPE` — the payload wrapper
 # every Trust-Task TSP frame must use — so `tsp_binding` takes the URI from the
 # crate that defines the binding rather than writing it out locally. A binding

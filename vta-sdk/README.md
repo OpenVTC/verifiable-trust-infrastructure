@@ -31,6 +31,59 @@ protocol constants needed to interact with a VTA service:
 | `keyring` | No | OS keyring session storage |
 | `config-session` | No | File-based session storage |
 | `azure-secrets` | No | Azure Key Vault secrets resolver |
+| `specs-all` / `specs-*` | Yes (`specs-all`) | The Trust Task spec families — see [Spec families](#spec-families) |
+
+### Spec families
+
+The generated Trust Task wire types (`vti-specs`, re-exported as
+`vta_sdk::specs`) come in six spec families, each a large generated crate —
+rustc peaks at about 8.5 GB on `vti-specs-vtc`, 6.5 GB on `vti-specs-core` and
+6 GB on `vti-specs-vta`. Each is a feature, and **the default (`specs-all`)
+turns all six on**, so a plain `vta-sdk = "…"` compiles what it always did.
+
+| Feature | Family | Brings |
+|---------|--------|--------|
+| `specs-core` | `vti-specs-core` | `auth`, `keys`, `acl`, `persona`, `external`, `vault`, `notifications`, `task_consent`, `vetting`, `provision`, … — every family not listed below |
+| `specs-vta` | `vti-specs-vta` | `vta/*` |
+| `specs-vtc` | `vti-specs-vtc` | `vtc/*` |
+| `specs-vtn` | `vti-specs-vtn` | `vtn/*` |
+| `specs-hcp` | `vti-specs-hcp` | `hcp/*` |
+| `specs-rooms` | `vti-specs-rooms` | `rooms/*` |
+| `specs-all` (default) | all six | |
+
+To compile less, turn the default off and list the features you use. A feature
+that needs a family turns it on itself:
+
+| Feature | Families it enables |
+|---------|---------------------|
+| `client` (and so `session`, `integration`, `provision-client`, `acl-setup`, `test-support`) | `specs-core`, `specs-vta` |
+| `vetting`, `openapi` | `specs-core`, `specs-vtc` |
+| everything else (`http`, `proof-verify`, `sealed-transfer`, `provision-integration`, `didcomm`, `tsp`, …) | none |
+
+Parts of the SDK that are there only with a family:
+
+| Item | Needs |
+|------|-------|
+| `did_templates`, `protocols::did_template_management`, `protocols::did_management::passkey_vms`, the wire-type re-exports in `protocols::backup_management::chunked` | `specs-vta` |
+| `task_consent`, `protocols::persona`, `protocols::key_management::sign_{csr,document,jws,sshsig}`, `notifications` (with `proof-verify`) | `specs-core` |
+| `protocols::vetting` | `specs-core` + `specs-vtc` |
+| `protocols::join_requests` (with `didcomm`) | `specs-vtc` |
+| `VtaClient`'s `hcp/*` methods and `client::HoldPolicy` | `specs-hcp` |
+| `VtaClient`'s `rooms/*` methods and the `client::Room*` helpers | `specs-rooms` + `specs-vtc` |
+
+`trust_tasks`' URI constants are always there, whichever families are on.
+`specs::schema_index` covers only the families that are on: a Type URI from a
+family that is off is not pinned by that build, so `notifications` refuses a
+document of that type, and the client skips its local pre-send schema check
+(the recipient still validates).
+
+A service integration that only provisions and talks to its VTA, for example:
+
+```toml
+vta-sdk = { version = "…", default-features = false, features = ["integration"] }
+```
+
+compiles `vti-specs-core` and `vti-specs-vta` and none of the other four.
 
 ## Usage
 
