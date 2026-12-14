@@ -2392,8 +2392,9 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     reconnect path is the one every ended session already takes.
 - **Documented** (#3284 review follow-up, `docs/02-vta/mediator-connection.md`):
   after a restart with an own rotation pending the VTA signs nothing until
-  its host answers, so a Trust Task success is answered `cannot_sign` while
-  the host is unreachable — fail closed, by choice; and a boot whose recovery
+  its host answers, so a Trust Task success is answered with an unsigned
+  `internalError` (HTTP 500, not retryable, the work done) while the host is
+  unreachable — fail closed, by choice; and a boot whose recovery
   of staged rotations errors closes only the resolver's door (the refusal
   carries no material) until the first completion attempt decides.
 
@@ -2408,61 +2409,108 @@ entries that carry one.
   `rotationId`, the plan's `previewId`), its sides, its times, `autoRetire`
   and initiator are in its two `role_schedule:` rows
   (`vta_key_roles::rotate::KeySchedule`), written in the activation batch of
-  the phase-1 entry. The plan is deleted at activation. The rows are removed
-  as the rotation ends (`role_keys::end_schedules`: completion past the
-  switch, an abort, a revocation for compromise). Nothing else ties a
-  predecessor to its successor afterwards: the successor's `role_binding`
-  keeps the plan's `previewId` but not which task minted it, the retired
-  record keeps no plan, `ChangePurpose` is never stored, and the audit rows
-  (`did.keys.rotate` / `retire` / `autoRetire` / `revoke`) are pruned by
-  retention and are a log, not a store a read answers from.
+  the phase-1 entry. The plan is deleted at activation. The rows mostly go as
+  the rotation ends (`role_keys::end_schedules`), but **not all**: a
+  completion removes the successor's row only past the switch; an abort
+  after the switch (or one whose mark is late or of unknown time) keeps the
+  predecessor's row, which then holds it out of use; a row whose record would
+  stay active is kept, alerted; and a predecessor with `autoRetire: false`
+  keeps its row past `overlapUntil` until it is retired by request. A later
+  rotation of the role overwrites its successor's row with its own. Nothing
+  else ties a predecessor to its successor once the rows are gone: the
+  successor's `role_binding` keeps the plan's `previewId` but not which task
+  minted it, the retired record keeps no plan, `ChangePurpose` is never
+  stored, and the audit rows (`did.keys.rotate` / `retire` / `autoRetire` /
+  `revoke`) are pruned by retention and are a log, not a store a read answers
+  from.
 - **So the record is built for what the rows still describe.**
   `vta_key_roles::listing::planned_rotations` groups the rows of the
   identity's own keys (read by the ids of its custodian records, never a
-  caller's) by `rotationId` and states `KeyChangeRecord` with every required
-  member and only recorded optional ones: `kind: planned`, `role`,
-  `startedInVersionId`, `cacheHorizonAt`, `activatesAt`, `overlapUntil`,
-  `autoRetire`, `initiatedBy` (absent on rows from before 10b), `predecessors`,
-  `successors`. The state is the history's where it shows the rotation ended
-  (a successor out of the role or a predecessor revoked: `aborted`, §6.4;
-  every predecessor out: `completed`), with `endedInVersionId` the first
-  version showing it; otherwise the schedule's: `staged` before the switch,
-  `overlapping` from it (a predecessor past `overlapUntil` is used for
-  nothing but still published until its retirement entry). Left out because
-  nothing records them: `startedAt` (no publication time is kept),
-  `endedAt`, `reason` (never stored), `approvals` (the plan held them).
+  caller's; a row naming another DID is dropped) by `rotationId` and states
+  `KeyChangeRecord` with every required member and only recorded optional
+  ones: `kind: planned`, `role`, `startedInVersionId`, `cacheHorizonAt`,
+  `activatesAt`, `overlapUntil`, `autoRetire`, `initiatedBy` (absent on rows
+  from before 10b), `predecessors`, `successors`, and for an ended rotation
+  `endedAt` and, where a version ended it, `endedInVersionId`. Left out
+  because nothing records them: `startedAt` (no publication time is kept),
+  `reason` (never stored), `approvals` (the plan held them). A time no date
+  can state is an error (`ListingError::TimeOutOfRange`), never 1970.
+- **The state, from `KeyChangeState`'s own definitions** (the pinned
+  `vta/dids/keys/list/1.1` bundle), reading the versions after the start
+  with their `versionTime`, and the clock:
+  - `aborted` — "the successor was retired instead of the predecessor, or a
+    revocation superseded the change": a successor out of the role, or a
+    predecessor revoked, in a version **before `overlapUntil`**. Before or
+    after the switch alike, which is how `keys/retire` answers the same
+    abort (10a): the predecessor is never brought back once the successor
+    could have been used, but it was not the one retired. A successor that
+    leaves at or after `overlapUntil` was the key in use for the whole
+    overlap and was replaced later — by a second rotation, which
+    `rotationInProgress` admits only after `overlapUntil` — and ends nothing
+    of this rotation (#3290 review, S1: read as `aborted` it told an
+    administrator that a key in use for the whole overlap never was).
+  - `completed` — "every predecessor retired, or the change is published
+    and any overlap it began has ended": every predecessor out of the role in
+    a version before `overlapUntil` (ended there, at its `versionTime`), or
+    `overlapUntil` reached (ended then; the version that later removed the
+    predecessors, if one has, named). **The schema's text settles L1**: past
+    `overlapUntil` the overlap has ended, so the change is `completed` even
+    while a predecessor (`autoRetire: false`) is still published — never
+    `overlapping` for ever. No Appendix F row is needed. The key itself is
+    still listed `retiring` in `roles` until its retirement entry: that is the
+    key's state, which a resolver still sees published, not the change's.
+  - otherwise `staged` before the switch, `overlapping` from it.
+  - A version after the start that is not a key-role identity binds no key
+    to any role and is skipped (#3290 review, L2), never read as every key
+    having left. With no start in the log, only the latest version is read,
+    and no ending version is named (it may not be the first to show it).
 - **In place of the phase-1 entry.** `PlannedRotation::supersedes` matches
   the history's `addition` at the rotation's start version whose keys are all
   its successors; the custody projection states the rotation there instead.
   A rotation whose start the log does not hold is stated before the
   published changes. The retirement entry that ends one stays its own record
-  (it is a published change, and an ended rotation's rows are usually gone).
+  (it is a published change).
 - **Custody projection only** (CONVENTIONS §11): `staged` and `overlapping`
   state which published key the VTA is not signing with, and the times are
   deadlines. The public projection keeps the history's records, the phase-1
   entry an `addition`. The gate is `keys/list`'s own: a context `admin` with
   act scope over the identity's context (`has_context_access`) or a
-  super-admin.
+  super-admin. An administrator of another context reaches no such identity
+  (`notFound`); a caller acting in the context without the admin role gets
+  the public projection.
 - **Not done — the data is missing, not the code.** A completed or aborted
-  rotation whose rows `end_schedules` removed is again read from the history
-  alone (its phase-1 addition and its retirement). Stating it as one planned
-  record, `completed` / `aborted`, needs a durable change record written at
-  activation and closed at the end (`endedAt`, `endedInVersionId`, the ending
-  purpose: retirement by request, auto-retire, abort, compromise revocation),
-  beside the schedules in the backed-up `keys` keyspace. That is a new stored
-  record and a decision for the maintainers; nothing was inferred in its
-  place.
-- **API.** `ChangeState` gains `Staged`, `Overlapping` and `Aborted`
-  (`#[non_exhaustive]`), and `PlannedRotation` / `planned_rotations` are new:
-  additive.
+  rotation with no row left is again read from the history alone (its
+  phase-1 addition and its retirement). Stating every ended rotation as one
+  planned record needs a durable change record written at activation and
+  closed at the end (`endedAt`, `endedInVersionId`, the ending purpose:
+  retirement by request, auto-retire, abort, compromise revocation), beside
+  the schedules in the backed-up `keys` keyspace. That is a new stored record
+  and a decision for the maintainers; nothing was inferred in its place.
+- **Not changed (#3290 review, N2).** `bindings_for` skips an unreadable
+  `role_binding:` row, so that key's schedule is not read and its rotation
+  falls back to the history's records. A read, with the use gate elsewhere;
+  only an unreadable schedule row is an error here.
+- **API.** `ChangeState` gains `Staged`, `Overlapping` and `Aborted`, and
+  `ListingError` gains `TimeOutOfRange` and `VersionTimesMisaligned` (both
+  `#[non_exhaustive]`); `PlannedRotation` (`#[non_exhaustive]`) and
+  `planned_rotations` are new: additive.
 - **Tests.** `vta_key_roles::listing`'s
-  `vti_key_122_a_planned_rotation_is_read_from_its_schedules_conventions_10_2`
-  and `a_planned_rotation_ends_where_the_history_shows_it_conventions_6_4`;
+  `vti_key_122_a_planned_rotation_is_read_from_its_schedules_conventions_10_2`,
+  `past_overlap_until_a_rotation_is_completed_by_the_schemas_definition`,
+  `a_planned_rotation_ends_where_the_history_shows_it_conventions_6_4`
+  (retired inside the overlap, retired at `overlapUntil`, aborted before and
+  after the switch, a revoked predecessor),
+  `a_successor_replaced_by_a_later_rotation_does_not_abort_the_first` (S1),
+  `a_version_that_is_not_a_key_role_identity_ends_nothing` (L2),
+  `a_rotation_whose_start_is_not_in_the_history_is_read_from_the_latest`,
+  `an_out_of_range_time_or_misaligned_times_are_refused` (N3);
   `trust_tasks::dids_keys_rotate::tests::vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only`
   (custody record equal to `keys/rotate`'s, staged then overlapping, no
   phase-1 addition beside it; the public projection without the plan, a
-  deadline, `staged` / `overlapping` or an initiator; the successor's private
-  half, derived, in no encoding in either projection).
+  deadline, `staged` / `overlapping` or an initiator; another context's
+  administrator `notFound`, an `initiator` of the context public; a row
+  naming another DID dropped; the successor's private half, derived, in no
+  encoding in either projection).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

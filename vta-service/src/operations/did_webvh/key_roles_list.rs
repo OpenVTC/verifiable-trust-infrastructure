@@ -34,17 +34,20 @@
 //!   `pendingApproval` with their initiator, and each planned rotation the
 //!   schedules of the identity's keys record
 //!   ([`vta_key_roles::listing::planned_rotations`]: `staged`, `overlapping`,
-//!   or where the history shows it ended, `completed` / `aborted`) in place
-//!   of its phase-1 entry, which the history alone reads as an addition. A
-//!   rotation whose schedules are gone — they end with it — is read from the
-//!   history alone: nothing else the VTA keeps links its predecessor to its
-//!   successor once its plan and schedules are spent.
+//!   or `completed` / `aborted` as the history and the clock show it ended)
+//!   in place of its phase-1 entry, which the history alone reads as an
+//!   addition. Rows usually go when a rotation ends (`end_schedules`), but
+//!   not all: a predecessor's row outlives an abort after the switch, and a
+//!   row whose key stays active is kept. A rotation with no row left is read
+//!   from the history alone: nothing else the VTA keeps links its predecessor
+//!   to its successor once its plan and schedules are spent.
 //!
 //! Every refusal is audited as `did.keys.list`, outcome `denied`, with its
 //! code. A successful read is not: it changes nothing (CONVENTIONS §12 lists
 //! no read).
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
+use didwebvh_rs::log_entry::LogEntryMethods;
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::listing::{self, ListingError, UpdateKey, Version};
@@ -308,7 +311,23 @@ async fn list(
             .filter_map(|p| pending_record(&log_did, p, &asked))
             .collect();
         let planned = if custody {
-            planned_rotations(deps.stores.keys_ks, &held, &log_did, &versions, &asked).await?
+            let times: Vec<i64> = state
+                .log_entries()
+                .iter()
+                .map(|e| {
+                    chrono::DateTime::<chrono::Utc>::from(e.log_entry.get_version_time())
+                        .timestamp()
+                })
+                .collect();
+            planned_rotations(
+                deps.stores.keys_ks,
+                &held,
+                &log_did,
+                &versions,
+                &times,
+                &asked,
+            )
+            .await?
         } else {
             Vec::new()
         };
@@ -345,6 +364,7 @@ async fn planned_rotations(
     held: &[(RoleBinding, Option<KeyRecord>)],
     did: &str,
     versions: &[Version<'_>],
+    version_times: &[i64],
     asked: &[IdentityKeyRole],
 ) -> Result<Vec<listing::PlannedRotation>, AppError> {
     let mut rows = Vec::new();
@@ -356,12 +376,14 @@ async fn planned_rotations(
             rows.push(row);
         }
     }
-    Ok(listing::planned_rotations(
+    listing::planned_rotations(
         versions,
+        version_times,
         asked,
         &rows,
         chrono::Utc::now().timestamp(),
-    ))
+    )
+    .map_err(|e| AppError::Internal(format!("read the rotations of {did}: {e}")))
 }
 
 /// The plans for `did` that still hold their keys `pending`: neither lapsed,

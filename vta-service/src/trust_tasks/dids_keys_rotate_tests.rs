@@ -1272,6 +1272,25 @@ async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only
         assert!(!text.contains(member), "{member} in {text}");
     }
 
+    // #3290 review L4: an administrator of another context reaches no such
+    // identity (`notFound`, nothing listed); a caller who acts in the context
+    // without the admin role gets the public projection, with no plan.
+    let other_admin = Caller {
+        sk: SigningKey::from_bytes(&[0x76; 32]),
+        auth: auth_as("did:key:z6MkOtherAdmin", Role::Admin, &["other"]),
+    };
+    let refused = list(&other_admin).await;
+    assert_eq!(refused["code"], "vta/dids:notFound", "{refused:#}");
+    assert!(refused.get("rotations").is_none());
+    let initiator = Caller {
+        sk: SigningKey::from_bytes(&[0x77; 32]),
+        auth: auth_as("did:key:z6MkInitiator", Role::Initiator, &[CONTEXT]),
+    };
+    let not_admin = list(&initiator).await;
+    assert_eq!(not_admin["projection"], "public", "{not_admin:#}");
+    assert!(find(&not_admin).is_none(), "{not_admin:#}");
+    assert!(phase_one_addition(&not_admin));
+
     // From the switch the rotation is overlapping.
     let switch = rfc3339_secs(&rotation["activatesAt"]);
     h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
@@ -1322,6 +1341,31 @@ async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only
         }
         assert!(!text.contains("privateKey"), "{what}");
     }
+
+    // #3290 review L4: a row naming another identity is not this one's, even
+    // under one of its keys: the rotation is then read from the history
+    // alone.
+    for (key, raw) in h
+        .state
+        .keys_ks
+        .prefix_iter_raw(SCHEDULE_PREFIX)
+        .await
+        .unwrap()
+    {
+        let mut s: Value = serde_json::from_slice(&raw).unwrap();
+        if s["rotationId"] != rotation_id.as_str() {
+            continue;
+        }
+        s["did"] = json!("did:webvh:QmOther:elsewhere.example");
+        h.state
+            .keys_ks
+            .insert_raw(key, serde_json::to_vec(&s).unwrap())
+            .await
+            .unwrap();
+    }
+    let custody = list(&sa).await;
+    assert!(find(&custody).is_none(), "{custody:#}");
+    assert!(phase_one_addition(&custody), "{custody:#}");
 }
 
 /// VTI-KEY-122 for a collected identifier: its messaging session is keyed on

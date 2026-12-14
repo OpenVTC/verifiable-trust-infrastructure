@@ -146,11 +146,15 @@ them to the host at once, so a restart is the way out of a refusal that should
 not stand. The refused alert says so.
 
 After a restart with a rotation of its own keys pending, the VTA signs nothing
-until its host answers: the boot presumes the held keys refused, and only the
-host's answer clears that (or confirms it). While the host is unreachable,
-every Trust Task the VTA would answer with a success is answered with the
-`cannot_sign` error instead, unsigned, naming the key it will not sign with.
-This is deliberate. It fails closed: the
+until its host answers — except the one `did/info` it sends that host to ask:
+the boot presumes the held keys refused, and only the host's answer clears
+that (or confirms it). While the host is unreachable, every Trust Task the VTA
+would answer with a success gets instead an unsigned `trust-task-error` with
+HTTP status 500, code `internalError` and `retryable: false`. Its message names
+the verification method it would not sign with and says the request was
+completed and its answer withheld. So the work is done: a client must not
+retry a change on this error. Errors are still sent, unsigned. This is
+deliberate. It fails closed: the
 held keys may already be retired by an entry the host took before the restart,
 and a retired key is used for nothing, so the VTA gives up availability until
 the host can say which keys are current. Restore the host's reachability (or

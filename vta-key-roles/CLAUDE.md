@@ -61,8 +61,10 @@ The method-neutral, pure part of the key-roles work
   (CONVENTIONS §11); a change not yet published (`pendingApproval`) is a plan,
   which only `vta-service`'s custody projection states. `planned_rotations`
   states a planned rotation from its `KeySchedule` rows and the history
-  (`staged` / `overlapping`, or `completed` / `aborted` where the history
-  shows it ended) — custody projection only, since its state and times say
+  (`staged` / `overlapping`, or `completed` / `aborted` as `KeyChangeState`
+  defines them, read from the history's `versionTime`s and the clock: a
+  successor leaving at or after `overlapUntil` aborts nothing) — custody
+  projection only, since its state and times say
   which published key is not in use. It states only what the rows and the
   history record; never infer a member neither holds.
 - **Addition** (`add`): `add_key` is `vta/dids/keys/add`'s document — the
