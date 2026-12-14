@@ -657,7 +657,15 @@ pub async fn recover_staged_rotations(
                 promoted.updated_at = Utc::now();
                 keys_ks.insert(store_key(&vm_id), &promoted).await?;
                 if active.is_some() {
-                    release_replaced_mark(keys_ks, &vm_id, None).await?;
+                    // Bounded too (#3286 review, L1): marks are by id, so a
+                    // claim written on the method id since the staging — a
+                    // revocation for compromise naming the successor's key,
+                    // approved while the replaced record still held the id —
+                    // is the successor's, and must stay. Everything the
+                    // recovery releases is bounded; only `promote`'s release
+                    // at the install is not.
+                    release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp()))
+                        .await?;
                 }
             } else {
                 // Installed before the process stopped, but the staging

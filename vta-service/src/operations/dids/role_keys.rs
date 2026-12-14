@@ -416,23 +416,36 @@ pub async fn lift_unless_compromise(
 /// rotation wrote (`<id>@<prior version>`), and the id names the successor,
 /// which the mark must not hold out of force (#3283 review, S1). This is the
 /// recovery the reconciler names for a set-aside raise. Compare-and-set
-/// against the row as read. Every claim goes: the rotation runs under the
-/// identity's update lock and is refused while any plan for it is in flight
+/// against the row as read. Unbounded (`None`), every claim goes: the
+/// rotation runs (normally) under the identity's update lock and is refused
+/// while any plan for it is in flight
 /// (`refuse_in_flight`), and the material every claim held out of force is
 /// revoked in the history copy, whatever becomes of the plans. The released mark, if any.
 ///
-/// `written_no_later_than` bounds which claims go, for a release made after
-/// the successor was installed (the boot recovery of a promotion that
-/// installed it and stopped, its staging record kept; #3283 final review,
-/// V1). From the install on, the id names the successor, and a claim written
-/// since — a revocation for compromise of the successor, approved while the
-/// staging record survived into a serving VTA — is a new, legitimate one
-/// that must stay. So only claims whose `markedAt` is no later than the
-/// bound (the staging record's time) are released. A claim of unknown time,
-/// or a row that cannot be read, is kept, alerted: the key stays out of force
-/// rather than risk returning an approved-compromised one to it. `None`
-/// releases every claim: the release made at the install itself, under the
-/// update lock, before anything can mark the successor.
+/// `written_no_later_than` bounds which claims go, for every release the boot
+/// recovery makes (#3283 final review, V1; #3286 review, L1). The staging
+/// record can survive into a serving VTA (a promotion that failed in-process,
+/// or a boot whose recovery failed), and a claim written since it was staged
+/// — a revocation for compromise of the successor, approved meanwhile — is a
+/// new, legitimate one that must stay: on the successor's id once it is
+/// installed, and on the method id (marks are by id) even while the replaced
+/// record still holds it. So only claims whose `markedAt` is no later than
+/// the bound (the staging record's time) are released. A claim of unknown
+/// time, or a row that cannot be read, is kept, alerted: the key stays out of
+/// force rather than risk returning an approved-compromised one to it.
+///
+/// The bound assumes this VTA's wall clock never runs backwards between the
+/// staging and a later claim: an NTP step, a VM snapshot resume, or a `keys`
+/// backup restored onto a node whose clock is behind could date a later
+/// claim before the staging and release it (#3286 review, L2). Matching
+/// claims by the material they hold out of force would not depend on the
+/// clock; it needs that material recorded in each claim, and is a follow-up.
+///
+/// `None` releases every claim: only the release `promote` makes right after
+/// installing the successor, normally under the identity's update lock,
+/// before anything can mark it. (A request dropped while its write task runs
+/// lets `promote` finish without the lock; marking the successor in that
+/// window would need a whole preview, approval and apply; #3286 review, N1.)
 #[cfg(feature = "webvh")] // the level-1 rotation, its one caller
 pub async fn release_replaced_key_mark(
     keys_ks: &KeyspaceHandle,

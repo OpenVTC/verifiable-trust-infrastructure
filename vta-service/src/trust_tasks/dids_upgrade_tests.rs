@@ -1354,11 +1354,65 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     assert_eq!(
         h.state
             .keys_ks
-            .get::<RetirementMark>(mark_key)
+            .get::<RetirementMark>(mark_key.clone())
             .await
             .unwrap(),
         Some(whole)
     );
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
+
+    // #3286 review, L1: the recovery's not-yet-installed branch is bounded
+    // too. The method id still holds the replaced record (a promotion that
+    // failed before its install), and a claim on that id written since the
+    // staging names the successor's key — marks are by id — so it stays when
+    // the recovery installs the successor; the earlier claim goes.
+    let mut replaced = successor.clone();
+    replaced.public_key = "z6MkTheReplacedMaterialStillInstalled".into();
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&vm_id), &replaced)
+        .await
+        .unwrap();
+    let staged = stage_again();
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&staged.key_id), &staged)
+        .await
+        .unwrap();
+    h.state
+        .keys_ks
+        .insert(
+            mark_key.clone(),
+            &RetirementMark {
+                preview_id: preview_id.clone(),
+                did: did.clone(),
+                marked_at: Some(staged.created_at.timestamp() - 60),
+                also: vec![later.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    let report =
+        crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
+            .await
+            .unwrap();
+    assert!(report.promoted.contains(&vm_id), "{report:?}");
+    let installed: KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&vm_id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.public_key, successor.public_key, "installed");
+    let kept: RetirementMark = h
+        .state
+        .keys_ks
+        .get(mark_key)
+        .await
+        .unwrap()
+        .expect("the later claim survives the not-installed recovery");
+    assert_eq!(kept.owners(), vec![later], "only the earlier claim went");
     assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
 }
 
