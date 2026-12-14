@@ -1308,9 +1308,13 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         )
         .await
         .unwrap();
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     let kept: RetirementMark = h
         .state
         .keys_ks
@@ -1352,9 +1356,13 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         .insert(mark_key.clone(), &whole)
         .await
         .unwrap();
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         h.state
             .keys_ks
@@ -1396,10 +1404,13 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         )
         .await
         .unwrap();
-    let report =
-        crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-            .await
-            .unwrap();
+    let report = crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(report.promoted.contains(&vm_id), "{report:?}");
     let installed: KeyRecord = h
         .state
