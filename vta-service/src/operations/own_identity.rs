@@ -476,8 +476,9 @@ fn own_id_refused(secret_id: &str) -> bool {
 /// answered either. Writes and removals pass through to `shared` in order,
 /// so the store stays one store; the SDK's `Terminate` ends only this task.
 ///
-/// An end of the task other than by `Terminate` is raised as a security
-/// alert ([`gated_sdk_resolver_audited`] also audits it).
+/// Any end of the task while a handle to it lives, the SDK's `Terminate`
+/// included, is raised as a security alert ([`gated_sdk_resolver_audited`]
+/// also audits it).
 pub async fn gated_sdk_resolver(shared: ThreadedSecretsResolver) -> ThreadedSecretsResolver {
     gated_sdk_resolver_audited(shared, None).await
 }
@@ -492,11 +493,13 @@ pub const SDK_RESOLVER_STOPPED_ACTION: &str = "own_identity.sdk_resolver_stopped
 /// is recorded to (#3298 review, low 2).
 ///
 /// The task fails closed whatever ends it, but a dead door must not be a
-/// silent one: an end other than by the SDK's `Terminate` is logged with
-/// `security_alert = true` and, when `audit` is given, recorded as
-/// [`SDK_RESOLVER_STOPPED_ACTION`]. The task's channel closing is not such an
-/// end: it closes only once every handle to this resolver is dropped, when
-/// nothing is left to read through it.
+/// silent one: a panic, a cancellation or the SDK's `Terminate` is logged
+/// with `security_alert = true` and, when `audit` is given, recorded as
+/// [`SDK_RESOLVER_STOPPED_ACTION`]. A `Terminate` is unexpected too: nothing
+/// in vta-service shuts down `AppState.atm` while the process lives (#3306
+/// review). The task's channel closing is not such an end: it closes only
+/// once every handle to this resolver is dropped, when nothing is left to
+/// read through it.
 pub async fn gated_sdk_resolver_audited(
     shared: ThreadedSecretsResolver,
     audit: Option<vta_audit::SharedAuditSink>,
@@ -563,17 +566,21 @@ async fn serve_gated_sdk_resolver(
     GatedResolverEnd::Closed
 }
 
-/// Raise an unexpected end of the gated resolver's task: a security alert
-/// and, when a sink is given, an audit entry. `true` when it alerted.
+/// Raise an unexpected end of the gated resolver's task (the SDK's
+/// `Terminate`, a panic or a cancellation): a security alert and, when a sink
+/// is given, an audit entry. Only every handle being dropped is expected.
+/// `true` when it alerted.
 async fn report_gated_resolver_end(
     end: Result<GatedResolverEnd, tokio::task::JoinError>,
     audit: Option<&vta_audit::SharedAuditSink>,
 ) -> bool {
+    let terminated = matches!(end, Ok(GatedResolverEnd::Terminated));
     let cause = match end {
-        Ok(GatedResolverEnd::Terminated) => {
-            tracing::debug!("the messaging SDK's secrets resolver was terminated");
-            return false;
-        }
+        // Nothing in vta-service shuts down `AppState.atm`, the one ATM whose
+        // TDK holds this resolver, while the process lives (#3306 review): a
+        // `Terminate` is as unexpected as a panic, and leaves every later SDK
+        // read failing closed just the same.
+        Ok(GatedResolverEnd::Terminated) => "was terminated by the messaging SDK",
         Ok(GatedResolverEnd::Closed) => {
             tracing::debug!("every handle to the messaging SDK's secrets resolver was dropped");
             return false;
@@ -581,13 +588,25 @@ async fn report_gated_resolver_end(
         Err(e) if e.is_panic() => "panicked",
         Err(_) => "was cancelled",
     };
-    tracing::error!(
-        security_alert = true,
-        cause,
-        "the messaging SDK's secrets resolver task {cause}; every own-key read the SDK makes \
-         (unpack, authcrypt pack, mediator authentication) now fails closed until the VTA \
-         restarts"
-    );
+    // A `Terminate` is a deliberate stop by the SDK, so a warning; a panic or
+    // a cancellation is a fault, so an error. Both are security alerts.
+    if terminated {
+        tracing::warn!(
+            security_alert = true,
+            cause,
+            "the messaging SDK's secrets resolver task {cause}; every own-key read the SDK makes \
+             (unpack, authcrypt pack, mediator authentication) now fails closed until the VTA \
+             restarts"
+        );
+    } else {
+        tracing::error!(
+            security_alert = true,
+            cause,
+            "the messaging SDK's secrets resolver task {cause}; every own-key read the SDK makes \
+             (unpack, authcrypt pack, mediator authentication) now fails closed until the VTA \
+             restarts"
+        );
+    }
     if let Some(sink) = audit {
         vta_audit::record_with_detail_best_effort(
             sink,
@@ -923,9 +942,10 @@ mod tests {
         assert!(crate::server::startup_recovery_may_run(own));
     }
 
-    /// #3298 review, low 2: the gated resolver's task ending other than by
-    /// the SDK's `Terminate` is raised and audited, so a dead SDK door is
-    /// diagnosable; `Terminate` and every handle dropped are not.
+    /// #3298 review, low 2: the gated resolver's task ending while a handle
+    /// lives is raised and audited, so a dead SDK door is diagnosable; the
+    /// SDK's `Terminate` is such an end too (#3306 review); every handle
+    /// dropped is not.
     #[tokio::test]
     async fn an_unexpected_end_of_the_sdk_resolver_is_audited() {
         #[derive(Default)]
@@ -943,19 +963,22 @@ mod tests {
         let recording = std::sync::Arc::new(Recording::default());
         let sink: vta_audit::SharedAuditSink = recording.clone();
 
-        assert!(!report_gated_resolver_end(Ok(GatedResolverEnd::Terminated), Some(&sink)).await);
         assert!(!report_gated_resolver_end(Ok(GatedResolverEnd::Closed), Some(&sink)).await);
         assert!(recording.0.lock().unwrap().is_empty(), "nothing to raise");
 
+        assert!(report_gated_resolver_end(Ok(GatedResolverEnd::Terminated), Some(&sink)).await);
         let panicked = tokio::spawn(async { panic!("the proxy task died") })
             .await
             .map(|()| GatedResolverEnd::Closed);
         assert!(report_gated_resolver_end(panicked, Some(&sink)).await);
         let entries = recording.0.lock().unwrap().clone();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].action, SDK_RESOLVER_STOPPED_ACTION);
-        assert_eq!(entries[0].outcome, "failure");
-        assert!(entries[0].detail.as_deref().unwrap().contains("panicked"));
+        assert_eq!(entries.len(), 2);
+        for entry in &entries {
+            assert_eq!(entry.action, SDK_RESOLVER_STOPPED_ACTION);
+            assert_eq!(entry.outcome, "failure");
+        }
+        assert!(entries[0].detail.as_deref().unwrap().contains("terminated"));
+        assert!(entries[1].detail.as_deref().unwrap().contains("panicked"));
 
         // Without a sink it still raises the alert.
         let cancelled = {
