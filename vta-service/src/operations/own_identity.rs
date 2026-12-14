@@ -37,12 +37,71 @@ struct Refusal {
     /// the key records active at the methods the pending rotation replaces —
     /// so the store's doors refuse that material and not its successors.
     material: std::collections::BTreeSet<String>,
-    /// The DIDs every key record of which is refused, whatever its material:
-    /// set when a boot could not read its staged rotations, so which material
-    /// is held is not known. Narrowed to `material` by the first completion
-    /// attempt that reads them ([`narrow_presumed_own_refusal`]), or cleared
-    /// with the rest.
-    whole: std::collections::BTreeSet<String>,
+    /// Key records refused by name, whatever their material: set when a boot
+    /// could not read its staged rotations, so which material is held is not
+    /// known. Narrowed to `material` by the first completion attempt that
+    /// reads them ([`narrow_presumed_own_refusal`]), or cleared with the rest.
+    records: Option<RecordsRefused>,
+}
+
+/// The key records refused by name after a boot that could not read its
+/// staged rotations ([`presume_all_own_keys_refused`]).
+///
+/// A record is named by its key id, `<DID>#<fragment>`: every key record
+/// the VTA loads as its own identity is (`SelfKeys`' record ids, for every
+/// method). A record of the same material under another id — imported, or
+/// minted at an explicit path — is refused by the store's door while these
+/// stand, by comparing material with the records named here
+/// (`key_custody::own_refused_material`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RecordsRefused {
+    /// Records named under one of these DIDs.
+    pub dids: std::collections::BTreeSet<String>,
+    /// Records named under a `did:webvh` or `did:scid` carrying one of these
+    /// SCIDs: a `did:scid` VTA's records are named under its `did:webvh` log,
+    /// which a boot that cannot read its store may not be able to name.
+    pub scids: std::collections::BTreeSet<String>,
+    /// Every record, of every DID: the VTA's own DID could not be read for
+    /// what names its records (a `did:scid` with no SCID).
+    pub every_record: bool,
+}
+
+impl RecordsRefused {
+    /// The records that could be the VTA's own for `did`, named from the DID
+    /// alone, with no store read (the read that failed is what put the boot
+    /// here): those under `did`, and under any `did:webvh` or `did:scid`
+    /// carrying its SCID — which is where a `did:scid` VTA's records are
+    /// named, under its `did:webvh` log, whether or not that log can be read
+    /// now. A `did:scid` carrying no SCID could name its records anywhere, so
+    /// every record is refused, and a `security_alert` raised.
+    pub fn of_own_did(did: &str) -> Self {
+        let mut out = Self::default();
+        out.dids.insert(did.to_string());
+        match vta_sdk::did_scid::scid_of(did) {
+            Some(scid) => {
+                out.scids.insert(scid.to_string());
+            }
+            None if vta_sdk::did_scid::is_scid(did) => {
+                tracing::error!(
+                    security_alert = true,
+                    did,
+                    "this VTA's did:scid carries no SCID, so which key records are its own is \
+                     not known: every key record is refused until the first completion attempt \
+                     reads the staged rotations"
+                );
+                out.every_record = true;
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// Whether a record named under `key_did` is refused.
+    fn names(&self, key_did: &str) -> bool {
+        self.every_record
+            || self.dids.contains(key_did)
+            || vta_sdk::did_scid::scid_of(key_did).is_some_and(|s| self.scids.contains(s))
+    }
 }
 
 /// The DIDs of this VTA whose held keys are refused: its host refused them,
@@ -85,22 +144,25 @@ pub fn own_material_refused(public_key: &str) -> bool {
     refusals().values().any(|r| r.material.contains(public_key))
 }
 
-/// Whether the key record `key_id`, of material `public_key`, is refused:
-/// its material is refused, or every record of the DID it is named under
-/// (the part of `key_id` before `#`) is.
-pub fn own_record_refused(key_id: &str, public_key: &str) -> bool {
+/// Whether the key record `key_id` is refused by name ([`RecordsRefused`]):
+/// answered from the id alone, before any read.
+pub fn own_record_named_refused(key_id: &str) -> bool {
     let did = key_id.split('#').next().unwrap_or_default();
     refusals()
         .values()
-        .any(|r| r.material.contains(public_key) || r.whole.contains(did))
+        .any(|r| r.records.as_ref().is_some_and(|n| n.names(did)))
 }
 
-/// Whether the store's door has anything to refuse: it reads a record only
-/// then.
+/// Whether any key record is refused by name ([`RecordsRefused`]).
+pub fn any_own_records_refused() -> bool {
+    refusals().values().any(|r| r.records.is_some())
+}
+
+/// Whether the store's door has anything to refuse.
 pub fn any_own_store_refusal() -> bool {
     refusals()
         .values()
-        .any(|r| !r.material.is_empty() || !r.whole.is_empty())
+        .any(|r| !r.material.is_empty() || r.records.is_some())
 }
 
 /// Record that the host refused the keys held for `did`, whose material is
@@ -133,28 +195,31 @@ pub fn presume_own_keys_refused(did: &str, material: &[String]) {
 }
 
 /// A boot could not read its staged rotations, so a rotation of `did` may be
-/// held and which keys it holds is not known: every key record named under
-/// one of `record_dids` (`did` itself, and for a `did:scid` the `did:webvh`
-/// log its records are named under) is refused at the store's door, as are
-/// `did`'s keys at the resolver's, until the first completion attempt reads
-/// the staged rotations. Finding none, it clears the refusal with the
-/// pending rotation; finding some, it narrows it to the material they
-/// replace ([`narrow_presumed_own_refusal`]).
-pub fn presume_all_own_keys_refused(did: &str, record_dids: &[String]) {
+/// held and which keys it holds is not known: every key record `records`
+/// names is refused at the store's door, as are `did`'s keys at the
+/// resolver's, until the first completion attempt reads the staged
+/// rotations. Finding none, it clears the refusal with the pending rotation;
+/// finding some, it narrows it to the material they replace
+/// ([`narrow_presumed_own_refusal`]). The names add to any already refused.
+pub fn presume_all_own_keys_refused(did: &str, records: RecordsRefused) {
     let mut all = refusals();
     let r = all.entry(did.to_string()).or_default();
-    r.whole.extend(record_dids.iter().cloned());
+    let held = r.records.get_or_insert_with(Default::default);
+    held.dids.extend(records.dids);
+    held.scids.extend(records.scids);
+    held.every_record |= records.every_record;
 }
 
-/// The completion has read the staged rotations of `did`: a refusal of
-/// every record ([`presume_all_own_keys_refused`]) becomes a refusal of
-/// `material`, the keys held at the methods they replace — what a boot that
-/// read them presumes. A refusal by material alone is left as it is.
+/// The completion has read the staged rotations of `did`, and every record
+/// they replace: a refusal by name ([`presume_all_own_keys_refused`])
+/// becomes a refusal of `material`, the keys held at the methods they
+/// replace — what a boot that read them presumes. Only a complete read may
+/// narrow it: a caller that failed to read one of them keeps the refusal by
+/// name. A refusal by material alone is left as it is.
 pub fn narrow_presumed_own_refusal(did: &str, material: &[String]) {
     if let Some(r) = refusals().get_mut(did)
-        && !r.whole.is_empty()
+        && r.records.take().is_some()
     {
-        r.whole.clear();
         r.material.extend(material.iter().cloned());
     }
 }
@@ -472,6 +537,33 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// #3292 review, S2: the records named for a failed boot recovery come
+    /// from the DID alone. A `did:scid`'s include its `did:webvh` log's by
+    /// the SCID; a `did:scid` with no SCID names every record. Read off the
+    /// value, never recorded: a refusal of every record would reach other
+    /// tests sharing the process.
+    #[test]
+    fn records_refused_for_a_failed_recovery_are_named_from_the_did_alone() {
+        let scid = RecordsRefused::of_own_did("did:scid:vh:1:QmScid");
+        assert!(scid.names("did:scid:vh:1:QmScid"));
+        assert!(scid.names("did:webvh:QmScid:vta.example"));
+        assert!(scid.names("did:webvh:QmScid:moved.example:path"));
+        assert!(!scid.names("did:webvh:QmOther:vta.example"));
+        assert!(!scid.every_record);
+
+        let webvh = RecordsRefused::of_own_did("did:webvh:QmScid:vta.example");
+        assert!(webvh.names("did:webvh:QmScid:vta.example"));
+        assert!(!webvh.names("did:webvh:QmOther:vta.example"));
+
+        let webs = RecordsRefused::of_own_did("did:webs:vta.example:EAbc");
+        assert!(webs.names("did:webs:vta.example:EAbc"));
+        assert!(!webs.names("did:webvh:QmScid:vta.example"));
+
+        let malformed = RecordsRefused::of_own_did("did:scid:zz:nothing");
+        assert!(malformed.every_record, "fails closed");
+        assert!(malformed.names("did:webvh:QmAnything:anywhere.example"));
+    }
 
     fn secret(id: &str, seed: u8) -> Secret {
         let mut s = Secret::generate_ed25519(Some(id), Some(&[seed; 32]));

@@ -727,21 +727,50 @@ pub fn set_own_rotation_pending(did: &str, pending: bool) {
 /// failed): a rotation of `did`, this VTA's own, may be among them, so it is
 /// treated as pending (#3284 third review, L9) and its keys as refused
 /// (sixth review, L20). Which material is held is not known, so every key
-/// record named under the DID — `did`, and for a `did:scid` the `did:webvh`
-/// log its records are named under — is refused at the store's door, as
+/// record that could be the VTA's own is refused at the store's door, as
 /// `did`'s keys are at the resolver's, until the first completion attempt
 /// reads the staged rotations: none, and both clear with the pending
-/// rotation; some, and the refusal narrows to the keys they replace. The
-/// REST listener serves from this boot on, before that attempt runs, so the
-/// store's door must not wait for it.
-pub async fn own_recovery_failed(did: &str, webvh_ks: &KeyspaceHandle) {
+/// rotation; some, and the refusal narrows to the keys they replace. Which
+/// records are named is decided from the DID alone, with no store read
+/// ([`RecordsRefused::of_own_did`](crate::operations::own_identity::RecordsRefused::of_own_did):
+/// for a `did:scid`, every record under a DID carrying its SCID, its
+/// `did:webvh` log's included). The REST listener serves from this boot on,
+/// before that attempt runs, so the store's door must not wait for it.
+pub fn own_recovery_failed(did: &str) {
     set_own_rotation_pending(did, true);
-    let mut record_dids = vec![did.to_string()];
-    let record_did = crate::self_keys::key_record_did_for(did, Some(webvh_ks)).await;
-    if record_did != did {
-        record_dids.push(record_did);
+    crate::operations::own_identity::presume_all_own_keys_refused(
+        did,
+        crate::operations::own_identity::RecordsRefused::of_own_did(did),
+    );
+}
+
+/// The material of the keys a pending own rotation holds, as a refusal
+/// records it: read, or not read in full — in which case the keys are
+/// refused by name ([`own_recovery_failed`]'s refusal), never by the part
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RefusedMaterial {
+    /// Every record the staged rotations replace was read.
+    Read(Vec<String>),
+    /// One of them could not be read.
+    Unread,
+}
+
+impl RefusedMaterial {
+    async fn of(keys_ks: &KeyspaceHandle, staged: &[String]) -> Self {
+        match held_material(keys_ks, staged).await {
+            Ok(material) => Self::Read(material),
+            Err(e) => {
+                tracing::error!(
+                    security_alert = true,
+                    error = %e,
+                    "the keys a pending rotation of this VTA's own DID holds could not all be \
+                     read: every key record that could be its own is refused"
+                );
+                Self::Unread
+            }
+        }
     }
-    crate::operations::own_identity::presume_all_own_keys_refused(did, &record_dids);
 }
 
 /// Record that the host refused the keys held for `did`, only while a
@@ -750,14 +779,25 @@ pub async fn own_recovery_failed(did: &str, webvh_ks: &KeyspaceHandle) {
 /// concurrent completion finished is never recorded after it, against the
 /// successor (#3284 fifth review, L17). `false` when no rotation is pending:
 /// the keys the host refused are already replaced.
-fn refuse_own_keys_if_pending(did: &str, material: &[String]) -> bool {
+fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
     let set = OWN_ROTATIONS_PENDING
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if !set.contains(did) {
         return false;
     }
-    crate::operations::own_identity::confirm_own_keys_refused(did, material);
+    match material {
+        RefusedMaterial::Read(material) => {
+            crate::operations::own_identity::confirm_own_keys_refused(did, material);
+        }
+        RefusedMaterial::Unread => {
+            crate::operations::own_identity::confirm_own_keys_refused(did, &[]);
+            crate::operations::own_identity::presume_all_own_keys_refused(
+                did,
+                crate::operations::own_identity::RecordsRefused::of_own_did(did),
+            );
+        }
+    }
     true
 }
 
@@ -1047,7 +1087,7 @@ pub(crate) struct OwnCompletionFailed {
     /// attempt: what [`complete_own_rotation_checked`] records refused. `None`
     /// for a refusal already recorded, which this attempt did not put to the
     /// host (#3284 sixth review, L19).
-    pub(crate) refused_now: Option<Vec<String>>,
+    pub(crate) refused_now: Option<RefusedMaterial>,
 }
 
 /// What a failed completion knows of the keys this VTA holds, from what its
@@ -1125,19 +1165,45 @@ pub(crate) async fn complete_own_rotation_checked(
     result
 }
 
+/// The completion has read `staged`, the staging records of a pending
+/// rotation of `vta_did`: a refusal by name ([`own_recovery_failed`]) narrows
+/// to the material of the keys they replace, read in full — or, on any read
+/// error, stays as it is and the error is returned.
+pub(crate) async fn narrow_after_staging_read(
+    keys_ks: &KeyspaceHandle,
+    vta_did: &str,
+    staged: &[String],
+) -> Result<(), AppError> {
+    let material = held_material(keys_ks, staged).await?;
+    crate::operations::own_identity::narrow_presumed_own_refusal(vta_did, &material);
+    Ok(())
+}
+
 /// The public keys of the records active at the methods `staged` replaces:
-/// the keys this VTA holds, refused with them.
-async fn held_material(keys_ks: &KeyspaceHandle, staged: &[String]) -> Vec<String> {
+/// the keys this VTA holds, refused with them. A record that cannot be read
+/// is an error, never left out: a refusal of the part read would admit the
+/// rest (#3292 review, S1). A method with no active record holds nothing to
+/// refuse — the loader fails on the missing record.
+async fn held_material(
+    keys_ks: &KeyspaceHandle,
+    staged: &[String],
+) -> Result<Vec<String>, AppError> {
     let mut out = Vec::new();
     for id in staged {
         let Some((vm_id, _)) = id.split_once(STAGING_MARK) else {
             continue;
         };
-        if let Ok(Some(active)) = keys_ks.get::<KeyRecord>(store_key(vm_id)).await {
+        #[cfg(test)]
+        if crate::operations::key_custody::test_hooks::should_fail("held-material", vm_id) {
+            return Err(AppError::Internal(format!(
+                "test: the record of {vm_id} cannot be read"
+            )));
+        }
+        if let Some(active) = keys_ks.get::<KeyRecord>(store_key(vm_id)).await? {
             out.push(active.public_key);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Ask the host which version of `vta_did` it serves (`did/info`, signed
@@ -1201,7 +1267,7 @@ async fn ask_the_host(
                 HeldKeys::Unknown
             };
             let refused_now = if refused_by_host {
-                Some(held_material(deps.keys_ks, staged).await)
+                Some(RefusedMaterial::of(deps.keys_ks, staged).await)
             } else {
                 None
             };
@@ -1291,6 +1357,13 @@ async fn try_complete_own_rotation(
     // or staged by one still in progress — is not this completion's, and
     // must not hold it up (#3284 third review, L12); the boot recovery
     // removes a leftover.
+    #[cfg(test)]
+    if crate::operations::key_custody::test_hooks::should_fail("own-staged", vta_did) {
+        return Err(persistence(
+            "read staged rotations",
+            AppError::Internal("test: the staging records cannot be read".into()),
+        ));
+    }
     let staged = own_staged(deps.keys_ks, vta_did, &head_doc)
         .await
         .map_err(|e| persistence("read staged rotations", e))?;
@@ -1299,13 +1372,14 @@ async fn try_complete_own_rotation(
         return Ok(Vec::new());
     }
     // A boot that could not read the staged rotations refused every record
-    // of the DID: now that they are read, the refusal is the keys they
-    // replace, as a boot that read them presumes — so the successors load
-    // for the completion to install them.
-    crate::operations::own_identity::narrow_presumed_own_refusal(
-        vta_did,
-        &held_material(deps.keys_ks, &staged).await,
-    );
+    // that could be its own: now that they are read, and every record they
+    // replace, the refusal is the keys they replace, as a boot that read them
+    // presumes — so the successors load for the completion to install them.
+    // A record that cannot be read keeps the refusal by name, and the
+    // attempt fails for the retry (#3292 review, S1).
+    narrow_after_staging_read(deps.keys_ks, vta_did, &staged)
+        .await
+        .map_err(|e| persistence("read the keys the staged rotations replace", e))?;
 
     if !own_head_confirmed(deps.webvh_ks, vta_did, &head)
         .await
@@ -1387,7 +1461,7 @@ async fn try_complete_own_rotation(
                     Ok(Some(v)) if v.as_str() != head.as_str() => (HeldKeys::Served, None),
                     Err(e) if crate::webvh_host::refused_the_proof(e) => (
                         HeldKeys::Refused,
-                        Some(held_material(deps.keys_ks, &staged).await),
+                        Some(RefusedMaterial::of(deps.keys_ks, &staged).await),
                     ),
                     _ => (HeldKeys::Unknown, None),
                 };
@@ -2201,15 +2275,21 @@ mod tests {
     fn a_refusal_is_recorded_only_while_the_rotation_is_pending() {
         use crate::operations::own_identity::own_keys_refused;
         let did = format!("did:example:own-{}", uuid::Uuid::new_v4());
-        assert!(!refuse_own_keys_if_pending(&did, &[]), "nothing pending");
+        assert!(
+            !refuse_own_keys_if_pending(&did, &RefusedMaterial::Read(Vec::new())),
+            "nothing pending"
+        );
         assert!(!own_keys_refused(&did));
         set_own_rotation_pending(&did, true);
-        assert!(refuse_own_keys_if_pending(&did, &[]));
+        assert!(refuse_own_keys_if_pending(
+            &did,
+            &RefusedMaterial::Read(Vec::new())
+        ));
         assert!(own_keys_refused(&did));
         set_own_rotation_pending(&did, false);
         assert!(!own_keys_refused(&did), "the completion cleared it");
         assert!(
-            !refuse_own_keys_if_pending(&did, &[]),
+            !refuse_own_keys_if_pending(&did, &RefusedMaterial::Read(Vec::new())),
             "and it cannot return"
         );
         assert!(!own_keys_refused(&did));

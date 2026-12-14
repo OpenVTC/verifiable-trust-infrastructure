@@ -1246,21 +1246,59 @@ pub async fn require_key_in_force(
 /// sealed-transfer producer key — so a retired own key signs nothing from it.
 ///
 /// After a boot that could not read its staged rotations, which material is
-/// held is not known, so every record named under the VTA's DID is refused
-/// until the first completion attempt reads them
-/// (`own_identity::presume_all_own_keys_refused`).
+/// held is not known, so the records the boot names are refused until the
+/// first completion attempt reads them
+/// (`own_identity::presume_all_own_keys_refused`): by the key id alone,
+/// before any read; then any record of the same material under another id
+/// (imported, or minted at an explicit path); and any record that cannot be
+/// read, or whose material cannot be compared, while they stand.
 async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
-    if !crate::operations::own_identity::any_own_store_refusal() {
-        return None;
-    }
-    let record: KeyRecord = keys_ks.get(crate::keys::store_key(key_id)).await.ok()??;
-    if !crate::operations::own_identity::own_record_refused(key_id, &record.public_key) {
+    use crate::operations::own_identity as own;
+    if !own::any_own_store_refusal() {
         return None;
     }
     let did = key_id.split('#').next().unwrap_or_default();
-    Some(crate::operations::own_identity::own_key_refused_message(
-        did,
-    ))
+    let refused = || Some(own::own_key_refused_message(did));
+    if own::own_record_named_refused(key_id) {
+        return refused();
+    }
+    let by_name = own::any_own_records_refused();
+    let record: KeyRecord = match keys_ks.get(crate::keys::store_key(key_id)).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(_) if by_name => return refused(),
+        Err(_) => return None,
+    };
+    if own::own_material_refused(&record.public_key) {
+        return refused();
+    }
+    if by_name {
+        match material_of_a_record_named_refused(keys_ks, &record.public_key).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return refused(),
+        }
+    }
+    None
+}
+
+/// Whether `public_key` is the material of a key record refused by name
+/// (`own_identity::own_record_named_refused`). A scan of every record, made
+/// only while a refusal by name stands — the moments after a boot that could
+/// not read its staged rotations.
+async fn material_of_a_record_named_refused(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<bool, AppError> {
+    for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let record: KeyRecord = serde_json::from_slice(&value)
+            .map_err(|e| AppError::Internal(format!("unreadable key record: {e}")))?;
+        if record.public_key == public_key
+            && crate::operations::own_identity::own_record_named_refused(&record.key_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two derivation paths derive the same key: compared parsed, never

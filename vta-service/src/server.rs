@@ -786,7 +786,7 @@ pub async fn build_app_state(
                 // And its keys refused at every door, the store's included,
                 // until the first completion attempt has read the staged
                 // rotations: REST serves before that attempt runs.
-                crate::operations::did_webvh::own_recovery_failed(did, &webvh_ks).await;
+                crate::operations::did_webvh::own_recovery_failed(did);
             }
             error!(
                 security_alert = true,
