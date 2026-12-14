@@ -389,6 +389,18 @@ pub enum MarkResolution {
     Kept,
 }
 
+/// Whether the kept orphan `key_id` of `preview_id` has not been alerted yet
+/// in this process; records that it now has.
+fn first_kept_alert(key_id: &str, preview_id: &str) -> bool {
+    static ALERTED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::LazyLock::new(Default::default);
+    ALERTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((key_id.to_string(), preview_id.to_string()))
+}
+
 /// Resolve every pending retirement (`role_keys::RETIRE_PENDING_PREFIX`)
 /// whose plan no longer exists — brought back by a restore without its plan
 /// (`keys` is backed up, `dids_plans` is not), or left by a crash between two
@@ -490,15 +502,27 @@ pub async fn resolve_orphaned_marks(
             }
         }
         if listed {
-            error!(
-                security_alert = true,
-                key_id = %key_id,
-                did = %mark.did,
-                preview_id = %mark.preview_id,
-                "a pending retirement whose plan is gone is kept: the identity still lists the \
-                 key locally, but the entry removing it may already be out, so the key stays \
-                 refused until an operator lifts it (vta key-roles marks lift)"
-            );
+            // Alerted once per mark and process, then a warning each pass: a
+            // lapsed revocation for compromise leaves such a mark as its
+            // expected state until an operator acts (#3283 re-review, N1).
+            if first_kept_alert(&key_id, &mark.preview_id) {
+                error!(
+                    security_alert = true,
+                    key_id = %key_id,
+                    did = %mark.did,
+                    preview_id = %mark.preview_id,
+                    "a pending retirement whose plan is gone is kept: the identity still lists \
+                     the key locally, but the entry removing it may already be out, so the key \
+                     stays refused until an operator lifts it (vta key-roles marks lift)"
+                );
+            } else {
+                warn!(
+                    key_id = %key_id,
+                    did = %mark.did,
+                    preview_id = %mark.preview_id,
+                    "a pending retirement whose plan is gone is still kept (alerted earlier)"
+                );
+            }
             out.push((key_id, MarkResolution::Kept));
             continue;
         }
@@ -706,9 +730,23 @@ async fn settle(
         // be refused at the door. Set aside, as a raise whose signature is
         // spent is (#3241), with the way on named (#3283 review, L1). A
         // set-aside the store refuses leaves it claimed for the next pass.
+        // The marker is keyed on the identity's log DID (the raise door's
+        // `head.record.did`), which the plan's subject may name in another
+        // form: both are read, and only theirs (#3283 re-review, L3).
+        let mut marker_dids = vec![did.to_string()];
         if crate::operations::dids::role_keys::is_raise_plan(claimed.plan())
-            && crate::operations::key_custody::raise_admitted_for(deps.plans_ks, &preview_id)
-                .await?
+            && let Some(head) = read_head(deps.webvh_ks, did).await?
+            && head.record.did != did
+        {
+            marker_dids.push(head.record.did.clone());
+        }
+        if crate::operations::dids::role_keys::is_raise_plan(claimed.plan())
+            && crate::operations::key_custody::raise_admitted_for(
+                deps.plans_ks,
+                &marker_dids,
+                &preview_id,
+            )
+            .await?
         {
             if !plans.set_aside(claimed, clock()).await? {
                 return Err(AppError::Conflict(format!(
@@ -998,9 +1036,10 @@ async fn supersede_claimed(
     }
     crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, &plan)
         .await?;
-    // The entry was never taken: the keys it would have removed stay.
-    crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &plan.preview_id)
-        .await?;
+    // The entry was never taken: the keys it would have removed stay — but
+    // not a revocation for compromise's, whose marks outlive it (#3283
+    // re-review, L1).
+    crate::operations::dids::role_keys::lift_unless_compromise(deps.keys_ks, &plan).await?;
     plans.drop_quarantined(&plan).await?;
     plans.forget_observation(&plan.preview_id).await?;
     error!(
@@ -1164,9 +1203,10 @@ pub(crate) async fn settle_quarantined(
     }
     crate::operations::key_custody::destroy_pending_role_keys(deps.keys_ks, deps.audit, plan)
         .await?;
-    // Superseded, never committed: the keys it would have removed stay.
-    crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &plan.preview_id)
-        .await?;
+    // Superseded, never committed: the keys it would have removed stay — but
+    // not a revocation for compromise's, whose marks outlive it (#3283
+    // re-review, L1).
+    crate::operations::dids::role_keys::lift_unless_compromise(deps.keys_ks, plan).await?;
     if !plans.drop_quarantined(plan).await? {
         return Ok(None);
     }

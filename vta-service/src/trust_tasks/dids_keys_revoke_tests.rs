@@ -1594,6 +1594,97 @@ async fn every_spent_raise_is_set_aside_and_an_unspent_one_released() {
     assert!(!in_force(&h, &added).await, "a compromise's marks are kept");
 }
 
+/// #3283 re-review, L1: the one rule every automatic drop of a plan follows
+/// — the sweep's reap and both of the reconciler's supersedes
+/// (`role_keys::lift_unless_compromise`): a revocation for compromise's
+/// claims are left, a routine change's are lifted.
+#[tokio::test]
+async fn a_dropped_compromise_plan_keeps_its_marks_and_a_routine_one_lifts_them() {
+    use crate::operations::dids::role_keys::{lift_unless_compromise, mark_pending_retirements};
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let pk = record(&h, &added).await.public_key;
+    let log_did = h.head(&did).await.record.did;
+
+    let revoking = claimed_removal_as(
+        &h,
+        REVOKE,
+        &log_did,
+        "revokeKey",
+        &[(added.clone(), pk.clone())],
+    )
+    .await;
+    mark_pending_retirements(&h.state.keys_ks, revoking.plan(), &log_did, true)
+        .await
+        .unwrap();
+    assert!(
+        !lift_unless_compromise(&h.state.keys_ks, revoking.plan())
+            .await
+            .unwrap()
+    );
+    assert!(!in_force(&h, &added).await, "a compromise's marks are kept");
+    h.plans().release(revoking).await.unwrap();
+
+    let retiring = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk)]).await;
+    mark_pending_retirements(&h.state.keys_ks, retiring.plan(), &log_did, false)
+        .await
+        .unwrap();
+    assert!(
+        lift_unless_compromise(&h.state.keys_ks, retiring.plan())
+            .await
+            .unwrap()
+    );
+    // Its own claim lifted; the compromise's still holds the key.
+    assert!(!in_force(&h, &added).await, "the other claim stands");
+}
+
+/// #3283 re-review, L3: whether a raise spent its admission is read from its
+/// own identity's `raised:` markers only — another identity's unreadable
+/// marker does not set it aside; its own does (fail closed).
+#[tokio::test]
+async fn only_the_identitys_own_raise_markers_are_read() {
+    use crate::operations::key_custody::{RAISE_MARKER_PREFIX, raise_admitted_for};
+    let h = H::new().await;
+    let ks = &h.state.dids_plans_ks;
+    let mine = "did:webvh:Qmmine:example.com".to_string();
+    ks.insert_raw(
+        format!("{RAISE_MARKER_PREFIX}did:webvh:Qmother:example.com\0z6Mk").into_bytes(),
+        b"not a marker".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_x")
+            .await
+            .unwrap()
+    );
+    spend_admission(&h, &mine, "pv_x").await;
+    assert!(
+        raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_x")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_y")
+            .await
+            .unwrap()
+    );
+    ks.insert_raw(
+        format!("{RAISE_MARKER_PREFIX}{mine}\0z6MkOther").into_bytes(),
+        b"not a marker".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        raise_admitted_for(ks, std::slice::from_ref(&mine), "pv_y")
+            .await
+            .unwrap(),
+        "its own unreadable marker refuses"
+    );
+}
+
 /// #3283 review, S1: a routine change's marks are still lifted with its
 /// reaped plan — only a revocation for compromise's outlive it.
 #[tokio::test]

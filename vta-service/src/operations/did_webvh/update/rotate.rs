@@ -659,6 +659,13 @@ pub async fn recover_staged_rotations(
                 if active.is_some() {
                     release_replaced_mark(keys_ks, &vm_id).await?;
                 }
+            } else {
+                // Installed before the process stopped, but the staging
+                // record survived — so the release after the install may not
+                // have run. The staging record is the proof the replaced
+                // material went to its history copy: release the mark, or it
+                // holds the successor out of force (#3283 re-review, L2).
+                release_replaced_mark(keys_ks, &vm_id).await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");

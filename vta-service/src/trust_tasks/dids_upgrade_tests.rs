@@ -1212,6 +1212,59 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         .unwrap()
         .unwrap();
     assert_eq!(history.status, KeyStatus::Revoked, "never active again");
+
+    // #3283 re-review, L2: a promotion that installed the successor and
+    // stopped before releasing the mark leaves its staging record; the boot
+    // recovery, finding the successor already installed, still releases the
+    // mark, so it does not hold the successor out of force.
+    let successor: KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&vm_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut staged = successor.clone();
+    staged.key_id = format!("{vm_id}@rotating-{}", uuid::Uuid::new_v4());
+    staged.status = KeyStatus::Revoked;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&staged.key_id), &staged)
+        .await
+        .unwrap();
+    h.state
+        .keys_ks
+        .insert(
+            format!(
+                "{}{vm_id}",
+                crate::operations::dids::role_keys::RETIRE_PENDING_PREFIX
+            ),
+            &crate::operations::dids::role_keys::RetirementMark {
+                preview_id: preview_id.clone(),
+                did: did.clone(),
+                marked_at: Some(chrono::Utc::now().timestamp()),
+                also: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
+    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
+        .await
+        .unwrap();
+    assert!(
+        key_out_of_force(&h.state.keys_ks, &vm_id).await.is_none(),
+        "the boot recovery released the mark"
+    );
+    assert!(
+        h.state
+            .keys_ks
+            .get::<KeyRecord>(crate::keys::store_key(&staged.key_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "staging record removed"
+    );
 }
 
 // ---- The level-1 update path beside a raise (#3238 review) ----

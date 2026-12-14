@@ -1922,11 +1922,18 @@ records `autoRetire` (absent in the request reads as true) and its
   open since #3279). Nothing lifts the marks of a plan whose change revokes
   a key automatically: not `settle`, not the request path's hand-back or
   set-aside (`apply_for`, on a mark refusal or a failed `set_prepared_past`),
-  and not the plan sweep, which reaps a lapsed or set-aside compromise plan
-  and leaves its marks as orphans (a routine plan's are still lifted with
-  it). The orphan resolver keeps an orphan the identity still lists
-  (`MarkResolution::Kept`, alerted) and revokes the record of one it no
-  longer lists; it never lifts one. The ways out are the owner-aware
+  not the reconciler's two supersedes (a held or a quarantined entry the
+  identity moved past, re-review L1), and not the plan sweep, which reaps a
+  lapsed or set-aside compromise plan and leaves its marks as orphans (a
+  routine plan's are still lifted with it). Every automatic drop goes
+  through one rule, `role_keys::lift_unless_compromise`
+  (`a_dropped_compromise_plan_keeps_its_marks_and_a_routine_one_lifts_them`).
+  The orphan resolver keeps an orphan the identity still lists
+  (`MarkResolution::Kept`) and revokes the record of one it no longer lists;
+  it never lifts one. Since a lapsed revocation for compromise now leaves a
+  kept orphan as its expected state, the resolver raises its
+  `security_alert` once per mark and process and a plain warning on later
+  passes (re-review, N1). The ways out are the owner-aware
   `vta key-roles marks lift` once every plan holding the mark is gone, and
   — for a level-1 identity, the set-aside raise's recovery —
   `vta/webvh/dids/rotate-keys`: it works while the marks stand (the update
@@ -1934,11 +1941,20 @@ records `autoRetire` (absent in the request reads as true) and its
   replaced material to the revoked history record (`<id>@<version>`), and,
   once the successor is installed under the id, releases the mark there
   (`role_keys::release_replaced_key_mark`, compare-and-set; the boot
-  recovery of an interrupted rotation does the same), so the mark never
+  recovery of an interrupted rotation does the same, including when it finds
+  the successor already installed and its staging record still there — the
+  staging record proves the replaced material reached its history copy, and
+  the release after the install may not have run, re-review L2), so the mark never
   holds the successor out of force and the compromised material is never
   active again (`rotate_keys_recovers_a_set_aside_compromise_raise`,
   `a_released_upgrade_revocation_keeps_its_keys_out_of_force`,
   `a_lapsed_revocation_keeps_its_keys_out_of_force_past_the_sweep`).
+  Whether a stopped raise spent its admission is read from its own
+  identity's `raised:<did>\0…` markers only (the log DID and, if it differs,
+  the plan's), so another identity's unreadable marker no longer sets it
+  aside (re-review L3, `only_the_identitys_own_raise_markers_are_read`); the
+  family is one hidden segment, so the scan filters logical keys rather than
+  narrowing the store prefix.
 - **Sessions.** The handler kicks the collector on every apply that may have
   marked keys out of force — applied, being applied or unconfirmed — and the
   reconciler kicks it when it completes a change (#3279 review, L7). A

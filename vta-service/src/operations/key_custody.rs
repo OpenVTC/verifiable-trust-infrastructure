@@ -969,15 +969,30 @@ pub(crate) fn raise_marker(did: &str, public_key: &str) -> Vec<u8> {
 pub const RAISE_MARKER_PREFIX: &str = "raised:";
 
 /// Whether a level-1 update key's one admission was spent on the plan
-/// `preview_id` (a [`RaiseMarker`] names it): the raise signed its entry.
-/// A marker this build cannot read refuses (`true`), so an unreadable marker
-/// never lets a spent raise be handed back to a request that cannot finish.
+/// `preview_id` (a [`RaiseMarker`] of one of `dids` names it): the raise
+/// signed its entry. A marker of these identities this build cannot read
+/// refuses (`true`), so an unreadable marker never lets a spent raise be
+/// handed back to a request that cannot finish.
 #[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
 pub(crate) async fn raise_admitted_for(
     plans_ks: &KeyspaceHandle,
+    dids: &[String],
     preview_id: &str,
 ) -> Result<bool, AppError> {
-    for (_, raw) in plans_ks.prefix_iter_raw(RAISE_MARKER_PREFIX).await? {
+    // Only the identity's own markers (`raised:<did>\0…`): another
+    // identity's unreadable marker says nothing about this raise (#3283
+    // re-review, L3). The family is one hidden segment (`vta-keyspaces`'
+    // `raised` layout), so `raised:<did>\0` is not a scan prefix the store
+    // accepts, and re-segmenting it would move every stored marker: the
+    // family is scanned and its logical keys filtered here.
+    let own: Vec<Vec<u8>> = dids
+        .iter()
+        .map(|did| format!("{RAISE_MARKER_PREFIX}{did}\0").into_bytes())
+        .collect();
+    for (key, raw) in plans_ks.prefix_iter_raw(RAISE_MARKER_PREFIX).await? {
+        if !own.iter().any(|p| key.starts_with(p)) {
+            continue;
+        }
         match serde_json::from_slice::<RaiseMarker>(&raw) {
             Ok(m) if m.preview_id == preview_id => return Ok(true),
             Ok(_) => {}

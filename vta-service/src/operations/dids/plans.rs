@@ -1016,16 +1016,7 @@ pub async fn sweep(
         // it as orphans, which the orphan resolver keeps while the identity
         // lists the key and revokes once it does not; only the owner-aware
         // `vta key-roles marks lift` lifts them.
-        if super::role_keys::is_compromise_plan(&reapable.plan) {
-            tracing::warn!(
-                security_alert = true,
-                preview_id = %id,
-                "a revocation for compromise was reaped before its entry was held; its keys stay \
-                 out of force (vta key-roles marks list)"
-            );
-        } else if let Err(e) =
-            super::role_keys::clear_pending_retirements(keys_ks, &reapable.plan.preview_id).await
-        {
+        if let Err(e) = super::role_keys::lift_unless_compromise(keys_ks, &reapable.plan).await {
             tracing::warn!(preview_id = %id, error = %e,
                 "a reapable plan's pending retirements could not be lifted; it is kept");
             report.kept.push(id);

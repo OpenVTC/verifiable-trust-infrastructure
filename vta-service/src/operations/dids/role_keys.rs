@@ -385,6 +385,31 @@ pub async fn lift_orphaned_mark(
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
 }
 
+/// Lift `plan`'s own claims on pending retirements, once its entry is known
+/// never to be committed — unless its change revokes a key for compromise
+/// ([`is_compromise_plan`]): from that revocation's approval the key is used
+/// for nothing (*Conformance* item 1), so its claims are left to outlive the
+/// plan as orphans, which `resolve_orphaned_marks` keeps while the identity
+/// lists the key and revokes once it does not (#3283 review, S1; re-review,
+/// L1). The one rule for every automatic path that drops a plan: the sweep's
+/// reap and the reconciler's supersedes. `true` when the claims were lifted.
+pub async fn lift_unless_compromise(
+    keys_ks: &KeyspaceHandle,
+    plan: &vta_key_roles::plan::Plan,
+) -> Result<bool, AppError> {
+    if is_compromise_plan(plan) {
+        tracing::warn!(
+            security_alert = true,
+            preview_id = %plan.preview_id,
+            "a revocation for compromise was dropped before its entry was committed; its keys \
+             stay out of force (vta key-roles marks list)"
+        );
+        return Ok(false);
+    }
+    clear_pending_retirements(keys_ks, &plan.preview_id).await?;
+    Ok(true)
+}
+
 /// Release the pending retirement of `key_id` once a level-1 rotation
 /// (`webvh/dids/rotate-keys`) has replaced the key under that id: the
 /// material it held out of force is now only in the revoked history copy the
