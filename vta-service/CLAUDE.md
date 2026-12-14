@@ -193,9 +193,10 @@ When adding a flow, add it here and a line to the root index.
   The messaging SDK reads own keys where `own_secret` never sees it (unpack,
   authcrypt pack, mediator authentication), so every TDK given the shared
   resolver gets `own_identity::gated_sdk_resolver`, which answers nothing for
-  a refused own key (#3298 review, M1), and whose task ending other than by
-  the SDK's `Terminate` is a `security_alert` (audited when built by
-  `gated_sdk_resolver_audited`); `own_secret_census` fails on an
+  a refused own key (#3298 review, M1), and whose task ending while a handle
+  lives — a panic, a cancellation, or the SDK's `Terminate`, since nothing
+  shuts `AppState.atm` down mid-life — is a `security_alert` (audited when
+  built by `gated_sdk_resolver_audited`); `own_secret_census` fails on an
   ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`,
   however rustfmt splits the chain across lines.
   The startup queue recovery runs inside `supervise`, past the own-rotation
@@ -704,6 +705,16 @@ When adding a flow, add it here and a line to the root index.
   sign with it (`keyTypeUnsupported`) — never answer with what its response
   schema cannot carry. `vta/dids/create/1.2` and `vta/did-templates/*` before
   3.3 hold the same line for `mldsa87` in a layout.
+- **ML-KEM-1024 and `keys/_shared/0.4`**: the same line one step on. Only
+  `keys/list/0.5`, `create/0.4`, `import/0.5`, `show/0.4`,
+  `set-exportability/0.4`, `export-secret/0.4`; `vta/dids/` `create/1.4`,
+  `keys/list/1.2`, `keys/add/1.4`, `update/1.3`, `keys/rotate/1.3`,
+  `upgrade/1.3`; and `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
+  only agrees keys: the `messaging` role and a second (non-`ka`) template
+  key-agreement slot admit it, it never signs, and it is derived from the full
+  64-byte seed under `ml-kem-1024-key-derivation`
+  (`vta_keys::derive_ml_kem_1024_slot_key`). A DID advertises it to senders
+  with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`).
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.

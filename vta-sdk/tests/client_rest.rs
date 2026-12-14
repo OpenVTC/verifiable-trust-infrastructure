@@ -31,11 +31,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // the payload is what the VTA actually acts on.
 
 const TASK_ACL_LIST: &str = "https://trusttasks.org/spec/acl/list/0.4";
-const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.4";
+const TASK_KEYS_LIST: &str = "https://trusttasks.org/spec/keys/list/0.5";
 const TASK_AUDIT_LIST: &str = "https://trusttasks.org/spec/audit/list/0.2";
 /// `get_key_secret` dispatches this: the operation moved to the seeds slice
 /// because it acts on the seed behind the key, not the key itself.
-const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.3";
+const TASK_KEYS_EXPORT_SECRET: &str = "https://trusttasks.org/spec/keys/export-secret/0.4";
 const TASK_VTA_DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 
 /// A success response document carrying `payload`.
@@ -715,11 +715,13 @@ async fn import_key_posts() {
     assert_eq!(resp.origin, KeyOrigin::Imported);
 }
 
-/// A request without a JWE asks `keys/import/0.4`, then 0.3; a VTA that serves
-/// neither refuses each before doing anything, and the same request is asked at 0.2.
+/// A request without a JWE asks `keys/import/0.5`, then 0.4, then 0.3; a VTA
+/// that serves none refuses each before doing anything, and the same request
+/// is asked at 0.2.
 #[tokio::test]
-async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3_or_0_4() {
+async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3_to_0_5() {
     let server = MockServer::start().await;
+    let _v5 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.5", 1).await;
     let _v4 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.4", 1).await;
     let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/import/0.3", 1).await;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -753,6 +755,36 @@ async fn import_key_falls_back_to_0_2_at_a_vta_without_0_3_or_0_4() {
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0]["privateKeySealed"], "armored");
+}
+
+/// `create_key` asks `keys/create/0.4` (`mlkem1024`), then 0.3; a VTA that
+/// serves neither is asked the same request at 0.2.
+#[tokio::test]
+async fn create_key_falls_back_to_0_2_at_a_vta_without_0_3_or_0_4() {
+    let server = MockServer::start().await;
+    let _v4 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/create/0.4", 1).await;
+    let _v3 = mount_unsupported(&server, "https://trusttasks.org/spec/keys/create/0.3", 1).await;
+    let _v2 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type("https://trusttasks.org/spec/keys/create/0.2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(signed_response(json!({ "key": key_record_json("minted") })).await),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let req = CreateKeyRequest {
+        key_type: KeyType::Ed25519,
+        derivation_path: None,
+        key_id: None,
+        mnemonic: None,
+        label: None,
+        context_id: None,
+        internal: None,
+    };
+    assert_eq!(c.create_key(req).await.unwrap().key_id, "minted");
 }
 
 /// `keys/import/0.3` has no JWE carrier, so a JWE request goes at 0.2 only.

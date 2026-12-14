@@ -63,7 +63,7 @@ use vta_key_roles::{Assurance, render};
 use vta_key_roles::{RevokedKey, RoleKey, key_type_of_multikey};
 use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
 use vta_sdk::keys::KeyOrigin;
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,
@@ -600,6 +600,33 @@ fn previous_keys(document: &Value, did: &str) -> Result<Vec<PreviousKey>, KeyRol
     Ok(out)
 }
 
+/// `vta/dids/upgrade/1.1` speaks `vta/dids/_shared/0.2`, whose `KeyType` has
+/// no `mldsa87`, and 1.1 and 1.2 speak no `_shared` with `mlkem1024`: a
+/// response settling such a key cannot name it, so the raise is refused before
+/// anything is minted or a plan stored.
+fn refuse_unlisted_key_type(
+    request: &Request<'_>,
+    previous: &[PreviousKey],
+) -> Result<(), KeyRoleUpgradeError> {
+    #[allow(deprecated)] // 1.1 is still served
+    let before_shared_0_3 = request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1;
+    let before_shared_0_4 = request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+    let unlisted = previous.iter().find(|p| {
+        (before_shared_0_3 && p.key_type == KeyType::Mldsa87)
+            || (before_shared_0_4 && p.key_type == KeyType::Mlkem1024)
+    });
+    if let Some(p) = unlisted {
+        return Err(refused(
+            vta_key_roles::UNSUPPORTED_KEY_TYPE,
+            format!(
+                "{} is a {} key, which {} cannot name; raise it with a later version",
+                p.id, p.key_type, request.type_uri
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The roles and algorithms to mint (item 2): the layout, or the default —
 /// one `attestation` key and one `operational` key of the level-1 key's
 /// algorithm, and one `x25519` `messaging` key. `keep` mints no other
@@ -720,6 +747,7 @@ async fn preview(
         .await
         .map_err(in_progress)?;
     let previous = previous_keys(&head.document, did)?;
+    refuse_unlisted_key_type(request, &previous)?;
     let signing: Vec<&PreviousKey> = previous.iter().filter(|p| p.authenticates).collect();
     let [single] = signing.as_slice() else {
         return Err(AppError::Validation(format!(

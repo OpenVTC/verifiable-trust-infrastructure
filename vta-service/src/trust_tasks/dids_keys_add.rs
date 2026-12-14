@@ -5,9 +5,10 @@
 //! the dry run's `#response`, the two holds of *A step-up hold is a next step*
 //! ([`super::dids_step_up`]), the applied `#response`, and the family's codes.
 //!
-//! All three versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! All four versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
 //! `KeyType` adds `mldsa87`; 1.1, which cannot name it, is refused one
-//! (`vta/dids:unsupportedKeyType`). 1.3 is 1.2's payload and response,
+//! (`vta/dids:unsupportedKeyType`). 1.4 speaks `0.4`, which adds `mlkem1024`;
+//! the versions before it are refused one the same way. 1.3 is 1.2's payload and response,
 //! declaring `methodNotEligible` and `assuranceLevelMismatch`; 1.1 and 1.2
 //! are sent the code they declare instead
 //! (`key_roles_add::as_declared`).
@@ -30,8 +31,14 @@ fn is(doc: &TrustTask<Value>, type_uri: &str) -> bool {
 
 /// Read `doc`'s payload against its version's generated type.
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    use vta_sdk::trust_tasks::{TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3};
-    if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+    use vta_sdk::trust_tasks::{
+        TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3, TASK_VTA_DIDS_KEYS_ADD_1_4,
+    };
+    if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_4) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::keys::add::v1_4::Payload>(doc)
+            .map(|_| ())
+    } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+        #[allow(deprecated)]
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::add::v1_3::Payload>(doc)
             .map(|_| ())
     } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_2) {
@@ -48,8 +55,14 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    use vta_sdk::trust_tasks::{TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3};
-    let checked = if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+    use vta_sdk::trust_tasks::{
+        TASK_VTA_DIDS_KEYS_ADD_1_2, TASK_VTA_DIDS_KEYS_ADD_1_3, TASK_VTA_DIDS_KEYS_ADD_1_4,
+    };
+    let checked = if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_4) {
+        serde_json::from_value::<vti_specs::vta::dids::keys::add::v1_4::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_3) {
+        #[allow(deprecated)]
         serde_json::from_value::<vti_specs::vta::dids::keys::add::v1_3::Response>(response)
             .and_then(serde_json::to_value)
     } else if is(doc, TASK_VTA_DIDS_KEYS_ADD_1_2) {
@@ -89,7 +102,7 @@ pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     })
 }
 
-/// `vta/dids/keys/add/1.1`, `1.2` and `1.3`.
+/// `vta/dids/keys/add/1.1` through `1.4`.
 pub(super) async fn handle_keys_add(
     state: &AppState,
     auth: &AuthClaims,

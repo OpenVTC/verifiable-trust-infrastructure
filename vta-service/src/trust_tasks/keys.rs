@@ -115,6 +115,18 @@ pub(super) async fn handle_create(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    // A version whose `keys/_shared` does not list the type cannot answer
+    // the key it would mint, so it mints none.
+    if !key_names::vocabulary(&doc).lists(&req.key_type) {
+        return super::helpers::reject_declared(
+            &doc,
+            vti_specs::keys::create::v0_4::error_codes::INVALID_ARGUMENT,
+            format!(
+                "keyType '{}' is not supported at this keys/create version",
+                req.key_type
+            ),
+        );
+    }
     // In the authenticated caller's own namespace, on every version: a name
     // taken by another owner no longer refuses it (VTI-B084).
     let handle = match key_names::creator_handle(state, auth, &doc).await {
@@ -384,8 +396,9 @@ pub(super) async fn handle_set_exportability(
     }
 }
 
-/// At a `keys/*` version before `keys/_shared/0.3`, whose response would carry
-/// the key's type, an `mldsa87` key the caller may read is answered as absent
+/// At a `keys/*` version before `keys/_shared/0.4`, whose response would carry
+/// the key's type, a key of a type it does not list (`mldsa87` before 0.3,
+/// `mlkem1024` before 0.4) the caller may read is answered as absent
 /// (`keys:notFound` on an owner-aware door) **before** anything is changed or
 /// disclosed: that version's schema cannot name it. `None` lets the operation
 /// decide, as it does for every other key, a key the caller may not read
@@ -397,7 +410,7 @@ async fn unlisted_key_refusal(
     named: &key_names::Named,
 ) -> Option<TrustTaskOutcome> {
     let vocabulary = key_names::vocabulary(doc);
-    if vocabulary == operations::keys::KeysVocabulary::Shared0_3 {
+    if vocabulary == operations::keys::KeysVocabulary::Shared0_4 {
         return None;
     }
     let record =
@@ -1309,6 +1322,7 @@ pub(super) async fn handle_import(
         && [
             vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
             vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4,
+            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5,
         ]
         .contains(&doc.type_uri.to_string().as_str())
     {
@@ -1329,6 +1343,7 @@ pub(super) async fn handle_import(
     let uri = doc.type_uri.to_string();
     if uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3
         && uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_4
+        && uri != vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5
     {
         tracing::warn!(
             caller = %auth.did,

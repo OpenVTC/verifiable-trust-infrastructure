@@ -19,6 +19,7 @@ use crate::operations::key_custody::{RaiseHead, require_raise_key_use};
 
 const UPGRADE: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.2";
 const UPGRADE_1_1: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.1";
+const UPGRADE_1_3: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.3";
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.3";
 const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
@@ -144,19 +145,42 @@ impl H {
     /// A single-key did:webvh this VTA minted and holds, self-published,
     /// with `pre_rotation` committed keys (0: none).
     async fn level_one(&self, pre_rotation: u32) -> String {
+        self.level_one_from(pre_rotation, None).await
+    }
+
+    /// [`Self::level_one`], rendered from `template` when one is named.
+    async fn level_one_from(&self, pre_rotation: u32, template: Option<&str>) -> String {
+        self.level_one_rendered(
+            "https://legacy.example/",
+            pre_rotation,
+            template,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .did
+    }
+
+    /// [`Self::level_one_from`] at `url`, with the caller's `template_vars`.
+    async fn level_one_rendered(
+        &self,
+        url: &str,
+        pre_rotation: u32,
+        template: Option<&str>,
+        template_vars: std::collections::HashMap<String, Value>,
+    ) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
         use crate::operations::did_webvh::{
             CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
         };
         let config = self.state.config.read().await;
         let resolver = self.state.did_resolver.as_ref().unwrap();
         let deps = CreateDidWebvhDeps::from_app_state(&self.state, &config, resolver);
-        let created = create_did_webvh(
+        create_did_webvh(
             &deps,
             &Caller::super_admin().auth,
             CreateDidWebvhParams {
                 context_id: CONTEXT.into(),
                 server_id: None,
-                url: Some("https://legacy.example/".into()),
+                url: Some(url.into()),
                 path_mode: Default::default(),
                 domain: None,
                 label: Some("legacy".into()),
@@ -171,9 +195,9 @@ impl H {
                 pre_derived: None,
                 signing_key_id: None,
                 ka_key_id: None,
-                template: None,
+                template: template.map(str::to_string),
                 template_context: None,
-                template_vars: std::collections::HashMap::new(),
+                template_vars,
                 is_vta_identity: false,
                 did_method: None,
                 scid_also_known_as: Some(false),
@@ -181,8 +205,7 @@ impl H {
             "test",
         )
         .await
-        .expect("a level-1 identity");
-        created.did
+        .expect("a level-1 identity")
     }
 
     async fn approve(&self, caller: &Caller, held: &Value) {
@@ -972,7 +995,7 @@ async fn the_raise_signs_once_through_the_chokepoint() {
 async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
     let head = read_head(&h.state.webvh_ks, did).await.unwrap().unwrap();
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
@@ -1040,7 +1063,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::keys::{KeyRecord, KeyStatus};
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
 
     let h = H::new().await;
     let did = h.level_one(1).await;
@@ -2036,4 +2059,149 @@ async fn a_compromise_raise_refused_at_the_door_sets_nothing_aside() {
         !h.audit_text().await.contains("reason=compromiseRevocation"),
         "nothing was set aside"
     );
+}
+
+/// A level-1 identity with an ML-KEM-1024 key-agreement key: 1.1 and 1.2
+/// cannot name the key their response settles, so the raise is refused before
+/// a plan is stored; 1.3 previews it.
+#[tokio::test]
+async fn an_ml_kem_1024_previous_key_is_raised_at_1_3_only() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    store_pq_ka_template(&h).await;
+    let did = h.level_one_from(1, Some("pq-ka")).await;
+    let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+
+    for type_uri in [UPGRADE_1_1, UPGRADE] {
+        let b = h.call(&sa, type_uri, payload.clone()).await;
+        assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+    }
+    assert!(
+        h.state
+            .dids_plans_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .is_empty(),
+        "no plan is stored"
+    );
+
+    let b = h.call(&sa, UPGRADE_1_3, payload).await;
+    assert_eq!(
+        b["payload"]["expects"][0]["hint"]["outcome"], "preview",
+        "{b}"
+    );
+}
+
+/// A v2 template `pq-ka`: an Ed25519 signing key, an X25519 key-agreement key
+/// and an ML-KEM-1024 one under the slot `pq-ka` (`{PQ_KA_KEY_MB}`).
+async fn store_pq_ka_template(h: &H) {
+    let template: vta_sdk::did_templates::DidTemplate = serde_json::from_value(json!({
+        "schemaVersion": 2,
+        "name": "pq-ka",
+        "kind": "integration",
+        "keys": {
+            "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+            "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+            "pq-ka": { "purpose": "keyAgreement", "algorithms": ["mlkem1024"] },
+        },
+        "document": {
+            "id": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+                { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": "{KA_KEY_MB}" },
+                { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": "{PQ_KA_KEY_MB}" },
+            ],
+            "authentication": ["{DID}#key-0"],
+            "assertionMethod": ["{DID}#key-0"],
+            "keyAgreement": ["{DID}#key-1", "{DID}#key-2"],
+        },
+    }))
+    .unwrap();
+    vta_support::did_templates::store_global_template(
+        &h.state.did_templates_ks,
+        &vta_sdk::did_templates::DidTemplateRecord {
+            template,
+            scope: vta_sdk::did_templates::Scope::Global,
+            created_at: 0,
+            updated_at: 0,
+            created_by: "test".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A caller's `templateVars` cannot name the ML-KEM-1024 slot's placeholder
+/// and have its own key published as the DID's key agreement: the VTA's
+/// minted key is filled in after the caller's variables, as the X-Wing one is.
+#[tokio::test]
+async fn a_caller_template_var_cannot_replace_the_ml_kem_1024_key() {
+    let h = H::new().await;
+    store_pq_ka_template(&h).await;
+
+    let pq_ka_key =
+        |created: &vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody| {
+            created
+                .additional_key_ids
+                .get("pq-ka")
+                .unwrap_or_else(|| panic!("no pq-ka key: {:?}", created.additional_key_ids))
+                .clone()
+        };
+    let public_key = |id: String| {
+        let h = &h;
+        async move {
+            let record: crate::keys::KeyRecord = h
+                .state
+                .keys_ks
+                .get(crate::keys::store_key(&id))
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("no key record for {id}"));
+            assert_eq!(record.key_type, vta_sdk::keys::KeyType::MlKem1024);
+            record.public_key
+        }
+    };
+    let published = |doc: &Value| {
+        doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"].as_str().is_some_and(|id| id.ends_with("#key-2")))
+            .unwrap_or_else(|| panic!("no #key-2: {doc}"))["publicKeyMultibase"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Another identity's ML-KEM-1024 key: a well-formed key of the right type,
+    // and one this DID's holder cannot decrypt for.
+    let other = h
+        .level_one_rendered(
+            "https://other.example/",
+            1,
+            Some("pq-ka"),
+            std::collections::HashMap::new(),
+        )
+        .await;
+    let foreign = public_key(pq_ka_key(&other)).await;
+
+    let created = h
+        .level_one_rendered(
+            "https://legacy.example/",
+            1,
+            Some("pq-ka"),
+            std::collections::HashMap::from([(
+                vta_sdk::did_templates::DidTemplate::slot_var("pq-ka"),
+                json!(foreign),
+            )]),
+        )
+        .await;
+    let own = public_key(pq_ka_key(&created)).await;
+    assert_ne!(own, foreign);
+    let doc = h.document(&created.did).await;
+    assert_eq!(published(&doc), own, "{doc}");
 }

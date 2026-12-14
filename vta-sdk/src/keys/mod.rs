@@ -44,6 +44,17 @@ pub enum KeyType {
     /// earlier version must refuse or leave out such a key, since its schema
     /// does not admit it.
     MlDsa87,
+    /// ML-KEM-1024 (FIPS 203) post-quantum key-agreement key, published in a
+    /// DID's `keyAgreement` beside its X25519 key for the hybrid DIDComm
+    /// envelope (`didcomm/v2;env=pq-hybrid`); the key's codec picks the
+    /// parameter set. NIST security category 5, the set NSA CNSA 2.0 requires.
+    ///
+    /// Derived from the master seed under its own label with the full 64-byte
+    /// seed `d ‖ z`. Never signs.
+    ///
+    /// Listed from `keys/_shared/0.4` on
+    /// ([`KeyType::listed_before_keys_shared_0_4`]).
+    MlKem1024,
 }
 
 impl KeyType {
@@ -53,7 +64,14 @@ impl KeyType {
     /// `keys/_shared/0.3`.
     #[must_use]
     pub fn listed_before_keys_shared_0_3(&self) -> bool {
-        !matches!(self, KeyType::MlDsa87)
+        !matches!(self, KeyType::MlDsa87 | KeyType::MlKem1024)
+    }
+
+    /// Whether the `keyType` enumeration of `keys/_shared/0.1` – `0.3` lists
+    /// this key type. `mlkem1024` arrived with `keys/_shared/0.4`.
+    #[must_use]
+    pub fn listed_before_keys_shared_0_4(&self) -> bool {
+        !matches!(self, KeyType::MlKem1024)
     }
 }
 
@@ -87,14 +105,11 @@ pub enum QuantumPosture {
     /// Signs, and Shor's algorithm breaks it.
     ClassicalSigning,
     /// Agrees a shared secret, and Shor's algorithm breaks it.
-    ///
-    /// There is deliberately no post-quantum counterpart here yet: the hybrid
-    /// KEM this stack uses for confidentiality (MLKEM768-X25519) lives in the
-    /// TSP transport, not in a DID document's verification methods, so no
-    /// `KeyType` a DID publishes can currently answer this axis in the
-    /// affirmative. A variant added before that is true would let a renderer
-    /// claim something nothing can yet do.
     ClassicalKeyAgreement,
+    /// Agrees a shared secret, and a cryptographically relevant quantum
+    /// computer does not break it (FIPS 203 ML-KEM). Published beside an
+    /// X25519 key, so the envelope it opens is hybrid.
+    PostQuantumKeyAgreement,
 }
 
 impl QuantumPosture {
@@ -105,6 +120,7 @@ impl QuantumPosture {
             QuantumPosture::PostQuantumSigning => "post-quantum signing",
             QuantumPosture::ClassicalSigning => "classical signing",
             QuantumPosture::ClassicalKeyAgreement => "classical key agreement",
+            QuantumPosture::PostQuantumKeyAgreement => "post-quantum key agreement",
         }
     }
 
@@ -113,7 +129,10 @@ impl QuantumPosture {
     /// Never sufficient on its own to describe an identity: a `true` here says
     /// nothing about key agreement.
     pub fn is_quantum_resistant(&self) -> bool {
-        matches!(self, QuantumPosture::PostQuantumSigning)
+        matches!(
+            self,
+            QuantumPosture::PostQuantumSigning | QuantumPosture::PostQuantumKeyAgreement
+        )
     }
 }
 
@@ -131,6 +150,7 @@ impl KeyType {
             KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
                 QuantumPosture::PostQuantumSigning
             }
+            KeyType::MlKem1024 => QuantumPosture::PostQuantumKeyAgreement,
         }
     }
 }
@@ -462,12 +482,13 @@ impl KeyType {
     /// `affinidi-encoding`'s `pqc_code_points_match_the_multicodec_registry`.
     pub fn multicodec_public(&self) -> &'static [u8] {
         match self {
-            KeyType::Ed25519 => &[0xed, 0x01], // ed25519-pub
-            KeyType::X25519 => &[0xec, 0x01],  // x25519-pub
-            KeyType::P256 => &[0x80, 0x24],    // p256-pub (0x1200)
-            KeyType::MlDsa44 => &[0x90, 0x24], // mldsa-44-pub (0x1210)
-            KeyType::MlDsa65 => &[0x91, 0x24], // mldsa-65-pub (0x1211)
-            KeyType::MlDsa87 => &[0x92, 0x24], // mldsa-87-pub (0x1212)
+            KeyType::Ed25519 => &[0xed, 0x01],   // ed25519-pub
+            KeyType::X25519 => &[0xec, 0x01],    // x25519-pub
+            KeyType::P256 => &[0x80, 0x24],      // p256-pub (0x1200)
+            KeyType::MlDsa44 => &[0x90, 0x24],   // mldsa-44-pub (0x1210)
+            KeyType::MlDsa65 => &[0x91, 0x24],   // mldsa-65-pub (0x1211)
+            KeyType::MlDsa87 => &[0x92, 0x24],   // mldsa-87-pub (0x1212)
+            KeyType::MlKem1024 => &[0x8d, 0x24], // mlkem-1024-pub (0x120d)
         }
     }
 
@@ -489,6 +510,9 @@ impl KeyType {
             KeyType::MlDsa44 => &[0x9a, 0x26], // mldsa-44-priv-seed (0x131a)
             KeyType::MlDsa65 => &[0x9b, 0x26], // mldsa-65-priv-seed (0x131b)
             KeyType::MlDsa87 => &[0x9c, 0x26], // mldsa-87-priv-seed (0x131c)
+            // The expanded 3,168-byte decapsulation key: the registry has no
+            // ML-KEM seed codec.
+            KeyType::MlKem1024 => &[0x95, 0x26], // mlkem-1024-priv (0x1315)
         }
     }
 
@@ -517,6 +541,7 @@ impl KeyType {
             KeyType::MlDsa44,
             KeyType::MlDsa65,
             KeyType::MlDsa87,
+            KeyType::MlKem1024,
         ]
         .into_iter()
         .find(|k| bytes.starts_with(k.multicodec_public()))
@@ -544,6 +569,7 @@ impl std::fmt::Display for KeyType {
             KeyType::MlDsa44 => write!(f, "mldsa44"),
             KeyType::MlDsa65 => write!(f, "mldsa65"),
             KeyType::MlDsa87 => write!(f, "mldsa87"),
+            KeyType::MlKem1024 => write!(f, "mlkem1024"),
         }
     }
 }
@@ -664,6 +690,7 @@ mod tests {
             KeyType::MlDsa44,
             KeyType::MlDsa65,
             KeyType::MlDsa87,
+            KeyType::MlKem1024,
         ] {
             let serde_spelling = serde_json::to_string(&kt).expect("serialises");
             assert_eq!(
@@ -690,6 +717,7 @@ mod tests {
             (KeyType::MlDsa44, "mldsa44"),
             (KeyType::MlDsa65, "mldsa65"),
             (KeyType::MlDsa87, "mldsa87"),
+            (KeyType::MlKem1024, "mlkem1024"),
         ] {
             assert_eq!(
                 serde_json::to_string(&kt).unwrap(),
@@ -718,6 +746,8 @@ mod tests {
         assert_eq!(KeyType::MlDsa65.multicodec_private(), &[0x9b, 0x26]); // 0x131b
         assert_eq!(KeyType::MlDsa87.multicodec_public(), &[0x92, 0x24]); // 0x1212
         assert_eq!(KeyType::MlDsa87.multicodec_private(), &[0x9c, 0x26]); // 0x131c
+        assert_eq!(KeyType::MlKem1024.multicodec_public(), &[0x8d, 0x24]); // 0x120d
+        assert_eq!(KeyType::MlKem1024.multicodec_private(), &[0x95, 0x26]); // 0x1315
 
         let all = [
             KeyType::Ed25519,
@@ -726,6 +756,7 @@ mod tests {
             KeyType::MlDsa44,
             KeyType::MlDsa65,
             KeyType::MlDsa87,
+            KeyType::MlKem1024,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
@@ -775,16 +806,17 @@ mod posture_tests {
             (KeyType::MlDsa44, QuantumPosture::PostQuantumSigning),
             (KeyType::MlDsa65, QuantumPosture::PostQuantumSigning),
             (KeyType::MlDsa87, QuantumPosture::PostQuantumSigning),
+            (KeyType::MlKem1024, QuantumPosture::PostQuantumKeyAgreement),
         ] {
             assert_eq!(key_type.posture(), expected, "{key_type:?}");
         }
     }
 
-    /// Only the ML-DSA types are quantum-resistant, and X25519 in particular is
-    /// not — it is the key-agreement half that makes "is this identity
-    /// post-quantum?" unanswerable with one word.
+    /// Only the ML-DSA and ML-KEM types are quantum-resistant, and X25519 in
+    /// particular is not.
     #[test]
-    fn only_ml_dsa_is_quantum_resistant() {
+    fn only_ml_dsa_and_ml_kem_are_quantum_resistant() {
+        assert!(KeyType::MlKem1024.posture().is_quantum_resistant());
         assert!(KeyType::MlDsa44.posture().is_quantum_resistant());
         assert!(KeyType::MlDsa65.posture().is_quantum_resistant());
         assert!(KeyType::MlDsa87.posture().is_quantum_resistant());
@@ -805,6 +837,7 @@ mod posture_tests {
             QuantumPosture::PostQuantumSigning,
             QuantumPosture::ClassicalSigning,
             QuantumPosture::ClassicalKeyAgreement,
+            QuantumPosture::PostQuantumKeyAgreement,
         ] {
             let label = posture.label();
             assert!(

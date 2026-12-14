@@ -478,6 +478,7 @@ pub const TASK_VTA_DIDS_CREATE_1_2: &str = spec_uri!(
 /// `spec/vta/dids/create/1.3` — as 1.2 over `vta/dids/_shared/0.3`: a signing
 /// role may hold an `mldsa87` key (CONVENTIONS §2.2), and the request's arrays
 /// are bounded.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_CREATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::create::v1_3::Payload,
@@ -491,6 +492,7 @@ pub const TASK_VTA_DIDS_CREATE_1_3: &str = spec_uri!(
 /// identity's context, the `custody` projection for its administrators
 /// (CONVENTIONS §7, §11). `vta/dids:notKeyRoleIdentity` for a level-1
 /// identity.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_KEYS_LIST_1_1: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::list::v1_1::Payload,
@@ -511,6 +513,7 @@ pub const TASK_VTA_DIDS_UPDATE_1_1: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/update/1.2` — as 1.1 over `vta/dids/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_UPDATE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::update::v1_2::Payload,
@@ -540,6 +543,7 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_2: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/add/1.3` — as 1.2, declaring the family codes it
 /// reaches: `vta/dids:methodNotEligible` and `vta/dids:assuranceLevelMismatch`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_KEYS_ADD_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::add::v1_3::Payload,
@@ -561,6 +565,7 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/rotate/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_2::Payload,
@@ -619,10 +624,61 @@ pub const TASK_VTA_DIDS_UPGRADE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/upgrade/1.2` — as 1.1 over `vta/dids/_shared/0.3`, whose
 /// `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_VTA_DIDS_UPGRADE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::upgrade::v1_2::Payload,
     "https://trusttasks.org/spec/vta/dids/upgrade/1.2"
+);
+
+// ─── vta/dids over vta/dids/_shared/0.4: ML-KEM key agreement ─────────────
+//
+// `KeyType` gains `mlkem768` and `mlkem1024`, and `messaging` admits
+// `mlkem1024` beside `x25519` (CONVENTIONS §2.2). Otherwise each is its
+// predecessor. A door at an earlier version refuses a layout or key it cannot
+// name.
+
+/// `spec/vta/dids/create/1.4` — as 1.3 over `vta/dids/_shared/0.4`.
+pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_4::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.4"
+);
+
+/// `spec/vta/dids/keys/list/1.2` — as 1.1 over `vta/dids/_shared/0.4`.
+pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::list::v1_2::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/list/1.2"
+);
+
+/// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::update::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/update/1.3"
+);
+
+/// `spec/vta/dids/keys/add/1.4` — as 1.3 over `vta/dids/_shared/0.4`: an
+/// `mlkem1024` key may join `messaging`.
+pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::add::v1_4::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/add/1.4"
+);
+
+/// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::rotate::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/rotate/1.3"
+);
+
+/// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+pub const TASK_VTA_DIDS_UPGRADE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::upgrade::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/upgrade/1.3"
 );
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
@@ -782,6 +838,7 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_2: &str = spec_uri!(
 // `mldsa87` key or an `ML-DSA-87` signature, since its schema lists neither.
 
 /// `keys/list/0.4` — `keys/list/0.3` over `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_LIST_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::list::v0_4::Payload,
@@ -789,6 +846,7 @@ pub const TASK_KEYS_LIST_0_4: &str = spec_uri!(
 );
 
 /// `keys/create/0.3` — `keys/create/0.2` over `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_CREATE_0_3: &str = spec_uri!(
     core,
     vti_specs::keys::create::v0_3::Payload,
@@ -796,6 +854,7 @@ pub const TASK_KEYS_CREATE_0_3: &str = spec_uri!(
 );
 
 /// `keys/show/0.3` — `keys/show/0.2` over `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SHOW_0_3: &str = spec_uri!(
     core,
     vti_specs::keys::show::v0_3::Payload,
@@ -803,6 +862,7 @@ pub const TASK_KEYS_SHOW_0_3: &str = spec_uri!(
 );
 
 /// `keys/import/0.4` — `keys/import/0.3` over `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_IMPORT_0_4: &str = spec_uri!(
     core,
     vti_specs::keys::import::v0_4::Payload,
@@ -811,6 +871,7 @@ pub const TASK_KEYS_IMPORT_0_4: &str = spec_uri!(
 
 /// `keys/set-exportability/0.3` — `keys/set-exportability/0.2` over
 /// `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_SET_EXPORTABILITY_0_3: &str = spec_uri!(
     core,
     vti_specs::keys::set_exportability::v0_3::Payload,
@@ -818,6 +879,7 @@ pub const TASK_KEYS_SET_EXPORTABILITY_0_3: &str = spec_uri!(
 );
 
 /// `keys/export-secret/0.3` — `keys/export-secret/0.2` over `keys/_shared/0.3`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_EXPORT_SECRET_0_3: &str = spec_uri!(
     core,
     vti_specs::keys::export_secret::v0_3::Payload,
@@ -875,6 +937,56 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str = spec_uri!(
     core,
     vti_specs::keys::sign_document::v0_5::Payload,
     "https://trusttasks.org/spec/keys/sign-document/0.5"
+);
+
+// ─── Keys over keys/_shared/0.4: ML-KEM ──────────────────────────────────
+//
+// The versions that pin `keys/_shared/0.4`: `KeyType` gains `mlkem768` and
+// `mlkem1024`. Otherwise each is its predecessor. A door at an earlier version
+// never answers with an `mlkem1024` key. The signing tasks keep 0.3: an ML-KEM
+// key never signs.
+
+/// `keys/list/0.5` — `keys/list/0.4` over `keys/_shared/0.4`.
+pub const TASK_KEYS_LIST_0_5: &str = spec_uri!(
+    core,
+    vti_specs::keys::list::v0_5::Payload,
+    "https://trusttasks.org/spec/keys/list/0.5"
+);
+
+/// `keys/create/0.4` — `keys/create/0.3` over `keys/_shared/0.4`.
+pub const TASK_KEYS_CREATE_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::create::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/create/0.4"
+);
+
+/// `keys/show/0.4` — `keys/show/0.3` over `keys/_shared/0.4`.
+pub const TASK_KEYS_SHOW_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::show::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/show/0.4"
+);
+
+/// `keys/import/0.5` — `keys/import/0.4` over `keys/_shared/0.4`.
+pub const TASK_KEYS_IMPORT_0_5: &str = spec_uri!(
+    core,
+    vti_specs::keys::import::v0_5::Payload,
+    "https://trusttasks.org/spec/keys/import/0.5"
+);
+
+/// `keys/set-exportability/0.4` — `keys/set-exportability/0.3` over
+/// `keys/_shared/0.4`.
+pub const TASK_KEYS_SET_EXPORTABILITY_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::set_exportability::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/set-exportability/0.4"
+);
+
+/// `keys/export-secret/0.4` — `keys/export-secret/0.3` over `keys/_shared/0.4`.
+pub const TASK_KEYS_EXPORT_SECRET_0_4: &str = spec_uri!(
+    core,
+    vti_specs::keys::export_secret::v0_4::Payload,
+    "https://trusttasks.org/spec/keys/export-secret/0.4"
 );
 
 // ─── Keys slice (spec/vta/keys/*) ────────────────────────────────────────
@@ -3170,6 +3282,7 @@ pub const TASK_DID_TEMPLATES_UPDATE_3_2: &str = spec_uri!(
 
 /// `spec/vta/did-templates/list/3.3` — as 3.2 over `vta/_shared/0.11`: a
 /// template's `algorithms` may list `mldsa87`, and its arrays are bounded.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_LIST_3_3: &str = spec_uri!(
     vta,
     vti_specs::vta::did_templates::list::v3_3::Payload,
@@ -3178,6 +3291,7 @@ pub const TASK_DID_TEMPLATES_LIST_3_3: &str = spec_uri!(
 
 /// `spec/vta/did-templates/create/3.3` — as 3.2 over `vta/_shared/0.11`
 /// (`mldsa87` in `algorithms`; bounded arrays).
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_CREATE_3_3: &str = spec_uri!(
     vta,
     vti_specs::vta::did_templates::create::v3_3::Payload,
@@ -3185,6 +3299,7 @@ pub const TASK_DID_TEMPLATES_CREATE_3_3: &str = spec_uri!(
 );
 
 /// `spec/vta/did-templates/get/3.3` — as 3.2 over `vta/_shared/0.11`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_GET_3_3: &str = spec_uri!(
     vta,
     vti_specs::vta::did_templates::get::v3_3::Payload,
@@ -3192,10 +3307,40 @@ pub const TASK_DID_TEMPLATES_GET_3_3: &str = spec_uri!(
 );
 
 /// `spec/vta/did-templates/update/3.3` — as 3.2 over `vta/_shared/0.11`.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_DID_TEMPLATES_UPDATE_3_3: &str = spec_uri!(
     vta,
     vti_specs::vta::did_templates::update::v3_3::Payload,
     "https://trusttasks.org/spec/vta/did-templates/update/3.3"
+);
+
+/// `spec/vta/did-templates/list/3.4` — as 3.3 over `vta/_shared/0.12`: a
+/// template's `algorithms` may list `mlkem1024` for key agreement.
+pub const TASK_DID_TEMPLATES_LIST_3_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::list::v3_4::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/list/3.4"
+);
+
+/// `spec/vta/did-templates/create/3.4` — as 3.3 over `vta/_shared/0.12`.
+pub const TASK_DID_TEMPLATES_CREATE_3_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::create::v3_4::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/create/3.4"
+);
+
+/// `spec/vta/did-templates/get/3.4` — as 3.3 over `vta/_shared/0.12`.
+pub const TASK_DID_TEMPLATES_GET_3_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::get::v3_4::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/get/3.4"
+);
+
+/// `spec/vta/did-templates/update/3.4` — as 3.3 over `vta/_shared/0.12`.
+pub const TASK_DID_TEMPLATES_UPDATE_3_4: &str = spec_uri!(
+    vta,
+    vti_specs::vta::did_templates::update::v3_4::Payload,
+    "https://trusttasks.org/spec/vta/did-templates/update/3.4"
 );
 
 /// `spec/vta/did-templates/delete/2.0` — delete a template from one
@@ -5318,6 +5463,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_REVOKE_1_2,
     TASK_VTA_DIDS_UPGRADE_1_1,
     TASK_VTA_DIDS_UPGRADE_1_2,
+    TASK_VTA_DIDS_CREATE_1_4,
+    TASK_VTA_DIDS_KEYS_LIST_1_2,
+    TASK_VTA_DIDS_UPDATE_1_3,
+    TASK_VTA_DIDS_KEYS_ADD_1_4,
+    TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+    TASK_VTA_DIDS_UPGRADE_1_3,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,
@@ -5364,6 +5515,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_DOCUMENT_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_4,
     TASK_KEYS_SIGN_DOCUMENT_0_5,
+    TASK_KEYS_LIST_0_5,
+    TASK_KEYS_CREATE_0_4,
+    TASK_KEYS_SHOW_0_4,
+    TASK_KEYS_IMPORT_0_5,
+    TASK_KEYS_SET_EXPORTABILITY_0_4,
+    TASK_KEYS_EXPORT_SECRET_0_4,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,
@@ -5478,6 +5635,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_DID_TEMPLATES_CREATE_3_3,
     TASK_DID_TEMPLATES_GET_3_3,
     TASK_DID_TEMPLATES_UPDATE_3_3,
+    TASK_DID_TEMPLATES_LIST_3_4,
+    TASK_DID_TEMPLATES_CREATE_3_4,
+    TASK_DID_TEMPLATES_GET_3_4,
+    TASK_DID_TEMPLATES_UPDATE_3_4,
     TASK_DID_TEMPLATES_DELETE_2_0,
     TASK_DID_TEMPLATES_RENDER_2_0,
     // 3.0: the four that carry a template shape, widened for the `keys`

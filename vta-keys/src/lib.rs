@@ -535,6 +535,40 @@ pub async fn derive_additional_signing_key(
     .into())
 }
 
+/// An ML-KEM-1024 key-agreement key for `slot`, at a path allocated under
+/// `base` — published beside the DID's X25519 one, never instead of it.
+pub async fn derive_ml_kem_1024_slot_key(
+    seed: &[u8],
+    base: &str,
+    slot: &str,
+    label: &str,
+    keys_ks: &KeyspaceHandle,
+) -> Result<DerivedSlotKey, Box<dyn std::error::Error>> {
+    use crate::derivation::Bip32Extension;
+
+    let path = paths::allocate_path(keys_ks, base)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let root = ExtendedSigningKey::from_seed(seed)
+        .map_err(|e| format!("Failed to create BIP-32 root key: {e}"))?;
+    let secret = root
+        .derive_ml_kem_1024(&path)
+        .map_err(|e| format!("slot '{slot}': ML-KEM-1024 derivation failed: {e}"))?;
+    Ok(DerivedSlotKey {
+        slot: slot.to_string(),
+        public_multibase: secret
+            .get_public_keymultibase()
+            .map_err(|e| format!("{e}"))?,
+        private_multibase: secret
+            .get_private_keymultibase()
+            .map_err(|e| format!("{e}"))?,
+        secret,
+        path,
+        label: label.to_string(),
+        key_type: KeyType::MlKem1024,
+    })
+}
+
 /// Store entity key records under the default verification-method ids.
 ///
 /// Signing key → `{did}#key-0`, key-agreement key → `{did}#key-1` — which is

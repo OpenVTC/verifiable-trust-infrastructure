@@ -3,7 +3,7 @@
 
 use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
-use vta_sdk::specs::vta::dids::create::v1_3::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::{RevokedKey, RoleKey, check_key_role_identity, fragment_for, render};
@@ -16,6 +16,7 @@ fn key(role: IdentityKeyRole, key_type: KeyType, fill: u8) -> RoleKey {
         KeyType::Mldsa44 => 1312,
         KeyType::Mldsa65 => 1952,
         KeyType::Mldsa87 => 2592,
+        KeyType::Mlkem1024 => 1568,
         _ => 32,
     };
     let mut public_key = vec![fill; len];
@@ -94,6 +95,41 @@ fn vti_key_103_a_post_quantum_attestation_key_joins_beside_the_classical_one() {
         assert_eq!(doc["service"], before["service"]);
         assert_eq!(doc["keyAssurance"], before["keyAssurance"]);
     }
+}
+
+/// `vta/dids/_shared/0.4` CONVENTIONS §2.2: an ML-KEM-1024 messaging key
+/// joins `keyAgreement` beside the X25519 one, as a `Multikey` under its codec.
+#[test]
+fn an_ml_kem_1024_messaging_key_joins_beside_the_x25519_one() {
+    let kem = key(IdentityKeyRole::Messaging, KeyType::Mlkem1024, 9);
+    let doc = add_key(
+        &rendered(),
+        IdentityKeyRole::Messaging,
+        KeyType::Mlkem1024,
+        &kem.public_key,
+    )
+    .unwrap();
+    let identity = check_key_role_identity(&doc).unwrap();
+    let id = format!(
+        "{DID}#{}",
+        fragment_for(KeyType::Mlkem1024, &kem.public_key).unwrap()
+    );
+    assert_eq!(identity.methods("messaging").len(), 2);
+    assert_eq!(identity.methods("messaging")[1], id);
+    assert_eq!(doc["keyAgreement"].as_array().unwrap().len(), 2);
+    let vm = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == json!(id))
+        .unwrap();
+    assert_eq!(vm["type"], "Multikey");
+    assert_eq!(
+        key_type_of_multikey(vm["publicKeyMultibase"].as_str().unwrap()),
+        Some(KeyType::Mlkem1024)
+    );
+    let (keys, _) = held_keys(&doc).unwrap();
+    assert!(keys.contains(&kem));
 }
 
 #[test]

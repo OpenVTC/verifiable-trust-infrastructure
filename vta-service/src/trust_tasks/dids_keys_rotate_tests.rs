@@ -771,6 +771,41 @@ async fn schedules_and_members_out_of_place_are_refused() {
     }
 }
 
+/// Rotate 1.3 (CONVENTIONS §14 item 6): no retire version can name an
+/// `mlkem1024` key yet, so `autoRetire: false` — keep the predecessor until a
+/// retire request names it — is `notApplicableToRole` on a rotation that
+/// would mint or replace one. Left to the VTA's own retirement it previews.
+#[tokio::test]
+async fn auto_retire_false_is_refused_on_an_ml_kem_1024_rotation() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let rotate_1_3 = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
+    let b = h
+        .call(
+            &sa,
+            rotate_1_3,
+            json!({
+                "did": did, "role": "messaging", "keyType": "mlkem1024",
+                "autoRetire": false, "dryRun": true,
+            }),
+        )
+        .await;
+    assert_eq!(code(&b), "vta/dids:notApplicableToRole", "{b}");
+    for payload in [
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024", "dryRun": true }),
+        json!({
+            "did": did, "role": "messaging", "keyType": "mlkem1024",
+            "autoRetire": true, "dryRun": true,
+        }),
+        // An X25519-only rotation may still keep its predecessor.
+        json!({ "did": did, "role": "messaging", "autoRetire": false, "dryRun": true }),
+    ] {
+        let b = h.call(&sa, rotate_1_3, payload).await;
+        assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    }
+}
+
 fn recovery_commitment() -> Value {
     let (_, mb) = did_key(&SigningKey::from_bytes(&[0x51; 32]));
     json!({ "keyType": "ed25519", "publicKeyMultibase": mb, "proofOfPossession": "zSig" })
@@ -932,7 +967,7 @@ async fn level_3_rotations_and_the_recovery_and_quorum_paths_are_refused() {
 async fn compromise_change(h: &H, did: &str) -> append::Appended {
     use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(
@@ -1744,7 +1779,7 @@ async fn claimed_removal_as(
 ) -> crate::operations::dids::plans::ClaimedPlan {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(
