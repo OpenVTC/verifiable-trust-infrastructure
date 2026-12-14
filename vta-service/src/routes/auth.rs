@@ -587,7 +587,7 @@ mod tests {
                 BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer,
                 KeyPair, KeyUsagePurpose,
             };
-            let root_key = KeyPair::generate().unwrap();
+            let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let mut root = CertificateParams::default();
             root.distinguished_name = DistinguishedName::new();
             root.distinguished_name
@@ -599,7 +599,7 @@ mod tests {
             ];
             let root_der = root.self_signed(&root_key).unwrap().der().to_vec();
             let issuer = Issuer::new(root, root_key);
-            let leaf_key = KeyPair::generate().unwrap();
+            let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let mut leaf = CertificateParams::default();
             leaf.distinguished_name = DistinguishedName::new();
             leaf.distinguished_name.push(DnType::CountryName, "SE");
