@@ -1404,7 +1404,7 @@ pub(super) async fn handle_profile_compose(
         until: req
             .until
             .as_ref()
-            .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339()),
+            .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339()),
     };
 
     let s = store(state);
@@ -1796,7 +1796,7 @@ pub(super) async fn handle_profile_timeline(
     let since = req
         .since
         .as_ref()
-        .map(|t| vta_sdk::tt_time::to_chrono(t).to_rfc3339());
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()).to_rfc3339());
     let limit = usize::try_from(req.limit.get()).unwrap_or(100).min(500);
     let page = match store(state)
         .face_timeline(
@@ -2070,7 +2070,7 @@ pub(super) async fn handle_binding_set(
     let until = req
         .until
         .as_ref()
-        .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339());
+        .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339());
     let s = store(state);
     // Named, or the persona the holder already uses here (§9.7). Never minted:
     // a DID has a lifecycle of its own, and a write that could half-create one
@@ -2432,7 +2432,7 @@ pub(super) async fn handle_disclosure_history(
     let since = req
         .since
         .as_ref()
-        .map(|s| vta_sdk::tt_time::to_chrono(s).to_rfc3339());
+        .map(|s| chrono::DateTime::<chrono::Utc>::from(s.system_time()).to_rfc3339());
 
     let records = match store(state)
         .disclosure_history(&vta_persona::HistoryQuery {
@@ -3130,7 +3130,7 @@ pub(super) async fn handle_local_binding_set(
     let until = req
         .until
         .as_ref()
-        .map(|u| vta_sdk::tt_time::to_chrono(u).to_rfc3339());
+        .map(|u| chrono::DateTime::<chrono::Utc>::from(u.system_time()).to_rfc3339());
     let s = store(state);
     if let Some(refused) = refuse_binding(
         &doc,

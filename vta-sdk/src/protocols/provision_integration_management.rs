@@ -535,7 +535,7 @@ mod tests {
         let mut signer = Secret::generate_ed25519(Some(&vm_id), Some(&seed));
         signer.id = vm_id;
 
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         let mut doc = serde_json::json!({
             "@context": [
                 crate::provision_integration::VC_V2_CONTEXT_URL,
@@ -545,7 +545,7 @@ mod tests {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "holder": did,
             "nonce": B64URL.encode([0xF1u8; 16]),
-            "validUntil": (now + chrono::Duration::hours(1)).to_rfc3339(),
+            "validUntil": crate::tt_time::rfc3339_offset(now + std::time::Duration::from_secs(3_600)).unwrap(),
             "ask": {
                 "type": "TemplateBootstrap",
                 "template": { "name": "didcomm-mediator", "vars": {} }
@@ -556,7 +556,7 @@ mod tests {
             &signer,
             SignOptions::new()
                 .with_proof_purpose("authentication")
-                .with_created(now.into()),
+                .with_created(now),
         )
         .await
         .expect("sign foreign VP");

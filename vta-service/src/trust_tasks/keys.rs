@@ -1563,8 +1563,8 @@ mod key_export_tests {
                         exportable,
                         origin,
                         purpose: None,
-                        created_at: now,
-                        updated_at: now,
+                        created_at: std::time::SystemTime::from(now),
+                        updated_at: std::time::SystemTime::from(now),
                     },
                 )
                 .await

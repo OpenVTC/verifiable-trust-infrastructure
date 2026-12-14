@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use affinidi_crypto::did_key as did_key_helpers;
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 use crate::sealed_transfer::SealedTransferError;
@@ -224,7 +224,17 @@ impl BootstrapRequest {
         label: Option<String>,
         ask: BootstrapAsk,
     ) -> Result<Self, ProvisionIntegrationError> {
-        Self::sign_inner(ed25519_seed, client_did, nonce, validity, label, ask, None).await
+        Self::sign_inner(
+            ed25519_seed,
+            client_did,
+            nonce,
+            validity,
+            label,
+            ask,
+            None,
+            affinidi_time::now(),
+        )
+        .await
     }
 
     /// [`sign`](Self::sign) with `kemKey`: the X-Wing key derived from
@@ -248,6 +258,7 @@ impl BootstrapRequest {
             label,
             ask,
             Some(kem_key.to_wire()),
+            affinidi_time::now(),
         )
         .await
     }
@@ -260,12 +271,16 @@ impl BootstrapRequest {
         label: Option<String>,
         ask: BootstrapAsk,
         kem_key: Option<String>,
+        now: std::time::SystemTime,
     ) -> Result<Self, ProvisionIntegrationError> {
         use base64::Engine;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 
-        let now = Utc::now();
-        let valid_until = now + validity;
+        // A window RFC 3339 cannot write is refused, not truncated.
+        let valid_until = now
+            .checked_add(validity)
+            .and_then(rfc3339)
+            .ok_or_else(|| ProvisionIntegrationError::Parse("validity out of range".into()))?;
 
         // Build a Secret whose `id` encodes the did:key-with-fragment
         // verification method shape the Data Integrity resolver
@@ -286,7 +301,7 @@ impl BootstrapRequest {
             holder: client_did.to_string(),
             nonce: B64URL.encode(nonce),
             kem_key,
-            valid_until: rfc3339(valid_until),
+            valid_until,
             label,
             ask,
             proof: Value::Null, // placeholder — replaced after sign
@@ -294,7 +309,7 @@ impl BootstrapRequest {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now.into());
+            .with_created(now);
 
         // Sign the document-with-null-proof. Verifiers must reconstruct
         // the same shape to re-derive the canonical bytes.
@@ -447,15 +462,14 @@ impl BootstrapRequest {
             .map_err(|e| ProvisionIntegrationError::BadProof(format!("verify VP: {e}")))?;
 
         // Freshness (±5min skew).
-        let now = Utc::now();
-        let skew = Duration::minutes(5);
-        let vu = req
-            .valid_until
-            .parse::<DateTime<Utc>>()
+        let now = affinidi_time::now();
+        let skew = std::time::Duration::from_secs(60 * 5);
+        let vu = affinidi_time::parse_rfc3339(&req.valid_until)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("validUntil: {e}")))?;
-        if vu + skew < now {
+        if vu.checked_add(skew).is_none_or(|end| end < now) {
             return Err(ProvisionIntegrationError::Expired(format!(
-                "validUntil {vu} has passed"
+                "validUntil {} has passed",
+                req.valid_until
             )));
         }
 
@@ -582,7 +596,7 @@ impl VerifiedBootstrapRequest {
 ///     .var("URL", "https://mediator.example.com")
 ///     .context_hint("mediator-prod")
 ///     .admin_template("vta-admin")
-///     .validity(Duration::days(7))
+///     .validity(std::time::Duration::from_secs(86_400 * 7))
 ///     .label("mediator-prod-bootstrap")
 ///     .sign_ephemeral()
 ///     .await?;
@@ -625,7 +639,7 @@ impl ProvisionRequestBuilder {
             context_hint: None,
             admin_template_name: None,
             admin_template_vars: BTreeMap::new(),
-            validity: Duration::hours(1),
+            validity: std::time::Duration::from_secs(3_600),
             label: None,
             note: None,
             post_quantum: true,
@@ -651,7 +665,7 @@ impl ProvisionRequestBuilder {
             context_hint: None,
             admin_template_name: Some(admin_template_name.into()),
             admin_template_vars: BTreeMap::new(),
-            validity: Duration::hours(1),
+            validity: std::time::Duration::from_secs(3_600),
             label: None,
             note: None,
             post_quantum: true,
@@ -905,8 +919,9 @@ fn did_key_to_vm(did: &str) -> Option<String> {
     Some(format!("{did}#{rest}"))
 }
 
-fn rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// Whole seconds, `Z`: the form a bootstrap request has always carried.
+fn rfc3339(instant: std::time::SystemTime) -> Option<String> {
+    crate::tt_time::rfc3339_secs(instant).ok()
 }
 
 #[cfg(test)]
@@ -964,7 +979,7 @@ mod tests {
             &seed,
             &client_did,
             [7u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             Some("smoke test".into()),
             sample_ask(),
         )
@@ -989,7 +1004,7 @@ mod tests {
             &seed,
             &client_did,
             [9u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1068,7 +1083,7 @@ mod tests {
             &seed,
             &client_did,
             [1u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1096,7 +1111,7 @@ mod tests {
             &seed,
             &client_did,
             [5u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1124,14 +1139,16 @@ mod tests {
     #[tokio::test]
     async fn expired_request_rejected() {
         let (seed, client_did) = sample_client_did(5);
-        // Sign with negative validity — validUntil is already in the past.
-        let vp = BootstrapRequest::sign(
+        // Signed three hours ago for one: validUntil is two hours past.
+        let vp = BootstrapRequest::sign_inner(
             &seed,
             &client_did,
             [8u8; 16],
-            Duration::hours(-2),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
+            None,
+            affinidi_time::now() - std::time::Duration::from_secs(3 * 3_600),
         )
         .await
         .unwrap();
@@ -1150,7 +1167,7 @@ mod tests {
             &seed,
             &client_did,
             [12u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             Some("rollover".into()),
             sample_ask_with_admin_rollover(),
         )
@@ -1187,7 +1204,7 @@ mod tests {
             &seed,
             &client_did,
             [14u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1221,7 +1238,7 @@ mod tests {
             &seed,
             &client_did,
             [16u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask_with_admin_rollover(),
         )
@@ -1253,7 +1270,7 @@ mod tests {
             &seed,
             &did,
             [9u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1292,7 +1309,7 @@ mod tests {
             &seed,
             &did,
             [9u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1315,7 +1332,7 @@ mod tests {
             &seed_a,
             &did_a,
             [4u8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
         )
@@ -1381,7 +1398,7 @@ mod tests {
         let signed = ProvisionRequestBuilder::new("didcomm-mediator")
             .var("URL", "https://mediator.example.com")
             .context_hint("mediator-prod")
-            .validity(Duration::hours(2))
+            .validity(std::time::Duration::from_secs(3_600 * 2))
             .label("builder-smoke-test")
             .sign_ephemeral()
             .await
@@ -1511,7 +1528,7 @@ mod tests {
             &seed,
             &client_did,
             [0xBB; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             Some("item-19-fixture".into()),
             sample_ask(),
         )
@@ -1544,14 +1561,14 @@ mod tests {
         let mut signer = Secret::generate_ed25519(Some(&vm_id), Some(&seed));
         signer.id = vm_id;
 
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut doc = serde_json::json!({
             "@context": [VC_V2_CONTEXT_URL, BOOTSTRAP_CONTEXT_URL],
             "type": ["VerifiablePresentation", "BootstrapRequest"],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "holder": client_did,
             "nonce": B64URL.encode([0xD2u8; 16]),
-            "validUntil": rfc3339(now + Duration::hours(1)),
+            "validUntil": rfc3339(now + std::time::Duration::from_secs(3_600)).unwrap(),
             "label": "v0.2-camelcase-fixture",
             // 0.2 wire form: camelCase tag, inside the signed VP.
             "ask": {
@@ -1565,7 +1582,7 @@ mod tests {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now.into());
+            .with_created(now);
         let proof = DataIntegrityProof::sign(&doc, &signer, sign_options)
             .await
             .expect("sign camelCase VP");
@@ -1621,14 +1638,14 @@ mod tests {
         let mut signer = Secret::generate_ed25519(Some(&vm_id), Some(&seed));
         signer.id = vm_id;
 
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut doc = serde_json::json!({
             "@context": [VC_V2_CONTEXT_URL, BOOTSTRAP_CONTEXT_URL],
             "type": ["VerifiablePresentation", "BootstrapRequest"],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "holder": client_did,
             "nonce": B64URL.encode([0xD1u8; 16]),
-            "validUntil": rfc3339(now + Duration::hours(1)),
+            "validUntil": rfc3339(now + std::time::Duration::from_secs(3_600)).unwrap(),
             "label": "v0.1-pascalcase-fixture",
             // 0.1 wire form: PascalCase tag, inside the signed VP.
             "ask": {
@@ -1642,7 +1659,7 @@ mod tests {
 
         let sign_options = SignOptions::new()
             .with_proof_purpose("authentication")
-            .with_created(now.into());
+            .with_created(now);
         let proof = DataIntegrityProof::sign(&doc, &signer, sign_options)
             .await
             .expect("sign PascalCase VP");
@@ -1946,7 +1963,7 @@ mod tests {
             &seed,
             &client_did,
             [0xE1; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             Some("admin-rotation".into()),
             sample_admin_rotation_ask(),
         )
@@ -1979,7 +1996,7 @@ mod tests {
             &seed,
             &client_did,
             [0xE3; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             None,
             sample_admin_rotation_ask(),
         )

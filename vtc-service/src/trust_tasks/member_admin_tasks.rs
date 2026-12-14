@@ -1191,7 +1191,11 @@ mod members_admin_tests {
             .vtc
             .state
             .accepted_ids()
-            .claim(&doc, retain_until(&doc, now), now)
+            .claim(
+                &doc,
+                retain_until(&doc, now).map(std::time::SystemTime::from),
+                now.into(),
+            )
             .await
             .expect("the record is readable");
         assert!(

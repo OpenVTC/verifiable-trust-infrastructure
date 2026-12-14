@@ -64,7 +64,6 @@ impl TelemetrySink for RingBufferTelemetry {
 mod tests {
     use super::*;
     use crate::telemetry::TelemetryKind;
-    use chrono::{Duration, Utc};
 
     fn ev(kind: TelemetryKind) -> TelemetryEvent {
         TelemetryEvent::new(kind)
@@ -104,17 +103,17 @@ mod tests {
     #[tokio::test]
     async fn time_range_filter() {
         let sink = RingBufferTelemetry::with_capacity(16);
-        let t0 = Utc::now();
+        let t0 = affinidi_time::now();
         for offset_secs in [0, 60, 120] {
             let mut e = ev(TelemetryKind::DidcommInbound);
-            e.at = t0 + Duration::seconds(offset_secs);
+            e.at = t0 + std::time::Duration::from_secs(offset_secs);
             sink.record(e).await.unwrap();
         }
         let out = sink
             .query(
                 &TelemetryFilter::new()
-                    .since(t0 + Duration::seconds(30))
-                    .until(t0 + Duration::seconds(90)),
+                    .since(t0 + std::time::Duration::from_secs(30))
+                    .until(t0 + std::time::Duration::from_secs(90)),
             )
             .await
             .unwrap();

@@ -980,7 +980,10 @@ pub fn rooms_change_payload(
             ext.insert(ROOMS_EXT_MEMBER.to_string(), serde_json::Value::Null);
         }
         (Some(RoomScope::Only(rooms)), until) => {
-            let scope = rooms.iter().map(|r| (r.clone(), until)).collect();
+            let scope = rooms
+                .iter()
+                .map(|r| (r.clone(), until.map(std::time::SystemTime::from)))
+                .collect();
             if let Some(serde_json::Value::Object(m)) = rooms_into_ext(None, Some(&scope)) {
                 ext.extend(m);
             }
@@ -1067,7 +1070,8 @@ pub fn format_rooms(entry: &AclEntryResponse) -> Option<String> {
                     None => room.clone(),
                     Some(t) => format!(
                         "{room} (until {})",
-                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        chrono::DateTime::<chrono::Utc>::from(*t)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                     ),
                 })
                 .collect::<Vec<_>>()

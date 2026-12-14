@@ -31,7 +31,6 @@
 use std::future::Future;
 
 use affinidi_status_list::{BitstringStatusList, StatusPurpose};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::card::CLOCK_SKEW;
@@ -89,7 +88,14 @@ pub async fn check_credential_status(
     fetch: impl AsyncFn(&str) -> Result<Value, String>,
     resolver: &TrustTaskVmResolver,
 ) -> StatusCheck {
-    check_at(credential_status, issuer, fetch, resolver, Utc::now()).await
+    check_at(
+        credential_status,
+        issuer,
+        fetch,
+        resolver,
+        affinidi_time::now(),
+    )
+    .await
 }
 
 async fn check_at(
@@ -97,7 +103,7 @@ async fn check_at(
     issuer: &str,
     fetch: impl AsyncFn(&str) -> Result<Value, String>,
     resolver: &TrustTaskVmResolver,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> StatusCheck {
     let entries: Vec<&Value> = match credential_status {
         Value::Array(items) => items.iter().collect(),
@@ -239,7 +245,7 @@ async fn read_bit(
     entry: &Entry,
     issuer: &str,
     resolver: &TrustTaskVmResolver,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<bool, String> {
     let obj = list
         .as_object()
@@ -299,20 +305,29 @@ async fn read_bit(
         .map_err(|e| format!("statusListIndex is outside the status list: {e}"))
 }
 
-fn check_window(obj: &serde_json::Map<String, Value>, now: DateTime<Utc>) -> Result<(), String> {
-    let read = |member: &str| -> Result<Option<DateTime<Utc>>, String> {
+fn check_window(
+    obj: &serde_json::Map<String, Value>,
+    now: std::time::SystemTime,
+) -> Result<(), String> {
+    let read = |member: &str| -> Result<Option<std::time::SystemTime>, String> {
         match obj.get(member) {
             None => Ok(None),
-            Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
-                .map(|t| Some(t.with_timezone(&Utc)))
+            Some(Value::String(s)) => affinidi_time::parse_rfc3339(s)
+                .map(Some)
                 .map_err(|_| format!("the status list's {member} is not a timestamp")),
             Some(_) => Err(format!("the status list's {member} is not a timestamp")),
         }
     };
-    if read("validFrom")?.is_some_and(|from| from > now + CLOCK_SKEW) {
+    // An instant past what the platform holds is outside the window.
+    if read("validFrom")?.is_some_and(|from| {
+        now.checked_add(CLOCK_SKEW)
+            .is_none_or(|latest| from > latest)
+    }) {
         return Err("the status list is not yet valid".into());
     }
-    if read("validUntil")?.is_some_and(|until| until + CLOCK_SKEW < now) {
+    if read("validUntil")?
+        .is_some_and(|until| until.checked_add(CLOCK_SKEW).is_none_or(|end| end < now))
+    {
         return Err("the status list has expired".into());
     }
     Ok(())
@@ -330,7 +345,6 @@ mod tests {
     use crate::vetting::test_support::{did, secret};
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
     use affinidi_secrets_resolver::secrets::Secret;
-    use chrono::Duration;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -361,7 +375,7 @@ mod tests {
             "id": URL,
             "type": ["VerifiableCredential", BITSTRING_STATUS_LIST_CREDENTIAL_TYPE],
             "issuer": issuer,
-            "validFrom": (Utc::now() - Duration::days(1)).to_rfc3339(),
+            "validFrom": crate::tt_time::rfc3339_offset(affinidi_time::now() - std::time::Duration::from_secs(86_400)).unwrap(),
             "credentialSubject": {
                 "id": format!("{URL}#list"),
                 "type": "BitstringStatusList",
@@ -564,7 +578,12 @@ mod tests {
             "revocation",
             &encoded(&[], StatusPurpose::Revocation),
         );
-        doc["validUntil"] = json!((Utc::now() - Duration::days(1)).to_rfc3339());
+        doc["validUntil"] = json!(
+            crate::tt_time::rfc3339_offset(
+                affinidi_time::now() - std::time::Duration::from_secs(86_400)
+            )
+            .unwrap()
+        );
         let expired = sign(doc, &community, "assertionMethod").await;
         assert!(is_unknown(
             &check(&entry("1", "revocation"), &did(&community), expired).await
@@ -574,7 +593,12 @@ mod tests {
             "revocation",
             &encoded(&[], StatusPurpose::Revocation),
         );
-        doc["validFrom"] = json!((Utc::now() + Duration::days(1)).to_rfc3339());
+        doc["validFrom"] = json!(
+            crate::tt_time::rfc3339_offset(
+                affinidi_time::now() + std::time::Duration::from_secs(86_400)
+            )
+            .unwrap()
+        );
         let future = sign(doc, &community, "assertionMethod").await;
         assert!(is_unknown(
             &check(&entry("1", "revocation"), &did(&community), future).await

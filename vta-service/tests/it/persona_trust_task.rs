@@ -1384,7 +1384,10 @@ fn audit_row(raw: &[u8]) -> Option<vta_sdk::protocols::audit_management::list::A
         };
         return Some(vta_sdk::protocols::audit_management::list::AuditLogEntry {
             id: env.event_id.to_string(),
-            timestamp: u64::try_from(env.timestamp.timestamp()).unwrap_or(0),
+            timestamp: u64::try_from(
+                chrono::DateTime::<chrono::Utc>::from(env.timestamp).timestamp(),
+            )
+            .unwrap_or(0),
             action: op.action.clone(),
             actor: env.actor_did_plain.clone().unwrap_or_default(),
             resource: op.resource.clone().or_else(|| env.target_did_plain.clone()),

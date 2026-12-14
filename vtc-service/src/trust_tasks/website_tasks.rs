@@ -262,7 +262,9 @@ async fn collect_records(state: &AppState) -> Result<(), AppError> {
             continue;
         };
         let live = match bundle_store::get_bundle(&state.backup_bundles_ks, &r.upload_id).await? {
-            Some(b) => !b.state.is_terminal() && b.expires_at > now,
+            Some(b) => {
+                !b.state.is_terminal() && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > now
+            }
             None => false,
         };
         if !live {
@@ -467,7 +469,7 @@ async fn handle_begin(state: &AppState, actor: &str, doc: TrustTask<Value>) -> T
     }
     success_response(
         &doc,
-        json!({ "uploadId": slot.bundle_id, "expiresAt": slot.expires_at }),
+        json!({ "uploadId": slot.bundle_id, "expiresAt": affinidi_time::format_rfc3339(slot.expires_at).ok() }),
     )
 }
 
@@ -520,7 +522,7 @@ async fn handle_chunk(state: &AppState, actor: &str, doc: TrustTask<Value>) -> T
                 "index": index,
                 "stored": o.stored,
                 "remainingCount": o.remaining_count,
-                "expiresAt": o.expires_at,
+                "expiresAt": affinidi_time::format_rfc3339(o.expires_at).ok(),
             }),
         ),
         Err(ChunkedError::ChunkOutOfRange { index, chunk_count }) => declared(
@@ -599,7 +601,7 @@ async fn handle_commit(state: &AppState, actor: &str, doc: TrustTask<Value>) -> 
                 return app_error_to_reject(&doc, &e);
             }
             let mut body = base;
-            body["stagedUntil"] = json!(slot.expires_at);
+            body["stagedUntil"] = json!(affinidi_time::format_rfc3339(slot.expires_at).ok());
             success_response(&doc, body)
         }
         Target::File { path, if_match } => {
@@ -709,7 +711,12 @@ async fn handle_deploy(state: &AppState, actor: &str, doc: TrustTask<Value>) -> 
         Err(e) => return app_error_to_reject(&doc, &e),
     };
     let slot = match bundle_store::get_bundle(&state.backup_bundles_ks, &record.upload_id).await {
-        Ok(Some(b)) if !b.state.is_terminal() && b.expires_at > Utc::now() => b,
+        Ok(Some(b))
+            if !b.state.is_terminal()
+                && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > Utc::now() =>
+        {
+            b
+        }
         Ok(_) => return not_found(&doc),
         Err(e) => return app_error_to_reject(&doc, &e),
     };

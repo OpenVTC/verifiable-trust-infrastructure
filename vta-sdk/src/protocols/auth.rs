@@ -142,8 +142,8 @@ impl AuthenticateResponse {
     /// logs). Returns `None` if `session.issued_at` fails to parse as
     /// RFC 3339.
     pub fn access_expires_at_epoch(&self) -> Option<u64> {
-        let issued = chrono::DateTime::parse_from_rfc3339(&self.session.issued_at).ok()?;
-        let issued_epoch = u64::try_from(issued.timestamp()).ok()?;
+        let issued = affinidi_time::parse_rfc3339(&self.session.issued_at).ok()?;
+        let issued_epoch = u64::try_from(affinidi_time::unix_seconds(issued)).ok()?;
         Some(issued_epoch.saturating_add(self.tokens.expires_in))
     }
 
@@ -152,8 +152,8 @@ impl AuthenticateResponse {
     /// timestamp fails to parse.
     pub fn refresh_expires_at_epoch(&self) -> Option<u64> {
         let refresh_secs = self.tokens.refresh_expires_in?;
-        let issued = chrono::DateTime::parse_from_rfc3339(&self.session.issued_at).ok()?;
-        let issued_epoch = u64::try_from(issued.timestamp()).ok()?;
+        let issued = affinidi_time::parse_rfc3339(&self.session.issued_at).ok()?;
+        let issued_epoch = u64::try_from(affinidi_time::unix_seconds(issued)).ok()?;
         Some(issued_epoch.saturating_add(refresh_secs))
     }
 }
@@ -164,8 +164,8 @@ impl AuthenticateResponse {
 /// canonical strings.
 pub fn epoch_to_rfc3339(epoch_secs: u64) -> String {
     let secs = i64::try_from(epoch_secs).unwrap_or(0);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    affinidi_time::from_unix_seconds(secs)
+        .and_then(|t| crate::tt_time::rfc3339_secs(t).ok())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 
@@ -232,8 +232,8 @@ mod tests {
         // Convenience helpers compute absolute epoch expiries from
         // session.issuedAt + tokens.expiresIn. Computed-vs-asserted so
         // the test is robust to chrono encoding choices.
-        let issued = chrono::DateTime::parse_from_rfc3339("2026-05-23T10:00:31Z").unwrap();
-        let issued_epoch = issued.timestamp() as u64;
+        let issued = affinidi_time::parse_rfc3339("2026-05-23T10:00:31Z").unwrap();
+        let issued_epoch = affinidi_time::unix_seconds(issued) as u64;
         assert_eq!(resp.access_expires_at_epoch(), Some(issued_epoch + 900));
         assert_eq!(resp.refresh_expires_at_epoch(), Some(issued_epoch + 86400));
     }
@@ -246,8 +246,9 @@ mod tests {
         // string form.
         let epoch = 1779184831u64;
         let s = epoch_to_rfc3339(epoch);
-        let back = chrono::DateTime::parse_from_rfc3339(&s).unwrap();
-        assert_eq!(back.timestamp() as u64, epoch);
+        assert_eq!(s, "2026-05-19T10:00:31Z");
+        let back = affinidi_time::parse_rfc3339(&s).unwrap();
+        assert_eq!(affinidi_time::unix_seconds(back) as u64, epoch);
     }
 
     #[test]

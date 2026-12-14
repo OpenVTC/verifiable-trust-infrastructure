@@ -1001,13 +1001,13 @@ fn is_room_read(type_uri: &str) -> bool {
 /// `Retry-After` (`vta_sdk::rate_limit`'s parse, so both forms are read), at least a
 /// second when it names none. `None` past [`MAX_READ_RETRY_AFTER`].
 fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let wait = headers
         .get(vta_sdk::rate_limit::RETRY_AFTER_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| vta_sdk::rate_limit::parse_retry_after(v, now))
         .map_or(std::time::Duration::from_secs(1), |at| {
-            (at - now).to_std().unwrap_or_default()
+            at.duration_since(now).unwrap_or_default()
         });
     (wait <= MAX_READ_RETRY_AFTER).then_some(wait)
 }

@@ -1101,7 +1101,7 @@ fn auto_grant_status() -> Value {
         sweep_minutes: 60,
         validity_seconds: 31_536_000,
         last_sweep: Some(vta_sdk::protocols::vetting::AutoGrantSweep {
-            ran_at: TS.parse().expect("fixture timestamp"),
+            ran_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
             granted: 2,
             revoked: 0,
             errors: 0,
@@ -2638,9 +2638,9 @@ fn table() -> Vec<Conformance> {
                 code: Some(jr::ADMIN_REJECT_CODE.into()),
                 reason: Some("insufficient evidence".into()),
                 decided_at: Some(
-                    chrono::DateTime::parse_from_rfc3339(TS)
+                    std::time::SystemTime::from(chrono::DateTime::parse_from_rfc3339(TS)
                         .expect("fixture ts")
-                        .with_timezone(&chrono::Utc),
+                        .with_timezone(&chrono::Utc)),
                 ),
                 credentials_delivered: None,
                 credential_resend: None,
@@ -4700,8 +4700,8 @@ fn table() -> Vec<Conformance> {
                     endorsement_id: "11111111-1111-4111-8111-111111111111".into(),
                     member_did: DID.into(),
                     credential_id: VEC_ID.into(),
-                    valid_from: TS.parse().expect("fixture timestamp"),
-                    valid_until: Some(TS.parse().expect("fixture timestamp")),
+                    valid_from: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
+                    valid_until: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
                     revoked: false,
                     revoked_at: None,
                     live: true,
@@ -5218,7 +5218,7 @@ fn pcs_witnesses() -> Vec<Conformance> {
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
     let date = |d: &str| {
-        vta_sdk::tt_time::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
+        crate::tt_dates::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
             .expect("fixture date")
     };
     let window = || {
@@ -5552,11 +5552,12 @@ fn status_credential_delivery_speaks_its_published_schema() {
             decided_at: None,
             credentials_delivered: Some(resend == jr::CredentialResend::NotNeeded),
             credential_resend: Some(resend),
-            retry_after: (resend == jr::CredentialResend::RateLimited).then(|| {
+            retry_after: ((resend == jr::CredentialResend::RateLimited).then(|| {
                 DateTime::parse_from_rfc3339(TS)
                     .expect("fixture ts")
                     .with_timezone(&chrono::Utc)
-            }),
+            }))
+            .map(std::time::SystemTime::from),
         });
         parses::<R>(v.clone()).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));
         validates::<R>(&v).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));

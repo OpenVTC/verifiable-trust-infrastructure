@@ -28,8 +28,8 @@ use std::num::NonZeroU64;
 use affinidi_data_integrity::{SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 use super::{VettingError, did_of, digest, verify_attached_proof};
 use crate::protocols::vetting::session::v0_1::{
@@ -39,10 +39,10 @@ use crate::protocols::vetting::{CheckShape, VETTING_CARD_TYPES, against_definiti
 use crate::trust_task_proof::TrustTaskVmResolver;
 
 /// Longest a card may be presentable for.
-pub const MAX_CARD_VALIDITY: Duration = Duration::minutes(15);
+pub const MAX_CARD_VALIDITY: Duration = std::time::Duration::from_secs(60 * 15);
 
 /// Clock skew tolerated between applicant and vetter.
-pub const CLOCK_SKEW: Duration = Duration::seconds(60);
+pub const CLOCK_SKEW: Duration = std::time::Duration::from_secs(60);
 
 /// The card's proof purpose: the publisher asserts what the card says.
 pub const CARD_PROOF_PURPOSE: &str = "assertionMethod";
@@ -109,7 +109,7 @@ pub struct CardDraft {
     /// From the `vetting/session` payload.
     pub domain: String,
     /// Normally now.
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: std::time::SystemTime,
     /// At most [`MAX_CARD_VALIDITY`].
     pub validity: Duration,
     /// The disclosed claims.
@@ -136,7 +136,7 @@ pub async fn sign_card(draft: CardDraft, signer: &Secret) -> Result<Value, Vetti
             role: "publisher",
         });
     }
-    if draft.validity <= Duration::zero() || draft.validity > MAX_CARD_VALIDITY {
+    if draft.validity <= std::time::Duration::ZERO || draft.validity > MAX_CARD_VALIDITY {
         return Err(VettingError::Expired(WHAT));
     }
     let identity_commitment =
@@ -188,7 +188,9 @@ pub async fn sign_card(draft: CardDraft, signer: &Secret) -> Result<Value, Vetti
 /// A proof member of the published shape, for a card that is not signed yet.
 /// A card instant in the document's form; outside RFC 3339's years, the
 /// card is outside any validity window.
-fn card_instant(instant: DateTime<Utc>) -> Result<affinidi_time::Rfc3339Timestamp, VettingError> {
+fn card_instant(
+    instant: std::time::SystemTime,
+) -> Result<affinidi_time::Rfc3339Timestamp, VettingError> {
     crate::tt_time::to_timestamp(instant).map_err(|_| VettingError::Expired(WHAT))
 }
 
@@ -228,7 +230,7 @@ pub struct CardExpectations<'a> {
     /// The session's `requiredClaims`.
     pub required_claims: &'a [String],
     /// The verifier's clock.
-    pub now: DateTime<Utc>,
+    pub now: std::time::SystemTime,
 }
 
 /// A card whose shape, signature, bindings, window and commitment all check.
@@ -295,13 +297,20 @@ pub async fn verify_card(
         return Err(VettingError::Binding("domain"));
     }
     // As instants, never as the received text, which may carry any offset.
-    let issued_at = crate::tt_time::to_chrono(&card.issued_at);
-    let expires_at = crate::tt_time::to_chrono(&card.expires_at);
-    if expires_at <= issued_at
-        || expires_at - issued_at > MAX_CARD_VALIDITY
-        || issued_at > expect.now + CLOCK_SKEW
-        || expect.now > expires_at + CLOCK_SKEW
-    {
+    // An instant past what the platform holds is outside the window.
+    let issued_at = card.issued_at.system_time();
+    let expires_at = card.expires_at.system_time();
+    let in_window = expires_at
+        .duration_since(issued_at)
+        .is_ok_and(|lifetime| !lifetime.is_zero() && lifetime <= MAX_CARD_VALIDITY)
+        && expect
+            .now
+            .checked_add(CLOCK_SKEW)
+            .is_some_and(|latest| issued_at <= latest)
+        && expires_at
+            .checked_add(CLOCK_SKEW)
+            .is_some_and(|until| expect.now <= until);
+    if !in_window {
         return Err(VettingError::Expired(WHAT));
     }
 
@@ -362,7 +371,11 @@ pub(crate) mod tests {
         ]
     }
 
-    pub(crate) fn draft(applicant: &Secret, vetter: &Secret, now: DateTime<Utc>) -> CardDraft {
+    pub(crate) fn draft(
+        applicant: &Secret,
+        vetter: &Secret,
+        now: std::time::SystemTime,
+    ) -> CardDraft {
         CardDraft {
             id: "urn:uuid:d2c4e6f8-1a3b-4c5d-8e7f-9a0b1c2d3e01".into(),
             publisher: did(applicant),
@@ -371,7 +384,7 @@ pub(crate) mod tests {
             challenge: CHALLENGE.into(),
             domain: COMMUNITY.into(),
             issued_at: now,
-            validity: Duration::minutes(15),
+            validity: std::time::Duration::from_secs(60 * 15),
             claims: claims(),
             identity_types: vec!["name.legal".into()],
             salt: SALT.into(),
@@ -382,7 +395,7 @@ pub(crate) mod tests {
         applicant: &'a str,
         vetter: &'a str,
         required: &'a [String],
-        now: DateTime<Utc>,
+        now: std::time::SystemTime,
     ) -> CardExpectations<'a> {
         CardExpectations {
             audience: vetter,
@@ -398,7 +411,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_signed_card_verifies_for_its_vetter() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let signed = sign_card(draft(&applicant, &vetter, now), &applicant)
             .await
             .unwrap();
@@ -423,7 +436,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn another_vetter_cannot_use_the_card() {
         let (applicant, vetter, other) = (secret(1), secret(2), secret(3));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let signed = sign_card(draft(&applicant, &vetter, now), &applicant)
             .await
             .unwrap();
@@ -442,7 +455,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_altered_claim_breaks_the_proof() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut signed = sign_card(draft(&applicant, &vetter, now), &applicant)
             .await
             .unwrap();
@@ -462,7 +475,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_stale_card_is_refused() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let then = Utc::now() - Duration::hours(1);
+        let then = affinidi_time::now() - std::time::Duration::from_secs(3_600);
         let signed = sign_card(draft(&applicant, &vetter, then), &applicant)
             .await
             .unwrap();
@@ -470,7 +483,7 @@ pub(crate) mod tests {
         let (a, v) = (did(&applicant), did(&vetter));
         let err = verify_card(
             &signed,
-            &expectations(&a, &v, &required, Utc::now()),
+            &expectations(&a, &v, &required, affinidi_time::now()),
             &TrustTaskVmResolver::did_key_only(),
         )
         .await
@@ -481,7 +494,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn only_the_publisher_may_sign() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let err = sign_card(draft(&applicant, &vetter, Utc::now()), &vetter)
+        let err = sign_card(draft(&applicant, &vetter, affinidi_time::now()), &vetter)
             .await
             .unwrap_err();
         assert!(matches!(err, VettingError::WrongSigner { .. }));
@@ -490,8 +503,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn validity_is_capped() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let mut d = draft(&applicant, &vetter, Utc::now());
-        d.validity = Duration::hours(2);
+        let mut d = draft(&applicant, &vetter, affinidi_time::now());
+        d.validity = std::time::Duration::from_secs(3_600 * 2);
         assert!(matches!(
             sign_card(d, &applicant).await.unwrap_err(),
             VettingError::Expired(_)
@@ -501,7 +514,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_card_id_is_a_urn_uuid() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let mut d = draft(&applicant, &vetter, Utc::now());
+        let mut d = draft(&applicant, &vetter, affinidi_time::now());
         d.id = "urn:uuid:card-1".into();
         assert!(matches!(
             sign_card(d, &applicant).await.unwrap_err(),
@@ -532,7 +545,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_portrait_is_never_signed_onto_a_card() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let mut d = draft(&applicant, &vetter, Utc::now());
+        let mut d = draft(&applicant, &vetter, affinidi_time::now());
         d.claims.push(claim(
             crate::protocols::vetting::PORTRAIT_CLAIM_TYPE,
             json!("data:image/png;base64,AAAA"),
@@ -546,7 +559,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_card_must_carry_exactly_the_card_types() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut signed = sign_card(draft(&applicant, &vetter, now), &applicant)
             .await
             .unwrap();

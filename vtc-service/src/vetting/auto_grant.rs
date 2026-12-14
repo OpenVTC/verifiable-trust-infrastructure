@@ -462,7 +462,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
     }
 
     let sweep = AutoGrantSweep {
-        ran_at: Utc::now(),
+        ran_at: std::time::SystemTime::from(Utc::now()),
         granted,
         revoked,
         errors,
@@ -529,7 +529,11 @@ async fn tick(state: &AppState) -> Result<(), AppError> {
         return Ok(());
     }
     let last = load_last_sweep(&state.community_ks).await?;
-    if sweep_due(config.sweep_minutes, last.map(|s| s.ran_at), Utc::now()) {
+    if sweep_due(
+        config.sweep_minutes,
+        (last.map(|s| s.ran_at)).map(chrono::DateTime::<chrono::Utc>::from),
+        Utc::now(),
+    ) {
         run_sweep(state).await?;
     }
     Ok(())

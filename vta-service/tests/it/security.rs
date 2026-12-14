@@ -305,7 +305,7 @@ mod backup_security {
         let envelope = BackupEnvelope {
             version: 1,
             format: "vta-backup-v1".into(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
             source_did: None,
             source_version: "0.2.0".into(),
             kdf: KdfParams {
@@ -347,7 +347,7 @@ mod backup_security {
         let envelope = BackupEnvelope {
             version: 99,
             format: "vta-backup-v1".into(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
             source_did: None,
             source_version: "0.2.0".into(),
             kdf: KdfParams {

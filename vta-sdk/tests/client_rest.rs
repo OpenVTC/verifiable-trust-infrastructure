@@ -15,7 +15,6 @@
 
 #![cfg(feature = "client")]
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use vta_sdk::client::*;
 use vta_sdk::error::VtaError;
@@ -136,7 +135,7 @@ async fn signed_response_typed(type_uri: &str, payload: Value) -> Value {
     let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("a well-formed Trust-Task document");
@@ -202,10 +201,8 @@ async fn mount_status(server: &MockServer, _m: &str, _p: &str, status: u16) -> w
         .await
 }
 
-fn iso(s: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .unwrap()
-        .with_timezone(&Utc)
+fn iso(s: &str) -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 // ── Health (no auth) ────────────────────────────────────────────────
@@ -1857,7 +1854,7 @@ async fn audit_list_percent_encodes_rfc3339_bounds() {
         .await;
     let c = client(&server).await;
     let params = vta_sdk::protocols::audit_management::list::ListAuditLogsBody {
-        from: Some("2026-07-01T00:00:00Z".parse().unwrap()),
+        from: Some(iso("2026-07-01T00:00:00Z")),
         ..Default::default()
     };
     let r = c.list_audit_logs(&params).await.unwrap();

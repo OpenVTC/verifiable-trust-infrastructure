@@ -1716,7 +1716,7 @@ async fn run_update(
 
     record.log_entry_count += 1;
     record.pre_rotation_count = derived_pre_rotation.len() as u32;
-    record.updated_at = Utc::now();
+    record.updated_at = std::time::SystemTime::from(Utc::now());
     webvh_store::store_did(webvh_ks, &record)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("store_did: {e}")))?;

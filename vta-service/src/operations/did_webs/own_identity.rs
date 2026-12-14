@@ -115,8 +115,8 @@ pub async fn create_own_identity(
             id: spec.server_id.clone(),
             did: spec.server_did.clone(),
             label: Some("this VTA's did:webs host".into()),
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         },
     )
     .await?;

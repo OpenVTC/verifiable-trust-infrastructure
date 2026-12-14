@@ -61,7 +61,7 @@ async fn signed_config_reply(vta_did: &str, vta_priv: &str) -> serde_json::Value
     let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
         "type": "https://trusttasks.org/spec/config/show/0.1#response",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {"fields": []}
     }))
     .expect("a well-formed Trust-Task document");
@@ -217,7 +217,7 @@ async fn idempotent_retries_a_rate_limit_that_fits_the_cap() {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err(VtaError::RateLimited {
                     limited_by: vta_sdk::rate_limit::RateLimitSource::Vta,
-                    retry_after: Some(chrono::Utc::now()),
+                    retry_after: Some(affinidi_time::now()),
                     limiter: None,
                     url: None,
                 })
@@ -242,7 +242,7 @@ async fn idempotent_surfaces_a_rate_limit_longer_than_the_cap_at_once() {
             attempts.fetch_add(1, Ordering::SeqCst);
             Err(VtaError::RateLimited {
                 limited_by: vta_sdk::rate_limit::RateLimitSource::Vta,
-                retry_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+                retry_after: Some(affinidi_time::now() + std::time::Duration::from_secs(60 * 10)),
                 limiter: None,
                 url: None,
             })

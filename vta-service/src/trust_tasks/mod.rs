@@ -2275,8 +2275,8 @@ pub(super) fn freshness_policy() -> trust_tasks_rs::FreshnessPolicy {
 fn retain_until(
     doc: &TrustTask<Value>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
+) -> Option<std::time::SystemTime> {
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, now.into())
 }
 
 /// Apply this node's own §7.2 receipt checks to a document **carried** to it rather than sent
@@ -2303,7 +2303,7 @@ pub(crate) async fn admit_carried_document(
     }
     match state
         .accepted_ids()
-        .claim(doc, retain_until(doc, now), now)
+        .claim(doc, retain_until(doc, now), now.into())
         .await
     {
         Ok(Acceptance::Fresh(claim)) => Ok(Some(claim)),
@@ -2399,7 +2399,7 @@ async fn dispatch_trust_task_validated(
     // every binding; all three transports reach it through here.
     let claim = match state
         .accepted_ids()
-        .claim(&doc, retain_until(&doc, now), now)
+        .claim(&doc, retain_until(&doc, now), now.into())
         .await
     {
         Ok(Acceptance::Fresh(claim)) => claim,
@@ -6050,7 +6050,7 @@ mod record_retention {
         let policy = freshness_policy();
         let window = policy.max_age.expect("the window is set") + policy.skew;
         assert!(
-            std::time::Duration::from_secs(vti_trust_task_server::FALLBACK_RETENTION_SECS as u64)
+            std::time::Duration::from_secs(vti_trust_task_server::FALLBACK_RETENTION_SECS)
                 >= window,
             "FALLBACK_RETENTION_SECS must cover freshness_policy()'s window"
         );
@@ -6065,7 +6065,9 @@ mod record_retention {
         let far = (now + TimeDelta::days(3650)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let d = doc(now, Some(&far));
         assert_eq!(
-            retain_until(&d, now).expect("a bounded policy always yields one"),
+            retain_until(&d, now)
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .expect("a bounded policy always yields one"),
             now + vti_common::trust_task::acceptance::EXPIRY_HORIZON + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6091,7 +6093,9 @@ mod record_retention {
             "precondition: an hour on, the document is still acceptable"
         );
         assert_eq!(
-            retain_until(&d, now).expect("a bounded policy always yields one"),
+            retain_until(&d, now)
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .expect("a bounded policy always yields one"),
             day + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6108,7 +6112,9 @@ mod record_retention {
             Some(&soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         );
         assert_eq!(
-            retain_until(&d, now).expect("a bounded policy always yields one"),
+            retain_until(&d, now)
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .expect("a bounded policy always yields one"),
             soon + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6120,7 +6126,9 @@ mod record_retention {
     fn without_an_expiry_the_window_is_the_retention() {
         let now = now();
         assert_eq!(
-            retain_until(&doc(now, None), now).expect("a bounded policy always yields one"),
+            retain_until(&doc(now, None), now)
+                .map(chrono::DateTime::<chrono::Utc>::from)
+                .expect("a bounded policy always yields one"),
             now + TimeDelta::minutes(10) + trust_tasks_rs::DEFAULT_SKEW,
             "`issuedAt + max_age + skew`, the bound acceptance runs to"
         );
@@ -7622,8 +7630,8 @@ mod response_coverage {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
         };
         crate::webvh_store::store_did(&state.webvh_ks, &record)
             .await
@@ -7919,8 +7927,8 @@ mod response_coverage {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 2,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             },
         )
         .await
@@ -8045,8 +8053,8 @@ mod response_coverage {
                 id: "dark".into(),
                 did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
                 label: None,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             },
         )
         .await

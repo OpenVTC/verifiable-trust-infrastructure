@@ -399,8 +399,8 @@ impl WebvhEngine {
             server_id: (record.server_id != "serverless").then(|| record.server_id.clone()),
             label: None,
             also_known_as,
-            created_at: record.created_at,
-            updated_at: record.updated_at,
+            created_at: chrono::DateTime::<chrono::Utc>::from(record.created_at),
+            updated_at: chrono::DateTime::<chrono::Utc>::from(record.updated_at),
             method_details: Some(details),
         })
     }
@@ -730,8 +730,8 @@ impl KeyEngine {
             signing_key_id: Some(record.key_id.clone()),
             key_agreement_key_id: None,
             also_known_as: Vec::new(),
-            created_at: record.created_at,
-            updated_at: record.updated_at,
+            created_at: chrono::DateTime::<chrono::Utc>::from(record.created_at),
+            updated_at: chrono::DateTime::<chrono::Utc>::from(record.updated_at),
             method_details: None,
         }
     }

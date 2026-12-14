@@ -1308,8 +1308,14 @@ pub(super) async fn handle_report(
         Err(resp) => return resp,
     };
     // As instants: either may carry an offset.
-    let since = req.since.as_ref().map(vta_sdk::tt_time::to_chrono);
-    let until = req.until.as_ref().map(vta_sdk::tt_time::to_chrono);
+    let since = req
+        .since
+        .as_ref()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let until = req
+        .until
+        .as_ref()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
     if let (Some(since), Some(until)) = (since, until)
         && since > until
     {

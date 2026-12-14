@@ -212,8 +212,10 @@ impl GrantFields {
             approver_key: p.approver_key.to_string(),
             origin: p.origin.to_string(),
             context_digest: p.context_digest.to_string(),
-            not_after: u64::try_from(vta_sdk::tt_time::to_chrono(&p.session_ends_at).timestamp())
-                .unwrap_or(0),
+            not_after: u64::try_from(
+                chrono::DateTime::<chrono::Utc>::from(p.session_ends_at.system_time()).timestamp(),
+            )
+            .unwrap_or(0),
             signing_scope: p
                 .signing_scope
                 .map(|s| s.iter().map(|f| f.to_string()).collect())

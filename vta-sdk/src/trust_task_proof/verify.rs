@@ -192,7 +192,7 @@ pub async fn verify_trust_task_proof(doc: &TrustTask<Value>) -> Result<String, D
 /// This form verifies a **re-serialisation** of `doc`, not the JSON that was
 /// signed. That is exact for a document serialised by this workspace, and
 /// wrong for one that arrived over the wire: `trust-tasks-rs` parses
-/// `issuedAt`, `expiresAt` and the proof's `created` as `DateTime<Utc>` and
+/// `issuedAt`, `expiresAt` and the proof's `created` as `std::time::SystemTime` and
 /// writes them back in its own spelling, so a producer that signed
 /// `2026-09-25T12:37:33.000Z` (JavaScript's `toISOString()` on every whole
 /// second), `+00:00`, a one-digit fraction or a lowercase `z` is refused as

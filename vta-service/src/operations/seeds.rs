@@ -48,8 +48,8 @@ pub async fn list_seeds(
             } else {
                 "active".into()
             },
-            created_at: r.created_at,
-            retired_at: r.retired_at,
+            created_at: std::time::SystemTime::from(r.created_at),
+            retired_at: r.retired_at.map(std::time::SystemTime::from),
         })
         .collect();
 

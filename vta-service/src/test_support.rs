@@ -25,9 +25,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Duration;
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
 
@@ -418,7 +418,7 @@ pub async fn signed_request_with_vars(
         &seed,
         &client_did,
         [0u8; 16],
-        Duration::minutes(10),
+        Duration::from_secs(10 * 60),
         None,
         ask,
     )
@@ -455,7 +455,7 @@ pub async fn signed_admin_rotation_request(
         &seed,
         &client_did,
         [0u8; 16],
-        Duration::minutes(10),
+        Duration::from_secs(10 * 60),
         None,
         ask,
     )
@@ -1365,8 +1365,8 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
                 parent: None,
                 base_path: "m/26'/2'/0'".into(),
                 index: 0,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
                 context_policy: None,
             },
         )
@@ -1784,8 +1784,8 @@ pub async fn seed_webvh_server(webvh_ks: &KeyspaceHandle, id: &str, server_did: 
         id: id.to_string(),
         did: server_did.to_string(),
         label: Some(format!("test server {id}")),
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     crate::webvh_store::store_server(webvh_ks, &record)
         .await
@@ -2266,8 +2266,8 @@ pub async fn seed_holder_key(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: std::time::SystemTime::from(chrono::Utc::now()),
+        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
     };
     state
         .keys_ks

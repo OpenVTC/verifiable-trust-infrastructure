@@ -13,7 +13,6 @@
 
 use std::path::Path;
 
-use chrono::Utc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -267,10 +266,11 @@ fn enforce_token(record: &BundleRecord, provided: &str) -> Result<(), AppError> 
 }
 
 fn enforce_not_expired(record: &BundleRecord) -> Result<(), AppError> {
-    if record.expires_at < Utc::now() {
+    if record.expires_at < affinidi_time::now() {
         return Err(gone(format!(
             "bundle {} expired at {}",
-            record.bundle_id, record.expires_at
+            record.bundle_id,
+            chrono::DateTime::<chrono::Utc>::from(record.expires_at)
         )));
     }
     Ok(())

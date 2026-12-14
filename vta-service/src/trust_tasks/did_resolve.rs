@@ -257,7 +257,9 @@ fn selector_of(payload: &t::Payload) -> Result<Selector, Failure> {
     match (&payload.version_time, &payload.version_id) {
         // Rule 4: the schema cannot say "at most one".
         (Some(_), Some(_)) => Err(Failure::InvalidDid),
-        (Some(at), None) => Ok(Selector::Time(vta_sdk::tt_time::to_chrono(at))),
+        (Some(at), None) => Ok(Selector::Time(chrono::DateTime::<chrono::Utc>::from(
+            at.system_time(),
+        ))),
         (None, Some(id)) => Ok(Selector::Id(id.as_str().to_string())),
         (None, None) => Ok(Selector::Current),
     }

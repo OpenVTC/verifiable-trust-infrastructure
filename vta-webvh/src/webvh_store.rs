@@ -227,7 +227,6 @@ pub async fn set_published_version(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vti_common::config::StoreConfig as VtiStoreConfig;
     use vti_common::store::Store;
 
@@ -333,7 +332,7 @@ mod tests {
     }
 
     fn sample_server(id: &str) -> WebvhServerRecord {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         WebvhServerRecord {
             id: id.into(),
             did: format!("did:web:{id}.example"),

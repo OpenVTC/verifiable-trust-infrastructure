@@ -635,7 +635,9 @@ impl S3Backend {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            expires_at: now + chrono::Duration::from_std(lifetime).expect("fits"),
+            expires_at: std::time::SystemTime::from(
+                now + chrono::Duration::from_std(lifetime).expect("fits"),
+            ),
         })
     }
 }
@@ -930,7 +932,10 @@ mod tests {
             )
         );
         // At most 15 minutes, whatever STS granted.
-        assert!(r1.expires_at <= Utc::now() + chrono::Duration::minutes(15));
+        assert!(
+            chrono::DateTime::<chrono::Utc>::from(r1.expires_at)
+                <= Utc::now() + chrono::Duration::minutes(15)
+        );
         let expires: i64 = url::Url::parse(&r1.url)
             .unwrap()
             .query_pairs()

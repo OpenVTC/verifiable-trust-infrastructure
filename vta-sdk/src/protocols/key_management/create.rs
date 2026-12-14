@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyOrigin, KeyStatus, KeyType};
@@ -98,7 +97,9 @@ pub struct CreateKeyResultBody {
     #[serde(default = "default_derived")]
     pub origin: KeyOrigin,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
 }
 
 /// `keys/create/0.1` response — the realized record under `key`.

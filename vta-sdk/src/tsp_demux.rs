@@ -292,7 +292,7 @@ mod tests {
         json!({
             "id": "urn:uuid:reply",
             "type": "https://trusttasks.org/spec/messaging/ping/0.2#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::tt_time::now_rfc3339_secs(),
             "threadId": thread_id,
             "payload": { "ok": true },
         })
@@ -327,7 +327,7 @@ mod tests {
         let push = json!({
             "id": "urn:uuid:pushed",
             "type": "https://trusttasks.org/spec/task-consent/request/0.1",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::tt_time::now_rfc3339_secs(),
             "payload": { "taskId": "t1" },
         });
         assert!(!correlates(

@@ -998,7 +998,7 @@ mod tests {
                     at.key.as_str()
                 ),
                 headers: Default::default(),
-                expires_at: chrono::Utc::now() + self.lifetime,
+                expires_at: std::time::SystemTime::from(chrono::Utc::now() + self.lifetime),
             }))
         }
     }

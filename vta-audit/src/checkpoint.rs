@@ -42,7 +42,6 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -263,7 +262,7 @@ pub async fn emit_checkpoint(
     checkpoint_ks: &KeyspaceHandle,
     signing_key: &SigningKey,
     verification_method: &str,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<AuditCheckpoint>, AppError> {
     let previous = latest_checkpoint(checkpoint_ks).await?;
     let previous = previous.as_ref();
@@ -381,7 +380,7 @@ pub struct CheckpointFinding {
     /// Chained entries written since it: covered by the chain alone.
     pub unattested_entries: Option<u64>,
     /// When the newest checkpoint was signed.
-    pub newest_checkpoint_at: Option<DateTime<Utc>>,
+    pub newest_checkpoint_at: Option<std::time::SystemTime>,
 }
 
 /// Verify every checkpoint and measure the log against the newest. Never
@@ -495,7 +494,7 @@ pub async fn emit_and_log(
         checkpoint_ks,
         signing_key,
         verification_method,
-        Utc::now(),
+        affinidi_time::now(),
     )
     .await
     {

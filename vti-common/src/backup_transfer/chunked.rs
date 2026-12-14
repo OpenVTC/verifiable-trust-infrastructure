@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::info;
 use uuid::Uuid;
@@ -179,7 +179,8 @@ pub struct ChunkPlan {
     /// been durably written.
     pub done: Vec<bool>,
     /// The latest `expires_at` activity may extend the bundle to.
-    pub expiry_ceiling: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expiry_ceiling: std::time::SystemTime,
     /// How far each accepted chunk slides the expiry, when the transfer's
     /// terms set one other than [`bundle_ttl`]. Absent on every backup and
     /// website transfer, which keep the default.
@@ -207,15 +208,15 @@ impl TransferTerms {
     pub fn backup() -> Self {
         Self {
             idle_ttl: bundle_ttl(),
-            lifetime: Duration::seconds(MAX_BUNDLE_TTL_SECS as i64),
+            lifetime: std::time::Duration::from_secs(MAX_BUNDLE_TTL_SECS),
         }
     }
 
     /// A room file: fifteen minutes idle, a day in all.
     pub fn room_file() -> Self {
         Self {
-            idle_ttl: Duration::minutes(15),
-            lifetime: Duration::hours(24),
+            idle_ttl: std::time::Duration::from_secs(60 * 15),
+            lifetime: std::time::Duration::from_secs(3_600 * 24),
         }
     }
 }
@@ -438,7 +439,7 @@ pub struct ChunkedBundle {
     pub digests: Vec<String>,
     pub expected_sha256: String,
     pub expected_size_bytes: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: std::time::SystemTime,
 }
 
 /// Stage already-encrypted export bytes as a chunked bundle.
@@ -476,7 +477,7 @@ pub async fn stage_export(
     #[cfg(unix)]
     super::set_file_mode_600(&blob_path).await?;
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     // The record's `token_hash` is required by its shape and never presented:
     // a chunked bundle is admitted by the authenticated sender, not a token. A
     // fresh random hash that no token was ever issued for keeps the blob
@@ -501,7 +502,7 @@ pub async fn stage_export(
         chunk_count: count,
         digests: digests.clone(),
         done: vec![false; count as usize],
-        expiry_ceiling: now + Duration::seconds(MAX_BUNDLE_TTL_SECS as i64),
+        expiry_ceiling: now + std::time::Duration::from_secs(MAX_BUNDLE_TTL_SECS),
         idle_ttl_secs: None,
     };
     // Plan first: a record without its plan would be a chunked bundle nothing
@@ -575,7 +576,7 @@ pub struct ServedChunk {
     pub index: u64,
     pub digest_multibase: String,
     pub data: Vec<u8>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: std::time::SystemTime,
 }
 
 /// Serve chunk `index` of a chunked export bundle.
@@ -617,7 +618,7 @@ pub async fn get_chunk_for(
         BundleState::Aborted => return Err(ChunkedError::TerminalState("aborted".into())),
         _ => return Err(ChunkedError::TerminalState("expired".into())),
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     if record.expires_at <= now {
         return Err(ChunkedError::TerminalState("expired".into()));
     }
@@ -770,7 +771,7 @@ pub async fn initiate_import_with(
     }
 
     let bundle_id = Uuid::new_v4();
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let (_unused_token, token_hash) = mint_token()?;
     let record = BundleRecord {
         bundle_id,
@@ -793,8 +794,7 @@ pub async fn initiate_import_with(
         digests: digests.clone(),
         done: vec![false; count as usize],
         expiry_ceiling: now + terms.lifetime,
-        idle_ttl_secs: (terms != TransferTerms::backup())
-            .then(|| terms.idle_ttl.num_seconds().max(1) as u64),
+        idle_ttl_secs: (terms != TransferTerms::backup()).then(|| terms.idle_ttl.as_secs().max(1)),
     };
     store_plan(bundles_ks, &plan).await?;
     backup_bundle_store::store_bundle(bundles_ks, &record).await?;
@@ -816,7 +816,7 @@ pub async fn initiate_import_with(
 pub struct PutOutcome {
     pub stored: bool,
     pub remaining_count: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: std::time::SystemTime,
 }
 
 /// One `put-chunk` request, as the op reads it.
@@ -881,7 +881,7 @@ pub async fn put_chunk_for(
         BundleState::Aborted => return Err(ChunkedError::TerminalState("aborted".into())),
         _ => return Err(ChunkedError::TerminalState("expired".into())),
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     if record.expires_at <= now {
         return Err(ChunkedError::TerminalState("expired".into()));
     }
@@ -1030,10 +1030,10 @@ async fn load_chunked(
 
 /// Slide the bundle's expiry to one TTL from now, never past the ceiling and
 /// never backwards.
-fn extend_expiry(record: &mut BundleRecord, plan: &ChunkPlan, now: DateTime<Utc>) {
+fn extend_expiry(record: &mut BundleRecord, plan: &ChunkPlan, now: std::time::SystemTime) {
     let idle = plan
         .idle_ttl_secs
-        .map(|s| Duration::seconds(s as i64))
+        .map(std::time::Duration::from_secs)
         .unwrap_or_else(bundle_ttl);
     let proposed = (now + idle).min(plan.expiry_ceiling);
     if proposed > record.expires_at {
@@ -1272,17 +1272,17 @@ mod tests {
         // Age the bundle: it expires in 10 seconds, with its ceiling 20 seconds
         // out. One chunk request must move the expiry to the ceiling, not a full
         // TTL beyond it.
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut record = backup_bundle_store::get_bundle(&e.ks, &id)
             .await
             .unwrap()
             .unwrap();
-        record.expires_at = now + Duration::seconds(10);
+        record.expires_at = now + std::time::Duration::from_secs(10);
         backup_bundle_store::store_bundle(&e.ks, &record)
             .await
             .unwrap();
         let mut plan = get_plan(&e.ks, &id).await.unwrap().unwrap();
-        plan.expiry_ceiling = now + Duration::seconds(20);
+        plan.expiry_ceiling = now + std::time::Duration::from_secs(20);
         store_plan(&e.ks, &plan).await.unwrap();
 
         let served = get_chunk(&e.ks, &unlimited(), &auth, &id.to_string(), 0)
@@ -1292,12 +1292,12 @@ mod tests {
 
         // With the ceiling well ahead, activity extends by one TTL from now.
         let mut plan = get_plan(&e.ks, &id).await.unwrap().unwrap();
-        plan.expiry_ceiling = now + Duration::hours(1);
+        plan.expiry_ceiling = now + std::time::Duration::from_secs(3_600);
         store_plan(&e.ks, &plan).await.unwrap();
         let served = get_chunk(&e.ks, &unlimited(), &auth, &id.to_string(), 1)
             .await
             .unwrap();
-        assert!(served.expires_at > now + Duration::seconds(20));
+        assert!(served.expires_at > now + std::time::Duration::from_secs(20));
         assert!(served.expires_at <= plan.expiry_ceiling);
     }
 
@@ -1311,7 +1311,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        record.expires_at = Utc::now() - Duration::seconds(1);
+        record.expires_at = affinidi_time::now() - std::time::Duration::from_secs(1);
         backup_bundle_store::store_bundle(&e.ks, &record)
             .await
             .unwrap();
@@ -1666,7 +1666,7 @@ mod tests {
         let env = env();
         let bytes = bundle_bytes();
         let digests: Vec<String> = bytes.chunks(MIN as usize).map(digest).collect();
-        let before = Utc::now();
+        let before = affinidi_time::now();
         let slot = initiate_import_with(
             &env.ks,
             OWNER,
@@ -1679,9 +1679,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(slot.expires_at >= before + Duration::minutes(15));
+        assert!(slot.expires_at >= before + std::time::Duration::from_secs(60 * 15));
         let plan = get_plan(&env.ks, &slot.bundle_id).await.unwrap().unwrap();
-        assert!(plan.expiry_ceiling >= before + Duration::hours(24));
+        assert!(plan.expiry_ceiling >= before + std::time::Duration::from_secs(3_600 * 24));
 
         let out = put_chunk_for(
             &env.ks,
@@ -1697,7 +1697,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(out.expires_at >= Utc::now() + Duration::minutes(14));
+        assert!(out.expires_at >= affinidi_time::now() + std::time::Duration::from_secs(60 * 14));
 
         // The default is unchanged.
         let backup = initiate_import_for(
@@ -1711,7 +1711,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(backup.expires_at <= Utc::now() + bundle_ttl());
+        assert!(backup.expires_at <= affinidi_time::now() + bundle_ttl());
         let plan = get_plan(&env.ks, &backup.bundle_id).await.unwrap().unwrap();
         assert_eq!(plan.idle_ttl_secs, None);
     }

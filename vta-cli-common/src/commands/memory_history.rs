@@ -47,8 +47,8 @@ pub async fn cmd_memory_history(
         loop {
             let page = client
                 .list_audit_logs(&ListAuditLogsBody {
-                    from: filter.from,
-                    to: filter.to,
+                    from: filter.from.map(std::time::SystemTime::from),
+                    to: filter.to.map(std::time::SystemTime::from),
                     action: Some(action.to_string()),
                     actor: filter.actor.clone(),
                     outcome: None,

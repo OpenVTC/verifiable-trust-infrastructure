@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,5 +23,7 @@ pub struct RenameKeyResultBody {
     #[serde(rename = "keyId", alias = "key_id")]
     pub key_id: String,
     #[serde(rename = "updatedAt", alias = "updated_at")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }

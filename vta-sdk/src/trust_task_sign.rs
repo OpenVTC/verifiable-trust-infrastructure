@@ -30,7 +30,6 @@
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::{Proof, TrustTask};
 
@@ -108,7 +107,7 @@ pub fn build_unsigned(
     );
     doc.issuer = Some(issuer.to_string());
     doc.recipient = Some(recipient.to_string());
-    doc.issued_at = Some(crate::tt_time::stamp(Utc::now()));
+    doc.issued_at = Some(crate::tt_time::stamp(affinidi_time::now()));
     Ok(doc)
 }
 

@@ -351,7 +351,10 @@ pub async fn receive(
 ) -> Result<Disposition, AppError> {
     let n = delivery.notification();
     // As an instant, whatever offset the notification wrote it in.
-    let valid_until = n.valid_until.as_ref().map(vta_sdk::tt_time::to_chrono);
+    let valid_until = n
+        .valid_until
+        .as_ref()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
     // VTI-NTF-032: a notification whose period has ended is discarded, never held.
     if valid_until.is_some_and(|until| until <= now) {
         return Ok(Disposition::Lapsed);

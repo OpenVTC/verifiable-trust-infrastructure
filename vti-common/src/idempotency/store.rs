@@ -4,7 +4,6 @@ use std::net::IpAddr;
 
 use axum::extract::ConnectInfo;
 use axum::http::request::Parts;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,7 +27,7 @@ const EXPIRY: ExpiryIndex = ExpiryIndex {
 /// stops fitting, #2626). An unreadable record is removed.
 pub async fn sweep_expired(
     ks: &KeyspaceHandle,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<SweepCount, AppError> {
     EXPIRY
         .sweep(
@@ -208,12 +207,14 @@ pub struct CacheEntry {
     #[serde(with = "body_bytes")]
     pub response_body: Vec<u8>,
     pub class: IdempotencyClass,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: std::time::SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: std::time::SystemTime,
 }
 
 impl CacheEntry {
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: std::time::SystemTime) -> bool {
         self.expires_at <= now
     }
 
@@ -263,7 +264,7 @@ impl IdempotencyStore {
     ) -> Result<Option<CacheEntry>, AppError> {
         let storage_key = storage_key(principal_hash, key);
         let entry: Option<CacheEntry> = self.ks.get(storage_key).await?;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         Ok(entry.filter(|e| !e.is_expired(now)))
     }
 
@@ -309,7 +310,7 @@ impl IdempotencyStore {
         key: &str,
         request_hash: [u8; 32],
         class: IdempotencyClass,
-        in_flight_grace: chrono::Duration,
+        in_flight_grace: std::time::Duration,
     ) -> Result<ClaimOutcome, AppError> {
         self.claim_retained(
             principal_hash,
@@ -345,11 +346,11 @@ impl IdempotencyStore {
         key: &str,
         request_hash: [u8; 32],
         class: IdempotencyClass,
-        in_flight_grace: chrono::Duration,
-        retain_until: Option<DateTime<Utc>>,
+        in_flight_grace: std::time::Duration,
+        retain_until: Option<std::time::SystemTime>,
     ) -> Result<ClaimOutcome, AppError> {
-        let now = Utc::now();
-        let ttl_end = now + chrono::Duration::seconds(class.ttl_seconds() as i64);
+        let now = affinidi_time::now();
+        let ttl_end = now + std::time::Duration::from_secs(class.ttl_seconds());
         let pending = CacheEntry {
             state: EntryState::InFlight,
             idempotency_key: key.to_string(),
@@ -412,7 +413,12 @@ impl IdempotencyStore {
                     // Past the grace the claiming attempt cannot still be
                     // running: it died, and whether its effect happened is
                     // unknown. Never reclaimed — see the method docs.
-                    if now - existing.created_at > in_flight_grace {
+                    // A claim dated after `now` (the clock stepped back) is
+                    // not past it.
+                    if now
+                        .duration_since(existing.created_at)
+                        .is_ok_and(|held| held > in_flight_grace)
+                    {
                         return Ok(ClaimOutcome::Abandoned {
                             claimed_at: existing.created_at,
                         });
@@ -538,7 +544,7 @@ pub enum ClaimOutcome {
     /// unknown" — the caller must find out what happened and use a new key.
     Abandoned {
         /// When the dead attempt claimed the key.
-        claimed_at: DateTime<Utc>,
+        claimed_at: std::time::SystemTime,
     },
     /// The request already ran. Replay it if
     /// [`CacheEntry::has_replayable_response`], otherwise say it happened and
@@ -572,7 +578,7 @@ mod tests {
     use super::*;
     use crate::config::StoreConfig;
     use crate::store::Store;
-    use chrono::Duration;
+    use std::time::Duration;
 
     fn temp_store() -> (IdempotencyStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -585,7 +591,7 @@ mod tests {
     }
 
     fn sample_entry() -> CacheEntry {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         CacheEntry {
             state: EntryState::Completed,
             idempotency_key: "key-1".into(),
@@ -595,8 +601,7 @@ mod tests {
             response_body: br#"{"ok":true}"#.to_vec(),
             class: IdempotencyClass::NonDestructive,
             created_at: now,
-            expires_at: now
-                + Duration::seconds(IdempotencyClass::NonDestructive.ttl_seconds() as i64),
+            expires_at: now + Duration::from_secs(IdempotencyClass::NonDestructive.ttl_seconds()),
         }
     }
 
@@ -640,7 +645,7 @@ mod tests {
         assert!(got_b.is_none(), "principal scoping leaked");
     }
 
-    const GRACE: chrono::Duration = chrono::Duration::minutes(10);
+    const GRACE: Duration = Duration::from_secs(60 * 10);
 
     /// The property `get` + `put` cannot provide: two concurrent attempts, one
     /// winner. Without this, both read `None` and both run the operation.
@@ -677,8 +682,8 @@ mod tests {
             stale.idempotency_key = key.clone();
             stale.state = EntryState::InFlight;
             stale.request_hash = [1u8; 32];
-            stale.created_at = Utc::now() - Duration::hours(25);
-            stale.expires_at = Utc::now() - Duration::hours(1);
+            stale.created_at = affinidi_time::now() - std::time::Duration::from_secs(3_600 * 25);
+            stale.expires_at = affinidi_time::now() - std::time::Duration::from_secs(3_600);
             store.put(&p, &stale).await.unwrap();
 
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
@@ -782,8 +787,8 @@ mod tests {
     async fn a_record_lasts_until_the_documents_acceptance_end() {
         let (store, _d) = temp_store();
         let p = Principal::Did("did:web:alice".into()).hash();
-        let ttl = Duration::seconds(IdempotencyClass::NonDestructive.ttl_seconds() as i64);
-        let ten_days = Utc::now() + Duration::days(10);
+        let ttl = Duration::from_secs(IdempotencyClass::NonDestructive.ttl_seconds());
+        let ten_days = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 10);
         store
             .claim_retained(
                 &p,
@@ -805,7 +810,7 @@ mod tests {
                 [1u8; 32],
                 IdempotencyClass::NonDestructive,
                 GRACE,
-                Some(Utc::now() + Duration::minutes(10)),
+                Some(affinidi_time::now() + std::time::Duration::from_secs(60 * 10)),
             )
             .await
             .expect("claim");
@@ -831,7 +836,7 @@ mod tests {
             .expect("claim");
         let first = store.get(&p, "k").await.unwrap().expect("record");
 
-        let later = Utc::now() + Duration::days(20);
+        let later = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 20);
         assert!(matches!(
             store
                 .claim_retained(&p, "k", [1u8; 32], class, GRACE, Some(later))
@@ -862,7 +867,7 @@ mod tests {
             )
             .await
             .expect("complete");
-        let latest = Utc::now() + Duration::days(25);
+        let latest = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 25);
         match store
             .claim_retained(&p, "k", [1u8; 32], class, GRACE, Some(latest))
             .await
@@ -890,7 +895,7 @@ mod tests {
                     [2u8; 32],
                     class,
                     GRACE,
-                    Some(Utc::now() + Duration::days(29))
+                    Some(affinidi_time::now() + std::time::Duration::from_secs(86_400 * 29))
                 )
                 .await
                 .expect("claim"),
@@ -984,7 +989,7 @@ mod tests {
                     "k",
                     [1u8; 32],
                     IdempotencyClass::NonDestructive,
-                    chrono::Duration::zero(),
+                    std::time::Duration::ZERO,
                 )
                 .await
                 .expect("claim");
@@ -1000,7 +1005,7 @@ mod tests {
                 "k",
                 [2u8; 32],
                 IdempotencyClass::NonDestructive,
-                chrono::Duration::zero(),
+                std::time::Duration::ZERO,
             )
             .await
             .expect("claim");
@@ -1017,8 +1022,8 @@ mod tests {
         dead.idempotency_key = "k".into();
         dead.state = EntryState::InFlight;
         dead.request_hash = [1u8; 32];
-        dead.created_at = Utc::now() - Duration::hours(25);
-        dead.expires_at = Utc::now() - Duration::hours(1);
+        dead.created_at = affinidi_time::now() - std::time::Duration::from_secs(3_600 * 25);
+        dead.expires_at = affinidi_time::now() - std::time::Duration::from_secs(3_600);
         store.put(&p, &dead).await.unwrap();
         let again = store
             .claim(&p, "k", [1u8; 32], IdempotencyClass::NonDestructive, GRACE)
@@ -1130,19 +1135,19 @@ mod tests {
     async fn the_sweep_finds_indexed_and_legacy_records() {
         let (store, _dir) = temp_store();
         let principal = Principal::AuthToken(b"Bearer t".to_vec()).hash();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut dead = sample_entry();
         dead.idempotency_key = "dead".into();
-        dead.expires_at = now - Duration::seconds(1);
+        dead.expires_at = now - std::time::Duration::from_secs(1);
         store.put(&principal, &dead).await.unwrap();
         let mut live = sample_entry();
         live.idempotency_key = "live".into();
-        live.expires_at = now + Duration::hours(1);
+        live.expires_at = now + std::time::Duration::from_secs(3_600);
         store.put(&principal, &live).await.unwrap();
         // Written as an older build did: no index row.
         let mut legacy = sample_entry();
         legacy.idempotency_key = "legacy".into();
-        legacy.expires_at = now - Duration::seconds(1);
+        legacy.expires_at = now - std::time::Duration::from_secs(1);
         store
             .ks
             .insert(storage_key(&principal, "legacy"), &legacy)
@@ -1160,7 +1165,7 @@ mod tests {
         let (store, _dir) = temp_store();
         let principal = Principal::AuthToken(b"Bearer t".to_vec()).hash();
         let mut entry = sample_entry();
-        entry.expires_at = Utc::now() - Duration::seconds(1);
+        entry.expires_at = affinidi_time::now() - std::time::Duration::from_secs(1);
         store.put(&principal, &entry).await.unwrap();
 
         let got = store.get(&principal, &entry.idempotency_key).await.unwrap();

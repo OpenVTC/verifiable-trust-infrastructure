@@ -2,6 +2,12 @@
 
 pub use crate::rate_limit::RateLimitSource;
 
+/// An instant in an error message: RFC 3339, or its `Debug` form for one RFC
+/// 3339 cannot write.
+pub(crate) fn instant_text(t: std::time::SystemTime) -> String {
+    affinidi_time::format_rfc3339(t).unwrap_or_else(|_| format!("{t:?}"))
+}
+
 /// Errors returned by VTA SDK client operations.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -345,11 +351,11 @@ pub enum VtaError {
     /// client should honour it and cap it — an unbounded wait on a
     /// server-controlled value is a denial of service the server can trigger.
     #[error("temporarily unavailable{}", match .retry_after {
-        Some(t) => format!(" (retry after {t})"),
+        Some(t) => format!(" (retry after {})", crate::error::instant_text(*t)),
         None => String::new(),
     })]
     Unavailable {
-        retry_after: Option<chrono::DateTime<chrono::Utc>>,
+        retry_after: Option<std::time::SystemTime>,
     },
 
     /// A rate limiter refused the request (HTTP 429). Not a server fault, and
@@ -374,7 +380,7 @@ pub enum VtaError {
     /// - `url`: the refused request's URL, when known — the quickest way to
     ///   tell the VTA apart from a DID host or a proxy on another hostname.
     #[error("rate limited by {limited_by}{}{}", match .retry_after {
-        Some(t) => format!(" (retry after {t})"),
+        Some(t) => format!(" (retry after {})", crate::error::instant_text(*t)),
         None => String::new(),
     }, match .url {
         Some(u) => format!(" at {u}"),
@@ -382,7 +388,7 @@ pub enum VtaError {
     })]
     RateLimited {
         limited_by: RateLimitSource,
-        retry_after: Option<chrono::DateTime<chrono::Utc>>,
+        retry_after: Option<std::time::SystemTime>,
         limiter: Option<String>,
         url: Option<String>,
     },
@@ -616,7 +622,7 @@ impl VtaError {
         use crate::rate_limit as rl;
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         let limited_by = RateLimitSource::from_source_header(header(rl::SOURCE_HEADER));
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         let retry_after = header(rl::RETRY_AFTER_HEADER)
             .and_then(|v| rl::parse_retry_after(v, now))
             .or_else(|| {
@@ -1066,7 +1072,7 @@ mod tests {
     #[cfg(feature = "client")]
     #[test]
     fn a_labelled_429_is_attributed_to_the_vta_with_its_wait() {
-        let before = chrono::Utc::now();
+        let before = affinidi_time::now();
         let err = VtaError::from_http_with_headers(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             &headers(&[("x-rate-limit-source", "vta"), ("retry-after", "4")]),
@@ -1083,10 +1089,13 @@ mod tests {
             panic!("429 must map to RateLimited, got {err:?}");
         };
         assert_eq!(*limited_by, RateLimitSource::Vta);
-        let wait = retry_after.expect("Retry-After must be kept") - before;
+        let wait = retry_after
+            .expect("Retry-After must be kept")
+            .duration_since(before)
+            .unwrap();
         assert!(
-            (3..=5).contains(&wait.num_seconds()),
-            "retry_after should be ~4s out, was {wait}"
+            (3..=5).contains(&wait.as_secs()),
+            "retry_after should be ~4s out, was {wait:?}"
         );
         assert_eq!(limiter.as_deref(), Some("auth"));
         assert_eq!(
@@ -1164,8 +1173,8 @@ mod tests {
             panic!("got {err:?}")
         };
         assert_eq!(
-            retry_after.map(|t| t.to_rfc3339()),
-            Some("2015-10-21T07:28:00+00:00".to_string())
+            retry_after.map(|t| affinidi_time::format_rfc3339(t).unwrap()),
+            Some("2015-10-21T07:28:00Z".to_string())
         );
     }
 

@@ -26,7 +26,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use super::StorageOp;
@@ -366,7 +365,7 @@ impl Presigner for MockPresigner {
             method: method.into(),
             url: self.url(prefix, object_key, &[]),
             headers: BTreeMap::new(),
-            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            expires_at: affinidi_time::now() + std::time::Duration::from_secs(60 * 5),
         })
     }
 
@@ -439,7 +438,7 @@ impl Presigner for MockPresigner {
                         .into_iter()
                         .map(|(k, v)| (k.to_string(), v))
                         .collect(),
-                    expires_at: Utc::now() + chrono::Duration::minutes(5),
+                    expires_at: affinidi_time::now() + std::time::Duration::from_secs(60 * 5),
                 }
             })
             .collect())

@@ -12,7 +12,6 @@
 //! match arms, op-layer functions, and blob REST routes land in
 //! follow-on commits per the rollout plan in the design doc.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Descriptor returned by `initiate-export` / `initiate-import`.
@@ -61,7 +60,9 @@ pub struct BundleDescriptor {
     /// garbage-collected and the token rejected. Default 5 minutes
     /// from descriptor mint; max 1 hour.
     #[serde(alias = "expires_at")]
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub expires_at: std::time::SystemTime,
 }
 
 /// Written by hand so the bearer token never reaches a log: a derived `Debug` would print it.
@@ -432,7 +433,7 @@ mod tests {
             expected_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                 .into(),
             expected_size_bytes: 1024,
-            expires_at: chrono::Utc::now(),
+            expires_at: affinidi_time::now(),
         };
         let json = serde_json::to_string(&descriptor).unwrap();
         let restored: BundleDescriptor = serde_json::from_str(&json).unwrap();

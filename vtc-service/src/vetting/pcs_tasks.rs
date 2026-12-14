@@ -273,8 +273,8 @@ pub async fn handle_event_mode(
         &event_id,
         &tier,
         (
-            vta_sdk::tt_time::to_naive_date(&payload.window.start_date),
-            vta_sdk::tt_time::to_naive_date(&payload.window.end_date),
+            crate::tt_dates::to_naive_date(&payload.window.start_date),
+            crate::tt_dates::to_naive_date(&payload.window.end_date),
         ),
         Utc::now(),
     )
@@ -312,7 +312,7 @@ pub async fn handle_event_mode(
                     .and_then(|t| std::num::NonZeroU64::new(t.drip_per_tick as u64)),
             )
             .closes_after(
-                vta_sdk::tt_time::to_rfc3339_date(event.closes_after()).map_err(|e| {
+                crate::tt_dates::to_rfc3339_date(event.closes_after()).map_err(|e| {
                     TaskError::from(vti_common::error::AppError::Internal(format!(
                         "response: {e}"
                     )))

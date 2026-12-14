@@ -165,7 +165,8 @@ pub async fn run_provision_request(
         )
         .into());
     }
-    let validity = chrono::Duration::seconds((validity_hours * 3600.0) as i64);
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
     let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
     for raw in &vars {
@@ -456,7 +457,7 @@ fn verify_template_bundle(
     let _verified = verify_template_bootstrap(
         payload.clone(),
         pinned_vta_did,
-        chrono::Duration::minutes(5),
+        std::time::Duration::from_secs(5 * 60),
     )?;
 
     // Producer assertion verification. Extract the producer's Ed25519
@@ -612,11 +613,16 @@ pub async fn run_provision_integration(
     }
 
     // 5. Call the shared library fn.
-    let vc_validity = vc_validity_hours.map(|hrs| {
-        // chrono::Duration::seconds takes i64; hours * 3600 fits for any
-        // reasonable operator input.
-        chrono::Duration::seconds((hrs * 3600.0) as i64)
-    });
+    if let Some(hrs) = vc_validity_hours
+        && (!hrs.is_finite() || hrs <= 0.0)
+    {
+        return Err(
+            format!("--vc-validity-hours must be a positive finite number, got {hrs}").into(),
+        );
+    }
+    // Positive and finite (checked above); `as` saturates a value too large.
+    let vc_validity =
+        vc_validity_hours.map(|hrs| std::time::Duration::from_secs((hrs * 3600.0) as u64));
     let assertion_mode = match assertion {
         AssertionModeFlag::DidSigned => AssertionMode::DidSigned,
         AssertionModeFlag::PinnedOnly => AssertionMode::PinnedOnly,

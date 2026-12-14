@@ -647,14 +647,14 @@ pub async fn recover_staged_rotations(
                         let mut retired = active.clone();
                         retired.key_id = retired_id.clone();
                         retired.status = KeyStatus::Revoked;
-                        retired.updated_at = Utc::now();
+                        retired.updated_at = std::time::SystemTime::from(Utc::now());
                         keys_ks.insert(store_key(&retired_id), &retired).await?;
                     }
                 }
                 let mut promoted = staged.clone();
                 promoted.key_id = vm_id.clone();
                 promoted.status = KeyStatus::Active;
-                promoted.updated_at = Utc::now();
+                promoted.updated_at = std::time::SystemTime::from(Utc::now());
                 keys_ks.insert(store_key(&vm_id), &promoted).await?;
                 if active.is_some() {
                     // Bounded too (#3286 review, L1): marks are by id, so a
@@ -694,7 +694,7 @@ pub async fn recover_staged_rotations(
                 let mut retired = staged.clone();
                 retired.key_id = retired_id.clone();
                 retired.status = KeyStatus::Revoked;
-                retired.updated_at = Utc::now();
+                retired.updated_at = std::time::SystemTime::from(Utc::now());
                 keys_ks.insert(store_key(&retired_id), &retired).await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
@@ -741,7 +741,7 @@ async fn promote(
             let mut retired = previous.clone();
             retired.key_id = retired_id.clone();
             retired.status = KeyStatus::Revoked;
-            retired.updated_at = now;
+            retired.updated_at = std::time::SystemTime::from(now);
             keys_ks
                 .insert(store_key(&retired_id), &retired)
                 .await
@@ -809,7 +809,7 @@ async fn revoke_unpromoted_predecessors(keys_ks: &KeyspaceHandle, rotated: &[Rot
             Ok(as_read) => {
                 let mut next = current.clone();
                 next.status = KeyStatus::Revoked;
-                next.updated_at = Utc::now();
+                next.updated_at = std::time::SystemTime::from(Utc::now());
                 crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
                     .await
                     .is_ok()
@@ -862,8 +862,8 @@ fn new_record(
         exportable: r.previous.as_ref().and_then(|p| p.exportable),
         origin: KeyOrigin::Derived,
         purpose: Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     }
 }
 

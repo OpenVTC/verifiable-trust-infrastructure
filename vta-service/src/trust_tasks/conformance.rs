@@ -407,8 +407,8 @@ fn key_record() -> KeyRecord {
         seed_id: Some(1),
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: dt(),
-        updated_at: dt(),
+        created_at: std::time::SystemTime::from(dt()),
+        updated_at: std::time::SystemTime::from(dt()),
     }
 }
 
@@ -434,7 +434,7 @@ fn key_result() -> CreateKeyResultBody {
         status: KeyStatus::Active,
         label: Some("app signing key".into()),
         origin: KeyOrigin::Derived,
-        created_at: dt(),
+        created_at: std::time::SystemTime::from(dt()),
     }
 }
 
@@ -442,11 +442,11 @@ fn key_result() -> CreateKeyResultBody {
 fn acl_entry() -> AclEntry {
     let mut entry = AclEntry::new(SUBJECT.into(), "reader".into(), vec!["ctx-a".into()]);
     entry.label = Some("build agent".into());
-    entry.created_at = Some(dt());
+    entry.created_at = Some(std::time::SystemTime::from(dt()));
     entry.created_by = Some("did:key:z6MkAdmin".into());
-    entry.updated_at = Some(dt());
+    entry.updated_at = Some(std::time::SystemTime::from(dt()));
     entry.updated_by = Some("did:key:z6MkAdmin".into());
-    entry.expires_at = Some(dt());
+    entry.expires_at = Some(std::time::SystemTime::from(dt()));
     entry.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -484,11 +484,11 @@ fn acl_entry_v0_2() -> v0_2::AclEntry {
     e.approve_capabilities = Some(v0_2::ApproveCapabilityScope::Ceiling);
     e.delegated_by = Some("did:key:z6MkAdmin".into());
     e.label = Some("build agent".into());
-    e.created_at = Some(dt());
+    e.created_at = Some(std::time::SystemTime::from(dt()));
     e.created_by = Some("did:key:z6MkAdmin".into());
-    e.updated_at = Some(dt());
+    e.updated_at = Some(std::time::SystemTime::from(dt()));
     e.updated_by = Some("did:key:z6MkAdmin".into());
-    e.expires_at = Some(dt());
+    e.expires_at = Some(std::time::SystemTime::from(dt()));
     e.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -1435,7 +1435,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: dt(),
+                    updated_at: std::time::SystemTime::from(dt()),
                 })
             ),
         ),
@@ -1452,7 +1452,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: dt(),
+                    updated_at: std::time::SystemTime::from(dt()),
                 })
             ),
         ),
@@ -1509,8 +1509,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         exportable: Some(false),
                         origin: vta_sdk::keys::KeyOrigin::Derived,
                         purpose: None,
-                        created_at: dt(),
-                        updated_at: dt(),
+                        created_at: std::time::SystemTime::from(dt()),
+                        updated_at: std::time::SystemTime::from(dt()),
                     },
                 })
             ),
@@ -1760,7 +1760,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: dt(),
+                    updated_at: std::time::SystemTime::from(dt()),
                 })
             ),
         ),
@@ -1777,7 +1777,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: dt(),
+                    updated_at: std::time::SystemTime::from(dt()),
                 })
             ),
         ),
@@ -2355,8 +2355,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::audit::list::v0_2::Payload,
                 specs::audit::list::v0_2::Response,
                 to_v(ListAuditLogsBody {
-                    from: Some(dt()),
-                    to: Some(dt()),
+                    from: Some(std::time::SystemTime::from(dt())),
+                    to: Some(std::time::SystemTime::from(dt())),
                     action: Some("acl.update".into()),
                     actor: Some(SUBJECT.into()),
                     outcome: Some("success".into()),
@@ -2503,8 +2503,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             claims: vec!["givenName".into()],
                         }],
                         purpose: "age verification".into(),
-                        created_at: dt(),
-                        expires_at: dt(),
+                        created_at: std::time::SystemTime::from(dt()),
+                        expires_at: std::time::SystemTime::from(dt()),
                     }],
                 })
             ),

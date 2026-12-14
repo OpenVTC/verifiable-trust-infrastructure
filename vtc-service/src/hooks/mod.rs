@@ -176,7 +176,11 @@ fn jobs_for_event_unordered(
     let Some(subject) = envelope.target_did_plain.clone() else {
         return Vec::new();
     };
-    let seq = format!("{}:{}", envelope.timestamp.to_rfc3339(), envelope.event_id);
+    let seq = format!(
+        "{}:{}",
+        chrono::DateTime::<chrono::Utc>::from(envelope.timestamp).to_rfc3339(),
+        envelope.event_id
+    );
     let at = envelope.timestamp;
     let job = |op, resource: &String, reason: Option<String>| {
         HookJob::new(
@@ -185,7 +189,7 @@ fn jobs_for_event_unordered(
             subject.clone(),
             resource.clone(),
             reason,
-            at,
+            chrono::DateTime::<chrono::Utc>::from(at),
         )
     };
 
@@ -477,7 +481,9 @@ impl HookRelay {
             let Ok(envelope) = serde_json::from_slice::<AuditEnvelope>(&v) else {
                 continue;
             };
-            if cursor.is_some_and(|c| envelope.timestamp <= c) {
+            if cursor
+                .is_some_and(|c| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) <= c)
+            {
                 continue;
             }
             for job in jobs_for_event(&self.config, &envelope) {
@@ -489,8 +495,9 @@ impl HookRelay {
                 );
                 store_job(&self.queue_ks, &job).await?;
             }
-            if newest.is_none_or(|n| envelope.timestamp > n) {
-                newest = Some(envelope.timestamp);
+            if newest.is_none_or(|n| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) > n)
+            {
+                newest = Some(chrono::DateTime::<chrono::Utc>::from(envelope.timestamp));
             }
         }
         if let Some(ts) = newest

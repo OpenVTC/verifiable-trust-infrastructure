@@ -108,7 +108,22 @@ pub(super) async fn handle_request(
     }
 
     let assertion_mode = req.assertion.unwrap_or_default();
-    let vc_validity = req.vc_validity_seconds.map(chrono::Duration::seconds);
+    // A validity of no time at all, or less, names no credential anyone could
+    // use; refused rather than issued already expired.
+    let vc_validity = match req.vc_validity_seconds {
+        None => None,
+        Some(secs) => match u64::try_from(secs) {
+            Ok(secs) if secs > 0 => Some(std::time::Duration::from_secs(secs)),
+            _ => {
+                return reject_with(
+                    &doc,
+                    trust_tasks_rs::RejectReason::MalformedRequest {
+                        reason: "vcValiditySeconds must be positive".into(),
+                    },
+                );
+            }
+        },
+    };
     let deps = ProvisionIntegrationDeps::from(state);
 
     // Resolve the target context. When the caller sent one, use it verbatim;

@@ -102,6 +102,8 @@ pub async fn report(deps: &CheckpointDeps) -> CheckpointReport {
     report.verified_checkpoints = found.verified_checkpoints;
     report.attested_entries = found.attested_entries;
     report.unattested_entries = found.unattested_entries;
-    report.newest_checkpoint_at = found.newest_checkpoint_at.map(|t| t.to_rfc3339());
+    report.newest_checkpoint_at = found
+        .newest_checkpoint_at
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339());
     report
 }

@@ -71,7 +71,12 @@ async fn audit_events(f: &Fixture) -> Vec<(chrono::DateTime<chrono::Utc>, AuditE
         .unwrap()
         .into_iter()
         .filter_map(|(_, v)| serde_json::from_slice::<vtc_audit::AuditEnvelope>(&v).ok())
-        .map(|env| (env.timestamp, env.event))
+        .map(|env| {
+            (
+                chrono::DateTime::<chrono::Utc>::from(env.timestamp),
+                env.event,
+            )
+        })
         .collect();
     out.sort_by_key(|(t, _)| *t);
     out

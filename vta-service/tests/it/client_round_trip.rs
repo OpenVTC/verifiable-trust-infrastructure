@@ -470,8 +470,8 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: std::time::SystemTime::from(chrono::Utc::now()),
+        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
     };
     vta_service::webvh_store::store_did(&mock.ctx.webvh_ks, &record)
         .await

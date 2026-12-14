@@ -307,7 +307,7 @@ async fn handle_get_chunk(
             "index": served.index,
             "digestMultibase": served.digest_multibase,
             "data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&served.data),
-            "expiresAt": served.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(served.expires_at).ok(),
         }),
     )
 }
@@ -440,7 +440,7 @@ async fn handle_put_chunk(
             "index": index,
             "stored": outcome.stored,
             "remainingCount": outcome.remaining_count,
-            "expiresAt": outcome.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(outcome.expires_at).ok(),
         }),
     )
 }
@@ -513,9 +513,9 @@ async fn handle_finalize_import(
                 // The staged bytes must outlive the approval they wait for:
                 // the bundle's own expiry is a five-minute conversation.
                 if let Some(at) = expires_at
-                    && at > record.expires_at
+                    && at > chrono::DateTime::<chrono::Utc>::from(record.expires_at)
                 {
-                    record.expires_at = at;
+                    record.expires_at = std::time::SystemTime::from(at);
                     record.state = BundleState::ImportPreviewed;
                     if let Err(e) =
                         bundle_store::store_bundle(&state.backup_bundles_ks, &record).await
@@ -859,7 +859,7 @@ fn manifest_json(bundle: &chunked::ChunkedBundle) -> Value {
         },
         "expectedSha256": bundle.expected_sha256,
         "expectedSizeBytes": bundle.expected_size_bytes,
-        "expiresAt": bundle.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(bundle.expires_at).ok(),
     })
 }
 
@@ -1201,7 +1201,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            staged.expires_at.timestamp() as u64 >= rec.expires_at,
+            chrono::DateTime::<chrono::Utc>::from(staged.expires_at).timestamp() as u64
+                >= rec.expires_at,
             "the staged bytes outlive the approval they wait for"
         );
 

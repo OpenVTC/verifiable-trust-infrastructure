@@ -302,8 +302,8 @@ pub async fn create_context(
         parent: None,
         base_path,
         index,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
         context_policy: None,
     };
     if !store_new_context(contexts_ks, &record)

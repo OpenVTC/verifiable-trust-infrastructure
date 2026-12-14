@@ -1018,7 +1018,7 @@ pub async fn list_devices(
         if let Some(since) = payload
             .last_seen_since
             .as_ref()
-            .map(vta_sdk::tt_time::to_chrono)
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         {
             let seen = b
                 .last_seen_at

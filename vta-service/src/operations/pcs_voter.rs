@@ -605,7 +605,9 @@ pub async fn register(
         manifest_digest: digest_text.clone(),
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
-        voting_closes: vta_sdk::tt_time::to_chrono(&manifest.voting_closes_at),
+        voting_closes: chrono::DateTime::<chrono::Utc>::from(
+            manifest.voting_closes_at.system_time(),
+        ),
         suite: SUITE.to_string(),
         path,
         seed_id,
@@ -753,8 +755,8 @@ pub async fn vote(
             "a sealed or tallied-encrypted election is cast with vta/pcs/vote-encrypted",
         ));
     }
-    if now < vta_sdk::tt_time::to_chrono(&manifest.voting_opens_at)
-        || now >= vta_sdk::tt_time::to_chrono(&manifest.voting_closes_at)
+    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
+        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
     {
         return Err(PcsError::NotOpen);
     }
@@ -854,8 +856,8 @@ pub async fn vote_encrypted(
         return Err(PcsError::ManifestMismatch);
     }
     rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
-    if now < vta_sdk::tt_time::to_chrono(&manifest.voting_opens_at)
-        || now >= vta_sdk::tt_time::to_chrono(&manifest.voting_closes_at)
+    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
+        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
     {
         return Err(PcsError::NotOpen);
     }
@@ -894,7 +896,7 @@ pub async fn vote_encrypted(
         th,
         election.trustee_context(),
         &proven,
-        now >= vta_sdk::tt_time::to_chrono(&manifest.voting_opens_at),
+        now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time()),
     )
     .map_err(PcsError::ElectionKeyInvalid)?;
     let ek = c

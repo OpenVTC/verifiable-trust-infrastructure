@@ -4465,7 +4465,7 @@ pub(crate) async fn sign_requests(
         vti_common::trust_task_push::state_delivery_expiry(
             &mut doc,
             request_delivery_window(rec),
-            chrono::Utc::now(),
+            std::time::SystemTime::from(chrono::Utc::now()),
         )?;
         // The operational key, under `authentication`: a request the VTC sends
         // as itself, not a credential it issues (VTI-KEY-106).

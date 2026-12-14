@@ -480,9 +480,9 @@ async fn handle_usage(
     let to = filter
         .to
         .as_ref()
-        .map(vta_sdk::tt_time::to_naive_date)
+        .map(crate::tt_dates::to_naive_date)
         .unwrap_or(today);
-    let from = match filter.from.as_ref().map(vta_sdk::tt_time::to_naive_date) {
+    let from = match filter.from.as_ref().map(crate::tt_dates::to_naive_date) {
         Some(f) => f,
         None => {
             let default = to - Days::new(DEFAULT_RANGE_DAYS - 1);

@@ -22,7 +22,6 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
 use tracing::{debug, info, warn};
 
 use super::bundle_store::{self as backup_bundle_store, BundleRecord, BundleState};
@@ -32,7 +31,7 @@ use crate::store::KeyspaceHandle;
 /// How long a terminal bundle's record sticks around before the
 /// retention pass deletes it. Long enough for operator audit
 /// follow-up, short enough to keep the keyspace tidy.
-pub const RETENTION_DURATION_HOURS: i64 = 24;
+pub const RETENTION_DURATION_HOURS: u64 = 24;
 
 /// Sweeper result counters. Returned for the storage thread's
 /// log line and consumed by tests asserting the right work
@@ -65,8 +64,8 @@ pub async fn sweep_bundles(
     blob_dir: &Path,
 ) -> Result<SweepStats, AppError> {
     let mut stats = SweepStats::default();
-    let now = Utc::now();
-    let retention_cutoff = now - Duration::hours(RETENTION_DURATION_HOURS);
+    let now = affinidi_time::now();
+    let retention_cutoff = now - std::time::Duration::from_secs(3_600 * RETENTION_DURATION_HOURS);
 
     let all = backup_bundle_store::list_bundles(bundles_ks).await?;
 
@@ -108,7 +107,7 @@ pub async fn sweep_bundles(
             }
             debug!(
                 bundle_id = %record.bundle_id,
-                expired_at = %record.expires_at,
+                expired_at = %crate::time::text(record.expires_at),
                 "sweeper: bundle expired"
             );
         } else if record.state.is_terminal() && record.created_at <= retention_cutoff {
@@ -155,7 +154,7 @@ pub async fn sweep_bundles(
             debug!(
                 bundle_id = %record.bundle_id,
                 state = ?record.state,
-                created_at = %record.created_at,
+                created_at = %crate::time::text(record.created_at),
                 "sweeper: terminal bundle past retention; record removed"
             );
         }
@@ -207,8 +206,8 @@ mod tests {
     fn record(
         kind: BundleKind,
         state: BundleState,
-        created_at: chrono::DateTime<Utc>,
-        expires_at: chrono::DateTime<Utc>,
+        created_at: std::time::SystemTime,
+        expires_at: std::time::SystemTime,
         blob_path: Option<std::path::PathBuf>,
     ) -> BundleRecord {
         BundleRecord {
@@ -229,15 +228,15 @@ mod tests {
     #[tokio::test]
     async fn ttl_pass_expires_non_terminal_records_past_deadline() {
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let blob = blob_dir.join("expired.vtabak");
         tokio::fs::write(&blob, b"bytes").await.unwrap();
 
         let r = record(
             BundleKind::Export,
             BundleState::ExportReady,
-            now - Duration::minutes(10),
-            now - Duration::minutes(5),
+            now - std::time::Duration::from_secs(60 * 10),
+            now - std::time::Duration::from_secs(60 * 5),
             Some(blob.clone()),
         );
         let id = r.bundle_id;
@@ -260,12 +259,12 @@ mod tests {
     #[tokio::test]
     async fn ttl_pass_ignores_records_still_within_ttl() {
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let r = record(
             BundleKind::Import,
             BundleState::ImportPending,
             now,
-            now + Duration::minutes(5),
+            now + std::time::Duration::from_secs(60 * 5),
             None,
         );
         backup_bundle_store::store_bundle(&ks, &r).await.unwrap();
@@ -280,12 +279,12 @@ mod tests {
         // must NOT be re-transitioned to Expired — it has its own
         // terminal state and we shouldn't churn the record.
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let r = record(
             BundleKind::Export,
             BundleState::ExportAcked,
-            now - Duration::minutes(30),
-            now - Duration::minutes(10),
+            now - std::time::Duration::from_secs(60 * 30),
+            now - std::time::Duration::from_secs(60 * 10),
             None,
         );
         let id = r.bundle_id;
@@ -306,12 +305,12 @@ mod tests {
     #[tokio::test]
     async fn retention_pass_deletes_terminal_records_past_cutoff() {
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let r = record(
             BundleKind::Import,
             BundleState::ImportCommitted,
-            now - Duration::hours(48),
-            now - Duration::hours(47),
+            now - std::time::Duration::from_secs(3_600 * 48),
+            now - std::time::Duration::from_secs(3_600 * 47),
             None,
         );
         let id = r.bundle_id;
@@ -331,12 +330,12 @@ mod tests {
     #[tokio::test]
     async fn retention_pass_keeps_fresh_terminal_records() {
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let r = record(
             BundleKind::Export,
             BundleState::Aborted,
-            now - Duration::hours(1),
-            now - Duration::minutes(30),
+            now - std::time::Duration::from_secs(3_600),
+            now - std::time::Duration::from_secs(60 * 30),
             None,
         );
         let id = r.bundle_id;
@@ -357,14 +356,14 @@ mod tests {
         // A terminal bundle with a stale blob_path (defence
         // against partial-cleanup) should have BOTH cleaned up.
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let blob = blob_dir.join("orphan.vtabak");
         tokio::fs::write(&blob, b"stale").await.unwrap();
         let r = record(
             BundleKind::Export,
             BundleState::ExportDownloaded,
-            now - Duration::hours(48),
-            now - Duration::hours(47),
+            now - std::time::Duration::from_secs(3_600 * 48),
+            now - std::time::Duration::from_secs(3_600 * 47),
             Some(blob.clone()),
         );
         let id = r.bundle_id;
@@ -393,29 +392,29 @@ mod tests {
         //   - third: untouched
         //   - fourth: untouched
         let (_dir, ks, blob_dir) = setup().await;
-        let now = Utc::now();
+        let now = affinidi_time::now();
 
         let r1 = record(
             BundleKind::Export,
             BundleState::ExportReady,
-            now - Duration::minutes(10),
-            now - Duration::minutes(1),
+            now - std::time::Duration::from_secs(60 * 10),
+            now - std::time::Duration::from_secs(60),
             None,
         );
         let r1_id = r1.bundle_id;
         let r2 = record(
             BundleKind::Export,
             BundleState::Aborted,
-            now - Duration::hours(48),
-            now - Duration::hours(47),
+            now - std::time::Duration::from_secs(3_600 * 48),
+            now - std::time::Duration::from_secs(3_600 * 47),
             None,
         );
         let r2_id = r2.bundle_id;
         let r3 = record(
             BundleKind::Import,
             BundleState::ImportCommitted,
-            now - Duration::hours(1),
-            now - Duration::minutes(55),
+            now - std::time::Duration::from_secs(3_600),
+            now - std::time::Duration::from_secs(60 * 55),
             None,
         );
         let r3_id = r3.bundle_id;
@@ -423,7 +422,7 @@ mod tests {
             BundleKind::Import,
             BundleState::ImportPending,
             now,
-            now + Duration::minutes(5),
+            now + std::time::Duration::from_secs(60 * 5),
             None,
         );
         let r4_id = r4.bundle_id;
