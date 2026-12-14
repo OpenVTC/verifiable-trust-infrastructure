@@ -1158,7 +1158,7 @@ async fn activation_batch(
             "revoked with the revocation for compromise of that material",
         );
         stored.status = KeyStatus::Revoked;
-        stored.updated_at = now;
+        stored.updated_at = now.into();
         batch.require_unchanged(record_key.clone(), raw.to_vec());
         batch.insert(record_key, &stored)?;
         revoked_foreign.push(stored);

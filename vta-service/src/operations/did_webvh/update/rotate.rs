@@ -920,7 +920,7 @@ async fn recover(
                     // is the successor's, and must stay. Everything the
                     // recovery releases is bounded; only `promote`'s release
                     // at the install is not.
-                    release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp()))
+                    release_replaced_mark(keys_ks, &vm_id, Some(unix_secs(staged.created_at)))
                         .await?;
                 }
             } else {
@@ -935,7 +935,7 @@ async fn recover(
                 // whose recovery failed), and a claim written since then is
                 // on the successor — a revocation for compromise of it,
                 // which must stay (#3283 final review, V1).
-                release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp())).await?;
+                release_replaced_mark(keys_ks, &vm_id, Some(unix_secs(staged.created_at))).await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");
@@ -1799,6 +1799,18 @@ async fn promote(
             .await;
     }
     Ok(())
+}
+
+/// `instant` in whole seconds since the Unix epoch, the unit a mark's
+/// `markedAt` is written in. An instant before the epoch (a clock that cannot
+/// be) is `i64::MIN`: as a release's bound it releases nothing, failing
+/// closed.
+fn unix_secs(instant: std::time::SystemTime) -> i64 {
+    instant
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(i64::MIN)
 }
 
 /// A pending retirement on `vm_id` (a revocation for compromise set aside or

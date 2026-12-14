@@ -1769,7 +1769,7 @@ pub async fn reissue_unsent(
         if !matches!(state, None | Some(OutboxState::Queued)) {
             continue;
         }
-        let mut next = match new_attempt(&record.document, Utc::now()) {
+        let mut next = match new_attempt(&record.document, affinidi_time::now()) {
             Ok(next) => next,
             Err(e) => {
                 warn!(push = %record.id, error = %e, "cannot issue a new attempt at the push");
