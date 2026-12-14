@@ -5140,7 +5140,8 @@ pub(crate) enum ContextCommands {
         /// New name
         #[arg(long)]
         name: Option<String>,
-        /// Set the DID for this context
+        /// Set the DID for this context: one the VTA holds in it, of a class
+        /// that may be its identity (as `update-did` requires).
         #[arg(long, conflicts_with = "clear_did")]
         did: Option<String>,
         /// Clear this context's DID, leaving it with no identity of its own.

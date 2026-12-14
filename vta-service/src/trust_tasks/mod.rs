@@ -6707,6 +6707,47 @@ mod response_coverage {
         );
     }
 
+    /// `contexts/update/1.0` holds a `did` to the rule of `update-did/1.2`: a
+    /// DID the context holds is set, one it does not hold is refused and the
+    /// request changes nothing, its name included.
+    #[tokio::test]
+    async fn contexts_update_sets_only_a_did_the_context_holds() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let vta_did = state.config.read().await.vta_did.clone().expect("vta_did");
+        a_context(&state, "cov-update-held").await;
+        let held = a_held_did_key(&state, "cov-update-held", "z6MkCovUpdateHeld").await;
+        for (did, accepted) in [
+            ("did:web:nobody-holds-this.example", false),
+            (held.as_str(), true),
+        ] {
+            let body = signed_body(
+                t::TASK_CONTEXTS_UPDATE_1_0,
+                &vta_did,
+                json!({ "id": "cov-update-held", "name": did, "did": did }),
+            );
+            let outcome = super::dispatch_trust_task_core(
+                &state,
+                &crate::test_support::super_admin_claims(),
+                &body,
+                transport::TransportConfidentiality::HopByHop,
+            )
+            .await;
+            let doc: Value = serde_json::from_slice(&outcome.body).expect("a response document");
+            let ctx = crate::contexts::get_context(&state.contexts_ks, "cov-update-held")
+                .await
+                .unwrap()
+                .unwrap();
+            if accepted {
+                assert_eq!(ctx.did.as_deref(), Some(did), "{doc}");
+                assert_eq!(ctx.name, did, "{doc}");
+            } else {
+                assert_eq!(doc["payload"]["code"], "malformedRequest", "{did}: {doc}");
+                assert_eq!(ctx.did, None, "{doc}");
+                assert_eq!(ctx.name, "cov-update-held", "{doc}");
+            }
+        }
+    }
+
     /// `update-did/1.1`: `did: null` clears the context's DID and the record
     /// comes back with `did` absent — not `null`, not `""` — and clearing again
     /// succeeds.
