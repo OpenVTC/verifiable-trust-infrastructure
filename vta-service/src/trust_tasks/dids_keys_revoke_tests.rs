@@ -1354,7 +1354,9 @@ async fn the_offline_lift_refuses_while_any_plan_holding_the_mark_exists() {
 /// #3279 third review, L1 (*Conformance* item 1): an upgrade's
 /// `previousKeys: revoke` that stops between its marks and holding its entry
 /// keeps its keys out of force, as `vta/dids/keys/revoke` does: `settle`
-/// keys on the change (`revokeKey`), not the task.
+/// keys on the change (`revokeKey`), not the task. Its marks say the level-1
+/// key's one admission is spent, so it is set aside rather than handed back
+/// to a request that could only be refused (#3279 final review, #3241).
 #[tokio::test]
 async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
     use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
@@ -1384,9 +1386,16 @@ async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
     assert!(
         matches!(
             r,
-            Some(crate::operations::did_webvh::key_role_reconcile::Reconciled::Released)
+            Some(crate::operations::did_webvh::key_role_reconcile::Reconciled::SetAside)
         ),
         "{r:?}"
+    );
+    assert!(
+        matches!(
+            h.plans().get(&preview_id).await.unwrap().unwrap().state,
+            vta_key_roles::plan::PlanState::Aborted { .. }
+        ),
+        "set aside"
     );
     assert!(
         pending_retirements(&h.state.keys_ks)
@@ -1396,5 +1405,12 @@ async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
             .any(|(id, _)| id == &added),
         "the mark is kept"
     );
+    assert!(!in_force(&h, &added).await);
+    // Not orphaned while the set-aside plan stands: the resolver keeps it.
+    let orphans =
+        crate::operations::did_webvh::key_role_reconcile::resolve_orphaned_marks(&deps, "test")
+            .await
+            .unwrap();
+    assert!(orphans.is_empty(), "{orphans:?}");
     assert!(!in_force(&h, &added).await);
 }

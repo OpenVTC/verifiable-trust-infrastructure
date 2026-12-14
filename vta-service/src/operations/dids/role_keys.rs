@@ -380,8 +380,13 @@ pub async fn lift_orphaned_mark(
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
 }
 
-/// Lift the pending retirement of `key_id`, whatever it names.
-pub async fn lift_pending_retirement(
+/// Lift the pending retirement of `key_id`, whatever it names: a test's
+/// stand-in for the operator's lift. Never for the running VTA, which gives up
+/// only its own plan's claim on a mark ([`release_in`]), nor for the
+/// break-glass `vta key-roles marks lift`, which lifts only a mark every
+/// claim of which is an orphan ([`lift_orphaned_mark`]; #3279 final review).
+#[cfg(test)]
+pub(crate) async fn lift_pending_retirement(
     keys_ks: &KeyspaceHandle,
     key_id: &str,
 ) -> Result<(), AppError> {
@@ -1597,6 +1602,25 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
             }
         })
         .collect()
+}
+
+/// Whether `preview_id` holds a claim on any pending retirement: its apply
+/// got as far as marking, which a raise does only after signing its entry.
+#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+pub(crate) async fn holds_marks(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<bool, AppError> {
+    Ok(!marks_of(keys_ks, preview_id).await?.is_empty())
+}
+
+/// Whether `plan` raises a level-1 identity (`vta/dids/upgrade`), whose entry
+/// is signed by the level-1 update key's one admission.
+#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+pub(crate) fn is_raise_plan(plan: &Plan) -> bool {
+    let task = vta_key_roles::plan::bare(&plan.type_uri);
+    task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
 }
 
 /// Whether `plan` is a revocation for compromise: its change revokes a key

@@ -1910,6 +1910,14 @@ records `autoRetire` (absent in the request reads as true) and its
   kept and alerted; resending the request finishes it — or, once the plan
   has lapsed, previewing the revocation again — and a lapsed plan's marks
   are orphans the identity still lists, which only an operator lifts.
+  An upgrade is the exception (#3279 final review): it marks only after
+  signing its entry, so its marks say the level-1 update key's one admission
+  is spent and a resend could only be refused. `settle` sets it aside
+  (`Reconciled::SetAside`), as a raise whose signature is spent is (#3241),
+  keeping its marks — the set-aside plan still exists, so they are not
+  orphans — and the alert names the way on: rotate the level-1 update key
+  (`vta/webvh/dids/rotate-keys`), then preview the upgrade again. The
+  whole-row `lift_pending_retirement` is now test-only.
 - **Sessions.** The handler kicks the collector on every apply that may have
   marked keys out of force — applied, being applied or unconfirmed — and the
   reconciler kicks it when it completes a change (#3279 review, L7). A
