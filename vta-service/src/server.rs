@@ -3602,7 +3602,10 @@ async fn init_auth(
                         Err(e) => warn!("could not extract signing public key for validation: {e}"),
                     }
                 }
-                for id in self_secret_ids(&vta_did, signing_key.fragment()) {
+                for id in crate::operations::own_identity::self_secret_ids(
+                    &vta_did,
+                    signing_key.fragment(),
+                ) {
                     let mut secret = signing_secret.clone();
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
@@ -3634,7 +3637,9 @@ async fn init_auth(
                         Err(e) => warn!("could not extract KA public key for validation: {e}"),
                     }
                 }
-                for id in self_secret_ids(&vta_did, ka_key.fragment()) {
+                for id in
+                    crate::operations::own_identity::self_secret_ids(&vta_did, ka_key.fragment())
+                {
                     let mut secret = ka_secret.clone();
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
@@ -3941,20 +3946,6 @@ async fn publish_own_webs_identity(state: &AppState) {
             "could not publish this VTA's did:webs; the host must allow self-registration on \
              its domain (`[[hosting.webs_self_register]]`). Retried at the next boot"
         ),
-    }
-}
-
-/// The ids the VTA registers one of its own secrets under: the method id in its
-/// document — under the bare DID, for a did:scid (VTI-KEY-161) — and, where the
-/// configured DID carries a `src`, the same id with it, which is how this VTA
-/// names the key when it signs as that DID URL (VTI-KEY-163).
-fn self_secret_ids(vta_did: &str, fragment: &str) -> Vec<String> {
-    let bare = format!("{}#{fragment}", vta_sdk::did_scid::strip_src(vta_did));
-    let presented = format!("{vta_did}#{fragment}");
-    if presented == bare {
-        vec![bare]
-    } else {
-        vec![bare, presented]
     }
 }
 

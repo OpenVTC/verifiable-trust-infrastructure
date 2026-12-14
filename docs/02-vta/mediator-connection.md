@@ -155,14 +155,20 @@ and the refusal apply under either DID, and the completion reads the log's
 records. If the log cannot be found, or its DID record is missing, the refusal
 stays and an alert is raised.
 
-What the completion does not do for a `did:scid` VTA is complete a staged
-rotation of its own keys. Its live secrets are held under the `did:scid`'s
-method ids, which the swap does not reach. Such a rotation stays pending and
-refused, with an alert, until a restart, whose boot recovery promotes it.
+A rotation of a `did:scid` VTA's own keys works exactly as a `did:webvh` VTA's
+does. The rotation is recognised as the VTA's own by identity, so it is held
+for its publish, and the boot recovery holds an unconfirmed one. The entry is
+published signed as the `did:scid`, with the key the served document lists.
+The completion runs in-process, at once, from the background retry, on the
+next update or at boot. It reads the log's records: its `published` marker,
+its staging records and its published document. It signs as the `did:scid`.
 
-A rotation of a `did:scid` VTA's own keys is also not held for its publish the
-way a `did:webvh` VTA's is: it swaps at once, as before. Bringing `did:scid`
-VTAs the remote-first rotation is open work.
+The VTA's live secrets are held under the `did:scid`'s method ids: the bare
+`did:scid`, and also the `src` form when the configured DID carries one. The
+swap retires the replaced keys under those ids and installs the successors
+there. It also ends the live session and makes the push re-issue due, which is
+recorded for the identity. Nothing is ever held under the log's ids, so every
+signer and every door reads the successor.
 
 While a rotation is pending, the supervisor opens a session with the keys held
 only if the host answered `did/info` with the version before the rotation:

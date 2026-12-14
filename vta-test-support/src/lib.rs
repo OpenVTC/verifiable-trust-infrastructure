@@ -305,11 +305,40 @@ type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Strin
 
 /// The document `did` has at the head of a log this host serves, if it serves
 /// one for it.
+///
+/// A `did:scid:vh:1` issuer is served by the `did:webvh` log carrying its
+/// SCID that lists it in `alsoKnownAs` (VTI-KEY-164, VTI-KEY-166), its
+/// document read as a resolver reads the did:scid: the log's head with every
+/// id under the did:scid (VTI-KEY-161). So a did:scid VTA's requests are
+/// verified against what the host serves, as a did:webvh VTA's are.
 fn served_document(logs: &StubHeads, did: &str) -> Option<serde_json::Value> {
+    let scid_identity = vta_sdk::did_scid::is_scid(did).then(|| vta_sdk::did_scid::identity(did));
     logs.lock().unwrap().values().find_map(|log| {
         let head: serde_json::Value =
             serde_json::from_str(log.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
-        (head["state"]["id"] == did).then(|| head["state"].clone())
+        let state = &head["state"];
+        if state["id"] == did {
+            return Some(state.clone());
+        }
+        let bare = scid_identity.as_deref()?;
+        let webvh = state["id"].as_str()?;
+        if vta_sdk::did_scid::scid_forms(webvh)?.0 != bare {
+            return None;
+        }
+        let listed = state["alsoKnownAs"].as_array().is_some_and(|aka| {
+            aka.iter().any(|a| {
+                a.as_str()
+                    .is_some_and(|a| vta_sdk::did_scid::identity(a) == bare)
+            })
+        });
+        if !listed {
+            return None;
+        }
+        let text = serde_json::to_string(state)
+            .ok()?
+            .replace(&format!("\"{webvh}\""), &format!("\"{bare}\""))
+            .replace(&format!("\"{webvh}#"), &format!("\"{bare}#"));
+        serde_json::from_str(&text).ok()
     })
 }
 

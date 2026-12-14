@@ -1294,12 +1294,15 @@ async fn material_of_a_record_named_refused(
     public_key: &str,
 ) -> Result<bool, AppError> {
     use crate::operations::own_identity as own;
-    // Keyed by the names' generation and the keyspace's write ticket: a
+    // Keyed by the names' generation, the keyspace and its write ticket: a
     // write to any key record (a new copy of refused material) or a change
     // of the names discards it; with a write in flight nothing is cached.
+    // The keyspace too, as the cache is process-wide and a ticket counts
+    // one keyspace's writes (#3292 review, L-b).
+    let scope = keys_ks.cache_scope();
     let ticket = keys_ks.cache_ticket();
     if let Some(ticket) = ticket
-        && let Some(material) = own::named_material_cached(ticket)
+        && let Some(material) = own::named_material_cached((scope, ticket))
     {
         return Ok(material.contains(public_key));
     }
@@ -1323,7 +1326,7 @@ async fn material_of_a_record_named_refused(
     if let Some(ticket) = ticket
         && keys_ks.ticket_is_current(ticket)
     {
-        own::cache_named_material(generation, ticket, material);
+        own::cache_named_material(generation, (scope, ticket), material);
     }
     Ok(found)
 }

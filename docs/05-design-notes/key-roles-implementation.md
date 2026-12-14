@@ -2397,6 +2397,42 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   unreachable — fail closed, by choice; and a boot whose recovery
   of staged rotations errors closes only the resolver's door (the refusal
   carries no material) until the first completion attempt decides.
+- **A `did:scid` VTA's own rotation behaves as a `did:webvh` VTA's.** This
+  closes the gap #3292 left open, where completion stayed refused until a
+  restart. The VTA is configured as its `did:scid`, and its records are
+  named under its `did:webvh` log.
+  - **Recognised by identity.** `rotate_did_webvh_keys`, the update's
+    completion and the boot recovery (`recover`) all compare
+    `own_identity::own_identity_key`. A raw comparison took the rotation for
+    another DID's, and it was swapped at the commit, before any publish.
+  - **Completed in-process, without a restart.** The completion is called
+    with the configured DID. It finds the log (`webvh_store::log_did_for`)
+    and locks it. It reads the log's records: the `published` marker, the
+    staging records, the published document and the boot recovery's `only`.
+    It signs as the `did:scid`.
+  - **The live secret ids are the `did:scid`'s.** `own_identity::live_secret_ids`
+    and `as_live_secrets` map log method ids to the ids the VTA holds
+    (`self_secret_ids`, moved out of `server.rs`). Both the swap
+    (`install_own_identity`) and the completion map through them, so the
+    swap, the session end and every gate reach the keys the signers read.
+  - **L-a.** `OWN_PUSH_REISSUE_DUE` is keyed by identity, so a re-issue
+    that the log's rotation sets is read by the push gates under the
+    `did:scid`.
+  - **L-b.** The named-material cache is keyed by the keyspace's
+    `cache_scope()` (`vti_common::store`, unique per keyspace in the
+    process) and its ticket, so two stores in one process no longer share a
+    scan.
+  - **Tests.** The stub host verifies a `did:scid` issuer against the log
+    it serves, read under the `did:scid`. The tests are:
+    - `a_did_scid_vtas_own_rotation_publishes_then_swaps_its_live_keys`:
+      publishes, swaps, and then the successor signs an update the host
+      accepts;
+    - `a_did_scid_vtas_lost_publish_reply_is_completed_in_process`: the
+      refused key signs nothing, then the completion swaps and the
+      successor signs;
+    - `a_staged_rotation_of_a_did_scid_vta_completes_after_a_failed_boot_recovery`;
+    - `own_identity::tests::{a_did_scid_vtas_log_ids_map_to_its_live_secret_ids, the_push_reissue_is_due_for_an_identity}`;
+    - `vti_common` `the_cache_scope_names_one_keyspace_of_one_store`.
 
 **Step 10e, as built (`keys/list` states a planned rotation).** Before it,
 `includeHistory` read every change from the verified history alone

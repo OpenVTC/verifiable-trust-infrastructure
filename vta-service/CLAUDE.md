@@ -174,7 +174,10 @@ When adding a flow, add it here and a line to the root index.
   authorization (#3284 review); every teardown cancels the end signal, stops
   the ATM's authentication task and empties its copy of the own keys
   (`DIDCommBridge::tear_down_session`). A rotation of the VTA's own hosted
-  `did:webvh` publishes first, signed by the key the served document lists,
+  `did:webvh` — or of a `did:scid` VTA's log, recognised by
+  `own_identity::own_identity_key`, never a string compare, its live secrets
+  swapped under the did:scid's ids (`own_identity::as_live_secrets`) —
+  publishes first, signed by the key the served document lists,
   and swaps only once the host has it (`complete_own_rotation` finishes one
   left unconfirmed: at once in the rotation's own task, then from the
   background retry while it is pending (`own_rotation_pending`), on the next update of

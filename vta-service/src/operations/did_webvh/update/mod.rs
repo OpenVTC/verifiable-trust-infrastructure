@@ -3762,12 +3762,274 @@ mod pre_rotation_e2e_tests {
         assert!(store_door_admits(&ts, &id).await, "loads once it has read");
     }
 
-    /// #3292 re-review, N-S1: a staged rotation of a did:scid VTA's own keys
-    /// is not completed here (its live secrets are held under the
-    /// did:scid's ids, which the swap does not reach): the attempt fails and
-    /// the refusal stands, for a restart's boot recovery to promote it.
+    /// This VTA's own identity as a did:scid VTA's: its did:webvh log lists
+    /// the did:scid in `alsoKnownAs` and is served by the stub host — which
+    /// verifies a did:scid issuer's proofs against that log, read under the
+    /// did:scid — and the live secrets are held under the did:scid's method
+    /// ids, as `server.rs` loads them (`self_secret_ids`). Returns the host,
+    /// a bridge signing as the did:scid, the live secrets, the slot and the
+    /// did:scid.
+    async fn host_as_own_scid(
+        ts: &TestStore,
+        engine: &crate::keys::engine::KeyEngine,
+        resolver: &mut DIDCacheClient,
+        did: &str,
+    ) -> (
+        vta_test_support::StubWebvhHost,
+        Arc<DIDCommBridge>,
+        affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+        String,
+        String,
+    ) {
+        use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolver};
+        use didwebvh_rs::log_entry::LogEntryMethods as _;
+        // The log lists its did:scid from its creation.
+        let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        let head = state_from_jsonl(&log).unwrap();
+        let doc = head
+            .log_entries()
+            .last()
+            .unwrap()
+            .log_entry
+            .get_did_document()
+            .unwrap();
+        let (bare, _) = vta_sdk::did_scid::scid_forms(did).expect("a did:webvh");
+        assert!(
+            doc["alsoKnownAs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v
+                    .as_str()
+                    .is_some_and(|v| vta_sdk::did_scid::identity(v) == bare))),
+            "the log lists its did:scid"
+        );
+        let identity = crate::webvh_store::ScidIdentity::of(did, true, true).expect("a did:webvh");
+        crate::webvh_store::store_scid_identity(&ts.webvh_ks, &identity)
+            .await
+            .unwrap();
+        let (host, _, by_log_ids, mnemonic) = host_as_own(ts, engine, resolver, did).await;
+        let scid_did = identity.scid_did.clone();
+        let (shared, _t) = ThreadedSecretsResolver::new(None).await;
+        for f in ["key-0", "key-1"] {
+            let mut secret = by_log_ids
+                .get_secret(&format!("{did}#{f}"))
+                .await
+                .expect("held under the log id");
+            secret.id = format!("{scid_did}#{f}");
+            shared.insert(secret).await;
+        }
+        let bridge = Arc::new(DIDCommBridge::placeholder());
+        bridge.set_document_signer(Arc::new(shared.clone()), format!("{scid_did}#key-0"));
+        (host, bridge, shared, mnemonic, scid_did)
+    }
+
+    /// The public key held under `held_id`, if any, and the one the active
+    /// record `record_id` names.
+    async fn held_at_and_recorded(
+        ts: &TestStore,
+        holder: &affinidi_tdk::secrets_resolver::ThreadedSecretsResolver,
+        held_id: &str,
+        record_id: &str,
+    ) -> (Option<String>, String) {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let held = holder
+            .get_secret(held_id)
+            .await
+            .map(|s| s.get_public_keymultibase().unwrap());
+        let recorded = ts
+            .keys_ks
+            .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(record_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.status, vta_sdk::keys::KeyStatus::Active);
+        (held, recorded.public_key)
+    }
+
+    /// Whether `secret` signs a Trust Task as `issuer`, as a request.
+    async fn signs(secret: &affinidi_tdk::secrets_resolver::secrets::Secret, issuer: &str) -> bool {
+        let mut doc = serde_json::json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "issuer": issuer,
+            "recipient": "did:example:peer",
+            "issuedAt": "2026-12-14T00:00:00Z",
+            "payload": {},
+        });
+        crate::trust_tasks::sign_as_authentication(
+            secret,
+            &mut doc,
+            vti_common::trust_task::envelope::EnvelopeRole::Request,
+        )
+        .await
+    }
+
+    /// A rotation of a did:scid VTA's own keys is this VTA's own rotation
+    /// (its log is the did:webvh carrying the same SCID): published to a host
+    /// that verifies the request against what it serves, signed by the key
+    /// the served document lists, as the did:scid — then the successors are
+    /// swapped into the did:scid's live secret ids, and nothing is held under
+    /// the log's ids. The successor then signs the next update, which the host
+    /// accepts. Compared as strings, the rotation was taken for another DID's
+    /// and swapped into the log's ids before any publish: the replaced keys
+    /// stayed live under the did:scid's.
     #[tokio::test]
-    async fn a_staged_rotation_of_a_did_scid_vta_stays_refused() {
+    async fn a_did_scid_vtas_own_rotation_publishes_then_swaps_its_live_keys() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let ctx_id = "ctx-rotate-self-scid-hosted";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic, scid_did) =
+            host_as_own_scid(&ts, &seed_store, &mut resolver, &did).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let live = format!("{scid_did}#key-0");
+        let record = format!("{did}#key-0");
+        let (old, _) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+
+        sleep(VERSION_TIME_GAP).await;
+        let result = rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&scid_did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect("published with the served key, then swapped");
+        assert_eq!(
+            host.served_version(&mnemonic).as_deref(),
+            Some(result.new_version_id.as_str()),
+            "the host serves the rotation"
+        );
+        let (held, recorded) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+        assert_ne!(Some(recorded.clone()), old, "promoted");
+        assert_eq!(
+            held,
+            Some(recorded),
+            "the successor is live under the did:scid"
+        );
+        for f in ["key-0", "key-1"] {
+            assert!(
+                shared.get_secret(&format!("{did}#{f}")).await.is_none(),
+                "nothing held under the log's id #{f}"
+            );
+        }
+        assert!(!super::own_rotation_pending(&scid_did));
+
+        // The successor signs the next update as the did:scid, and the host,
+        // verifying it against the rotation it serves, accepts it.
+        sleep(VERSION_TIME_GAP).await;
+        let next = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                ttl: Some(3600),
+                ..Default::default()
+            },
+            Some(&scid_did),
+            "test",
+        )
+        .await
+        .expect("signed by the successor");
+        assert_eq!(
+            host.served_version(&mnemonic).as_deref(),
+            Some(next.new_version_id.as_str())
+        );
+    }
+
+    /// A did:scid VTA's rotation whose publish landed but whose reply was
+    /// lost: the replaced key, refused by the host, signs nothing while the
+    /// rotation is pending, and the completion — run in-process as the
+    /// did:scid, reading the published document of its log — swaps the
+    /// successors into the did:scid's ids, out of which the retired key is
+    /// taken; the successor then signs.
+    #[tokio::test]
+    async fn a_did_scid_vtas_lost_publish_reply_is_completed_in_process() {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ctx_id = "ctx-rotate-self-scid-lost-reply";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic, scid_did) =
+            host_as_own_scid(&ts, &seed_store, &mut resolver, &did).await;
+        let host = Arc::new(host);
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let live = format!("{scid_did}#key-0");
+        let record = format!("{did}#key-0");
+        let (old, _) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+        let resolvable = Arc::new(AtomicBool::new(false));
+        // The published document is the log's, resolved under its did:webvh.
+        published_from_host(host.clone(), mnemonic.clone(), &did, resolvable.clone());
+
+        host.lose_next_publish_replies(1);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&scid_did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the reply was lost and the DID does not resolve");
+        assert!(super::own_rotation_pending(&scid_did));
+        assert!(crate::operations::own_identity::own_keys_refused(&scid_did));
+        let held_secret = shared.get_secret(&live).await.expect("still held");
+        assert_eq!(
+            held_at_and_recorded(&ts, &shared, &live, &record).await.0,
+            old
+        );
+        assert!(
+            !signs(&held_secret, &scid_did).await,
+            "the refused key signs nothing"
+        );
+        assert!(
+            !store_door_admits(&ts, &record).await,
+            "nor loads at the store's door"
+        );
+
+        resolvable.store(true, Ordering::SeqCst);
+        let promoted = super::rotate::complete_own_rotation_checked(
+            &deps,
+            &scid_did,
+            &vec![shared.clone()],
+            false,
+        )
+        .await
+        .expect("completed in-process");
+        assert!(promoted.contains(&record), "{promoted:?}");
+        assert!(!super::own_rotation_pending(&scid_did));
+        let (held, recorded) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+        assert_ne!(Some(recorded.clone()), old, "promoted");
+        assert_eq!(held, Some(recorded), "and swapped in under the did:scid");
+        assert!(shared.get_secret(&record).await.is_none());
+        let successor = shared.get_secret(&live).await.expect("the successor");
+        assert!(signs(&successor, &scid_did).await, "the successor signs");
+    }
+
+    /// #3292 re-review, N-S1, now completed: a did:scid VTA's staged,
+    /// unconfirmed rotation is held by the boot recovery (matched by
+    /// identity under the did:scid it is configured as); after a failed boot
+    /// recovery its keys are refused, and the completion runs in-process as
+    /// the did:scid — republished signed by the held key, then swapped —
+    /// with no restart.
+    #[tokio::test]
+    async fn a_staged_rotation_of_a_did_scid_vta_completes_after_a_failed_boot_recovery() {
         let ctx_id = "ctx-rotate-self-recovery-failed-scid-staged";
         let (ts, seed_store) = setup(ctx_id).await;
         let cfg = ts_app_config(&ts);
@@ -3775,12 +4037,16 @@ mod pre_rotation_e2e_tests {
         let mut resolver = build_resolver().await;
         let plain = dummy_bridge();
         let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
-        let (host, bridge, shared, _) = host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let (host, bridge, shared, mnemonic, scid_did) =
+            host_as_own_scid(&ts, &seed_store, &mut resolver, &did).await;
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
-        let (scid_did, _) = vta_sdk::did_scid::scid_forms(&did).expect("a did:webvh");
-        let id = format!("{did}#key-0");
+        let live = format!("{scid_did}#key-0");
+        let record = format!("{did}#key-0");
+        let (old, _) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+        let served_before = host.served_version(&mnemonic);
 
-        // A rotation left staged and unconfirmed.
+        // A rotation left staged and unconfirmed: its publish and its own
+        // completion's republish both refused.
         host.fail_next_publishes(2);
         sleep(VERSION_TIME_GAP).await;
         rotate_did_webvh_keys(
@@ -3788,28 +4054,46 @@ mod pre_rotation_e2e_tests {
             &auth,
             &scid,
             RotateDidWebvhKeysOptions::default(),
-            Some(&did),
+            Some(&scid_did),
             Some(Arc::new(vec![shared.clone()])),
             "test",
         )
         .await
         .expect_err("the publish was refused");
-        crate::operations::own_identity::clear_own_keys_refused(&did);
+        assert_eq!(host.served_version(&mnemonic), served_before);
+        assert_eq!(
+            held_at_and_recorded(&ts, &shared, &live, &record).await.0,
+            old,
+            "the served key stays live under the did:scid"
+        );
 
+        // A boot: the recovery holds the rotation as this VTA's own, asked
+        // under the did:scid; then one whose recovery failed.
+        let report = super::recover_staged_rotations(&ts.keys_ks, &ts.webvh_ks, Some(&scid_did))
+            .await
+            .unwrap();
+        assert!(report.held.contains(&record), "{report:?}");
+        assert!(report.promoted.is_empty(), "{report:?}");
         crate::operations::did_webvh::own_recovery_failed(&scid_did);
-        let failed = super::rotate::complete_own_rotation_checked(
+        assert!(!store_door_admits(&ts, &record).await, "refused");
+
+        let promoted = super::rotate::complete_own_rotation_checked(
             &deps,
             &scid_did,
             &vec![shared.clone()],
             false,
         )
         .await
-        .expect_err("not completed for a did:scid");
-        assert_eq!(failed.held, super::HeldKeys::Unknown, "{failed:?}");
-        assert!(crate::operations::did_webvh::own_rotation_pending(
+        .expect("completed in-process, no restart");
+        assert!(promoted.contains(&record), "{promoted:?}");
+        assert!(!crate::operations::did_webvh::own_rotation_pending(
             &scid_did
         ));
-        assert!(!store_door_admits(&ts, &id).await, "still refused");
+        assert_ne!(host.served_version(&mnemonic), served_before, "republished");
+        let (held, recorded) = held_at_and_recorded(&ts, &shared, &live, &record).await;
+        assert_ne!(Some(recorded.clone()), old, "promoted");
+        assert_eq!(held, Some(recorded), "swapped in under the did:scid");
+        assert!(store_door_admits(&ts, &record).await, "the successor loads");
     }
 
     /// #3292 re-review, N-L2: a staging record of the VTA's own DID that

@@ -694,6 +694,15 @@ impl KeyspaceHandle {
         self.writes().ticket() == Some(ticket)
     }
 
+    /// Which keyspace this handle's tickets count the writes of: the same
+    /// for every handle of one keyspace of one store, and unique in the
+    /// process otherwise. A ticket alone is a per-keyspace count, so a cache
+    /// held outside the handle (a process-wide one) keys by this as well, or
+    /// two stores' keyspaces at the same count would read each other's.
+    pub fn cache_scope(&self) -> u64 {
+        self.writes().scope()
+    }
+
     fn writes(&self) -> &generation::KeyspaceWrites {
         match self {
             KeyspaceHandle::Local(h) => &h.writes,
@@ -2372,6 +2381,27 @@ mod tests {
         assert!(
             !local_store_exists(&dir.path().join("does-not-exist")),
             "an absent directory holds no store"
+        );
+    }
+
+    /// A ticket counts one keyspace's writes, so two stores' keyspaces can
+    /// hand out the same one: the scope tells them apart, and is the same
+    /// for every handle of one keyspace.
+    #[tokio::test]
+    async fn the_cache_scope_names_one_keyspace_of_one_store() {
+        let (a, _da) = temp_store();
+        let (b, _db) = temp_store();
+        let a_keys = a.keyspace("keys").unwrap();
+        let b_keys = b.keyspace("keys").unwrap();
+        assert_eq!(a_keys.cache_ticket(), b_keys.cache_ticket());
+        assert_ne!(a_keys.cache_scope(), b_keys.cache_scope());
+        assert_ne!(
+            a_keys.cache_scope(),
+            a.keyspace("other").unwrap().cache_scope()
+        );
+        assert_eq!(
+            a_keys.cache_scope(),
+            a.keyspace("keys").unwrap().cache_scope()
         );
     }
 
