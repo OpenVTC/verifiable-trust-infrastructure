@@ -193,9 +193,10 @@ When adding a flow, add it here and a line to the root index.
   The messaging SDK reads own keys where `own_secret` never sees it (unpack,
   authcrypt pack, mediator authentication), so every TDK given the shared
   resolver gets `own_identity::gated_sdk_resolver`, which answers nothing for
-  a refused own key (#3298 review, M1), and whose task ending other than by
-  the SDK's `Terminate` is a `security_alert` (audited when built by
-  `gated_sdk_resolver_audited`); `own_secret_census` fails on an
+  a refused own key (#3298 review, M1), and whose task ending while a handle
+  lives — a panic, a cancellation, or the SDK's `Terminate`, since nothing
+  shuts `AppState.atm` down mid-life — is a `security_alert` (audited when
+  built by `gated_sdk_resolver_audited`); `own_secret_census` fails on an
   ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`,
   however rustfmt splits the chain across lines.
   The startup queue recovery runs inside `supervise`, past the own-rotation

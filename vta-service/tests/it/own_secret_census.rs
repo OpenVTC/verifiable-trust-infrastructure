@@ -284,24 +284,141 @@ fn production_part(text: &str) -> String {
     out
 }
 
-/// Occurrences of `pattern` outside `//` comments, whatever the whitespace
+/// Occurrences of `pattern` outside comments, whatever the whitespace
 /// between its tokens (#3298 review, low 3): the code is read with its
-/// comments dropped and every whitespace character removed, so a call chain
-/// rustfmt splits across lines (`.secrets_resolver()` on one, `.insert(` on
-/// the next) counts as the one-line form does. `pattern` itself holds no
-/// whitespace.
+/// comments dropped ([`strip_comments`]) and every whitespace character
+/// removed, so a call chain rustfmt splits across lines
+/// (`.secrets_resolver()` on one, `.insert(` on the next) counts as the
+/// one-line form does. `pattern` itself holds no whitespace.
 fn count_calls(text: &str, pattern: &str) -> usize {
     debug_assert!(
         !pattern.chars().any(char::is_whitespace),
         "a census pattern is matched against code with its whitespace removed"
     );
-    let code: String = text
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .flat_map(|code| code.chars())
+    let code: String = strip_comments(text)
+        .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
     code.matches(pattern).count()
+}
+
+/// `text` with its `//` and (nested) `/* */` comments replaced by a space,
+/// reading string, raw-string and char literals as literals (#3306 review):
+/// a `//` or `/*` inside `"https://…"` starts no comment, so a call later on
+/// that line is still counted.
+fn strip_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match c {
+            '/' if next == Some('/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            }
+            '/' if next == Some('*') => {
+                let mut depth = 0usize;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            }
+            '"' => {
+                // An ordinary (or byte) string: up to the unescaped `"`.
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '\\' {
+                        if let Some(&escaped) = chars.get(i + 1) {
+                            out.push(escaped);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+            }
+            'r' if raw_string_hashes(&chars, i).is_some() => {
+                // `r"…"`, `r#"…"#` (and `br…`): no escapes, ends at `"` and
+                // as many `#` as opened it.
+                let hashes = raw_string_hashes(&chars, i).unwrap_or(0);
+                let open = 1 + hashes + 1;
+                out.extend(&chars[i..i + open]);
+                i += open;
+                while i < chars.len() {
+                    if chars[i] == '"'
+                        && chars[i + 1..]
+                            .iter()
+                            .take(hashes)
+                            .filter(|&&h| h == '#')
+                            .count()
+                            == hashes
+                    {
+                        out.extend(&chars[i..i + 1 + hashes]);
+                        i += 1 + hashes;
+                        break;
+                    }
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '\'' => {
+                // A char literal (`'"'`, `'\''`), or a lifetime, left as is.
+                let len = if next == Some('\\') {
+                    chars[i + 2..]
+                        .iter()
+                        .position(|&ch| ch == '\'')
+                        .map(|p| p + 3)
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    Some(3)
+                } else {
+                    None
+                };
+                let len = len.unwrap_or(1).min(chars.len() - i);
+                out.extend(&chars[i..i + len]);
+                i += len;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The number of `#` of a raw string literal opening at `chars[i]` (an `r`
+/// not ending an identifier, then `#`s, then `"`); `None` when none opens.
+fn raw_string_hashes(chars: &[char], i: usize) -> Option<usize> {
+    let ident =
+        |at: Option<usize>| at.is_some_and(|j| chars[j].is_alphanumeric() || chars[j] == '_');
+    let before = i.checked_sub(1);
+    // `br"…"` is a raw string too; `bar"` is no literal.
+    let byte_prefix = before.is_some_and(|j| chars[j] == 'b') && !ident(i.checked_sub(2));
+    if ident(before) && !byte_prefix {
+        return None;
+    }
+    let hashes = chars[i + 1..].iter().take_while(|&&c| c == '#').count();
+    (chars.get(i + 1 + hashes) == Some(&'"')).then_some(hashes)
 }
 
 /// The census reads a call however rustfmt lays it out: a chain split across
@@ -322,6 +439,28 @@ fn the_census_matches_a_call_split_across_lines() {
 
     let commented = "// tdk.secrets_resolver()\n//     .insert(secret);\n";
     assert_eq!(count_calls(commented, ".secrets_resolver().insert"), 0);
+}
+
+/// A `//` inside a string literal starts no comment, so a call later on the
+/// line still counts; a `/* */` block comment, nested or across lines, hides
+/// the call inside it (#3306 review).
+#[test]
+fn the_census_reads_strings_and_block_comments() {
+    let url = "let u = \"https://example.com\"; tdk.secrets_resolver().insert(s).await;\n";
+    assert_eq!(count_calls(url, ".secrets_resolver().insert"), 1);
+    let raw = "let u = r#\"a \"// b\"#; tdk.secrets_resolver().insert(s).await;\n";
+    assert_eq!(count_calls(raw, ".secrets_resolver().insert"), 1);
+    let escaped = "let u = \"\\\"//\"; let q = '\"'; tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(escaped, ".secrets_resolver().insert"), 1);
+    let lifetime = "fn f<'a>(x: &'a str) { tdk.secrets_resolver().insert(s); }\n";
+    assert_eq!(count_calls(lifetime, ".secrets_resolver().insert"), 1);
+
+    let block = "/* tdk.secrets_resolver()\n    .insert(secret); */\n";
+    assert_eq!(count_calls(block, ".secrets_resolver().insert"), 0);
+    let nested = "/* outer /* inner */ tdk.secrets_resolver().insert(s); */ x();\n";
+    assert_eq!(count_calls(nested, ".secrets_resolver().insert"), 0);
+    let after = "/* gone */ tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(after, ".secrets_resolver().insert"), 1);
 }
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
