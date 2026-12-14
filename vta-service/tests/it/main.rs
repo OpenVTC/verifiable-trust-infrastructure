@@ -39,6 +39,7 @@ mod memory_audit;
 mod offline_cli_audit;
 mod openapi_schema_names;
 mod operation_budget;
+mod own_keys_refused_sdk;
 mod own_secret_census;
 mod payload_type_census;
 mod pending_presentation_trust_task;

@@ -5092,6 +5092,45 @@ mod pre_rotation_e2e_tests {
         assert_chain_validates(&ts, &did).await;
     }
 
+    /// #3298 review, L1: the own-rotation decision takes exactly this VTA's
+    /// own log — the configured DID, or the did:webvh log its `ScidIdentity`
+    /// names — never another log carrying the same SCID under another domain,
+    /// though the two are one identity to the identity-keyed maps.
+    #[tokio::test]
+    async fn only_the_logged_did_of_a_did_scid_vta_is_its_own() {
+        use super::rotate::is_own_log;
+        let ts = open_test_store().await;
+        let scid = "QmOwnLogScid";
+        let own_log = format!("did:webvh:{scid}:vta.example");
+        let other_log = format!("did:webvh:{scid}:elsewhere.example");
+        let identity = crate::webvh_store::ScidIdentity::of(&own_log, true, true).unwrap();
+        crate::webvh_store::store_scid_identity(&ts.webvh_ks, &identity)
+            .await
+            .unwrap();
+        let own = identity.scid_did.clone();
+        let ks = &ts.webvh_ks;
+
+        assert!(is_own_log(ks, &own, &own_log).await.unwrap());
+        assert!(
+            !is_own_log(ks, &own, &other_log).await.unwrap(),
+            "the same SCID under another domain is another log"
+        );
+        assert_eq!(
+            crate::operations::own_identity::own_identity_key(&other_log),
+            crate::operations::own_identity::own_identity_key(&own),
+            "one identity to the maps, all the same"
+        );
+        // A did:webvh VTA: its own DID only.
+        assert!(is_own_log(ks, &own_log, &own_log).await.unwrap());
+        assert!(!is_own_log(ks, &own_log, &other_log).await.unwrap());
+        // A did:scid with no stored identity has no log here.
+        assert!(
+            !is_own_log(ks, "did:scid:vh:1:QmUnknownScid", &other_log)
+                .await
+                .unwrap()
+        );
+    }
+
     /// An internal (non-extractable) method key is never replaced by a
     /// derived one: the rotation is refused and nothing is published.
     #[tokio::test]

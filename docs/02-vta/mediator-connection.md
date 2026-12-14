@@ -141,7 +141,16 @@ a key whose record cannot be read is refused too.
 
 The refusal covers keys loaded from the store (issued credentials, the
 authorization credential, the sealed-transfer producer key) as well as those
-it signs replies and requests with. If the attempt finds nothing staged, it
+it signs replies and requests with. It covers the messaging SDK too. The SDK
+reads the VTA's keys inside its own code: to decrypt a `vault/upsert` sealed
+secret, to encrypt a `vault/release` or `vault/proxy-login` answer, and to
+authenticate to the mediator. So the SDK is given its keys through a gate
+(`own_identity::gated_sdk_resolver`) that answers nothing for a refused key.
+While the refusal stands, nothing is decrypted, encrypted or authenticated
+with those keys, and the operation fails before it changes anything. The
+startup queue recovery (`drain_inbox_on_start`, `--flush-queues`), which
+authenticates to the mediator, waits for the refusal to end and runs before
+the first connect after it. If the attempt finds nothing staged, it
 clears the pending rotation and the refusal. If it finds a staged rotation and
 reads every key that rotation replaces, the refusal narrows to those keys,
 which is what a boot that could read them presumes. If it cannot read one of
@@ -156,7 +165,11 @@ records. If the log cannot be found, or its DID record is missing, the refusal
 stays and an alert is raised.
 
 A rotation of a `did:scid` VTA's own keys works exactly as a `did:webvh` VTA's
-does. The rotation is recognised as the VTA's own by identity, so it is held
+does. The rotation is recognised as the VTA's own when it is of exactly the
+VTA's log: the configured DID, or the `did:webvh` log its stored `did:scid`
+identity names. Another log with the same SCID, under another domain, is not
+the VTA's own, though the refusal and pending maps treat the two as one
+identity. So the rotation is held
 for its publish, and the boot recovery holds an unconfirmed one. The entry is
 published signed as the `did:scid`, with the key the served document lists.
 The completion runs in-process, at once, from the background retry, on the

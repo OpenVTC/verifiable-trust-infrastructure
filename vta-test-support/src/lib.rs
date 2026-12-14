@@ -311,6 +311,19 @@ type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Strin
 /// document read as a resolver reads the did:scid: the log's head with every
 /// id under the did:scid (VTI-KEY-161). So a did:scid VTA's requests are
 /// verified against what the host serves, as a did:webvh VTA's are.
+///
+/// A stub, not a resolver. What it leaves out:
+/// - **`alsoKnownAs` is required.** A did:scid issuer is served only by a log
+///   that lists it; whatever a resolver would make of a log that does not,
+///   this stub finds no document, so a test of an unlisted alias needs
+///   another host.
+/// - **No resolver cache.** Every request is checked against the head as it
+///   is now; a host whose resolver still holds the previous document — the
+///   window a rotation's publish-then-swap exists for — is not modelled.
+/// - **No deactivation check.** A deactivated log's head is served like any
+///   other.
+/// - **No `src` routing.** A `?src=` on the issuer is ignored: every log the
+///   stub holds is searched for the SCID, wherever `src` points.
 fn served_document(logs: &StubHeads, did: &str) -> Option<serde_json::Value> {
     let scid_identity = vta_sdk::did_scid::is_scid(did).then(|| vta_sdk::did_scid::identity(did));
     logs.lock().unwrap().values().find_map(|log| {

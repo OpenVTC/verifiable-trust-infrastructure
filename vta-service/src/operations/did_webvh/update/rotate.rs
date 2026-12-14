@@ -151,16 +151,18 @@ pub async fn rotate_did_webvh_keys(
     // inert staging records nothing uses, and the replaced keys work as
     // before: they are retired by the publish that names their successors,
     // and that publish is their last use (VTI-KEY-122, VTI-KEY-125).
-    // Compared as identities (`own_identity_key`): a did:scid VTA is
-    // configured as its did:scid, and its log is the did:webvh log carrying
-    // the same SCID — one identity, deferred and swapped exactly as a
-    // did:webvh VTA's. Compared as strings, the rotation was taken for
-    // another DID's: swapped at the commit, before any publish, into ids
-    // nothing signs under, so the replaced keys stayed live.
-    let own_identity = vta_did.is_some_and(|own| {
-        crate::operations::own_identity::own_identity_key(own)
-            == crate::operations::own_identity::own_identity_key(&record.did)
-    });
+    // This VTA's own log ([`is_own_log`]): a did:scid VTA is configured as
+    // its did:scid, and its log is the did:webvh log its `ScidIdentity`
+    // names — deferred and swapped exactly as a did:webvh VTA's. Compared as
+    // strings, the rotation was taken for another DID's: swapped at the
+    // commit, before any publish, into ids nothing signs under, so the
+    // replaced keys stayed live.
+    let own_identity = match vta_did {
+        Some(own) => is_own_log(deps.webvh_ks, own, &record.did)
+            .await
+            .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+        None => false,
+    };
     let deferred = own_identity && record.server_id != "serverless";
 
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
@@ -823,6 +825,27 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
     true
 }
 
+/// Whether `did`, a log DID this VTA holds, is this VTA's own (`own_did`,
+/// as configured): the same DID, or — a did:scid VTA — the did:webvh log its
+/// stored `ScidIdentity` names (`webvh_store::log_did_for`). Exactly that
+/// log, never any DID carrying the same SCID (#3298 review, L1): another log
+/// of that SCID, under another domain, is not this VTA's identity, and its
+/// rotation is never deferred or swapped into this VTA's live keys. The maps
+/// keyed by identity (`own_identity::own_identity_key`) stay so keyed.
+pub(crate) async fn is_own_log(
+    webvh_ks: &KeyspaceHandle,
+    own_did: &str,
+    did: &str,
+) -> Result<bool, AppError> {
+    if did == own_did {
+        return Ok(true);
+    }
+    Ok(webvh_store::log_did_for(webvh_ks, own_did)
+        .await?
+        .as_deref()
+        == Some(did))
+}
+
 /// Finish, at boot, every rotation a crash interrupted between its log write
 /// and its promotion.
 ///
@@ -840,8 +863,10 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
 /// need an operator, not a guess.
 ///
 /// `own_did` is this VTA's own DID, as configured: a `did:scid`'s rotations
-/// are its `did:webvh` log's, matched by identity
-/// (`own_identity::own_identity_key`). A rotation of it that its local log
+/// are its `did:webvh` log's, matched exactly ([`is_own_log`]); an
+/// undecodable staging record is still taken as its own by identity
+/// (`own_identity::own_identity_key`), which fails the recovery closed. A
+/// rotation of it that its local log
 /// commits but whose entry is not confirmed published (its hosting server's
 /// `published` marker short of the local head) is held, not promoted: the
 /// served document still lists the replaced keys, which the VTA keeps until
@@ -972,14 +997,16 @@ async fn recover(
         let publishes = |k: &Option<String>| k.as_deref() == Some(staged.public_key.as_str());
 
         if history.last().is_some_and(|(_, k)| publishes(k)) {
-            // As an identity: a did:scid VTA's own staging records are
-            // named under its did:webvh log, which a raw comparison with the
-            // configured did:scid never matched, so its unconfirmed rotation
-            // was promoted at boot unheld.
-            if own_did.is_some_and(|own| {
-                crate::operations::own_identity::own_identity_key(own)
-                    == crate::operations::own_identity::own_identity_key(did)
-            }) && let Some((head, _)) = history.last()
+            // Its own log ([`is_own_log`]): a did:scid VTA's own staging
+            // records are named under its did:webvh log, which a raw
+            // comparison with the configured did:scid never matched, so its
+            // unconfirmed rotation was promoted at boot unheld.
+            let own = match own_did {
+                Some(own) => is_own_log(webvh_ks, own, did).await?,
+                None => false,
+            };
+            if own
+                && let Some((head, _)) = history.last()
                 && !own_head_confirmed(webvh_ks, did, head).await?
             {
                 tracing::warn!(

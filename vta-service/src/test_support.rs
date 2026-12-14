@@ -1213,16 +1213,19 @@ async fn build_transport_state(
             .find(|id| id.ends_with(suffix))
     };
 
-    let mut builder = TDKConfig::builder().with_load_environment(false);
+    // As `server::init_auth` builds `AppState.atm`: the SDK reads the shared
+    // store through the own-key refusal gate (#3298 review, M1).
+    let mut builder = TDKConfig::builder()
+        .with_load_environment(false)
+        .with_secrets_resolver(
+            crate::operations::own_identity::gated_sdk_resolver(secrets_resolver.clone()).await,
+        );
     if let Some(dr) = did_resolver {
         builder = builder.with_did_resolver(dr.clone());
     }
     let tdk = TDKSharedState::new(builder.build().expect("TDK config"))
         .await
         .expect("TDK shared state");
-    for secret in &identity.secrets {
-        tdk.secrets_resolver().insert(secret.clone()).await;
-    }
     let atm = affinidi_tdk::messaging::ATM::new(
         ATMConfig::builder().build().expect("ATM config"),
         Arc::new(tdk),

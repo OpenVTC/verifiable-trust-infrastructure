@@ -175,7 +175,9 @@ When adding a flow, add it here and a line to the root index.
   the ATM's authentication task and empties its copy of the own keys
   (`DIDCommBridge::tear_down_session`). A rotation of the VTA's own hosted
   `did:webvh` — or of a `did:scid` VTA's log, recognised by
-  `own_identity::own_identity_key`, never a string compare, its live secrets
+  `rotate::is_own_log` (exactly the log its `ScidIdentity` names, never
+  another log of the same SCID; the maps stay keyed by
+  `own_identity::own_identity_key`), never a string compare, its live secrets
   swapped under the did:scid's ids (`own_identity::as_live_secrets`) —
   publishes first, signed by the key the served document lists,
   and swaps only once the host has it (`complete_own_rotation` finishes one
@@ -188,6 +190,13 @@ When adding a flow, add it here and a line to the root index.
   host that refused the held key's proof ends the live session too (S5). A
   session's outbox loops are aborted at its teardown (`SessionTasks`, S4);
   the REST push drain is the process's (`push::spawn_rest_push_drain`, S6).
+  The messaging SDK reads own keys where `own_secret` never sees it (unpack,
+  authcrypt pack, mediator authentication), so every TDK given the shared
+  resolver gets `own_identity::gated_sdk_resolver`, which answers nothing for
+  a refused own key (#3298 review, M1); `own_secret_census` fails on an
+  ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`.
+  The startup queue recovery runs inside `supervise`, past the own-rotation
+  gate, and never while the keys are refused (`startup_recovery_may_run`).
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,

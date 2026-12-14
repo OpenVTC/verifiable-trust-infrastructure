@@ -2401,10 +2401,35 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   closes the gap #3292 left open, where completion stayed refused until a
   restart. The VTA is configured as its `did:scid`, and its records are
   named under its `did:webvh` log.
-  - **Recognised by identity.** `rotate_did_webvh_keys`, the update's
-    completion and the boot recovery (`recover`) all compare
-    `own_identity::own_identity_key`. A raw comparison took the rotation for
-    another DID's, and it was swapped at the commit, before any publish.
+  - **Recognised as its own log.** `rotate_did_webvh_keys`, the update's
+    completion and the boot recovery (`recover`) all ask
+    `rotate::is_own_log`: the configured DID, or exactly the log
+    `webvh_store::log_did_for` names. A raw comparison took the rotation for
+    another DID's, and it was swapped at the commit, before any publish. An
+    identity comparison (`own_identity_key`) took any log with the same SCID
+    as its own (review L1). The refusal, pending and re-issue maps stay keyed
+    by identity, and an undecodable staging record is still matched by
+    identity, which fails closed.
+  - **The messaging SDK is gated (review M1).** `AppState.atm`'s TDK reads
+    the VTA's own keys inside the SDK, where `own_secret` never sees the
+    read: the `vault/upsert` unseal, the `vault/release` and
+    `vault/proxy-login` authcrypt pack, and the mediator authentication of the
+    startup queue recovery. Its resolver is now
+    `own_identity::gated_sdk_resolver` over the shared store. That is a proxy
+    task on `ThreadedSecretsResolver::new(Some(tx))`: while an own key is
+    refused (`own_keys_refused`), `get_secret` answers `None` and
+    `find_secrets` leaves the key out. Writes and removals pass through in
+    order, and a failed read answers nothing. The one ask a refusal allows
+    does not lift the gate, because it signs through `own_secret`. The
+    startup recovery moved into `supervise`, past the own-rotation gate, and
+    runs once only when `server::startup_recovery_may_run`.
+    `own_secret_census::every_resolver_handed_to_the_sdk_is_gated` fails on
+    a `with_secrets_resolver` without the gate, and on any unlisted
+    `secrets_resolver().insert`. Each listed insert states why it holds no
+    refused key: the session ATM is built from `session_secrets` under
+    `OWN_SECRETS_LOCK`, past the gate; the transient handshake reads through
+    `own_secret`; the collector and watch addresses hold other DIDs' keys;
+    `vta status` runs offline.
   - **Completed in-process, without a restart.** The completion is called
     with the configured DID. It finds the log (`webvh_store::log_did_for`)
     and locks it. It reads the log's records: the `published` marker, the
@@ -2432,7 +2457,15 @@ is used for nothing, a session it opened included (VTI-KEY-125).
       successor signs;
     - `a_staged_rotation_of_a_did_scid_vta_completes_after_a_failed_boot_recovery`;
     - `own_identity::tests::{a_did_scid_vtas_log_ids_map_to_its_live_secret_ids, the_push_reissue_is_due_for_an_identity}`;
-    - `vti_common` `the_cache_scope_names_one_keyspace_of_one_store`.
+    - `vti_common` `the_cache_scope_names_one_keyspace_of_one_store`;
+    - `only_the_logged_did_of_a_did_scid_vta_is_its_own` (L1);
+    - `own_identity::tests::the_sdk_resolver_refuses_an_own_key_while_it_is_refused`,
+      which also holds back the startup recovery, and `tests/it/own_keys_refused_sdk.rs`:
+      while refused, a sealed secret is not decrypted and a release or
+      proxy-login answer is not packed. Both fail without the gate (M1).
+  - **The stub host's simplifications** are listed on
+    `vta-test-support`'s `served_document`: it requires `alsoKnownAs`, keeps no
+    resolver cache, checks no deactivation and ignores `src`.
 
 **Step 10e, as built (`keys/list` states a planned rotation).** Before it,
 `includeHistory` read every change from the verified history alone

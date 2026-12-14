@@ -3697,9 +3697,14 @@ async fn init_auth(
     // 4. Build ATM for DIDComm message unpacking (used by auth endpoints)
     let secrets_resolver = Arc::new(secrets_resolver);
     let atm = {
+        // Through the refusal gate: the SDK reads own keys inside its own
+        // code (unpack, authcrypt pack, mediator authentication), where
+        // `own_secret` never sees the read (#3298 review, M1).
+        let sdk_resolver =
+            crate::operations::own_identity::gated_sdk_resolver((*secrets_resolver).clone()).await;
         let tdk_config = TDKConfig::builder()
             .with_did_resolver(did_resolver.clone())
-            .with_secrets_resolver((*secrets_resolver).clone())
+            .with_secrets_resolver(sdk_resolver)
             .with_load_environment(false)
             .build();
         match tdk_config {
@@ -4179,12 +4184,9 @@ impl MessagingConnect {
             }
         }
 
-        // One-shot, *before* the first connect attempt and never repeated. Both
-        // of these delete queued messages at the mediator, so re-running them on
-        // every retry would keep destroying traffic that arrived between
-        // attempts.
-        self.run_startup_recovery().await;
-
+        // The startup recovery runs once, inside `supervise`, before its
+        // first connect attempt — after the own-rotation gate, never before
+        // it (#3298 review, M1).
         self.supervise(&mut probe).await;
     }
 
@@ -4206,6 +4208,11 @@ impl MessagingConnect {
         let reconnects = std::sync::Arc::new(vti_common::inbox::ReconnectGovernor::new(
             vti_common::inbox::Escalation::EndSession,
         ));
+        // One-shot, *before* the first connect attempt and never repeated. Both
+        // parts delete queued messages at the mediator, so re-running them on
+        // every retry would keep destroying traffic that arrived between
+        // attempts.
+        let mut startup_recovered = false;
 
         loop {
             if self.shutdown.is_cancelled() {
@@ -4250,6 +4257,14 @@ impl MessagingConnect {
                 window_started += held_since.elapsed();
                 continue;
             } else if probe.is_resolvable().await {
+                // Past the own-rotation gate: the keys held are current, so
+                // the recovery's mediator authentication uses no retired key
+                // (#3298 review, M1). It ran before the gate, at boot, when a
+                // refusal presumed there was already in force.
+                if !startup_recovered && startup_recovery_may_run(&self.vta_did) {
+                    startup_recovered = true;
+                    self.run_startup_recovery().await;
+                }
                 match self.connect_once().await {
                     Ok((messaging, end)) => {
                         info!("DIDComm messaging started");
@@ -4564,6 +4579,16 @@ impl MessagingConnect {
 
         Ok((messaging, end))
     }
+}
+
+/// Whether the one-shot startup queue recovery may run now: never while this
+/// VTA's own keys are refused (#3298 review, M1). It authenticates to the
+/// mediator as the VTA, and a retired key authenticates nothing — a mediator
+/// still caching the old document would accept it. Held back, it runs before
+/// the first connect after the refusal ends.
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+pub(crate) fn startup_recovery_may_run(vta_did: &str) -> bool {
+    !crate::operations::own_identity::own_keys_refused(vta_did)
 }
 
 /// Best-effort REST drain of this DID's mediator inbox, run at startup when

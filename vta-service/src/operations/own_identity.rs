@@ -453,6 +453,74 @@ pub async fn own_secret<R: affinidi_tdk::secrets_resolver::SecretsResolver + ?Si
     Ok(resolver.get_secret(vm_id).await)
 }
 
+/// Whether a secret id names a key of this VTA's own that is refused now
+/// ([`own_keys_refused`]). Unlike [`own_signature_refused`], the one ask a
+/// refusal allows ([`asking_the_host`]) does not lift it: that ask signs
+/// through [`own_secret`] in its own task, never through the messaging SDK.
+fn own_id_refused(secret_id: &str) -> bool {
+    let did = secret_id.split('#').next().unwrap_or_default();
+    !did.is_empty() && own_keys_refused(did)
+}
+
+/// The resolver to hand the messaging SDK (a TDK's `with_secrets_resolver`)
+/// in place of `shared`, the process's store of this VTA's own secrets.
+///
+/// The SDK reads a secret from its resolver inside its own code — to unpack
+/// an authcrypt JWE, to pack one as the VTA, to authenticate to a mediator —
+/// so [`own_secret`] never sees those reads. This one is answered by a task
+/// that refuses, at the SDK's one door, every read of an own key while it is
+/// refused (#3298 review, M1; VTI-KEY-125, the retired-key rule): a
+/// `get_secret` answers `None` and a `find_secrets` leaves the id out, so
+/// nothing is decrypted, packed or authenticated with a retired key, whatever
+/// the SDK path. Fails closed: when `shared` cannot answer, nothing is
+/// answered either. Writes and removals pass through to `shared` in order,
+/// so the store stays one store; the SDK's `Terminate` ends only this task.
+pub async fn gated_sdk_resolver(shared: ThreadedSecretsResolver) -> ThreadedSecretsResolver {
+    use affinidi_tdk::secrets_resolver::task::SecretTaskCommand as Cmd;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Cmd>(32);
+    tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Cmd::GetSecret { key_id, tx } => {
+                    let answer = if own_id_refused(&key_id) {
+                        tracing::error!(
+                            security_alert = true,
+                            key_id = %key_id,
+                            "the messaging SDK asked for a retired key of this VTA's own; refused"
+                        );
+                        None
+                    } else {
+                        shared.try_get_secret(&key_id).await.unwrap_or(None)
+                    };
+                    let _ = tx.send(answer);
+                }
+                Cmd::FindSecrets { keys, tx } => {
+                    let open: Vec<String> =
+                        keys.into_iter().filter(|k| !own_id_refused(k)).collect();
+                    let _ = tx.send(shared.try_find_secrets(&open).await.unwrap_or_default());
+                }
+                Cmd::AddSecret { secret } => {
+                    let _ = shared.try_insert_vec(&[secret]).await;
+                }
+                Cmd::AddSecrets { secrets } => {
+                    let _ = shared.try_insert_vec(&secrets).await;
+                }
+                Cmd::RemoveSecret { key_id } => {
+                    let _ = shared.try_remove_secret(&key_id).await;
+                }
+                Cmd::SecretsStored { tx } => {
+                    // Dropping `tx` on a failure fails the caller's wait.
+                    if let Ok(n) = shared.try_len().await {
+                        let _ = tx.send(n);
+                    }
+                }
+                Cmd::Terminate => break,
+            }
+        }
+    });
+    ThreadedSecretsResolver::new(Some(tx)).await.0
+}
+
 /// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
 /// ended.
 pub type EndSessions<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
@@ -727,6 +795,49 @@ mod tests {
         assert_eq!(retired, vec![format!("{bare}#key-0")]);
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].id, format!("{bare}#key-0"));
+    }
+
+    /// #3298 review, M1: the resolver handed to the messaging SDK answers
+    /// nothing for an own key while it is refused — not its secret, not that
+    /// it is held — so the SDK decrypts, packs and authenticates with no
+    /// retired key; another DID's keys are untouched, writes and removals
+    /// reach the shared store, and the key answers again once the refusal
+    /// ends. The startup queue recovery, which authenticates to the mediator
+    /// as the VTA, is held back meanwhile.
+    #[tokio::test]
+    async fn the_sdk_resolver_refuses_an_own_key_while_it_is_refused() {
+        let own = "did:webvh:QmSdkGate:vta.example";
+        let other = "did:key:z6MkSdkGateOther";
+        let (shared, _t) = ThreadedSecretsResolver::new(None).await;
+        shared.insert(secret(&format!("{own}#key-0"), 1)).await;
+        shared.insert(secret(&format!("{other}#k"), 2)).await;
+        let sdk = gated_sdk_resolver(shared.clone()).await;
+        let ids = vec![format!("{own}#key-0"), format!("{other}#k")];
+        assert!(sdk.get_secret(&ids[0]).await.is_some());
+
+        // Refused under its did:scid: one identity with its log.
+        let scid = "did:scid:vh:1:QmSdkGate";
+        presume_own_keys_refused(scid, &[]);
+        assert!(sdk.get_secret(&ids[0]).await.is_none(), "refused");
+        assert!(sdk.get_secret(&ids[1]).await.is_some(), "another DID's");
+        assert_eq!(sdk.find_secrets(&ids).await, vec![ids[1].clone()]);
+        assert!(
+            shared.get_secret(&ids[0]).await.is_some(),
+            "still held: the gate refused it"
+        );
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        assert!(!crate::server::startup_recovery_may_run(own));
+
+        // Writes and removals pass through, in order.
+        sdk.insert(secret(&format!("{other}#new"), 3)).await;
+        assert!(shared.get_secret(&format!("{other}#new")).await.is_some());
+        sdk.remove_secret(&format!("{other}#new")).await;
+        assert!(shared.get_secret(&format!("{other}#new")).await.is_none());
+
+        clear_own_keys_refused(scid);
+        assert!(sdk.get_secret(&ids[0]).await.is_some(), "answers again");
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        assert!(crate::server::startup_recovery_may_run(own));
     }
 
     /// #3292 review, L-a: the push re-issue is due for an identity, so a
