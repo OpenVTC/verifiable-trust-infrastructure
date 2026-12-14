@@ -2090,9 +2090,11 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     failed to write) it succeeds at once;
   - while a rotation is pending, a daemon task (`retry_pending_own_rotation`,
     spawned by `server::run`) retries it from 5 s, doubling to 5 min. Once it
-    has been pending 60 s, each failed attempt is a `security_alert`. It is
-    the only alert of a pending rotation: the rotation's own failure and the
-    supervisor's attempts warn (fourth review, L14);
+    has been pending 60 s, a failed attempt is a `security_alert`: the first,
+    then one on each change in what is known of the keys held, and otherwise
+    at most hourly, on a clock of its own (`alert_every`; fifth review, S7).
+    It is the only alert of a pending rotation: the rotation's own failure and
+    the supervisor's attempts warn (fourth review, L14);
   - **S3.** A failed completion reports what is known of the keys held
     (`OwnCompletionFailed::held`, a `HeldKeys`). They are `Served` only when
     the host answered `did/info` (which it verifies against what it serves)
@@ -2102,18 +2104,48 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     because a mediator still caching the old document would accept the retired
     keys;
   - **S5** (fourth review). A host that *refused* the held key's proof
-    (`webvh_host::refused_the_proof`: a signed `proofInvalid`,
-    `proofRequired` or `unauthorized` refusal; `permissionDenied` is standing,
-    not the key) shows the key is retired, so the failure is `Refused`, and
-    `complete_own_rotation_checked` also ends every live session the keys
+    (`webvh_host::refused_the_proof`: a signed `proofInvalid` or
+    `proofRequired` refusal; `permissionDenied` is standing, not the key, and
+    a bare `unauthorized` is the host's answer to bearer or session auth only,
+    so neither is one) shows the key is retired, so the failure is `Refused`,
+    and `complete_own_rotation_checked` also ends every live session the keys
     authenticated, under `OWN_SECRETS_LOCK`, raising one alert when it ended
-    one. A host that did not answer leaves `Unknown`, and the live session is
+    one. Under that lock it first re-checks that the rotation is still
+    pending: a completion that finished while it waited has installed the
+    successors, and the session up now is theirs (fifth review, L17). The
+    check and the recording of the refusal take the pending set's lock, the
+    one its clearing holds, so a refusal answered before a concurrent
+    completion is never recorded after it. A host that did not answer leaves `Unknown`, and the live session is
     kept: the keys may well be current. The stub host now signs its
     `proofInvalid` refusal, as the real host signs refusals, since the client
     does not believe an unsigned one (SEC-4254 VTI-B086);
-  - **L13.** After a `Served` failure the retry's wait goes back to 5 s: the
+  - **L18** (fifth review). A refused key signs nothing, at any door, until
+    the rotation completes (the retired-key rule). The refusal is recorded per
+    DID (`own_identity::own_keys_refused`), and cleared with the pending
+    rotation when the completion installs the successors. While it holds:
+    - `trust_tasks::sign_as_authentication`, which every document the VTA
+      signs as itself passes through (`sign_outbound_request` on the bridge
+      and the spine, push composition and new push attempts, replies on every
+      transport), refuses;
+    - `sign_response` answers a success with the `cannot_sign` error naming
+      the retired key, unsigned;
+    - `load_operational_secret` (consent and step-up requests) refuses with a
+      503;
+    - the REST push drain skips its passes: what is queued was signed by the
+      retired key, so it stays queued, its attempts uncounted, until the
+      rotation completes;
+    - the completion asks the host nothing signed and reads the published
+      document only by resolving it.
+
+    The record is in memory: after a restart it is learned again from the
+    first completion attempt after the boot sets the rotation pending (the
+    daemon's, within seconds);
+  - **L13.** On *entering* `Served` the retry's wait goes back to 5 s: the
     supervisor connects on that answer, and a republish the host was still
-    processing can retire the keys at any moment;
+    processing can retire the keys at any moment. Only on entering it (fifth
+    review, S7): an answer that stays `Served` (a host refusing the republished
+    entry while it serves the old document) backs off to 5 min like any other,
+    rather than republish every 5 s;
   - **L15.** A connect held off by a pending rotation is re-checked every
     15 s, and that wait is not counted toward the reconnect horizon, so a
     rotation pending longer than it does not stop the supervisor for good;
@@ -2150,7 +2182,7 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   sends, possibly past their window, and raced it to settle them. The session
   now keeps their abort handles (`VtaMessaging::background`, a
   `SessionTasks`). The REST push drain is not the session's: it uses no
-  mediator session, so it runs once per process (`push::spawn_rest_push_drain`,
+  mediator session, so it runs once per messaging generation (`push::spawn_rest_push_drain`,
   started by `server::run` and by `vta-test-support`'s transport harness),
   and REST pushes go out while the VTA is off its mediator (fourth review,
   S6). Only the TSP push drain, bound to the session's ATM, is in
@@ -2236,6 +2268,17 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     classification disabled. `webvh_host::tests::only_a_refused_proof_reads_as_the_key_refused`
     holds the classification itself.
   - `messaging::push::tests::rest_pushes_drain_while_no_session_is_up` (S6).
+  - `rotate::tests::the_own_rotation_retry_backs_off_while_served_and_alerts_on_change`
+    (S7): the waits and alerts of a scripted run. It fails with the reset
+    on every `Served` answer, or with an alert on every attempt.
+  - `rotate::tests::a_refusal_is_recorded_only_while_the_rotation_is_pending`
+    (L17).
+  - `a_pending_own_rotation_is_completed_in_the_background` also holds L18:
+    after the refusal the held key signs no request and no response, and
+    after the completion the successor signs.
+    `messaging::push::tests::rest_pushes_wait_while_the_own_keys_are_refused`
+    holds the REST drain: nothing is sent and the entry stays queued with no
+    attempt counted, then it goes once the refusal is cleared.
   - The resolution fallback's real path (evict, then resolve over the
     network) still has no test; the tests answer it through
     `published_hook`.

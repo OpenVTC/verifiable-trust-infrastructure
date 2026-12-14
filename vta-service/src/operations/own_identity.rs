@@ -19,6 +19,52 @@ use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolv
 /// authenticates, encrypts or signs with a retired key.
 pub static OWN_SECRETS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The DIDs of this VTA whose held keys its host has refused: a rotation of
+/// the DID is published, so the keys held are retired, and the rotation has
+/// not been completed (#3284 fifth review, L18). Set where the refusal is
+/// learned (`complete_own_rotation_checked`), cleared with the pending
+/// rotation when the completion installs the successors. Keyed by DID, like
+/// the pending set, so VTAs sharing a process do not see each other's.
+///
+/// While a DID is here its held keys sign nothing: every document this VTA
+/// signs as that DID — a request it originates (pushes included), a reply on
+/// any transport, a consent or step-up request — is refused at
+/// `trust_tasks::sign_as_authentication` and `load_operational_secret`, and
+/// the REST push drain sends nothing already signed. A retired key is refused
+/// for every use, at every door.
+static OWN_KEYS_REFUSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the host has refused the keys this VTA holds for `did`
+/// ([`OWN_KEYS_REFUSED`]): they are retired and sign nothing.
+pub fn own_keys_refused(did: &str) -> bool {
+    OWN_KEYS_REFUSED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(did)
+}
+
+/// Record that the host refused the keys held for `did`, or (`false`) that a
+/// completion replaced them.
+pub fn set_own_keys_refused(did: &str, refused: bool) {
+    let mut set = OWN_KEYS_REFUSED.lock().unwrap_or_else(|p| p.into_inner());
+    if refused {
+        set.insert(did.to_string());
+    } else {
+        set.remove(did);
+    }
+}
+
+/// The refusal a signature by a retired own key meets
+/// ([`own_keys_refused`]): what the operator reads names the cause.
+pub fn own_key_refused_message(did: &str) -> String {
+    format!(
+        "this VTA's key for {did} is retired: its host refused it, because a rotation of the \
+         DID is published and not yet completed here. Nothing is signed with it until the \
+         rotation completes"
+    )
+}
+
 /// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
 /// ended.
 pub type EndSessions<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;

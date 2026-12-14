@@ -290,7 +290,7 @@ pub(crate) fn register_transports(
         tasks.push(drain.abort_handle());
     }
     // The REST transport is registered on each session's service, so a push
-    // can name it; its drain is the process's one ([`spawn_rest_push_drain`]):
+    // can name it; its drain is the messaging generation's ([`spawn_rest_push_drain`]):
     // it needs no session, and runs while the VTA is off its mediator
     // (#3284 fourth review, S6).
     service.add_transport(
@@ -314,43 +314,96 @@ fn rest_transport(pushes: KeyspaceHandle) -> Arc<dyn MessageTransport> {
     ))
 }
 
-/// Drain the REST pushes of the outbox, once per process, until `stop`
+/// Drain the REST pushes of the outbox until `stop`: one drain per messaging
+/// generation (`server::run_with`'s `didcomm_shutdown`), not one per session
 /// (#3284 fourth review, S6). The REST transport uses no mediator session,
 /// so its drain is not the session's: one per session duplicated it (each
 /// ended session's leaked), and one stopped with the session (third review,
 /// S4) left REST pushes undrained while the VTA was off its mediator (an
 /// outage, a pending rotation of its own DID), their delivery windows
 /// closing. The TSP drain, bound to the session's ATM, stays the session's.
+///
+/// Every push this VTA queues is signed as its own DID, `own_did`. While the
+/// host has refused the keys held for it (`own_identity::own_keys_refused`:
+/// a rotation of the DID is published and not yet completed), the drain
+/// sends nothing: what is queued was signed by a retired key, and stays
+/// queued, its attempts not counted, until the rotation completes (fifth
+/// review, L18). A push whose delivery window closes meanwhile is settled
+/// `Failed` by the confirmation sweep, as one whose transport never returns.
 pub fn spawn_rest_push_drain(
     outbox: KeyspaceHandle,
     pushes: KeyspaceHandle,
+    own_did: Option<String>,
     stop: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     spawn_drain_via(
         Arc::new(vti_common::outbox_store::VtiOutboxStore::new(outbox)),
         trust_task_push::REST_TRANSPORT_ID,
         rest_transport(pushes),
+        held_while_refused(own_did),
         stop,
     )
 }
 
-/// The drain of one named transport over `outbox`, until `stop`.
+/// The REST drain's hold: while the host refuses the keys held for
+/// `own_did`.
+fn held_while_refused(own_did: Option<String>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    Arc::new(move || {
+        own_did
+            .as_deref()
+            .is_some_and(crate::operations::own_identity::own_keys_refused)
+    })
+}
+
+/// The drain of one named transport over `outbox`, until `stop`, skipping
+/// every pass while `held()`: nothing is sent, and nothing queued is touched.
 fn spawn_drain_via(
     outbox: Arc<dyn OutboxStore>,
     transport_id: &str,
     transport: Arc<dyn MessageTransport>,
+    held: Arc<dyn Fn() -> bool + Send + Sync>,
     stop: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let transport_id = transport_id.to_string();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = stop.cancelled() => {}
-            _ = affinidi_messaging_delivery::drain_loop_via(
-                outbox,
-                transport_id,
-                transport,
-                DRAIN_INTERVAL,
-            ) => {}
+        let mut ticker = tokio::time::interval(DRAIN_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut was_held = false;
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            if held() {
+                if !was_held {
+                    warn!(
+                        transport = %transport_id,
+                        "this VTA's own keys are retired, a rotation of its DID not yet \
+                         completed: queued pushes, signed with them, are held until it completes"
+                    );
+                }
+                was_held = true;
+                continue;
+            }
+            was_held = false;
+            let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+                continue;
+            };
+            let now_ms = now.as_millis().min(u64::MAX as u128) as u64;
+            if let Err(e) = affinidi_messaging_delivery::drain_once_via(
+                outbox.as_ref(),
+                &transport_id,
+                transport.as_ref(),
+                now_ms,
+            )
+            .await
+            {
+                warn!(
+                    transport = %transport_id,
+                    error = %e,
+                    "outbox drain pass failed; retrying next tick"
+                );
+            }
         }
     })
 }
@@ -395,7 +448,7 @@ mod tests {
     }
 
     /// #3284 fourth review, S6: a REST push queued while no messaging
-    /// session exists is drained, by the process's drain, which holds no
+    /// session exists is drained, by the generation's drain, which holds no
     /// session.
     #[tokio::test]
     async fn rest_pushes_drain_while_no_session_is_up() {
@@ -428,6 +481,7 @@ mod tests {
             outbox.clone(),
             trust_task_push::REST_TRANSPORT_ID,
             transport.clone(),
+            Arc::new(|| false),
             stop.clone(),
         );
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -448,6 +502,65 @@ mod tests {
         })
         .await
         .expect("and recorded sent");
+        stop.cancel();
+        drain.await.unwrap();
+    }
+
+    /// #3284 fifth review, L18: while the host refuses this VTA's own keys,
+    /// the REST drain sends none of the pushes they signed, and leaves them
+    /// queued, their attempts uncounted; once the rotation completes (the
+    /// refusal cleared), they go.
+    #[tokio::test]
+    async fn rest_pushes_wait_while_the_own_keys_are_refused() {
+        let did = format!("did:example:refused-{}", uuid::Uuid::new_v4());
+        crate::operations::own_identity::set_own_keys_refused(&did, true);
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::test_fixture::open_with_keyspaces(
+            dir.path(),
+            &[crate::keyspaces::OUTBOX],
+        )
+        .unwrap();
+        let outbox: Arc<dyn OutboxStore> = Arc::new(vti_common::outbox_store::VtiOutboxStore::new(
+            store.keyspace(crate::keyspaces::OUTBOX).unwrap(),
+        ));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        outbox
+            .put(
+                OutboxEntry::new("push-held", "did:example:bob", vec![1], now, now + 600_000)
+                    .with_via(trust_task_push::REST_TRANSPORT_ID),
+            )
+            .await
+            .unwrap();
+        let transport = Arc::new(Recording {
+            sent: Default::default(),
+            conn: watch::channel(ConnState::Connected).0,
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let drain = spawn_drain_via(
+            outbox.clone(),
+            trust_task_push::REST_TRANSPORT_ID,
+            transport.clone(),
+            held_while_refused(Some(did.clone())),
+            stop.clone(),
+        );
+        // Three drain passes.
+        tokio::time::sleep(DRAIN_INTERVAL * 3).await;
+        assert!(transport.sent.lock().unwrap().is_empty(), "nothing sent");
+        let entry = outbox.get("push-held").await.unwrap().unwrap();
+        assert_eq!(entry.state, OutboxState::Queued, "still queued");
+        assert_eq!(entry.attempts, 0, "no attempt counted");
+
+        crate::operations::own_identity::set_own_keys_refused(&did, false);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while transport.sent.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the push goes once the rotation completes");
         stop.cancel();
         drain.await.unwrap();
     }

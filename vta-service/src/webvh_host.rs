@@ -188,7 +188,9 @@ pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
 /// (`did-hosting-common`'s `TransportBoundVerifier`, whose key and proof
 /// failures are `proofInvalid`), so for this VTA's own DID such a refusal
 /// means the served document no longer lists the key (#3284 fourth review,
-/// S5). `permissionDenied` is standing, not the key, and is not one.
+/// S5). `permissionDenied` is standing, not the key, and is not one; nor is
+/// a bare `unauthorized`, which the host answers only to bearer or session
+/// auth, never to a Trust Task proof (fifth review).
 pub(crate) fn refused_the_proof(e: &AppError) -> bool {
     let text = e.to_string();
     if !text.contains(HOST_REFUSED) {
@@ -204,7 +206,7 @@ pub(crate) fn refused_the_proof(e: &AppError) -> bool {
     };
     matches!(
         code.rsplit(':').next().unwrap_or_default(),
-        "proofInvalid" | "proofRequired" | "unauthorized"
+        "proofInvalid" | "proofRequired"
     )
 }
 
@@ -1001,6 +1003,10 @@ mod tests {
         assert!(!refused_the_proof(&host_refusal(
             "permissionDenied",
             "no standing"
+        )));
+        assert!(!refused_the_proof(&host_refusal(
+            "unauthorized",
+            "no bearer token"
         )));
         assert!(!refused_the_proof(&AppError::Internal(
             "connection refused [proofInvalid]".into()

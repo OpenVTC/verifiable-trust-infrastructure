@@ -3589,6 +3589,35 @@ mod pre_rotation_e2e_tests {
             1,
             "the live session they authenticated is ended"
         );
+        // #3284 fifth review, L18: and the refused key signs nothing — no
+        // request this VTA originates (a push), no reply.
+        assert!(crate::operations::own_identity::own_keys_refused(&did));
+        let held_secret = {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            shared.get_secret(&id).await.expect("still held")
+        };
+        let envelope = || {
+            serde_json::json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                // Any type: what is held is that nothing signs it.
+                "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+                "issuer": did,
+                "recipient": "did:example:peer",
+                "issuedAt": "2026-12-14T00:00:00Z",
+                "payload": {},
+            })
+        };
+        for role in [
+            vti_common::trust_task::envelope::EnvelopeRole::Request,
+            vti_common::trust_task::envelope::EnvelopeRole::Response,
+        ] {
+            let mut doc = envelope();
+            assert!(
+                !crate::trust_tasks::sign_as_authentication(&held_secret, &mut doc, role).await,
+                "a refused key signs no {role:?}"
+            );
+            assert!(doc.get("proof").is_none(), "no proof attached ({role:?})");
+        }
 
         resolvable.store(true, Ordering::SeqCst);
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -3599,6 +3628,7 @@ mod pre_rotation_e2e_tests {
                 first: std::time::Duration::from_millis(10),
                 cap: std::time::Duration::from_millis(100),
                 alert_after: std::time::Duration::from_millis(50),
+                alert_every: std::time::Duration::from_secs(3600),
             },
             shutdown.clone(),
             || super::own_rotation_pending(&did),
@@ -3626,6 +3656,22 @@ mod pre_rotation_e2e_tests {
         let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
         assert_ne!(recorded, old, "promoted");
         assert_eq!(held, recorded, "swapped");
+        // The completion cleared the refusal: the successor signs.
+        assert!(!crate::operations::own_identity::own_keys_refused(&did));
+        let successor = {
+            use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+            shared.get_secret(&id).await.expect("the successor is held")
+        };
+        let mut doc = envelope();
+        assert!(
+            crate::trust_tasks::sign_as_authentication(
+                &successor,
+                &mut doc,
+                vti_common::trust_task::envelope::EnvelopeRole::Request,
+            )
+            .await,
+            "the successor signs"
+        );
     }
 
     /// Holders that change while a test runs, as the bridge's installed

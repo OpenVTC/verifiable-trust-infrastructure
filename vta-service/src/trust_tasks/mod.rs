@@ -1123,6 +1123,25 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
     ) else {
         return outcome;
     };
+    // A retired own key signs no reply, and no refusal of one either (#3284
+    // fifth review, L18): the caller is told why, unsigned, as it is when the
+    // key is not resident.
+    let signer_did = vm_id.split('#').next().unwrap_or_default();
+    if crate::operations::own_identity::own_keys_refused(signer_did) {
+        tracing::error!(
+            %vm_id,
+            "{}",
+            crate::operations::own_identity::own_key_refused_message(signer_did)
+        );
+        return if is_success {
+            cannot_sign(
+                vm_id,
+                "its key is retired: a rotation of its DID is published and not yet completed",
+            )
+        } else {
+            outcome
+        };
+    }
     use affinidi_tdk::secrets_resolver::SecretsResolver as _;
     let Some(secret) = resolver.get_secret(vm_id).await else {
         tracing::error!(%vm_id, "no resident secret for the signing key");
@@ -1281,6 +1300,13 @@ pub(crate) async fn load_operational_secret(
     vta_did: &str,
     purpose: &'static str,
 ) -> Result<affinidi_secrets_resolver::secrets::Secret, crate::error::AppError> {
+    // A retired own key is not handed out to sign (#3284 fifth review, L18).
+    if crate::operations::own_identity::own_keys_refused(vta_did) {
+        return Err(crate::error::AppError::ServiceError {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            message: crate::operations::own_identity::own_key_refused_message(vta_did),
+        });
+    }
     if let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
         state.signing_vm_id.as_ref(),
@@ -1306,6 +1332,19 @@ pub(crate) async fn sign_as_authentication(
     role: EnvelopeRole,
 ) -> bool {
     let signer_did = secret.id.split('#').next().unwrap_or_default();
+    // A key of this VTA's own DID that its host has refused is retired: it
+    // signs nothing, at any door (#3284 fifth review, L18). Every document
+    // this VTA signs as itself — a request it originates, a push, a reply on
+    // any transport — passes here.
+    if crate::operations::own_identity::own_keys_refused(signer_did) {
+        tracing::error!(
+            did = %signer_did,
+            ?role,
+            "{}",
+            crate::operations::own_identity::own_key_refused_message(signer_did)
+        );
+        return false;
+    }
     if let Err(e) = vti_common::trust_task::envelope::seal_envelope(doc, signer_did, role) {
         tracing::error!(error = %e, ?role, "refusing to sign a document with an incomplete envelope");
         return false;

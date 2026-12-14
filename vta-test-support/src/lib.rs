@@ -1114,11 +1114,12 @@ impl MockVta {
         );
 
         let shutdown = tokio_util::sync::CancellationToken::new();
-        // The process's REST push drain, as `server::run` starts it: not
-        // the session's.
+        // The REST push drain, as `server::run` starts it for a messaging
+        // generation: not the session's.
         vta_service::messaging::push::spawn_rest_push_drain(
             ctx.outbox_ks.clone(),
             ctx.state.trust_task_pushes_ks.clone(),
+            Some(vta_did.clone()),
             shutdown.clone(),
         );
         let loop_handle = tokio::spawn({

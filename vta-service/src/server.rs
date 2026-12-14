@@ -2085,12 +2085,15 @@ pub async fn run_with(
                             }
                         });
                     }
-                    // The REST push drain: one for the process, not one per
-                    // session, so REST pushes go out while the VTA is off its
-                    // mediator (#3284 fourth review, S6).
+                    // The REST push drain: one for this messaging generation
+                    // (`didcomm_shutdown`), not one per session, so REST
+                    // pushes go out while the VTA is off its mediator (#3284
+                    // fourth review, S6) — but none signed by its own keys
+                    // once its host has refused them (fifth review, L18).
                     crate::messaging::push::spawn_rest_push_drain(
                         outbox_ks.clone(),
                         app_state.trust_task_pushes_ks.clone(),
+                        Some(vta_did.clone()),
                         didcomm_shutdown.clone(),
                     );
                     // Durable Trust Task pushes, reading the current session
