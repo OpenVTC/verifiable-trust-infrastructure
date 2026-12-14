@@ -782,8 +782,9 @@ pub async fn build_app_state(
         // the completion, a staging scan when nothing is staged, decides
         // before any connect.
         Err(e) => {
-            crate::operations::did_webvh::OWN_ROTATION_PENDING
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(did) = config.vta_did.as_deref() {
+                crate::operations::did_webvh::set_own_rotation_pending(did, true);
+            }
             error!(
                 security_alert = true,
                 error = %e,
@@ -2084,6 +2085,14 @@ pub async fn run_with(
                             }
                         });
                     }
+                    // The REST push drain: one for the process, not one per
+                    // session, so REST pushes go out while the VTA is off its
+                    // mediator (#3284 fourth review, S6).
+                    crate::messaging::push::spawn_rest_push_drain(
+                        outbox_ks.clone(),
+                        app_state.trust_task_pushes_ks.clone(),
+                        didcomm_shutdown.clone(),
+                    );
                     // Durable Trust Task pushes, reading the current session
                     // each pass.
                     {
@@ -3990,70 +3999,72 @@ async fn find_vta_key_records(
 }
 
 /// Complete a rotation of this VTA's own hosted DID that waits for its entry
-/// to be confirmed published (`OWN_ROTATION_PENDING`): ask the host, publish
+/// to be confirmed published (`own_rotation_pending`): ask the host, publish
 /// again with the keys held if it lacks it, then swap the successors in. A
 /// failure leaves the replaced keys held, and is retried before the next
 /// connect attempt and by the background retry (#3284 re-review, M1; third
 /// review, M2).
 ///
-/// Returns whether a session may be opened with the keys held now (S3): yes
-/// when nothing is pending or the completion succeeded, and after a failure
-/// only when the host answered `did/info` — verified against the document it
-/// serves — with the version before the rotation, so the keys held are its
-/// current ones. A refusal or an unknown outcome means the host may already
-/// serve the rotation and have retired them: no session is opened with them,
-/// since a mediator still caching the old document would accept it.
+/// Returns what is known of the keys held when the rotation is still pending
+/// (`None` when nothing is pending or it completed): a session may be opened
+/// with them only when the host answered `did/info` — verified against the
+/// document it serves — with the version before the rotation
+/// ([`HeldKeys::Served`]; S3). A refusal has also ended every live session
+/// they authenticated (S5). Failures log a warning; the background retry is
+/// the one alert, once a rotation has been pending past its bound (#3284
+/// fourth review, L14).
+///
+/// [`HeldKeys::Served`]: crate::operations::did_webvh::HeldKeys::Served
 #[cfg(feature = "webvh")]
-pub(crate) async fn complete_pending_own_rotation(state: &AppState) -> bool {
-    use std::sync::atomic::Ordering;
-    if !crate::operations::did_webvh::OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
-        return true;
+pub(crate) async fn complete_pending_own_rotation(
+    state: &AppState,
+) -> Option<crate::operations::did_webvh::HeldKeys> {
+    use crate::operations::did_webvh::HeldKeys;
+    let vta_did = state.config.read().await.vta_did.clone()?;
+    if !crate::operations::did_webvh::own_rotation_pending(&vta_did) {
+        return None;
     }
-    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
-        return true;
-    };
     let Some(resolver) = state.did_resolver.as_ref() else {
-        error!(
-            security_alert = true,
+        warn!(
             "a rotation of this VTA's own DID is pending and there is no DID resolver to \
              complete it with; restart the VTA"
         );
-        return false;
+        return Some(HeldKeys::Unknown);
     };
     let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(state, resolver);
     match crate::operations::did_webvh::complete_own_rotation_checked(&deps, &vta_did, state, false)
         .await
     {
-        Ok(promoted) if promoted.is_empty() => true,
         Ok(promoted) => {
-            warn!(?promoted, "completed a held rotation of this VTA's own DID");
-            true
-        }
-        Err(f) if f.held_keys_served => {
-            warn!(
-                error = %f.error,
-                "a rotation of this VTA's own DID is still not published; its host serves the \
-                 keys this VTA holds, which stay current until it is"
-            );
-            true
+            if !promoted.is_empty() {
+                warn!(?promoted, "completed a held rotation of this VTA's own DID");
+            }
+            None
         }
         Err(f) => {
-            error!(
-                security_alert = true,
-                error = %f.error,
-                "a rotation of this VTA's own DID is not confirmed published and its host may \
-                 already have retired the keys this VTA holds; no session is opened with them \
-                 until the rotation completes"
-            );
-            false
+            match f.held {
+                HeldKeys::Served => warn!(
+                    error = %f.error,
+                    "a rotation of this VTA's own DID is still not published; its host serves \
+                     the keys this VTA holds, which stay current until it is"
+                ),
+                HeldKeys::Refused | HeldKeys::Unknown => warn!(
+                    error = %f.error,
+                    held = ?f.held,
+                    "a rotation of this VTA's own DID is not confirmed published, and its host \
+                     may already have retired the keys this VTA holds: no session is opened \
+                     with them until the rotation completes"
+                ),
+            }
+            Some(f.held)
         }
     }
 }
 
 /// The background retry of a pending rotation of this VTA's own DID
 /// (#3284 third review, M2): runs for the life of the process, idle unless
-/// [`OWN_ROTATION_PENDING`](crate::operations::did_webvh::OWN_ROTATION_PENDING)
-/// is set.
+/// [`any_own_rotation_pending`](crate::operations::did_webvh::any_own_rotation_pending)
+/// holds.
 #[cfg(feature = "webvh")]
 fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
     tokio::spawn(async move {
@@ -4062,13 +4073,17 @@ fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = crate::operations::did_webvh::retry_pending_own_rotation(
                 crate::operations::did_webvh::OwnRotationRetry::DAEMON,
                 CancellationToken::new(),
-                || async {
-                    complete_pending_own_rotation(&state).await;
-                },
+                crate::operations::did_webvh::any_own_rotation_pending,
+                || async { complete_pending_own_rotation(&state).await },
             ) => {}
         }
     });
 }
+
+/// How often the mediator supervisor re-checks a connect held off by a
+/// pending rotation of this VTA's own DID (#3284 fourth review, L15).
+#[cfg(any(feature = "didcomm", feature = "tsp"))]
+const OWN_ROTATION_GATE_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Who a custody refusal of the VTA's own identity keys is audited against.
 const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
@@ -4214,14 +4229,28 @@ impl MessagingConnect {
             // review, S3); otherwise this attempt counts as failed and the
             // completion is retried after the backoff.
             #[cfg(feature = "webvh")]
-            let may_connect = complete_pending_own_rotation(&self.app_state).await;
+            let may_connect = matches!(
+                complete_pending_own_rotation(&self.app_state).await,
+                None | Some(crate::operations::did_webvh::HeldKeys::Served)
+            );
             #[cfg(not(feature = "webvh"))]
             let may_connect = true;
 
             if !may_connect {
+                // Held off by the rotation, not failing to reach the
+                // mediator: the wait is not counted toward the reconnect
+                // horizon, or a rotation pending longer than it would stop
+                // the supervisor for good (#3284 fourth review, L15).
                 warn!(
                     "not connecting to the mediator while a rotation of this VTA's own DID is pending"
                 );
+                let held_since = tokio::time::Instant::now();
+                tokio::select! {
+                    _ = self.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(OWN_ROTATION_GATE_RECHECK) => {}
+                }
+                window_started += held_since.elapsed();
+                continue;
             } else if probe.is_resolvable().await {
                 match self.connect_once().await {
                     Ok((messaging, end)) => {

@@ -1249,9 +1249,13 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
         .await
         .unwrap();
     assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
-    crate::operations::did_webvh::recover_staged_rotations(&h.state.keys_ks, &h.state.webvh_ks)
-        .await
-        .unwrap();
+    crate::operations::did_webvh::recover_staged_rotations(
+        &h.state.keys_ks,
+        &h.state.webvh_ks,
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
         key_out_of_force(&h.state.keys_ks, &vm_id).await.is_none(),
         "the boot recovery released the mark"

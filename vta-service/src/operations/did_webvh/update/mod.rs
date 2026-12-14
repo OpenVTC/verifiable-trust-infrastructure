@@ -50,11 +50,12 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
-pub use rotate::{
-    OWN_ROTATION_PENDING, StagedRotationRecovery, recover_staged_rotations, rotate_did_webvh_keys,
-};
 pub(crate) use rotate::{
-    OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+};
+pub use rotate::{
+    StagedRotationRecovery, any_own_rotation_pending, own_rotation_pending,
+    recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
 };
 pub use state::resolve_webvh_did;
 
@@ -3358,7 +3359,7 @@ mod pre_rotation_e2e_tests {
             super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
                 .await
                 .expect_err("the republish was refused");
-        assert!(failed.held_keys_served, "{failed:?}");
+        assert_eq!(failed.held, super::HeldKeys::Served, "{failed:?}");
         assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
         // Third review, L11: another rotation meanwhile is refused naming
         // the pending one, not sent to realign the records.
@@ -3465,7 +3466,7 @@ mod pre_rotation_e2e_tests {
     /// it up.
     #[tokio::test]
     async fn a_lost_publish_reply_is_completed_by_the_rotation_itself() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
         let ctx_id = "ctx-rotate-self-lost-reply";
         let (ts, seed_store) = setup(ctx_id).await;
         let cfg = ts_app_config(&ts);
@@ -3505,7 +3506,7 @@ mod pre_rotation_e2e_tests {
         let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
         assert_ne!(recorded, old, "promoted by the rotation's own completion");
         assert_eq!(held, recorded, "and swapped in");
-        assert!(!super::OWN_ROTATION_PENDING.load(Ordering::SeqCst));
+        assert!(!super::own_rotation_pending(&did));
         // Nothing left to complete.
         assert!(
             super::rotate::complete_own_rotation(&deps, &did, &vec![shared.clone()], false)
@@ -3515,12 +3516,30 @@ mod pre_rotation_e2e_tests {
         );
     }
 
-    /// #3284 third review, M2 and S3: when the rotation's own completion
-    /// fails too — the host refuses the held key and the DID cannot be
-    /// resolved — the rotation stays pending, and the completion says the
-    /// keys held are not known current (no session is opened with them).
-    /// The background retry completes it once the published document can
-    /// be read, with no reconnect and no update of the DID.
+    /// Holders that count the sessions they are asked to end.
+    struct CountingHolders(
+        Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+        std::sync::atomic::AtomicUsize,
+    );
+
+    impl crate::operations::own_identity::OwnSecretHolders for CountingHolders {
+        fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+            self.0.clone()
+        }
+
+        fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { true })
+        }
+    }
+
+    /// #3284 third review, M2 and S3; fourth review, S5: when the rotation's
+    /// own completion fails too — the host refuses the held key and the DID
+    /// cannot be resolved — the rotation stays pending. The host's refusal
+    /// shows the keys held are retired, so the completion says so and ends
+    /// the live session they authenticated, as well as keeping new ones from
+    /// opening. The background retry completes it once the published
+    /// document can be read, with no reconnect and no update of the DID.
     #[tokio::test]
     async fn a_pending_own_rotation_is_completed_in_the_background() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3554,14 +3573,21 @@ mod pre_rotation_e2e_tests {
         .await
         .expect_err("the reply was lost");
         assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
-        assert!(super::OWN_ROTATION_PENDING.load(Ordering::SeqCst));
-        let failed =
-            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
-                .await
-                .expect_err("the held key is refused and the DID does not resolve");
-        assert!(
-            !failed.held_keys_served,
-            "a refused did/info: the keys held are not known current"
+        assert!(super::own_rotation_pending(&did));
+        let counting = CountingHolders(vec![shared.clone()], Default::default());
+        let failed = super::rotate::complete_own_rotation_checked(&deps, &did, &counting, false)
+            .await
+            .expect_err("the held key is refused and the DID does not resolve");
+        assert_eq!(
+            failed.held,
+            super::HeldKeys::Refused,
+            "a refused did/info: the keys held are retired: {}",
+            failed.error
+        );
+        assert_eq!(
+            counting.1.load(Ordering::SeqCst),
+            1,
+            "the live session they authenticated is ended"
         );
 
         resolvable.store(true, Ordering::SeqCst);
@@ -3575,12 +3601,16 @@ mod pre_rotation_e2e_tests {
                 alert_after: std::time::Duration::from_millis(50),
             },
             shutdown.clone(),
+            || super::own_rotation_pending(&did),
             || async {
-                let _ = super::rotate::complete_own_rotation(&deps, &did, &holders, false).await;
+                super::rotate::complete_own_rotation_checked(&deps, &did, &holders, false)
+                    .await
+                    .err()
+                    .map(|f| f.held)
             },
         );
         let completed = async {
-            while super::OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
+            while super::own_rotation_pending(&did) {
                 sleep(std::time::Duration::from_millis(10)).await;
             }
         };

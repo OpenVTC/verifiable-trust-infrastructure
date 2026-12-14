@@ -117,8 +117,9 @@ to write, or a crash between the confirmation and the swap — it refuses the
 held key, its `did/info` included, so the completion reads the DID's published
 document as a resolver does and swaps without publishing again. While the
 completion keeps failing, a background task retries it with backoff (from 5
-seconds to 5 minutes) and raises a `security_alert` on each attempt once it has
-been pending a minute. Any update of the DID also completes it, for example
+seconds to 5 minutes, back to 5 seconds after an answer that the keys held are
+still served) and raises a `security_alert` on each attempt once it has been
+pending a minute. Any update of the DID also completes it, for example
 `pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
 as does a restart, which holds the rotation at boot and loads the held keys. A
 boot that cannot read its staged rotations treats one as pending.
@@ -128,8 +129,10 @@ only if the host answered `did/info` with the version before the rotation:
 the host verifies that request against the document it serves, so its answer
 shows the keys held are current. If the host refused them or the outcome is
 unknown, no session is opened, since a mediator still caching the old document
-would accept the retired keys. The supervisor backs off and retries the
-completion first. A rotation attempted while one is pending is refused, naming
+would accept the retired keys. The supervisor re-checks every 15 seconds, and
+that wait does not count toward the reconnect horizon. When the host refused
+the held keys, which shows they are retired, the live session is ended as well.
+If the host did not answer, the live session is kept. A rotation attempted while one is pending is refused, naming
 the pending one. A reconnect after the swap is refused until the mediator
 resolves the new document, past its DID-resolution cache; the backoff covers
 it.
@@ -141,10 +144,12 @@ cancelled, so none caches a token afterwards, and nothing still holding the ATM
 authenticates again), and takes the VTA's own keys out of the ATM's copy
 (`DIDCommBridge::tear_down_session`). Before that, it aborts the session's
 outbox loops (drain, outbox poll, confirmation sweep, reaper and the Trust Task
-push drains). The delivery crate's loops never end on their own, and an ended
+push drain). The delivery crate's loops never end on their own, and an ended
 session's loops kept draining the shared outbox over the dead transport: each
 failed send counted as an attempt and pushed the entry's next try back. The
-entries stay queued for the next session's loops.
+entries stay queued for the next session's loops. The REST push drain uses no
+mediator session, so it runs once for the process and keeps delivering REST
+pushes while the VTA is off its mediator.
 
 Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
 sent over DIDComm or TSP is answered on the session the rotation ends, so its

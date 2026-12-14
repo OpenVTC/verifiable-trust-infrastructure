@@ -452,11 +452,14 @@ async fn stub_host_answer(
         return error("malformedRequest", "not addressed to this service");
     }
     // An issuer this host serves: its proof, against the document served now.
+    // Refused signed, as the real host signs its refusals, so the client
+    // believes it: a refusal of the key is how the VTA learns its own key is
+    // retired (#3284 fourth review, S5).
     if doc.get("proof").is_some()
         && let Some(served) = served_document(logs, &requester)
         && let Err(e) = verify_against_served(doc, &requester, served).await
     {
-        return error("proofInvalid", &e);
+        return signed(error("proofInvalid", &e));
     }
 
     let payload = doc["payload"].clone();
@@ -1111,6 +1114,13 @@ impl MockVta {
         );
 
         let shutdown = tokio_util::sync::CancellationToken::new();
+        // The process's REST push drain, as `server::run` starts it: not
+        // the session's.
+        vta_service::messaging::push::spawn_rest_push_drain(
+            ctx.outbox_ks.clone(),
+            ctx.state.trust_task_pushes_ks.clone(),
+            shutdown.clone(),
+        );
         let loop_handle = tokio::spawn({
             let (messaging, state, vta_did, shutdown) = (
                 Arc::clone(&messaging),

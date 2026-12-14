@@ -144,7 +144,7 @@ fn same_account<T: Serialize>(account: &T) -> Result<HostingAccount, AppError> {
 /// 502: the host refused for a reason this VTA cannot interpret, which is not
 /// a reason the caller can fix by changing its request.
 pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
-    let detail = format!("the DID hosting service refused the request: {message} [{code}]");
+    let detail = format!("{HOST_REFUSED} {message} [{code}]");
     match code.rsplit(':').next().unwrap_or_default() {
         "notFound" => AppError::NotFound(detail),
         "notOwner" | "forbidden" | "permissionDenied" | "stepUpRequired" | "unauthorized" => {
@@ -179,6 +179,37 @@ pub(crate) fn host_refusal(code: &str, message: &str) -> AppError {
         _ => bad_gateway_error(detail),
     }
 }
+
+/// Whether `e` is the host refusing the request's proof — answered, and
+/// refused the key that signed it — as opposed to failing to answer (a
+/// transport failure, a timeout) or refusing for anything else. Read off the
+/// code [`host_refusal`] tags its detail with. The hosting service verifies a
+/// request's proof against the issuer's document as it serves it
+/// (`did-hosting-common`'s `TransportBoundVerifier`, whose key and proof
+/// failures are `proofInvalid`), so for this VTA's own DID such a refusal
+/// means the served document no longer lists the key (#3284 fourth review,
+/// S5). `permissionDenied` is standing, not the key, and is not one.
+pub(crate) fn refused_the_proof(e: &AppError) -> bool {
+    let text = e.to_string();
+    if !text.contains(HOST_REFUSED) {
+        return false;
+    }
+    let Some(code) = text
+        .trim_end()
+        .strip_suffix(']')
+        .and_then(|t| t.rsplit_once('['))
+        .map(|(_, code)| code)
+    else {
+        return false;
+    };
+    matches!(
+        code.rsplit(':').next().unwrap_or_default(),
+        "proofInvalid" | "proofRequired" | "unauthorized"
+    )
+}
+
+/// The prefix of every [`host_refusal`] detail.
+const HOST_REFUSED: &str = "the DID hosting service refused the request:";
 
 /// Whether `reply` is the host's `unsupportedType` refusal: it does not serve
 /// the version asked, and ran nothing.
@@ -952,6 +983,32 @@ fn project_check_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3284 fourth review, S5: only the host refusing the request's proof
+    /// reads as the key refused; a host that did not answer, or refused for
+    /// standing, does not (the VTA keeps its session then).
+    #[test]
+    fn only_a_refused_proof_reads_as_the_key_refused() {
+        assert!(refused_the_proof(&host_refusal(
+            "proofInvalid",
+            "not listed"
+        )));
+        assert!(refused_the_proof(&host_refusal(
+            "did-management/did/info:proofInvalid",
+            "not listed"
+        )));
+        assert!(refused_the_proof(&host_refusal("proofRequired", "none")));
+        assert!(!refused_the_proof(&host_refusal(
+            "permissionDenied",
+            "no standing"
+        )));
+        assert!(!refused_the_proof(&AppError::Internal(
+            "connection refused [proofInvalid]".into()
+        )));
+        assert!(!refused_the_proof(&bad_gateway_error(
+            "timed out waiting for the host"
+        )));
+    }
     use serde_json::json;
     use trust_tasks_rs::Payload as _;
 

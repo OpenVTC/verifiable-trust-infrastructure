@@ -487,7 +487,7 @@ pub async fn rotate_did_webvh_keys(
                 // reconnect, update or restart (#3284 third review, M2).
                 // While it stays pending, the daemon's background retry
                 // (`retry_pending_own_rotation`) keeps at it.
-                OWN_ROTATION_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+                set_own_rotation_pending(&record.did, true);
                 let completed = match &completion_holders {
                     Some(holders) => {
                         complete_own_rotation(deps, &record.did, &**holders, false).await
@@ -504,8 +504,7 @@ pub async fn rotate_did_webvh_keys(
                          the live keys. The error is the step that failed"
                     ),
                     Ok(_) => {}
-                    Err(again) => tracing::error!(
-                        security_alert = true,
+                    Err(again) => tracing::warn!(
                         did = %record.did, error = %e, completion = %again,
                         "a rotation of this VTA's own DID committed locally but its entry is not \
                          confirmed published; this VTA keeps its current keys until it is, \
@@ -680,13 +679,45 @@ pub struct StagedRotationRecovery {
     pub held: Vec<String>,
 }
 
-/// Set while a rotation of this VTA's own hosted DID waits for its entry to
-/// be confirmed published ([`complete_own_rotation`]): by the boot recovery
-/// that held one, and by a rotation whose publish went unconfirmed. Read by
-/// the messaging supervisor before it connects, so a restart completes the
-/// rotation before its first connect.
-pub static OWN_ROTATION_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// The DIDs of this VTA whose own hosted rotation waits for its entry to be
+/// confirmed published ([`complete_own_rotation`]): set by the boot recovery
+/// that held one, by a boot whose recovery failed, and by a rotation whose
+/// publish went unconfirmed; cleared by the completion. Read by the messaging
+/// supervisor before it connects and by the background retry. Keyed by DID,
+/// so VTAs sharing a process (tests) do not see each other's (#3284 fourth
+/// review, L16).
+static OWN_ROTATIONS_PENDING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether a rotation of `did`, this VTA's own, is pending
+/// ([`OWN_ROTATIONS_PENDING`]).
+pub fn own_rotation_pending(did: &str) -> bool {
+    OWN_ROTATIONS_PENDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(did)
+}
+
+/// Whether any rotation of this VTA's own DID is pending.
+pub fn any_own_rotation_pending() -> bool {
+    !OWN_ROTATIONS_PENDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+}
+
+/// Mark a rotation of `did` pending, or not.
+pub fn set_own_rotation_pending(did: &str, pending: bool) {
+    let mut set = OWN_ROTATIONS_PENDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if pending {
+        set.insert(did.to_string());
+    } else {
+        set.remove(did);
+    }
+}
 
 /// Finish, at boot, every rotation a crash interrupted between its log write
 /// and its promotion.
@@ -717,8 +748,10 @@ pub async fn recover_staged_rotations(
     own_did: Option<&str>,
 ) -> Result<StagedRotationRecovery, AppError> {
     let report = recover(keys_ks, webvh_ks, own_did, None, true).await?;
-    if !report.held.is_empty() {
-        OWN_ROTATION_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !report.held.is_empty()
+        && let Some(did) = own_did
+    {
+        set_own_rotation_pending(did, true);
     }
     Ok(report)
 }
@@ -937,36 +970,85 @@ pub(crate) async fn complete_own_rotation(
         .map_err(|f| f.error)
 }
 
-/// A [`complete_own_rotation`] that failed, and whether the keys this VTA
-/// still holds are known to be the ones its host serves (#3284 third review,
-/// S3).
+/// A [`complete_own_rotation`] that failed, and what is known of the keys
+/// this VTA still holds (#3284 third review, S3; fourth review, S5).
 #[derive(Debug)]
 pub(crate) struct OwnCompletionFailed {
     pub(crate) error: UpdateDidWebvhError,
-    /// The host answered `did/info` — which it verifies against the document
-    /// it serves — with a version short of the local head, and nothing was
-    /// published after: the served document lists the keys held, so a
-    /// session opened with them is a session with current keys. False
-    /// whenever that is not known, including when the host refused the held
-    /// key (its served document is then the rotation).
-    pub(crate) held_keys_served: bool,
+    pub(crate) held: HeldKeys,
 }
 
-/// [`complete_own_rotation`], saying on failure whether the keys held are
-/// known current (S3).
+/// What a failed completion knows of the keys this VTA holds, from what its
+/// host answered a request signed with them. The host verifies every
+/// request's proof against the document it serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldKeys {
+    /// The host answered `did/info` with a version short of the local head,
+    /// and nothing was published after: its served document lists the keys
+    /// held, so a session with them is a session with current keys.
+    Served,
+    /// The host refused the held key's proof: the document it serves no
+    /// longer lists it, so the keys held are retired. Every live session
+    /// they authenticated is ended, and none is opened (S5).
+    Refused,
+    /// Not known: the host did not answer (a transport failure, a timeout),
+    /// or nothing was asked. A live session is kept — the keys may well be
+    /// current — but none is opened (S3).
+    Unknown,
+}
+
+/// [`complete_own_rotation`], saying on failure what is known of the keys
+/// held (S3); a failure on which the host refused them ends every live
+/// session they authenticated (S5: the retired-key rule covers cached
+/// sessions, not only new ones).
 pub(crate) async fn complete_own_rotation_checked(
     deps: &super::super::WebvhDeps<'_>,
     vta_did: &str,
     holders: &dyn crate::operations::own_identity::OwnSecretHolders,
     locked: bool,
 ) -> Result<Vec<String>, OwnCompletionFailed> {
-    let failed = |error: UpdateDidWebvhError, held_keys_served: bool| OwnCompletionFailed {
-        error,
-        held_keys_served,
-    };
+    let result = try_complete_own_rotation(deps, vta_did, holders, locked).await;
+    if let Err(f) = &result
+        && f.held == HeldKeys::Refused
+    {
+        // Under the lock a connect holds from copying the secrets to
+        // installing its session, so no session being opened outlives this.
+        let _own = crate::operations::own_identity::OWN_SECRETS_LOCK
+            .lock()
+            .await;
+        // One alert per session ended (L14): a retry finding none to end
+        // only warns; the background retry raises the pending alert.
+        if holders.end_sessions().await {
+            tracing::error!(
+                security_alert = true,
+                did = %vta_did,
+                error = %f.error,
+                "the host refused this VTA's own keys: a rotation of its DID is published and \
+                 they are retired, but the rotation could not be completed. The session they \
+                 authenticated is ended, and none is opened until it completes"
+            );
+        } else {
+            tracing::warn!(
+                did = %vta_did,
+                error = %f.error,
+                "the host refused this VTA's own keys; no session holds them, and none is \
+                 opened until the rotation completes"
+            );
+        }
+    }
+    result
+}
+
+async fn try_complete_own_rotation(
+    deps: &super::super::WebvhDeps<'_>,
+    vta_did: &str,
+    holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    locked: bool,
+) -> Result<Vec<String>, OwnCompletionFailed> {
+    let failed = |error: UpdateDidWebvhError, held: HeldKeys| OwnCompletionFailed { error, held };
     let persistence = |what: &str, e: AppError| OwnCompletionFailed {
         error: UpdateDidWebvhError::Persistence(format!("{what}: {e}")),
-        held_keys_served: false,
+        held: HeldKeys::Unknown,
     };
     let _guard = if locked {
         None
@@ -977,7 +1059,7 @@ pub(crate) async fn complete_own_rotation_checked(
         .await
         .map_err(|e| persistence("get_did", e))?
     else {
-        OWN_ROTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     };
     let log = webvh_store::get_did_log(deps.webvh_ks, vta_did)
@@ -986,10 +1068,10 @@ pub(crate) async fn complete_own_rotation_checked(
         .ok_or_else(|| {
             failed(
                 UpdateDidWebvhError::Library(format!("DID log missing for {vta_did}")),
-                false,
+                HeldKeys::Unknown,
             )
         })?;
-    let state = state_from_jsonl(&log).map_err(|e| failed(e, false))?;
+    let state = state_from_jsonl(&log).map_err(|e| failed(e, HeldKeys::Unknown))?;
     let (head, head_doc) = state
         .log_entries()
         .last()
@@ -1002,7 +1084,7 @@ pub(crate) async fn complete_own_rotation_checked(
         .ok_or_else(|| {
             failed(
                 UpdateDidWebvhError::Library(format!("{vta_did} has no readable head entry")),
-                false,
+                HeldKeys::Unknown,
             )
         })?;
     // Only the staging records the local head publishes: the rotation that
@@ -1014,7 +1096,7 @@ pub(crate) async fn complete_own_rotation_checked(
         .await
         .map_err(|e| persistence("read staged rotations", e))?;
     if staged.is_empty() {
-        OWN_ROTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     }
 
@@ -1031,7 +1113,7 @@ pub(crate) async fn complete_own_rotation_checked(
                         "webvh server `{}` referenced by DID is missing",
                         record.server_id
                     )),
-                    false,
+                    HeldKeys::Unknown,
                 )
             })?;
         let asked = crate::operations::did_webvh::host::latest_version_on_server(
@@ -1052,6 +1134,12 @@ pub(crate) async fn complete_own_rotation_checked(
             // anonymously, never from the copy this VTA seeded from its local
             // log. If it lists every staged key, the rotation is published.
             Err(e) => {
+                // Refused (the key is retired) or unanswered (S5).
+                let held = if crate::webvh_host::refused_the_proof(&e) {
+                    HeldKeys::Refused
+                } else {
+                    HeldKeys::Unknown
+                };
                 let doc = published_own_document(deps.did_resolver, vta_did)
                     .await
                     .map_err(|r| {
@@ -1060,7 +1148,7 @@ pub(crate) async fn complete_own_rotation_checked(
                                 "did/info",
                                 AppError::Internal(format!("{e}; resolving it: {r}")),
                             ),
-                            false,
+                            held,
                         )
                     })?;
                 if !publishes_staged(deps.keys_ks, &doc, vta_did, &staged)
@@ -1069,7 +1157,7 @@ pub(crate) async fn complete_own_rotation_checked(
                 {
                     return Err(failed(
                         UpdateDidWebvhError::publish_failed("did/info", e),
-                        false,
+                        held,
                     ));
                 }
                 Some(head.clone())
@@ -1098,9 +1186,14 @@ pub(crate) async fn complete_own_rotation_checked(
                     None,
                 )
                 .await;
+                let held = match &still {
+                    Ok(Some(v)) if v.as_str() != head.as_str() => HeldKeys::Served,
+                    Err(e) if crate::webvh_host::refused_the_proof(e) => HeldKeys::Refused,
+                    _ => HeldKeys::Unknown,
+                };
                 return Err(failed(
                     UpdateDidWebvhError::publish_failed("republish own rotation", e),
-                    matches!(&still, Ok(Some(v)) if v.as_str() != head.as_str()),
+                    held,
                 ));
             }
         }
@@ -1151,7 +1244,7 @@ pub(crate) async fn complete_own_rotation_checked(
         }
     }
     crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
-    OWN_ROTATION_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    set_own_rotation_pending(vta_did, false);
     tracing::warn!(
         did = %vta_did,
         promoted = ?report.promoted,
@@ -1185,26 +1278,35 @@ impl OwnRotationRetry {
     };
 }
 
-/// While [`OWN_ROTATION_PENDING`] holds, run `attempt` (a
-/// [`complete_own_rotation`]) with capped exponential backoff, with no
-/// reconnect, update or restart needed to drive it (#3284 third review, M2):
-/// a publish that landed unconfirmed leaves the host serving the rotation
-/// while this VTA holds the keys it retired, and a healthy session can last
-/// days. Pending past `alert_after`, each failed attempt is a
-/// `security_alert`. Returns when `shutdown` is cancelled.
-pub(crate) async fn retry_pending_own_rotation<F, Fut>(
+/// While `pending()` holds (a rotation of this VTA's own DID waits:
+/// [`own_rotation_pending`]), run `attempt` (a [`complete_own_rotation`])
+/// with capped exponential backoff, with no reconnect, update or restart
+/// needed to drive it (#3284 third review, M2): a publish that landed
+/// unconfirmed leaves the host serving the rotation while this VTA holds the
+/// keys it retired, and a healthy session can last days.
+///
+/// `attempt` answers what is known of the keys held when the rotation stays
+/// pending (`None` once it is done). After [`HeldKeys::Served`] the wait goes
+/// back to `first` (fourth review, L13): the supervisor may connect on that
+/// answer, and a republish the host was still processing can retire those
+/// keys at any moment, so the next look comes soon. This loop is the alert:
+/// pending past `alert_after`, each attempt that fails raises one
+/// `security_alert`, and nothing before it (L14). Returns when `shutdown` is
+/// cancelled.
+pub(crate) async fn retry_pending_own_rotation<P, F, Fut>(
     policy: OwnRotationRetry,
     shutdown: tokio_util::sync::CancellationToken,
+    pending: P,
     mut attempt: F,
 ) where
+    P: Fn() -> bool,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Option<HeldKeys>>,
 {
-    use std::sync::atomic::Ordering;
     let mut pending_since: Option<tokio::time::Instant> = None;
     let mut wait = policy.first;
     loop {
-        if !OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
+        if !pending() {
             pending_since = None;
             wait = policy.first;
             tokio::select! {
@@ -1213,8 +1315,8 @@ pub(crate) async fn retry_pending_own_rotation<F, Fut>(
             }
         }
         let since = *pending_since.get_or_insert_with(tokio::time::Instant::now);
-        attempt().await;
-        if !OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
+        let held = attempt().await;
+        if !pending() {
             continue;
         }
         let pending_for = since.elapsed();
@@ -1222,9 +1324,13 @@ pub(crate) async fn retry_pending_own_rotation<F, Fut>(
             tracing::error!(
                 security_alert = true,
                 pending_secs = pending_for.as_secs(),
+                ?held,
                 "a rotation of this VTA's own DID is still not confirmed published; the keys \
                  it holds may already be retired by its host. Retrying"
             );
+        }
+        if held == Some(HeldKeys::Served) {
+            wait = policy.first;
         }
         tokio::select! {
             _ = shutdown.cancelled() => return,

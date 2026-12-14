@@ -258,16 +258,17 @@ impl PushReissuer for AppState {
 }
 
 /// Add the push engine's named TSP and REST transports to one session's
-/// service, each with its own drain loop. Called from
+/// service, the TSP one with its session-scoped drain loop. Called from
 /// [`crate::messaging::service::build_messaging`] for every new session, since
 /// a named transport belongs to the service it was added to.
 pub(crate) fn register_transports(
     service: &MessagingService,
-    outbox: Arc<dyn OutboxStore>,
+    #[cfg_attr(not(feature = "tsp"), allow(unused))] outbox: Arc<dyn OutboxStore>,
     pushes: KeyspaceHandle,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] atm: &Arc<ATM>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] profile: &Arc<ATMProfile>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] mediator_did: &str,
+    #[cfg_attr(not(feature = "tsp"), allow(unused))]
     tasks: &crate::messaging::service::SessionTasks,
 ) {
     #[cfg(feature = "tsp")]
@@ -288,24 +289,166 @@ pub(crate) fn register_transports(
         ));
         tasks.push(drain.abort_handle());
     }
-    // A recipient's REST endpoint comes from its DID document: the URL guard
-    // and the client's resolver both hold it to this process's endpoint
-    // policy (loopback and private networks only with
-    // `VTA_ALLOW_PRIVATE_ENDPOINTS`).
+    // The REST transport is registered on each session's service, so a push
+    // can name it; its drain is the process's one ([`spawn_rest_push_drain`]):
+    // it needs no session, and runs while the VTA is off its mediator
+    // (#3284 fourth review, S6).
+    service.add_transport(
+        trust_task_push::REST_TRANSPORT_ID.into(),
+        rest_transport(pushes),
+    );
+}
+
+/// The REST push transport. A recipient's REST endpoint comes from its DID
+/// document: the URL guard and the client's resolver both hold it to this
+/// process's endpoint policy (loopback and private networks only with
+/// `VTA_ALLOW_PRIVATE_ENDPOINTS`).
+fn rest_transport(pushes: KeyspaceHandle) -> Arc<dyn MessageTransport> {
     let push_policy = vta_sdk::http::EndpointPolicy::process_default();
-    let rest: Arc<dyn MessageTransport> = Arc::new(trust_task_push::RestPushTransport::new(
+    Arc::new(trust_task_push::RestPushTransport::new(
         pushes,
         vta_sdk::http::foreign_fetch_client_for(push_policy),
         Arc::new(move |url: &str| {
             vta_sdk::http::guard_peer_endpoint(url, push_policy).map_err(|e| e.to_string())
         }),
-    ));
-    service.add_transport(trust_task_push::REST_TRANSPORT_ID.into(), rest.clone());
-    let drain = tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
-        outbox,
-        trust_task_push::REST_TRANSPORT_ID.into(),
-        rest,
-        DRAIN_INTERVAL,
-    ));
-    tasks.push(drain.abort_handle());
+    ))
+}
+
+/// Drain the REST pushes of the outbox, once per process, until `stop`
+/// (#3284 fourth review, S6). The REST transport uses no mediator session,
+/// so its drain is not the session's: one per session duplicated it (each
+/// ended session's leaked), and one stopped with the session (third review,
+/// S4) left REST pushes undrained while the VTA was off its mediator (an
+/// outage, a pending rotation of its own DID), their delivery windows
+/// closing. The TSP drain, bound to the session's ATM, stays the session's.
+pub fn spawn_rest_push_drain(
+    outbox: KeyspaceHandle,
+    pushes: KeyspaceHandle,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    spawn_drain_via(
+        Arc::new(vti_common::outbox_store::VtiOutboxStore::new(outbox)),
+        trust_task_push::REST_TRANSPORT_ID,
+        rest_transport(pushes),
+        stop,
+    )
+}
+
+/// The drain of one named transport over `outbox`, until `stop`.
+fn spawn_drain_via(
+    outbox: Arc<dyn OutboxStore>,
+    transport_id: &str,
+    transport: Arc<dyn MessageTransport>,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let transport_id = transport_id.to_string();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = affinidi_messaging_delivery::drain_loop_via(
+                outbox,
+                transport_id,
+                transport,
+                DRAIN_INTERVAL,
+            ) => {}
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use affinidi_messaging_core::{
+        ConnState, Inbound, InboundAck, MessagingError, SendReceipt, TransportKind,
+    };
+    use affinidi_messaging_delivery::{OutboxEntry, OutboxState};
+    use futures_util::stream::BoxStream;
+    use tokio::sync::watch;
+
+    /// A REST-like transport that records what it is asked to send.
+    struct Recording {
+        sent: std::sync::Mutex<Vec<String>>,
+        conn: watch::Sender<ConnState>,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageTransport for Recording {
+        fn kind(&self) -> TransportKind {
+            TransportKind::Didcomm
+        }
+        async fn send(&self, dest: &str, _packed: Vec<u8>) -> Result<SendReceipt, MessagingError> {
+            self.sent.lock().unwrap().push(dest.to_string());
+            Ok(SendReceipt {
+                via: TransportKind::Didcomm,
+                hop_id: None,
+            })
+        }
+        fn connection_state(&self) -> watch::Receiver<ConnState> {
+            self.conn.subscribe()
+        }
+        fn inbound(&self) -> BoxStream<'static, Inbound> {
+            Box::pin(futures_util::stream::empty())
+        }
+        async fn ack(&self, _ack: InboundAck) -> Result<(), MessagingError> {
+            Ok(())
+        }
+    }
+
+    /// #3284 fourth review, S6: a REST push queued while no messaging
+    /// session exists is drained, by the process's drain, which holds no
+    /// session.
+    #[tokio::test]
+    async fn rest_pushes_drain_while_no_session_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::test_fixture::open_with_keyspaces(
+            dir.path(),
+            &[crate::keyspaces::OUTBOX],
+        )
+        .unwrap();
+        let outbox: Arc<dyn OutboxStore> = Arc::new(vti_common::outbox_store::VtiOutboxStore::new(
+            store.keyspace(crate::keyspaces::OUTBOX).unwrap(),
+        ));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        outbox
+            .put(
+                OutboxEntry::new("push-1", "did:example:bob", vec![1], now, now + 600_000)
+                    .with_via(trust_task_push::REST_TRANSPORT_ID),
+            )
+            .await
+            .unwrap();
+        let transport = Arc::new(Recording {
+            sent: Default::default(),
+            conn: watch::channel(ConnState::Connected).0,
+        });
+        let stop = tokio_util::sync::CancellationToken::new();
+        let drain = spawn_drain_via(
+            outbox.clone(),
+            trust_task_push::REST_TRANSPORT_ID,
+            transport.clone(),
+            stop.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while transport.sent.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the queued REST push was drained");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let state = outbox.get("push-1").await.unwrap().unwrap().state;
+                if state == OutboxState::Sent {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("and recorded sent");
+        stop.cancel();
+        drain.await.unwrap();
+    }
 }

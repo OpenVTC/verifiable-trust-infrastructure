@@ -2057,9 +2057,9 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     naming its successor, and retired at the swap in every holder
     (VTI-KEY-125). Before the confirmation nothing uses the successor (an
     inert staging record), and the replaced key works as before;
-  - an unconfirmed publish keeps the replaced keys and staging records, sets
-    `OWN_ROTATION_PENDING`, and raises a `security_alert` naming a recovery
-    that works: any update of the DID, or a restart.
+  - an unconfirmed publish keeps the replaced keys and staging records, marks
+    the rotation pending (`own_rotation_pending`, per DID), and names a
+    recovery that works: any update of the DID, or a restart.
     `complete_own_rotation`, run by every update's reconcile before anything
     else and by the supervisor before each connect while pending, works like
     this:
@@ -2088,18 +2088,38 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   - the rotation's own task runs `complete_own_rotation` as soon as its update
     returns (the DID lock is free then). In the deterministic case (the marker
     failed to write) it succeeds at once;
-  - while `OWN_ROTATION_PENDING` holds, a daemon task
-    (`retry_pending_own_rotation`, spawned by `server::run`) retries it from
-    5 s, doubling to 5 min. Once it has been pending 60 s, each failed attempt
-    is a `security_alert`;
-  - **S3.** A failed completion reports whether the keys held are known
-    current (`OwnCompletionFailed::held_keys_served`). It does so only when
+  - while a rotation is pending, a daemon task (`retry_pending_own_rotation`,
+    spawned by `server::run`) retries it from 5 s, doubling to 5 min. Once it
+    has been pending 60 s, each failed attempt is a `security_alert`. It is
+    the only alert of a pending rotation: the rotation's own failure and the
+    supervisor's attempts warn (fourth review, L14);
+  - **S3.** A failed completion reports what is known of the keys held
+    (`OwnCompletionFailed::held`, a `HeldKeys`). They are `Served` only when
     the host answered `did/info` (which it verifies against what it serves)
     with a version short of the head, re-asked after a failed republish. The
     supervisor connects with the keys held only then. A refusal, a failed
-    resolution or any unknown outcome holds the connect, alerts and backs off,
+    resolution or any unknown outcome holds the connect and backs off,
     because a mediator still caching the old document would accept the retired
     keys;
+  - **S5** (fourth review). A host that *refused* the held key's proof
+    (`webvh_host::refused_the_proof`: a signed `proofInvalid`,
+    `proofRequired` or `unauthorized` refusal; `permissionDenied` is standing,
+    not the key) shows the key is retired, so the failure is `Refused`, and
+    `complete_own_rotation_checked` also ends every live session the keys
+    authenticated, under `OWN_SECRETS_LOCK`, raising one alert when it ended
+    one. A host that did not answer leaves `Unknown`, and the live session is
+    kept: the keys may well be current. The stub host now signs its
+    `proofInvalid` refusal, as the real host signs refusals, since the client
+    does not believe an unsigned one (SEC-4254 VTI-B086);
+  - **L13.** After a `Served` failure the retry's wait goes back to 5 s: the
+    supervisor connects on that answer, and a republish the host was still
+    processing can retire the keys at any moment;
+  - **L15.** A connect held off by a pending rotation is re-checked every
+    15 s, and that wait is not counted toward the reconnect horizon, so a
+    rotation pending longer than it does not stop the supervisor for good;
+  - **L16.** The pending flag is a per-DID set (`own_rotation_pending`,
+    `set_own_rotation_pending`, `any_own_rotation_pending` for the daemon),
+    so VTAs and tests sharing a process do not see each other's;
   - **L9.** A boot whose `recover_staged_rotations` fails sets the flag and
     alerts. The completion then decides; it is a staging scan when nothing is
     staged;
@@ -2129,7 +2149,12 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   `deliver_by_ms` is the bound. So stale loops delayed the live session's
   sends, possibly past their window, and raced it to settle them. The session
   now keeps their abort handles (`VtaMessaging::background`, a
-  `SessionTasks`). The supervisor stops them before `tear_down_session`, and
+  `SessionTasks`). The REST push drain is not the session's: it uses no
+  mediator session, so it runs once per process (`push::spawn_rest_push_drain`,
+  started by `server::run` and by `vta-test-support`'s transport harness),
+  and REST pushes go out while the VTA is off its mediator (fourth review,
+  S6). Only the TSP push drain, bound to the session's ATM, is in
+  `SessionTasks`. The supervisor stops them before `tear_down_session`, and
   dropping the session stops them too. Nothing durable is lost: an entry stays
   queued until a transition settles it. A send in flight when aborted may be
   sent again by the next session, which the outbox's at-least-once contract
@@ -2206,6 +2231,11 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     reports the keys held as not known current. Once the DID resolves,
     `retry_pending_own_rotation` completes it.
   - `messaging::service::tests::a_torn_down_session_stops_its_loops` (S4).
+  - `a_pending_own_rotation_is_completed_in_the_background` also holds S5: the
+    refusal is `Refused` and the live session is ended. It fails with the
+    classification disabled. `webvh_host::tests::only_a_refused_proof_reads_as_the_key_refused`
+    holds the classification itself.
+  - `messaging::push::tests::rest_pushes_drain_while_no_session_is_up` (S6).
   - The resolution fallback's real path (evict, then resolve over the
     network) still has no test; the tests answer it through
     `published_hook`.
