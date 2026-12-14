@@ -1272,32 +1272,3 @@ type_complexity = "allow"
 # and it will break again on the next minor bump) or cut the dependency edge
 # upstream (slower, permanent).
 
-# ML-KEM-1024 from affinidi-tdk-rs ahead of its release; removed once these publish.
-# fuzz/Cargo.toml (a nested workspace this block does not reach) carries a copy;
-# change and remove the two together.
-[patch.crates-io]
-affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-messaging-didcomm = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-messaging-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-authentication = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-data-integrity = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-resolver-cache-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-resolver-traits = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-web = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-messaging-core = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-messaging-delivery = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-messaging-mediator-types = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-net-guard = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-rdf-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-task-utils = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-tdk-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-tsp = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-did-scid = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-bbs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-time = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-cesr = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-affinidi-did-webs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
-agent-names = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }

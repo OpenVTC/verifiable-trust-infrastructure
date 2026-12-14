@@ -287,9 +287,6 @@ allow = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# Temporary: the root `[patch.crates-io]` pins affinidi-tdk-rs by git rev
-# ahead of its release; removed together with that block once it ships.
-allow-git = ["https://github.com/affinidi/affinidi-tdk-rs"]
 
 [bans]
 # A `*` requirement accepts any release, including one published tomorrow.
