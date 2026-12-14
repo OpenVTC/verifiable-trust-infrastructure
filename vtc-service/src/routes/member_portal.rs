@@ -311,10 +311,24 @@ pub async fn cookie_refresh(
     if let Some(csrf) = cookies::csrf_value(&headers) {
         set.push(cookies::csrf_cookie(&csrf, refresh_ttl));
     }
+    // The access token's own expiry, as the shared handler minted it from its
+    // one clock reading (`session.expiresAt`). Adding `expires_in` to a second
+    // `now_epoch()` here reported a second late whenever the two readings
+    // straddled a second boundary — past the session's `notAfter` when the
+    // token was clamped to it.
+    let expires_at = affinidi_time::parse_rfc3339(&resp.session.expires_at)
+        .ok()
+        .and_then(|t| u64::try_from(affinidi_time::unix_seconds(t)).ok())
+        .ok_or_else(|| {
+            AppError::Internal(format!(
+                "member refresh: the renewed session's expiresAt {:?} is not a time",
+                resp.session.expires_at
+            ))
+        })?;
     let mut response = Json(MemberSessionResponse {
         session_id: resp.session.id.clone(),
         subject: resp.session.subject.clone(),
-        expires_at: now_epoch().saturating_add(resp.tokens.expires_in),
+        expires_at,
     })
     .into_response();
     cookies::append(response.headers_mut(), set)?;
