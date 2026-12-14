@@ -37,6 +37,12 @@ struct Refusal {
     /// the key records active at the methods the pending rotation replaces —
     /// so the store's doors refuse that material and not its successors.
     material: std::collections::BTreeSet<String>,
+    /// The DIDs every key record of which is refused, whatever its material:
+    /// set when a boot could not read its staged rotations, so which material
+    /// is held is not known. Narrowed to `material` by the first completion
+    /// attempt that reads them ([`narrow_presumed_own_refusal`]), or cleared
+    /// with the rest.
+    whole: std::collections::BTreeSet<String>,
 }
 
 /// The DIDs of this VTA whose held keys are refused: its host refused them,
@@ -53,7 +59,9 @@ struct Refusal {
 /// them — reply proofs, originated requests and pushes, consent and step-up
 /// requests, the first-enable handshake, audit checkpoints, a session's keys —
 /// and every load from the key store goes through
-/// `key_custody::require_key_in_force`, which refuses the material refused —
+/// `key_custody::require_key_in_force`, which refuses the material refused
+/// (or, after a boot that could not read its staged rotations, every record
+/// of the DID: [`presume_all_own_keys_refused`]) —
 /// issued credentials, the authorization VC, the sealed-transfer producer
 /// assertion. The REST and TSP push drains send nothing already signed. The
 /// one exception is [`asking_the_host`]: one `did/info` to the DID's host.
@@ -77,10 +85,22 @@ pub fn own_material_refused(public_key: &str) -> bool {
     refusals().values().any(|r| r.material.contains(public_key))
 }
 
-/// Whether any material is refused: the store's door reads a record only
+/// Whether the key record `key_id`, of material `public_key`, is refused:
+/// its material is refused, or every record of the DID it is named under
+/// (the part of `key_id` before `#`) is.
+pub fn own_record_refused(key_id: &str, public_key: &str) -> bool {
+    let did = key_id.split('#').next().unwrap_or_default();
+    refusals()
+        .values()
+        .any(|r| r.material.contains(public_key) || r.whole.contains(did))
+}
+
+/// Whether the store's door has anything to refuse: it reads a record only
 /// then.
-pub fn any_own_material_refused() -> bool {
-    refusals().values().any(|r| !r.material.is_empty())
+pub fn any_own_store_refusal() -> bool {
+    refusals()
+        .values()
+        .any(|r| !r.material.is_empty() || !r.whole.is_empty())
 }
 
 /// Record that the host refused the keys held for `did`, whose material is
@@ -110,6 +130,33 @@ pub fn presume_own_keys_refused(did: &str, material: &[String]) {
     let mut all = refusals();
     let r = all.entry(did.to_string()).or_default();
     r.material.extend(material.iter().cloned());
+}
+
+/// A boot could not read its staged rotations, so a rotation of `did` may be
+/// held and which keys it holds is not known: every key record named under
+/// one of `record_dids` (`did` itself, and for a `did:scid` the `did:webvh`
+/// log its records are named under) is refused at the store's door, as are
+/// `did`'s keys at the resolver's, until the first completion attempt reads
+/// the staged rotations. Finding none, it clears the refusal with the
+/// pending rotation; finding some, it narrows it to the material they
+/// replace ([`narrow_presumed_own_refusal`]).
+pub fn presume_all_own_keys_refused(did: &str, record_dids: &[String]) {
+    let mut all = refusals();
+    let r = all.entry(did.to_string()).or_default();
+    r.whole.extend(record_dids.iter().cloned());
+}
+
+/// The completion has read the staged rotations of `did`: a refusal of
+/// every record ([`presume_all_own_keys_refused`]) becomes a refusal of
+/// `material`, the keys held at the methods they replace — what a boot that
+/// read them presumes. A refusal by material alone is left as it is.
+pub fn narrow_presumed_own_refusal(did: &str, material: &[String]) {
+    if let Some(r) = refusals().get_mut(did)
+        && !r.whole.is_empty()
+    {
+        r.whole.clear();
+        r.material.extend(material.iter().cloned());
+    }
 }
 
 /// The keys held for `did` are no longer refused: a completion replaced

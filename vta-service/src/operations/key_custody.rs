@@ -1244,12 +1244,17 @@ pub async fn require_key_in_force(
 /// the successor must load for the completion to install it. Every load from
 /// the key store passes here — the issuer and VC-issuance signers, the
 /// sealed-transfer producer key — so a retired own key signs nothing from it.
+///
+/// After a boot that could not read its staged rotations, which material is
+/// held is not known, so every record named under the VTA's DID is refused
+/// until the first completion attempt reads them
+/// (`own_identity::presume_all_own_keys_refused`).
 async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
-    if !crate::operations::own_identity::any_own_material_refused() {
+    if !crate::operations::own_identity::any_own_store_refusal() {
         return None;
     }
     let record: KeyRecord = keys_ks.get(crate::keys::store_key(key_id)).await.ok()??;
-    if !crate::operations::own_identity::own_material_refused(&record.public_key) {
+    if !crate::operations::own_identity::own_record_refused(key_id, &record.public_key) {
         return None;
     }
     let did = key_id.split('#').next().unwrap_or_default();

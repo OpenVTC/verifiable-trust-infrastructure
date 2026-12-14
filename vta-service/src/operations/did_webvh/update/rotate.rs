@@ -723,6 +723,27 @@ pub fn set_own_rotation_pending(did: &str, pending: bool) {
     }
 }
 
+/// A boot could not read its staged rotations (`recover_staged_rotations`
+/// failed): a rotation of `did`, this VTA's own, may be among them, so it is
+/// treated as pending (#3284 third review, L9) and its keys as refused
+/// (sixth review, L20). Which material is held is not known, so every key
+/// record named under the DID — `did`, and for a `did:scid` the `did:webvh`
+/// log its records are named under — is refused at the store's door, as
+/// `did`'s keys are at the resolver's, until the first completion attempt
+/// reads the staged rotations: none, and both clear with the pending
+/// rotation; some, and the refusal narrows to the keys they replace. The
+/// REST listener serves from this boot on, before that attempt runs, so the
+/// store's door must not wait for it.
+pub async fn own_recovery_failed(did: &str, webvh_ks: &KeyspaceHandle) {
+    set_own_rotation_pending(did, true);
+    let mut record_dids = vec![did.to_string()];
+    let record_did = crate::self_keys::key_record_did_for(did, Some(webvh_ks)).await;
+    if record_did != did {
+        record_dids.push(record_did);
+    }
+    crate::operations::own_identity::presume_all_own_keys_refused(did, &record_dids);
+}
+
 /// Record that the host refused the keys held for `did`, only while a
 /// rotation of it is still pending: checked and set under the pending set's
 /// lock, the lock its clearing holds, so a refusal answered before a
@@ -1277,6 +1298,14 @@ async fn try_complete_own_rotation(
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     }
+    // A boot that could not read the staged rotations refused every record
+    // of the DID: now that they are read, the refusal is the keys they
+    // replace, as a boot that read them presumes — so the successors load
+    // for the completion to install them.
+    crate::operations::own_identity::narrow_presumed_own_refusal(
+        vta_did,
+        &held_material(deps.keys_ks, &staged).await,
+    );
 
     if !own_head_confirmed(deps.webvh_ks, vta_did, &head)
         .await

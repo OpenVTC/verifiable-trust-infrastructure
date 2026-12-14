@@ -783,11 +783,10 @@ pub async fn build_app_state(
         // before any connect.
         Err(e) => {
             if let Some(did) = config.vta_did.as_deref() {
-                crate::operations::did_webvh::set_own_rotation_pending(did, true);
-                // And its keys refused until the host answers (#3284 sixth
-                // review, L20); which material is not known, so the store's
-                // door is not reached, only the resolver's.
-                crate::operations::own_identity::presume_own_keys_refused(did, &[]);
+                // And its keys refused at every door, the store's included,
+                // until the first completion attempt has read the staged
+                // rotations: REST serves before that attempt runs.
+                crate::operations::did_webvh::own_recovery_failed(did, &webvh_ks).await;
             }
             error!(
                 security_alert = true,

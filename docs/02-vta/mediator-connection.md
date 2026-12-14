@@ -122,7 +122,16 @@ still served) and raises a `security_alert` on each attempt once it has been
 pending a minute. Any update of the DID also completes it, for example
 `pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
 as does a restart, which holds the rotation at boot and loads the held keys. A
-boot that cannot read its staged rotations treats one as pending.
+boot that cannot read its staged rotations treats one as pending. Because it
+cannot tell which keys such a rotation replaced, it refuses every key of its
+own DID, at every door, until the first completion attempt has read the staged
+rotations. That attempt runs in the background within seconds of boot, and
+REST is already serving by then. The refusal covers keys loaded from the store
+(issued credentials, the authorization credential, the sealed-transfer
+producer key) as well as those it signs replies and requests with. If the
+attempt finds nothing staged, it clears the pending rotation and the refusal.
+If it finds a staged rotation, the refusal narrows to the keys that rotation
+replaces, which is what a boot that could read it presumes.
 
 While a rotation is pending, the supervisor opens a session with the keys held
 only if the host answered `did/info` with the version before the rotation:
