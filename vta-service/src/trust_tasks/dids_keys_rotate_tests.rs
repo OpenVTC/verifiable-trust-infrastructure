@@ -1168,6 +1168,206 @@ async fn no_key_material_in_responses_plans_schedules_or_audit() {
     assert!(!preview.to_string().contains("December"));
 }
 
+/// CONVENTIONS §10.2, §11; VTI-KEY-122: with `includeHistory`, the custody
+/// projection of `keys/list` states a planned rotation as one change record
+/// read from its schedules — `planned`, `staged` before the switch and
+/// `overlapping` from it, with its version, times, keys and initiator — in
+/// place of the phase-1 entry the history alone reads as an addition. The
+/// public projection states only what the history does: no plan, no
+/// deadline, no `staged` / `overlapping`, no initiator. Neither carries key
+/// material.
+#[tokio::test]
+async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, applied) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation = applied["rotation"].clone();
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let started = rotation["startedInVersionId"].as_str().unwrap().to_string();
+    let list = |caller: &Caller| {
+        let caller_did = caller.auth.did.clone();
+        let auth = caller.auth.clone();
+        let did = did.clone();
+        let h = &h;
+        async move {
+            body(
+                &super::super::dids_keys::handle_keys_list(
+                    &h.state,
+                    &auth,
+                    doc_with(
+                        &caller_did,
+                        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1,
+                        json!({ "did": did, "includeHistory": true }),
+                    ),
+                )
+                .await,
+            )["payload"]
+                .clone()
+        }
+    };
+    let find = |listed: &Value| {
+        listed["rotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rotationId"] == rotation_id.as_str())
+            .cloned()
+    };
+    let phase_one_addition = |listed: &Value| {
+        listed["rotations"].as_array().unwrap().iter().any(|r| {
+            r["role"] == "operational"
+                && r["startedInVersionId"] == started.as_str()
+                && r["kind"] == "addition"
+        })
+    };
+
+    // Custody: one planned record, staged, as `keys/rotate` answered it.
+    let custody = list(&sa).await;
+    assert_eq!(custody["projection"], "custody");
+    let record = find(&custody).unwrap_or_else(|| panic!("{custody:#}"));
+    assert_eq!(record["kind"], "planned");
+    assert_eq!(record["role"], "operational");
+    assert_eq!(record["state"], "staged");
+    for member in [
+        "startedInVersionId",
+        "cacheHorizonAt",
+        "activatesAt",
+        "overlapUntil",
+        "autoRetire",
+        "predecessors",
+        "successors",
+    ] {
+        assert_eq!(record[member], rotation[member], "{member}");
+    }
+    assert_eq!(record["initiatedBy"], sa.auth.did.as_str());
+    assert!(record.get("endedInVersionId").is_none());
+    assert!(
+        !phase_one_addition(&custody),
+        "the rotation stands in place of its phase-1 entry: {custody:#}"
+    );
+
+    // Public: the history alone — the phase-1 entry is an addition, and
+    // nothing says which key is not in use.
+    let reader = Caller {
+        sk: SigningKey::from_bytes(&[0x75; 32]),
+        auth: auth_as("did:key:z6MkReader", Role::Reader, &[CONTEXT]),
+    };
+    let public = list(&reader).await;
+    assert_eq!(public["projection"], "public");
+    assert!(find(&public).is_none(), "{public:#}");
+    assert!(phase_one_addition(&public), "{public:#}");
+    let text = public["rotations"].to_string();
+    for member in [
+        "\"staged\"",
+        "\"overlapping\"",
+        "activatesAt",
+        "cacheHorizonAt",
+        "overlapUntil",
+        "initiatedBy",
+        "autoRetire",
+    ] {
+        assert!(!text.contains(member), "{member} in {text}");
+    }
+
+    // #3290 review L4: an administrator of another context reaches no such
+    // identity (`notFound`, nothing listed); a caller who acts in the context
+    // without the admin role gets the public projection, with no plan.
+    let other_admin = Caller {
+        sk: SigningKey::from_bytes(&[0x76; 32]),
+        auth: auth_as("did:key:z6MkOtherAdmin", Role::Admin, &["other"]),
+    };
+    let refused = list(&other_admin).await;
+    assert_eq!(refused["code"], "vta/dids:notFound", "{refused:#}");
+    assert!(refused.get("rotations").is_none());
+    let initiator = Caller {
+        sk: SigningKey::from_bytes(&[0x77; 32]),
+        auth: auth_as("did:key:z6MkInitiator", Role::Initiator, &[CONTEXT]),
+    };
+    let not_admin = list(&initiator).await;
+    assert_eq!(not_admin["projection"], "public", "{not_admin:#}");
+    assert!(find(&not_admin).is_none(), "{not_admin:#}");
+    assert!(phase_one_addition(&not_admin));
+
+    // From the switch the rotation is overlapping.
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
+        .await;
+    let custody = list(&sa).await;
+    assert_eq!(find(&custody).unwrap()["state"], "overlapping");
+
+    // No key material: the successor's private half (derivable now it is in
+    // use) in no encoding, in either projection.
+    let successor = rotation["successors"][0].as_str().unwrap();
+    let record: vta_sdk::keys::KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(successor))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = crate::operations::key_custody::derive_record_key(
+        &h.state.contexts_ks,
+        &h.state.keys_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+        "test",
+        &record,
+        "test",
+    )
+    .await
+    .unwrap();
+    let secret = key.ed25519_signing_key_bytes().unwrap();
+    let encodings = [
+        hex::encode(*secret),
+        multibase::encode(Base::Base58Btc, *secret)[1..].to_string(),
+        {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*secret)
+        },
+        {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(*secret)
+        },
+    ];
+    for (what, text) in [
+        ("custody", custody.to_string()),
+        ("public", list(&reader).await.to_string()),
+    ] {
+        for e in &encodings {
+            assert!(!text.contains(e.as_str()), "{what} leaks the key");
+        }
+        assert!(!text.contains("privateKey"), "{what}");
+    }
+
+    // #3290 review L4: a row naming another identity is not this one's, even
+    // under one of its keys: the rotation is then read from the history
+    // alone.
+    for (key, raw) in h
+        .state
+        .keys_ks
+        .prefix_iter_raw(SCHEDULE_PREFIX)
+        .await
+        .unwrap()
+    {
+        let mut s: Value = serde_json::from_slice(&raw).unwrap();
+        if s["rotationId"] != rotation_id.as_str() {
+            continue;
+        }
+        s["did"] = json!("did:webvh:QmOther:elsewhere.example");
+        h.state
+            .keys_ks
+            .insert_raw(key, serde_json::to_vec(&s).unwrap())
+            .await
+            .unwrap();
+    }
+    let custody = list(&sa).await;
+    assert!(find(&custody).is_none(), "{custody:#}");
+    assert!(phase_one_addition(&custody), "{custody:#}");
+}
+
 /// VTI-KEY-122 for a collected identifier: its messaging session is keyed on
 /// the rotation phase of its keys as well as its document, so a session
 /// opened before the switch is stale at it and is rebuilt from the keys in use
