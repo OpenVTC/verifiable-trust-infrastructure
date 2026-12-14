@@ -30,7 +30,9 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time"] }
 tokio-vsock = "0.7"
 tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+# aws-lc-rs, not ring: rustls 0.23.48 deprecates the ring provider (no
+# post-quantum key exchange). tokio-rustls and reqwest already build aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 webpki-roots = "1"
 clap = { version = "4", features = ["derive"] }
 toml = "1"

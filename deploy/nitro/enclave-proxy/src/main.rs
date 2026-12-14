@@ -93,8 +93,9 @@ pub struct Cli {
 
 #[tokio::main]
 async fn main() {
-    // Install the ring crypto provider for rustls before any TLS is used.
-    rustls::crypto::ring::default_provider()
+    // Install the aws-lc-rs crypto provider for rustls before any TLS is used:
+    // it offers the post-quantum hybrid key exchange the ring provider lacks.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("failed to install rustls crypto provider");
 
