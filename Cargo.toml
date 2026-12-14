@@ -442,7 +442,7 @@ chrono-tz = "0.10"
 # (`issued_at`, `expires_at`, `Proof::created`, generated `date-time`/`date`
 # members). Named only where code reads or builds those members; inside the
 # workspace chrono stays, converted at that boundary.
-affinidi-time = "0.1.1"
+affinidi-time = "0.1.2"
 
 # Random number generation
 rand = "0.10"

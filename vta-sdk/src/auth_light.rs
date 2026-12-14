@@ -558,7 +558,7 @@ mod tests {
     fn the_deadline_follows_the_servers_clock_not_ours() {
         for (skew, date) in [
             (3_600, "Thu, 01 Jan 2026 01:00:00 GMT"),
-            (-3_600, "Wed, 31 Dec 2025 23:00:00 +0000"),
+            (-3_600, "Wed, 31 Dec 2025 23:00:00 GMT"),
         ] {
             let expires = rfc3339(at(skew + 300));
             assert_eq!(
@@ -569,7 +569,7 @@ mod tests {
         }
         let expires = rfc3339(at(7_200));
         assert_eq!(
-            authenticate_deadline(&expires, Some("Thu, 1 Jan 2026 00:00:00 +0000"), now()),
+            authenticate_deadline(&expires, Some("Thu, 01 Jan 2026 00:00:00 GMT"), now()),
             Some(at(600)),
             "still capped by the retry window"
         );
