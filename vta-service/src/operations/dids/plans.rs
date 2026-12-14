@@ -1008,10 +1008,22 @@ pub async fn sweep(
             continue;
         }
         // A reapable plan holds no signed entry, so nothing it would remove
-        // was published: its pending retirements are lifted before it goes,
-        // so none outlives it (a crash between the two leaves the plan, and
-        // the next sweep lifts them again).
-        if let Err(e) =
+        // was published: a routine change's pending retirements are lifted
+        // before it goes, so none outlives it (a crash between the two leaves
+        // the plan, and the next sweep lifts them again). A revocation for
+        // compromise's are never lifted (#3283 review, S1): from its approval
+        // the key is used for nothing (*Conformance* item 1). They outlive
+        // it as orphans, which the orphan resolver keeps while the identity
+        // lists the key and revokes once it does not; only the owner-aware
+        // `vta key-roles marks lift` lifts them.
+        if super::role_keys::is_compromise_plan(&reapable.plan) {
+            tracing::warn!(
+                security_alert = true,
+                preview_id = %id,
+                "a revocation for compromise was reaped before its entry was held; its keys stay \
+                 out of force (vta key-roles marks list)"
+            );
+        } else if let Err(e) =
             super::role_keys::clear_pending_retirements(keys_ks, &reapable.plan.preview_id).await
         {
             tracing::warn!(preview_id = %id, error = %e,

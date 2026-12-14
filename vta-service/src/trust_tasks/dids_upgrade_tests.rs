@@ -1008,6 +1008,212 @@ async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
     plan.preview_id
 }
 
+// ---- The recovery from a set-aside compromise raise (#3283 review, S1) ----
+
+/// #3283 review, S1: an approved `previousKeys: revoke` raise that stopped
+/// after signing is set aside with its level-1 key's marks kept, and the
+/// sweep that reaps it leaves them (*Conformance* item 1). The recovery its
+/// alert names — `vta/webvh/dids/rotate-keys` — still works while those marks
+/// stand on the level-1 key, which is also the identity's key in force: it
+/// replaces the key, the compromised material ends revoked in the history
+/// record and is never active again, the mark is released from the id now
+/// naming the successor (in force), and the orphan resolver brings nothing
+/// back.
+#[tokio::test]
+async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
+    use crate::operations::did_webvh::key_role_reconcile::{
+        Reconciled, reconcile_one, resolve_orphaned_marks,
+    };
+    use crate::operations::did_webvh::{
+        RotateDidWebvhKeysOptions, WebvhDeps, rotate_did_webvh_keys,
+    };
+    use crate::operations::dids::role_keys::{mark_pending_retirements, pending_retirements};
+    use crate::operations::key_custody::key_out_of_force;
+    use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
+    use vta_sdk::key_assurance::KeyAssuranceLevel;
+    use vta_sdk::keys::{KeyRecord, KeyStatus};
+    use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
+
+    let h = H::new().await;
+    let did = h.level_one(1).await;
+    let before = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    let vm = before.document["verificationMethod"][0].clone();
+    let vm_id = {
+        let id = vm["id"].as_str().unwrap();
+        if id.starts_with('#') {
+            format!("{did}{id}")
+        } else {
+            id.to_string()
+        }
+    };
+    let old_pk = vm["publicKeyMultibase"].as_str().unwrap().to_string();
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_none());
+
+    // An approved compromise raise, claimed, admitted, marked — and stopped.
+    let caller = Caller::super_admin().auth.did;
+    let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
+    let now = chrono::Utc::now().timestamp();
+    let plan = plans
+        .preview(
+            PlanDraft {
+                type_uri: UPGRADE.to_string(),
+                subject: PlanSubject::Identity { did: did.clone() },
+                caller: caller.clone(),
+                roles: vec![IdentityKeyRole::Update],
+                assurance_level: KeyAssuranceLevel::RoleSeparated,
+                request_digest: "test-digest".into(),
+                base_version_id: Some(before.version_id.clone()),
+                identity_keys: vec![],
+                preview: json!({ "changes": [{ "op": "revokeKey",
+                    "verificationMethod": vm_id, "publicKeyMultibase": old_pk }] }),
+                pending_keys: vec![],
+            },
+            now,
+            600,
+        )
+        .await
+        .map_err(|_| "preview")
+        .unwrap();
+    let claimed = plans
+        .claim(
+            &plan.preview_id,
+            &ApplyRequest {
+                type_uri: UPGRADE,
+                caller: &caller,
+                request_digest: "test-digest",
+                current_version_id: Some(&before.version_id),
+            },
+            now,
+        )
+        .await
+        .map_err(|_| "claim")
+        .unwrap();
+    let preview_id = claimed.plan().preview_id.clone();
+    let key = level_one_key(&h, &did).await;
+    require_raise_key_use(
+        &h.state.keys_ks,
+        &h.state.dids_plans_ks,
+        &h.state.audit_sink,
+        &caller,
+        RaiseHead {
+            did: &did,
+            version_id: &before.version_id,
+            document: &before.document,
+            next_key_hashes: &before.next_key_hashes,
+            active_update_keys: &before.active_update_keys,
+        },
+        &key,
+        &preview_id,
+        "test",
+    )
+    .await
+    .unwrap();
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, true)
+        .await
+        .unwrap();
+    drop(claimed);
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
+
+    let config = h.state.config.read().await.clone();
+    let resolver = h.state.did_resolver.as_ref().unwrap();
+    let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
+    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let r = reconcile_one(&deps, &preview_id, &later).await.unwrap();
+    assert!(matches!(r, Some(Reconciled::SetAside)), "{r:?}");
+    let swept = crate::operations::dids::plans::sweep(
+        &h.state.dids_plans_ks,
+        &h.state.keys_ks,
+        &h.state.audit_sink,
+        later(),
+    )
+    .await
+    .unwrap();
+    assert!(swept.reaped.iter().any(|(id, _)| id == &preview_id));
+    assert!(
+        key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some(),
+        "still out of force past the sweep"
+    );
+    let orphans = resolve_orphaned_marks(&deps, "test").await.unwrap();
+    assert!(
+        orphans.iter().any(|(id, _)| id == &vm_id),
+        "an orphan, kept while listed: {orphans:?}"
+    );
+    assert!(key_out_of_force(&h.state.keys_ks, &vm_id).await.is_some());
+
+    // The recovery: rotate the level-1 keys.
+    let webvh = WebvhDeps::from_app_state(&h.state, resolver);
+    let auth = Caller::super_admin().auth;
+    rotate_did_webvh_keys(
+        &webvh,
+        &auth,
+        &did,
+        RotateDidWebvhKeysOptions::default(),
+        None,
+        None,
+        "test",
+    )
+    .await
+    .expect("rotate-keys works while the marks stand");
+    let after = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+    assert_ne!(after.version_id, before.version_id, "published");
+    let new_pk = after.document["verificationMethod"][0]["publicKeyMultibase"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_pk, old_pk, "replaced");
+
+    // The compromised material: revoked in history, active nowhere.
+    let history: KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&format!(
+            "{vm_id}@{}",
+            before.version_id
+        )))
+        .await
+        .unwrap()
+        .expect("the history record");
+    assert_eq!(history.public_key, old_pk);
+    assert_eq!(history.status, KeyStatus::Revoked);
+    let still_active = h
+        .state
+        .keys_ks
+        .prefix_iter_raw("key:")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<KeyRecord>(&v).ok())
+        .any(|r| r.public_key == old_pk && r.status == KeyStatus::Active);
+    assert!(!still_active, "the compromised material is active nowhere");
+    // The mark is released from the id, which names the successor.
+    assert!(
+        !pending_retirements(&h.state.keys_ks)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == &vm_id),
+        "released"
+    );
+    assert!(
+        key_out_of_force(&h.state.keys_ks, &vm_id).await.is_none(),
+        "the successor is in force"
+    );
+    // The orphan resolver brings nothing back.
+    let orphans = resolve_orphaned_marks(&deps, "test").await.unwrap();
+    assert!(orphans.is_empty(), "{orphans:?}");
+    let history: KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&format!(
+            "{vm_id}@{}",
+            before.version_id
+        )))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.status, KeyStatus::Revoked, "never active again");
+}
+
 // ---- The level-1 update path beside a raise (#3238 review) ----
 
 /// While a raise of a level-1 identity is in flight — its entry signed by the

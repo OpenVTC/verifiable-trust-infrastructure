@@ -1230,13 +1230,20 @@ pub async fn apply_for(
                 // aside (#3241) and the plans set aside for it put back, its
                 // marks left to keep their keys refused (fail closed) until
                 // the reconciler resolves them as orphaned (#3275 re-review,
-                // N4).
-                if let Err(clear) = crate::operations::dids::role_keys::clear_pending_retirements(
-                    deps.keys_ks,
-                    &plan.preview_id,
-                )
-                .await
-                {
+                // N4). A revocation for compromise's marks are never lifted
+                // (#3283 review, S1; *Conformance* item 1): they are kept,
+                // as the reconciler and the sweep keep them.
+                let revokes = crate::operations::dids::role_keys::is_compromise_plan(&plan);
+                let cleared = if revokes {
+                    Ok(())
+                } else {
+                    crate::operations::dids::role_keys::clear_pending_retirements(
+                        deps.keys_ks,
+                        &plan.preview_id,
+                    )
+                    .await
+                };
+                if let Err(clear) = cleared {
                     if matches!(authority, EntryAuthority::RaiseFromLevelOne) {
                         let aside = plans.set_aside(claimed, Utc::now().timestamp()).await;
                         let undo = super::key_role_reconcile::undo_set_aside(
@@ -1303,7 +1310,8 @@ pub async fn apply_for(
                     // held (this one stalled past the lease): the marks are
                     // then that attempt's too, and stay (#3244 re-review).
                     // A mark that cannot be lifted keeps them refused (safe)
-                    // until the plan is resolved.
+                    // until the plan is resolved. A revocation for
+                    // compromise's are never lifted (#3283 review, S1).
                     let held_elsewhere = match plans.get(&plan.preview_id).await {
                         Ok(Some(p)) => p.holds_signed_entry(),
                         Ok(None) => false,
@@ -1313,6 +1321,10 @@ pub async fn apply_for(
                         tracing::warn!(preview_id = %plan.preview_id,
                             "an apply that did not hold its entry leaves the pending retirements \
                              to the attempt that did");
+                    } else if crate::operations::dids::role_keys::is_compromise_plan(&plan) {
+                        tracing::error!(security_alert = true, preview_id = %plan.preview_id,
+                            "an approved revocation for compromise did not hold its entry; its \
+                             keys stay out of force");
                     } else if let Err(lift) =
                         crate::operations::dids::role_keys::clear_pending_retirements(
                             deps.keys_ks,

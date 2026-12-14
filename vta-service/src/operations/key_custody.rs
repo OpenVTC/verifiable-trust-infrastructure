@@ -961,12 +961,31 @@ pub struct RaiseHead<'a> {
 
 /// The marker that the level-1 update key `public_key` of `did` has signed
 /// its raise: `raised:<did>\0<public key>` in `dids_plans`.
-fn raise_marker(did: &str, public_key: &str) -> Vec<u8> {
+pub(crate) fn raise_marker(did: &str, public_key: &str) -> Vec<u8> {
     format!("{RAISE_MARKER_PREFIX}{did}\0{public_key}").into_bytes()
 }
 
 /// The `dids_plans` family of [`raise_marker`]s.
 pub const RAISE_MARKER_PREFIX: &str = "raised:";
+
+/// Whether a level-1 update key's one admission was spent on the plan
+/// `preview_id` (a [`RaiseMarker`] names it): the raise signed its entry.
+/// A marker this build cannot read refuses (`true`), so an unreadable marker
+/// never lets a spent raise be handed back to a request that cannot finish.
+#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+pub(crate) async fn raise_admitted_for(
+    plans_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<bool, AppError> {
+    for (_, raw) in plans_ks.prefix_iter_raw(RAISE_MARKER_PREFIX).await? {
+        match serde_json::from_slice::<RaiseMarker>(&raw) {
+            Ok(m) if m.preview_id == preview_id => return Ok(true),
+            Ok(_) => {}
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
 
 /// A recorded admission ([`require_raise_key_use`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

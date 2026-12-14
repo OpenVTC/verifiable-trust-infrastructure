@@ -125,7 +125,10 @@ pub async fn schedules_for(
 /// never to be committed: the apply did not hold it (and the plan, read again,
 /// holds no signed entry from another attempt), the reconciler hands back a
 /// plan that signed nothing, the sweep reaps a plan, the host never took it,
-/// it was superseded, or its identity is gone. A plan whose fate is unknown
+/// it was superseded, or its identity is gone — except, for the hand-back and
+/// the sweep, a revocation for compromise's ([`is_compromise_plan`]), which
+/// are never lifted automatically: they outlive the plan as orphans (#3283
+/// review, S1; *Conformance* item 1). A plan whose fate is unknown
 /// (stalled, quarantined) keeps them: its keys stay refused until it is
 /// adopted or discarded — availability is given up, never the rule.
 ///
@@ -134,7 +137,9 @@ pub async fn schedules_for(
 /// crash between two writes — is **resolved** by the reconciler, every pass
 /// and shortly after boot (`key_role_reconcile::resolve_orphaned_marks`): if
 /// the identity's document no longer lists the key, its record is retired;
-/// otherwise the mark is lifted. Offline, `vta key-roles marks list` shows
+/// otherwise the mark is kept, alerted — never lifted automatically. A
+/// level-1 rotation that replaces the key under its id releases it
+/// (`release_replaced_key_mark`). Offline, `vta key-roles marks list` shows
 /// every mark and `vta key-roles marks lift <keyId>` lifts one whose plan is
 /// gone, audited with `security_alert`.
 pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
@@ -378,6 +383,42 @@ pub async fn lift_orphaned_mark(
     batch.require_unchanged(key.clone(), orphan.raw.clone());
     batch.remove(key);
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
+}
+
+/// Release the pending retirement of `key_id` once a level-1 rotation
+/// (`webvh/dids/rotate-keys`) has replaced the key under that id: the
+/// material it held out of force is now only in the revoked history copy the
+/// rotation wrote (`<id>@<prior version>`), and the id names the successor,
+/// which the mark must not hold out of force (#3283 review, S1). This is the
+/// recovery the reconciler names for a set-aside raise. Compare-and-set
+/// against the row as read. Every claim goes: the rotation runs under the
+/// identity's update lock and is refused while any plan for it is in flight
+/// (`refuse_in_flight`), and the material every claim held out of force is
+/// revoked in the history copy, whatever becomes of the plans. The released mark, if any.
+#[cfg(feature = "webvh")] // the level-1 rotation, its one caller
+pub async fn release_replaced_key_mark(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let key = retire_pending_key(key_id);
+    let Some(raw) = keys_ks.get_raw(key.clone()).await? else {
+        return Ok(None);
+    };
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw.to_vec());
+    batch.remove(key);
+    if !keys_ks.apply_batch(batch).await?.is_applied() {
+        return Err(AppError::Conflict(format!(
+            "the pending retirement of {key_id} changed while its replaced key was released"
+        )));
+    }
+    tracing::warn!(
+        security_alert = true,
+        key_id,
+        "a pending retirement was released: a level-1 rotation replaced its key, whose \
+         material is now only in the revoked history copy"
+    );
+    Ok(Some(raw.to_vec()))
 }
 
 /// Lift the pending retirement of `key_id`, whatever it names: a test's
@@ -1602,16 +1643,6 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
             }
         })
         .collect()
-}
-
-/// Whether `preview_id` holds a claim on any pending retirement: its apply
-/// got as far as marking, which a raise does only after signing its entry.
-#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
-pub(crate) async fn holds_marks(
-    keys_ks: &KeyspaceHandle,
-    preview_id: &str,
-) -> Result<bool, AppError> {
-    Ok(!marks_of(keys_ks, preview_id).await?.is_empty())
 }
 
 /// Whether `plan` raises a level-1 identity (`vta/dids/upgrade`), whose entry

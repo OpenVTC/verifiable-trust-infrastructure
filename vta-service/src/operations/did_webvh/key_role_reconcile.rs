@@ -250,11 +250,12 @@ pub enum Reconciled {
         /// the identity is no longer held).
         head: String,
     },
-    /// An upgrade with `previousKeys: revoke` that stopped after signing its
-    /// entry and marking its keys, before holding the entry: the level-1 update
-    /// key's one admission is spent, so its request could only be refused
-    /// again. Set aside, as a raise whose signature is spent is (#3241), its
-    /// revoked keys kept out of force (#3279 final review).
+    /// An upgrade that stopped after signing its entry, before holding it:
+    /// the level-1 update key's one admission is spent (its `raised:` marker
+    /// names the plan), so its request could only be refused again. Set
+    /// aside, as a raise whose signature is spent is (#3241). The marks of a
+    /// `previousKeys: revoke` raise are kept, and outlive the plan: nothing
+    /// lifts a compromise plan's marks automatically (#3283 review, S1).
     SetAside,
     /// A plan set aside for a revocation for compromise that did not go
     /// ahead, which could not be put back then: put back now, as it was
@@ -677,50 +678,58 @@ async fn settle(
 ) -> Result<Reconciled, AppError> {
     let preview_id = claimed.plan().preview_id.clone();
     let Some(prepared) = claimed.plan().prepared.clone() else {
-        // Nothing was signed, so nothing was published: hand it back. A
-        // release the store refuses leaves it claimed for the next pass.
-        // Its pending retirements (an apply that marked and then stopped
-        // before holding its entry) are lifted first: the keys are still the
-        // identity's. A crash between the two leaves the plan claimed, and
-        // the next pass lifts them again.
+        // No entry is held, so nothing was published.
         //
-        // Not for a revocation for compromise — `vta/dids/keys/revoke` or an
-        // upgrade's `previousKeys: revoke`, keyed on the change, not the task
-        // (#3279 review, L1; third review, L1): it was
-        // authorized, and from then the key is used for nothing
-        // (*Conformance* item 1). Its marks are kept and alerted; resending
-        // the request finishes it, and if the plan lapses instead the marks
-        // are orphans the identity still lists, which only an operator lifts
-        // (`resolve_orphaned_marks`).
-        if crate::operations::dids::role_keys::is_compromise_plan(claimed.plan()) {
-            // A raise marks only after signing, so its marks say the level-1
-            // update key's one admission is spent: resending the request is
-            // refused at the door, and its revoked keys would stay refused
-            // with no way to finish. Set aside, as a raise whose signature
-            // is spent is (#3241), with the way on named; its marks kept
-            // (fail closed; #3279 final review). A set-aside the store
-            // refuses leaves it claimed for the next pass.
-            if crate::operations::dids::role_keys::is_raise_plan(claimed.plan())
-                && crate::operations::dids::role_keys::holds_marks(deps.keys_ks, &preview_id)
-                    .await?
-            {
-                if !plans.set_aside(claimed, clock()).await? {
-                    return Err(AppError::Conflict(format!(
-                        "the stopped upgrade {preview_id} changed before it was set aside"
-                    )));
-                }
-                error!(
-                    security_alert = true,
-                    did,
-                    preview_id = %preview_id,
-                    "an approved upgrade revoking its level-1 keys for compromise stopped after \
-                     signing, before its entry was held; nothing was published, and the plan is \
-                     set aside. Its revoked keys stay out of force. The level-1 update key was \
-                     admitted for it, and is admitted once: rotate the identity's level-1 update \
-                     key with vta/webvh/dids/rotate-keys, then preview the upgrade again"
-                );
-                return Ok(Reconciled::SetAside);
+        // A routine change's pending retirements (an apply that marked and
+        // then stopped before holding its entry) are lifted first: the keys
+        // are still the identity's. A crash between the two leaves the plan
+        // claimed, and the next pass lifts them again. A revocation for
+        // compromise's never are — `vta/dids/keys/revoke` or an upgrade's
+        // `previousKeys: revoke`, keyed on the change (#3279 review, L1;
+        // third review, L1): it was authorized, and from then the key is used
+        // for nothing (*Conformance* item 1). Nothing lifts them
+        // automatically afterwards either: not the sweep that reaps the plan
+        // (`plans::sweep`), and not the orphan resolver while the identity
+        // lists the key (#3283 review, S1). Only the owner-aware
+        // `vta key-roles marks lift` does, once every plan holding them is
+        // gone.
+        let compromise = crate::operations::dids::role_keys::is_compromise_plan(claimed.plan());
+        if !compromise {
+            crate::operations::dids::role_keys::clear_pending_retirements(
+                deps.keys_ks,
+                &preview_id,
+            )
+            .await?;
+        }
+        // A raise that signed spent the level-1 update key's one admission
+        // (its `raised:` marker names this preview): its request could only
+        // be refused at the door. Set aside, as a raise whose signature is
+        // spent is (#3241), with the way on named (#3283 review, L1). A
+        // set-aside the store refuses leaves it claimed for the next pass.
+        if crate::operations::dids::role_keys::is_raise_plan(claimed.plan())
+            && crate::operations::key_custody::raise_admitted_for(deps.plans_ks, &preview_id)
+                .await?
+        {
+            if !plans.set_aside(claimed, clock()).await? {
+                return Err(AppError::Conflict(format!(
+                    "the stopped upgrade {preview_id} changed before it was set aside"
+                )));
             }
+            error!(
+                security_alert = true,
+                did,
+                preview_id = %preview_id,
+                compromise,
+                "an approved upgrade stopped after signing, before its entry was held; nothing \
+                 was published, and the plan is set aside. Any level-1 key it revokes for \
+                 compromise stays out of force. The level-1 update key was admitted for it, and \
+                 is admitted once: rotate the identity's level-1 update key with \
+                 vta/webvh/dids/rotate-keys (which revokes the replaced keys and releases their \
+                 retirement marks), then preview the upgrade again"
+            );
+            return Ok(Reconciled::SetAside);
+        }
+        if compromise {
             error!(
                 security_alert = true,
                 did,
@@ -729,12 +738,6 @@ async fn settle(
                  keys stay out of force. Send the same request again to finish it — or, once the \
                  plan has lapsed, preview the revocation again"
             );
-        } else {
-            crate::operations::dids::role_keys::clear_pending_retirements(
-                deps.keys_ks,
-                &preview_id,
-            )
-            .await?;
         }
         plans.release(claimed).await?;
         return Ok(Reconciled::Released);
