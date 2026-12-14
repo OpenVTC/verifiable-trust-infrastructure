@@ -450,6 +450,25 @@ pub async fn import_key(
         private_bytes.zeroize();
         return Err(e);
     }
+    // Nor is the material of a key-role identity's active role key: a key
+    // serves one role of one identity and its material is reused by no other
+    // record (VTI-KEY-071). A second record of it outside the identity would
+    // reach the key from another context, and would be what a revocation for
+    // compromise must chase (#3279 review, M1).
+    if let Err(e) = crate::operations::key_custody::refuse_bound_material(
+        keys_ks,
+        auth,
+        &public_key,
+        &params.key_type,
+        context_id.as_deref(),
+        audit,
+        channel,
+    )
+    .await
+    {
+        private_bytes.zeroize();
+        return Err(e);
+    }
 
     let now = Utc::now();
     let name = params

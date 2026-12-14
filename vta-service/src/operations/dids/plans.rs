@@ -29,6 +29,7 @@
 //! until then the store is reached by the bound step-up's answer
 //! (`trust_tasks::step_up`) and the sweep.
 
+use crate::operations::dids::role_keys::is_compromise_plan;
 use std::collections::BTreeMap;
 
 use vta_key_roles::plan::{
@@ -88,6 +89,11 @@ pub struct Observation {
     /// stuck plan alerts once and then rarely, not on every pass.
     #[serde(default)]
     pub alerted_at: Option<i64>,
+    /// Unix seconds the plan's bound step-up was first asked for: a
+    /// revocation for compromise from then is pending, and no routine preview
+    /// of its caller supersedes it ([`PreviewError::RevocationPending`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_held_at: Option<i64>,
 }
 
 fn plan_key(preview_id: &str) -> String {
@@ -115,6 +121,12 @@ pub enum PreviewError {
     /// and the preview never supersedes one.
     #[error("another change to this role is outstanding")]
     Outstanding,
+    /// A routine preview met an outstanding revocation for compromise of the
+    /// same caller for the same subject and a role it takes: it never
+    /// supersedes one, which would cancel the revocation while its step-up is
+    /// awaited (VTI-KEY-182; #3279 review, L5).
+    #[error("a revocation for compromise of a key of this identity awaits its step-up")]
+    RevocationPending,
     /// The store.
     #[error(transparent)]
     Store(#[from] AppError),
@@ -307,6 +319,24 @@ impl<'a> PlanStore<'a> {
                                 && !old.is_expired(now)
                             {
                                 return Err(PreviewError::RotationInProgress);
+                            }
+                            // A routine preview never cancels a revocation
+                            // for compromise awaiting its step-up (L5).
+                            // Only one whose step-up was asked for, or given,
+                            // and not declined: a dry run nobody sent for
+                            // approval blocks nothing (#3279 re-review, R6).
+                            if old.is_outstanding(now)
+                                && old.state == PlanState::Pending
+                                && is_compromise_plan(&old)
+                                && !is_compromise_plan(&plan)
+                                && (old.approval.is_some()
+                                    || self
+                                        .observation(&old.preview_id)
+                                        .await?
+                                        .step_up_held_at
+                                        .is_some())
+                            {
+                                return Err(PreviewError::RevocationPending);
                             }
                             if !supersede
                                 && old.is_outstanding(now)
@@ -764,6 +794,38 @@ impl<'a> PlanStore<'a> {
     /// nothing was.
     pub async fn observation(&self, preview_id: &str) -> Result<Observation, AppError> {
         Ok(self.ks.get(obs_key(preview_id)).await?.unwrap_or_default())
+    }
+
+    /// Record, once, when `preview_id`'s bound step-up was first asked for
+    /// ([`Observation::step_up_held_at`]), compare-and-set against the
+    /// observation as read, so a concurrent writer's fields are never lost.
+    pub async fn mark_step_up_held(&self, preview_id: &str, now: i64) -> Result<(), AppError> {
+        for _ in 0..3 {
+            let key = obs_key(preview_id);
+            let raw = self.ks.get_raw(key.clone()).await?;
+            let mut obs: Observation = match &raw {
+                Some(r) => serde_json::from_slice(r).map_err(AppError::from)?,
+                None => Observation::default(),
+            };
+            if obs.step_up_held_at.is_some() {
+                return Ok(());
+            }
+            obs.step_up_held_at = Some(now);
+            let mut batch = Batch::new();
+            match raw {
+                Some(r) => batch.require_unchanged(key.clone(), r.to_vec()),
+                None => batch.require_absent(key.clone()),
+            };
+            batch.insert(key, &obs)?;
+            if self.ks.apply_batch(batch).await?.is_applied() {
+                return Ok(());
+            }
+        }
+        Err(AppError::Conflict(
+            "the plan's observation changed while its step-up was recorded; send the request \
+             again"
+                .into(),
+        ))
     }
 
     /// Record `obs` for `preview_id`.

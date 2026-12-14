@@ -446,6 +446,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2, Keyed),
+    // As keys/retire: a preview writes only a plan, and an apply spends it, so
+    // a repeat cannot revoke twice — it resumes the same entry or is refused
+    // `previewStale` (a key already revoked is `keyNotFound`). Keyed, so a
+    // lost reply is replayed with the new `versionId` (public material only).
+    (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),

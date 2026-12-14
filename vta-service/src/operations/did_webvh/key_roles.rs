@@ -752,6 +752,10 @@ async fn preview(
         )
         .into()),
         Err(PreviewError::Store(e)) => Err(e.into()),
+        Err(PreviewError::RevocationPending) => Err(AppError::Conflict(
+            "a revocation for compromise of a key of this identity awaits its step-up; approve it, or let it lapse, then preview this change again".into(),
+        )
+        .into()),
         Err(PreviewError::Outstanding) => Err(AppError::Internal(
             "a preview that supersedes was refused as one that does not".into(),
         )

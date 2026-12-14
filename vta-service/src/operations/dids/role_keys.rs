@@ -139,6 +139,11 @@ pub async fn schedules_for(
 /// gone, audited with `security_alert`.
 pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
 
+/// The audit action of a revocation (CONVENTIONS §12): every outcome of
+/// `vta/dids/keys/revoke`, and each record outside the identity a revocation
+/// for compromise revoked with it ([`audit_compromised_revoked`]).
+pub const DID_KEYS_REVOKE_ACTION: &str = "did.keys.revoke";
+
 /// What a [`RETIRE_PENDING_PREFIX`] row holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -152,6 +157,87 @@ pub struct RetirementMark {
     /// read as "not known", never as early (see [`end_schedules`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marked_at: Option<i64>,
+    /// Other plans that hold the same key out of force, each by its own claim
+    /// (#3279 re-review, R7). A mark is never overwritten by a plan that does
+    /// not own it, and a plan releasing its claim leaves the others': the key
+    /// is back in force only when no plan holds it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<MarkOwner>,
+}
+
+/// One plan's claim on a [`RetirementMark`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MarkOwner {
+    /// The plan.
+    pub preview_id: String,
+    /// The identity (its log DID) the plan's entry removes the key from.
+    pub did: String,
+    /// Unix seconds, read just before the claim was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked_at: Option<i64>,
+}
+
+impl RetirementMark {
+    /// Every plan holding the key, the first claim first.
+    pub fn owners(&self) -> Vec<MarkOwner> {
+        std::iter::once(MarkOwner {
+            preview_id: self.preview_id.clone(),
+            did: self.did.clone(),
+            marked_at: self.marked_at,
+        })
+        .chain(self.also.iter().cloned())
+        .collect()
+    }
+
+    /// The claim of `preview_id`, if it holds the key.
+    pub fn owner(&self, preview_id: &str) -> Option<MarkOwner> {
+        self.owners()
+            .into_iter()
+            .find(|o| o.preview_id == preview_id)
+    }
+
+    /// Whether `preview_id` holds the key.
+    pub fn owned_by(&self, preview_id: &str) -> bool {
+        self.owner(preview_id).is_some()
+    }
+
+    /// The mark with `preview_id`'s claim released: `None` when it was the
+    /// last, and the key is in force again.
+    pub fn without(&self, preview_id: &str) -> Option<RetirementMark> {
+        let mut rest = self
+            .owners()
+            .into_iter()
+            .filter(|o| o.preview_id != preview_id);
+        let first = rest.next()?;
+        Some(RetirementMark {
+            preview_id: first.preview_id,
+            did: first.did,
+            marked_at: first.marked_at,
+            also: rest.collect(),
+        })
+    }
+}
+
+/// Release `preview_id`'s claim on the mark at `raw_key` (read as `raw`) in
+/// `batch`, compare-and-set: the row goes when no plan holds it any more.
+fn release_in(
+    batch: &mut Batch,
+    raw_key: Vec<u8>,
+    raw: Vec<u8>,
+    mark: &RetirementMark,
+    preview_id: &str,
+) -> Result<(), AppError> {
+    batch.require_unchanged(raw_key.clone(), raw);
+    match mark.without(preview_id) {
+        None => {
+            batch.remove(raw_key);
+        }
+        Some(rest) => {
+            batch.insert(raw_key, &rest)?;
+        }
+    }
+    Ok(())
 }
 
 /// How long before a rotation's switch a successor must have gone out of
@@ -188,8 +274,9 @@ pub async fn pending_retirements(
         .collect())
 }
 
-/// Spend the pending retirement of `key_id` only while it still names
-/// `preview_id` — compare-and-set, so a mark a later plan wrote in the
+/// Spend `preview_id`'s claim on the pending retirement of `key_id` only while
+/// the mark still holds it — compare-and-set, any other plan's claim left
+/// (#3279 re-review, R7), so a mark a later plan wrote in the
 /// meantime is never spent for an earlier one (#3244 fourth review) — and,
 /// with `retire`, revoke the key's active record in the same write. `false`
 /// when the mark, or the record, changed: nothing is written.
@@ -203,13 +290,18 @@ pub async fn resolve_mark(
     let Some(raw) = keys_ks.get_raw(mark_key.clone()).await? else {
         return Ok(false);
     };
-    match serde_json::from_slice::<RetirementMark>(&raw) {
-        Ok(m) if m.preview_id == preview_id => {}
+    let mark = match serde_json::from_slice::<RetirementMark>(&raw) {
+        Ok(m) if m.owned_by(preview_id) => m,
         _ => return Ok(false),
-    }
+    };
     let mut batch = Batch::new();
-    batch.require_unchanged(mark_key.clone(), raw.to_vec());
-    batch.remove(mark_key);
+    release_in(
+        &mut batch,
+        mark_key.as_bytes().to_vec(),
+        raw.to_vec(),
+        &mark,
+        preview_id,
+    )?;
     if retire {
         let record_key = crate::keys::store_key(key_id);
         if let Some(raw) = keys_ks.get_raw(record_key.clone()).await?
@@ -222,6 +314,69 @@ pub async fn resolve_mark(
             batch.insert(record_key, &record)?;
         }
     }
+    Ok(keys_ks.apply_batch(batch).await?.is_applied())
+}
+
+/// Why [`orphaned_mark`] will not let a mark be lifted offline.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OfflineLiftRefusal {
+    /// No pending retirement holds the key.
+    Absent,
+    /// A plan that holds the key still exists, and settles its own claim.
+    PlanExists(String),
+}
+
+/// A pending retirement every claim of which is an orphan, as read: what
+/// [`lift_orphaned_mark`] lifts, compare-and-set.
+#[derive(Debug)]
+pub struct OrphanedMark {
+    raw: Vec<u8>,
+    /// The mark, `None` if this build cannot read it.
+    pub mark: Option<RetirementMark>,
+}
+
+/// The pending retirement of `key_id`, if no plan that holds it still exists
+/// (the break-glass `vta key-roles marks lift`). Every owner is checked, not
+/// only the first: a key a live plan also holds — a revocation for compromise
+/// in flight, or kept by `settle` — stays out of force (#3279 third review,
+/// S1). A mark this build cannot read names no plan, and may be lifted.
+pub async fn orphaned_mark(
+    keys_ks: &KeyspaceHandle,
+    plans: &PlanStore<'_>,
+    key_id: &str,
+) -> Result<Result<OrphanedMark, OfflineLiftRefusal>, AppError> {
+    let Some(raw) = keys_ks.get_raw(retire_pending_key(key_id)).await? else {
+        return Ok(Err(OfflineLiftRefusal::Absent));
+    };
+    let mark = serde_json::from_slice::<RetirementMark>(&raw).ok();
+    if let Some(m) = &mark {
+        for owner in m.owners() {
+            if plans.get(&owner.preview_id).await?.is_some()
+                || plans.get_quarantined(&owner.preview_id).await?.is_some()
+            {
+                return Ok(Err(OfflineLiftRefusal::PlanExists(owner.preview_id)));
+            }
+        }
+    }
+    Ok(Ok(OrphanedMark {
+        raw: raw.to_vec(),
+        mark,
+    }))
+}
+
+/// Lift `orphan` — every claim on it an orphan — only while the row is as
+/// [`orphaned_mark`] read it: a claim a plan added meanwhile is never lifted
+/// with it. `false` when it changed, and nothing is written.
+pub async fn lift_orphaned_mark(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+    orphan: &OrphanedMark,
+) -> Result<bool, AppError> {
+    let key = retire_pending_key(key_id);
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), orphan.raw.clone());
+    batch.remove(key);
     Ok(keys_ks.apply_batch(batch).await?.is_applied())
 }
 
@@ -239,38 +394,111 @@ pub async fn lift_pending_retirement(
 /// retirement itself ([`plan_removal_scope`]); a change whose material a
 /// foreign record holds is refused here, before it is published, as it was
 /// at preview.
+///
+/// `compromise` is the change's purpose: a revocation for compromise is never
+/// refused by the timing guard of a routine abort ([`refuse_late_abort`];
+/// VTI-KEY-182, #3275 review N3/L4). Its rotation is aborted outright, and a
+/// role it would leave empty was given a replacement at preview.
 pub async fn mark_pending_retirements(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
     did: &str,
+    compromise: bool,
 ) -> Result<(), AppError> {
     #[cfg(test)]
     if crate::operations::key_custody::test_hooks::should_fail("mark-retirements", &plan.preview_id)
     {
         return Err(AppError::Conflict("injected: the mark is refused".into()));
     }
-    let scope = plan_removal_scope(keys_ks, plan, did).await?;
+    let mut scope = plan_removal_scope(keys_ks, plan, did).await?;
+    // A revocation for compromise takes every active record of the revoked
+    // material with it, whoever holds it: refusing would hand the key's
+    // holder a veto over its own revocation — import it anywhere and the
+    // revocation stops — and leaving it would leave the key usable (#3279
+    // review, M1; VTI-KEY-182, VTI-KEY-125).
+    // Only `vta/dids/keys/revoke`: a key-role identity's key, which this VTA
+    // minted. An upgrade's `previousKeys: revoke` names level-1 methods that
+    // may have come from anywhere, and is still refused by a foreign record
+    // (#3279 re-review, R3).
+    let compromised = if compromise && takes_foreign_records(plan) {
+        scope
+            .take_compromised(keys_ks, did, &plan_revoked_keys(plan))
+            .await?
+    } else {
+        Vec::new()
+    };
     if let Some(refusal) = scope.refusal(did) {
         return Err(refusal);
     }
-    if scope.retire.is_empty() {
+    if scope.retire.is_empty() && compromised.is_empty() {
         return Ok(());
     }
     let marked_at = Utc::now().timestamp();
     #[cfg(test)]
     let marked_at = marked_at.saturating_add(mark_clock_skew(&plan.preview_id));
-    refuse_late_abort(keys_ks, plan, did, marked_at).await?;
-    let mark = RetirementMark {
+    if !compromise {
+        refuse_late_abort(keys_ks, plan, did, marked_at).await?;
+    }
+    let ours = MarkOwner {
         preview_id: plan.preview_id.clone(),
         did: did.to_string(),
         marked_at: Some(marked_at),
     };
-    let mut batch = Batch::new();
-    for (_, _, record) in &scope.retire {
-        batch.insert(retire_pending_key(&record.key_id), &mark)?;
+    for record in &compromised {
+        alert_foreign(
+            record,
+            did,
+            "out of force with the revocation for compromise of that material, and revoked with it",
+        );
     }
-    keys_ks.apply_batch(batch).await?;
-    Ok(())
+    let ids: Vec<&str> = scope
+        .retire
+        .iter()
+        .map(|(_, _, r)| r.key_id.as_str())
+        .chain(compromised.iter().map(|r| r.key_id.as_str()))
+        .collect();
+    // Each mark is written compare-and-set: absent, it is this plan's; held
+    // by another plan, this plan's claim joins it, never replacing it (#3279
+    // re-review, R7); already this plan's (a resumed apply), it stands, its
+    // first time kept. A mark this build cannot read is left: it refuses the
+    // key already.
+    const ATTEMPTS: usize = 3;
+    for _ in 0..ATTEMPTS {
+        let mut batch = Batch::new();
+        for id in &ids {
+            let key = retire_pending_key(id);
+            match keys_ks.get_raw(key.clone()).await? {
+                None => {
+                    batch.require_absent(key.clone());
+                    batch.insert(
+                        key,
+                        &RetirementMark {
+                            preview_id: ours.preview_id.clone(),
+                            did: ours.did.clone(),
+                            marked_at: ours.marked_at,
+                            also: Vec::new(),
+                        },
+                    )?;
+                }
+                Some(raw) => match serde_json::from_slice::<RetirementMark>(&raw) {
+                    Ok(m) if m.owned_by(&ours.preview_id) => {}
+                    Ok(mut m) => {
+                        batch.require_unchanged(key.clone(), raw.to_vec());
+                        m.also.push(ours.clone());
+                        batch.insert(key, &m)?;
+                    }
+                    Err(_) => {}
+                },
+            }
+        }
+        if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(());
+        }
+    }
+    Err(AppError::Conflict(
+        "the pending retirements of this change's keys changed meanwhile; send the request again"
+            .into(),
+    ))
 }
 
 /// Seconds added to the clock [`mark_pending_retirements`] reads for one
@@ -315,10 +543,10 @@ pub const ABORT_BEFORE_SWITCH_SECS: i64 = 60;
 /// A plan that takes out no successor is not affected. Nothing is written.
 ///
 /// Never for a revocation for compromise (`ChangePurpose::CompromiseRevocation`):
-/// it is never blocked (VTI-KEY-182). No such change reaches this today — the
-/// level-1 upgrade, the only one, has no schedules to read — but step 10c's
-/// revocation of a staged or overlapping successor must not inherit the check
-/// (#3275 review, L4).
+/// it is never blocked (VTI-KEY-182), so [`mark_pending_retirements`] skips
+/// this for one (#3275 review, L4): `vta/dids/keys/revoke` of a staged or
+/// overlapping successor aborts its rotation however near or past the switch,
+/// and mints a replacement where the role would be left with no key in use.
 async fn refuse_late_abort(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
@@ -371,18 +599,22 @@ async fn refuse_late_abort(
     Ok(())
 }
 
-/// The rows of the pending retirements `preview_id` holds, for a batch to
-/// remove.
-async fn marks_of(keys_ks: &KeyspaceHandle, preview_id: &str) -> Result<Vec<Vec<u8>>, AppError> {
+/// The pending retirements `preview_id` holds a claim on: each row's key,
+/// value and mark, for a batch to release ([`release_in`]).
+async fn marks_of(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+) -> Result<Vec<(Vec<u8>, Vec<u8>, RetirementMark)>, AppError> {
     Ok(keys_ks
         .prefix_iter_raw(RETIRE_PENDING_PREFIX)
         .await?
         .into_iter()
-        .filter(|(_, value)| {
-            serde_json::from_slice::<RetirementMark>(value)
-                .is_ok_and(|m| m.preview_id == preview_id)
+        .filter_map(|(raw_key, value)| {
+            serde_json::from_slice::<RetirementMark>(&value)
+                .ok()
+                .filter(|m| m.owned_by(preview_id))
+                .map(|m| (raw_key.to_vec(), value.to_vec(), m))
         })
-        .map(|(raw_key, _)| raw_key.to_vec())
         .collect())
 }
 
@@ -399,14 +631,21 @@ pub async fn clear_pending_retirements(
             "injected: the marks cannot be cleared".into(),
         ));
     }
-    let mut batch = Batch::new();
-    for raw_key in marks_of(keys_ks, preview_id).await? {
-        batch.remove(raw_key);
+    // Only this plan's claims: a key another plan also holds stays out of
+    // force (#3279 re-review, R7).
+    for _ in 0..3 {
+        let mut batch = Batch::new();
+        for (raw_key, raw, mark) in marks_of(keys_ks, preview_id).await? {
+            release_in(&mut batch, raw_key, raw, &mark, preview_id)?;
+        }
+        if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(());
+        }
     }
-    if !batch.is_empty() {
-        keys_ks.apply_batch(batch).await?;
-    }
-    Ok(())
+    Err(AppError::Conflict(
+        "the pending retirements changed while they were being lifted; the next pass lifts them"
+            .into(),
+    ))
 }
 
 /// What [`mint_pending`] could not do.
@@ -616,6 +855,32 @@ pub async fn activate_and_complete(
     claimed: ClaimedPlan,
     did: &str,
 ) -> Result<Vec<String>, ActivateError> {
+    activate_and_complete_reporting(plans, keys_ks, claimed, did)
+        .await
+        .map(|a| a.key_ids)
+}
+
+/// What [`activate_and_complete_reporting`] did.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Activated {
+    /// The plan's keys, now recorded as the identity's.
+    pub key_ids: Vec<String>,
+    /// Records outside the identity of material a revocation for compromise
+    /// revoked, as revoked in the batch — for the caller to audit, whoever
+    /// completed the plan (#3279 re-review, R5;
+    /// [`audit_compromised_revoked`]).
+    pub revoked_foreign: Vec<KeyRecord>,
+}
+
+/// [`activate_and_complete`], reporting the records outside the identity a
+/// revocation for compromise revoked with it.
+pub async fn activate_and_complete_reporting(
+    plans: &PlanStore<'_>,
+    keys_ks: &KeyspaceHandle,
+    claimed: ClaimedPlan,
+    did: &str,
+) -> Result<Activated, ActivateError> {
     let plan = claimed.plan().clone();
     if let vta_key_roles::plan::PlanSubject::Identity { did: subject } = &plan.subject
         && subject != did
@@ -631,10 +896,14 @@ pub async fn activate_and_complete(
     // records is not resolved by a retry and is answered as before.
     const ATTEMPTS: usize = 3;
     for attempt in 1..=ATTEMPTS {
-        let (batch, key_ids) = activation_batch(keys_ks, &plan, did, level).await?;
+        let (batch, key_ids, revoked_foreign) =
+            activation_batch(keys_ks, &plan, did, level).await?;
         if batch.is_empty() || keys_ks.apply_batch(batch).await?.is_applied() {
             plans.complete(claimed).await?;
-            return Ok(key_ids);
+            return Ok(Activated {
+                key_ids,
+                revoked_foreign,
+            });
         }
         tracing::warn!(
             preview_id = %plan.preview_id,
@@ -653,7 +922,7 @@ async fn activation_batch(
     plan: &Plan,
     did: &str,
     level: KeyAssuranceLevel,
-) -> Result<(Batch, Vec<String>), ActivateError> {
+) -> Result<(Batch, Vec<String>, Vec<KeyRecord>), ActivateError> {
     let plan = plan.clone();
     let now = Utc::now();
     let mut batch = Batch::new();
@@ -698,7 +967,18 @@ async fn activation_batch(
     // Every record of the material the change took out, or binds, goes with
     // it. A foreign holder was refused before the entry was published; one
     // met now (it appeared since) is alerted and left: the change is durable.
-    let scope = plan_removal_scope(keys_ks, &plan, did).await?;
+    let mut scope = plan_removal_scope(keys_ks, &plan, did).await?;
+    // A revocation for compromise revokes every active record of the revoked
+    // material in this batch, whoever holds it (#3279 review, M1): marked out
+    // of force before the entry was held, revoked with it.
+    let compromised = if takes_foreign_records(&plan) {
+        scope
+            .take_compromised(keys_ks, did, &plan_revoked_keys(&plan))
+            .await?
+    } else {
+        Vec::new()
+    };
+    let mut revoked_foreign = Vec::new();
     for record in &scope.foreign {
         alert_foreign(record, did, "met after the change was published");
     }
@@ -714,6 +994,28 @@ async fn activation_batch(
         );
     }
     let mut retired_ids = std::collections::HashSet::new();
+    for record in compromised {
+        let record_key = crate::keys::store_key(&record.key_id);
+        let Some(raw) = keys_ks.get_raw(record_key.clone()).await? else {
+            continue;
+        };
+        let Ok(mut stored) = serde_json::from_slice::<KeyRecord>(&raw) else {
+            continue;
+        };
+        if stored.status != KeyStatus::Active || stored.public_key != record.public_key {
+            continue;
+        }
+        alert_foreign(
+            &stored,
+            did,
+            "revoked with the revocation for compromise of that material",
+        );
+        stored.status = KeyStatus::Revoked;
+        stored.updated_at = now;
+        batch.require_unchanged(record_key.clone(), raw.to_vec());
+        batch.insert(record_key, &stored)?;
+        revoked_foreign.push(stored);
+    }
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
@@ -733,12 +1035,13 @@ async fn activation_batch(
         &mut batch,
     )
     .await?;
-    // The plan's pending retirements are spent with it: the records they
-    // held are retired in this batch (or were, by an earlier attempt).
-    for raw_key in marks_of(keys_ks, &plan.preview_id).await? {
-        batch.remove(raw_key);
+    // The plan's claims on its pending retirements are spent with it: the
+    // records they held are retired in this batch (or were, by an earlier
+    // attempt). Another plan's claim on the same row stays.
+    for (raw_key, raw, mark) in marks_of(keys_ks, &plan.preview_id).await? {
+        release_in(&mut batch, raw_key, raw, &mark, &plan.preview_id)?;
     }
-    Ok((batch, key_ids))
+    Ok((batch, key_ids, revoked_foreign))
 }
 
 /// Write, in `batch`, both sides of a planned rotation's switch (CONVENTIONS
@@ -850,8 +1153,15 @@ async fn end_schedules(
     now: i64,
     batch: &mut Batch,
 ) -> Result<(), ActivateError> {
+    let mut ended = std::collections::HashSet::new();
     for (key_id, _) in plan_removals(plan) {
+        if key_id.is_empty() {
+            continue;
+        }
         let row = schedule_key(&key_id);
+        if ended.contains(&row) {
+            continue;
+        }
         let Some(raw) = keys_ks.get_raw(row.clone()).await? else {
             continue;
         };
@@ -874,7 +1184,8 @@ async fn end_schedules(
             );
         if out_of_force {
             batch.require_unchanged(row.clone(), raw.to_vec());
-            batch.remove(row);
+            batch.remove(row.clone());
+            ended.insert(row);
         } else {
             tracing::error!(
                 security_alert = true,
@@ -910,12 +1221,16 @@ async fn end_schedules(
             continue;
         }
         let other = schedule_key(&s.counterpart);
+        if ended.contains(&other) {
+            continue;
+        }
         if let Some(other_raw) = keys_ks.get_raw(other.clone()).await?
             && serde_json::from_slice::<KeySchedule>(&other_raw)
                 .is_ok_and(|o| o.rotation_id == s.rotation_id && o.did == did)
         {
             batch.require_unchanged(other.clone(), other_raw.to_vec());
-            batch.remove(other);
+            batch.remove(other.clone());
+            ended.insert(other);
         }
     }
     Ok(())
@@ -933,8 +1248,8 @@ async fn marked_at(
     };
     Ok(serde_json::from_slice::<RetirementMark>(&raw)
         .ok()
-        .filter(|m| m.preview_id == preview_id)
-        .and_then(|m| m.marked_at))
+        .and_then(|m| m.owner(preview_id))
+        .and_then(|o| o.marked_at))
 }
 
 /// The context the plan mints its keys in: the identity's own.
@@ -993,6 +1308,69 @@ pub struct RemovalScope {
 }
 
 impl RemovalScope {
+    /// Take out of the refusal the records of the `revoked` keys' material
+    /// (each a `publicKeyMultibase`) that the identity `did` does not hold, and
+    /// return them: a revocation for compromise revokes them with it rather
+    /// than being refused by them (#3279 review, M1). The material is read as
+    /// one secret whichever way it is spelled: an Ed25519 key and the X25519
+    /// key converted from it are one (`key_custody::materials_of`; #3279
+    /// re-review, R4), so a converted copy is found even where the change
+    /// does not name it. Records of material the change only retires or binds
+    /// stay, and still refuse it; so do the identity's own role keys holding
+    /// the same secret ([`Self::shared_secret`]).
+    pub async fn take_compromised(
+        &mut self,
+        keys_ks: &KeyspaceHandle,
+        did: &str,
+        revoked: &[String],
+    ) -> Result<Vec<KeyRecord>, AppError> {
+        use crate::operations::key_custody::{materials_of, share_material};
+        let targets: Vec<Vec<u8>> = revoked
+            .iter()
+            .flat_map(|pk| materials_of(pk, None))
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shares = |r: &KeyRecord| {
+            share_material(&materials_of(&r.public_key, Some(&r.key_type)), &targets)
+        };
+        let (mut taken, kept): (Vec<KeyRecord>, Vec<KeyRecord>) = std::mem::take(&mut self.foreign)
+            .into_iter()
+            .partition(shares);
+        self.foreign = kept;
+        let mut skip: std::collections::HashSet<String> = self
+            .retire
+            .iter()
+            .map(|(_, _, r)| r.key_id.clone())
+            .chain(self.shared_secret.iter().map(|r| r.key_id.clone()))
+            .chain(self.foreign.iter().map(|r| r.key_id.clone()))
+            .chain(taken.iter().map(|r| r.key_id.clone()))
+            .collect();
+        for (_, value) in keys_ks.prefix_iter_raw("key:").await? {
+            let Ok(record) = serde_json::from_slice::<KeyRecord>(&value) else {
+                continue;
+            };
+            if record.status != KeyStatus::Active
+                || skip.contains(&record.key_id)
+                || !shares(&record)
+            {
+                continue;
+            }
+            // The identity's own role keys are its own: retired with the
+            // change, or refusing it as a shared secret, never taken here.
+            if binding(keys_ks, &record.key_id)
+                .await?
+                .is_some_and(|b| b.did == did)
+            {
+                continue;
+            }
+            skip.insert(record.key_id.clone());
+            taken.push(record);
+        }
+        Ok(taken)
+    }
+
     /// The refusal of a change this scope cannot be applied under, if any:
     /// [`refuse_foreign`] (alerted) for a foreign record, otherwise
     /// [`refuse_shared_secret`] for another role key of the identity holding
@@ -1199,7 +1577,9 @@ pub async fn removal_scope(
 }
 
 /// The `(verificationMethod, publicKeyMultibase)` of each `retireKey` and
-/// `revokeKey` of `plan`'s previewed changes.
+/// `revokeKey` of `plan`'s previewed changes. An `update` key, which the
+/// document does not list, has an empty verification method: its records are
+/// found by their material (`vta/dids/keys/revoke` with `scope: key`).
 fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
     plan.preview["changes"]
         .as_array()
@@ -1207,15 +1587,160 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
         .flatten()
         .filter(|c| matches!(c["op"].as_str(), Some("retireKey" | "revokeKey")))
         .filter_map(|c| {
-            Some((
-                c["verificationMethod"].as_str()?.to_string(),
-                c["publicKeyMultibase"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-            ))
+            match (
+                c["verificationMethod"].as_str(),
+                c["publicKeyMultibase"].as_str(),
+            ) {
+                (Some(vm), pk) => Some((vm.to_string(), pk.unwrap_or_default().to_string())),
+                (None, Some(pk)) if c["role"] == "update" => Some((String::new(), pk.to_string())),
+                _ => None,
+            }
         })
         .collect()
+}
+
+/// Whether `plan` is a revocation for compromise: its change revokes a key
+/// (`revokeKey`) — `vta/dids/keys/revoke`, or `vta/dids/upgrade`'s
+/// `previousKeys: revoke`. Its marks are kept when it stops before its entry
+/// is held, and a routine preview never supersedes it: from its approval the
+/// key is used for nothing (*Conformance* item 1; #3279 third review, L1).
+/// The plan is the VTA's own, bound by its digest.
+pub(crate) fn is_compromise_plan(plan: &Plan) -> bool {
+    plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["op"] == "revokeKey")
+}
+
+/// Whether `plan` is a `vta/dids/keys/revoke` plan, whose revocation takes
+/// every record of the revoked material, whoever holds it
+/// ([`RemovalScope::take_compromised`]). Only it: it revokes a key-role
+/// identity's key, which this VTA minted, where `vta/dids/upgrade`'s
+/// `previousKeys: revoke` names level-1 methods that may have come from
+/// anywhere, and keeps the routine refusal of a foreign record (#3279
+/// re-review, R3).
+pub(crate) fn takes_foreign_records(plan: &Plan) -> bool {
+    let task = vta_key_roles::plan::bare(&plan.type_uri);
+    task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+}
+
+/// The `publicKeyMultibase` of each `revokeKey` of `plan`.
+fn plan_revoked_keys(plan: &Plan) -> Vec<String> {
+    plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["op"] == "revokeKey")
+        .filter_map(|c| c["publicKeyMultibase"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Audit, `did.keys.revoke`, each record outside the identity `did` that a
+/// revocation for compromise revoked with it (#3279 re-review, R5, R3):
+/// whoever completed the plan — the request, or the reconciler — names the
+/// record, its context, and the identity whose role key it is, if any, so
+/// that identity's operator knows to revoke it there too.
+pub async fn audit_compromised_revoked(
+    keys_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    actor: &str,
+    channel: Option<&str>,
+    did: &str,
+    preview_id: &str,
+    records: &[KeyRecord],
+) {
+    for record in records {
+        let bound_did = binding(keys_ks, &record.key_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|b| b.did);
+        let detail = format!(
+            "foreignRecord={} context={} boundDid={} revokedWith={did} previewId={preview_id}",
+            record.key_id,
+            record.context_id.as_deref().unwrap_or("-"),
+            bound_did.as_deref().unwrap_or("-"),
+        );
+        tracing::error!(
+            security_alert = true,
+            actor,
+            detail = %detail,
+            "a record of key material revoked for compromise, held outside the identity, was \
+             revoked with it"
+        );
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            DID_KEYS_REVOKE_ACTION,
+            actor,
+            Some(&record.key_id),
+            "success",
+            channel,
+            record.context_id.as_deref(),
+            Some(&detail),
+        )
+        .await;
+    }
+}
+
+/// The active records of the `revoked` keys' material (each
+/// `(verificationMethod, publicKeyMultibase)`) that `did` does not hold —
+/// another context's, an imported one, another identity's — which a
+/// revocation for compromise revokes with it (#3279 review, M1).
+pub async fn compromised_foreign(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+    context: Option<&str>,
+    revoked: &[(String, String)],
+) -> Result<Vec<KeyRecord>, AppError> {
+    let keys: Vec<String> = revoked.iter().map(|(_, pk)| pk.clone()).collect();
+    removal_scope(keys_ks, did, context, revoked, &[])
+        .await?
+        .take_compromised(keys_ks, did, &keys)
+        .await
+}
+
+/// An active record bound to a key-role identity's role that holds the
+/// material `public_key` names, if any: a key serves one role of one identity,
+/// and its material is reused by no other record (VTI-KEY-071). A custodian
+/// record this build cannot read refuses, as it does everywhere
+/// ([`binding_for_public_key`]).
+pub async fn bound_record_of_material(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+) -> Result<Option<KeyRecord>, AppError> {
+    use crate::operations::key_custody::{materials_of, share_material};
+    // One secret however it is spelled: an Ed25519 key and the X25519 key
+    // converted from it (#3279 re-review, R4).
+    let wanted = materials_of(public_key, Some(key_type));
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    for (_, raw) in keys_ks.prefix_iter_raw(BINDING_PREFIX).await? {
+        let Ok(b) = serde_json::from_slice::<RoleBinding>(&raw) else {
+            return Err(AppError::Internal(
+                "a custodian record cannot be read; no key material is admitted while it stands"
+                    .into(),
+            ));
+        };
+        let Some(record) = keys_ks
+            .get::<KeyRecord>(crate::keys::store_key(&b.key_id))
+            .await?
+        else {
+            continue;
+        };
+        if record.status == KeyStatus::Active
+            && share_material(
+                &materials_of(&record.public_key, Some(&record.key_type)),
+                &wanted,
+            )
+        {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
 }
 
 /// [`removal_scope`] of the change `plan` holds for `did`.

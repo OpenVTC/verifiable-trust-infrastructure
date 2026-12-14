@@ -16,6 +16,7 @@ pub mod key_roles_add;
 pub mod key_roles_auto_retire;
 pub mod key_roles_list;
 pub mod key_roles_retire;
+pub mod key_roles_revoke;
 pub mod key_roles_rotate;
 pub mod key_roles_update;
 pub mod key_roles_upgrade;

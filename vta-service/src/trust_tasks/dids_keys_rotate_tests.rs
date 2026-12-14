@@ -1531,6 +1531,17 @@ async fn claimed_removal(
     op: &str,
     removed: &[(String, String)],
 ) -> crate::operations::dids::plans::ClaimedPlan {
+    claimed_removal_as(h, UPGRADE, did, op, removed).await
+}
+
+/// [`claimed_removal`] as a plan of the task `type_uri`.
+async fn claimed_removal_as(
+    h: &H,
+    type_uri: &str,
+    did: &str,
+    op: &str,
+    removed: &[(String, String)],
+) -> crate::operations::dids::plans::ClaimedPlan {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::specs::vta::dids::create::v1_3::IdentityKeyRole;
@@ -1555,7 +1566,7 @@ async fn claimed_removal(
         .plans()
         .preview_with_id_for(
             PlanDraft {
-                type_uri: UPGRADE.to_string(),
+                type_uri: type_uri.to_string(),
                 subject: PlanSubject::Identity {
                     did: did.to_string(),
                 },
@@ -1580,7 +1591,7 @@ async fn claimed_removal(
         .claim(
             &plan.preview_id,
             &ApplyRequest {
-                type_uri: UPGRADE,
+                type_uri,
                 caller: &sa.auth.did,
                 request_digest: "victims",
                 current_version_id: Some(&head.version_id),
@@ -1675,7 +1686,7 @@ async fn a_key_being_retired_is_out_of_force_before_the_entry_is_published() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     // The process dies here: the entry is published, the record still
@@ -2114,7 +2125,7 @@ async fn orphaned_pending_retirements_are_resolved() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     assert!(!h.may(&own_id, KeyUse::GeneralSigning).await);
@@ -2151,6 +2162,7 @@ async fn orphaned_pending_retirements_are_resolved() {
                 preview_id: "pv_restored".into(),
                 did: did.clone(),
                 marked_at: None,
+                also: Vec::new(),
             },
         )
         .await
@@ -2187,7 +2199,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     let preview_id = claimed.plan().preview_id.clone();
@@ -2221,7 +2233,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &[(own_id.clone(), own.public_key.clone())],
     )
     .await;
-    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did)
+    mark_pending_retirements(&h.state.keys_ks, claimed.plan(), &did, false)
         .await
         .unwrap();
     h.plans().release(claimed).await.unwrap();
@@ -2418,6 +2430,7 @@ async fn an_orphaned_mark_is_spent_only_for_its_plan_and_by_its_own_listing() {
         preview_id: preview_id.into(),
         did: did.clone(),
         marked_at: None,
+        also: Vec::new(),
     };
     h.state
         .keys_ks
@@ -3203,3 +3216,7 @@ async fn a_deleted_imported_keys_material_is_never_imported_again() {
 // `vta/dids/keys/retire` (key-roles step 10) shares this harness.
 #[path = "dids_keys_retire_tests.rs"]
 mod retire;
+
+// `vta/dids/keys/revoke` (key-roles step 10c) shares this harness.
+#[path = "dids_keys_revoke_tests.rs"]
+mod revoke;

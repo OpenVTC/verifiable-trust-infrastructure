@@ -1013,6 +1013,12 @@ async fn preview(
             )));
         }
         Err(PreviewError::Store(e)) => return Err(e.into()),
+        Err(PreviewError::RevocationPending) => {
+            return Err(AppError::Conflict(
+                "a revocation for compromise of a key of this identity awaits its step-up; approve it, or let it lapse, then preview this change again".into(),
+            )
+            .into());
+        }
         Err(PreviewError::Outstanding) => {
             return Err(AppError::Internal(
                 "a preview that supersedes was refused as one that does not".into(),

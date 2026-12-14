@@ -143,6 +143,10 @@ pub enum KeyRoleRetireError {
     /// past, or the rotation ended meanwhile. Tried again next pass; never
     /// alerted (#3275 review, S3). A request never meets it.
     Wait(String),
+    /// A scheduled retirement handed a row that is not due on the
+    /// initiator's authority: a fault of the caller, never a request to
+    /// answer, reported in its own class (#3281 review, L1).
+    NotDue(String),
 }
 
 impl From<AppError> for KeyRoleRetireError {
@@ -363,12 +367,11 @@ async fn require_due(
     if !due {
         // Only `key_roles_auto_retire` calls this, with the request its due
         // row fixes: anything else is a fault, never a request to answer.
-        return Err(AppError::Internal(format!(
+        return Err(KeyRoleRetireError::NotDue(format!(
             "{} is not a predecessor due for retirement on schedule on {}'s authority",
             s("verificationMethod"),
             auth.did
-        ))
-        .into());
+        )));
     }
     Ok(())
 }
@@ -435,6 +438,10 @@ pub(crate) fn audit_row(
         Err(KeyRoleRetireError::Wait(why)) => (
             "failure",
             format!("role={role} verificationMethod={vm} waits={why}"),
+        ),
+        Err(KeyRoleRetireError::NotDue(why)) => (
+            "failure",
+            format!("role={role} verificationMethod={vm} notDue={why}"),
         ),
     })
 }
@@ -1045,6 +1052,17 @@ async fn preview(
             return Err(conflict(format!(
                 "an earlier change of yours to {did} is being applied; wait for it to finish"
             )));
+        }
+        Err(PreviewError::RevocationPending) if request.mode == Mode::Scheduled => {
+            return Err(KeyRoleRetireError::Wait(format!(
+                "a revocation for compromise of a key of {did} awaits its step-up"
+            )));
+        }
+        Err(PreviewError::RevocationPending) => {
+            return Err(AppError::Conflict(
+                "a revocation for compromise of a key of this identity awaits its step-up; approve it, or let it lapse, then preview this change again".into(),
+            )
+            .into());
         }
         Err(PreviewError::Outstanding) => {
             return Err(KeyRoleRetireError::Wait(format!(

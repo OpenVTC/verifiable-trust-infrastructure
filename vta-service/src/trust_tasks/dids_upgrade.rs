@@ -65,7 +65,7 @@ fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOu
 /// fitted to `approve-request`'s 500 characters (#3278 review, M1).
 pub(super) fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     let did = doc.payload["did"].as_str().unwrap_or("the identity");
-    super::dids_step_up::fit_reason(base, |f| {
+    super::dids_step_up::fit_reason(Some(base), |f| {
         format!(
             "Raise {} to key assurance level 2: new keys for every role, the single key settled \
              as asked, and the update authority moved to a level-2 key, from the version \

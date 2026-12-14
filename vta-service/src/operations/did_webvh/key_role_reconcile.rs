@@ -170,7 +170,7 @@ use super::key_role_append::{
 use super::key_roles::APPLY_LEASE_SECS;
 use crate::error::AppError;
 use crate::operations::dids::plans::{ClaimedPlan, PlanStore};
-use crate::operations::dids::role_keys::{ActivateError, activate_and_complete};
+use crate::operations::dids::role_keys::ActivateError;
 use crate::store::KeyspaceHandle;
 
 pub use crate::operations::dids::plans::Observation;
@@ -329,8 +329,19 @@ pub fn spawn(
             // configuration lock is not held across that.
             let config = state.config.read().await.clone();
             let deps = AppendDeps::from_app_state(&state, &config, resolver);
-            if let Err(e) = reconcile_stalled(&deps, &system_clock).await {
-                warn!(error = %e, "the key-role change reconciler could not read the plans");
+            match reconcile_stalled(&deps, &system_clock).await {
+                Ok(done) => {
+                    // A completed change may have revoked or retired a key a
+                    // collected session holds (#3279 review, L7).
+                    if done.iter().any(|(_, r)| {
+                        matches!(r, Reconciled::Completed { .. } | Reconciled::Adopted { .. })
+                    }) {
+                        state.collection.kick();
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "the key-role change reconciler could not read the plans")
+                }
             }
             // Then the predecessors whose overlap has ended (CONVENTIONS
             // §10.2 phase 4): after the stalled plans are settled, so one an
@@ -392,8 +403,17 @@ pub enum MarkResolution {
 /// under the role's id, held by its binding: the named record is then a
 /// second record of the role's key, and is retired (VTI-KEY-071).
 ///
-/// A mark is spent compare-and-set against the plan it names, so a mark a
-/// later plan wrote meanwhile is never spent for this one. A retirement is
+/// A record outside the identity — another context's, an import, another
+/// identity's role key — is marked only by a revocation for compromise of its
+/// material, and is never listed in the identity's document: its orphaned
+/// mark revokes it, as the revocation's activation would have, audited
+/// `did.keys.revoke` naming its context and the identity it serves (#3279
+/// re-review, R2, R5).
+///
+/// A mark several plans hold is resolved one claim at a time (R7): the first
+/// whose plan is gone, the others left standing. A claim is spent
+/// compare-and-set against the plan it names, so a claim a later plan wrote
+/// meanwhile is never spent for this one. A retirement is
 /// audited [`MARK_RESOLVED_ACTION`]; every resolution is logged with
 /// `security_alert`. A mark this build cannot read is left, refusing its key,
 /// and alerted.
@@ -414,9 +434,18 @@ pub async fn resolve_orphaned_marks(
                  lifts it (vta key-roles marks lift)");
             continue;
         };
-        if plan_exists(&plans, &mark.preview_id).await? {
-            continue;
+        // A mark several plans hold (#3279 re-review, R7) is resolved one
+        // claim at a time: the first whose plan is gone; the others stand.
+        let mut orphan = None;
+        for owner in mark.owners() {
+            if !plan_exists(&plans, &owner.preview_id).await? {
+                orphan = Some(owner);
+                break;
+            }
         }
+        let Some(mark) = orphan else {
+            continue;
+        };
         let _guard = DID_UPDATE_LOCKS.acquire(&mark.did).await;
         // Read again under the lock: an apply that held it may have brought
         // the plan back. The mark itself is checked by `resolve_mark`.
@@ -485,6 +514,26 @@ pub async fn resolve_orphaned_marks(
             Some(&detail),
         )
         .await;
+        // A record outside the identity is marked only by a revocation for
+        // compromise of its material (`vta/dids/keys/revoke`; a routine change
+        // is refused by it), so it is revoked here as that revocation would
+        // have revoked it, and audited as such (#3279 re-review, R2, R5).
+        if let Some(record) = record.filter(|r| r.status == vta_sdk::keys::KeyStatus::Active)
+            && !binding(keys_ks, &key_id)
+                .await?
+                .is_some_and(|b| b.did == mark.did)
+        {
+            crate::operations::dids::role_keys::audit_compromised_revoked(
+                keys_ks,
+                deps.audit,
+                actor,
+                None,
+                &mark.did,
+                &mark.preview_id,
+                &[record],
+            )
+            .await;
+        }
         out.push((key_id, MarkResolution::Retired));
     }
     Ok(out)
@@ -627,8 +676,31 @@ async fn settle(
         // before holding its entry) are lifted first: the keys are still the
         // identity's. A crash between the two leaves the plan claimed, and
         // the next pass lifts them again.
-        crate::operations::dids::role_keys::clear_pending_retirements(deps.keys_ks, &preview_id)
+        //
+        // Not for a revocation for compromise — `vta/dids/keys/revoke` or an
+        // upgrade's `previousKeys: revoke`, keyed on the change, not the task
+        // (#3279 review, L1; third review, L1): it was
+        // authorized, and from then the key is used for nothing
+        // (*Conformance* item 1). Its marks are kept and alerted; resending
+        // the request finishes it, and if the plan lapses instead the marks
+        // are orphans the identity still lists, which only an operator lifts
+        // (`resolve_orphaned_marks`).
+        if crate::operations::dids::role_keys::is_compromise_plan(claimed.plan()) {
+            error!(
+                security_alert = true,
+                did,
+                preview_id = %preview_id,
+                "an approved revocation for compromise stopped before its entry was held; its \
+                 keys stay out of force. Send the same request again to finish it — or, once the \
+                 plan has lapsed, preview the revocation again"
+            );
+        } else {
+            crate::operations::dids::role_keys::clear_pending_retirements(
+                deps.keys_ks,
+                &preview_id,
+            )
             .await?;
+        }
         plans.release(claimed).await?;
         return Ok(Reconciled::Released);
     };
@@ -750,8 +822,28 @@ async fn complete(
     let did = head.record.did.clone();
     let preview_id = claimed.plan().preview_id.clone();
     commit_local(deps, head, entry, full_log, hosted).await?;
-    match activate_and_complete(plans, deps.keys_ks, claimed, &did).await {
-        Ok(_) => {}
+    match crate::operations::dids::role_keys::activate_and_complete_reporting(
+        plans,
+        deps.keys_ks,
+        claimed,
+        &did,
+    )
+    .await
+    {
+        // A resumed revocation for compromise: the records outside the
+        // identity it revoked are audited here too (#3279 re-review, R5).
+        Ok(activated) => {
+            crate::operations::dids::role_keys::audit_compromised_revoked(
+                deps.keys_ks,
+                deps.audit,
+                ACTOR,
+                Some("reconciler"),
+                &did,
+                &preview_id,
+                &activated.revoked_foreign,
+            )
+            .await;
+        }
         Err(ActivateError::Store(e)) => return Err(e),
         Err(e) => return Err(AppError::Internal(e.to_string())),
     }

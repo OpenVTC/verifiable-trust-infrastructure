@@ -143,9 +143,7 @@ use super::webvh_keys;
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::operations::dids::plans::{ClaimedPlan, PlanStore};
-use crate::operations::dids::role_keys::{
-    ActivateError, MintError, activate_and_complete, bindings_for, mint_pending,
-};
+use crate::operations::dids::role_keys::{ActivateError, MintError, bindings_for, mint_pending};
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_support::version_time::next_version_time;
@@ -1216,6 +1214,7 @@ pub async fn apply_for(
                 deps.keys_ks,
                 &plan,
                 did,
+                compromise,
             )
             .await
             {
@@ -1381,8 +1380,26 @@ pub async fn apply_for(
 
     // The entry is durable where it is published: commit it locally.
     commit_local(deps, &head, &entry, &full_log, hosted).await?;
-    match activate_and_complete(&plans, deps.keys_ks, claimed, did).await {
-        Ok(_) => {}
+    match crate::operations::dids::role_keys::activate_and_complete_reporting(
+        &plans,
+        deps.keys_ks,
+        claimed,
+        did,
+    )
+    .await
+    {
+        Ok(activated) => {
+            crate::operations::dids::role_keys::audit_compromised_revoked(
+                deps.keys_ks,
+                deps.audit,
+                &auth.did,
+                Some(channel),
+                did,
+                &plan.preview_id,
+                &activated.revoked_foreign,
+            )
+            .await;
+        }
         Err(ActivateError::Store(e)) => return Err(e.into()),
         Err(e) => return Err(AppError::Internal(e.to_string()).into()),
     }

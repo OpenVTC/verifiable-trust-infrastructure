@@ -176,15 +176,25 @@ pub async fn run_marks_list(config_path: Option<PathBuf>) -> CliResult {
     for (key_id, mark) in marks {
         match mark {
             Some(m) => {
-                let plan = if plan_exists(&plans, &m.preview_id).await? {
-                    "exists"
-                } else {
-                    "gone: the running VTA resolves it, or `vta key-roles marks lift` lifts it"
-                };
-                println!(
-                    "{key_id}\n  identity:   {}\n  plan:       {} ({plan})",
-                    m.did, m.preview_id
-                );
+                // Every plan that holds the key (#3279 third review, S1).
+                println!("{key_id}");
+                let mut live = false;
+                for owner in m.owners() {
+                    let exists = plan_exists(&plans, &owner.preview_id).await?;
+                    live |= exists;
+                    println!(
+                        "  identity:   {}\n  plan:       {} ({})",
+                        owner.did,
+                        owner.preview_id,
+                        if exists { "exists" } else { "gone" }
+                    );
+                }
+                if !live {
+                    println!(
+                        "  every plan is gone: the running VTA resolves it, or `vta key-roles \
+                         marks lift` lifts it"
+                    );
+                }
             }
             None => println!("{key_id}\n  unreadable by this build"),
         }
@@ -193,9 +203,11 @@ pub async fn run_marks_list(config_path: Option<PathBuf>) -> CliResult {
 }
 
 /// `vta key-roles marks lift <keyId> --reason <text>`: lift the pending
-/// retirement of `key_id`, whose key is then usable again. Refused while its
-/// plan exists — the plan's own apply, the reconciler or a discard settles
-/// it. Audited `did.keys.retirementResolved` and logged `security_alert`:
+/// retirement of `key_id`, whose key is then usable again. Refused while any
+/// plan holding it exists — the plan's own apply, the reconciler or a discard
+/// settles its claim — and lifted compare-and-set against the row as read,
+/// so a claim added meanwhile is never lifted with it (#3279 third review,
+/// S1). Audited `did.keys.retirementResolved` and logged `security_alert`:
 /// lifting one whose entry was published makes a removed key usable, so read
 /// the identity's document first.
 pub async fn run_marks_lift(
@@ -203,36 +215,41 @@ pub async fn run_marks_lift(
     key_id: String,
     reason: String,
 ) -> CliResult {
-    use crate::operations::dids::role_keys::{lift_pending_retirement, pending_retirements};
+    use crate::operations::dids::role_keys::{
+        OfflineLiftRefusal, lift_orphaned_mark, orphaned_mark,
+    };
     let config = AppConfig::load(config_path)?;
     let cs = CliStore::open(&config).await?;
     let plans_ks = cs.keyspace(crate::keyspaces::DIDS_PLANS)?;
     let keys_ks = cs.keyspace(crate::keyspaces::KEYS)?;
     let plans = PlanStore::new(&plans_ks);
-    let Some((_, mark)) = pending_retirements(&keys_ks)
-        .await?
-        .into_iter()
-        .find(|(id, _)| *id == key_id)
-    else {
-        return Err(
-            format!("no pending retirement holds `{key_id}` (vta key-roles marks list)").into(),
-        );
+    let orphan = match orphaned_mark(&keys_ks, &plans, &key_id).await? {
+        Ok(o) => o,
+        Err(OfflineLiftRefusal::PlanExists(preview_id)) => {
+            return Err(format!(
+                "the plan {preview_id}, which holds `{key_id}`'s pending retirement, still \
+                 exists, and settles its claim: use vta key-roles plans list / discard"
+            )
+            .into());
+        }
+        Err(_) => {
+            return Err(format!(
+                "no pending retirement holds `{key_id}` (vta key-roles marks list)"
+            )
+            .into());
+        }
     };
-    if let Some(m) = &mark
-        && plan_exists(&plans, &m.preview_id).await?
-    {
-        return Err(format!(
-            "the plan {} of `{key_id}`'s pending retirement still exists, and settles it: use \
-             vta key-roles plans list / discard",
-            m.preview_id
-        )
-        .into());
-    }
-    let detail = format!(
-        "lifted offline: {reason}; previewId={} did={}",
-        mark.as_ref().map_or("?", |m| m.preview_id.as_str()),
-        mark.as_ref().map_or("?", |m| m.did.as_str()),
+    let owners = orphan.mark.as_ref().map_or_else(
+        || "?".to_string(),
+        |m| {
+            m.owners()
+                .iter()
+                .map(|o| format!("{}@{}", o.preview_id, o.did))
+                .collect::<Vec<_>>()
+                .join(",")
+        },
     );
+    let detail = format!("lifted offline: {reason}; owners={owners}");
     // Audited first: a lift that cannot be audited does not happen (#3244
     // fourth review).
     vta_audit::record_with_detail(
@@ -246,7 +263,13 @@ pub async fn run_marks_lift(
         Some(&detail),
     )
     .await?;
-    lift_pending_retirement(&keys_ks, &key_id).await?;
+    if !lift_orphaned_mark(&keys_ks, &key_id, &orphan).await? {
+        return Err(format!(
+            "`{key_id}`'s pending retirement changed while it was being lifted; nothing was \
+             lifted. Run vta key-roles marks list and try again"
+        )
+        .into());
+    }
     tracing::warn!(security_alert = true, key_id = %key_id, detail = %detail,
         "a pending retirement was lifted offline");
     cs.persist().await?;

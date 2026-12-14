@@ -118,6 +118,8 @@ mod dids_keys_add;
 #[cfg(feature = "webvh")]
 mod dids_keys_retire;
 #[cfg(feature = "webvh")]
+mod dids_keys_revoke;
+#[cfg(feature = "webvh")]
 mod dids_keys_rotate;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
@@ -209,6 +211,8 @@ pub(crate) mod step_up;
 pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
+// Used only by the auto-retire sweep, which is behind `webvh`.
+#[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
 mod vault;
 #[cfg(feature = "webs")]
@@ -4384,6 +4388,17 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2 => dids_keys_retire::handle_keys_retire
+        [ Destructive None false ],
+    // A key of a key-role identity revoked for compromise (key-roles plan,
+    // step 10c): one did:webvh log entry that keeps the method with
+    // `revoked`, aborts any rotation it is on, mints an emergency replacement
+    // where needed and moves the update key, past every plan in flight
+    // (VTI-KEY-182). Held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2 => dids_keys_revoke::handle_keys_revoke
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get

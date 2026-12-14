@@ -436,7 +436,7 @@ const HOST_ID: &str = "stub-host";
 
 /// Register the stub DID hosting service as [`HOST_ID`], its DID resolvable,
 /// so identities created with it are published there.
-async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
+pub(super) async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
     let host = vta_test_support::StubWebvhHost::start().await;
     let doc: affinidi_tdk::did_common::Document = serde_json::from_value(
         vta_test_support::StubWebvhHost::server_did_document(host.base_url()),
@@ -458,7 +458,7 @@ async fn hosted(h: &mut H) -> vta_test_support::StubWebvhHost {
 }
 
 /// A level-2 key-role identity published on the stub hosting service.
-async fn create_hosted(h: &H, caller: &Caller) -> String {
+pub(super) async fn create_hosted(h: &H, caller: &Caller) -> String {
     let call = |payload: Value| async {
         body(
             &crate::trust_tasks::dids_create::handle_create(
@@ -554,7 +554,7 @@ async fn abort_left_unconfirmed(
 
 /// Let the apply lease of the plan `apply` names lapse, so the same request
 /// resumes it.
-async fn lapse_lease(h: &H, apply: &Value) {
+pub(super) async fn lapse_lease(h: &H, apply: &Value) {
     let preview_id = apply["previewId"].as_str().unwrap();
     let mut lapsed = h.plans().get(preview_id).await.unwrap().unwrap();
     lapsed.state = vta_key_roles::plan::PlanState::Applying {
@@ -829,7 +829,7 @@ async fn a_late_abort_is_refused_at_the_mark() {
         switch - chrono::Utc::now().timestamp() - ABORT_BEFORE_SWITCH_SECS / 2,
     )
     .await;
-    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did, false)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("too soon"), "{e}");
@@ -838,7 +838,7 @@ async fn a_late_abort_is_refused_at_the_mark() {
     // Marked past the switch: the predecessor is retiring, no other key of
     // the role is in use (VTI-KEY-122).
     h.advance(rotation_id, ABORT_BEFORE_SWITCH_SECS).await;
-    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did)
+    let e = mark_pending_retirements(&h.state.keys_ks, &plan, &did, false)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("no key in use"), "{e}");
@@ -1292,6 +1292,7 @@ async fn an_abort_refused_at_the_mark_hands_its_plan_back_and_lifts_old_marks() 
         preview_id: preview_id.clone(),
         did: did.clone(),
         marked_at: Some(chrono::Utc::now().timestamp() - 600),
+        also: Vec::new(),
     };
     h.state
         .keys_ks
@@ -1565,25 +1566,41 @@ async fn auto_retire_reports_each_distinct_state() {
     .await;
     assert_eq!(rows().await.len(), 1, "a deferral writes nothing");
     // #3278 review, S1: an operation's error is classed by its variant, so a
-    // store error never silences a later conflict (a shared secret) or fault
-    // (a due-row mismatch), though all three answer `taskFailed`.
+    // store error never silences a later conflict (a shared secret) or fault,
+    // though all answer `taskFailed`. A due-row mismatch has its own class,
+    // never shared with a store backend reporting `Internal` (#3281 review,
+    // L1); an error of no store is not a store error.
     for e in [
         AppError::Conflict("another role key holds the secret".into()),
-        AppError::Internal("not a predecessor due for retirement".into()),
+        AppError::Internal("a preview named no plan".into()),
+        AppError::NotFound("gone".into()),
     ] {
         let before = rows().await.len();
         report(&deps, &s, &refused(&e.to_string()), ReportClass::of(&e)).await;
         assert_eq!(rows().await.len(), before + 1, "{e}");
     }
+    assert!(matches!(
+        ReportClass::of(&AppError::NotFound("gone".into())),
+        ReportClass::Other
+    ));
+    let before = rows().await.len();
+    report(
+        &deps,
+        &s,
+        &refused("not a predecessor due for retirement"),
+        ReportClass::NotDue,
+    )
+    .await;
+    assert_eq!(rows().await.len(), before + 1, "notDue");
     report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
-    assert_eq!(rows().await.len(), 4, "same code, another refusal");
+    assert_eq!(rows().await.len(), 6, "same code, another refusal");
     let withheld = AutoRetired::Withheld {
         code: "permissionDenied".into(),
         reason: "w".into(),
     };
     report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
     report(&deps, &s, &withheld, ReportClass::NoAclEntry).await;
-    assert_eq!(rows().await.len(), 5);
+    assert_eq!(rows().await.len(), 7);
     report(
         &deps,
         &s,
@@ -1594,7 +1611,7 @@ async fn auto_retire_reports_each_distinct_state() {
     )
     .await;
     report(&deps, &s, &refused("b"), ReportClass::OwnIdentity).await;
-    assert_eq!(rows().await.len(), 7, "cleared by the retirement");
+    assert_eq!(rows().await.len(), 9, "cleared by the retirement");
 }
 
 /// #3275 review, S1: the rotation's step-up says, in words, what becomes of
@@ -1828,6 +1845,7 @@ async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
                 preview_id: preview_id.clone(),
                 did: log_did,
                 marked_at: Some(chrono::Utc::now().timestamp()),
+                also: Vec::new(),
             },
         )
         .await

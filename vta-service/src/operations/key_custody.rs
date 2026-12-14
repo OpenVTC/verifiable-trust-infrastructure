@@ -1446,7 +1446,10 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
 /// its `key_type`, it is read as that type's multicodec material, so it
 /// compares equal to the same key spelled with its prefix (#3253 review).
 /// Without a type, a raw key is compared only as itself.
-fn materials_of(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> Vec<Vec<u8>> {
+pub(crate) fn materials_of(
+    public_key: &str,
+    key_type: Option<&vta_sdk::keys::KeyType>,
+) -> Vec<Vec<u8>> {
     use vta_sdk::keys::KeyType;
     let Some(mut m) = crate::operations::dids::role_keys::material(public_key) else {
         return Vec::new();
@@ -1472,7 +1475,7 @@ fn materials_of(public_key: &str, key_type: Option<&vta_sdk::keys::KeyType>) -> 
 /// Whether two keys share material, each expanded by [`materials_of`]: an
 /// Ed25519 key and the X25519 key converted from it are one secret, whichever
 /// side is which.
-fn share_material(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
+pub(crate) fn share_material(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
     a.iter().any(|m| b.contains(m))
 }
 
@@ -1594,6 +1597,55 @@ pub async fn refuse_retired_material(
     )
     .await;
     Err(AppError::Conflict(reason))
+}
+
+/// Refuse importing key material an active record bound to a key-role
+/// identity's role holds (VTI-KEY-071: a key serves one role of one identity,
+/// its material reused by no other record; #3279 review, M1). Audited as a
+/// custody refusal and logged with `security_alert`; the answer names no
+/// record, which may be another tenant's. A custodian record this build
+/// cannot read refuses (fail closed).
+pub async fn refuse_bound_material(
+    keys_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    public_key: &str,
+    key_type: &vta_sdk::keys::KeyType,
+    context_id: Option<&str>,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(holder) =
+        crate::operations::dids::role_keys::bound_record_of_material(keys_ks, public_key, key_type)
+            .await?
+    else {
+        return Ok(());
+    };
+    let reason = "the imported key is an active role key of a key-role identity held here; a \
+                  key serves one role of one identity, and its material is reused by no other \
+                  record (VTI-KEY-071)";
+    error!(
+        audit = true,
+        security_alert = true,
+        actor = %auth.did,
+        key_id = %holder.key_id,
+        holder_context = holder.context_id.as_deref().unwrap_or("-"),
+        context_id = context_id.unwrap_or("-"),
+        channel,
+        reason,
+        "key custody violation refused",
+    );
+    audit::record_with_detail_best_effort(
+        audit_sink,
+        CUSTODY_VIOLATION_ACTION,
+        &auth.did,
+        Some(&holder.key_id),
+        "denied",
+        Some(channel),
+        context_id,
+        Some(reason),
+    )
+    .await;
+    Err(AppError::Conflict(reason.into()))
 }
 
 /// Refuse an explicit derivation `path` that is not written in its canonical

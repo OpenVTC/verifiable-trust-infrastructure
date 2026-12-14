@@ -273,11 +273,17 @@ pub(crate) enum ReportClass {
     /// A conflict refusal (`AppError::Conflict`): a foreign record, a shared
     /// secret, another change.
     Conflict,
-    /// A fault of this VTA's own (`AppError::Internal` and the like): a
-    /// due-row mismatch, a preview that named no plan.
+    /// The handler was handed a row that is not due on the initiator's
+    /// authority (`KeyRoleRetireError::NotDue`): its own class, never shared
+    /// with a store error that reads as `Internal` (#3281 review, L1).
+    NotDue,
+    /// A fault of this VTA's own (`AppError::Internal`): a preview that named
+    /// no plan, and the store backends that report as `Internal`.
     Fault,
-    /// The store, or anything else an operation failed with.
+    /// The store (`Store`, `Io`, `Serialization`, `SecretStore`, `Secrets`).
     Store,
+    /// Any other error an operation failed with (`NotFound`, `Forbidden`, …).
+    Other,
 }
 
 impl ReportClass {
@@ -286,7 +292,12 @@ impl ReportClass {
         match e {
             AppError::Conflict(_) => Self::Conflict,
             AppError::Internal(_) => Self::Fault,
-            _ => Self::Store,
+            AppError::Store(_)
+            | AppError::Io(_)
+            | AppError::Serialization(_)
+            | AppError::SecretStore(_)
+            | AppError::Secrets(_) => Self::Store,
+            _ => Self::Other,
         }
     }
 
@@ -305,8 +316,10 @@ impl ReportClass {
             Self::Family => "family",
             Self::OwnIdentity => "ownIdentity",
             Self::Conflict => "conflict",
+            Self::NotDue => "notDue",
             Self::Fault => "fault",
             Self::Store => "store",
+            Self::Other => "other",
         }
     }
 }
@@ -630,6 +643,7 @@ fn classify(e: KeyRoleRetireError) -> Judged {
             key_roles_retire::OWN_IDENTITY_REFUSAL,
         ),
         KeyRoleRetireError::App(e) => refused(ReportClass::of(&e), "taskFailed", e.to_string()),
+        KeyRoleRetireError::NotDue(why) => refused(ReportClass::NotDue, "taskFailed", why),
         #[allow(unreachable_patterns)]
         _ => refused(ReportClass::Fault, "taskFailed", "refused"),
     }
