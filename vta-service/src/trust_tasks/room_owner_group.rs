@@ -666,6 +666,13 @@ pub(super) struct HostCall<'a> {
     state: &'a AppState,
     auth: &'a AuthClaims,
     owner: crate::operations::room_oracle::Principal,
+    /// The key every request is signed with as the owner persona: the one its document lists
+    /// under `authentication`, for that purpose. A `rooms/*` request is operational material
+    /// (VTI-KEY-081), and a host checks the key against the purpose the proof declares
+    /// (VTI-KEY-022) — so never the principal's `assertionMethod` key, which signs the
+    /// presentations' leaves, and which a key-role persona does not list for
+    /// `authentication` (#3314).
+    request_key: crate::operations::persona::PersonaKey,
     /// The owner persona as a member of the room: whose group is advanced, whose one
     /// pending advance is settled, and whose root memory gates the write.
     pub(super) owner_member: Member,
@@ -695,10 +702,16 @@ impl<'a> HostCall<'a> {
             Ok(m) => m,
             Err(e) => return Err(app_error_to_reject(doc, e)),
         };
+        let request_key =
+            match crate::operations::room_act::authentication_key(state, auth, &owner.did).await {
+                Ok(k) => k,
+                Err(e) => return Err(app_error_to_reject(doc, e)),
+            };
         Ok(Self {
             state,
             auth,
             owner,
+            request_key,
             owner_member,
             resolver,
             room_id,
@@ -717,10 +730,13 @@ impl<'a> HostCall<'a> {
         let owner =
             crate::operations::room_oracle::principal_named(state, auth, room_id, persona).await?;
         let owner_member = room_member::member_as(state, auth, room_id, &owner.did).await?;
+        let request_key =
+            crate::operations::room_act::authentication_key(state, auth, &owner.did).await?;
         Ok(Self {
             state,
             auth,
             owner,
+            request_key,
             owner_member,
             resolver,
             room_id,
@@ -758,10 +774,10 @@ impl<'a> HostCall<'a> {
             &self.owner_member,
             &crate::operations::outbound::Outbound::from_app_state(self.state, self.resolver),
             host,
-            &self.owner.key.key_id,
+            &self.request_key.key_id,
             &self.owner.did,
-            &self.owner.key.verification_method,
-            crate::operations::persona::Relationship::AssertionMethod,
+            &self.request_key.verification_method,
+            crate::operations::persona::Relationship::Authentication,
             task,
             &format!("{task}#response"),
             payload,
@@ -1846,6 +1862,9 @@ mod tests {
         last_mint: Option<Value>,
         /// Who signed the last `rooms/epoch/mint` the host received.
         last_mint_issuer: Option<String>,
+        /// The last `rooms/epoch/mint` document the host received, exactly as received — what
+        /// a host verifies the proof over.
+        last_mint_request: Option<Value>,
         /// Whether the host accepts `rooms/create/0.3`; one that predates it answers
         /// `unsupportedType`.
         speaks_create_v3: bool,
@@ -1872,6 +1891,7 @@ mod tests {
             log: Vec::new(),
             last_mint: None,
             last_mint_issuer: None,
+            last_mint_request: None,
             speaks_create_v3: true,
             last_create: None,
         }));
@@ -1967,6 +1987,7 @@ mod tests {
                             }
                         } else if task == vti_rooms::wire::ROOMS_EPOCH_MINT_TYPE {
                             h.last_mint_issuer = req["issuer"].as_str().map(str::to_string);
+                            h.last_mint_request = Some(req.clone());
                             let asked = req["payload"]["epoch"].as_u64().unwrap_or(0) as u32;
                             match h.mode {
                                 Mode::Refuse => Err(("permissionDenied", "not today")),
@@ -3702,6 +3723,43 @@ mod tests {
         let out = renew(&o).await;
         assert_eq!(out["payload"]["epoch"], 4, "{out}");
         check("renew");
+    }
+
+    /// VTI-KEY-081, #3314: the group owner's `rooms/*` request is its operational material,
+    /// so it declares `authentication` — and verifies as a host verifies it, the key checked
+    /// against the declared purpose (VTI-KEY-022) over the document as received. The
+    /// presentation's leaf, an attestation, stays `assertionMethod`.
+    #[tokio::test]
+    async fn vti_key_081_the_group_owners_request_is_signed_for_authentication() {
+        let o = owner().await;
+        create(&o, &o.room_key).await;
+        let (_s, _d, did, kp) = joiner(&o.room.did).await;
+        let out = add(&o, &did, &kp).await;
+        assert_eq!(out["payload"]["epoch"], 2, "{out}");
+
+        let (request, leaf) = {
+            let h = o.host.state.lock().unwrap();
+            let request = h.last_mint_request.clone().expect("a mint was sent");
+            let leaf: Value = serde_json::from_str(
+                h.last_mint.as_ref().expect("a mint")["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            (request, leaf)
+        };
+        assert_eq!(
+            request["proof"]["proofPurpose"], "authentication",
+            "{request}"
+        );
+        let signer = vti_common::auth::verify_trust_task_proof_value(
+            &request,
+            &vti_common::auth::TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("a host accepts the owner's request");
+        assert_eq!(signer, o.member);
+        assert_eq!(leaf["proof"]["proofPurpose"], "assertionMethod", "{leaf}");
     }
 
     // ─── rooms/owner/group/renew/0.2 ─────────────────────────────────────────────────
