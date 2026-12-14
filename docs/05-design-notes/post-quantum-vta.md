@@ -868,6 +868,36 @@ Every format introduced here is versioned so a CNSA 2.0 move is additive:
 - retire Ed25519 from a role by configuration (VTI-KEY-013) once every
   verifier we care about checks ML-DSA.
 
+### 9.1 Upgrading to ML-KEM-1024 key-agreement keys (`mlkem1024`)
+
+- **Breaking, in `vta-sdk`**: `QuantumPosture` gains
+  `PostQuantumKeyAgreement` and is not `#[non_exhaustive]`, so an exhaustive
+  `match` on it stops compiling; the public `did_templates::RoleLayout` alias
+  now names the `vta/did-templates/create` 3.4 type (was 3.3).
+- **Opt-in, no migration.** Nothing mints an ML-KEM-1024 key unless asked: a
+  `messaging` role or a second template key-agreement slot that names
+  `mlkem1024`. The key is published *alongside* the X25519 one, never in its
+  place, so existing identities and senders that only speak X25519 are
+  unchanged. No stored record is rewritten.
+- **Rolling back to an older binary (Fig, or any build before this change).**
+  Its `KeyType` has no `mlkem1024` and no catch-all, so a key record of that
+  type does not deserialize. `keys/list` skips the row with a warning
+  (`skipping undeserializable key row in list_keys`); anything that reads the
+  record by id — `keys/show`, or a DID operation that loads it — fails with an
+  internal serialization error (HTTP 500). The record itself is untouched and
+  reads again once the newer binary is back. The published DID document still
+  lists the key, and the older binary cannot open a message encrypted to it.
+- **Retire and revoke cannot name it yet.** `vta/dids/keys/retire/1.2` and
+  `vta/dids/keys/revoke/1.2` speak `_shared` 0.3, which has no `mlkem1024`, so
+  a request that would retire or revoke an ML-KEM-1024 key (or, for revoke,
+  mint one as the replacement) is refused with `vta/dids:unsupportedKeyType`
+  (CONVENTIONS §14 item 6) rather than answered. Until a follow-up adds
+  versions that can name it, replace or remove the key with
+  `vta/dids/keys/rotate/1.3` or `vta/dids/update/1.3`. For the same reason
+  rotate 1.3 refuses `autoRetire: false` on a rotation that mints or replaces
+  an ML-KEM-1024 key (`vta/dids:notApplicableToRole`): the predecessor would
+  wait for a retire request that cannot be sent.
+
 ## 10. Order of work
 
 Each step a reviewable PR; harvest exposures first. The key-roles steps are

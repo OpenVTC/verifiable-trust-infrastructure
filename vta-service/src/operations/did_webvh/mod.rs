@@ -1716,12 +1716,6 @@ pub async fn create_did_webvh(
                 );
             }
         }
-        if let Some(key) = &ml_kem_key {
-            vars.insert_string(
-                vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
-                key.public_multibase.clone(),
-            );
-        }
         if let Some(ref vta_did) = config.vta_did {
             vars.insert_string("VTA_DID", vta_did.clone());
         }
@@ -1735,6 +1729,15 @@ pub async fn create_did_webvh(
         vars.insert_string("NOW", Utc::now().to_rfc3339());
         for (k, v) in &params.template_vars {
             vars.insert(k.clone(), v.clone());
+        }
+        // The ML-KEM-1024 key-agreement key this VTA minted — after the
+        // caller's variables, so a caller cannot publish a key of its own
+        // choosing under the slot.
+        if let Some(key) = &ml_kem_key {
+            vars.insert_string(
+                vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
+                key.public_multibase.clone(),
+            );
         }
         // The X-Wing key-agreement key, derived from the X25519 one — after
         // the caller's variables, so a caller cannot publish a key of its own

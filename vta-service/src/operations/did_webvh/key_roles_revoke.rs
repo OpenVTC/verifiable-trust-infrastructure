@@ -227,12 +227,16 @@ fn conflict(why: impl Into<String>) -> KeyRoleRevokeError {
 
 /// `vta/dids/keys/revoke` 1.1 and 1.2 speak `vta/dids/_shared` 0.2 and 0.3,
 /// whose `KeyType` has no `mlkem1024`: neither request nor response can name
-/// such a key, so one is refused rather than answered.
+/// such a key, so one is refused rather than answered — with `vta/dids:unsupportedKeyType`, as
+/// CONVENTIONS §14 item 6 (`_shared` 0.4) requires, not a conflict.
 fn refuse_mlkem1024(what: &str, key_type: KeyType) -> Result<(), KeyRoleRevokeError> {
     if key_type == KeyType::Mlkem1024 {
-        return Err(conflict(format!(
-            "{what} is an mlkem1024 key, which vta/dids/keys/revoke/1.1 and 1.2 cannot name"
-        )));
+        return Err(refused(
+            vta_key_roles::UNSUPPORTED_KEY_TYPE,
+            format!(
+                "{what} is an mlkem1024 key, which vta/dids/keys/revoke/1.1 and 1.2 cannot name"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1496,15 +1500,18 @@ mod mlkem1024_refusal_tests {
     use super::*;
 
     #[test]
-    fn test_refuse_mlkem1024_names_what_and_conflicts() {
+    fn test_refuse_mlkem1024_names_what_as_unsupported_key_type() {
         match refuse_mlkem1024("the replacement", KeyType::Mlkem1024) {
-            Err(KeyRoleRevokeError::App(AppError::Conflict(why))) => {
+            Err(KeyRoleRevokeError::Refused {
+                code, message: why, ..
+            }) => {
+                assert_eq!(code, "vta/dids:unsupportedKeyType");
                 assert!(
                     why.contains("the replacement") && why.contains("mlkem1024"),
                     "{why}"
                 );
             }
-            other => panic!("expected a conflict, got {other:?}"),
+            other => panic!("expected unsupportedKeyType, got {other:?}"),
         }
     }
 
