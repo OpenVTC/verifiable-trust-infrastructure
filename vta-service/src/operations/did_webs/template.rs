@@ -187,8 +187,16 @@ fn render_vars(
     plan: &TemplatePlan,
     did: &str,
     keys: &WebsRenderedKeys,
-    mut vars: TemplateVars,
+    ambient: TemplateVars,
 ) -> TemplateVars {
+    // The caller's variables first, so the DID, the keys and the ambient values
+    // are the ones rendered. `undeclared_vars` has already refused a caller
+    // naming any of them (none is declarable); this order is the second guard.
+    let mut vars = TemplateVars::new();
+    for (k, v) in &plan.vars {
+        vars.insert(k.clone(), v.clone());
+    }
+    vars.extend(ambient);
     vars.insert_string("DID", did);
     for (slot, spec) in plan.template.key_slots() {
         let key = match spec.purpose {
@@ -201,9 +209,6 @@ fn render_vars(
         if let Some(jwk) = &key.jwk {
             vars.insert(DidTemplate::slot_var_jwk(&slot), jwk.clone());
         }
-    }
-    for (k, v) in &plan.vars {
-        vars.insert(k.clone(), v.clone());
     }
     vars
 }

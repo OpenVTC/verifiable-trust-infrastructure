@@ -168,6 +168,22 @@ impl H {
         template: Option<&str>,
         template_vars: std::collections::HashMap<String, Value>,
     ) -> vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody {
+        self.try_level_one_rendered(url, pre_rotation, template, template_vars)
+            .await
+            .expect("a level-1 identity")
+    }
+
+    /// [`Self::level_one_rendered`], answering the refusal rather than panicking.
+    async fn try_level_one_rendered(
+        &self,
+        url: &str,
+        pre_rotation: u32,
+        template: Option<&str>,
+        template_vars: std::collections::HashMap<String, Value>,
+    ) -> Result<
+        vta_sdk::protocols::did_management::create::CreateDidWebvhResultBody,
+        crate::error::AppError,
+    > {
         use crate::operations::did_webvh::{
             CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
         };
@@ -205,7 +221,6 @@ impl H {
             "test",
         )
         .await
-        .expect("a level-1 identity")
     }
 
     async fn approve(&self, caller: &Caller, held: &Value) {
@@ -2136,8 +2151,8 @@ async fn store_pq_ka_template(h: &H) {
 }
 
 /// A caller's `templateVars` cannot name the ML-KEM-1024 slot's placeholder
-/// and have its own key published as the DID's key agreement: the VTA's
-/// minted key is filled in after the caller's variables, as the X-Wing one is.
+/// and have its own key published as the DID's key agreement: the request is
+/// refused, and a DID made without it publishes the key the VTA minted.
 #[tokio::test]
 async fn a_caller_template_var_cannot_replace_the_ml_kem_1024_key() {
     let h = H::new().await;
@@ -2189,8 +2204,8 @@ async fn a_caller_template_var_cannot_replace_the_ml_kem_1024_key() {
         .await;
     let foreign = public_key(pq_ka_key(&other)).await;
 
-    let created = h
-        .level_one_rendered(
+    let refused = h
+        .try_level_one_rendered(
             "https://legacy.example/",
             1,
             Some("pq-ka"),
@@ -2198,6 +2213,20 @@ async fn a_caller_template_var_cannot_replace_the_ml_kem_1024_key() {
                 vta_sdk::did_templates::DidTemplate::slot_var("pq-ka"),
                 json!(foreign),
             )]),
+        )
+        .await
+        .expect_err("a caller's value for the slot is refused");
+    assert!(
+        matches!(&refused, crate::error::AppError::Validation(m) if m.contains("PQ_KA_KEY_MB")),
+        "{refused}"
+    );
+
+    let created = h
+        .level_one_rendered(
+            "https://legacy.example/",
+            1,
+            Some("pq-ka"),
+            std::collections::HashMap::new(),
         )
         .await;
     let own = public_key(pq_ka_key(&created)).await;
