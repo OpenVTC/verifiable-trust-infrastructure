@@ -50,9 +50,11 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
-pub(crate) use rotate::complete_own_rotation;
 pub use rotate::{
     OWN_ROTATION_PENDING, StagedRotationRecovery, recover_staged_rotations, rotate_did_webvh_keys,
+};
+pub(crate) use rotate::{
+    OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub use state::resolve_webvh_did;
 
@@ -3330,7 +3332,9 @@ mod pre_rotation_e2e_tests {
         let (old, _) = held_and_recorded(&ts, &shared, &id).await;
         let served_before = host.served_version(&mnemonic);
 
-        host.fail_next_publishes(1);
+        // The rotation's publish, its own immediate completion's republish
+        // (third review, M2), and the completion asked below.
+        host.fail_next_publishes(3);
         sleep(VERSION_TIME_GAP).await;
         rotate_did_webvh_keys(
             &deps,
@@ -3347,6 +3351,34 @@ mod pre_rotation_e2e_tests {
         let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
         assert_eq!(held, old, "the served key stays live");
         assert_eq!(recorded, old, "and active: the successor is not promoted");
+        // Third review, S3: the host answered the held key's `did/info` with
+        // the version before the rotation, so the keys held are current and
+        // a session may open with them.
+        let failed =
+            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .expect_err("the republish was refused");
+        assert!(failed.held_keys_served, "{failed:?}");
+        assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
+        // Third review, L11: another rotation meanwhile is refused naming
+        // the pending one, not sent to realign the records.
+        match rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        {
+            Err(UpdateDidWebvhError::Conflict(m)) => {
+                assert!(m.contains("not yet confirmed published"), "{m}");
+                assert!(!m.contains("realign"), "{m}");
+            }
+            other => panic!("expected the pending rotation named, got {other:?}"),
+        }
 
         // A restart now: the rotation is held, the replaced keys load.
         let report = crate::operations::did_webvh::recover_staged_rotations(
@@ -3384,14 +3416,56 @@ mod pre_rotation_e2e_tests {
         assert_eq!(held, recorded, "swapped");
     }
 
-    /// #3284 re-review, M1: a publish that landed but whose reply was lost —
-    /// or a crash between the host's confirmation and the swap — leaves the
-    /// host serving the rotation while this VTA holds the replaced keys. The
-    /// completion reads the host's head first and swaps without republishing:
-    /// a republish signed by the replaced key would be refused, as the
-    /// document the host serves no longer lists it.
+    /// Answer what the stub host serves for `did` as its published document
+    /// — the head of the log it serves, as a resolver reads it — while
+    /// `resolvable` holds, and an unresolvable DID otherwise.
+    fn published_from_host(
+        host: Arc<vta_test_support::StubWebvhHost>,
+        mnemonic: String,
+        did: &str,
+        resolvable: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        super::rotate::published_hook::set_with(did, move || {
+            if !resolvable.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let served = host.served_log(&mnemonic)?;
+            let head: serde_json::Value =
+                serde_json::from_str(served.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
+            Some(head["state"].clone())
+        });
+    }
+
+    /// A leftover staging record for `id`, as a rotation that never
+    /// committed can leave behind (its unstaging is best effort).
+    async fn leave_a_staging_record(ts: &TestStore, id: &str) {
+        let mut leftover: vta_sdk::keys::KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(id))
+            .await
+            .unwrap()
+            .unwrap();
+        leftover.key_id = format!("{id}@rotating-{}", uuid::Uuid::new_v4());
+        leftover.public_key = "z6MkleftoverFromAFailedRotation".into();
+        leftover.status = vta_sdk::keys::KeyStatus::Revoked;
+        ts.keys_ks
+            .insert(crate::keys::store_key(&leftover.key_id), &leftover)
+            .await
+            .unwrap();
+    }
+
+    /// #3284 third review, M2 and L12: a publish that landed but whose reply
+    /// was lost leaves the host serving the rotation, which retires the keys
+    /// this VTA holds. The rotation completes it itself, at once — no
+    /// reconnect, update or restart: the host refuses the held key's
+    /// `did/info` (it verifies against the rotation it now serves), so the
+    /// completion reads what the DID publishes as a resolver would, finds the
+    /// staged keys listed, and swaps without republishing. A staging record
+    /// left behind by an earlier rotation that never committed does not hold
+    /// it up.
     #[tokio::test]
-    async fn a_served_but_unconfirmed_own_rotation_is_completed_without_a_republish() {
+    async fn a_lost_publish_reply_is_completed_by_the_rotation_itself() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let ctx_id = "ctx-rotate-self-lost-reply";
         let (ts, seed_store) = setup(ctx_id).await;
         let cfg = ts_app_config(&ts);
@@ -3401,10 +3475,18 @@ mod pre_rotation_e2e_tests {
         let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
         let (host, bridge, shared, mnemonic) =
             host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let host = Arc::new(host);
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
         let id = format!("{did}#key-0");
         let (old, _) = held_and_recorded(&ts, &shared, &id).await;
         let head_before = host.served_version(&mnemonic);
+        leave_a_staging_record(&ts, &id).await;
+        published_from_host(
+            host.clone(),
+            mnemonic.clone(),
+            &did,
+            Arc::new(AtomicBool::new(true)),
+        );
 
         host.lose_next_publish_replies(1);
         sleep(VERSION_TIME_GAP).await;
@@ -3420,30 +3502,100 @@ mod pre_rotation_e2e_tests {
         .await
         .expect_err("the reply was lost");
         assert_ne!(host.served_version(&mnemonic), head_before, "it landed");
-        assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
-        // The host now refuses the held key, its `did/info` included; the
-        // completion reads what the DID publishes instead, as a resolver
-        // reads it — here, the document the stub host serves.
-        let served = host.served_log(&mnemonic).unwrap();
-        let head: serde_json::Value =
-            serde_json::from_str(served.lines().rev().find(|l| !l.trim().is_empty()).unwrap())
-                .unwrap();
-        super::rotate::published_hook::set(&did, head["state"].clone());
-
-        let promoted = super::complete_own_rotation(&deps, &did, &vec![shared.clone()], false)
-            .await
-            .expect("completed from the host's head");
-        assert!(promoted.contains(&id), "{promoted:?}");
         let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
-        assert_ne!(recorded, old);
-        assert_eq!(held, recorded);
+        assert_ne!(recorded, old, "promoted by the rotation's own completion");
+        assert_eq!(held, recorded, "and swapped in");
+        assert!(!super::OWN_ROTATION_PENDING.load(Ordering::SeqCst));
         // Nothing left to complete.
         assert!(
-            super::complete_own_rotation(&deps, &did, &vec![shared.clone()], false)
+            super::rotate::complete_own_rotation(&deps, &did, &vec![shared.clone()], false)
                 .await
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// #3284 third review, M2 and S3: when the rotation's own completion
+    /// fails too — the host refuses the held key and the DID cannot be
+    /// resolved — the rotation stays pending, and the completion says the
+    /// keys held are not known current (no session is opened with them).
+    /// The background retry completes it once the published document can
+    /// be read, with no reconnect and no update of the DID.
+    #[tokio::test]
+    async fn a_pending_own_rotation_is_completed_in_the_background() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ctx_id = "ctx-rotate-self-background";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        let plain = dummy_bridge();
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &plain, ctx_id, 0).await;
+        let (host, bridge, shared, mnemonic) =
+            host_as_own(&ts, &seed_store, &mut resolver, &did).await;
+        let host = Arc::new(host);
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let id = format!("{did}#key-0");
+        let (old, _) = held_and_recorded(&ts, &shared, &id).await;
+        let resolvable = Arc::new(AtomicBool::new(false));
+        published_from_host(host.clone(), mnemonic.clone(), &did, resolvable.clone());
+
+        host.lose_next_publish_replies(1);
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            Some(Arc::new(vec![shared.clone()])),
+            "test",
+        )
+        .await
+        .expect_err("the reply was lost");
+        assert_eq!(held_and_recorded(&ts, &shared, &id).await.0, old);
+        assert!(super::OWN_ROTATION_PENDING.load(Ordering::SeqCst));
+        let failed =
+            super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+                .await
+                .expect_err("the held key is refused and the DID does not resolve");
+        assert!(
+            !failed.held_keys_served,
+            "a refused did/info: the keys held are not known current"
+        );
+
+        resolvable.store(true, Ordering::SeqCst);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let holders = vec![shared.clone()];
+        let retry = super::retry_pending_own_rotation(
+            super::OwnRotationRetry {
+                idle: std::time::Duration::from_millis(10),
+                first: std::time::Duration::from_millis(10),
+                cap: std::time::Duration::from_millis(100),
+                alert_after: std::time::Duration::from_millis(50),
+            },
+            shutdown.clone(),
+            || async {
+                let _ = super::rotate::complete_own_rotation(&deps, &did, &holders, false).await;
+            },
+        );
+        let completed = async {
+            while super::OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
+                sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                _ = retry => panic!("the retry ends only at shutdown"),
+                _ = completed => {}
+            }
+        })
+        .await
+        .expect("completed in the background");
+        shutdown.cancel();
+        let (held, recorded) = held_and_recorded(&ts, &shared, &id).await;
+        assert_ne!(recorded, old, "promoted");
+        assert_eq!(held, recorded, "swapped");
     }
 
     /// Holders that change while a test runs, as the bridge's installed

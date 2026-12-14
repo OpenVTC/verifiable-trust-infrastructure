@@ -74,6 +74,51 @@ pub struct VtaMessaging {
     /// each rather than once per reply, and not sent relationship accepts while
     /// they stay refused.
     pub uncollected: Arc<vti_common::inbox::UncollectedPeers>,
+    /// This session's outbox loops (drain, outbox poll, confirmation sweep,
+    /// reaper, and the Trust Task push drains), stopped when the session is
+    /// torn down (#3284 third review, S4).
+    pub background: SessionTasks,
+}
+
+/// The background loops of one messaging session.
+///
+/// `affinidi-messaging-delivery`'s loops run until their task is aborted —
+/// they hold no stop signal — so the session keeps their handles and stops
+/// them at teardown ([`SessionTasks::stop`]), and when its last handle is
+/// dropped. Left running, each ended session's loops went on draining the
+/// shared outbox over that session's dead transport: every send failed
+/// (`TaskUnavailable` once its authentication was terminated), and each
+/// failure counted as an attempt — `attempts` bumped and the entry backed off
+/// exponentially (delivery 0.3.5, `drain_once`) — so stale loops pushed the
+/// live session's sends back, and raced it to settle them. Nothing durable
+/// is lost by the abort: an entry stays in the outbox until a transition
+/// settles it, and the next session's loops send it (a send in flight when
+/// aborted may be sent again, which the outbox's at-least-once contract
+/// already allows).
+#[derive(Default)]
+pub struct SessionTasks(std::sync::Mutex<Vec<tokio::task::AbortHandle>>);
+
+impl SessionTasks {
+    /// Keep `handle` to stop with the session.
+    pub fn push(&self, handle: tokio::task::AbortHandle) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle);
+    }
+
+    /// Stop every loop. Idempotent.
+    pub fn stop(&self) {
+        for handle in self.0.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SessionTasks {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Capacity of the SDK's unprocessable-frame channel. Reports only — the SDK
@@ -265,33 +310,46 @@ pub async fn build_messaging(
     // Delivered on recipient pickup; confirmation sweep settles expired entries.
     // Dormant in P2a (no Guaranteed sends yet) but wired for P2b + restart
     // resilience.
-    tokio::spawn(affinidi_messaging_delivery::drain_loop(
-        outbox.clone(),
-        service.primary_handle(),
-        Duration::from_secs(2),
-    ));
-    tokio::spawn(affinidi_messaging_delivery::outbox_drain_loop(
-        service.primary_handle(),
-        outbox.clone(),
-        Duration::from_secs(10),
-    ));
+    let background = SessionTasks::default();
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::drain_loop(
+            outbox.clone(),
+            service.primary_handle(),
+            Duration::from_secs(2),
+        ))
+        .abort_handle(),
+    );
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::outbox_drain_loop(
+            service.primary_handle(),
+            outbox.clone(),
+            Duration::from_secs(10),
+        ))
+        .abort_handle(),
+    );
     // With the service's receipt reach: a relayed entry to a recipient not
     // known to send receipts settles unconfirmable, not lost (VTI-TRN-064).
-    tokio::spawn(vti_common::outbox_store::confirmation_loop(
-        outbox.clone(),
-        Duration::from_secs(30),
-        service.receipt_reach(),
-    ));
+    background.push(
+        tokio::spawn(vti_common::outbox_store::confirmation_loop(
+            outbox.clone(),
+            Duration::from_secs(30),
+            service.receipt_reach(),
+        ))
+        .abort_handle(),
+    );
     // Settled entries are removed a week after their delivery window closed
     // (`VtiOutboxStore::terminal_before`), so the outbox holds what is in
     // flight and a recent history, not every send ever made (#2550). Hourly:
     // nothing waits on it. The first pass clears a backlog from before reaping
     // existed.
-    tokio::spawn(affinidi_messaging_delivery::reap::reap_loop(
-        outbox.clone(),
-        Duration::from_secs(60 * 60),
-        affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
-    ));
+    background.push(
+        tokio::spawn(affinidi_messaging_delivery::reap::reap_loop(
+            outbox.clone(),
+            Duration::from_secs(60 * 60),
+            affinidi_messaging_delivery::reap::TERMINAL_RETENTION,
+        ))
+        .abort_handle(),
+    );
     // Trust Task pushes over TSP and REST (`crate::messaging::push`), each a
     // named transport with its own drain on the same durable outbox. The
     // outbox poll above already confirms TSP collection, because the mediator
@@ -303,6 +361,7 @@ pub async fn build_messaging(
         &atm,
         &profile,
         mediator_did,
+        &background,
     );
 
     Ok(VtaMessaging {
@@ -313,6 +372,7 @@ pub async fn build_messaging(
         tsp,
         inbox,
         uncollected: Arc::new(vti_common::inbox::UncollectedPeers::new()),
+        background,
     })
 }
 
@@ -1090,6 +1150,27 @@ mod tests {
     use affinidi_messaging_core::{Protocol, ReceivedMessage};
 
     const SENDER: &str = "did:key:z6MkSenderUnderTest";
+
+    /// #3284 third review, S4: a session's loops stop at its teardown — the
+    /// delivery crate's loops never end on their own — and a second stop,
+    /// or the drop after it, is harmless.
+    #[tokio::test]
+    async fn a_torn_down_session_stops_its_loops() {
+        let tasks = super::SessionTasks::default();
+        let looping = tokio::spawn(std::future::pending::<()>());
+        tasks.push(looping.abort_handle());
+        tasks.stop();
+        let ended = looping.await.expect_err("the loop was stopped");
+        assert!(ended.is_cancelled());
+        tasks.stop();
+
+        let dropped = tokio::spawn(std::future::pending::<()>());
+        {
+            let tasks = super::SessionTasks::default();
+            tasks.push(dropped.abort_handle());
+        }
+        assert!(dropped.await.expect_err("stopped on drop").is_cancelled());
+    }
 
     /// A minimal inbound [`ReceivedMessage`] carrying the three flags the gate
     /// reads; the rest are fixed filler (the gate ignores them).

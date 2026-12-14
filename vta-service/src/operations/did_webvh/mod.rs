@@ -29,7 +29,9 @@ mod servers;
 pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
-pub(crate) use update::complete_own_rotation;
+pub(crate) use update::{
+    OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
+};
 pub(crate) mod webvh_keys;
 
 pub(crate) use host::{

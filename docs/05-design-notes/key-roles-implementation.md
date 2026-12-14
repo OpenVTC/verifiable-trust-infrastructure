@@ -2035,6 +2035,60 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   - `did:webs` was reviewed for the same ordering and already publishes first
     (`rotate_did_webs_role_keys`: "Publish, then commit"). Its replaced keys
     leave the holders only after the publish.
+- **A publish that landed unconfirmed is completed without waiting** (#3284
+  third review, M2). A lost reply, or the `published` marker failing to write,
+  leaves the host serving the rotation while the VTA holds the keys it
+  retired. Before this change only a reconnect, an update or a restart ran the
+  completion, and a healthy session can last days. Now:
+  - the rotation's own task runs `complete_own_rotation` as soon as its update
+    returns (the DID lock is free then). In the deterministic case (the marker
+    failed to write) it succeeds at once;
+  - while `OWN_ROTATION_PENDING` holds, a daemon task
+    (`retry_pending_own_rotation`, spawned by `server::run`) retries it from
+    5 s, doubling to 5 min. Once it has been pending 60 s, each failed attempt
+    is a `security_alert`;
+  - **S3.** A failed completion reports whether the keys held are known
+    current (`OwnCompletionFailed::held_keys_served`). It does so only when
+    the host answered `did/info` (which it verifies against what it serves)
+    with a version short of the head, re-asked after a failed republish. The
+    supervisor connects with the keys held only then. A refusal, a failed
+    resolution or any unknown outcome holds the connect, alerts and backs off,
+    because a mediator still caching the old document would accept the retired
+    keys;
+  - **L9.** A boot whose `recover_staged_rotations` fails sets the flag and
+    alerts. The completion then decides; it is a staging scan when nothing is
+    staged;
+  - **L10.** The deferred finish takes the DID lock and runs only while its
+    own rotation's staging records remain. A completion that took the lock in
+    between has already promoted and swapped, and a second swap would end the
+    session the successors opened;
+  - **L11.** A rotation attempted while one is held is refused (`Conflict`),
+    naming the pending rotation, instead of advising a realign;
+  - **L12.** The completion considers only the staging records the local head
+    publishes. A leftover from a rotation that never committed (its unstaging
+    is best effort) no longer blocks the resolution path;
+  - **L8, noted, not changed.** While a rotation is pending, this VTA's own
+    local resolver entry is the unpublished head (seeded at the commit, and at
+    boot from the local log), so a local self-resolution sees successor keys
+    the VTA does not use. The completion evicts the entry before resolving, so
+    it is unaffected. Seeding from the published version while pending would
+    need the published log, which the VTA does not keep apart from its own.
+- **A session's outbox loops end with it** (#3284 third review, S4).
+  `build_messaging` spawned the drain, outbox poll, confirmation sweep, reaper
+  and the push drains per session. `affinidi-messaging-delivery` 0.3.5's loops
+  have no exit (`loop { ticker.tick() … }`). Every ended session left them
+  draining the shared outbox over its dead transport, which now fails every
+  send (`TaskUnavailable` after `terminate`). In 0.3.5 a transient failure
+  counts as an attempt: `attempts` is bumped and the next try backs off
+  exponentially (capped). There is no attempt limit; the entry's
+  `deliver_by_ms` is the bound. So stale loops delayed the live session's
+  sends, possibly past their window, and raced it to settle them. The session
+  now keeps their abort handles (`VtaMessaging::background`, a
+  `SessionTasks`). The supervisor stops them before `tear_down_session`, and
+  dropping the session stops them too. Nothing durable is lost: an entry stays
+  queued until a transition settles it. A send in flight when aborted may be
+  sent again by the next session, which the outbox's at-least-once contract
+  allows. Adding the public field is breaking; the PR is already marked `!`.
 - **Every teardown reaches the session's ATM** (#3284 re-review, S2b, L7).
   `clear_messaging` dropped the end signal without cancelling it, so a session
   that ended on its own just before a rotation kept a live-looking transport,
@@ -2093,10 +2147,23 @@ is used for nothing, a session it opened included (VTI-KEY-125).
     serves against the document it serves. With the old ordering this test
     fails with `proofInvalid`.
   - `an_unconfirmed_own_rotation_keeps_its_keys_until_an_update_completes_it`:
-    a refused publish keeps the keys, a restart holds the rotation, and a
-    `ttl` update completes it and then publishes signed by the successor.
-  - `a_served_but_unconfirmed_own_rotation_is_completed_without_a_republish`
-    (a lost reply).
+    a refused publish keeps the keys. A failed completion reports the keys
+    held as current (S3: the host answered `did/info` with the old head), and
+    another rotation is refused naming the pending one (L11). A restart holds
+    the rotation, and a `ttl` update completes it and then publishes signed by
+    the successor.
+  - `a_lost_publish_reply_is_completed_by_the_rotation_itself` (M2, L12): with
+    a leftover staging record present, a lost reply is completed by the
+    rotation's own task, with no reconnect, update or restart. It fails with
+    the immediate completion removed.
+  - `a_pending_own_rotation_is_completed_in_the_background` (M2, S3): the host
+    refuses the held key and the DID does not resolve, so the completion
+    reports the keys held as not known current. Once the DID resolves,
+    `retry_pending_own_rotation` completes it.
+  - `messaging::service::tests::a_torn_down_session_stops_its_loops` (S4).
+  - The resolution fallback's real path (evict, then resolve over the
+    network) still has no test; the tests answer it through
+    `published_hook`.
   - `didcomm_bridge::tests::a_torn_down_session_keeps_no_key_and_cannot_authenticate`.
   - No test runs a live mediator reconnect. The supervisor's teardown and
     reconnect path is the one every ended session already takes.

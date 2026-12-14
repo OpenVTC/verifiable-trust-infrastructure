@@ -777,7 +777,20 @@ pub async fn build_app_state(
     {
         Ok(report) if report == Default::default() => {}
         Ok(report) => warn!(?report, "recovered interrupted did:webvh key rotations"),
-        Err(e) => warn!(error = %e, "could not recover interrupted did:webvh key rotations"),
+        // Fail closed (#3284 third review, L9): a rotation of this VTA's own
+        // DID may be among those not read, so it is treated as pending —
+        // the completion, a staging scan when nothing is staged, decides
+        // before any connect.
+        Err(e) => {
+            crate::operations::did_webvh::OWN_ROTATION_PENDING
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            error!(
+                security_alert = true,
+                error = %e,
+                "could not recover interrupted did:webvh key rotations; a rotation of this \
+                 VTA's own DID is treated as pending until its completion has run"
+            );
+        }
     }
 
     // A staged did:webs rotation is finished by publishing it again, which
@@ -1699,6 +1712,12 @@ pub async fn run_with(
         // (`hosting_account`). A no-op for a VTA that never self-registered.
         #[cfg(feature = "webvh")]
         crate::hosting_account::spawn(app_state.clone(), shutdown_rx.clone());
+
+        // A rotation of this VTA's own DID left pending — held at boot, or
+        // its publish unconfirmed — is completed in the background, not only
+        // at the next reconnect, update or restart (#3284 third review, M2).
+        #[cfg(feature = "webvh")]
+        spawn_own_rotation_retry(app_state.clone(), shutdown_rx.clone());
 
         // A change to a key-role identity whose request stopped while it was
         // being applied is finished by the service once the apply lease has
@@ -3973,32 +3992,82 @@ async fn find_vta_key_records(
 /// Complete a rotation of this VTA's own hosted DID that waits for its entry
 /// to be confirmed published (`OWN_ROTATION_PENDING`): ask the host, publish
 /// again with the keys held if it lacks it, then swap the successors in. A
-/// failure leaves the replaced keys in use — the served document still lists
-/// them — and is retried before the next connect attempt (#3284 re-review,
-/// M1).
+/// failure leaves the replaced keys held, and is retried before the next
+/// connect attempt and by the background retry (#3284 re-review, M1; third
+/// review, M2).
+///
+/// Returns whether a session may be opened with the keys held now (S3): yes
+/// when nothing is pending or the completion succeeded, and after a failure
+/// only when the host answered `did/info` — verified against the document it
+/// serves — with the version before the rotation, so the keys held are its
+/// current ones. A refusal or an unknown outcome means the host may already
+/// serve the rotation and have retired them: no session is opened with them,
+/// since a mediator still caching the old document would accept it.
 #[cfg(feature = "webvh")]
-pub(crate) async fn complete_pending_own_rotation(state: &AppState) {
+pub(crate) async fn complete_pending_own_rotation(state: &AppState) -> bool {
     use std::sync::atomic::Ordering;
     if !crate::operations::did_webvh::OWN_ROTATION_PENDING.load(Ordering::SeqCst) {
-        return;
+        return true;
     }
     let Some(vta_did) = state.config.read().await.vta_did.clone() else {
-        return;
+        return true;
     };
     let Some(resolver) = state.did_resolver.as_ref() else {
-        return;
+        error!(
+            security_alert = true,
+            "a rotation of this VTA's own DID is pending and there is no DID resolver to \
+             complete it with; restart the VTA"
+        );
+        return false;
     };
     let deps = crate::operations::did_webvh::WebvhDeps::from_app_state(state, resolver);
-    match crate::operations::did_webvh::complete_own_rotation(&deps, &vta_did, state, false).await {
-        Ok(promoted) if promoted.is_empty() => {}
-        Ok(promoted) => warn!(?promoted, "completed a held rotation of this VTA's own DID"),
-        Err(e) => error!(
-            security_alert = true,
-            error = %e,
-            "a rotation of this VTA's own DID is still not confirmed published; this VTA keeps \
-             the keys its published document lists and retries before its next connect"
-        ),
+    match crate::operations::did_webvh::complete_own_rotation_checked(&deps, &vta_did, state, false)
+        .await
+    {
+        Ok(promoted) if promoted.is_empty() => true,
+        Ok(promoted) => {
+            warn!(?promoted, "completed a held rotation of this VTA's own DID");
+            true
+        }
+        Err(f) if f.held_keys_served => {
+            warn!(
+                error = %f.error,
+                "a rotation of this VTA's own DID is still not published; its host serves the \
+                 keys this VTA holds, which stay current until it is"
+            );
+            true
+        }
+        Err(f) => {
+            error!(
+                security_alert = true,
+                error = %f.error,
+                "a rotation of this VTA's own DID is not confirmed published and its host may \
+                 already have retired the keys this VTA holds; no session is opened with them \
+                 until the rotation completes"
+            );
+            false
+        }
     }
+}
+
+/// The background retry of a pending rotation of this VTA's own DID
+/// (#3284 third review, M2): runs for the life of the process, idle unless
+/// [`OWN_ROTATION_PENDING`](crate::operations::did_webvh::OWN_ROTATION_PENDING)
+/// is set.
+#[cfg(feature = "webvh")]
+fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = crate::operations::did_webvh::retry_pending_own_rotation(
+                crate::operations::did_webvh::OwnRotationRetry::DAEMON,
+                CancellationToken::new(),
+                || async {
+                    complete_pending_own_rotation(&state).await;
+                },
+            ) => {}
+        }
+    });
 }
 
 /// Who a custody refusal of the VTA's own identity keys is audited against.
@@ -4140,10 +4209,20 @@ impl MessagingConnect {
             // A rotation of this VTA's own DID held for its publish is
             // completed before connecting (#3284 re-review, M1): the session
             // must open with the keys the served document lists.
+            // And when it cannot be completed, a session is opened with the
+            // keys held only if the host is known to serve them (third
+            // review, S3); otherwise this attempt counts as failed and the
+            // completion is retried after the backoff.
             #[cfg(feature = "webvh")]
-            complete_pending_own_rotation(&self.app_state).await;
+            let may_connect = complete_pending_own_rotation(&self.app_state).await;
+            #[cfg(not(feature = "webvh"))]
+            let may_connect = true;
 
-            if probe.is_resolvable().await {
+            if !may_connect {
+                warn!(
+                    "not connecting to the mediator while a rotation of this VTA's own DID is pending"
+                );
+            } else if probe.is_resolvable().await {
                 match self.connect_once().await {
                     Ok((messaging, end)) => {
                         info!("DIDComm messaging started");
@@ -4192,6 +4271,11 @@ impl MessagingConnect {
                         .into_iter()
                         .flatten()
                         .collect();
+                        // Its outbox loops first, so none spends a queued
+                        // send's attempts on the dead session or races the
+                        // next one's (third review, S4); the entries stay
+                        // queued for the next session.
+                        messaging.background.stop();
                         self.app_state
                             .didcomm_bridge
                             .tear_down_session(&messaging.atm, &own_key_ids)

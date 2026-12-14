@@ -268,6 +268,7 @@ pub(crate) fn register_transports(
     #[cfg_attr(not(feature = "tsp"), allow(unused))] atm: &Arc<ATM>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] profile: &Arc<ATMProfile>,
     #[cfg_attr(not(feature = "tsp"), allow(unused))] mediator_did: &str,
+    tasks: &crate::messaging::service::SessionTasks,
 ) {
     #[cfg(feature = "tsp")]
     if let Some(primary) = service.primary_transport() {
@@ -279,12 +280,13 @@ pub(crate) fn register_transports(
             primary.connection_state(),
         ));
         service.add_transport(trust_task_push::TSP_TRANSPORT_ID.into(), tsp.clone());
-        tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
+        let drain = tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
             outbox.clone(),
             trust_task_push::TSP_TRANSPORT_ID.into(),
             tsp,
             DRAIN_INTERVAL,
         ));
+        tasks.push(drain.abort_handle());
     }
     // A recipient's REST endpoint comes from its DID document: the URL guard
     // and the client's resolver both hold it to this process's endpoint
@@ -299,10 +301,11 @@ pub(crate) fn register_transports(
         }),
     ));
     service.add_transport(trust_task_push::REST_TRANSPORT_ID.into(), rest.clone());
-    tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
+    let drain = tokio::spawn(affinidi_messaging_delivery::drain_loop_via(
         outbox,
         trust_task_push::REST_TRANSPORT_ID.into(),
         rest,
         DRAIN_INTERVAL,
     ));
+    tasks.push(drain.abort_handle());
 }

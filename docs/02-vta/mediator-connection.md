@@ -108,26 +108,43 @@ whichever transport the host advertises, the live session included — and only
 once the host has it are the successors promoted, swapped into every holder and
 the session ended. That publish is the replaced key's last use: it is retired
 by the entry naming its successor. Until then the successors are inert staging
-records. If the publish is not confirmed, the VTA keeps the keys the published
-document lists, and a `security_alert` names the recovery: any update of the
-DID, for example `pnm --transport rest did-mgmt dids edit --did <did> --ttl
-<seconds> --yes`, which completes the rotation before anything else
+records. If the publish is not confirmed, the VTA keeps the keys it holds and
+completes the rotation at once, in the rotation's own task
 (`complete_own_rotation`: it asks the host which version it serves, publishes
-the entry again with the held keys if the host lacks it, then swaps), or a
-restart, which holds the rotation at boot, loads the held keys and completes it
-before connecting. When the host already serves the rotation — a lost reply, or
-a crash between its confirmation and the swap — it refuses the held key, its
-`did/info` included, so the completion reads the DID's published document as a
-resolver does and swaps without publishing again. A reconnect after the swap is
-refused until the mediator resolves the new document, past its DID-resolution
-cache; the backoff covers it.
+the entry again with the held keys if the host lacks it, then swaps). When the
+host already serves the rotation — a lost reply, the `published` marker failing
+to write, or a crash between the confirmation and the swap — it refuses the
+held key, its `did/info` included, so the completion reads the DID's published
+document as a resolver does and swaps without publishing again. While the
+completion keeps failing, a background task retries it with backoff (from 5
+seconds to 5 minutes) and raises a `security_alert` on each attempt once it has
+been pending a minute. Any update of the DID also completes it, for example
+`pnm --transport rest did-mgmt dids edit --did <did> --ttl <seconds> --yes`,
+as does a restart, which holds the rotation at boot and loads the held keys. A
+boot that cannot read its staged rotations treats one as pending.
+
+While a rotation is pending, the supervisor opens a session with the keys held
+only if the host answered `did/info` with the version before the rotation:
+the host verifies that request against the document it serves, so its answer
+shows the keys held are current. If the host refused them or the outcome is
+unknown, no session is opened, since a mediator still caching the old document
+would accept the retired keys. The supervisor backs off and retries the
+completion first. A rotation attempted while one is pending is refused, naming
+the pending one. A reconnect after the swap is refused until the mediator
+resolves the new document, past its DID-resolution cache; the backoff covers
+it.
 
 Whatever ends a session — a rotation, a dropped socket, an inbox watch — its
 teardown cancels its end signal, so every copy of its transport refuses to
 send, stops its ATM's authentication task (any authentication in flight is
 cancelled, so none caches a token afterwards, and nothing still holding the ATM
 authenticates again), and takes the VTA's own keys out of the ATM's copy
-(`DIDCommBridge::tear_down_session`).
+(`DIDCommBridge::tear_down_session`). Before that, it aborts the session's
+outbox loops (drain, outbox poll, confirmation sweep, reaper and the Trust Task
+push drains). The delivery crate's loops never end on their own, and an ended
+session's loops kept draining the shared outbox over the dead transport: each
+failed send counted as an attempt and pushed the entry's next try back. The
+entries stay queued for the next session's loops.
 
 Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
 sent over DIDComm or TSP is answered on the session the rotation ends, so its
