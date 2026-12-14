@@ -64,7 +64,8 @@ pub use sign_in_portal::{
 };
 pub use transports::{
     DIDCOMM_SERVICE_VAR, PQ_HYBRID_ACCEPT, TSP_SERVICE_VAR, didcomm_service,
-    didcomm_service_post_quantum, tsp_service, tsp_transport_service,
+    didcomm_service_post_quantum, ml_kem_key_agreement_ids, set_pq_hybrid_accept, tsp_service,
+    tsp_transport_service,
 };
 pub use trust_registry::{
     TRQP_PROFILE_URI, TRUST_REGISTRY_SERVICE_TYPE, TRUST_REGISTRY_SERVICE_VAR, referral_service,

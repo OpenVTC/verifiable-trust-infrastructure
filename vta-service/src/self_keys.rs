@@ -169,6 +169,56 @@ pub async fn self_keys(
     SelfKeys::from_ids(vta_did, &key_record_did, &ids)
 }
 
+/// The ML-KEM-1024 key-agreement keys of the VTA's own document, which open the
+/// hybrid post-quantum DIDComm envelope (`didcomm/v2;env=pq-hybrid`), named as
+/// [`SelfKeys::from_ids`] names the others: the record under the DID the
+/// records are minted for, the method under the VTA DID. Empty for a `did:key`
+/// VTA and for one whose document is not held locally — a key the VTA cannot
+/// read from its own store is not one it loads.
+pub async fn ml_kem_keys(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Vec<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return Vec::new();
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let Some(document) = own_document(&key_record_did, webvh_ks, webs_ks).await else {
+        return Vec::new();
+    };
+    ml_kem_keys_of(vta_did, &key_record_did, &document)
+}
+
+/// [`ml_kem_keys`] over a document already read.
+pub fn ml_kem_keys_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Vec<SelfKey> {
+    vta_sdk::did_templates::ml_kem_key_agreement_ids(document)
+        .iter()
+        .filter_map(|id| node_keys::fragment(id))
+        .filter(|fragment| !fragment.is_empty())
+        .map(|fragment| SelfKey {
+            record_id: format!("{key_record_did}#{fragment}"),
+            vm_id: format!("{vta_did}#{fragment}"),
+        })
+        .collect()
+}
+
+/// [`ml_kem_keys`] for the running service.
+pub async fn ml_kem_keys_from_state(
+    state: &crate::server::AppState,
+    vta_did: &str,
+) -> Vec<SelfKey> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    ml_kem_keys(vta_did, webvh_ks, Some(&state.webs_ks)).await
+}
+
 /// Whether `record_id` is one of the records the running VTA loaded at boot
 /// for its own identity ([`self_keys`]). Those secrets are held for the
 /// process's life, so retiring such a record while it runs would leave the

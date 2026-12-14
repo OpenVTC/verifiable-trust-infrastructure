@@ -22,6 +22,7 @@ pub mod key_roles_update;
 pub mod key_roles_upgrade;
 mod lifecycle;
 pub(crate) mod log_authority;
+pub(crate) mod pq_accept;
 pub(crate) mod presentation;
 mod realign;
 mod register_server;
