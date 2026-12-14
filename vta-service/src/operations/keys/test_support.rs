@@ -513,7 +513,7 @@ pub(super) fn x5c_for(record: &KeyRecord) -> String {
     use crate::operations::sign_formats::{CsrKey, subject_public_key_info};
     let spki = subject_public_key_info(&CsrKey::from_jws_key(&record_key(record)).unwrap());
     let spki = rcgen::SubjectPublicKeyInfo::from_der(&spki).unwrap();
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let issuer = rcgen::Issuer::new(ca_params, ca_key);

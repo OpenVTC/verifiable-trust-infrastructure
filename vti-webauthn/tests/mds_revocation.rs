@@ -74,12 +74,12 @@ struct Pki {
 
 impl Pki {
     fn new() -> Self {
-        let rk = KeyPair::generate().unwrap();
+        let rk = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let rp = ca_params("Test MDS Root");
         let root_der = rp.self_signed(&rk).unwrap().der().to_vec();
         let root = Issuer::new(rp, rk);
 
-        let ik = KeyPair::generate().unwrap();
+        let ik = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ip = ca_params("Test MDS Intermediate");
         ip.serial_number = Some(SerialNumber::from(INT_SERIAL));
         ip.crl_distribution_points = vec![CrlDistributionPoint {
@@ -88,7 +88,7 @@ impl Pki {
         let int_der = ip.signed_by(&ik, &root).unwrap().der().to_vec();
         let int = Issuer::new(ip, ik);
 
-        let lk = KeyPair::generate().unwrap();
+        let lk = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut lp = CertificateParams::default();
         lp.distinguished_name = DistinguishedName::new();
         lp.distinguished_name
@@ -246,7 +246,7 @@ fn a_crl_with_a_bad_signature_is_not_used() {
     let pki = Pki::new();
     // Signed by an impostor under the same name.
     let impostor = {
-        let k = KeyPair::generate().unwrap();
+        let k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         Issuer::new(ca_params("Test MDS Intermediate"), k)
     };
     let forged = current(&impostor, &[]);

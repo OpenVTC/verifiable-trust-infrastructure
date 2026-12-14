@@ -94,7 +94,7 @@ struct Ca {
 }
 
 fn ca(cn: &str) -> Ca {
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut p = CertificateParams::default();
     p.distinguished_name = DistinguishedName::new();
     p.distinguished_name.push(DnType::CommonName, cn);
@@ -259,7 +259,7 @@ fn assert_nonconforming(r: Result<Passkey, WebauthnError>, what: &str) {
 
 /// A packed statement over `ad ‖ cdh` with a leaf from `params` under `ca`.
 fn packed(ca: &Ca, params: CertificateParams) -> impl FnOnce(&Signed<'_>) -> C {
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&params, &att, ca);
     move |s| stmt(-7, att.sign(&s.data()).unwrap(), &[&leaf])
 }
@@ -269,7 +269,7 @@ fn packed(ca: &Ca, params: CertificateParams) -> impl FnOnce(&Signed<'_>) -> C {
 #[test]
 fn verified_packed_through_a_configured_root() {
     let root = ca("Test Attestation Root");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(configured(&root, "Test Key Series")),
         &cred,
@@ -303,15 +303,15 @@ fn verified_packed_through_an_intermediate() {
         .push(DnType::CommonName, "Test Intermediate");
     ip.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     ip.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ikey = KeyPair::generate().unwrap();
+    let ikey = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ider = issue(&ip, &ikey, &root);
     let inter = Ca {
         der: ider.clone(),
         issuer: Issuer::new(ip, ikey),
     };
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&packed_params(), &att, &inter);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(configured(&root, "r")),
         &cred,
@@ -325,7 +325,7 @@ fn verified_packed_through_an_intermediate() {
 
 #[test]
 fn verified_self_attestation_and_none_are_recorded() {
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(None, &cred, &AAGUID, "packed", |s| {
         stmt(-7, cred.sign(&s.data()).unwrap(), &[])
     })
@@ -349,9 +349,9 @@ fn verified_self_attestation_and_none_are_recorded() {
 #[test]
 fn refused_packed_bad_signature() {
     let root = ca("r");
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&packed_params(), &att, &root);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let r = register(
         Some(configured(&root, "r")),
         &cred,
@@ -371,7 +371,7 @@ fn refused_packed_aaguid_mismatch() {
     let root = ca("r");
     let mut p = packed_params();
     p.custom_extensions = vec![aaguid_ext(&[7; 16])];
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     // Even with no trust configured: (a) does not depend on trust.
     let r = register(None, &cred, &AAGUID, "packed", packed(&root, p));
     assert_refused(r, "AAGUID in the certificate");
@@ -383,7 +383,7 @@ fn refused_packed_aaguid_mismatch() {
 #[test]
 fn unverified_packed_certificate_off_profile() {
     let root = ca("r");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let with_subject = |attrs: &[(DnType, &str)]| {
         let mut p = packed_params();
         p.distinguished_name = DistinguishedName::new();
@@ -469,9 +469,9 @@ fn refused_packed_off_profile_with_a_bad_signature() {
     let root = ca("r");
     let mut p = packed_params();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&p, &att, &root);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     assert_refused(
         register(None, &cred, &AAGUID, "packed", move |s| {
             let mut sig = att.sign(&s.data()).unwrap();
@@ -486,9 +486,9 @@ fn refused_packed_off_profile_with_a_bad_signature() {
 #[test]
 fn refused_packed_alg_not_fitting_the_key() {
     let root = ca("r");
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&packed_params(), &att, &root);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let r = register(None, &cred, &AAGUID, "packed", |s| {
         stmt(-257, att.sign(&s.data()).unwrap(), &[&leaf])
     });
@@ -497,7 +497,7 @@ fn refused_packed_alg_not_fitting_the_key() {
 
 #[test]
 fn refused_x5c_that_is_not_a_certificate() {
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let r = register(None, &cred, &AAGUID, "packed", |_| {
         stmt(-7, vec![1, 2, 3], &[&[0x30, 0x00]])
     });
@@ -506,8 +506,8 @@ fn refused_x5c_that_is_not_a_certificate() {
 
 #[test]
 fn refused_self_attestation_with_the_wrong_key() {
-    let cred = KeyPair::generate().unwrap();
-    let other = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let other = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let r = register(None, &cred, &AAGUID, "packed", |s| {
         stmt(-7, other.sign(&s.data()).unwrap(), &[])
     });
@@ -518,7 +518,7 @@ fn refused_self_attestation_with_the_wrong_key() {
 fn unverified_packed_unknown_root() {
     let root = ca("The real root");
     let other = ca("Some other root");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(configured(&other, "o")),
         &cred,
@@ -537,7 +537,7 @@ fn unverified_packed_unknown_root() {
 #[test]
 fn unverified_without_any_trust() {
     let root = ca("r");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         None,
         &cred,
@@ -572,7 +572,7 @@ fn unverified_configured_root_restricted_to_other_aaguids() {
     )
     .unwrap();
     let store = Arc::new(AttestationTrustStore::new(false, vec![r]));
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -613,7 +613,7 @@ fn u2f_leaf(root: &Ca, att: &KeyPair) -> Vec<u8> {
 fn verified_fido_u2f_through_metadata_key_identifier() {
     let mds = MdsPki::new();
     let root = ca("U2F Root");
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = u2f_leaf(&root, &att);
     // The key identifier MDS lists: SHA-1 of the subject public key.
     let parsed = x509_parser::parse_x509_certificate(&leaf).unwrap().1;
@@ -636,7 +636,7 @@ fn verified_fido_u2f_through_metadata_key_identifier() {
     );
     let store = mds.store();
     store.load_blob(&blob, now()).unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -656,9 +656,9 @@ fn verified_fido_u2f_through_metadata_key_identifier() {
 #[test]
 fn refused_fido_u2f_two_certificates_or_bad_signature() {
     let root = ca("U2F Root");
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = u2f_leaf(&root, &att);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     assert_refused(
         register(
             None,
@@ -670,7 +670,7 @@ fn refused_fido_u2f_two_certificates_or_bad_signature() {
         "exactly one certificate",
     );
     // Signed over another credential's key.
-    let other = KeyPair::generate().unwrap();
+    let other = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     assert_refused(
         register(
             None,
@@ -761,9 +761,9 @@ fn tpm_stmt(
 
 fn tpm_case(tamper: fn(&mut Vec<u8>, &mut Vec<u8>)) -> (Ca, Result<Passkey, WebauthnError>) {
     let root = ca("TPM Root");
-    let aik = KeyPair::generate().unwrap();
+    let aik = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&aik_params(), &aik, &root);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let store = configured(&root, "Test TPM");
     let r = register(
         Some(store),
@@ -814,7 +814,7 @@ fn refused_tpm_inconsistencies() {
 #[test]
 fn unverified_tpm_aik_certificate_off_profile() {
     let root = ca("TPM Root");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cases: Vec<(&str, CertificateParams)> = vec![
         ("a subject", {
             let mut p = aik_params();
@@ -833,7 +833,7 @@ fn unverified_tpm_aik_certificate_off_profile() {
         }),
     ];
     for (what, p) in cases {
-        let aik = KeyPair::generate().unwrap();
+        let aik = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf = issue(&p, &aik, &root);
         assert_nonconforming(
             register(
@@ -849,7 +849,7 @@ fn unverified_tpm_aik_certificate_off_profile() {
     // The cryptographic checks still refuse an off-profile AIK.
     let mut p = aik_params();
     p.distinguished_name.push(DnType::CommonName, "not empty");
-    let aik = KeyPair::generate().unwrap();
+    let aik = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = issue(&p, &aik, &root);
     assert_refused(
         register(
@@ -894,8 +894,8 @@ fn android_case(
     cert_key_is_cred: bool,
 ) -> Result<Passkey, WebauthnError> {
     let root = ca("Android Root");
-    let cred = KeyPair::generate().unwrap();
-    let other = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let other = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let store = configured(&root, "Android");
     register(Some(store), &cred, &AAGUID, "android-key", |s| {
         let mut cdh = s.cdh.to_vec();
@@ -938,8 +938,8 @@ fn refused_android_key() {
 
 fn apple_case(break_nonce: bool, cert_key_is_cred: bool) -> Result<Passkey, WebauthnError> {
     let root = ca("Apple WebAuthn Root");
-    let cred = KeyPair::generate().unwrap();
-    let other = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let other = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let store = configured(&root, "Apple");
     register(Some(store), &cred, &AAGUID, "apple", |s| {
         let mut nonce = Sha256::digest(s.data()).to_vec();
@@ -979,7 +979,7 @@ fn refused_apple() {
 
 #[test]
 fn unverified_android_safetynet_is_deprecated() {
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(None, &cred, &AAGUID, "android-safetynet", |_| {
         C::Map(vec![
             (C::Text("ver".into()), C::Text("1".into())),
@@ -995,7 +995,7 @@ fn unverified_android_safetynet_is_deprecated() {
 #[test]
 fn unverified_unknown_format() {
     let root = ca("r");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     for fmt in ["compound", "mystery"] {
         let pk = register(Some(configured(&root, "r")), &cred, &AAGUID, fmt, |_| {
             C::Map(vec![(C::Text("x".into()), C::Integer(1.into()))])
@@ -1010,7 +1010,7 @@ fn unverified_unknown_format() {
 
 #[test]
 fn refused_empty_statements() {
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     for fmt in ["packed", "fido-u2f", "tpm", "android-key", "apple"] {
         let r = register(None, &cred, &AAGUID, fmt, |_| C::Map(vec![]));
         assert!(
@@ -1076,7 +1076,7 @@ impl MdsPki {
     /// `name`.
     fn named(name: &str) -> Self {
         let root = ca("Test MDS Root");
-        let k = KeyPair::generate().unwrap();
+        let k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut p = CertificateParams::default();
         p.distinguished_name = DistinguishedName::new();
         p.distinguished_name.push(DnType::CommonName, name);
@@ -1150,7 +1150,7 @@ fn verified_packed_through_metadata() {
     );
     let store = mds.store();
     assert_eq!(store.load_blob(&blob, now()).unwrap(), 42);
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store.clone()),
         &cred,
@@ -1191,7 +1191,7 @@ fn unverified_revoked_in_metadata_is_untrusted() {
     );
     let store = mds.store();
     store.load_blob(&blob, now()).unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -1211,7 +1211,7 @@ fn unverified_revoked_in_metadata_is_untrusted() {
 fn unverified_metadata_without_an_entry_or_unavailable() {
     let mds = MdsPki::new();
     let root = ca("Vendor Root");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 
     // Enabled, nothing loaded.
     let store = mds.store();
@@ -1255,7 +1255,7 @@ fn unverified_when_the_held_metadata_has_gone_stale() {
     // Current when loaded (2019-12-01) ...
     store.load_blob(&blob, 1_575_158_400).unwrap();
     // ... and past its nextUpdate by the time of this registration.
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store.clone()),
         &cred,
@@ -1298,7 +1298,7 @@ fn verified_by_a_configured_root_does_not_inherit_metadata() {
         ),
     );
     store.load_blob(&blob, now()).unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -1327,7 +1327,7 @@ fn unverified_metadata_disabled_ignores_a_blob() {
     store
         .load_blob(&mds.blob(1, &soon(), packed_entry(&root, json!([]))), now())
         .unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -1584,7 +1584,7 @@ fn untrusted_revoked_model_under_a_configured_root() {
             now(),
         )
         .unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -1615,7 +1615,7 @@ fn untrusted_late_revocation_beyond_the_report_cap() {
             now(),
         )
         .unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store),
         &cred,
@@ -1687,7 +1687,7 @@ fn registered_then(later: Value) -> (Arc<AttestationTrustStore>, AttestationInfo
             now(),
         )
         .unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store.clone()),
         &cred,
@@ -1809,7 +1809,7 @@ fn requirement_levels_against_real_registrations() {
     // A configured root: attested and configured, never certified.
     let root = ca("Corporate Root");
     let store = configured(&root, "Corporate key");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store.clone()),
         &cred,
@@ -1846,7 +1846,7 @@ fn requirement_levels_against_real_registrations() {
 fn requirement_a_u2f_key_revoked_since_registration_is_found_by_key_identifier() {
     let mds = MdsPki::new();
     let root = ca("U2F Root");
-    let att = KeyPair::generate().unwrap();
+    let att = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf = u2f_leaf(&root, &att);
     let parsed = x509_parser::parse_x509_certificate(&leaf).unwrap().1;
     let kid = hex(aws_lc_rs::digest::digest(
@@ -1875,7 +1875,7 @@ fn requirement_a_u2f_key_revoked_since_registration_is_found_by_key_identifier()
             now(),
         )
         .unwrap();
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let pk = register(
         Some(store.clone()),
         &cred,
@@ -1940,7 +1940,7 @@ fn requirement_a_u2f_key_revoked_since_registration_is_found_by_key_identifier()
 #[test]
 fn requirement_a_removed_configured_root_stops_its_keys_counting() {
     let root = ca("Corporate Root");
-    let cred = KeyPair::generate().unwrap();
+    let cred = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let store = configured(&root, "Corporate");
     let pk = register(
         Some(store.clone()),

@@ -204,7 +204,7 @@ pub fn launch_editor(prior_doc: &Value) -> Result<Option<Value>, EditFlowError> 
         ))
     })?;
 
-    let edited = dialoguer::Editor::new()
+    let edited = dialoguer::Editor::default()
         .extension(".json")
         .edit(&pretty)
         .map_err(|e| EditFlowError::Prompt(format!("editor launch failed: {e}")))?;
