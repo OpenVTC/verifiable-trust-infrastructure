@@ -76,6 +76,12 @@ struct BridgeInner {
     profile: Arc<ATMProfile>,
     /// The VTA's own DID — the `from` on every packed outbound message.
     vta_did: String,
+    /// The session's end signal ([`DIDCommBridge::begin_session`]), carried
+    /// with the wiring so a TSP transport taken from one snapshot is gated by
+    /// that session's own signal, never another's
+    /// ([`TspTransport`](crate::messaging::tsp_transport::TspTransport)).
+    /// `None` for wiring published with no session begun (a test harness).
+    end: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// Outbound DIDComm adapter over the reliable-messaging delivery layer.
@@ -155,9 +161,23 @@ impl DIDCommBridge {
     /// loop runs until it is cancelled. `server::MessagingConnect` calls this
     /// under `own_identity::OWN_SECRETS_LOCK`, with the session's install, so
     /// [`Self::end_session`] — which a rotation of this VTA's own keys calls
-    /// under the same lock — always ends the session it means.
-    pub fn begin_session(&self) -> tokio_util::sync::CancellationToken {
+    /// under the same lock — always ends the session it means. The signal is
+    /// also put on the published wiring, so every TSP transport taken from it
+    /// refuses to send once the session is ended (#3284 review, S2).
+    pub(crate) fn begin_session(&self) -> tokio_util::sync::CancellationToken {
         let end = tokio_util::sync::CancellationToken::new();
+        {
+            let mut guard = self.write_inner();
+            if let Some(inner) = guard.as_ref() {
+                *guard = Some(Arc::new(BridgeInner {
+                    service: inner.service.clone(),
+                    atm: inner.atm.clone(),
+                    profile: inner.profile.clone(),
+                    vta_did: inner.vta_did.clone(),
+                    end: Some(end.clone()),
+                }));
+            }
+        }
         *self.session_end.write().unwrap_or_else(|p| p.into_inner()) = Some(end.clone());
         end
     }
@@ -171,20 +191,67 @@ impl DIDCommBridge {
     /// used for nothing, a session it opened included (VTI-KEY-125). `false`
     /// when no session is live (the next connect copies the secrets as they
     /// are now).
-    pub fn end_session(&self) -> bool {
+    ///
+    /// Copies of the session held outside the bridge — the TSP transport an
+    /// in-flight request or inbound handler took, the service and ATM a push
+    /// or a wake took — are reached two ways (#3284 review, S2):
+    ///
+    /// - **The end signal.** Every TSP send goes through
+    ///   [`TspTransport`](crate::messaging::tsp_transport::TspTransport),
+    ///   which refuses once its session's signal is cancelled, and the
+    ///   inbound loop's DIDComm reply checks it; an outbound seam drops an
+    ///   ended transport from selection.
+    /// - **The mediator authorization.** Every send through the session's
+    ///   ATM that is not a websocket frame — a TSP post, or a DIDComm send
+    ///   once the websocket is stopped, which falls back to the mediator's
+    ///   REST API and never re-opens a socket — carries the access token the
+    ///   SDK cached for the session's profile, obtained by a challenge the
+    ///   retired key signed. That token is invalidated here, so whatever still
+    ///   holds the ATM must authenticate again with the keys held now: never
+    ///   the retired key's authorization.
+    ///
+    /// Wiring published with no session begun (a test harness that never
+    /// called [`Self::begin_session`]) is left in place, its token
+    /// invalidated all the same (#3284 review, L3).
+    pub async fn end_session(&self) -> bool {
         let end = self
             .session_end
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        self.clear_messaging();
-        match end {
+        let wiring = self.snapshot();
+        let ended = match end {
             Some(end) => {
                 end.cancel();
+                self.clear_messaging();
                 true
             }
             None => false,
+        };
+        if let Some(wiring) = wiring {
+            if let Some(end) = &wiring.end {
+                end.cancel();
+            }
+            match wiring.profile.dids() {
+                Ok((profile_did, mediator_did)) => {
+                    wiring
+                        .atm
+                        .get_tdk()
+                        .authentication()
+                        .invalidate(profile_did.to_string(), mediator_did.to_string())
+                        .await;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        security_alert = true,
+                        error = %e,
+                        "the ended session's profile names no mediator; its cached authorization \
+                         could not be invalidated"
+                    );
+                }
+            }
         }
+        ended
     }
 
     /// Create a placeholder bridge for test/CLI contexts that never send.
@@ -318,6 +385,7 @@ impl DIDCommBridge {
                     atm,
                     profile,
                     vta_did,
+                    end: None,
                 }))
                 .is_some()
         };
@@ -375,6 +443,21 @@ impl DIDCommBridge {
     /// combination that works.
     pub fn profile(&self) -> Option<Arc<ATMProfile>> {
         self.snapshot().map(|i| i.profile.clone())
+    }
+
+    /// The ATM, profile and end signal of **one** session, taken together —
+    /// what a [`TspTransport`](crate::messaging::tsp_transport::TspTransport)
+    /// is built from, so it is gated by its own session's signal.
+    #[cfg(feature = "tsp")]
+    pub(crate) fn tsp_wiring(
+        &self,
+    ) -> Option<(
+        ATM,
+        Arc<ATMProfile>,
+        Option<tokio_util::sync::CancellationToken>,
+    )> {
+        self.snapshot()
+            .map(|i| (i.atm.clone(), i.profile.clone(), i.end.clone()))
     }
 
     /// The ATM and its mediator-registered profile of **one** session, taken
@@ -651,18 +734,18 @@ mod tests {
     /// session begun last, once; with no session live — none begun, or the
     /// supervisor cleared it — there is nothing to end, and a cleared
     /// session's signal is never cancelled after the fact.
-    #[test]
-    fn ending_a_session_cancels_its_signal_once() {
+    #[tokio::test]
+    async fn ending_a_session_cancels_its_signal_once() {
         let bridge = DIDCommBridge::placeholder();
-        assert!(!bridge.end_session(), "no session begun");
+        assert!(!bridge.end_session().await, "no session begun");
         let first = bridge.begin_session();
-        assert!(bridge.end_session());
+        assert!(bridge.end_session().await);
         assert!(first.is_cancelled());
-        assert!(!bridge.end_session(), "ended once");
+        assert!(!bridge.end_session().await, "ended once");
         let second = bridge.begin_session();
         assert!(!second.is_cancelled(), "a new session's signal is its own");
         bridge.clear_messaging();
-        assert!(!bridge.end_session(), "cleared: nothing to end");
+        assert!(!bridge.end_session().await, "cleared: nothing to end");
         assert!(!second.is_cancelled());
     }
 

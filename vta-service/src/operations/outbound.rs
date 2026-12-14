@@ -1011,8 +1011,17 @@ impl Outbound<'_> {
     /// transport — see [`WiredSenders`]. Owned, because both are read off live
     /// wiring that a reconnect can replace.
     fn wired_senders(&self) -> (Option<String>, Option<String>) {
+        // A transport taken from a session since ended — a rotation of this
+        // VTA's own keys ended it, the key that authenticated it retired — is
+        // not wired: a seam built before the rotation reaches the peer over
+        // its next-preferred transport rather than send on that session
+        // (#3284 review, S1, S2; VTI-KEY-125).
         #[cfg(feature = "tsp")]
-        let tsp = self.tsp.as_ref().and_then(|t| t.transport.our_vid());
+        let tsp = self
+            .tsp
+            .as_ref()
+            .filter(|t| t.transport.is_live())
+            .and_then(|t| t.transport.our_vid());
         #[cfg(not(feature = "tsp"))]
         let tsp = None;
         #[cfg(feature = "didcomm")]
@@ -2261,5 +2270,35 @@ mod idle_reinvite_tests {
             reinvites.claim("did:example:hosting").is_some(),
             "the claim is released when the send finishes, whichever way"
         );
+    }
+
+    /// #3284 review, S1 / S2: a seam whose TSP sender was taken from a
+    /// session since ended (a rotation of this VTA's own keys ended it) does
+    /// not offer TSP, so the peer is reached over its next-preferred
+    /// transport — what lets the rotation's own publish go over HTTPS — rather
+    /// than on the session the retired key authenticated.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn an_ended_sessions_tsp_sender_is_not_initiable() {
+        use super::{Outbound, Protocol, TSP_REPLY_TIMEOUT_SECS, TspSender};
+        let (_router, ctx) = crate::test_support::build_test_app().await;
+        let state = &ctx.state;
+        let (transport, vta) = crate::messaging::tsp_transport::tests::offline_transport().await;
+        let end = tokio_util::sync::CancellationToken::new();
+        let sender = TspSender {
+            transport: transport.ending_with(Some(end.clone())),
+            replies: state.pending_replies.clone(),
+            recovery: state.tsp_recovery.clone(),
+            relationships: state.tsp_relationships.clone(),
+            idle_reinvites: state.tsp_idle_reinvites.clone(),
+            reply_timeout: std::time::Duration::from_secs(TSP_REPLY_TIMEOUT_SECS),
+        };
+        let resolver = state.did_resolver.clone().unwrap();
+        let out = Outbound::from_parts(&resolver, &state.didcomm_bridge, Some(sender));
+        assert!(out.initiable_protocols(Some(&vta)).contains(&Protocol::Tsp));
+        end.cancel();
+        let after = out.initiable_protocols(Some(&vta));
+        assert!(!after.contains(&Protocol::Tsp), "{after:?}");
+        assert!(after.contains(&Protocol::Rest), "{after:?}");
     }
 }

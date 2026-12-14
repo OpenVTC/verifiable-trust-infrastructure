@@ -1962,24 +1962,78 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   After a `did:webs` rotation, which loads no successor until the restart, an
   own key named is missing, and the connect refuses rather than
   authenticate with nothing or come up unable to decrypt. The supervisor
-  retries at the capped backoff until the restart, and frames for the new
-  key wait at the mediator. Its alert now says the session was ended.
+  retries at the capped backoff until the restart, with a `security_alert`
+  on every attempt (#3284 review, L5); frames for the new key wait at the
+  mediator, unless `drain_inbox_on_start` deletes them at that restart. Its
+  rotation alert says whether a session was ended: a rotation of the
+  attestation key alone ends none (N1).
+- **No copy of the ended session is used again** (#3284 review, S2). The
+  bridge is not the only holder: an in-flight request's TSP sender, up to 32
+  inbound handlers, and a push or a wake hold the session's transport, its
+  ATM or its service. Two chokepoints reach them all:
+  - the session's end signal travels with its wiring
+    (`DIDCommBridge::tsp_wiring`), so every `TspTransport` taken from it
+    refuses every send once it is cancelled (`a_transport_taken_before_its_session_ended_sends_nothing`),
+    an outbound seam drops it from selection
+    (`an_ended_sessions_tsp_sender_is_not_initiable`), and the inbound loop's
+    handlers check it before a DIDComm reply or a relationship accept;
+  - `end_session` invalidates the mediator access token the SDK cached for
+    the session's profile (`AuthenticationCache::invalidate`). Every send
+    through the session's ATM that is not a websocket frame — a TSP post
+    (`send_raw`), or a DIDComm send once the websocket is stopped, which falls
+    back to the mediator's REST API — carries that token, which a challenge
+    signed by the retired key obtained. Invalidated, any holder must
+    authenticate again with the keys held now. The SDK's send path never
+    re-opens a websocket (`send_message_inner` posts over REST when the
+    profile's socket channel is gone), so no late handler puts a second socket
+    beside the new session.
+- **The publish of the VTA's own rotated `did:webvh`** (#3284 review, S1).
+  The swap and the end run at the local commit, before the publish, and the
+  old key must not authenticate the transport afterwards. So the publish goes
+  over a path that needs no session: the request's seam was built before the
+  rotation, its TSP sender is now dead and dropped, DIDComm is unpublished,
+  and the host is reached over its Trust-Task HTTPS binding. A hosted own DID
+  whose host advertises no HTTPS endpoint is refused before anything is minted
+  (`Conflict`): its entry could never be published, and the mediator would
+  refuse the new keys for good. A publish that fails anyway is a
+  `security_alert` naming the recovery (`pnm --transport rest did-mgmt dids
+  edit --did <did> --ttl <seconds> --yes`, whose reconcile republishes the
+  head). Ordering the end after a confirmed publish was rejected: it would
+  have the retired key's session carry traffic after the swap. Building a TSP
+  sender from a reconnected session was rejected: no session can authenticate
+  with the new key until the entry is published.
+- **The reply of a rotation sent over DIDComm or TSP is lost** (#3284 review,
+  L1): it is answered on the session the rotation ends. Documented: send an
+  own-identity rotation over REST (`docs/02-vta/mediator-connection.md`).
 - **R1.1, R6.2.** Across the gap, a send fails fast ("not initialized"), and a
   guaranteed send stays in the outbox for the next session, as for any
   reconnect. The connection state reads from the transport, so it goes false
   with the socket. Nothing is latched.
 - **The cost.** The swap of the VTA's own `did:webvh` runs at the local
   commit, before the entry is published, so the mediator can refuse the new
-  key until the entry is published and it resolves the new document. The
-  reconnect backoff (cap `reconnect_backoff_cap_secs`, default never giving
-  up) covers that. It is availability given up in the key's favour, the same
-  trade-off the swap itself makes.
+  key until the entry is published and it resolves the new document — and,
+  past the publish, for as long as its DID-resolution cache holds the old
+  document (up to its TTL; #3284 review, N2). The reconnect backoff (cap
+  `reconnect_backoff_cap_secs`, default never giving up) covers that. It is
+  availability given up in the key's favour, the same trade-off the swap
+  itself makes.
+- **The holder trait** (#3284 review, L2, L3, N3). `end_sessions` is a
+  required method returning a future, with no default: a holder that forgot
+  it would silently keep a session a retired key authenticated (a breaking
+  change to the public `OwnSecretHolders`). The `Vec` of resolvers holds no
+  session and says so. `end_session` clears the wiring only for a session
+  begun, so a harness that publishes wiring without one (`vta-test-support`'s
+  `MockVta`) keeps it, its token invalidated all the same; `begin_session` is
+  `pub(crate)`.
 - **Not done.** The own-identity refusal of `keys/rotate`, `keys/retire`,
   `keys/revoke` and `dids/upgrade` stands: following new method ids needs
   `signing_vm_id` and the bridge's signer to change, which a restart does.
 - **Tests.**
   - `own_identity::tests::replacing_own_keys_ends_the_session_after_they_are_gone`:
-    under the lock, and after both passes.
+    under the lock — read from a task-local `replace_own_secrets` sets around
+    the call, exact where a `try_lock` on the process-wide lock was not (L6)
+    — and after both passes.
+  - `the_app_state_ends_the_bridges_session`: the production holder.
   - `a_session_is_not_built_without_an_own_key`.
   - `didcomm_bridge::tests::ending_a_session_cancels_its_signal_once`.
   - The two connect-race tests, which now also assert that the session is

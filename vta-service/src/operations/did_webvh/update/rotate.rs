@@ -141,6 +141,40 @@ pub async fn rotate_did_webvh_keys(
     )
     .await?;
 
+    // The VTA's own DID, hosted: the rotation ends the mediator session its
+    // replaced keys authenticated, at the commit (VTI-KEY-125), so the entry
+    // publishing the new keys has to reach the host on a path that needs no
+    // such session — the Trust-Task HTTPS binding. A host reachable only over
+    // TSP or DIDComm could never be sent the entry, and the mediator would
+    // refuse the new keys until it was: the VTA cut off with no way back.
+    // Refused here, before anything is minted (#3284 review, S1).
+    let own_identity = vta_did == Some(record.did.as_str());
+    if own_identity && record.server_id != "serverless" {
+        let server = webvh_store::get_server(deps.webvh_ks, &record.server_id)
+            .await
+            .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_server: {e}")))?
+            .ok_or_else(|| {
+                UpdateDidWebvhError::Publish(format!(
+                    "webvh server `{}` referenced by DID is missing",
+                    record.server_id
+                ))
+            })?;
+        let host = crate::operations::did_webvh::host::host_client(deps, &record.did, &server)
+            .await
+            .map_err(|e| UpdateDidWebvhError::publish_failed("resolve the hosting server", e))?;
+        if !host.reachable_over_https() {
+            return Err(UpdateDidWebvhError::Conflict(format!(
+                "{} is this VTA's own DID, hosted by {}, which advertises no HTTPS endpoint \
+                 (TrustTaskHTTPS, or WebVHHosting at an https:// origin). Rotating this VTA's own \
+                 keys ends its mediator session, which the replaced keys authenticated, so the \
+                 entry publishing the new keys could reach that host over neither TSP nor \
+                 DIDComm, and the mediator would refuse the new keys until it did. Add an HTTPS \
+                 endpoint to the host, or move the DID to a host that has one, then rotate",
+                record.did, server.did
+            )));
+        }
+    }
+
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("get_did_log: {e}")))?
@@ -290,7 +324,7 @@ pub async fn rotate_did_webvh_keys(
     //    sent to it after the rotation published, and swapping the shared
     //    resolver alone left the session on the retired keys until it
     //    reconnected (#3253 review).
-    let own_identity = if vta_did == Some(record.did.as_str()) {
+    let own_identity = if own_identity {
         match identity_secrets {
             Some(holders) => Some((
                 holders,
@@ -397,10 +431,29 @@ pub async fn rotate_did_webvh_keys(
             // case the staging records stay for the boot recovery to promote;
             // unstaging here would leave published keys nobody can re-derive.
             // The next update's reconcile republishes the head.
-            tracing::warn!(
-                did = %record.did, error = %e,
-                "rotation committed locally but a later step failed"
-            );
+            if vta_did == Some(record.did.as_str()) {
+                // This VTA's own: its mediator session was ended at the
+                // commit, and the mediator refuses the new keys until the
+                // entry is published, so the VTA stays off its mediator until
+                // then (#3284 review, S1). The publish needs no session: any
+                // update of the DID sent to this VTA over HTTPS republishes
+                // the unconfirmed head first (the reconcile) and then appends.
+                tracing::error!(
+                    security_alert = true,
+                    did = %record.did, error = %e,
+                    "a rotation of this VTA's own DID committed locally but did not finish: if \
+                     its entry was not published, the mediator refuses the new keys and this VTA \
+                     stays off its mediator until it is. Publish it over HTTPS with any update of \
+                     the DID, for example `pnm --transport rest did-mgmt dids edit --did {} --ttl \
+                     <seconds> --yes`",
+                    record.did
+                );
+            } else {
+                tracing::warn!(
+                    did = %record.did, error = %e,
+                    "rotation committed locally but a later step failed"
+                );
+            }
             return Err(e);
         }
     };
@@ -507,7 +560,9 @@ async fn install_own_identity(
     secrets: Vec<Secret>,
 ) {
     let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
-    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets).await;
+    // Every method's key is replaced, the messaging keys among them: the
+    // session they authenticated is ended.
+    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
     let installed: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
     for r in rotated {
         let id = &r.vm_id;

@@ -19,6 +19,20 @@ use affinidi_tdk::secrets_resolver::{SecretsResolver as _, ThreadedSecretsResolv
 /// authenticates, encrypts or signs with a retired key.
 pub static OWN_SECRETS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
+/// ended.
+pub type EndSessions<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Set while [`replace_own_secrets`] calls
+    /// [`OwnSecretHolders::end_sessions`], under [`OWN_SECRETS_LOCK`]: a
+    /// test's holder reads it to know the call came from there, exactly
+    /// (#3284 review, L6), where a `try_lock` on the process-wide lock could
+    /// be answered by another test holding it.
+    pub(crate) static ENDING_UNDER_THE_LOCK: ();
+}
+
 /// Where a running VTA holds its own identity's secrets.
 pub trait OwnSecretHolders: Send + Sync {
     /// Every resolver holding them now: the shared one (reply proofs, the
@@ -29,12 +43,16 @@ pub trait OwnSecretHolders: Send + Sync {
     fn holders(&self) -> Vec<ThreadedSecretsResolver>;
 
     /// End every live session authenticated with this VTA's own keys, so it
-    /// reconnects with the secrets held now (key-roles step 10d). Called by
-    /// [`replace_own_secrets`] under [`OWN_SECRETS_LOCK`], once the replaced
-    /// keys are gone from every holder. `true` when a session was ended.
-    fn end_sessions(&self) -> bool {
-        false
-    }
+    /// reconnects with the secrets held now (key-roles step 10d), and take
+    /// from every holder of such a session the authorization it was given
+    /// (`DIDCommBridge::end_session`). Called by [`replace_own_secrets`] under
+    /// [`OWN_SECRETS_LOCK`], once the replaced keys are gone from every
+    /// holder. `true` when a session was ended.
+    ///
+    /// Required, with no default (#3284 review, L2): a holder that forgot it
+    /// would keep, silently, a session a retired key authenticated. One that
+    /// holds no session says so by returning `false`.
+    fn end_sessions(&self) -> EndSessions<'_>;
 }
 
 impl OwnSecretHolders for crate::server::AppState {
@@ -50,17 +68,25 @@ impl OwnSecretHolders for crate::server::AppState {
         out
     }
 
-    fn end_sessions(&self) -> bool {
-        #[cfg(any(feature = "didcomm", feature = "tsp"))]
-        return self.didcomm_bridge.end_session();
-        #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
-        false
+    fn end_sessions(&self) -> EndSessions<'_> {
+        Box::pin(async move {
+            #[cfg(any(feature = "didcomm", feature = "tsp"))]
+            return self.didcomm_bridge.end_session().await;
+            #[cfg(not(any(feature = "didcomm", feature = "tsp")))]
+            false
+        })
     }
 }
 
+/// A list of resolvers: holders of secrets, never of a session.
 impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
     fn holders(&self) -> Vec<ThreadedSecretsResolver> {
         self.clone()
+    }
+
+    /// No session is held, so none is ended.
+    fn end_sessions(&self) -> EndSessions<'_> {
+        Box::pin(async { false })
     }
 }
 
@@ -85,11 +111,17 @@ impl OwnSecretHolders for Vec<ThreadedSecretsResolver> {
 /// second socket for the DID, and the new session copies the secrets held
 /// then, under this lock: the successors, or — where none was loaded — no
 /// key, in which case it does not connect until the restart loads one.
+///
+/// `end_session` is whether a replaced key is one a messaging session
+/// authenticates or decrypts with (the signing or key-agreement key); an
+/// attestation key's rotation ends no session (#3284 review, N1). `true`
+/// when a session was ended.
 pub async fn replace_own_secrets(
     holders: &dyn OwnSecretHolders,
     retired: &[String],
     installed: &[Secret],
-) {
+    end_session: bool,
+) -> bool {
     let _serialised = OWN_SECRETS_LOCK.lock().await;
     for _ in 0..2 {
         for resolver in holders.holders() {
@@ -101,7 +133,15 @@ pub async fn replace_own_secrets(
             }
         }
     }
-    if !retired.is_empty() && holders.end_sessions() {
+    let ending = end_session && !retired.is_empty();
+    #[cfg(test)]
+    let ended = ending
+        && ENDING_UNDER_THE_LOCK
+            .scope((), holders.end_sessions())
+            .await;
+    #[cfg(not(test))]
+    let ended = ending && holders.end_sessions().await;
+    if ended {
         tracing::warn!(
             security_alert = true,
             retired = ?retired,
@@ -109,6 +149,17 @@ pub async fn replace_own_secrets(
              key, was ended and reconnects with the keys held now"
         );
     }
+    ended
+}
+
+/// How [`session_secrets`]'s refusal begins, so the supervisor can tell it
+/// from a mediator outage ([`is_own_key_missing`]).
+const OWN_KEY_MISSING: &str = "this VTA's own key ";
+
+/// Whether a messaging connect's error is [`session_secrets`]'s refusal: an
+/// own key named but not loaded.
+pub fn is_own_key_missing(error: &str) -> bool {
+    error.starts_with(OWN_KEY_MISSING)
 }
 
 /// The secrets a new messaging session of this VTA copies from the shared
@@ -128,8 +179,10 @@ pub async fn session_secrets<R: affinidi_tdk::secrets_resolver::SecretsResolver 
             Some(s) => secrets.push(s),
             None => {
                 return Err(format!(
-                    "this VTA's own key {id} is not loaded: its own keys were rotated and the new \
-                     ones load at restart; not connecting to the mediator without it"
+                    "{OWN_KEY_MISSING}{id} is not loaded, so it does not connect to its \
+                     mediator: a rotation of its own keys that loads no successor (did:webs's) \
+                     takes effect at restart; otherwise the key failed to load at boot, which \
+                     the boot log names"
                 ));
             }
         }
@@ -176,11 +229,13 @@ mod tests {
             vec![self.resolver.clone()]
         }
 
-        fn end_sessions(&self) -> bool {
-            let locked = OWN_SECRETS_LOCK.try_lock().is_err();
-            *self.seen.lock().unwrap() = Some((self.reads.load(Ordering::SeqCst), locked));
-            self.ended.store(true, Ordering::SeqCst);
-            true
+        fn end_sessions(&self) -> EndSessions<'_> {
+            Box::pin(async move {
+                let locked = ENDING_UNDER_THE_LOCK.try_with(|_| ()).is_ok();
+                *self.seen.lock().unwrap() = Some((self.reads.load(Ordering::SeqCst), locked));
+                self.ended.store(true, Ordering::SeqCst);
+                true
+            })
         }
     }
 
@@ -198,6 +253,7 @@ mod tests {
             &rec,
             &["did:example:vta#key-0".to_string()],
             &[secret("did:example:vta#key-0", 2)],
+            true,
         )
         .await;
         assert!(rec.ended.load(Ordering::SeqCst), "the session is ended");
@@ -218,8 +274,33 @@ mod tests {
 
         // Nothing replaced: no session is ended.
         let rec2 = Recorder::new(rec.resolver.clone());
-        replace_own_secrets(&rec2, &[], &[]).await;
+        replace_own_secrets(&rec2, &[], &[], true).await;
         assert!(!rec2.ended.load(Ordering::SeqCst));
+    }
+
+    /// #3284 review, L6: the production holder, `AppState`, ends the
+    /// bridge's live session — its end signal cancelled — and says so once;
+    /// with no session begun it ends nothing. And a replacement of an
+    /// attestation key alone ends no session (N1).
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    #[tokio::test]
+    async fn the_app_state_ends_the_bridges_session() {
+        let (_router, ctx) = crate::test_support::build_test_app().await;
+        let state = &ctx.state;
+        assert!(!state.end_sessions().await, "no session begun");
+        let end = state.didcomm_bridge.begin_session();
+        assert!(!end.is_cancelled());
+        assert!(
+            !replace_own_secrets(state, &["did:example:vta#att".to_string()], &[], false).await,
+            "an attestation key's rotation ends no session"
+        );
+        assert!(!end.is_cancelled());
+        assert!(
+            replace_own_secrets(state, &["did:example:vta#key-0".to_string()], &[], true).await,
+            "ended"
+        );
+        assert!(end.is_cancelled(), "the supervisor's loop is signalled");
+        assert!(!state.end_sessions().await, "once");
     }
 
     /// Key-roles step 10d: a new session copies the own keys held now, and

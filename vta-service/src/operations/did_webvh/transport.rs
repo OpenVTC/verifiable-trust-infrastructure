@@ -91,6 +91,18 @@ pub(crate) fn resolve_host_reach<S: ServiceEntry>(services: &[S]) -> Option<Host
     (seam || https_base.is_some()).then_some(HostReach { https_base })
 }
 
+/// Whether the seam can reach this host over the Trust-Task HTTPS binding:
+/// it advertises `TrustTaskHTTPS`, or `WebVHHosting` at a secure origin from
+/// which the binding's base is derived. A path that needs no mediator session
+/// — what publishing the VTA's own rotated DID needs, since the rotation ends
+/// that session (#3284 review, S1).
+pub(crate) fn reachable_over_https<S: ServiceEntry>(services: &[S]) -> bool {
+    services
+        .iter()
+        .any(|s| s.types().iter().any(|t| t == SVC_TRUST_TASK_HTTPS))
+        || resolve_host_reach(services).is_some_and(|r| r.https_base.is_some())
+}
+
 /// `https://`, or `http://` to a loopback host.
 fn origin_is_secure(origin: &str) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
@@ -209,6 +221,24 @@ mod tests {
                 "{t}"
             );
         }
+    }
+
+    /// #3284 review, S1: a host is reachable without a mediator session when
+    /// it advertises `TrustTaskHTTPS`, or `WebVHHosting` at a secure origin —
+    /// never over TSP or DIDComm alone, nor `WebVHHosting` over plain HTTP to
+    /// a public host. What a rotation of this VTA's own hosted DID requires.
+    #[test]
+    fn https_reach_needs_the_binding_or_a_secure_hosting_origin() {
+        let only = |t: &str, uri: &str| reachable_over_https(&[TestService::new(&[t], Some(uri))]);
+        assert!(only(SVC_TRUST_TASK_HTTPS, "https://host.example/tt"));
+        assert!(only(SVC_WEBVH_HOSTING, "https://host.example"));
+        assert!(!only(SVC_WEBVH_HOSTING, "http://host.example"));
+        assert!(!only(SVC_TSP, "did:example:mediator"));
+        assert!(!only(SVC_DIDCOMM, "did:example:mediator"));
+        assert!(reachable_over_https(&[
+            TestService::new(&[SVC_DIDCOMM], Some("did:example:mediator")),
+            TestService::new(&[SVC_WEBVH_HOSTING], Some("https://host.example")),
+        ]));
     }
 
     /// The hosting service advertises TSP, DIDComm and `WebVHHosting`: the

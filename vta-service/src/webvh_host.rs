@@ -328,6 +328,9 @@ pub struct WebvhHostClient<'a> {
     /// The HTTPS base derived from the host's `WebVHHosting` service, for when
     /// it advertises no `TrustTaskHTTPS` endpoint of its own.
     https_base: Option<String>,
+    /// Whether the host can be reached over the Trust-Task HTTPS binding
+    /// ([`Self::reachable_over_https`]).
+    over_https: bool,
     #[cfg(feature = "tsp")]
     tsp: Option<crate::operations::outbound::TspSender>,
 }
@@ -369,15 +372,23 @@ impl<'a> WebvhHostClient<'a> {
                 transport::SUPPORTED_TYPES_HUMAN,
             ))
         })?;
+        let over_https = transport::reachable_over_https(&resolved.doc.service);
         Ok(Self {
             bridge,
             resolver,
             server_did: server_did.to_string(),
             issuer: issuer.to_string(),
             https_base: reach.https_base,
+            over_https,
             #[cfg(feature = "tsp")]
             tsp,
         })
+    }
+
+    /// Whether the host can be reached over the Trust-Task HTTPS binding, a
+    /// path that needs no mediator session of this VTA's.
+    pub(crate) fn reachable_over_https(&self) -> bool {
+        self.over_https
     }
 
     /// [`for_server`](Self::for_server) with no TSP sender: for setup, the

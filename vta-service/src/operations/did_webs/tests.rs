@@ -1891,8 +1891,8 @@ impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
         self.0.lock().unwrap().clone()
     }
 
-    fn end_sessions(&self) -> bool {
-        self.1.end_session()
+    fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+        Box::pin(self.1.end_session())
     }
 }
 

@@ -96,9 +96,29 @@ the keys held then: the successors for the legacy `webvh/dids/rotate-keys` of
 the VTA's own `did:webvh`, which installs them under the same ids. A `did:webs`
 rotation loads no successor until the restart, so the connect refuses to start
 without the key (`own_identity::session_secrets`) and keeps retrying at the
-capped backoff until the restart; frames for the new key wait at the mediator.
-A reconnect after a `did:webvh` rotation can be refused until the entry is
-published and the mediator resolves the new document; the backoff covers it.
+capped backoff until the restart, with a `security_alert` on every attempt.
+Frames sent to the new key meanwhile wait at the mediator — unless
+`drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
+that loads the key deletes them first.
+
+A reconnect after a `did:webvh` rotation is refused until the entry is
+published and the mediator resolves the new document — past its DID-resolution
+cache, which can hold the old document for up to its TTL; the backoff covers
+it. The publish itself needs no mediator session: the rotation's session is
+ended at the commit, and a session taken before it is never used again (every
+TSP send through it refuses, and its cached mediator authorization is
+invalidated), so the entry goes to the host over its Trust-Task HTTPS binding.
+A rotation of the VTA's own hosted DID is therefore refused, before anything
+is minted, when the host advertises no HTTPS endpoint (`TrustTaskHTTPS`, or
+`WebVHHosting` at an `https://` origin). If the publish fails anyway, a
+`security_alert` names the recovery: any update of the DID sent over HTTPS,
+which republishes the unconfirmed head first, for example `pnm --transport rest
+did-mgmt dids edit --did <did> --ttl <seconds> --yes`.
+
+Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
+sent over DIDComm or TSP is answered on the session the rotation ends, so its
+reply is lost and the caller sees a timeout although the rotation committed.
+Both tasks are keyed, so sending it again is safe.
 
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed

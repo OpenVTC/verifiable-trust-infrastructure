@@ -4153,6 +4153,14 @@ impl MessagingConnect {
                             window_started = tokio::time::Instant::now();
                         }
                     }
+                    // An own key not loaded is not a mediator outage: the VTA
+                    // stays off its mediator until a restart loads it, and
+                    // says so with every attempt (at the backoff cap, a
+                    // periodic alert), not once (#3284 review, L5).
+                    Err(e) if crate::operations::own_identity::is_own_key_missing(&e) => error!(
+                        security_alert = true,
+                        "not connecting to the mediator: {e}. Restart the VTA to load its own keys"
+                    ),
                     Err(e) => warn!("failed to start DIDComm messaging: {e}"),
                 }
             } else {

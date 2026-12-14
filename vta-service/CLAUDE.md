@@ -167,7 +167,12 @@ When adding a flow, add it here and a line to the root index.
   `DIDCommBridge::end_session`, under `OWN_SECRETS_LOCK`, key-roles step 10d),
   and a connect never starts with an own key missing
   (`own_identity::session_secrets`) — never re-open a socket beside the old
-  one, never keep a session a retired key authenticated.
+  one, never keep a session a retired key authenticated. An ended session's
+  copies stay dead too: every `TspTransport` taken from it refuses to send,
+  the inbound handlers check its end signal before replying, and its cached
+  mediator token is invalidated, so nothing sends on the retired key's
+  authorization (#3284 review). A rotation of the VTA's own hosted `did:webvh`
+  publishes over HTTPS and is refused when the host has no HTTPS endpoint.
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,

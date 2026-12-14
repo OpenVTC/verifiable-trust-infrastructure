@@ -977,23 +977,56 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         })
         .collect();
     if own_identity && !out_of_use.is_empty() {
-        if let Some(holders) = deps.identity_secrets {
+        // A messaging session authenticates and decrypts with the operational
+        // and key-agreement keys; an attestation key's rotation alone ends
+        // none (#3284 review, N1).
+        let session_keys = minted
+            .iter()
+            .any(|(role, ..)| !matches!(role, KeyRole::Attestation));
+        let swapped = match deps.identity_secrets {
             // Under the lock a connect holds from its copy of the secrets to
             // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect in
             // progress is waited for, and its session is then among the
             // holders. Read twice regardless, and `connect_once` drops after
             // installing any key the shared resolver lost: belts.
-            crate::operations::own_identity::replace_own_secrets(holders, &out_of_use, &[]).await;
+            Some(holders) => Some(
+                crate::operations::own_identity::replace_own_secrets(
+                    holders,
+                    &out_of_use,
+                    &[],
+                    session_keys,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        match swapped {
+            Some(true) => tracing::error!(
+                security_alert = true,
+                did = %record.did,
+                retired = ?out_of_use,
+                "restart required: this VTA's own role keys were rotated; the replaced keys were \
+                 taken out of its live secrets, and its messaging session, which a replaced key \
+                 authenticated, was ended: it signs, encrypts and connects as itself with nothing \
+                 until the restart loads the new keys"
+            ),
+            Some(false) => tracing::error!(
+                security_alert = true,
+                did = %record.did,
+                retired = ?out_of_use,
+                "restart required: this VTA's own role keys were rotated; the replaced keys were \
+                 taken out of its live secrets, and it signs as itself with nothing in their \
+                 roles until the restart loads the new keys"
+            ),
+            None => tracing::error!(
+                security_alert = true,
+                did = %record.did,
+                retired = ?out_of_use,
+                "restart required: this VTA's own role keys were rotated on a path that holds no \
+                 live secrets; restart the VTA now, so the replaced keys leave its live secrets \
+                 and its messaging session"
+            ),
         }
-        tracing::error!(
-            security_alert = true,
-            did = %record.did,
-            retired = ?out_of_use,
-            "restart required: this VTA's own role keys were rotated; the replaced keys were \
-             taken out of its live secrets and its messaging session, which was ended because a \
-             replaced key authenticated it, so it signs, encrypts and connects as itself with \
-             nothing until the restart loads the new keys"
-        );
     }
     let mut rotated = Vec::new();
     for (role, id, path, key_type, public, key_label, seed_id) in minted {

@@ -3093,6 +3093,85 @@ mod pre_rotation_e2e_tests {
         }
     }
 
+    /// #3284 review, S1: a rotation of this VTA's own DID hosted by a server
+    /// reachable only over DIDComm (or TSP) is refused before anything is
+    /// minted: the rotation ends the mediator session its replaced keys
+    /// authenticated, so its entry could never reach that host, and the
+    /// mediator would refuse the new keys for good. Nothing is staged or
+    /// written; the DID's head is unchanged.
+    #[tokio::test]
+    async fn an_own_did_whose_host_has_no_https_path_is_not_rotated() {
+        let ctx_id = "ctx-rotate-self-messaging-only-host";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let mut resolver = build_resolver().await;
+        // A host whose document offers DIDComm only.
+        let (host, _) = crate::test_support::did_for_seed(77);
+        let mut doc = resolver.resolve(&host).await.unwrap().doc;
+        doc.service = vec![
+            serde_json::from_value(json!({
+                "id": format!("{host}#didcomm"),
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": "did:example:mediator",
+            }))
+            .unwrap(),
+        ];
+        resolver.add_did_document(&host, doc).await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let now = chrono::Utc::now();
+        crate::webvh_store::store_server(
+            &ts.webvh_ks,
+            &vta_sdk::webvh::WebvhServerRecord {
+                id: "messaging-only".into(),
+                did: host.clone(),
+                label: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        let mut record = crate::webvh_store::get_did(&ts.webvh_ks, &did)
+            .await
+            .unwrap()
+            .unwrap();
+        record.server_id = "messaging-only".into();
+        crate::webvh_store::store_did(&ts.webvh_ks, &record)
+            .await
+            .unwrap();
+        let before = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
+            .await
+            .unwrap();
+
+        let refused = rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            Some(&did),
+            None,
+            "test",
+        )
+        .await;
+        match refused {
+            Err(UpdateDidWebvhError::Conflict(m)) => {
+                assert!(m.contains("HTTPS"), "{m}");
+                assert!(m.contains(&host), "{m}");
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+        assert_eq!(
+            crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
+                .await
+                .unwrap(),
+            before,
+            "nothing written"
+        );
+    }
+
     /// #3268 review, S2 (VTI-KEY-122, VTI-KEY-125): when the promotion after
     /// an own-DID rotation's commit fails, the replaced keys still leave every
     /// holder and the successors are installed — the entry publishing them is
@@ -3159,8 +3238,8 @@ mod pre_rotation_e2e_tests {
             self.0.lock().unwrap().clone()
         }
 
-        fn end_sessions(&self) -> bool {
-            self.1.end_session()
+        fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+            Box::pin(self.1.end_session())
         }
     }
 

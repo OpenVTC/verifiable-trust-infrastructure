@@ -497,6 +497,7 @@ pub async fn run_inbound_loop_until(
                 #[cfg(feature = "didcomm")]
                 let vta_state = Arc::clone(&vta_state);
                 let vta_did = vta_did.clone();
+                let end = end.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     // Held to the end of the handler: dropping a barrier's
@@ -508,9 +509,10 @@ pub async fn run_inbound_loop_until(
                     // attributes on the parameter (below) and on a statement
                     // are.
                     #[cfg(feature = "didcomm")]
-                    handle_inbound(inbound, &messaging, &app_state, &vta_state, &vta_did).await;
+                    handle_inbound(inbound, &messaging, &app_state, &vta_state, &vta_did, &end)
+                        .await;
                     #[cfg(not(feature = "didcomm"))]
-                    handle_inbound(inbound, &messaging, &app_state, &vta_did).await;
+                    handle_inbound(inbound, &messaging, &app_state, &vta_did, &end).await;
                 });
             }
             _ = shutdown.cancelled() => {
@@ -546,31 +548,38 @@ fn frame_order(inbound: &Inbound) -> FrameOrder {
 }
 
 /// Route one inbound frame by protocol.
+///
+/// `end` is the session's end signal: a handler still running when a rotation
+/// of this VTA's own keys ends the session sends nothing on it — not its
+/// reply, not a relationship accept (#3284 review, S2; VTI-KEY-125). The
+/// frame's sender re-sends to the new session, which the retired key never
+/// authenticated.
 async fn handle_inbound(
     inbound: Inbound,
     messaging: &Arc<VtaMessaging>,
     app_state: &AppState,
     #[cfg(feature = "didcomm")] vta_state: &Arc<VtaState>,
     vta_did: &str,
+    end: &CancellationToken,
 ) {
     match inbound.message.protocol {
         #[cfg(feature = "didcomm")]
         Protocol::DIDComm => {
-            handle_didcomm(inbound, messaging, app_state, vta_state, vta_did).await;
+            handle_didcomm(inbound, messaging, app_state, vta_state, vta_did, end).await;
         }
         // Mirror of the TSP arm below: a mediator that routes both protocols
         // can hand a TSP-only VTA a DIDComm frame, and dropping it with a
         // named reason beats a panic or a silent discard.
         #[cfg(not(feature = "didcomm"))]
         Protocol::DIDComm => {
-            let _ = (messaging, app_state, vta_did);
+            let _ = (messaging, app_state, vta_did, end);
             warn!(
                 "received an inbound DIDComm frame but the `didcomm` feature is disabled — dropping"
             );
         }
         #[cfg(feature = "tsp")]
         Protocol::TSP => {
-            handle_tsp(inbound, messaging, app_state).await;
+            handle_tsp(inbound, messaging, app_state, end).await;
         }
         #[cfg(not(feature = "tsp"))]
         Protocol::TSP => {
@@ -743,6 +752,7 @@ async fn handle_didcomm(
     app_state: &AppState,
     vta_state: &Arc<VtaState>,
     vta_did: &str,
+    end: &CancellationToken,
 ) {
     let mut msg: Message = match serde_json::from_slice(&inbound.message.payload) {
         Ok(m) => m,
@@ -833,6 +843,14 @@ async fn handle_didcomm(
         .pack_encrypted(&reply_msg, &to, Some(vta_did), Some(vta_did))
         .await
     {
+        Ok((packed, _)) if end.is_cancelled() => {
+            let _ = packed;
+            warn!(
+                recipient = %to,
+                "not replying on an ended mediator session: the key that authenticated it was \
+                 retired (VTI-KEY-125)"
+            );
+        }
         Ok((packed, _)) => {
             match messaging
                 .service
@@ -866,7 +884,12 @@ async fn handle_didcomm(
 /// down through `run_inbound_loop` and `handle_inbound`, past a DIDComm arm that
 /// discards it.
 #[cfg(feature = "tsp")]
-async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: &AppState) {
+async fn handle_tsp(
+    inbound: Inbound,
+    messaging: &Arc<VtaMessaging>,
+    app_state: &AppState,
+    end: &CancellationToken,
+) {
     let Some(sender_vid) = inbound.message.sender.clone() else {
         warn!("inbound TSP frame has no authenticated sender VID — dropping");
         return;
@@ -893,6 +916,7 @@ async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: 
             *reply_expected,
             introduces.as_deref(),
             messaging,
+            end,
         )
         .await;
         return;
@@ -913,7 +937,9 @@ async fn handle_tsp(inbound: Inbound, messaging: &Arc<VtaMessaging>, app_state: 
     // Routed through the sender's mediator when it is not ours — see
     // `vti_common::tsp_route::send_reply`. `send_to` routes `[ours, sender]`,
     // which a sender on another mediator never receives.
-    match messaging.tsp.send_reply(&sender_vid, &reply.body).await {
+    // Gated by the session's end signal: refused once it is ended.
+    let tsp = messaging.tsp.clone().ending_with(Some(end.clone()));
+    match tsp.send_reply(&sender_vid, &reply.body).await {
         Ok(()) => messaging.uncollected.observe_delivered(&sender_vid),
         Err(e) => {
             // A per-peer refusal is the client not collecting its own inbox —
@@ -951,8 +977,18 @@ async fn handle_tsp_control(
     reply_expected: bool,
     introduces: Option<&str>,
     messaging: &Arc<VtaMessaging>,
+    end: &CancellationToken,
 ) {
     use crate::messaging::tsp_inbound::{ControlDecision, decide_control};
+
+    if end.is_cancelled() {
+        warn!(
+            sender = %sender_vid,
+            "not answering a TSP relationship request on an ended mediator session: the key that \
+             authenticated it was retired (VTI-KEY-125)"
+        );
+        return;
+    }
 
     let atm = messaging.atm.clone();
     let profile = messaging.profile.clone();
