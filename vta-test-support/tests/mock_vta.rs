@@ -1799,18 +1799,17 @@ async fn a_context_delete_is_refused_when_an_outside_context_acts_as_one_of_its_
         })
         .await
         .expect("create a sibling context");
-    // Through `contexts/update`, the super-admin's unchecked write:
-    // `update-did/1.2` refuses a DID the context does not hold, but a record
-    // written before it, or by that path, can still point here — and that is
-    // the state this blocker exists for.
-    client
-        .update_context(
-            "other",
-            vta_sdk::client::UpdateContextRequest {
-                did: Some(did.clone()),
-                ..Default::default()
-            },
-        )
+    // Written straight to the store: `contexts/update` and `update-did/1.2`
+    // both refuse a DID the context does not hold, but a record written
+    // before those checks (or by the offline `vta contexts update --did`) can
+    // still point here — and that is the state this blocker exists for.
+    let ks = &mock.ctx.contexts_ks;
+    let mut other = vta_service::contexts::get_context(ks, "other")
+        .await
+        .expect("read the sibling context")
+        .expect("the sibling context exists");
+    other.did = Some(did.clone());
+    vta_service::contexts::store_context(ks, &other)
         .await
         .expect("point it at ctx1's DID");
 

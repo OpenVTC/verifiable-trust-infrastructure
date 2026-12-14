@@ -285,6 +285,7 @@ pub struct VtaClient {
     pub(super) receive_leg: std::sync::Arc<ReceiveLeg>,
     /// The room profiles' `recordMembers` this client resolved, per room epoch — see
     /// [`VtaClient::room_record_members`]. Shared by clones.
+    #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
     pub(super) record_members: std::sync::Arc<rooms_records::RecordMembersCache>,
 }
 
@@ -445,8 +446,11 @@ pub use external::{
 mod calendar;
 mod collection;
 mod findtime;
+#[cfg(feature = "specs-hcp")]
 mod hcp;
+#[cfg(feature = "specs-hcp")]
 pub use hcp::HoldPolicy;
+#[cfg(feature = "specs-hcp")]
 mod hcp_transfer;
 #[cfg(feature = "test-loopback")]
 pub mod loopback;
@@ -455,21 +459,27 @@ mod notifications;
 mod pcs;
 mod persona;
 mod policy;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms_records;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 mod rooms_watch;
 mod webs;
 mod witness;
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms::{
     RoomAction, RoomLabelEdit, RoomRecordRetention, RoomRegistration, RoomRetentionPolicy,
     RoomSignalDelay, RoomVisibility, is_community_type, is_offer_type, room_label_payload,
     room_read_marker_payload, unsigned_community_request, unsigned_room_request,
 };
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms_records::{
     MEMBER_PROFILE_KIND, RECORD_BODY_MEMBERS, RECORD_FILE_MEMBERS, RECORD_KIND_VALUES,
     ROOM_READ_MAX_KEYS, RoomBrowse, RoomListOrder, check_record_members, record_members_permitted,
     record_members_used, unsigned_room_request_v0_11,
 };
+#[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
 pub use rooms_watch::{
     LIVE_NOT_PERMITTED, LIVE_RENEW_EVERY, ROOM_WATCH_MAX_ROOMS, RoomWatch, room_changed_signal,
     room_read_marker_moved, unsigned_room_request_v0_12,
@@ -568,6 +578,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: None,
             transport: Transport::Rest {
@@ -620,6 +631,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: Some(std::sync::Arc::new(identity)),
             transport: Transport::Rest {
@@ -757,6 +769,7 @@ impl VtaClient {
             // session) and a TSP leg attached later (counted here) feed one
             // count — the receive leg is the session's inbox either way.
             receive_leg: session.receive_leg.clone(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
             transport: Transport::DIDComm {
@@ -1134,6 +1147,7 @@ impl VtaClient {
             // attests to nothing is what this exists to stop being acceptable.
             require_signed_replies: true,
             receive_leg: Default::default(),
+            #[cfg(all(feature = "specs-rooms", feature = "specs-vtc"))]
             record_members: Default::default(),
             identity: identity.map(std::sync::Arc::new),
             transport: Transport::Tsp {

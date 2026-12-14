@@ -20,6 +20,18 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+// A V1 bundle's two slots: `did_templates::SLOT_SIGNING` and
+// `did_templates::SLOT_KA`. Spelled here because `did_templates` needs the
+// `vta` spec family (`specs-vta`) and a sealed bundle does not; with the family
+// on, the assertions hold the two spellings together.
+const V1_SLOT_SIGNING: &str = "signing";
+const V1_SLOT_KA: &str = "ka";
+#[cfg(feature = "specs-vta")]
+const _: () = assert!(
+    crate::trust_tasks::same_str(V1_SLOT_SIGNING, crate::did_templates::SLOT_SIGNING)
+        && crate::trust_tasks::same_str(V1_SLOT_KA, crate::did_templates::SLOT_KA)
+);
+
 /// Top-level payload for `SealedPayloadV1::AdminRotation`.
 ///
 /// Carries everything an integration needs to switch its long-term
@@ -275,8 +287,8 @@ impl DidKeyMaterialV2 {
     /// Read a V1 [`DidKeyMaterial`] as the V2 shape.
     ///
     /// Total, and not a guess. V1 has exactly two slots, which are
-    /// [`SLOT_SIGNING`](crate::did_templates::SLOT_SIGNING) and
-    /// [`SLOT_KA`](crate::did_templates::SLOT_KA) by the format's definition,
+    /// `signing` and `ka` (`did_templates::SLOT_SIGNING` and
+    /// `did_templates::SLOT_KA`) by the format's definition,
     /// and no additional keys — that is what "V1" *means*. Its two algorithms
     /// are equally definitional: [`DidKeyMaterial`] documents them as an Ed25519
     /// signing keypair and an X25519 key-agreement keypair, and the format
@@ -304,12 +316,15 @@ impl DidKeyMaterialV2 {
     /// bundle, where the producer stated its algorithm outright, and there
     /// `key_type` *is* load-bearing because it selects the cryptosuite.
     pub fn from_v1(v1: &DidKeyMaterial) -> Self {
-        use crate::did_templates::{SLOT_KA, SLOT_SIGNING};
         use crate::keys::KeyType;
         Self {
             did: v1.did.clone(),
-            signing_key: SlotKeyPair::from_v1_pair(SLOT_SIGNING, &v1.signing_key, KeyType::Ed25519),
-            ka_key: SlotKeyPair::from_v1_pair(SLOT_KA, &v1.ka_key, KeyType::X25519),
+            signing_key: SlotKeyPair::from_v1_pair(
+                V1_SLOT_SIGNING,
+                &v1.signing_key,
+                KeyType::Ed25519,
+            ),
+            ka_key: SlotKeyPair::from_v1_pair(V1_SLOT_KA, &v1.ka_key, KeyType::X25519),
             additional_signing_keys: Vec::new(),
         }
     }

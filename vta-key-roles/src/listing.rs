@@ -32,6 +32,7 @@ use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 use crate::identity::{KeyRoleIdentity, NotKeyRoleIdentity, check_key_role_identity};
 use crate::registry::registration;
 use crate::render::key_type_of_multikey;
+use crate::rotate::{KeySchedule, ScheduleSide};
 
 /// One update key a version names, as its method reveals it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +151,17 @@ pub enum ListingError {
     /// check let through, with a key this build cannot name.
     #[error("the key `{0}` is not a Multikey of a registered algorithm")]
     UnreadableKey(String),
+    /// A time (Unix seconds) no date can state.
+    #[error("the time {0} is out of range")]
+    TimeOutOfRange(i64),
+    /// Not one `versionTime` per version.
+    #[error("{times} version times for {versions} versions")]
+    VersionTimesMisaligned {
+        /// Versions in the history.
+        versions: usize,
+        /// Times given.
+        times: usize,
+    },
 }
 
 impl From<NotKeyRoleIdentity> for ListingError {
@@ -494,15 +506,27 @@ pub enum ChangeKind {
     Recovery,
 }
 
-/// Where a [`RotationRecord`] is (`KeyChangeState`). A change read from the
-/// history is published, so it is `completed`; the custody projection adds
-/// the plans still awaiting their approval.
+/// Where a change is (`KeyChangeState`). A change read from the history alone
+/// is published, so it is `completed`; a planned rotation read from the
+/// VTA's schedules ([`planned_rotations`], custody projection only) is
+/// `staged`, `overlapping`, `completed` or `aborted`; the custody projection
+/// adds the plans still awaiting their approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum ChangeState {
-    /// Published.
+    /// Published, and every predecessor retired or any overlap it began
+    /// ended.
     Completed,
+    /// A planned rotation's successor is published and not yet used.
+    Staged,
+    /// A planned rotation's successor is the key in use; its predecessor is
+    /// `retiring`, still published.
+    Overlapping,
+    /// A planned rotation's successor left the role instead of its
+    /// predecessor before the overlap ended, or a revocation superseded the
+    /// rotation.
+    Aborted,
 }
 
 /// One change to a role's key set as the history shows it
@@ -616,6 +640,307 @@ pub fn rotations(history: &[Version<'_>], roles: &[IdentityKeyRole]) -> Vec<Rota
     }
     out.reverse();
     out
+}
+
+/// One planned rotation (`keys/rotate`) as the VTA's schedules record it
+/// (`KeyChangeRecord`, **custody projection only**: CONVENTIONS §11 keeps
+/// deadlines and the `staged` / `retiring` distinction out of the public
+/// projection, and `staged` / `overlapping` would state it).
+///
+/// Read from the `role_schedule:` rows the activation of the phase-1 entry
+/// wrote ([`KeySchedule`], one per key on either side) and from the verified
+/// history: the rows give the rotation's identity, its keys, its times and
+/// its initiator; the history (with each version's `versionTime`) and the
+/// clock give where and when it ended, if it has. Nothing is stated that
+/// neither records: no `startedAt` (the rows keep no publication time), no
+/// `reason` (never stored), no `approvals` (the plan that held them is gone
+/// once applied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct PlannedRotation {
+    /// The rotation's plan, as `keys/rotate` answered it.
+    pub rotation_id: String,
+    /// The role.
+    pub role: IdentityKeyRole,
+    /// Always [`ChangeKind::Planned`].
+    pub kind: ChangeKind,
+    /// Its state when it was read.
+    pub state: ChangeState,
+    /// The version that published the successors.
+    pub started_in_version_id: String,
+    /// The version that ended it (`completed` or `aborted`), where the history
+    /// shows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_in_version_id: Option<String>,
+    /// When it ended, RFC 3339: the ending version's `versionTime`, or
+    /// `overlapUntil` for a rotation completed by its overlap ending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// The phase-1 entry's cache horizon (CONVENTIONS §10.1), RFC 3339.
+    pub cache_horizon_at: String,
+    /// The switch, RFC 3339.
+    pub activates_at: String,
+    /// The end of the overlap, RFC 3339.
+    pub overlap_until: String,
+    /// Whether the VTA retires the predecessors itself at `overlapUntil`.
+    pub auto_retire: bool,
+    /// The administrator whose request started it; absent on rows an
+    /// earlier build wrote, which recorded none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initiated_by: Option<String>,
+    /// The verification methods leaving the role.
+    pub predecessors: Vec<String>,
+    /// The verification methods entering it.
+    pub successors: Vec<String>,
+}
+
+impl PlannedRotation {
+    /// Whether `record` — a change [`rotations`] read from the history — is
+    /// this rotation's phase-1 entry for its role: the addition, at the
+    /// version the rotation started in, of keys that are all its successors.
+    /// The custody projection states the rotation in its place.
+    pub fn supersedes(&self, record: &RotationRecord) -> bool {
+        record.role == self.role
+            && record.started_in_version_id == self.started_in_version_id
+            && record.kind == ChangeKind::Addition
+            && !record.successors.is_empty()
+            && record
+                .successors
+                .iter()
+                .all(|s| self.successors.contains(s))
+    }
+}
+
+fn rfc3339(secs: i64) -> Result<String, ListingError> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .ok_or(ListingError::TimeOutOfRange(secs))
+}
+
+/// What one version shows of a planned rotation's keys: its successors all
+/// still in the role, a predecessor revoked, every predecessor out of it.
+struct Sides {
+    successor_left: bool,
+    predecessor_revoked: bool,
+    predecessors_left: bool,
+}
+
+fn sides(
+    identity: &KeyRoleIdentity,
+    document: &Value,
+    role: &str,
+    predecessors: &[String],
+    successors: &[String],
+) -> Sides {
+    let in_role = |id: &String| identity.methods(role).contains(id);
+    Sides {
+        successor_left: !successors.iter().all(in_role),
+        predecessor_revoked: predecessors
+            .iter()
+            .any(|id| method(document, id).is_some_and(|m| m.contains_key("revoked"))),
+        predecessors_left: !predecessors.iter().any(in_role),
+    }
+}
+
+/// How a planned rotation ended: its state, the version that ended it where
+/// one did, and when.
+struct Ending {
+    state: ChangeState,
+    version: Option<usize>,
+    at: i64,
+}
+
+/// Where the history (oldest first, each version at its `versionTime`) shows
+/// the rotation ended, reading only `candidates` — the versions after its
+/// start — and skipping any that is not a key-role identity, which shows no
+/// key in any role and so nothing about this rotation (CONVENTIONS §3.1).
+///
+/// `KeyChangeState` decides it:
+/// - **`aborted`** — "the successor was retired instead of the predecessor,
+///   or a revocation superseded the change": a successor leaving the role,
+///   or a predecessor revoked, in a version before `overlapUntil`. A
+///   successor that leaves at or after `overlapUntil` was the key in use
+///   for the whole overlap and was replaced later (a second rotation of the
+///   role, which `rotationInProgress` admits only after `overlapUntil`); it
+///   ends nothing of this rotation.
+/// - **`completed`** — "every predecessor retired, or the change is
+///   published and any overlap it began has ended": every predecessor out of
+///   the role in a version before `overlapUntil` (ended there and then), or
+///   `overlapUntil` reached (ended then; the version that removed the
+///   predecessors, if one has, is named).
+#[allow(clippy::too_many_arguments)]
+fn ending(
+    history: &[Version<'_>],
+    identities: &[Option<KeyRoleIdentity>],
+    times: &[i64],
+    candidates: std::ops::Range<usize>,
+    row: &KeySchedule,
+    predecessors: &[String],
+    successors: &[String],
+    now: i64,
+) -> Option<Ending> {
+    let mut overlap_ended = false;
+    for i in candidates {
+        let Some(identity) = identities[i].as_ref() else {
+            continue;
+        };
+        let s = sides(
+            identity,
+            history[i].document,
+            &row.role,
+            predecessors,
+            successors,
+        );
+        if times[i] < row.overlap_until {
+            if s.successor_left || s.predecessor_revoked {
+                return Some(Ending {
+                    state: ChangeState::Aborted,
+                    version: Some(i),
+                    at: times[i],
+                });
+            }
+            if s.predecessors_left {
+                return Some(Ending {
+                    state: ChangeState::Completed,
+                    version: Some(i),
+                    at: times[i],
+                });
+            }
+            continue;
+        }
+        overlap_ended = true;
+        if s.predecessors_left {
+            return Some(Ending {
+                state: ChangeState::Completed,
+                version: Some(i),
+                at: row.overlap_until,
+            });
+        }
+    }
+    (overlap_ended || now >= row.overlap_until).then_some(Ending {
+        state: ChangeState::Completed,
+        version: None,
+        at: row.overlap_until,
+    })
+}
+
+/// The planned rotations of `roles` that `schedules` — the `role_schedule:`
+/// rows of the identity's own keys — record, newest first, each read
+/// against `history` (oldest first; `version_times[i]` is `history[i]`'s
+/// `versionTime`, Unix seconds) at `now`.
+///
+/// A rotation's rows are written by one activation from one request, so they
+/// carry the same version and times; the row of the lowest key id is read.
+/// The rows of a rotation do not all go when it ends (`end_schedules` keeps a
+/// predecessor's row past an abort after the switch, and any row whose key
+/// stays active), so the state is read from the history and the clock, as
+/// [`ending`] says; while it has not ended, `staged` before the switch and
+/// `overlapping` from it.
+///
+/// Refused: `version_times` not one per version, or a time no date can
+/// state — never stated as some other date.
+pub fn planned_rotations(
+    history: &[Version<'_>],
+    version_times: &[i64],
+    roles: &[IdentityKeyRole],
+    schedules: &[KeySchedule],
+    now: i64,
+) -> Result<Vec<PlannedRotation>, ListingError> {
+    if version_times.len() != history.len() {
+        return Err(ListingError::VersionTimesMisaligned {
+            versions: history.len(),
+            times: version_times.len(),
+        });
+    }
+    let identities: Vec<Option<KeyRoleIdentity>> = history
+        .iter()
+        .map(|v| check_key_role_identity(v.document).ok())
+        .collect();
+    let mut rows: Vec<&KeySchedule> = schedules.iter().collect();
+    rows.sort_by(|a, b| a.key_id.cmp(&b.key_id));
+    let mut by_rotation: BTreeMap<&str, Vec<&KeySchedule>> = BTreeMap::new();
+    for row in rows {
+        by_rotation.entry(&row.rotation_id).or_default().push(row);
+    }
+    let mut out: Vec<(Option<usize>, PlannedRotation)> = Vec::new();
+    for (rotation_id, rows) in by_rotation {
+        let first = rows[0];
+        let Some(role) = roles.iter().find(|r| r.to_string() == first.role) else {
+            continue;
+        };
+        let (mut predecessors, mut successors) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let (p, s) = match row.side {
+                ScheduleSide::Predecessor => (&row.key_id, &row.counterpart),
+                ScheduleSide::Successor => (&row.counterpart, &row.key_id),
+            };
+            if !predecessors.contains(p) {
+                predecessors.push(p.clone());
+            }
+            if !successors.contains(s) {
+                successors.push(s.clone());
+            }
+        }
+        let start = history
+            .iter()
+            .position(|v| v.version_id == first.started_in_version_id);
+        // The versions after the start; with no start in the history, the
+        // latest alone, and no version named for an end read from it (it may
+        // not be the first to show it).
+        let candidates = match start {
+            Some(start) => start + 1..history.len(),
+            None => history.len().saturating_sub(1)..history.len(),
+        };
+        let ended = ending(
+            history,
+            &identities,
+            version_times,
+            candidates,
+            first,
+            &predecessors,
+            &successors,
+            now,
+        );
+        let (state, ended_in_version_id, ended_at) = match ended {
+            Some(e) => (
+                e.state,
+                e.version
+                    .filter(|_| start.is_some())
+                    .map(|i| history[i].version_id.to_string()),
+                Some(rfc3339(e.at)?),
+            ),
+            None if now < first.switch_at => (ChangeState::Staged, None, None),
+            None => (ChangeState::Overlapping, None, None),
+        };
+        out.push((
+            start,
+            PlannedRotation {
+                rotation_id: rotation_id.to_string(),
+                role: *role,
+                kind: ChangeKind::Planned,
+                state,
+                started_in_version_id: first.started_in_version_id.clone(),
+                ended_in_version_id,
+                ended_at,
+                cache_horizon_at: rfc3339(first.cache_horizon_at)?,
+                activates_at: rfc3339(first.switch_at)?,
+                overlap_until: rfc3339(first.overlap_until)?,
+                auto_retire: first.auto_retire,
+                initiated_by: first.initiated_by.clone(),
+                predecessors,
+                successors,
+            },
+        ));
+    }
+    // Newest first, by the version that started each; one whose start the
+    // history does not hold first of all.
+    out.sort_by(|(a, x), (b, y)| {
+        b.unwrap_or(usize::MAX)
+            .cmp(&a.unwrap_or(usize::MAX))
+            .then_with(|| x.rotation_id.cmp(&y.rotation_id))
+    });
+    Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
 #[cfg(test)]

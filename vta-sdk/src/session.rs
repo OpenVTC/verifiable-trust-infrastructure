@@ -3977,6 +3977,7 @@ pub const STRANDED_REPLY_GRACE: std::time::Duration = std::time::Duration::from_
 /// closed before its reply came. More than one, because a reopened socket can
 /// itself outlive its token while the request waits; few, because each reopen
 /// is a fresh authentication and connect.
+#[cfg(feature = "tsp")]
 const MAX_SOCKET_REOPENS_PER_REQUEST: u32 = 3;
 
 /// How long one turn at the socket lasts before the holder must release it.

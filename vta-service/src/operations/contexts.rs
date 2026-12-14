@@ -421,30 +421,7 @@ pub async fn update_context_did_held(
     if let Some(candidate) = did.as_deref()
         && auth.require_admin().is_ok()
     {
-        let record = reach_context(stores.contexts_ks, auth, id).await?;
-        let held = crate::operations::dids::get(stores, auth, candidate)
-            .await?
-            .filter(|s| s.context_id.as_deref() == Some(id));
-        let Some(summary) = held else {
-            return Err(ContextError::NotHeld(format!(
-                "{candidate} is not an identity this VTA holds in context `{id}`; create or \
-                 import it there first (`vta/dids/list` names what is held)"
-            )));
-        };
-        if let Some(conflict) = crate::operations::dids::primary::class_conflict(
-            stores,
-            config,
-            record.did.as_deref(),
-            candidate,
-            summary.class,
-        )
-        .await?
-        {
-            return Err(ContextError::DidClassConflict {
-                message: conflict.message(id),
-                required_class: conflict.required_class(),
-            });
-        }
+        require_held_identity(stores, config, auth, id, candidate).await?;
     }
     update_context_did(
         stores.contexts_ks,
@@ -456,6 +433,61 @@ pub async fn update_context_did_held(
         channel,
     )
     .await
+}
+
+/// [`update_context`] as `vta/contexts/update/1.0` serves it: a `did` meets the
+/// same rule as `update-did/1.2` ([`require_held_identity`]), so this task is no
+/// way around it. A refused request changes nothing, its other fields included.
+pub async fn update_context_held(
+    stores: crate::operations::dids::DidStores<'_>,
+    config: &vta_config::AppConfig,
+    auth: &AuthClaims,
+    id: &str,
+    params: UpdateContextParams,
+    channel: &str,
+) -> Result<CreateContextResultBody, ContextError> {
+    auth.require_super_admin()?;
+    if let Some(candidate) = params.did.as_deref() {
+        require_held_identity(stores, config, auth, id, candidate).await?;
+    }
+    update_context(stores.contexts_ks, auth, id, params, channel).await
+}
+
+/// `candidate` may become context `id`'s DID only if this VTA holds it in that
+/// context (`notHeld`) and its class may be the context's identity
+/// (`didClassConflict`, VTI-KEY-193).
+async fn require_held_identity(
+    stores: crate::operations::dids::DidStores<'_>,
+    config: &vta_config::AppConfig,
+    auth: &AuthClaims,
+    id: &str,
+    candidate: &str,
+) -> Result<(), ContextError> {
+    let record = reach_context(stores.contexts_ks, auth, id).await?;
+    let held = crate::operations::dids::get(stores, auth, candidate)
+        .await?
+        .filter(|s| s.context_id.as_deref() == Some(id));
+    let Some(summary) = held else {
+        return Err(ContextError::NotHeld(format!(
+            "{candidate} is not an identity this VTA holds in context `{id}`; create or \
+             import it there first (`vta/dids/list` names what is held)"
+        )));
+    };
+    match crate::operations::dids::primary::class_conflict(
+        stores,
+        config,
+        record.did.as_deref(),
+        candidate,
+        summary.class,
+    )
+    .await?
+    {
+        Some(conflict) => Err(ContextError::DidClassConflict {
+            message: conflict.message(id),
+            required_class: conflict.required_class(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The provisioner's half of [`update_context_did`]: write-once, bound to a key

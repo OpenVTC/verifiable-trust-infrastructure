@@ -1331,6 +1331,31 @@ jobs:
       - name: vta-sdk client + sealed-transfer + provision-integration
         run: cargo check -p vta-sdk --features client,sealed-transfer,provision-integration
 
+      # The spec families are optional (`specs-*`, all on by default), and the
+      # always-compiled modules that need one are gated on it. Nothing else in
+      # the workspace builds vta-sdk without them — every member that depends on
+      # `vti-specs` directly unifies all six back on — so a module that needs a
+      # family and is not gated on it is found here or not at all.
+      #
+      # With no family, linted: no family crate is compiled, so the clippy pass
+      # is cheap, and a gate that leaves an import or helper behind is a
+      # warning. The rest are checked rather than linted, so they reuse the
+      # family crates the `cargo check` steps above built instead of linting
+      # them again. The service-integration set is what the mediator,
+      # webvh-service and trust-registry enable: it must build with
+      # `vti-specs-core` + `vti-specs-vta` alone.
+      - name: vta-sdk without spec families
+        run: |
+          cargo clippy -p vta-sdk --no-default-features -- -D warnings
+          cargo check -p vti-specs --no-default-features
+          cargo check -p vta-sdk --no-default-features --features integration,provision-client,sealed-transfer,tsp,test-support
+
+      - name: vta-sdk one spec family at a time
+        run: |
+          for family in core vta vtc vtn hcp rooms; do
+            cargo check -p vta-sdk --no-default-features --features "specs-$family"
+          done
+
       # `vetting` is off by default and no workspace member's *tests* run with it
       # on, so `cargo test --workspace` never compiles its unit tests — the
       # all-features clippy step below lints them but runs nothing. Tested, not

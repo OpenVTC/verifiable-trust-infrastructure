@@ -113,31 +113,31 @@ bench = false
 # Mirrors the root block exactly; removed together with it once tdk-rs
 # publishes these crates.
 [patch.crates-io]
-affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-messaging-didcomm = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-messaging-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-authentication = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-data-integrity = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-resolver-cache-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-resolver-traits = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-web = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-messaging-core = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-messaging-delivery = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-messaging-mediator-types = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-net-guard = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-rdf-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-task-utils = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-tdk-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-tsp = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-did-scid = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-bbs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-time = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-cesr = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-affinidi-did-webs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
-agent-names = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "aa1b4de0a2c589e4533e341dd9e301b047f1a5f0" }
+affinidi-crypto = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-secrets-resolver = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-messaging-didcomm = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-messaging-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-authentication = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-data-integrity = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-resolver-cache-sdk = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-resolver-traits = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-web = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-messaging-core = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-messaging-delivery = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-messaging-mediator-types = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-net-guard = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-rdf-encoding = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-task-utils = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-tdk-common = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-tsp = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+did-scid = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-bbs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-time = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-cesr = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+affinidi-did-webs = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
+agent-names = { git = "https://github.com/affinidi/affinidi-tdk-rs", rev = "d9dc29c942c7f99ad346aba5f546e53f1e634fa6" }
 
 # Nested workspace: keep this crate out of the root workspace graph.
 [workspace]

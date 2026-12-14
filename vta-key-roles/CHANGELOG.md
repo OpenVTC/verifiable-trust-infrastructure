@@ -2,6 +2,55 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.2.0...vta-key-roles-v0.3.0) — 2026-12-14
+
+
+### Added
+
+- **key-roles**: Vta/dids/keys/revoke for compromise, never blocked (VTI-KEY-123, VTI-KEY-126, VTI-KEY-182) ([#3279](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3279))
+
+* feat(key-roles)!: vta/dids/keys/revoke for compromise, never blocked (VTI-KEY-123, VTI-KEY-126, VTI-KEY-182)
+
+  Serve vta/dids/keys/revoke/1.1 and 1.2 at level 2: one did:webvh entry
+  through the shared append for ChangePurpose::CompromiseRevocation. The
+  method stays in verificationMethod with revoked set to compromisedSince
+  (VTI-KEY-121, VTI-KEY-126); a compromisedSince after issuedAt is
+  compromiseTimeInFuture. The key is out of force from the approved
+  apply's mark, and mark_pending_retirements skips refuse_late_abort for
+  a compromise revocation (#3275 review N3/L4). A rotation the key is on
+  is aborted in the activating batch; a staged successor of a revoked
+  predecessor leaves the document in the same change and never activates
+  (VTI-KEY-182, CONVENTIONS §6.4). An emergency replacement is minted at a
+  fresh path when asked or when the role would have no key in use (§9.3).
+  update with scope key moves the authority to its committed successor
+  and revokes the exposed routine keys, or is noSoundSuccessor; scope
+  boundary below level 3 is assuranceLevelMismatch (§9.4). The VTA's own
+  identity is refused as keys/rotate and keys/retire refuse it. followUp
+  is not reported (as vta/dids/upgrade); the preview warns
+  attestationReissuanceRequired.
+
+- **key-roles**: Auto-retire a rotation's predecessor at overlapUntil on the initiator's authority ([#3275](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3275))
+
+* feat(key-roles)!: auto-retire a rotation's predecessor at overlapUntil on the initiator's authority
+
+  Key-roles step 10b (CONVENTIONS §10.2 phase 4, §7, §12; VTI-KEY-122,
+  VTI-KEY-125). When a rotation records autoRetire and its overlapUntil has
+  passed, the VTA itself makes vta/dids/keys/retire/1.2 of the predecessor
+  through the same operation as a request (Mode::Scheduled: no second
+  step-up, audited did.keys.autoRetire), so the predecessor leaves the
+  published DID, its record is retired and the rotation's schedule rows end.
+
+  KeySchedule records the initiator (initiated_by). Each pass reads the
+  initiator's ACL entry live and the retirement passes every check a request
+  of theirs would; with no initiator recorded, or their authority removed,
+  narrowed or expired, nothing is retired (fail closed, audited and alerted at
+  most daily). Runs in the key-role reconciler's pass (boot catch-up after
+  30 s, then every 60 s), after stalled plans are settled; defers while any
+  other change to the identity is in flight or outstanding; resumable from
+  its own plan (R2.1).
+
+
+
 ## [0.2.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.1.0...vta-key-roles-v0.2.0) — 2026-12-13
 
 

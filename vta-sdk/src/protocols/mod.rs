@@ -11,9 +11,10 @@ pub mod credential_exchange;
 pub mod credentials_issuance;
 pub mod device_management;
 pub mod did_management;
+#[cfg(feature = "specs-vta")]
 pub mod did_template_management;
 pub mod discovery;
-#[cfg(feature = "didcomm")]
+#[cfg(all(feature = "didcomm", feature = "specs-vtc"))]
 pub mod join_requests;
 pub mod key_management;
 /// Member-side membership-credential exchange (`members/*`) — the member → VTC
@@ -30,6 +31,7 @@ pub mod memory;
 pub mod app_state;
 /// Passkey-based login flow (`vta/auth/passkey-login-{start,finish}/1.0`).
 pub mod passkey_login;
+#[cfg(feature = "specs-core")]
 pub mod persona;
 /// Runtime Policy Decision Point management (`policy/*`) — where the
 /// declarative approvals model is read and written.
@@ -41,6 +43,7 @@ pub mod vault_management;
 /// Peer identity vetting before joining a community (`spec/vetting/*`,
 /// `spec/vtc/vetting/*`) — serde shapes only; signing and verification are in
 /// `crate::vetting`.
+#[cfg(all(feature = "specs-core", feature = "specs-vtc"))]
 pub mod vetting;
 pub mod vta_management;
 

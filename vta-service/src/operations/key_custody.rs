@@ -1244,18 +1244,88 @@ pub async fn require_key_in_force(
 /// the successor must load for the completion to install it. Every load from
 /// the key store passes here — the issuer and VC-issuance signers, the
 /// sealed-transfer producer key — so a retired own key signs nothing from it.
+///
+/// After a boot that could not read its staged rotations, which material is
+/// held is not known, so the records the boot names are refused until the
+/// first completion attempt reads them
+/// (`own_identity::presume_all_own_keys_refused`): by the key id alone,
+/// before any read; then any record of the same material under another id
+/// (imported, or minted at an explicit path); and any record that cannot be
+/// read, or whose material cannot be compared, while they stand.
 async fn own_refused_material(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
-    if !crate::operations::own_identity::any_own_material_refused() {
-        return None;
-    }
-    let record: KeyRecord = keys_ks.get(crate::keys::store_key(key_id)).await.ok()??;
-    if !crate::operations::own_identity::own_material_refused(&record.public_key) {
+    use crate::operations::own_identity as own;
+    if !own::any_own_store_refusal() {
         return None;
     }
     let did = key_id.split('#').next().unwrap_or_default();
-    Some(crate::operations::own_identity::own_key_refused_message(
-        did,
-    ))
+    let refused = || Some(own::own_key_refused_message(did));
+    if own::own_record_named_refused(key_id) {
+        return refused();
+    }
+    let by_name = own::any_own_records_refused();
+    let record: KeyRecord = match keys_ks.get(crate::keys::store_key(key_id)).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(_) if by_name => return refused(),
+        Err(_) => return None,
+    };
+    if own::own_material_refused(&record.public_key) {
+        return refused();
+    }
+    if by_name {
+        match material_of_a_record_named_refused(keys_ks, &record.public_key).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return refused(),
+        }
+    }
+    None
+}
+
+/// Whether `public_key` is the material of a key record refused by name
+/// (`own_identity::own_record_named_refused`). Asked only while a refusal by
+/// name stands — the moments after a boot that could not read its staged
+/// rotations — and answered from one scan per refusal state
+/// (`own_identity::named_material_cached`; #3292 re-review, N-L1). The scan
+/// decodes only the records named refused, chosen by the row's key: a record
+/// of another DID that cannot be decoded refuses nothing, and one named
+/// refused that cannot be decoded fails the scan, which refuses.
+async fn material_of_a_record_named_refused(
+    keys_ks: &KeyspaceHandle,
+    public_key: &str,
+) -> Result<bool, AppError> {
+    use crate::operations::own_identity as own;
+    // Keyed by the names' generation and the keyspace's write ticket: a
+    // write to any key record (a new copy of refused material) or a change
+    // of the names discards it; with a write in flight nothing is cached.
+    let ticket = keys_ks.cache_ticket();
+    if let Some(ticket) = ticket
+        && let Some(material) = own::named_material_cached(ticket)
+    {
+        return Ok(material.contains(public_key));
+    }
+    let generation = own::names_generation();
+    let mut material = std::collections::BTreeSet::new();
+    for (key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Some(key_id) = std::str::from_utf8(&key)
+            .ok()
+            .and_then(|k| k.strip_prefix("key:"))
+        else {
+            return Err(AppError::Internal("a key record's key is not text".into()));
+        };
+        if !own::own_record_named_refused(key_id) {
+            continue;
+        }
+        let record: KeyRecord = serde_json::from_slice(&value)
+            .map_err(|e| AppError::Internal(format!("unreadable key record {key_id}: {e}")))?;
+        material.insert(record.public_key);
+    }
+    let found = material.contains(public_key);
+    if let Some(ticket) = ticket
+        && keys_ks.ticket_is_current(ticket)
+    {
+        own::cache_named_material(generation, ticket, material);
+    }
+    Ok(found)
 }
 
 /// Whether two derivation paths derive the same key: compared parsed, never
