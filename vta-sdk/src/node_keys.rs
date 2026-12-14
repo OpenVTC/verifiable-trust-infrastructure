@@ -114,11 +114,7 @@ impl NodeKeyIds {
 
         if roles.is_some() {
             let attestation = role_keys("attestation");
-            let signing = attestation
-                .first()
-                .cloned()
-                .or_else(|| first("assertionMethod"))
-                .ok_or_else(|| NodeKeyError::NoSigningKey(did.to_string()))?;
+            let signing = Self::signing_from_document(did, document)?;
             // Operational material (Trust Tasks, messaging, the sealed-transfer
             // producer assertion) is signed with the `operational` key, never
             // with an `attestation` key (VTI-KEY-081, VTI-KEY-082, VTI-VTA-009).
@@ -135,9 +131,7 @@ impl NodeKeyIds {
             });
         }
 
-        let signing = first("assertionMethod")
-            .or_else(|| first("authentication"))
-            .ok_or_else(|| NodeKeyError::NoSigningKey(did.to_string()))?;
+        let signing = Self::signing_from_document(did, document)?;
         let sealed_transfer = document
             .get("assertionMethod")
             .and_then(Value::as_array)
@@ -153,6 +147,42 @@ impl NodeKeyIds {
             signing,
             attestation: Vec::new(),
         })
+    }
+
+    /// The id of the signing key `document`, the current DID document of
+    /// `did`, gives a node — [`Self::signing`] alone, for a reader that needs
+    /// nothing else (a party sealing to the node's signing key). A key-role
+    /// document's first `attestation` key, else its first `assertionMethod`;
+    /// a document without key roles' first `assertionMethod`, else its first
+    /// `authentication`.
+    ///
+    /// Unlike [`Self::from_document`], a key-role document without an
+    /// `operational` key still answers: whether the node can authenticate is
+    /// no concern of a reader of its signing key.
+    ///
+    /// # Errors
+    /// [`NodeKeyError::NoSigningKey`] if the document lists no signing key.
+    pub fn signing_from_document(did: &str, document: &Value) -> Result<String, NodeKeyError> {
+        let first = |relationship: &str| -> Option<String> {
+            document
+                .get(relationship)?
+                .as_array()?
+                .iter()
+                .find_map(entry_id)
+                .map(|id| absolute(did, &id))
+        };
+        let signing = match document.get("keyRoles").filter(|r| r.is_object()) {
+            Some(roles) => roles
+                .get("attestation")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find_map(entry_id)
+                .map(|id| absolute(did, &id))
+                .or_else(|| first("assertionMethod")),
+            None => first("assertionMethod").or_else(|| first("authentication")),
+        };
+        signing.ok_or_else(|| NodeKeyError::NoSigningKey(did.to_string()))
     }
 
     /// The ids a node minted by this workspace's `did:webvh` path has
@@ -404,6 +434,30 @@ mod tests {
             assert_eq!(
                 NodeKeyIds::from_document(did, &doc),
                 Err(NodeKeyError::NoOperationalKey(did.to_string())),
+                "{doc}"
+            );
+            // A reader of the signing key alone is not refused for it.
+            assert_eq!(
+                NodeKeyIds::signing_from_document(did, &doc).as_deref(),
+                Ok(format!("{did}#DAttest").as_str()),
+                "{doc}"
+            );
+        }
+    }
+
+    /// The signing key alone is the one [`NodeKeyIds::from_document`] gives.
+    #[test]
+    fn the_signing_key_alone_is_the_one_the_whole_mapping_gives() {
+        for (did, doc) in [
+            (DID, webvh_vta_document()),
+            (
+                "did:webs:host.example:EAid",
+                level_two_document("did:webs:host.example:EAid"),
+            ),
+        ] {
+            assert_eq!(
+                NodeKeyIds::signing_from_document(did, &doc),
+                Ok(NodeKeyIds::from_document(did, &doc).unwrap().signing),
                 "{doc}"
             );
         }

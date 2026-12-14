@@ -96,6 +96,25 @@ impl SelfKeys {
         self.attestation.iter().any(|k| k.record_id == record_id)
     }
 
+    /// Keys that name no record: what a VTA whose own key-role document gives
+    /// no usable key serves with. Every id is the DID with an empty fragment,
+    /// which no minting path gives a key, so every signer, decrypter and
+    /// sealed-transfer assertion fails closed with "not found" instead of
+    /// falling back to a key the document does not list.
+    pub fn unusable(vta_did: &str, key_record_did: &str) -> Self {
+        let none = SelfKey {
+            record_id: format!("{key_record_did}#"),
+            vm_id: format!("{vta_did}#"),
+        };
+        Self {
+            signing: none.clone(),
+            authentication: none,
+            key_agreement: None,
+            sealed_transfer: None,
+            attestation: Vec::new(),
+        }
+    }
+
     /// A `did:key` VTA's keys.
     pub fn did_key(vta_did: &str) -> Self {
         let id = vta_did.strip_prefix("did:key:").unwrap_or(vta_did);
@@ -171,10 +190,24 @@ pub async fn self_keys(
     let ids = match own_document(&key_record_did, webvh_ks, webs_ks).await {
         Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
             Ok(ids) => ids,
+            // A key-role document names its keys by role and no convention
+            // stands in for them: a `#key-0` record left from before a raise
+            // is a key the document no longer lists. Serve no key at all
+            // (VTI-KEY-072, VTI-VTA-009).
+            Err(e) if document.get("keyRoles").is_some_and(|r| r.is_object()) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own DID document binds key roles but gives no usable key for \
+                     them; the VTA signs, decrypts and asserts with no key until its document \
+                     is corrected"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
+            }
             Err(e) => {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
-                    "this VTA's own DID document gives no signing key; using the did:webvh convention"
+                    "this VTA's own DID document lists no signing key; using the did:webvh \
+                     convention (#key-0, #key-1, #sealed-transfer-0)"
                 );
                 NodeKeyIds::conventional(&key_record_did)
             }

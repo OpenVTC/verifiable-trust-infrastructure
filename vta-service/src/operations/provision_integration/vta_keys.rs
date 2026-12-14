@@ -124,8 +124,10 @@ async fn sealed_transfer_signer<'a>(
     .await
     .map_err(|e| match e {
         AppError::NotFound(_) => AppError::Internal(format!(
-            "VTA missing its sealed-transfer key '{record_id}' — re-bootstrap required (this \
-             VTA was provisioned before key-use split, see review item 12)"
+            "this VTA holds no key record '{record_id}' for the key its own DID document \
+             gives sealed-transfer assertions (its operational key, or a did:webvh VTA's \
+             #sealed-transfer-0); the identity's keys are incomplete in this store, so nothing \
+             is sealed"
         )),
         other => other,
     })?;

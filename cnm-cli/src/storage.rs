@@ -257,9 +257,10 @@ async fn ask_recipient(client: &VtcClient, key: &HolderKey) -> Result<Value, Vtc
 /// The Ed25519 public key of the signing key `doc`, the community's own
 /// document, lists.
 fn community_ed25519(did: &str, doc: &Value) -> CliResult<[u8; 32]> {
-    let signing = vta_sdk::node_keys::NodeKeyIds::from_document(did, doc)
-        .map_err(|e| format!("{did}: {e}"))?
-        .signing;
+    // The signing key alone: whether the community can authenticate is not what
+    // sealing to it asks.
+    let signing = vta_sdk::node_keys::NodeKeyIds::signing_from_document(did, doc)
+        .map_err(|e| format!("{did}: {e}"))?;
     vta_sdk::node_keys::ed25519_public_key(did, doc, &signing).ok_or_else(|| {
         format!(
             "{did}'s DID document does not publish its signing key {signing} as an Ed25519 key \

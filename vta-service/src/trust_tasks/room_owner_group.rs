@@ -761,6 +761,7 @@ impl<'a> HostCall<'a> {
             &self.owner.key.key_id,
             &self.owner.did,
             &self.owner.key.verification_method,
+            crate::operations::persona::Relationship::AssertionMethod,
             task,
             &format!("{task}#response"),
             payload,
