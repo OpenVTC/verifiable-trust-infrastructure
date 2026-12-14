@@ -12,7 +12,9 @@
 #
 # The release commit qualifies on both counts: it is authored by the
 # RELEASE_PLZ_TOKEN identity (an org member) and GitHub signs it, because
-# release-plz pushes through the API.
+# release-plz pushes through the API. With the optional release GitHub App
+# the commit is authored by its bot account instead, which dco2 skips as a
+# bot commit.
 #
 # WHAT THIS DOES NOT DO: contributors outside the organisation are unaffected
 # and still need `git commit -s`. The DCO attestation for members is instead

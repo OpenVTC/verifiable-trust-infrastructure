@@ -33,6 +33,11 @@ jobs:
     # and each is semver-checked in turn — two rustdoc builds apiece. Fig's GA
     # and R1 preps both ran past 90 minutes and were cancelled mid-check.
     timeout-minutes: 300
+    # The release identity's credentials (RELEASE_PLZ_TOKEN, or the optional
+    # App's key) are `release` environment secrets (SEC-4254): a repository secret is readable by any writer's pull
+    # request, and `release-bot` allows main only. So a prep run waits for
+    # the release reviewer, which is also who merges the PR it opens.
+    environment: release
     permissions:
       contents: write
       pull-requests: write
