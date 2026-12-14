@@ -170,7 +170,6 @@ use affinidi_messaging_core::{
 use affinidi_messaging_delivery::MessagingService;
 use affinidi_messaging_delivery::{Delivery, OutboxEntry, OutboxState, UnconfirmedReason};
 use affinidi_tdk::messaging::ATM;
-use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -512,50 +511,51 @@ fn record_key(id: &str) -> String {
 }
 
 fn now_ms() -> u64 {
-    Utc::now().timestamp_millis().max(0) as u64
+    // Before the epoch reads as 0, as it did.
+    affinidi_time::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 // ─── freshness ───────────────────────────────────────────────────────────
 
 /// The document's `issuedAt`, when it carries a readable one.
-fn issued_at(doc: &Value) -> Option<DateTime<Utc>> {
-    doc.get("issuedAt")?.as_str()?.parse::<DateTime<Utc>>().ok()
+fn issued_at(doc: &Value) -> Option<std::time::SystemTime> {
+    affinidi_time::parse_rfc3339(doc.get("issuedAt")?.as_str()?).ok()
 }
 
 /// The document's `expiresAt`, when it carries a readable one.
-fn expires_at(doc: &Value) -> Option<DateTime<Utc>> {
-    doc.get("expiresAt")?
-        .as_str()?
-        .parse::<DateTime<Utc>>()
-        .ok()
+fn expires_at(doc: &Value) -> Option<std::time::SystemTime> {
+    affinidi_time::parse_rfc3339(doc.get("expiresAt")?.as_str()?).ok()
 }
 
 /// The document's **acceptance end** at a recipient applying
 /// [`VTI_ACCEPTANCE_WINDOW`] (VTI-TRN-044's definition, from VTI-OPS-024): its
 /// `expiresAt`, no later than the thirty-day horizon (VTI-OPS-028), where it
 /// states one; otherwise `issuedAt` plus the maximum age. `None` with no
-/// readable `issuedAt`: the document cannot be placed in any window.
+/// readable `issuedAt` — the document cannot be placed in any window — or
+/// where that end lies past what the platform holds, which no clock reaches.
 ///
 /// The window is VTI-TRN-045's documented constant, its last tier, for every
 /// recipient; see the module docs (*Which window*) for why the engine reads no
 /// advertised one.
-fn acceptance_end(doc: &Value) -> Option<DateTime<Utc>> {
+fn acceptance_end(doc: &Value) -> Option<std::time::SystemTime> {
     let issued = issued_at(doc)?;
-    Some(match expires_at(doc) {
-        Some(expiry) => issued
-            .checked_add_signed(EXPIRY_HORIZON)
-            .map_or(expiry, |horizon| expiry.min(horizon)),
-        None => issued
-            .checked_add_signed(VTI_ACCEPTANCE_WINDOW.max_age)
-            .unwrap_or(DateTime::<Utc>::MAX_UTC),
-    })
+    match expires_at(doc) {
+        Some(expiry) => Some(
+            issued
+                .checked_add(EXPIRY_HORIZON)
+                .map_or(expiry, |horizon| expiry.min(horizon)),
+        ),
+        None => issued.checked_add(VTI_ACCEPTANCE_WINDOW.max_age),
+    }
 }
 
 /// Whether the recipient has stopped accepting `doc` by `now`, before its skew
 /// tolerance: its acceptance end, past which the engine will not put it on the
 /// wire again (VTI-TRN-046's SHOULD NOT). A document with no readable
 /// `issuedAt` is never judged past one — it is sent as it is.
-fn past_acceptance(doc: &Value, now: DateTime<Utc>) -> bool {
+fn past_acceptance(doc: &Value, now: std::time::SystemTime) -> bool {
     acceptance_end(doc).is_some_and(|end| now >= end)
 }
 
@@ -563,9 +563,9 @@ fn past_acceptance(doc: &Value, now: DateTime<Utc>) -> bool {
 /// or past the end of its acceptance window (VTI-TRN-044), which is half-open
 /// as `trust-tasks-rs` applies it. A copy collected from this point was
 /// refused, whatever the collection evidence says.
-fn refused_when_collected(doc: &Value, now: DateTime<Utc>) -> bool {
+fn refused_when_collected(doc: &Value, now: std::time::SystemTime) -> bool {
     acceptance_end(doc)
-        .and_then(|end| end.checked_add_signed(VTI_ACCEPTANCE_WINDOW.clock_skew))
+        .and_then(|end| end.checked_add(VTI_ACCEPTANCE_WINDOW.clock_skew))
         .is_some_and(|edge| now >= edge)
 }
 
@@ -593,7 +593,7 @@ fn refused_when_collected(doc: &Value, now: DateTime<Utc>) -> bool {
 pub fn state_delivery_expiry(
     doc: &mut Value,
     deliver_by: Duration,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<(), AppError> {
     let obj = doc
         .as_object_mut()
@@ -606,24 +606,24 @@ pub fn state_delivery_expiry(
     let from = obj
         .get("issuedAt")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
         .unwrap_or(now);
-    let deadline = chrono::TimeDelta::from_std(deliver_by)
-        .ok()
-        .and_then(|d| from.checked_add_signed(d))
-        .map(|t| chrono::SubsecRound::trunc_subsecs(t, 0))
-        .ok_or_else(|| AppError::Validation("the delivery window is out of range".into()))?;
+    let out_of_range = || AppError::Validation("the delivery window is out of range".into());
+    let deadline = from
+        .checked_add(deliver_by)
+        .map(vta_sdk::tt_time::truncate_to_seconds)
+        .ok_or_else(out_of_range)?;
+    // Written before anything changes: a deadline RFC 3339 cannot write is
+    // refused, never stated as something else.
+    let deadline_text = vta_sdk::tt_time::rfc3339_secs(deadline).map_err(|_| out_of_range())?;
     let stated = obj
         .get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok());
     if stated.is_some_and(|t| t <= deadline) {
         return Ok(());
     }
-    obj.insert(
-        "expiresAt".into(),
-        Value::String(deadline.to_rfc3339_opts(SecondsFormat::Secs, true)),
-    );
+    obj.insert("expiresAt".into(), Value::String(deadline_text));
     Ok(())
 }
 
@@ -642,7 +642,7 @@ pub fn state_delivery_expiry(
 /// `issuedAt` is whole seconds (VTI-KEY-107). Refused when `previous` states an
 /// `expiresAt` that has passed: the producer said the request lapses then, and
 /// a new attempt would override it.
-pub fn new_attempt(previous: &Value, now: DateTime<Utc>) -> Result<Value, AppError> {
+pub fn new_attempt(previous: &Value, now: std::time::SystemTime) -> Result<Value, AppError> {
     let obj = previous
         .as_object()
         .ok_or_else(|| AppError::Validation("a Trust Task document is a JSON object".into()))?;
@@ -651,14 +651,11 @@ pub fn new_attempt(previous: &Value, now: DateTime<Utc>) -> Result<Value, AppErr
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| AppError::Validation("the document carries no id".into()))?;
-    if let Some(expires_at) = obj
-        .get("expiresAt")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
-        && expires_at <= now
+    if let Some(stated) = obj.get("expiresAt").and_then(Value::as_str)
+        && affinidi_time::parse_rfc3339(stated).is_ok_and(|expires_at| expires_at <= now)
     {
         return Err(AppError::Validation(format!(
-            "{previous_id} lapsed at its own expiresAt ({expires_at}); a new attempt would \
+            "{previous_id} lapsed at its own expiresAt ({stated}); a new attempt would \
              outlive what its producer asked"
         )));
     }
@@ -672,7 +669,10 @@ pub fn new_attempt(previous: &Value, now: DateTime<Utc>) -> Result<Value, AppErr
     );
     next.insert(
         "issuedAt".into(),
-        Value::String(now.to_rfc3339_opts(SecondsFormat::Secs, true)),
+        Value::String(
+            vta_sdk::tt_time::rfc3339_secs(now)
+                .map_err(|e| AppError::Validation(format!("issuedAt cannot be written: {e}")))?,
+        ),
     );
     next.remove("proof");
     Ok(Value::Object(next))
@@ -681,12 +681,12 @@ pub fn new_attempt(previous: &Value, now: DateTime<Utc>) -> Result<Value, AppErr
 /// Whether [`reissue`] could replace the push's document now — checked before a
 /// sweep sets out to, so a push that cannot re-issue (no signer, spent, or past
 /// its own `expiresAt`) waits quietly instead of warning every pass.
-fn may_reissue(ctx: &PushContext<'_>, record: &PushRecord, now: DateTime<Utc>) -> bool {
+fn may_reissue(ctx: &PushContext<'_>, record: &PushRecord, now: std::time::SystemTime) -> bool {
     let lapsed = record
         .document
         .get("expiresAt")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
         .is_some_and(|t| t <= now);
     ctx.reissuer.is_some() && record.reissues < MAX_REISSUES && !lapsed
 }
@@ -723,7 +723,7 @@ async fn reissue_with(ctx: &PushContext<'_>, record: &mut PushRecord, counted: b
         );
         return false;
     }
-    let mut next = match new_attempt(&record.document, Utc::now()) {
+    let mut next = match new_attempt(&record.document, affinidi_time::now()) {
         Ok(next) => next,
         Err(e) => {
             warn!(push = %record.id, error = %e, "cannot issue a new attempt at the push");
@@ -1148,7 +1148,7 @@ async fn queue_attempt(
     record: &mut PushRecord,
     window_end_ms: Option<u64>,
 ) -> Result<(), AppError> {
-    if past_acceptance(&record.document, Utc::now()) {
+    if past_acceptance(&record.document, affinidi_time::now()) {
         reissue(ctx, record).await;
     }
     let messaging = ctx.messaging;
@@ -1340,7 +1340,7 @@ pub async fn sweep(ctx: &PushContext<'_>) -> Result<(), AppError> {
             "collected"
         };
         let entry_state = entry.map(|e| e.state);
-        let clock = Utc::now();
+        let clock = affinidi_time::now();
         if !expired && resend_on_reconnect(ctx, &record, entry_state, now) {
             if resend(ctx, &mut record, window_end_ms).await? {
                 continue;
@@ -2421,13 +2421,13 @@ mod tests {
         );
     }
 
-    fn signed_at(issued_at: DateTime<Utc>) -> Value {
+    fn signed_at(issued_at: std::time::SystemTime) -> Value {
         json!({
             "id": "urn:uuid:00000000-0000-0000-0000-000000000001",
             "type": "https://trusttasks.org/spec/credential-exchange/issue/0.1",
             "issuer": "did:example:vtc",
             "recipient": "did:example:member",
-            "issuedAt": issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::stamp_secs(issued_at),
             "idempotencyKey": "urn:uuid:00000000-0000-0000-0000-000000000001",
             "payload": { "credential": "x" },
             "proof": { "type": "DataIntegrityProof", "proofPurpose": "authentication" },
@@ -2441,17 +2441,17 @@ mod tests {
     fn a_document_is_past_acceptance_at_the_window_and_refused_after_the_skew() {
         // Whole seconds, as `issuedAt` is on the wire.
         let window = VTI_ACCEPTANCE_WINDOW;
-        let issued = chrono::SubsecRound::trunc_subsecs(Utc::now() - window.max_age, 0);
+        let issued = vta_sdk::tt_time::truncate_to_seconds(affinidi_time::now() - window.max_age);
         let doc = signed_at(issued);
         let at_window = issued + window.max_age;
         assert!(!past_acceptance(
             &doc,
-            at_window - chrono::TimeDelta::seconds(1)
+            at_window - std::time::Duration::from_secs(1)
         ));
         assert!(past_acceptance(&doc, at_window));
         assert!(!refused_when_collected(
             &doc,
-            at_window + window.clock_skew - chrono::TimeDelta::seconds(1)
+            at_window + window.clock_skew - std::time::Duration::from_secs(1)
         ));
         assert!(refused_when_collected(&doc, at_window + window.clock_skew));
     }
@@ -2462,20 +2462,23 @@ mod tests {
     #[test]
     fn a_stated_expiry_moves_the_acceptance_end() {
         let window = VTI_ACCEPTANCE_WINDOW;
-        let issued = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let issued = vta_sdk::tt_time::truncate_to_seconds(affinidi_time::now());
         let mut doc = signed_at(issued);
-        let day = issued + chrono::TimeDelta::days(1);
-        doc["expiresAt"] = json!(day.to_rfc3339_opts(SecondsFormat::Secs, true));
-        assert!(!past_acceptance(&doc, issued + chrono::TimeDelta::hours(1)));
+        let day = issued + std::time::Duration::from_secs(86_400);
+        doc["expiresAt"] = json!(vta_sdk::tt_time::stamp_secs(day));
+        assert!(!past_acceptance(
+            &doc,
+            issued + std::time::Duration::from_secs(3_600)
+        ));
         assert!(past_acceptance(&doc, day));
         assert!(!refused_when_collected(
             &doc,
-            day + window.clock_skew - chrono::TimeDelta::seconds(1)
+            day + window.clock_skew - std::time::Duration::from_secs(1)
         ));
         assert!(refused_when_collected(&doc, day + window.clock_skew));
 
-        let year = issued + chrono::TimeDelta::days(365);
-        doc["expiresAt"] = json!(year.to_rfc3339_opts(SecondsFormat::Secs, true));
+        let year = issued + std::time::Duration::from_secs(86_400 * 365);
+        doc["expiresAt"] = json!(vta_sdk::tt_time::stamp_secs(year));
         assert_eq!(acceptance_end(&doc), Some(issued + EXPIRY_HORIZON));
     }
 
@@ -2484,14 +2487,19 @@ mod tests {
     /// is kept; and a signed document is refused rather than broken.
     #[test]
     fn the_delivery_deadline_is_stated_as_the_expiry() {
-        let issued = chrono::SubsecRound::trunc_subsecs(Utc::now(), 0);
+        let issued = vta_sdk::tt_time::truncate_to_seconds(affinidi_time::now());
         let mut doc = signed_at(issued);
         doc.as_object_mut().unwrap().remove("proof");
         let mut stated = doc.clone();
-        state_delivery_expiry(&mut stated, Duration::from_secs(86_400), Utc::now()).unwrap();
+        state_delivery_expiry(
+            &mut stated,
+            Duration::from_secs(86_400),
+            affinidi_time::now(),
+        )
+        .unwrap();
         assert_eq!(
             expires_at(&stated),
-            Some(issued + chrono::TimeDelta::days(1))
+            Some(issued + std::time::Duration::from_secs(86_400))
         );
         assert!(
             stated["expiresAt"].as_str().unwrap().ends_with('Z')
@@ -2499,10 +2507,15 @@ mod tests {
             "whole seconds"
         );
 
-        let soon = issued + chrono::TimeDelta::hours(1);
+        let soon = issued + std::time::Duration::from_secs(3_600);
         let mut earlier = doc.clone();
-        earlier["expiresAt"] = json!(soon.to_rfc3339_opts(SecondsFormat::Secs, true));
-        state_delivery_expiry(&mut earlier, Duration::from_secs(86_400), Utc::now()).unwrap();
+        earlier["expiresAt"] = json!(vta_sdk::tt_time::stamp_secs(soon));
+        state_delivery_expiry(
+            &mut earlier,
+            Duration::from_secs(86_400),
+            affinidi_time::now(),
+        )
+        .unwrap();
         assert_eq!(
             expires_at(&earlier),
             Some(soon),
@@ -2510,17 +2523,26 @@ mod tests {
         );
 
         let mut later = doc.clone();
-        later["expiresAt"] =
-            json!((issued + chrono::TimeDelta::days(9)).to_rfc3339_opts(SecondsFormat::Secs, true));
-        state_delivery_expiry(&mut later, Duration::from_secs(86_400), Utc::now()).unwrap();
+        later["expiresAt"] = json!(vta_sdk::tt_time::stamp_secs(
+            issued + std::time::Duration::from_secs(86_400 * 9)
+        ));
+        state_delivery_expiry(
+            &mut later,
+            Duration::from_secs(86_400),
+            affinidi_time::now(),
+        )
+        .unwrap();
         assert_eq!(
             expires_at(&later),
-            Some(issued + chrono::TimeDelta::days(1)),
+            Some(issued + std::time::Duration::from_secs(86_400)),
             "no later than the close of the delivery window"
         );
 
         let mut signed = signed_at(issued);
-        assert!(state_delivery_expiry(&mut signed, Duration::from_secs(60), Utc::now()).is_err());
+        assert!(
+            state_delivery_expiry(&mut signed, Duration::from_secs(60), affinidi_time::now())
+                .is_err()
+        );
     }
 
     /// A document with no `issuedAt` cannot be placed in any window, so it is
@@ -2528,7 +2550,7 @@ mod tests {
     #[test]
     fn a_document_without_an_issued_at_is_never_past_acceptance() {
         let doc = json!({ "id": "urn:uuid:x", "type": "t", "payload": {} });
-        let far = Utc::now() + chrono::TimeDelta::days(365);
+        let far = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 365);
         assert!(!past_acceptance(&doc, far));
         assert!(!refused_when_collected(&doc, far));
     }
@@ -2539,16 +2561,16 @@ mod tests {
     /// (VTI-OPS-064), and the proof is cleared for the node to sign again.
     #[test]
     fn a_new_attempt_has_a_fresh_id_and_issued_at_and_keeps_the_key_and_payload() {
-        let issued = Utc::now() - chrono::TimeDelta::hours(2);
+        let issued = affinidi_time::now() - std::time::Duration::from_secs(3_600 * 2);
         let previous = signed_at(issued);
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let next = new_attempt(&previous, now).expect("a new attempt");
 
         assert_ne!(next["id"], previous["id"], "a fresh id");
         assert!(next["id"].as_str().unwrap().starts_with("urn:uuid:"));
         assert_eq!(
-            issued_at(&next).map(|t| t.timestamp()),
-            Some(now.timestamp()),
+            issued_at(&next).map(affinidi_time::unix_seconds),
+            Some(affinidi_time::unix_seconds(now)),
             "a fresh issuedAt, in whole seconds"
         );
         assert!(!past_acceptance(&next, now));
@@ -2565,11 +2587,11 @@ mod tests {
     /// where it opened the thread, its `threadId` where it had one.
     #[test]
     fn a_new_attempt_stays_in_the_original_thread() {
-        let previous = signed_at(Utc::now() - chrono::TimeDelta::hours(1));
-        let next = new_attempt(&previous, Utc::now()).unwrap();
+        let previous = signed_at(affinidi_time::now() - std::time::Duration::from_secs(3_600));
+        let next = new_attempt(&previous, affinidi_time::now()).unwrap();
         assert_eq!(next["threadId"], previous["id"]);
 
-        let again = new_attempt(&next, Utc::now()).unwrap();
+        let again = new_attempt(&next, affinidi_time::now()).unwrap();
         assert_eq!(
             again["threadId"], previous["id"],
             "a second attempt stays in the same thread, not the first attempt's"
@@ -2580,9 +2602,11 @@ mod tests {
     /// overridden by a new attempt past it.
     #[test]
     fn a_document_past_its_own_expiry_is_not_re_issued() {
-        let now = Utc::now();
-        let mut previous = signed_at(now - chrono::TimeDelta::hours(1));
-        previous["expiresAt"] = json!((now - chrono::TimeDelta::minutes(1)).to_rfc3339());
+        let now = affinidi_time::now();
+        let mut previous = signed_at(now - std::time::Duration::from_secs(3_600));
+        previous["expiresAt"] = json!(
+            vta_sdk::tt_time::rfc3339_offset(now - std::time::Duration::from_secs(60)).unwrap()
+        );
         assert!(new_attempt(&previous, now).is_err());
     }
 
@@ -3355,7 +3379,7 @@ mod receipt_tests {
         f.until_answered(1, None, now_ms() + 86_400_000).await;
         // Collected inside its acceptance window, so no new attempt follows.
         let mut record = f.record().await;
-        record.document["issuedAt"] = json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+        record.document["issuedAt"] = json!(vta_sdk::tt_time::now_rfc3339_secs());
         f.records.insert(record_key("p1"), &record).await.unwrap();
         f.receipt_from(ALICE, "p1:0:didcomm");
         f.receipt_handled(ALICE).await;
@@ -3663,7 +3687,7 @@ mod receipt_tests {
                 "id": "urn:uuid:attempt-1",
                 "type": "https://trusttasks.org/spec/hcp/grants/revoked/0.1",
                 "threadId": "urn:uuid:notice",
-                "issuedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": { "noticeId": "urn:uuid:notice" },
                 "proof": { "proofValue": "old" },
             }),

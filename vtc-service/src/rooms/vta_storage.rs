@@ -345,7 +345,7 @@ impl AccountPresigner {
                 method: r.method.clone(),
                 url: r.url.clone(),
                 headers: r.headers.clone(),
-                expires_at,
+                expires_at: std::time::SystemTime::from(expires_at),
             });
         }
         Ok(out)

@@ -229,7 +229,7 @@ fn print_key_record(record: &KeyRecord) {
     }
     eprintln!(
         "  Created:     {}",
-        format_local_datetime(record.created_at)
+        format_local_datetime(chrono::DateTime::<chrono::Utc>::from(record.created_at))
     );
     eprintln!();
 }

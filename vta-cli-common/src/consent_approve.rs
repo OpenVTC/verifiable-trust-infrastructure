@@ -79,7 +79,12 @@ pub async fn load(
         .map_err(|e| format!("could not start a DID resolver: {e}"))?;
     let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver);
     Ok(mine
-        .verify(expected_issuer, approver, &resolver, chrono::Utc::now())
+        .verify(
+            expected_issuer,
+            approver,
+            &resolver,
+            std::time::SystemTime::from(chrono::Utc::now()),
+        )
         .await
         .map_err(|e| format!("refusing this request: {e}"))?)
 }
@@ -115,7 +120,7 @@ pub fn render(req: &VerifiedConsentRequest) {
     );
     println!(
         "  {DIM}expires:  {RESET} {}",
-        vta_sdk::tt_time::to_chrono(&p.expires_at).to_rfc3339()
+        chrono::DateTime::<chrono::Utc>::from(p.expires_at.system_time()).to_rfc3339()
     );
     println!();
     println!("      {BOLD}code: {}{RESET}", req.match_code());

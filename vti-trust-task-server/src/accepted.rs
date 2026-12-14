@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
 
@@ -27,7 +26,7 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 ///
 /// The spine never claims such a document — it requires `issuedAt` — so this
 /// only keeps a durable record from growing without bound if a caller does.
-pub const FALLBACK_RETENTION_SECS: i64 = 11 * 60;
+pub const FALLBACK_RETENTION_SECS: u64 = 11 * 60;
 
 /// Why a document whose `id` is not a usable identifier is refused. Names the
 /// rule, never echoes the value.
@@ -151,15 +150,15 @@ pub trait AcceptedIdStore: Send + Sync {
     async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError>;
 }
 
 #[derive(Debug, Clone)]
 struct Record {
     digest: String,
-    retain_until: DateTime<Utc>,
+    retain_until: std::time::SystemTime,
     response: Option<Value>,
     completed: bool,
 }
@@ -197,16 +196,16 @@ impl AcceptedIdStore for InMemoryAcceptedIds {
     async fn claim(
         &self,
         doc: &TrustTask<Value>,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<std::time::SystemTime>,
+        now: std::time::SystemTime,
     ) -> Result<Acceptance, AcceptedIdsError> {
         check_document_id(&doc.id)?;
         let digest = trust_tasks_rs::document_digest(doc)
             .map_err(|e| AcceptedIdsError::NotDigestible(e.to_string()))?
             .as_str()
             .to_string();
-        let retain_until =
-            retain_until.unwrap_or_else(|| now + TimeDelta::seconds(FALLBACK_RETENTION_SECS));
+        let retain_until = retain_until
+            .unwrap_or_else(|| now + std::time::Duration::from_secs(FALLBACK_RETENTION_SECS));
         let mut records = self
             .records
             .lock()
@@ -281,7 +280,7 @@ mod tests {
             trust_tasks_rs::TypeUri::canonical("test/ping", 0, 1).unwrap(),
             Value::Null,
         );
-        let refused = ids.claim(&doc, None, Utc::now()).await;
+        let refused = ids.claim(&doc, None, affinidi_time::now()).await;
         assert!(matches!(refused, Err(AcceptedIdsError::InvalidId)));
         assert!(ids.is_empty());
     }

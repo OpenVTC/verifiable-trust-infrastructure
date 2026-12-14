@@ -2548,7 +2548,7 @@ fn run_storage_thread(
                         // is the steady-state size.
                         match vti_trust_task_server::accepted_store::sweep_expired(
                             &accepted_ids_ks,
-                            chrono::Utc::now(),
+                            std::time::SystemTime::from(chrono::Utc::now()),
                         )
                         .await
                         {
@@ -5196,8 +5196,8 @@ mod tests {
                     parent: None,
                     base_path: "m/26'/2'/0'".into(),
                     index: 0,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: std::time::SystemTime::from(chrono::Utc::now()),
+                    updated_at: std::time::SystemTime::from(chrono::Utc::now()),
                     context_policy: None,
                 },
             )

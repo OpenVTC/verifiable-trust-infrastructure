@@ -772,7 +772,7 @@ async fn sign_sample_bootstrap_request() -> vta_sdk::provision_integration::Boot
         &seed_box,
         &client_did,
         [0xAAu8; 16],
-        chrono::Duration::hours(1),
+        std::time::Duration::from_secs(3_600),
         Some("item-18-rest-test".into()),
         ask,
     )

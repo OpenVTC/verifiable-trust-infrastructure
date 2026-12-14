@@ -365,8 +365,8 @@ async fn level_one(state: &AppState) -> String {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         },
     )
     .await
@@ -416,8 +416,8 @@ async fn an_identity_under_an_ineligible_method_is_refused_vti_key_171() {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     h.state
         .keys_ks

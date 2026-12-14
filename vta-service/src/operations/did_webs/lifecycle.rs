@@ -275,7 +275,7 @@ async fn commit_staged(
         // meanwhile stays (VTI-KEY-125) — and the move is conditional on the
         // record as read, in one write (#3268 review).
         successor.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        successor.updated_at = now;
+        successor.updated_at = std::time::SystemTime::from(now);
         let mut batch = vti_common::store::Batch::new();
         batch.require_unchanged(store_key(&record.next_key_id), raw.to_vec());
         match keys_ks.get_raw(store_key(&staged.signing_key_id)).await? {
@@ -328,7 +328,7 @@ async fn commit_staged(
         .await?
     {
         retired.status = KeyStatus::Revoked;
-        retired.updated_at = now;
+        retired.updated_at = std::time::SystemTime::from(now);
         keys_ks
             .insert(store_key(&staged.retired_key_id), &retired)
             .await?;

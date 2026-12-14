@@ -253,7 +253,7 @@ fn signed_reply(type_uri: &str, payload: serde_json::Value) -> serde_json::Value
     let mut doc: trust_tasks_rs::TrustTask<serde_json::Value> = serde_json::from_value(json!({
         "id": "urn:uuid:00000000-0000-4000-8000-000000000000",
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("a well-formed Trust Task document");

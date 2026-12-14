@@ -164,7 +164,7 @@ pub async fn realign_did_key_records(
         // is for (VTI-KEY-021) — whatever the boot backfill read off a bare
         // name it had been renamed to before purposes existed.
         held.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        held.updated_at = chrono::Utc::now();
+        held.updated_at = std::time::SystemTime::from(chrono::Utc::now());
         plan.push((moved.last().unwrap().from.clone(), held));
     }
 
@@ -287,7 +287,7 @@ pub async fn realign_did_key_records(
 
     if record.next_fragment_id != next_fragment_id {
         record.next_fragment_id = next_fragment_id;
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
         webvh_store::store_did(webvh_ks, &record).await?;
     }
 
@@ -385,8 +385,8 @@ mod tests {
                 // What create stored: two methods, numbered from zero — the
                 // assumption this repair exists because of.
                 next_fragment_id: 2,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             },
         )
         .await

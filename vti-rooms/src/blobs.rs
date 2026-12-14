@@ -1201,8 +1201,8 @@ fn fit_read_target(t: &PresignedRequest) -> bool {
     let now = Utc::now();
     t.method.eq_ignore_ascii_case("GET")
         && t.url.starts_with("https://")
-        && t.expires_at > now
-        && t.expires_at <= now + MAX_TARGET_LIFETIME
+        && chrono::DateTime::<chrono::Utc>::from(t.expires_at) > now
+        && chrono::DateTime::<chrono::Utc>::from(t.expires_at) <= now + MAX_TARGET_LIFETIME
 }
 
 fn now_secs() -> u64 {
@@ -1329,7 +1329,7 @@ impl BlobHost {
                 b.created_by == opener
                     && b.kind == bundle_store::BundleKind::Import
                     && !b.state.is_terminal()
-                    && b.expires_at > now
+                    && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > now
             }),
             Err(_) => false,
         }
@@ -1816,7 +1816,7 @@ impl BlobHost {
                 return Ok(Begun {
                     upload_id: id,
                     missing,
-                    expires_at: slot.expires_at,
+                    expires_at: chrono::DateTime::<chrono::Utc>::from(slot.expires_at),
                     already_committed: false,
                     mode,
                     targets: Vec::new(),
@@ -2000,7 +2000,7 @@ impl BlobHost {
         Ok(Begun {
             upload_id: slot.bundle_id,
             missing: (0..slot.chunk_count).collect(),
-            expires_at: slot.expires_at,
+            expires_at: chrono::DateTime::<chrono::Utc>::from(slot.expires_at),
             already_committed: false,
             mode,
             targets: Vec::new(),
@@ -2055,7 +2055,7 @@ impl BlobHost {
             Ok(o) => Ok(ChunkStored {
                 stored: o.stored,
                 remaining_count: o.remaining_count,
-                expires_at: o.expires_at,
+                expires_at: chrono::DateTime::<chrono::Utc>::from(o.expires_at),
             }),
             Err(e) => Err(chunked_error(e)),
         }
@@ -3166,7 +3166,10 @@ impl BlobHost {
     async fn live_slot(&self, id: &Uuid) -> Result<Option<bundle_store::BundleRecord>, AppError> {
         Ok(bundle_store::get_bundle(&self.transfers, id)
             .await?
-            .filter(|b| !b.state.is_terminal() && b.expires_at > Utc::now()))
+            .filter(|b| {
+                !b.state.is_terminal()
+                    && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > Utc::now()
+            }))
     }
 
     /// Finish a committed upload's slot: its staged bytes go, and it is

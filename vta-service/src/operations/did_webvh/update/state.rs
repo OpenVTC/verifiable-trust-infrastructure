@@ -134,8 +134,8 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 0,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
         }
     }
 

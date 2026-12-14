@@ -253,7 +253,7 @@ fn descriptor_json(bundle: &ChunkedBundle) -> Value {
         },
         "expectedSha256": bundle.expected_sha256,
         "expectedSizeBytes": bundle.expected_size_bytes,
-        "expiresAt": bundle.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(bundle.expires_at).ok(),
     })
 }
 
@@ -544,7 +544,7 @@ pub(in crate::trust_tasks) async fn handle_import_initiate(
     }
     match typed::<import_initiate::Response>(
         &doc,
-        json!({ "bundleId": opened.bundle_id.to_string(), "expiresAt": opened.expires_at }),
+        json!({ "bundleId": opened.bundle_id.to_string(), "expiresAt": affinidi_time::format_rfc3339(opened.expires_at).ok() }),
     ) {
         Ok(r) => success_response(&doc, r),
         Err(out) => out,
@@ -606,7 +606,7 @@ pub(in crate::trust_tasks) async fn handle_get_chunk(
             "index": served.index,
             "digestMultibase": served.digest_multibase,
             "data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&served.data),
-            "expiresAt": served.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(served.expires_at).ok(),
         }),
     ) {
         Ok(r) => success_response(&doc, r),
@@ -678,7 +678,7 @@ pub(in crate::trust_tasks) async fn handle_put_chunk(
             "index": p.get("index").cloned().unwrap_or(json!(0)),
             "stored": written.stored,
             "remainingCount": written.remaining_count,
-            "expiresAt": written.expires_at,
+            "expiresAt": affinidi_time::format_rfc3339(written.expires_at).ok(),
         }),
     ) {
         Ok(r) => success_response(&doc, r),
@@ -726,7 +726,7 @@ pub(in crate::trust_tasks) async fn handle_import_finalize(
         Ok(_) => return chunked_reject(&doc, ChunkedError::TerminalState("ended".into())),
         Err(e) => return chunked_reject(&doc, ChunkedError::App(e)),
     };
-    if record.expires_at <= Utc::now() {
+    if chrono::DateTime::<chrono::Utc>::from(record.expires_at) <= Utc::now() {
         return chunked_reject(&doc, ChunkedError::TerminalState("expired".into()));
     }
     if let Err(e) =

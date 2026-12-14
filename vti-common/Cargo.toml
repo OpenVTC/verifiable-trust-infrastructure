@@ -116,7 +116,8 @@ affinidi-messaging-sdk = { workspace = true, optional = true, features = [
 trust-tasks-didcomm = { workspace = true, optional = true }
 axum = { workspace = true }
 axum-extra = { workspace = true }
-chrono = { workspace = true }
+# RFC 3339 instants over std types: no third-party time type in this API.
+affinidi-time = { workspace = true }
 fjall = { workspace = true }
 jsonwebtoken = { workspace = true }
 serde = { workspace = true }

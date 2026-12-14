@@ -15,9 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_vc::{CredentialBuilder, SubjectValue, VerifiableCredential};
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 
 use super::{ProvisionIntegrationError, VTA_AUTHORIZATION_CONTEXT_URL};
 
@@ -26,7 +26,7 @@ use super::{ProvisionIntegrationError, VTA_AUTHORIZATION_CONTEXT_URL};
 /// `VtaAuthorizationParams::validity`. Chosen to cover a typical
 /// operator-carries-bundle latency with margin; tightly bounded so a
 /// leaked bundle has a short blast-radius window.
-pub const DEFAULT_VALIDITY: Duration = Duration::hours(1);
+pub const DEFAULT_VALIDITY: Duration = std::time::Duration::from_secs(3_600);
 
 /// Top-level `credentialSubject` for the VTA authorization VC.
 ///
@@ -133,6 +133,15 @@ pub async fn issue_vta_authorization_credential_with_signer(
     signer: &dyn affinidi_data_integrity::signer::Signer,
     params: VtaAuthorizationParams,
 ) -> Result<VerifiableCredential, ProvisionIntegrationError> {
+    issue_at(signer, params, affinidi_time::now()).await
+}
+
+/// [`issue_vta_authorization_credential_with_signer`] on a given clock.
+async fn issue_at(
+    signer: &dyn affinidi_data_integrity::signer::Signer,
+    params: VtaAuthorizationParams,
+    now: std::time::SystemTime,
+) -> Result<VerifiableCredential, ProvisionIntegrationError> {
     // The verification method is `did:...#vm-id`; peel the DID off for `issuer`.
     let issuer_did = signer
         .verification_method()
@@ -144,9 +153,12 @@ pub async fn issue_vta_authorization_credential_with_signer(
                 signer.verification_method()
             ))
         })?;
-
-    let now = Utc::now();
-    let valid_until = now + params.validity;
+    // A window RFC 3339 cannot write is refused, not truncated.
+    let out_of_range =
+        || ProvisionIntegrationError::DataIntegrity("VC build: validity out of range".into());
+    let valid_until = now.checked_add(params.validity).ok_or_else(out_of_range)?;
+    let valid_from = rfc3339(now).ok_or_else(out_of_range)?;
+    let valid_until = rfc3339(valid_until).ok_or_else(out_of_range)?;
 
     let subject_value = subject_to_map(&params.subject)?;
 
@@ -154,8 +166,8 @@ pub async fn issue_vta_authorization_credential_with_signer(
         .context(VTA_AUTHORIZATION_CONTEXT_URL)
         .issuer_uri(issuer_did)
         .add_type("VtaAuthorizationCredential")
-        .valid_from(rfc3339(now))
-        .valid_until(rfc3339(valid_until))
+        .valid_from(valid_from)
+        .valid_until(valid_until)
         .subject(subject_value)
         .build()
         .map_err(|e| ProvisionIntegrationError::DataIntegrity(format!("VC build: {e}")))?;
@@ -302,8 +314,9 @@ fn subject_to_map(
     }
 }
 
-fn rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// Whole seconds, `Z`: the form these credentials have always carried.
+fn rfc3339(instant: std::time::SystemTime) -> Option<String> {
+    crate::tt_time::rfc3339_secs(instant).ok()
 }
 
 fn check_validity_window(
@@ -311,13 +324,13 @@ fn check_validity_window(
     valid_until: Option<&str>,
     skew: Duration,
 ) -> Result<(), ProvisionIntegrationError> {
-    let now = Utc::now();
+    let now = affinidi_time::now();
 
     if let Some(vf) = valid_from {
-        let parsed = vf
-            .parse::<DateTime<Utc>>()
+        let parsed = affinidi_time::parse_rfc3339(vf)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("validFrom: {e}")))?;
-        if parsed > now + skew {
+        // A skew past what the platform holds refuses rather than admits.
+        if now.checked_add(skew).is_none_or(|latest| parsed > latest) {
             return Err(ProvisionIntegrationError::Expired(format!(
                 "not yet valid (validFrom {vf} is in the future)"
             )));
@@ -325,10 +338,9 @@ fn check_validity_window(
     }
 
     if let Some(vu) = valid_until {
-        let parsed = vu
-            .parse::<DateTime<Utc>>()
+        let parsed = affinidi_time::parse_rfc3339(vu)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("validUntil: {e}")))?;
-        if parsed + skew < now {
+        if parsed.checked_add(skew).is_none_or(|end| end < now) {
             return Err(ProvisionIntegrationError::Expired(format!(
                 "expired at {vu}"
             )));
@@ -351,7 +363,7 @@ pub fn now_epoch_secs() -> u64 {
 mod tests {
     use super::*;
     use affinidi_crypto::did_key as did_key_helpers;
-    use chrono::Duration;
+    use std::time::Duration;
 
     /// Derive a `did:key` (Ed25519) + matching `Secret` from a fixed seed.
     /// Returns (did, secret with `id` set to `<did>#<multibase>`, raw pubkey).
@@ -395,8 +407,12 @@ mod tests {
         let json = serde_json::to_string(&vc).unwrap();
         let parsed: VerifiableCredential = serde_json::from_str(&json).unwrap();
 
-        let verified = verify_vta_authorization_credential(&parsed, &pk, Duration::minutes(5))
-            .expect("verify round-trip VC");
+        let verified = verify_vta_authorization_credential(
+            &parsed,
+            &pk,
+            std::time::Duration::from_secs(60 * 5),
+        )
+        .expect("verify round-trip VC");
 
         let claim = verified.claim();
         assert_eq!(claim.id, subject_did);
@@ -429,7 +445,9 @@ mod tests {
             );
         }
 
-        let err = verify_vta_authorization_credential(&vc, &pk, Duration::minutes(5)).unwrap_err();
+        let err =
+            verify_vta_authorization_credential(&vc, &pk, std::time::Duration::from_secs(60 * 5))
+                .unwrap_err();
         assert!(
             matches!(err, ProvisionIntegrationError::BadProof(_)),
             "expected BadProof, got {err:?}"
@@ -442,15 +460,18 @@ mod tests {
         let (subject_did, _, _) = test_issuer(6);
         let claim = sample_claim(&subject_did, &vta_did);
 
-        // Issue with a negative validity — validUntil is already in the past.
-        let vc = issue_vta_authorization_credential(
+        // Issued three hours ago for one: validUntil is two hours past.
+        let vc = issue_at(
             &issuer,
-            VtaAuthorizationParams::new(claim).with_validity(Duration::hours(-2)),
+            VtaAuthorizationParams::new(claim).with_validity(Duration::from_secs(3_600)),
+            affinidi_time::now() - Duration::from_secs(3 * 3_600),
         )
         .await
         .unwrap();
 
-        let err = verify_vta_authorization_credential(&vc, &pk, Duration::minutes(5)).unwrap_err();
+        let err =
+            verify_vta_authorization_credential(&vc, &pk, std::time::Duration::from_secs(60 * 5))
+                .unwrap_err();
         assert!(
             matches!(err, ProvisionIntegrationError::Expired(_)),
             "expected Expired, got {err:?}"
@@ -468,8 +489,12 @@ mod tests {
             .await
             .unwrap();
 
-        let err =
-            verify_vta_authorization_credential(&vc, &wrong_pk, Duration::minutes(5)).unwrap_err();
+        let err = verify_vta_authorization_credential(
+            &vc,
+            &wrong_pk,
+            std::time::Duration::from_secs(60 * 5),
+        )
+        .unwrap_err();
         assert!(
             matches!(err, ProvisionIntegrationError::BadProof(_)),
             "expected BadProof on wrong key, got {err:?}"
@@ -489,7 +514,9 @@ mod tests {
 
         vc.types.retain(|t| t != "VtaAuthorizationCredential");
 
-        let err = verify_vta_authorization_credential(&vc, &pk, Duration::minutes(5)).unwrap_err();
+        let err =
+            verify_vta_authorization_credential(&vc, &pk, std::time::Duration::from_secs(60 * 5))
+                .unwrap_err();
         assert!(
             matches!(err, ProvisionIntegrationError::InvalidClaim(_)),
             "expected InvalidClaim, got {err:?}"

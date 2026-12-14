@@ -473,7 +473,8 @@ fn assert_new_attempt_at(got: &Value, original: &Value) {
         .and_then(|s| s.parse().ok())
         .expect("an issuedAt");
     assert!(
-        chrono::Utc::now() - issued < vti_common::trust_task::ACCEPTANCE_WINDOW,
+        chrono::Utc::now() - issued
+            < chrono::Duration::from_std(vti_common::trust_task::ACCEPTANCE_WINDOW).unwrap(),
         "issued inside the window the recipient accepts: {issued}"
     );
     assert_eq!(

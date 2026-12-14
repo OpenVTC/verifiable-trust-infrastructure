@@ -13,7 +13,7 @@ readme = "README.md"
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_json_canonicalizer = { workspace = true }

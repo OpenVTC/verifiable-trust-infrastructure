@@ -293,9 +293,12 @@ impl WitnessStore {
                 removed += 1;
             }
         }
-        removed += vti_trust_task_server::accepted_store::sweep_expired(&self.accepted, now)
-            .await
-            .map_err(|e| anyhow::anyhow!("sweep the accepted-id record: {e}"))?;
+        removed += vti_trust_task_server::accepted_store::sweep_expired(
+            &self.accepted,
+            std::time::SystemTime::from(now),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("sweep the accepted-id record: {e}"))?;
         removed += self.sweep_legacy_accepted(now).await?;
         Ok(removed)
     }

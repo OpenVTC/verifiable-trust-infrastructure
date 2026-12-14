@@ -221,7 +221,8 @@ async fn initiate_export_stream(
                 &body.descriptor.bundle_id,
                 format!(
                     "includeAudit={include_audit} bytes={} expires={}",
-                    body.descriptor.expected_size_bytes, body.descriptor.expires_at
+                    body.descriptor.expected_size_bytes,
+                    chrono::DateTime::<chrono::Utc>::from(body.descriptor.expires_at)
                 ),
             )
             .await
@@ -301,7 +302,7 @@ async fn initiate_import_stream(
                     "sha256={} bytes={} expires={}",
                     body.descriptor.expected_sha256,
                     body.descriptor.expected_size_bytes,
-                    body.descriptor.expires_at
+                    chrono::DateTime::<chrono::Utc>::from(body.descriptor.expires_at)
                 ),
             )
             .await;
@@ -504,7 +505,7 @@ fn manifest_json(bundle: &chunked::ChunkedBundle) -> Value {
         },
         "expectedSha256": bundle.expected_sha256,
         "expectedSizeBytes": bundle.expected_size_bytes,
-        "expiresAt": bundle.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(bundle.expires_at).ok(),
     })
 }
 
@@ -559,7 +560,7 @@ pub(super) async fn handle_initiate_export_1_1(
         &bundle.bundle_id.to_string(),
         format!(
             "algorithm={ALGORITHM_CHUNKED} includeAudit={include_audit} bytes={} chunks={} expires={}",
-            bundle.expected_size_bytes, bundle.chunk_count, bundle.expires_at
+            bundle.expected_size_bytes, bundle.chunk_count, chrono::DateTime::<chrono::Utc>::from(bundle.expires_at)
         ),
     )
     .await
@@ -643,7 +644,10 @@ pub(super) async fn handle_initiate_import_1_1(
         &slot.bundle_id.to_string(),
         format!(
             "algorithm={ALGORITHM_CHUNKED} sha256={} bytes={} chunks={} expires={}",
-            slot.expected_sha256, slot.expected_size_bytes, slot.chunk_count, slot.expires_at
+            slot.expected_sha256,
+            slot.expected_size_bytes,
+            slot.chunk_count,
+            chrono::DateTime::<chrono::Utc>::from(slot.expires_at)
         ),
     )
     .await;
@@ -720,7 +724,7 @@ pub(super) async fn handle_get_chunk(
         "index": served.index,
         "digestMultibase": served.digest_multibase,
         "data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&served.data),
-        "expiresAt": served.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(served.expires_at).ok(),
     })) {
         Ok(r) => success_response(&doc, r),
         Err(e) => app_error_to_reject(&doc, e),
@@ -773,7 +777,7 @@ pub(super) async fn handle_put_chunk(
         "index": index,
         "stored": outcome.stored,
         "remainingCount": outcome.remaining_count,
-        "expiresAt": outcome.expires_at,
+        "expiresAt": affinidi_time::format_rfc3339(outcome.expires_at).ok(),
     })) {
         Ok(r) => success_response(&doc, r),
         Err(e) => app_error_to_reject(&doc, e),

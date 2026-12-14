@@ -866,7 +866,6 @@ async fn rest_and_trust_task_reach_the_same_consent_decision() {
 async fn signed_bootstrap_request_value(template: &str, context_hint: &str) -> Value {
     use std::collections::BTreeMap;
 
-    use chrono::Duration;
     use vta_sdk::provision_integration::{
         BootstrapAsk, BootstrapRequest, DidTemplateRef, TemplateBootstrapAsk,
     };
@@ -892,7 +891,7 @@ async fn signed_bootstrap_request_value(template: &str, context_hint: &str) -> V
         &seed,
         &client_did,
         [0u8; 16],
-        Duration::minutes(10),
+        std::time::Duration::from_secs(10 * 60),
         None,
         ask,
     )
@@ -1187,7 +1186,12 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let now = chrono::Utc::now();
 
     let wrong = ConsentRequest::new(requests[0].clone())
-        .verify(&ctx.vta_did, &requester.did, &resolver, now)
+        .verify(
+            &ctx.vta_did,
+            &requester.did,
+            &resolver,
+            std::time::SystemTime::from(now),
+        )
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::WrongRecipient { .. })),
@@ -1196,7 +1200,12 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let mut tampered = requests[0].clone();
     tampered["payload"]["requester"] = json!(approver(0x32).did);
     let wrong = ConsentRequest::new(tampered)
-        .verify(&ctx.vta_did, &ops.did, &resolver, now)
+        .verify(
+            &ctx.vta_did,
+            &ops.did,
+            &resolver,
+            std::time::SystemTime::from(now),
+        )
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::ProofInvalid)),
@@ -1204,7 +1213,12 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     );
 
     let verified = ConsentRequest::new(requests[0].clone())
-        .verify(&ctx.vta_did, &ops.did, &resolver, now)
+        .verify(
+            &ctx.vta_did,
+            &ops.did,
+            &resolver,
+            std::time::SystemTime::from(now),
+        )
         .await
         .expect("the VTA's own request verifies");
     assert_eq!(verified.payload().requester, requester.did);

@@ -58,7 +58,6 @@
 //! a transparency log, a peer VTC). Out of scope — the signature is the
 //! prerequisite. See `docs/05-design-notes/vtc-audit-checkpoints.md`.
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,7 +106,8 @@ pub struct AuditCheckpoint {
     pub head_event_id: Uuid,
 
     /// Wall-clock at checkpoint time.
-    pub checkpoint_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub checkpoint_at: std::time::SystemTime,
 
     /// The previous checkpoint's own [`Self::link_hash`], or `None` for the
     /// first. Checkpoints chain too, so **deleting a checkpoint is itself
@@ -139,7 +139,7 @@ pub struct CheckpointClaim {
     pub head: [u8; 32],
     pub entry_count: u64,
     pub head_event_id: Uuid,
-    pub checkpoint_at: DateTime<Utc>,
+    pub checkpoint_at: std::time::SystemTime,
     pub prev_checkpoint: Option<[u8; 32]>,
     pub verification_method: String,
 }
@@ -159,7 +159,7 @@ impl CheckpointClaim {
         out.extend_from_slice(&self.head);
         out.extend_from_slice(&self.entry_count.to_be_bytes());
         out.extend_from_slice(self.head_event_id.as_bytes());
-        let ts = self.checkpoint_at.to_rfc3339();
+        let ts = crate::time::offset_text(self.checkpoint_at);
         out.extend_from_slice(&(ts.len() as u64).to_be_bytes());
         out.extend_from_slice(ts.as_bytes());
         match self.prev_checkpoint {
@@ -257,7 +257,12 @@ impl AuditCheckpoint {
     /// is chronological (matching the audit keyspace's convention).
     #[must_use]
     pub fn storage_key(&self) -> Vec<u8> {
-        format!("{}:{}", self.checkpoint_at.to_rfc3339(), self.checkpoint_id).into_bytes()
+        format!(
+            "{}:{}",
+            crate::time::offset_text(self.checkpoint_at),
+            self.checkpoint_id
+        )
+        .into_bytes()
     }
 }
 
@@ -341,7 +346,7 @@ pub enum CheckpointAudit {
     NoCheckpoints,
     /// The log is consistent with the newest checkpoint.
     Consistent {
-        checkpoint_at: DateTime<Utc>,
+        checkpoint_at: std::time::SystemTime,
         attested_entries: u64,
         /// Chainable entries written *since* the checkpoint. These are
         /// covered by the hash chain but not by any signature — an
@@ -385,7 +390,7 @@ mod sig_b64 {
 #[must_use]
 pub fn genesis_claim(
     checkpoint_id: Uuid,
-    checkpoint_at: DateTime<Utc>,
+    checkpoint_at: std::time::SystemTime,
     verification_method: String,
 ) -> CheckpointClaim {
     CheckpointClaim {
@@ -413,9 +418,7 @@ mod tests {
             head: [n as u8; 32],
             entry_count: n,
             head_event_id: Uuid::from_u128(u128::from(n) + 1000),
-            checkpoint_at: DateTime::parse_from_rfc3339("2026-07-25T10:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            checkpoint_at: affinidi_time::parse_rfc3339("2026-07-25T10:00:00Z").unwrap(),
             prev_checkpoint: prev,
             verification_method: "did:webvh:scid:vtc.example#key-0".into(),
         }
@@ -574,9 +577,7 @@ mod tests {
     fn storage_key_sorts_chronologically() {
         let sk = key(1);
         let mut early = claim(1, None);
-        early.checkpoint_at = DateTime::parse_from_rfc3339("2026-07-25T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        early.checkpoint_at = affinidi_time::parse_rfc3339("2026-07-25T09:00:00Z").unwrap();
         let a = AuditCheckpoint::sign(early, &sk);
         let b = AuditCheckpoint::sign(claim(2, Some(a.link_hash())), &sk);
         assert!(a.storage_key() < b.storage_key());

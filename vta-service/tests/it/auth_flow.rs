@@ -609,7 +609,7 @@ async fn agents_behind_one_address_all_log_in_under_a_tight_auth_limit() {
                     Ok(result) => return result,
                     Err(vta_sdk::error::VtaError::RateLimited { retry_after, .. }) => {
                         let wait = retry_after
-                            .and_then(|at| (at - chrono::Utc::now()).to_std().ok())
+                            .and_then(|at| at.duration_since(affinidi_time::now()).ok())
                             .unwrap_or_default()
                             .max(std::time::Duration::from_millis(200));
                         tokio::time::sleep(wait).await;

@@ -1242,7 +1242,7 @@ pub async fn create_did_webvh(
         // Optionally set as primary DID
         if params.set_primary {
             ctx.did = Some(identity.context_did());
-            ctx.updated_at = now;
+            ctx.updated_at = std::time::SystemTime::from(now);
             crate::contexts::store_context(contexts_ks, &ctx)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1268,8 +1268,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
@@ -1298,7 +1298,7 @@ pub async fn create_did_webvh(
             // keys it already holds — nothing was minted here to report.
             additional_key_ids: std::collections::BTreeMap::new(),
             pre_rotation_key_count: 0,
-            created_at: now,
+            created_at: std::time::SystemTime::from(now),
             did_document: Some(final_did_document),
             log_entry: Some(did_log.clone()),
             did_method: Some(applied.method),
@@ -2067,7 +2067,7 @@ pub async fn create_did_webvh(
     // Optionally set as primary DID
     if params.set_primary {
         ctx.did = Some(identity.context_did());
-        ctx.updated_at = now;
+        ctx.updated_at = std::time::SystemTime::from(now);
         crate::contexts::store_context(contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -2099,8 +2099,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2127,7 +2127,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: now,
+            created_at: std::time::SystemTime::from(now),
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2173,8 +2173,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2212,7 +2212,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: now,
+            created_at: std::time::SystemTime::from(now),
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -3075,8 +3075,8 @@ mod tests {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 1,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             },
         )
         .await

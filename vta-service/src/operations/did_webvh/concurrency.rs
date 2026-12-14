@@ -131,7 +131,7 @@ impl RecordSnapshot {
         Self {
             did: record.did.clone(),
             log_entry_count: record.log_entry_count,
-            updated_at: record.updated_at,
+            updated_at: chrono::DateTime::<chrono::Utc>::from(record.updated_at),
             server_id: record.server_id.clone(),
         }
     }
@@ -155,11 +155,11 @@ impl RecordSnapshot {
                 current: current.log_entry_count,
             });
         }
-        if self.updated_at != current.updated_at {
+        if self.updated_at != chrono::DateTime::<chrono::Utc>::from(current.updated_at) {
             return Err(RaceDetected::UpdatedAtChanged {
                 did: self.did.clone(),
                 expected: self.updated_at,
-                current: current.updated_at,
+                current: chrono::DateTime::<chrono::Utc>::from(current.updated_at),
             });
         }
         if self.server_id != current.server_id {
@@ -230,8 +230,10 @@ mod tests {
             log_entry_count: count,
             pre_rotation_count: 0,
             next_fragment_id: 0,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).unwrap(),
+            created_at: std::time::SystemTime::from(chrono::Utc::now()),
+            updated_at: std::time::SystemTime::from(
+                chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).unwrap(),
+            ),
         }
     }
 

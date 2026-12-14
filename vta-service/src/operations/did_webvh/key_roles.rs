@@ -857,8 +857,8 @@ async fn update_secret(
         // Never stored: only derives the pending update key that signs the
         // identity's first log entry (VTI-KEY-021).
         purpose: Some(vta_sdk::keys::KeyPurpose::DidUpdate),
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     let derived = crate::operations::key_custody::derive_record_key(
         deps.contexts_ks,
@@ -1193,8 +1193,8 @@ async fn commit(
         pre_rotation_count: 1,
         // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
         next_fragment_id: 0,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     webvh_store::store_did(deps.webvh_ks, &record).await?;
     webvh_store::store_did_log(deps.webvh_ks, &prepared.did, &prepared.log_entry).await?;

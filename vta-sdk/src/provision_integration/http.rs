@@ -430,7 +430,6 @@ mod tests {
         use crate::provision_integration::{
             AdminRotationAsk, BootstrapAsk, BootstrapRequest, DidTemplateRef,
         };
-        use chrono::Duration;
 
         let schema =
             vti_specs::schema_index::schema_for(crate::trust_tasks::TASK_PROVISION_INTEGRATION_0_3)
@@ -445,7 +444,7 @@ mod tests {
             &seed,
             &client_did,
             [0x5Au8; 16],
-            Duration::hours(1),
+            std::time::Duration::from_secs(3_600),
             Some("openvtc".into()),
             BootstrapAsk::AdminRotation(AdminRotationAsk {
                 context_hint: Some("openvtc".into()),

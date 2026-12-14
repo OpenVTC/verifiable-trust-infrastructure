@@ -1737,7 +1737,9 @@ async fn handle_members_add(
     let room_id = checked.room_id.to_string();
     let member = checked.member.to_string();
     let actions: Vec<String> = checked.actions.0.iter().map(|a| a.to_string()).collect();
-    let valid_until = rfc3339(vta_sdk::tt_time::to_chrono(&checked.valid_until));
+    let valid_until = rfc3339(chrono::DateTime::<chrono::Utc>::from(
+        checked.valid_until.system_time(),
+    ));
 
     let room = match owned(state, &doc, &room_id, c::ADD_NOT_FOUND).await {
         Ok(r) => r,

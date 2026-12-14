@@ -77,9 +77,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c066d15b8f9954180161ddbc8ce0e36b732db9e1ea72edf5472d8d3c0335bd7"
+checksum = "2a6e9d39af0475026cb54f3e5c5de2a7a592c38c717b74397b7c90c231a71fb2"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -129,9 +129,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-webs"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1629828194d2395b1244d0e019590602057f1dd8f18a6952ce1ce4284e1deb29"
+checksum = "becc2c8dc17ecfc444be094860cf9d9ccdc9c63a2ad6be59a0828f200bfd92d7"
 dependencies = [
  "affinidi-cesr",
  "affinidi-crypto",
@@ -165,13 +165,13 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri-core"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9604a0632c6db888ac9cbc664f67fcce4b533bfcda6ca69580ab84f318e5f0b4"
+checksum = "e8bea4f5997b94cd8928d5d865206a5f56f3e5ee24861cdd5558cdd82214718f"
 dependencies = [
  "affinidi-cesr",
  "affinidi-keri-crypto",
- "chrono",
+ "affinidi-time",
  "ciborium",
  "indexmap 2.14.0",
  "rmp-serde",
@@ -182,9 +182,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-keri-crypto"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5709323671506618c8e801bce16adb3da7ac3fe757fd700aabbde22502e86d"
+checksum = "ac0f93d566fd5458efe9e8ea65423855776bd5cb435974590effdf8c0bb942e6"
 dependencies = [
  "affinidi-cesr",
  "argon2",
@@ -592,10 +592,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c673075a2e0e5f4a1dde27ce9dee1ea4558c7ffe648f576438a20ca1d2acc4b0"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -992,9 +990,9 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30a75e12984f5080c1230e4c40c50fc433e58ce2b400eefba0aa6d32bc225f17"
+checksum = "e2981c2c397d79e8f5a0eba05e7af27cc76f3437c289e5eb57201478482eaab5"
 dependencies = [
  "affinidi-did-common",
  "didwebvh-rs",

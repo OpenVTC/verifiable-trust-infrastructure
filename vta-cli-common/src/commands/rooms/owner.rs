@@ -130,7 +130,7 @@ pub async fn cmd_rooms_owner_group_remove(
                 member,
                 signing_key_id,
                 mirrors,
-                until,
+                until.map(std::time::SystemTime::from),
                 reason,
             )
         })

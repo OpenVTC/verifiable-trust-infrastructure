@@ -115,8 +115,8 @@ fn build_serverless_webvh_record(did: &str) -> WebvhDidRecord {
         log_entry_count: 1,
         pre_rotation_count: 1,
         next_fragment_id: 2,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     }
 }
 

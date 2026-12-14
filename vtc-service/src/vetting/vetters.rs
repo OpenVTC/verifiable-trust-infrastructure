@@ -229,10 +229,10 @@ pub async fn grant_rows(state: &AppState) -> Result<Vec<VetterGrantRow>, AppErro
                 profile: profiles.get(&row.subject_did).map(|p| p.summary()),
                 member_did: row.subject_did,
                 credential_id: row.credential_id,
-                valid_from: row.created_at,
-                valid_until: row.valid_until,
+                valid_from: std::time::SystemTime::from(row.created_at),
+                valid_until: row.valid_until.map(std::time::SystemTime::from),
                 revoked: row.revoked_at.is_some(),
-                revoked_at: row.revoked_at,
+                revoked_at: row.revoked_at.map(std::time::SystemTime::from),
             })
             .collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.valid_from));

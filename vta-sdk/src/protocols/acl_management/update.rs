@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::acl::ApproveScope;
@@ -47,7 +46,9 @@ pub struct UpdateAclBody {
     /// (the store keeps epoch seconds; see [`super::entry::to_epoch`]).
     /// Omitted leaves the expiry unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub expires_at: Option<std::time::SystemTime>,
     /// Optional human-readable rationale, recorded with the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

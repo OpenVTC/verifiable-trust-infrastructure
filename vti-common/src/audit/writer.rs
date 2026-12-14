@@ -7,7 +7,6 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::sync::Mutex;
@@ -81,7 +80,12 @@ enum ChainHeadState {
 /// prefix-iter scan walks rows in time order. Visible to other
 /// modules for migration helpers.
 pub fn envelope_storage_key<E>(env: &AuditEnvelope<E>) -> Vec<u8> {
-    format!("{}:{}", env.timestamp.to_rfc3339(), env.event_id).into_bytes()
+    format!(
+        "{}:{}",
+        crate::time::offset_text(env.timestamp),
+        env.event_id
+    )
+    .into_bytes()
 }
 
 /// Persistent writer that combines an `audit` keyspace with the
@@ -268,7 +272,7 @@ where
             event_id: Uuid::new_v4(),
             event_version: EVENT_VERSION,
             schema_version: SCHEMA_VERSION,
-            timestamp: Utc::now(),
+            timestamp: affinidi_time::now(),
             audit_key_id: key.key_id,
             actor_did_hash,
             actor_did_plain: Some(actor_did.to_string()),
@@ -892,7 +896,7 @@ mod tests {
         let writer = f.writer.clone().with_storage_key(|env| {
             format!(
                 "log:{:020}:{}",
-                env.timestamp.timestamp().max(0),
+                affinidi_time::unix_seconds(env.timestamp).max(0),
                 env.event_id
             )
             .into_bytes()
@@ -909,7 +913,7 @@ mod tests {
             .with_storage_key(|env| {
                 format!(
                     "log:{:020}:{}",
-                    env.timestamp.timestamp().max(0),
+                    affinidi_time::unix_seconds(env.timestamp).max(0),
                     env.event_id
                 )
                 .into_bytes()

@@ -307,7 +307,8 @@ pub async fn vetting_facts(
     for vc in vetting_credentials(vp, &requirements.statement_type) {
         let id = vc.get("id").and_then(JsonValue::as_str).map(str::to_string);
         let issuer = issuer_of(vc);
-        let verified = match verify_statement(vc, now, &resolver).await {
+        let verified = match verify_statement(vc, std::time::SystemTime::from(now), &resolver).await
+        {
             Ok(v) => v,
             Err(e) => {
                 warn!(
@@ -360,7 +361,7 @@ pub async fn vetting_facts(
             state,
             verified.issuer(),
             &requirements.eligible_vetters.role,
-            verified.valid_from(),
+            chrono::DateTime::<chrono::Utc>::from(verified.valid_from()),
         )
         .await?;
         // A withdrawal notice counts only against a statement with the notice's
@@ -414,7 +415,7 @@ pub async fn vetting_facts(
         statements.push(fact);
     }
 
-    let evaluation = evaluate(requirements, &to_count, now);
+    let evaluation = evaluate(requirements, &to_count, std::time::SystemTime::from(now));
     for fact in &mut statements {
         let Some(id) = fact.id.as_deref() else {
             continue;
@@ -493,7 +494,11 @@ fn hidden_without_proof(
     );
     // Nothing counted: the count's own verdict on the empty set, so the consistency members read
     // as any other unmet criterion's do.
-    let evaluation = evaluate(&selected.requirements, &[], now);
+    let evaluation = evaluate(
+        &selected.requirements,
+        &[],
+        std::time::SystemTime::from(now),
+    );
     VettingFacts {
         criterion_id: selected.criterion_id,
         requirements_digest: selected.digest,

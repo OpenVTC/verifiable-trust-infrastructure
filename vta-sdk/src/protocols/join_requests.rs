@@ -35,7 +35,6 @@
 //!   body is the TrustTask document; the authcrypt sender authenticates
 //!   the holder (no separate signature needed).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -511,7 +510,9 @@ pub struct JoinRequestStatusResponseBody {
     ///
     /// `None` on a request decided before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub decided_at: Option<std::time::SystemTime>,
     /// Whether the community holds the applicant's acknowledgement that the
     /// membership credential arrived. Present only for an `approved` request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,7 +527,9 @@ pub struct JoinRequestStatusResponseBody {
     /// [`CredentialResend::RateLimited`], and absent there when no further
     /// re-delivery will be honoured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+    pub retry_after: Option<std::time::SystemTime>,
 }
 
 /// The refusal code on the **admin** reject path.

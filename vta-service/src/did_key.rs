@@ -306,8 +306,8 @@ async fn import_ed25519_did_key(
         seed_id: None,
         origin: KeyOrigin::Imported,
         purpose: Some(purpose),
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     // The secret before the record that names it: a run that dies between
     // the two leaves an unreferenced secret, never a record with none.

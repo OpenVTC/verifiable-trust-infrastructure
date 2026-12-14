@@ -272,7 +272,7 @@ pub async fn register_did_with_server(
     //    (including the `services` runtime mutations) using this mnemonic.
     record.server_id = params.server_id.clone();
     record.mnemonic = response.mnemonic;
-    record.updated_at = Utc::now();
+    record.updated_at = std::time::SystemTime::from(Utc::now());
     let log_entry_count = record.log_entry_count;
     webvh_store::store_did(deps.webvh_ks, &record).await?;
 
@@ -384,8 +384,8 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         }
     }
 
@@ -395,8 +395,8 @@ mod tests {
             id: id.into(),
             did: format!("did:web:{id}.example"),
             label: None,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         }
     }
 

@@ -471,7 +471,7 @@ impl VtaClient {
         member: &str,
         signing_key_id: Option<&str>,
         mirrors: &[String],
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        until: Option<std::time::SystemTime>,
         reason: Option<&str>,
     ) -> Result<vti_specs::rooms::owner::group::remove::v0_5::Response, VtaError> {
         let mut payload = json!({
@@ -486,7 +486,9 @@ impl VtaClient {
             payload["mirrors"] = json!(mirrors);
         }
         if let Some(u) = until {
-            payload["until"] = json!(u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            let until = crate::tt_time::rfc3339_secs(u)
+                .map_err(|e| VtaError::Validation(format!("until: {e}")))?;
+            payload["until"] = json!(until);
         }
         if let Some(r) = reason {
             payload["reason"] = json!(r);
@@ -654,7 +656,7 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         subject: &str,
-        valid_until: Option<chrono::DateTime<chrono::Utc>>,
+        valid_until: Option<std::time::SystemTime>,
     ) -> Result<vti_specs::rooms::owner::invite::v0_1::Response, VtaError> {
         use vti_specs::rooms::owner::invite::v0_1::Payload;
         let payload = Payload::builder()
@@ -682,7 +684,7 @@ impl VtaClient {
         room_id: &str,
         signing_key_id: &str,
         subject: &str,
-        valid_until: Option<chrono::DateTime<chrono::Utc>>,
+        valid_until: Option<std::time::SystemTime>,
     ) -> Result<vti_specs::rooms::owner::issue_membership::v0_1::Response, VtaError> {
         use vti_specs::rooms::owner::issue_membership::v0_1::Payload;
         let payload = Payload::builder()
@@ -717,7 +719,7 @@ impl VtaClient {
         signing_key_id: &str,
         subject: &str,
         actions: Vec<RoomAction>,
-        valid_until: chrono::DateTime<chrono::Utc>,
+        valid_until: std::time::SystemTime,
     ) -> Result<vti_specs::rooms::owner::issue_authority::v0_2::Response, VtaError> {
         let payload =
             room_issue_authority_payload(room_id, signing_key_id, subject, actions, valid_until)?;
@@ -742,7 +744,7 @@ impl VtaClient {
         signing_key_id: &str,
         subject: &str,
         actions: Vec<RoomAction>,
-        valid_until: chrono::DateTime<chrono::Utc>,
+        valid_until: std::time::SystemTime,
         purposes: &crate::acl::PurposeScope,
     ) -> Result<vti_specs::rooms::owner::issue_authority::v0_3::Response, VtaError> {
         let mut payload = serde_json::to_value(room_issue_authority_payload(
@@ -1410,7 +1412,7 @@ fn room_register_payload(
 /// A caller's `valid_until` in the document's form. Refused, not clamped, if
 /// RFC 3339 cannot write it (a year past 9999).
 fn valid_until_timestamp(
-    valid_until: chrono::DateTime<chrono::Utc>,
+    valid_until: std::time::SystemTime,
 ) -> Result<affinidi_time::Rfc3339Timestamp, VtaError> {
     crate::tt_time::to_timestamp(valid_until)
         .map_err(|e| VtaError::Validation(format!("validUntil: {e}")))
@@ -1422,7 +1424,7 @@ fn room_issue_authority_payload(
     signing_key_id: &str,
     subject: &str,
     actions: Vec<RoomAction>,
-    valid_until: chrono::DateTime<chrono::Utc>,
+    valid_until: std::time::SystemTime,
 ) -> Result<vti_specs::rooms::owner::issue_authority::v0_2::Payload, VtaError> {
     use vti_specs::rooms::owner::issue_authority::v0_2::Payload;
     // The schema requires at least one action; say so here, in words, rather than
@@ -1512,7 +1514,7 @@ mod tests {
     /// action list a careless consumer chooses between. Neither is sent.
     #[test]
     fn an_authority_grant_with_no_action_is_refused_before_it_is_sent() {
-        let until = chrono::Utc::now() + chrono::Duration::days(30);
+        let until = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 30);
         let err =
             room_issue_authority_payload("did:key:zRoom", "key-1", "did:key:zA", vec![], until)
                 .expect_err("an empty action list is refused");
@@ -1585,7 +1587,7 @@ pub fn unsigned_room_request(
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "recipient": host,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     if let Some(i) = issuer {
@@ -1649,7 +1651,7 @@ pub fn unsigned_community_request(
         "type": type_uri,
         "issuer": issuer,
         "recipient": community,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .map_err(|e| VtaError::Validation(format!("not a request act completes: {e}")))

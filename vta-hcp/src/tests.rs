@@ -506,16 +506,18 @@ async fn hcp_decision_21_token_expires_at_equals_the_grants_expires_at() {
     let h = Harness::new();
     let now = Utc::now();
     let issued = issue(&h, "t-life", now).await;
-    let expires = vta_sdk::tt_time::to_chrono(&issued.grant.expires_at.clone().expect("temporary"));
+    let expires = chrono::DateTime::<chrono::Utc>::from(
+        (issued.grant.expires_at.clone().expect("temporary")).system_time(),
+    );
     assert_eq!(issued.token_expires_at, expires);
     assert_eq!(
-        expires - vta_sdk::tt_time::to_chrono(&issued.grant.issued_at.0),
+        expires - chrono::DateTime::<chrono::Utc>::from(issued.grant.issued_at.0.system_time()),
         Duration::hours(4)
     );
     let token = issued.token.expose().to_owned();
     let response = issued.into_response().unwrap();
     assert_eq!(
-        vta_sdk::tt_time::to_chrono(&response.token_expires_at.0),
+        chrono::DateTime::<chrono::Utc>::from(response.token_expires_at.0.system_time()),
         expires
     );
     assert_eq!(response.access_token.as_str(), token);

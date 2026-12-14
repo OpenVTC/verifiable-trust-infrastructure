@@ -149,7 +149,9 @@ pub(super) async fn handle_subscribe(
         &requested,
         resume_token,
         parent_thread,
-        doc.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+        doc.expires_at
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
     )
     .await
     {

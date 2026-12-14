@@ -398,9 +398,13 @@ async fn a_community_vets_applicants_through_members_it_names_vetters() {
     // Carol names the statement by id and digest; only its signer can
     // withdraw it.
     let resolver = TrustTaskVmResolver::did_key_only();
-    let carols_statement = verify_statement(&from_carol, Utc::now(), &resolver)
-        .await
-        .unwrap();
+    let carols_statement = verify_statement(
+        &from_carol,
+        std::time::SystemTime::from(Utc::now()),
+        &resolver,
+    )
+    .await
+    .unwrap();
     let (status, body) = c
         .post_document(
             CAROL_SEED,
@@ -932,7 +936,7 @@ impl Community {
                 role: "vetter",
                 challenge: &request_id,
                 domain: &applicant.did,
-                now: Utc::now(),
+                now: std::time::SystemTime::from(Utc::now()),
             },
             &resolver,
         )
@@ -1004,8 +1008,8 @@ impl Community {
                 community: self.did.clone(),
                 challenge: challenge.clone(),
                 domain: self.did.clone(),
-                issued_at: Utc::now(),
-                validity: Duration::minutes(15),
+                issued_at: std::time::SystemTime::from(Utc::now()),
+                validity: std::time::Duration::from_secs(15 * 60),
                 claims: vec![
                     VettingCardClaim::try_from(
                         VettingCardClaim::builder()
@@ -1032,7 +1036,7 @@ impl Community {
             challenge: &challenge,
             domain: &self.did,
             required_claims: &required,
-            now: Utc::now(),
+            now: std::time::SystemTime::from(Utc::now()),
         };
         let checked: VerifiedVettingCard = verify_card(&card, &expectations, &resolver)
             .await
@@ -1057,8 +1061,8 @@ impl Community {
                     declared_relationship: Some(VettingRelationship::None),
                     attestation_text_digest: None,
                 },
-                valid_from: now,
-                valid_until: now + Duration::days(90),
+                valid_from: std::time::SystemTime::from(now),
+                valid_until: std::time::SystemTime::from(now + Duration::days(90)),
                 session: session.clone(),
             },
             &vetter.key,
@@ -1068,16 +1072,24 @@ impl Community {
 
         // Applicant: the statement verifies and attests to the card she showed.
         let own_card = verify_card(&card, &expectations, &resolver).await.unwrap();
-        verify_statement(&statement, Utc::now(), &resolver)
-            .await
-            .expect("the statement verifies")
-            .check_against_card(&own_card)
-            .expect("the statement is about the card the applicant showed");
-        verify_statement(&statement, Utc::now(), &resolver)
-            .await
-            .unwrap()
-            .check_against_session(&session)
-            .expect("the statement cites the session it was made in");
+        verify_statement(
+            &statement,
+            std::time::SystemTime::from(Utc::now()),
+            &resolver,
+        )
+        .await
+        .expect("the statement verifies")
+        .check_against_card(&own_card)
+        .expect("the statement is about the card the applicant showed");
+        verify_statement(
+            &statement,
+            std::time::SystemTime::from(Utc::now()),
+            &resolver,
+        )
+        .await
+        .unwrap()
+        .check_against_session(&session)
+        .expect("the statement cites the session it was made in");
         statement
     }
 

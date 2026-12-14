@@ -254,7 +254,7 @@ async fn send_notice(state: &AppState, recipient: &str, payload: &Value) -> Resu
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         crate::server::REMOVAL_NOTICE_DELIVER_BY,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
     // An administrator who is away still needs to hear of it: the long window.
@@ -515,7 +515,7 @@ pub async fn right_ratify(
     let resource = ops::parse_resource(pj["resource"].as_str().unwrap_or_default())?;
     let subject = pj["subject"].as_str().unwrap_or_default().to_string();
     ops::did_core("subject", &subject)?;
-    let read_at = vta_sdk::tt_time::to_chrono(&p.break_glass_at);
+    let read_at = chrono::DateTime::<chrono::Utc>::from(p.break_glass_at.system_time());
     let statement = p.statement.as_ref().map(|s| s.to_string());
 
     let _guard = store::write_lock().await;

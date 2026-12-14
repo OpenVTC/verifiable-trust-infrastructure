@@ -64,9 +64,15 @@ async fn write(f: &Fixture, n: usize) {
 }
 
 async fn emit(f: &Fixture) -> Option<AuditCheckpoint> {
-    emit_checkpoint(&f.audit, &f.checkpoints, &signer(), VM, Utc::now())
-        .await
-        .expect("emit")
+    emit_checkpoint(
+        &f.audit,
+        &f.checkpoints,
+        &signer(),
+        VM,
+        affinidi_time::now(),
+    )
+    .await
+    .expect("emit")
 }
 
 /// The chained rows, oldest first.
@@ -111,9 +117,15 @@ async fn a_shortened_log_is_truncation_and_is_never_signed_over() {
     let found = verify(&f.audit, &f.checkpoints, &keys()).await;
     assert_eq!(found.status, "truncated", "{found:?}");
     assert!(
-        emit_checkpoint(&f.audit, &f.checkpoints, &signer(), VM, Utc::now())
-            .await
-            .is_err(),
+        emit_checkpoint(
+            &f.audit,
+            &f.checkpoints,
+            &signer(),
+            VM,
+            affinidi_time::now()
+        )
+        .await
+        .is_err(),
         "a count below a signed one must never be signed"
     );
 }
@@ -158,7 +170,7 @@ async fn an_honest_retention_sweep_is_not_truncation() {
             &PruneWatermark {
                 head: hex::encode(swept.last().expect("swept").1.entry_hash),
                 pruned_entries: swept.len(),
-                pruned_at: Utc::now().to_rfc3339(),
+                pruned_at: vta_sdk::tt_time::now_rfc3339_offset(),
             },
         )
         .await
@@ -223,7 +235,7 @@ async fn sweep_oldest(f: &Fixture, n: usize) {
             &PruneWatermark {
                 head: hex::encode(swept.last().expect("swept").1.entry_hash),
                 pruned_entries: before + swept.len(),
-                pruned_at: Utc::now().to_rfc3339(),
+                pruned_at: vta_sdk::tt_time::now_rfc3339_offset(),
             },
         )
         .await
@@ -344,7 +356,7 @@ async fn a_last_checkpoint_under_another_key_is_measured_from_the_whole_log() {
     let f = fixture();
     write(&f, 2).await;
     let other = SigningKey::from_bytes(&[8; 32]);
-    emit_checkpoint(&f.audit, &f.checkpoints, &other, VM, Utc::now())
+    emit_checkpoint(&f.audit, &f.checkpoints, &other, VM, affinidi_time::now())
         .await
         .expect("emit")
         .expect("checkpoint");

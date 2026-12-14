@@ -198,7 +198,7 @@ async fn hcp_5_2_3_a_person_declared_entry_appears_in_the_next_query() {
                 .grant
                 .expires_at
                 .as_ref()
-                .map(vta_sdk::tt_time::to_chrono)
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         ))
     );
     assert_eq!(ev.retrieval_id.as_deref(), r["retrievalId"].as_str());
@@ -661,7 +661,9 @@ async fn hcp_7_6_use_until_is_at_most_an_hour_and_never_past_the_grant() {
     let now = Utc::now();
     create(&h, "Window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-u", now).await;
-    let expires = vta_sdk::tt_time::to_chrono(&issued.grant.expires_at.clone().unwrap());
+    let expires = chrono::DateTime::<chrono::Utc>::from(
+        (issued.grant.expires_at.clone().unwrap()).system_time(),
+    );
 
     let r = query(&h, "t-u", &issued, "seat", None, now).await.unwrap();
     let got: DateTime<Utc> = r["entries"][0]["useUntil"]

@@ -14,7 +14,6 @@
 use std::path::PathBuf;
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,8 +97,10 @@ pub struct BundleRecord {
     pub bundle_id: Uuid,
     pub kind: BundleKind,
     pub state: BundleState,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: std::time::SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: std::time::SystemTime,
     /// DID of the super-admin who initiated the bundle. Every
     /// non-`initiate-*` mutation checks `auth.did == created_by`.
     pub created_by: String,
@@ -248,8 +249,8 @@ mod tests {
             bundle_id: id,
             kind: BundleKind::Export,
             state: BundleState::ExportReady,
-            created_at: Utc::now(),
-            expires_at: Utc::now(),
+            created_at: affinidi_time::now(),
+            expires_at: affinidi_time::now(),
             created_by: "did:example:admin".into(),
             algorithm: "stream".into(),
             expected_sha256: "deadbeef".into(),
@@ -272,8 +273,8 @@ mod tests {
             bundle_id: id,
             kind: BundleKind::Import,
             state: BundleState::ImportPending,
-            created_at: Utc::now(),
-            expires_at: Utc::now(),
+            created_at: affinidi_time::now(),
+            expires_at: affinidi_time::now(),
             created_by: "did:example:admin".into(),
             algorithm: "stream".into(),
             expected_sha256: "feedface".into(),
@@ -293,8 +294,8 @@ mod tests {
             bundle_id: Uuid::new_v4(),
             kind,
             state,
-            created_at: Utc::now(),
-            expires_at: Utc::now(),
+            created_at: affinidi_time::now(),
+            expires_at: affinidi_time::now(),
             created_by: "did:example:admin".into(),
             algorithm: "stream".into(),
             expected_sha256: "0".into(),

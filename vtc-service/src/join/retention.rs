@@ -239,8 +239,11 @@ async fn sweep_all(
     // VTI-OPS-026: the accepted-id record is bounded by the acceptance window.
     // Its deadline (~11 minutes) is far shorter than this sweep's cadence, which
     // costs only storage — `claim` already treats an expired record as absent.
-    let accepted_ids =
-        crate::trust_tasks::accepted_ids::sweep_expired(accepted_ids_ks, now).await?;
+    let accepted_ids = crate::trust_tasks::accepted_ids::sweep_expired(
+        accepted_ids_ks,
+        std::time::SystemTime::from(now),
+    )
+    .await?;
     let step_up_marks = crate::acl::bound_step_up::sweep_expired(step_up_marks_ks, now).await?;
     if challenges + offers + failed_jobs + accepted_ids + step_up_marks > 0 {
         info!(

@@ -185,7 +185,7 @@ async fn hcp_8_6_a_delivered_notice_does_not_cut_another_grants_copies() {
             g2.grant
                 .expires_at
                 .as_ref()
-                .map(vta_sdk::tt_time::to_chrono)
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         )),
         "G2's copies stay usable until their own useUntil"
     );
@@ -222,7 +222,7 @@ async fn hcp_8_6_an_abandoned_notice_does_not_revive_delivered_copies() {
         g2.grant
             .expires_at
             .as_ref()
-            .map(vta_sdk::tt_time::to_chrono),
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
     );
     assert!(g2_until > secs(delivered));
     assert_eq!(
@@ -428,7 +428,10 @@ async fn hcp_6_2_4_a_clients_create_records_its_copys_use_until() {
         row.event.use_until,
         Some(use_until(
             t0,
-            g.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono)
+            g.grant
+                .expires_at
+                .as_ref()
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
         ))
     );
     assert_eq!(row.event.version, Some(1));
@@ -480,7 +483,10 @@ async fn hcp_7_6_an_entrys_valid_until_applies_first() {
     };
     let hour = use_until(
         t0,
-        g.grant.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+        g.grant
+            .expires_at
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
     );
     assert_eq!(until_of("Window seat until the trip"), at(valid));
     assert_eq!(until_of("Window seat"), at(hour));

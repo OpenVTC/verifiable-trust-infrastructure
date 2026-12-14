@@ -1675,7 +1675,7 @@ pub(super) async fn commit_local(
     let entries = u32::try_from(entries).unwrap_or(u32::MAX);
     if record.log_entry_count != entries {
         record.log_entry_count = entries;
-        record.updated_at = Utc::now();
+        record.updated_at = std::time::SystemTime::from(Utc::now());
         webvh_store::store_did(deps.webvh_ks, &record).await?;
     }
     if hosted {

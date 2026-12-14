@@ -2244,8 +2244,8 @@ mod tests {
                     parent: None,
                     base_path: format!("m/26'/2'/{i}'"),
                     index: i as u32,
-                    created_at: now,
-                    updated_at: now,
+                    created_at: std::time::SystemTime::from(now),
+                    updated_at: std::time::SystemTime::from(now),
                     context_policy: None,
                 },
             )
@@ -5409,8 +5409,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Derived,
             purpose: Some(purpose),
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         };
         keys_ks
             .insert(crate::keys::store_key(key_id), &record)

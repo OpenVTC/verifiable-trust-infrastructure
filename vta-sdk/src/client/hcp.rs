@@ -378,14 +378,15 @@ impl VtaClient {
     pub async fn hcp_management_client_remove(
         &self,
         did: &str,
-        compromised: Option<Option<chrono::DateTime<chrono::Utc>>>,
+        compromised: Option<Option<std::time::SystemTime>>,
     ) -> Result<management_client_set::Response, VtaError> {
         let mut payload = serde_json::json!({ "action": "remove", "did": did });
         if let Some(since) = compromised {
             payload["compromised"] = Value::Bool(true);
             if let Some(since) = since {
-                payload["compromisedSince"] =
-                    Value::String(since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                let since = crate::tt_time::rfc3339_secs(since)
+                    .map_err(|e| VtaError::Validation(format!("compromisedSince: {e}")))?;
+                payload["compromisedSince"] = Value::String(since);
             }
         }
         self.management_client_set(&payload).await

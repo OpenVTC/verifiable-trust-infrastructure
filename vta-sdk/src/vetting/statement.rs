@@ -30,7 +30,6 @@
 //! that issues them.
 
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredential, VETTED_V1};
 use serde_json::Value;
 
@@ -62,9 +61,9 @@ pub struct StatementDraft {
     /// The attestation: `credentialSubject.object.value`.
     pub value: VettedObjectValue,
     /// Normally now.
-    pub valid_from: DateTime<Utc>,
+    pub valid_from: std::time::SystemTime,
     /// `validFrom` + the community's `maxStatementAge`.
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: std::time::SystemTime,
     /// The `vetting/session` document that opened the session, exactly as the
     /// vetter sent it. Its `id` becomes `taskContext` and its task digest
     /// `taskDigestMultibase`, so the two cannot disagree.
@@ -113,8 +112,8 @@ pub async fn sign_statement(draft: StatementDraft, signer: &Secret) -> Result<Va
         draft.subject,
         value,
         &draft.session,
-        draft.valid_from,
-        Some(draft.valid_until),
+        super::dtg_instant(draft.valid_from),
+        Some(super::dtg_instant(draft.valid_until)),
     )
     .map_err(|e| malformed(e.to_string()))?
     .with_id(draft.id);
@@ -137,8 +136,8 @@ pub struct VerifiedVettingStatement {
     issuer_scope: IssuerScope,
     subject: String,
     value: VettedObjectValue,
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: std::time::SystemTime,
+    valid_until: std::time::SystemTime,
     task_context: String,
     task_digest_multibase: String,
     has_status: bool,
@@ -173,12 +172,12 @@ impl VerifiedVettingStatement {
     }
     /// Start of validity.
     #[must_use]
-    pub fn valid_from(&self) -> DateTime<Utc> {
+    pub fn valid_from(&self) -> std::time::SystemTime {
         self.valid_from
     }
     /// End of validity.
     #[must_use]
-    pub fn valid_until(&self) -> DateTime<Utc> {
+    pub fn valid_until(&self) -> std::time::SystemTime {
         self.valid_until
     }
     /// The `vetting/session` document id.
@@ -274,7 +273,7 @@ impl VerifiedVettingStatement {
 /// [`VettingError::Proof`] or [`VettingError::WrongSigner`].
 pub async fn verify_statement(
     value: &Value,
-    now: DateTime<Utc>,
+    now: std::time::SystemTime,
     resolver: &TrustTaskVmResolver,
 ) -> Result<VerifiedVettingStatement, VettingError> {
     let malformed = |detail: String| VettingError::Malformed { what: WHAT, detail };
@@ -314,8 +313,15 @@ pub async fn verify_statement(
         .to_string();
     let valid_until = credential
         .valid_until()
+        .map(std::time::SystemTime::from)
         .ok_or_else(|| malformed("no validUntil — statements are bounded evidence".into()))?;
-    if credential.valid_from() > now + CLOCK_SKEW || now > valid_until {
+    let valid_from = std::time::SystemTime::from(credential.valid_from());
+    // A `now` past what the platform holds is outside the window.
+    if now
+        .checked_add(CLOCK_SKEW)
+        .is_none_or(|latest| valid_from > latest)
+        || now > valid_until
+    {
         return Err(VettingError::Expired(WHAT));
     }
     let issuer = credential.issuer().to_string();
@@ -334,7 +340,7 @@ pub async fn verify_statement(
         issuer_scope: credential.issuer_scope(),
         subject: statement.id.clone(),
         value: vetted,
-        valid_from: credential.valid_from(),
+        valid_from,
         valid_until,
         task_context,
         task_digest_multibase,
@@ -353,7 +359,6 @@ pub(crate) mod tests {
         verify_card,
     };
     use crate::vetting::test_support::{did, secret};
-    use chrono::Duration;
     use serde_json::json;
 
     pub(crate) fn vetted_value(commitment: &str, card_digest: &str) -> VettedObjectValue {
@@ -385,7 +390,7 @@ pub(crate) mod tests {
     }
 
     async fn verified_card(applicant: &Secret, vetter: &Secret) -> VerifiedVettingCard {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let signed = sign_card(draft(applicant, vetter, now), applicant)
             .await
             .unwrap();
@@ -413,7 +418,7 @@ pub(crate) mod tests {
         subject: &str,
         value: VettedObjectValue,
     ) -> StatementDraft {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         StatementDraft {
             id: "urn:uuid:statement-1".into(),
             issuer: did(vetter),
@@ -421,7 +426,7 @@ pub(crate) mod tests {
             subject: subject.into(),
             value,
             valid_from: now,
-            valid_until: now + Duration::days(120),
+            valid_until: now + std::time::Duration::from_secs(86_400 * 120),
             session: session_document(&did(vetter), subject),
         }
     }
@@ -459,9 +464,13 @@ pub(crate) mod tests {
                 .is_none()
         );
 
-        let verified = verify_statement(&signed, Utc::now(), &TrustTaskVmResolver::did_key_only())
-            .await
-            .unwrap();
+        let verified = verify_statement(
+            &signed,
+            affinidi_time::now(),
+            &TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap();
         assert_eq!(verified.issuer(), did(&vetter));
         assert_eq!(verified.issuer_scope(), IssuerScope::Directed);
         assert_eq!(verified.value().method, VettingMethod::Video);
@@ -484,9 +493,13 @@ pub(crate) mod tests {
             .await
             .unwrap();
         signed["credentialSubject"]["object"]["value"]["method"] = json!("inPerson");
-        let err = verify_statement(&signed, Utc::now(), &TrustTaskVmResolver::did_key_only())
-            .await
-            .unwrap_err();
+        let err = verify_statement(
+            &signed,
+            affinidi_time::now(),
+            &TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VettingError::Proof { .. }), "{err:?}");
     }
 
@@ -498,9 +511,13 @@ pub(crate) mod tests {
         let signed = sign_statement(statement_draft(&vetter, &did(&applicant), e), &vetter)
             .await
             .unwrap();
-        let verified = verify_statement(&signed, Utc::now(), &TrustTaskVmResolver::did_key_only())
-            .await
-            .unwrap();
+        let verified = verify_statement(
+            &signed,
+            affinidi_time::now(),
+            &TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             verified.check_against_card(&card),
             Err(VettingError::Binding("identityCommitment"))
@@ -524,7 +541,7 @@ pub(crate) mod tests {
         let signed = sign_statement(statement_draft(&vetter, &did(&applicant), e), &vetter)
             .await
             .unwrap();
-        let later = Utc::now() + Duration::days(200);
+        let later = affinidi_time::now() + std::time::Duration::from_secs(86_400 * 200);
         let err = verify_statement(&signed, later, &TrustTaskVmResolver::did_key_only())
             .await
             .unwrap_err();
@@ -547,14 +564,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_statement_under_another_predicate_is_not_a_vetting_statement() {
         let (applicant, vetter) = (secret(1), secret(2));
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut vsc = DTGCredential::new_endorses_vsc(
             did(&vetter),
             IssuerScope::Directed,
             did(&applicant),
             serde_json::to_value(vetted_value("zC", "zD")).unwrap(),
-            now,
-            Some(now + Duration::days(30)),
+            now.into(),
+            Some((now + std::time::Duration::from_secs(86_400 * 30)).into()),
         )
         .unwrap()
         .with_id("urn:uuid:not-a-vetting".to_string());
@@ -571,7 +588,7 @@ pub(crate) mod tests {
     /// A community recording its own identity check: none of the vetter-only
     /// members.
     async fn community_desk_check(community: &Secret, subject: &str) -> Value {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let mut value = vetted_value("zC", "zD");
         value.community = did(community);
         value.identity_commitment = None;
@@ -591,8 +608,8 @@ pub(crate) mod tests {
             subject.into(),
             serde_json::to_value(&value).unwrap(),
             &request,
-            now,
-            Some(now + Duration::days(365)),
+            now.into(),
+            Some((now + std::time::Duration::from_secs(86_400 * 365)).into()),
         )
         .unwrap()
         .with_id("urn:uuid:desk-check-1".to_string());
@@ -618,9 +635,13 @@ pub(crate) mod tests {
             assert!(value.get(member).is_none(), "{member}");
         }
 
-        let verified = verify_statement(&signed, Utc::now(), &TrustTaskVmResolver::did_key_only())
-            .await
-            .unwrap();
+        let verified = verify_statement(
+            &signed,
+            affinidi_time::now(),
+            &TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .unwrap();
         assert_eq!(verified.issuer(), did(&community));
         assert_eq!(verified.issuer_scope(), IssuerScope::Public);
         assert!(verified.value().has_no_vetter_members());
@@ -649,9 +670,13 @@ pub(crate) mod tests {
         .unwrap();
         signed["proof"] = json!([first, serde_json::to_value(second).unwrap()]);
 
-        let verified = verify_statement(&signed, Utc::now(), &TrustTaskVmResolver::did_key_only())
-            .await
-            .expect("a proof-set statement verifies");
+        let verified = verify_statement(
+            &signed,
+            affinidi_time::now(),
+            &TrustTaskVmResolver::did_key_only(),
+        )
+        .await
+        .expect("a proof-set statement verifies");
         assert_eq!(verified.issuer(), did(&community));
     }
 
@@ -679,7 +704,7 @@ pub(crate) mod tests {
 
         // Signed by hand, bypassing `sign_statement`: the session check still
         // refuses it, even though the citation itself is right.
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let session = session_document(&did(&vetter), &did(&applicant));
         let value = without();
         let mut vsc = DTGCredential::new_vetted_vsc(
@@ -688,8 +713,8 @@ pub(crate) mod tests {
             did(&applicant),
             serde_json::to_value(&value).unwrap(),
             &session,
-            now,
-            Some(now + Duration::days(30)),
+            now.into(),
+            Some((now + std::time::Duration::from_secs(86_400 * 30)).into()),
         )
         .unwrap()
         .with_id("urn:uuid:no-card".to_string());
@@ -718,9 +743,13 @@ pub(crate) mod tests {
             "credentialSubject": { "id": "did:key:z6MkApplicant", "endorsement": {} }
         });
         assert!(matches!(
-            verify_statement(&legacy, Utc::now(), &TrustTaskVmResolver::did_key_only())
-                .await
-                .unwrap_err(),
+            verify_statement(
+                &legacy,
+                affinidi_time::now(),
+                &TrustTaskVmResolver::did_key_only()
+            )
+            .await
+            .unwrap_err(),
             VettingError::Malformed { .. }
         ));
     }

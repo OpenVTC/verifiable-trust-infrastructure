@@ -369,7 +369,7 @@ async fn verify_carried<H: OobHost>(
     if inner.issuer.as_deref() != Some(issuer) {
         return Err("carried document issuer mismatch");
     }
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let Some(service_did) = host.service_did().await else {
         return Err("community DID not configured");
     };
@@ -378,7 +378,7 @@ async fn verify_carried<H: OobHost>(
     }
     let policy = host.freshness_policy();
     inner
-        .validate_freshness(std::time::SystemTime::from(now), &policy)
+        .validate_freshness(now, &policy)
         .map_err(|_| "carried document is stale")?;
     let declared = inner
         .proof

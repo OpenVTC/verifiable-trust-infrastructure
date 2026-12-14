@@ -336,10 +336,11 @@ impl Verifier {
                 document_classes: Vec::new(),
                 declared_relationship: meta.declared_relationship,
                 identity_commitment: meta.identity_commitment.clone(),
-                valid_from: DateTime::from_naive_utc_and_offset(
+                valid_from: DateTime::<Utc>::from_naive_utc_and_offset(
                     meta.valid_from.and_time(NaiveTime::MIN),
                     Utc,
-                ),
+                )
+                .into(),
                 community_matches: meta.community == self.params.community,
                 eligible,
                 revoked: false,
@@ -379,7 +380,7 @@ impl Verifier {
                 f
             })
             .collect();
-        let evaluation = count(&self.params.requirements, &facts, now);
+        let evaluation = count(&self.params.requirements, &facts, now.into());
         let statements = kept
             .iter()
             .zip(&facts)

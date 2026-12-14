@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::keys::KeyStatus;
@@ -28,5 +27,7 @@ pub struct RevokeKeyResultBody {
     pub key_id: String,
     pub status: KeyStatus,
     #[serde(rename = "updatedAt", alias = "updated_at")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }

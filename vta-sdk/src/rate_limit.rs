@@ -22,8 +22,6 @@
 //! balancer in front of the VTA, or a VTA older than the header. The client
 //! reports that honestly as [`RateLimitSource::Upstream`] rather than guessing.
 
-use chrono::{DateTime, Utc};
-
 /// Response header naming the service whose limiter refused the request.
 ///
 /// Values: `vta`, `vtc`, `mediator`, `did-host`. Absent, or any other value,
@@ -102,16 +100,14 @@ impl std::fmt::Display for RateLimitSource {
 /// [`crate::error::VtaError::Unavailable`], so the retry owner treats both hints
 /// the same way; `now` is a parameter so the conversion is testable.
 #[must_use]
-pub fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<std::time::SystemTime> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {
         // Clamp before converting: a hostile `u64::MAX` must not overflow.
-        let secs = i64::try_from(secs).unwrap_or(i64::MAX).min(86_400 * 365);
-        return now.checked_add_signed(chrono::Duration::seconds(secs));
+        let secs = secs.min(86_400 * 365);
+        return now.checked_add(std::time::Duration::from_secs(secs));
     }
-    DateTime::parse_from_rfc2822(value)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+    crate::tt_time::parse_http_date(value)
 }
 
 // ── Operator guidance ───────────────────────────────────────────────
@@ -251,8 +247,8 @@ pub fn suggested_fix(source: RateLimitSource) -> &'static str {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> std::time::SystemTime {
+        affinidi_time::parse_rfc3339(s).unwrap()
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 // `Eq` alongside `PartialEq`: a fieldless enum is trivially `Eq`, and consumers
@@ -411,9 +410,13 @@ pub struct KeyRecord {
     #[cfg_attr(feature = "openapi", schema(ignore))]
     pub purpose: Option<KeyPurpose>,
     #[serde(alias = "created_at")]
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub created_at: std::time::SystemTime,
     #[serde(alias = "updated_at")]
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+    pub updated_at: std::time::SystemTime,
 }
 
 impl KeyRecord {

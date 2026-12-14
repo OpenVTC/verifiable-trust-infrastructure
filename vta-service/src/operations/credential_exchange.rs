@@ -2002,8 +2002,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/0'".into(),
                 index: 0,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: std::time::SystemTime::from(Utc::now()),
+                updated_at: std::time::SystemTime::from(Utc::now()),
                 context_policy: None,
             },
         )
@@ -2060,8 +2060,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/7'".into(),
                 index: 7,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: std::time::SystemTime::from(Utc::now()),
+                updated_at: std::time::SystemTime::from(Utc::now()),
                 context_policy: Some(vta_sdk::context_policy::ContextPolicy {
                     trusted_verifiers: Some(
                         ["did:web:approved.example".to_string()]
@@ -2864,8 +2864,8 @@ mod tests {
                     seed_id: None,
                     origin: KeyOrigin::Derived,
                     purpose: None,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: std::time::SystemTime::from(Utc::now()),
+                    updated_at: std::time::SystemTime::from(Utc::now()),
                 },
             )
             .await
@@ -3131,8 +3131,8 @@ mod tests {
                     seed_id: None,
                     origin: KeyOrigin::Derived,
                     purpose: None,
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
+                    created_at: std::time::SystemTime::from(Utc::now()),
+                    updated_at: std::time::SystemTime::from(Utc::now()),
                 },
             )
             .await

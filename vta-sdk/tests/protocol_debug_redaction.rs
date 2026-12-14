@@ -13,7 +13,6 @@
 //! If any of these regress (e.g. someone re-derives Debug on a hardened
 //! type), tests fail with a diff that names the leaked field.
 
-use chrono::Utc;
 use vta_sdk::protocols::auth::TokenBundle;
 use vta_sdk::protocols::backup_management::types::{
     BackupConfig, BackupPayload, ImportedSecretBackup, KeyspaceDump, SeedRecordBackup,
@@ -73,7 +72,7 @@ fn create_did_webvh_result_body_debug_redacts_mnemonic() {
         ka_key_id: "k1".into(),
         additional_key_ids: Default::default(),
         pre_rotation_key_count: 0,
-        created_at: Utc::now(),
+        created_at: affinidi_time::now(),
         did_document: None,
         log_entry: None,
         did_method: None,
@@ -137,7 +136,7 @@ fn seed_record_backup_debug_redacts_seed_hex() {
         id: 1,
         seed_hex: Some(MARKER.into()),
         seed_enc: None,
-        created_at: Utc::now(),
+        created_at: affinidi_time::now(),
         retired_at: None,
     };
     assert_redacted(&s, "SeedRecordBackup");

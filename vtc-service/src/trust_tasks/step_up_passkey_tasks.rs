@@ -684,7 +684,10 @@ mod tests {
             if let Ok(env) = serde_json::from_slice::<vtc_audit::AuditEnvelope>(&value)
                 && let AuditEvent::StepUpPasskeyChanged(d) = env.event
             {
-                out.push((env.timestamp, d.stage));
+                out.push((
+                    chrono::DateTime::<chrono::Utc>::from(env.timestamp),
+                    d.stage,
+                ));
             }
         }
         out.sort();

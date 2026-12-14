@@ -2393,8 +2393,11 @@ fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::Set
         ),
         None => None,
     };
-    let mut req = SetRequest::new(action, Vid::new(did))
-        .issued_at(doc.issued_at.as_ref().map(vta_sdk::tt_time::to_chrono));
+    let mut req = SetRequest::new(action, Vid::new(did)).issued_at(
+        doc.issued_at
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+    );
     req.replace = p.get("replace").and_then(Value::as_bool);
     req.compromised = p.get("compromised").and_then(Value::as_bool);
     req.compromised_since = compromised_since;

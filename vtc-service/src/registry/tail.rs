@@ -157,7 +157,7 @@ pub async fn walk(
         // timestamp has been processed", so equality also
         // skips.
         if let Some(c) = cursor
-            && envelope.timestamp <= c
+            && chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) <= c
         {
             continue;
         }
@@ -165,8 +165,10 @@ pub async fn walk(
         // whether we enqueue — cursor advances over rows we
         // chose not to enqueue (other audit variants), so a
         // future restart doesn't re-walk them.
-        if latest_seen.is_none_or(|prev| envelope.timestamp > prev) {
-            latest_seen = Some(envelope.timestamp);
+        if latest_seen
+            .is_none_or(|prev| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) > prev)
+        {
+            latest_seen = Some(chrono::DateTime::<chrono::Utc>::from(envelope.timestamp));
         }
         if let Some((mut job, override_event)) = audit_to_sync_job(&envelope, floor.as_deref()) {
             // Derive the job id from the audit `event_id` (P3.8) — one

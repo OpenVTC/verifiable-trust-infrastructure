@@ -114,7 +114,7 @@ impl StoredProfile {
             languages: p.languages.iter().map(|l| l.as_str().to_owned()).collect(),
             methods: p.methods.0.clone(),
             event_count: u32::try_from(p.events.len()).unwrap_or(u32::MAX),
-            updated_at: self.updated_at,
+            updated_at: std::time::SystemTime::from(self.updated_at),
         }
     }
 }
@@ -531,24 +531,24 @@ fn matches(
     profile
         .events
         .iter()
-        .filter(|e| vta_sdk::tt_time::to_naive_date(&e.end_date.0) >= today)
+        .filter(|e| crate::tt_dates::to_naive_date(&e.end_date.0) >= today)
         .filter(|e| {
             body.event_from.as_ref().is_none_or(|from| {
-                vta_sdk::tt_time::to_naive_date(&e.end_date.0)
-                    >= vta_sdk::tt_time::to_naive_date(&from.0)
+                crate::tt_dates::to_naive_date(&e.end_date.0)
+                    >= crate::tt_dates::to_naive_date(&from.0)
             })
         })
         .filter(|e| {
             body.event_to.as_ref().is_none_or(|to| {
-                vta_sdk::tt_time::to_naive_date(&e.start_date.0)
-                    <= vta_sdk::tt_time::to_naive_date(&to.0)
+                crate::tt_dates::to_naive_date(&e.start_date.0)
+                    <= crate::tt_dates::to_naive_date(&to.0)
             })
         })
         .filter(|e| {
             name.as_deref()
                 .is_none_or(|n| e.name.to_lowercase().contains(n))
         })
-        .map(|e| vta_sdk::tt_time::to_naive_date(&e.start_date.0))
+        .map(|e| crate::tt_dates::to_naive_date(&e.start_date.0))
         .min()
         .map(Some)
 }
@@ -575,7 +575,7 @@ fn listed(
         .profile
         .events
         .iter()
-        .filter(|e| vta_sdk::tt_time::to_naive_date(&e.end_date.0) >= today)
+        .filter(|e| crate::tt_dates::to_naive_date(&e.end_date.0) >= today)
         .collect();
     let events = serde_json::to_value(current).map_err(|e| internal(&e))?;
     let mut row = serde_json::to_value(&stored.profile).map_err(|e| internal(&e))?;

@@ -315,7 +315,7 @@ pub async fn resolve_mark(
         {
             batch.require_unchanged(record_key.clone(), raw.to_vec());
             record.status = KeyStatus::Revoked;
-            record.updated_at = Utc::now();
+            record.updated_at = std::time::SystemTime::from(Utc::now());
             batch.insert(record_key, &record)?;
         }
     }
@@ -1166,7 +1166,7 @@ async fn activation_batch(
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
-        retired.updated_at = now;
+        retired.updated_at = std::time::SystemTime::from(now);
         retired_ids.insert(retired.key_id.clone());
         batch.require_unchanged(raw_key.clone(), value);
         batch.insert(raw_key, &retired)?;
@@ -2010,8 +2010,8 @@ fn records_for(
         } else {
             KeyPurpose::DidVerificationMethod
         }),
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     };
     let bound = RoleBinding {
         key_id,

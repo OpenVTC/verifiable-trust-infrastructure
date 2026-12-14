@@ -2353,8 +2353,8 @@ async fn vetting_statement_from(
                 declared_relationship: Some(VettingRelationship::None),
                 attestation_text_digest: None,
             },
-            valid_from: now,
-            valid_until: now + chrono::Duration::days(90),
+            valid_from: std::time::SystemTime::from(now),
+            valid_until: std::time::SystemTime::from(now + chrono::Duration::days(90)),
             session: json!({
                 "id": session_id,
                 "type": "https://trusttasks.org/spec/vetting/session/0.1",
@@ -2788,8 +2788,8 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
         json!({ "scope": community, "actions": ["role:vetter"], "maxAttenuation": 0 })
     );
     assert_eq!(
-        vta_sdk::tt_time::to_chrono(&grant.response.valid_until)
-            - vta_sdk::tt_time::to_chrono(&grant.response.valid_from),
+        chrono::DateTime::<chrono::Utc>::from(grant.response.valid_until.system_time())
+            - chrono::DateTime::<chrono::Utc>::from(grant.response.valid_from.system_time()),
         chrono::Duration::days(30)
     );
 
@@ -2808,7 +2808,7 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
             role: "vetter",
             challenge: request_id,
             domain: &join_did,
-            now: chrono::Utc::now(),
+            now: std::time::SystemTime::from(chrono::Utc::now()),
         },
         &TrustTaskVmResolver::did_key_only(),
     )

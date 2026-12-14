@@ -972,7 +972,7 @@ pub async fn tail(state: &AppState) -> Result<bool, AppError> {
         let Ok(env) = serde_json::from_slice::<AuditEnvelope>(&v) else {
             continue;
         };
-        if cursor.is_some_and(|c| env.timestamp <= c) {
+        if cursor.is_some_and(|c| chrono::DateTime::<chrono::Utc>::from(env.timestamp) <= c) {
             continue;
         }
         if matches!(
@@ -984,8 +984,8 @@ pub async fn tail(state: &AppState) -> Result<bool, AppError> {
         ) {
             relevant = true;
         }
-        if newest.is_none_or(|n| env.timestamp > n) {
-            newest = Some(env.timestamp);
+        if newest.is_none_or(|n| chrono::DateTime::<chrono::Utc>::from(env.timestamp) > n) {
+            newest = Some(chrono::DateTime::<chrono::Utc>::from(env.timestamp));
         }
     }
     if let Some(n) = newest

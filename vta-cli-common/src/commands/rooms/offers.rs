@@ -200,8 +200,8 @@ pub(super) fn renewal_lines(r: &CommunityRenewal, target: &OfferTarget<'_>) -> S
         inert(r.label.as_str()),
         r.visibility,
         actions.join(","),
-        vta_sdk::tt_time::to_chrono(&r.valid_until).to_rfc3339(),
-        vta_sdk::tt_time::to_chrono(&r.renews_at).to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(r.valid_until.system_time()).to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(r.renews_at.system_time()).to_rfc3339(),
         renew_command(r.room_id.as_str(), target),
     )
 }
@@ -309,8 +309,8 @@ pub async fn cmd_rooms_offers_renew(
     println!(
         "Renewed {room_id} for {}: valid until {} (it was until {}).",
         target.member,
-        vta_sdk::tt_time::to_chrono(&renewal.valid_until).to_rfc3339(),
-        vta_sdk::tt_time::to_chrono(&renewal.renews_at).to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(renewal.valid_until.system_time()).to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(renewal.renews_at.system_time()).to_rfc3339(),
     );
     Ok(())
 }
@@ -328,7 +328,7 @@ pub(super) fn offer_lines(o: &CommunityOffer, target: &OfferTarget<'_>) -> Strin
         o.visibility,
         actions.join(","),
         o.state,
-        vta_sdk::tt_time::to_chrono(&o.valid_until).to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(o.valid_until.system_time()).to_rfc3339(),
     );
     if let Some(description) = &o.description {
         out.push_str(&format!("  about: {}\n", one_line(description.as_str())));

@@ -196,7 +196,10 @@ async fn cmd_backup_import_descriptor(
         "  Source DID:  {}",
         envelope.source_did.as_deref().unwrap_or("(none)")
     );
-    println!("  Created:     {}", envelope.created_at);
+    println!(
+        "  Created:     {}",
+        chrono::DateTime::<chrono::Utc>::from(envelope.created_at)
+    );
     println!("  Version:     {}", envelope.source_version);
     println!("  Audit:       {}", envelope.includes_audit);
 

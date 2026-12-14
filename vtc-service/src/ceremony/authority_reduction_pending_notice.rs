@@ -173,7 +173,11 @@ async fn try_send(
         .unwrap_or_default()
         .max(std::time::Duration::from_secs(3600))
         .saturating_add(std::time::Duration::from_secs(3600));
-    vti_common::trust_task_push::state_delivery_expiry(&mut doc_value, window, chrono::Utc::now())?;
+    vti_common::trust_task_push::state_delivery_expiry(
+        &mut doc_value,
+        window,
+        std::time::SystemTime::from(chrono::Utc::now()),
+    )?;
     signer.sign_operational_doc(&mut doc_value).await?;
     crate::member_push::push_trust_task(state, &prior.did, doc_value, window).await?;
     info!(

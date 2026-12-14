@@ -34,7 +34,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use reqwest::StatusCode;
 
 use super::{
@@ -44,7 +43,7 @@ use super::{
 use crate::error::AppError;
 
 /// How long before its expiry a cached `GET` request stops being reused.
-const REUSE_MARGIN: chrono::Duration = chrono::Duration::seconds(30);
+const REUSE_MARGIN: Duration = std::time::Duration::from_secs(30);
 /// At most this many `GET` requests are kept; more, and the expired go first,
 /// then the lot.
 const MAX_CACHED: usize = 1024;
@@ -52,6 +51,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Between bytes, not for the whole transfer: a large blob takes as long as it
 /// takes, a stalled one does not.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether a cached request still has [`REUSE_MARGIN`] left at `now`. One
+/// expiring too near the epoch to subtract from is not.
+fn reusable(request: &PresignedRequest, now: std::time::SystemTime) -> bool {
+    request
+        .expires_at
+        .checked_sub(REUSE_MARGIN)
+        .is_some_and(|last| last > now)
+}
 
 /// The one object operation a presigned request performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -303,15 +311,15 @@ impl PresignedBlobs {
         let reads = self.reads.lock().unwrap_or_else(|p| p.into_inner());
         reads
             .get(full_key)
-            .filter(|r| r.expires_at - REUSE_MARGIN > Utc::now())
+            .filter(|r| reusable(r, affinidi_time::now()))
             .cloned()
     }
 
     fn remember(&self, full_key: String, req: PresignedRequest) {
         let mut reads = self.reads.lock().unwrap_or_else(|p| p.into_inner());
         if reads.len() >= MAX_CACHED {
-            let now = Utc::now();
-            reads.retain(|_, r| r.expires_at - REUSE_MARGIN > now);
+            let now = affinidi_time::now();
+            reads.retain(|_, r| reusable(r, now));
             if reads.len() >= MAX_CACHED {
                 reads.clear();
             }
@@ -988,7 +996,7 @@ mod tests {
                 method: action.method().into(),
                 url: format!("{}{object}?X-Amz-Signature=secret", self.base),
                 headers: BTreeMap::new(),
-                expires_at: Utc::now() + chrono::Duration::minutes(5),
+                expires_at: affinidi_time::now() + std::time::Duration::from_secs(60 * 5),
             })
         }
     }
@@ -1129,7 +1137,7 @@ mod tests {
             method: "GET".into(),
             url: "https://b/k?X-Amz-Signature=secret".into(),
             headers: BTreeMap::new(),
-            expires_at: Utc::now(),
+            expires_at: affinidi_time::now(),
         };
         assert!(!format!("{r:?}").contains("secret"));
     }

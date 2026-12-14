@@ -511,8 +511,8 @@ mod tests {
             seed_id: Some(1),
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: std::time::SystemTime::from(Utc::now()),
+            updated_at: std::time::SystemTime::from(Utc::now()),
         };
         ks.insert(format!("key:{key_id}"), &record).await.unwrap();
 
@@ -1712,7 +1712,7 @@ mod pre_rotation_e2e_tests {
 
         // Mutate on disk to simulate the racing op.
         record.server_id = "webvh-prod-imaginary".into();
-        record.updated_at = chrono::Utc::now();
+        record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .expect("store_did");
@@ -1819,7 +1819,8 @@ mod pre_rotation_e2e_tests {
         // can run concurrently). This unit-level test pins the
         // helper-call wiring.
         let snapshot = crate::operations::did_webvh::RecordSnapshot::capture(&record);
-        record.updated_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+        record.updated_at =
+            std::time::SystemTime::from(chrono::Utc::now() + chrono::Duration::seconds(1));
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .unwrap();

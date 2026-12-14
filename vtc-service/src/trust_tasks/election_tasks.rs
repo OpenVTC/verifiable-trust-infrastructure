@@ -733,7 +733,7 @@ async fn handle_show(
             let fresh = doc
                 .issued_at
                 .as_ref()
-                .map(vta_sdk::tt_time::to_chrono)
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
                 .is_some_and(|t| t <= now + PRESENTATION_SKEW && now - t <= PRESENTATION_WINDOW);
             let reused =
                 match store::presentation_accepted(state.elections.ks(), &doc.id, now).await {

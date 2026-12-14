@@ -1067,8 +1067,8 @@ mod tests {
             seed_id: Some(0),
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: std::time::SystemTime::from(Utc::now()),
+            updated_at: std::time::SystemTime::from(Utc::now()),
         }
     }
 

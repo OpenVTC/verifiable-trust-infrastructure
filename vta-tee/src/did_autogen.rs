@@ -287,7 +287,7 @@ pub async fn maybe_generate_vta_did(
     // Update context with the new DID
     let mut ctx = ctx;
     ctx.did = Some(final_did.clone());
-    ctx.updated_at = chrono::Utc::now();
+    ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
     contexts::store_context(&contexts_ks, &ctx)
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;

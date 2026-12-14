@@ -2651,7 +2651,7 @@ mod remote_approval_tests {
                 &vta_did,
                 PHONE,
                 &state.trust_task_vm_resolver(),
-                chrono::Utc::now(),
+                std::time::SystemTime::from(chrono::Utc::now()),
             )
             .await
             .expect("the phone verifies the request");

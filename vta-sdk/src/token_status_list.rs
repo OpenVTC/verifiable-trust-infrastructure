@@ -348,7 +348,7 @@ mod tests {
         const X509_ISSUER: &str = "https://pid.example.org";
         let ca = test_chain::ca("Test PID CA");
         let (leaf, key) = test_chain::leaf(&ca, &["pid.example.org"], false);
-        let now = chrono::Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(affinidi_time::now());
         let payload =
             status_list_token_payload(URI, now - 10, Some(now + 600), None, &list()).unwrap();
         let mut header = test_chain::header(&[&leaf]);

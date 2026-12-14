@@ -86,7 +86,10 @@ fn create_doc(id: &str, issued_at: chrono::DateTime<chrono::Utc>, key: Option<&s
 
 /// What the engine does to a stale document: a new attempt, signed again.
 fn engine_new_attempt(previous: &Value) -> Value {
-    sign(new_attempt(previous, chrono::Utc::now()).expect("a new attempt"))
+    sign(
+        new_attempt(previous, std::time::SystemTime::from(chrono::Utc::now()))
+            .expect("a new attempt"),
+    )
 }
 
 /// A document past the window: issued the window plus the skew tolerance plus

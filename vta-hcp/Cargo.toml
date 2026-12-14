@@ -45,6 +45,7 @@ affinidi-status-list = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+affinidi-time = { workspace = true }
 hex = { workspace = true }
 # The operator's abandonment alert counter (`notify::NOTICES_ABANDONED_METRIC`),
 # recorded through the `metrics` facade the VTA exports.

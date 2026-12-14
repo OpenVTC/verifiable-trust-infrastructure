@@ -394,6 +394,7 @@ subtle = { workspace = true }
 keyring-core = { workspace = true, optional = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
+affinidi-time = { workspace = true }
 clap = { workspace = true }
 didwebvh-rs = { workspace = true, optional = true }
 affinidi-did-webs = { workspace = true, optional = true }

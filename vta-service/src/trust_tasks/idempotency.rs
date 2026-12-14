@@ -57,7 +57,7 @@ pub(crate) const IDEMPOTENCY_KEY_MEMBER: &str = "idempotencyKey";
 /// died. The key is still never reclaimed: the attempt may have committed its
 /// effect before dying, and a re-run would be the second effect VTI-OPS-061
 /// forbids (#2402). The grace only decides which answer the retry gets.
-const IN_FLIGHT_GRACE_MINS: i64 = 10;
+const IN_FLIGHT_GRACE_MINS: u64 = 10;
 
 /// Largest response body kept for replay, in bytes.
 ///
@@ -181,7 +181,7 @@ pub(crate) async fn claim(
 
     let store = IdempotencyStore::new(ks.clone());
     let principal = Principal::Did(actor.to_string()).hash();
-    let grace = chrono::Duration::minutes(IN_FLIGHT_GRACE_MINS);
+    let grace = std::time::Duration::from_secs(IN_FLIGHT_GRACE_MINS * 60);
 
     let retain_until = super::retain_until(doc, chrono::Utc::now());
     let outcome = match store
@@ -236,7 +236,7 @@ pub(crate) async fn claim(
                 actor,
                 key,
                 %type_uri,
-                claimed_at = %claimed_at.to_rfc3339(),
+                claimed_at = %chrono::DateTime::<chrono::Utc>::from(claimed_at).to_rfc3339(),
                 "keyed request's earlier attempt was abandoned with its outcome unknown; not re-running it"
             );
             Claim::Answer(Box::new(reject_with(
@@ -248,7 +248,7 @@ pub(crate) async fn claim(
                     details: Some(serde_json::json!({
                         "idempotencyKey": key,
                         "task": type_uri,
-                        "claimedAt": claimed_at.to_rfc3339(),
+                        "claimedAt": chrono::DateTime::<chrono::Utc>::from(claimed_at).to_rfc3339(),
                         "reason": "an earlier attempt under this key was interrupted before \
                                    its outcome was recorded, so whether it took effect is \
                                    unknown, and it is not run again because that could \
@@ -302,7 +302,7 @@ fn replay(
                 details: Some(serde_json::json!({
                     "idempotencyKey": key,
                     "task": type_uri,
-                    "completedAt": entry.created_at.to_rfc3339(),
+                    "completedAt": chrono::DateTime::<chrono::Utc>::from(entry.created_at).to_rfc3339(),
                     "reason": "this request was already performed and its effect is not \
                                duplicated. The original response is deliberately not retained \
                                — it carried secret material, or exceeded the replay size cap \
@@ -490,7 +490,10 @@ mod tests {
         else {
             panic!("the first attempt runs");
         };
-        assert_eq!(record().await.expires_at, now + TimeDelta::days(20) + skew);
+        assert_eq!(
+            chrono::DateTime::<chrono::Utc>::from(record().await.expires_at),
+            now + TimeDelta::days(20) + skew
+        );
         record_outcome(
             &ks,
             actor,
@@ -509,7 +512,7 @@ mod tests {
             Claim::Answer(_)
         ));
         assert_eq!(
-            record().await.expires_at,
+            chrono::DateTime::<chrono::Utc>::from(record().await.expires_at),
             now + TimeDelta::days(25) + skew,
             "the later attempt's acceptance end extends the record"
         );

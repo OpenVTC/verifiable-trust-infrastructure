@@ -69,7 +69,7 @@ mod tests {
         let policy = crate::trust_tasks::freshness_policy();
         let window = policy.max_age.expect("the window is set") + policy.skew;
         assert_eq!(
-            std::time::Duration::from_secs(FALLBACK_RETENTION_SECS as u64),
+            std::time::Duration::from_secs(FALLBACK_RETENTION_SECS),
             window,
             "FALLBACK_RETENTION_SECS must track freshness_policy()'s window"
         );

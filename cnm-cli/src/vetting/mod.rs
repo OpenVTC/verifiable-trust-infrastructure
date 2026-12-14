@@ -417,8 +417,16 @@ async fn cmd_vetters_list(vtc: &VtcClient) -> CliResult {
                 ("Member", &row.member_did),
                 ("Status", grant_status(row, now)),
                 ("Origin", origin_label(row.origin)),
-                ("Valid from", &date(row.valid_from)),
-                ("Valid until", &row.valid_until.map_or("—".into(), date)),
+                (
+                    "Valid from",
+                    &date(chrono::DateTime::<chrono::Utc>::from(row.valid_from)),
+                ),
+                (
+                    "Valid until",
+                    &row.valid_until
+                        .map(chrono::DateTime::<chrono::Utc>::from)
+                        .map_or("—".into(), date),
+                ),
                 ("Endorsement", &row.endorsement_id),
                 ("Credential", &row.credential_id),
                 ("Profile", &profile_label(row)),
@@ -451,7 +459,11 @@ async fn cmd_vetters_list(vtc: &VtcClient) -> CliResult {
                 did_cell(&row.member_did),
                 Cell::from(status).style(status_style),
                 Cell::from(origin_label(row.origin)),
-                Cell::from(row.valid_until.map_or("—".into(), date)),
+                Cell::from(
+                    row.valid_until
+                        .map(chrono::DateTime::<chrono::Utc>::from)
+                        .map_or("—".into(), date),
+                ),
                 Cell::from(row.endorsement_id.clone()),
                 Cell::from(profile_label(row)),
             ])
@@ -533,8 +545,12 @@ async fn cmd_vetters_grant(vtc: &VtcClient, member_did: &str, validity: Option<&
     println!("  Credential:   {}", grant.credential_id.as_str());
     println!(
         "  Valid:        {} → {}",
-        date(vta_sdk::tt_time::to_chrono(&grant.valid_from)),
-        date(vta_sdk::tt_time::to_chrono(&grant.valid_until))
+        date(chrono::DateTime::<chrono::Utc>::from(
+            grant.valid_from.system_time()
+        )),
+        date(chrono::DateTime::<chrono::Utc>::from(
+            grant.valid_until.system_time()
+        ))
     );
     println!(
         "  {DIM}Withdraw it with `{} vetting vetters revoke {}`.{RESET}",
@@ -657,7 +673,7 @@ fn print_auto_grant(status: &AutoGrantStatus) -> CliResult {
     match &status.last_sweep {
         Some(sweep) => println!(
             "  Last sweep:     {} — {} granted, {} revoked, {} errors",
-            sweep.ran_at.to_rfc3339(),
+            chrono::DateTime::<chrono::Utc>::from(sweep.ran_at).to_rfc3339(),
             sweep.granted,
             sweep.revoked,
             sweep.errors
@@ -1048,7 +1064,10 @@ fn grant_status(row: &VetterGrantRow, now: DateTime<Utc>) -> &'static str {
         "revoked"
     } else if row.live {
         "live"
-    } else if row.valid_until.is_some_and(|u| u <= now) {
+    } else if row
+        .valid_until
+        .is_some_and(|u| chrono::DateTime::<chrono::Utc>::from(u) <= now)
+    {
         "expired"
     } else {
         "not member"

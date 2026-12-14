@@ -179,6 +179,12 @@ pub fn dtg_shape(
     dtg_credentials::DTGCredential::try_from(proofless)
 }
 
+/// An instant as `dtg-credentials` 0.18 takes one. That crate still speaks
+/// chrono; this one does not, so the conversion is here and nowhere in the API.
+pub(crate) fn dtg_instant(instant: std::time::SystemTime) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::<chrono::Utc>::from(instant)
+}
+
 /// `digestMultibase` per DTG Credentials §Digest Encoding (JCS without the
 /// top-level `proof`, SHA-256 multihash, base58btc).
 pub(crate) fn digest(value: &Value) -> Result<String, VettingError> {

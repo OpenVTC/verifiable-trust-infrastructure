@@ -652,8 +652,8 @@ pub(crate) async fn write_legacy_payload(
             id: sr.id,
             seed_hex: sr.seed_hex.clone(),
             seed_enc: sr.seed_enc.clone(),
-            created_at: sr.created_at,
-            retired_at: sr.retired_at,
+            created_at: chrono::DateTime::<chrono::Utc>::from(sr.created_at),
+            retired_at: sr.retired_at.map(chrono::DateTime::<chrono::Utc>::from),
         };
         save_seed_record(keys_ks, &record)
             .await
@@ -731,7 +731,7 @@ pub(crate) async fn write_legacy_payload(
     if let Some(ref seal) = payload.seal {
         let record = SealRecord {
             sealed_by: seal.sealed_by.clone(),
-            sealed_at: seal.sealed_at,
+            sealed_at: chrono::DateTime::<chrono::Utc>::from(seal.sealed_at),
             reason: seal.reason.clone(),
         };
         acl_ks.insert("vta:sealed", &record).await?;
@@ -856,7 +856,7 @@ fn encrypt_payload(
     let mut envelope = BackupEnvelope {
         version: 2,
         format: BACKUP_FORMAT_V2.into(),
-        created_at: Utc::now(),
+        created_at: std::time::SystemTime::from(Utc::now()),
         source_did: config.vta_did.clone(),
         source_version: env!("CARGO_PKG_VERSION").into(),
         kdf: KdfParams {
@@ -1241,7 +1241,7 @@ pub(crate) mod tests {
         BackupEnvelope {
             version: 1,
             format: BACKUP_FORMAT_V1.into(),
-            created_at: Utc::now(),
+            created_at: std::time::SystemTime::from(Utc::now()),
             source_did: payload.config.vta_did.clone(),
             source_version: "0.0.0".into(),
             kdf: KdfParams {
@@ -1528,8 +1528,8 @@ pub(crate) mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: now,
-            updated_at: now,
+            created_at: std::time::SystemTime::from(now),
+            updated_at: std::time::SystemTime::from(now),
         }
     }
 

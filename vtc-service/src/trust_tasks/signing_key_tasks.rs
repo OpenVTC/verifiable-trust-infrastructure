@@ -246,7 +246,10 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
             key: p.signing_key_did.to_string(),
             identity: p.identity_did.to_string(),
             label: p.device_label.as_ref().map(|l| l.to_string()),
-            expires_at: p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+            expires_at: p
+                .expires_at
+                .as_ref()
+                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
             replaces: p.replaces.as_ref().map(|k| k.to_string()),
             lists_active_keys: true,
         });
@@ -256,7 +259,10 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
         key: p.signing_key_did.to_string(),
         identity: p.identity_did.to_string(),
         label: p.device_label.as_ref().map(|l| l.to_string()),
-        expires_at: p.expires_at.as_ref().map(vta_sdk::tt_time::to_chrono),
+        expires_at: p
+            .expires_at
+            .as_ref()
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
         replaces: p.replaces.as_ref().map(|k| k.to_string()),
         lists_active_keys: true,
     })
@@ -436,7 +442,11 @@ async fn handle_enroll(
         Some(inner) => {
             match state
                 .accepted_ids()
-                .claim(inner, super::retain_until(inner, now), now)
+                .claim(
+                    inner,
+                    super::retain_until(inner, now).map(std::time::SystemTime::from),
+                    std::time::SystemTime::from(now),
+                )
                 .await
             {
                 Ok(super::accepted_ids::Acceptance::Fresh(claim)) => Some(claim),

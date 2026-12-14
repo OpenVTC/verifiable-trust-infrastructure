@@ -156,8 +156,8 @@ mod tests {
     #[test]
     fn request_and_response_conform_to_the_canonical_schema() {
         let req = ListAuditLogsBody {
-            from: Some("2026-07-01T00:00:00Z".parse().unwrap()),
-            to: Some("2026-07-28T00:00:00Z".parse().unwrap()),
+            from: Some(affinidi_time::parse_rfc3339("2026-07-01T00:00:00Z").unwrap()),
+            to: Some(affinidi_time::parse_rfc3339("2026-07-28T00:00:00Z").unwrap()),
             action: Some("acl.create".into()),
             actor: Some("did:key:z6MkActor".into()),
             outcome: Some("success".into()),
