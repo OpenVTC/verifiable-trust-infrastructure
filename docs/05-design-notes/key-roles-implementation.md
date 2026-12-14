@@ -1277,9 +1277,9 @@ in `retry_safety`.
   key-agreement key, which the VTA no longer decrypts with, and verifies
   against the replaced signing key, which no longer signs — availability given
   up across the publish, the remote-first trade-off made in the key's favour.
-  **Follow-up:** the swap changes the secrets the live session holds but not
-  its mediator connection, which stays authenticated by the replaced key until
-  it next reconnects; forcing a reconnect at the swap is not done yet.
+  The swap also ends the live mediator session, which a replaced key
+  authenticated, so it reconnects with the successors (*Step 10d, as
+  built*).
   The first-enable DIDComm handshake's short-lived session, which no holder
   list reaches, holds the lock from its copy of the secrets until it ends,
   with each of its two caller-timed network stages capped at 20 s in code
@@ -1404,7 +1404,7 @@ every schedule its key is on in the activating batch so a staged successor of
 a revoked key never activates (VTI-KEY-182, §6.4 `aborted`) (built: *Step
 10c, as built*); **10d** forcing
 the live mediator session to reconnect after an own-identity key swap (the
-follow-up of #3268 below), if it fits safely.
+follow-up of #3268 below) (built: *Step 10d, as built*).
 
 **Step 10a, as built (`keys/retire` at level 2).** `vta/dids/keys/retire/1.1`
 and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
@@ -1891,8 +1891,10 @@ records `autoRetire` (absent in the request reads as true) and its
   `reason=ownIdentity`, as `keys/rotate` and `keys/retire` refuse it. The
   VTA signs as itself with keys loaded at boot and does not follow a change
   to them. The refusal tells the operator to take the VTA out of service and
-  provision a successor. Step 10d (forcing the live session to follow an
-  own-identity key swap) is what would lift this.
+  provision a successor. Step 10d forces the live session to reconnect
+  after an own-identity key swap, but lifting this refusal also needs the
+  new method ids carried into `signing_vm_id` and the bridge's signer, which
+  only a restart does today.
 - **Step-up words** (*Consent/purpose*; #3279 review, S1, L8). They state
   the compromise time — the revoked method's `revoked` in the plan's
   document, or for an `update` key the request's `compromisedSince`, which
@@ -1930,6 +1932,60 @@ records `autoRetire` (absent in the request reads as true) and its
   caller-written members are bounded and stripped of control characters
   (#3279 review, N4, L9). Every applied revocation and every refusal is
   alerted `security_alert`, once (N3).
+
+**Step 10d, as built (the live session follows an own-identity key swap).**
+The rotations of this VTA's own keys — `did:webs`'s
+(`rotate_did_webs_role_keys`) and the legacy `webvh/dids/rotate-keys` of its
+own `did:webvh` — take the replaced keys out of every holder through
+`own_identity::replace_own_secrets`. That left the mediator connection
+authenticated by a replaced key until it next reconnected, and a retired key
+is used for nothing, a session it opened included (VTI-KEY-125).
+
+- **The session is ended at the swap.** `replace_own_secrets`, still under
+  `OWN_SECRETS_LOCK` and after both passes over the holders, calls
+  `OwnSecretHolders::end_sessions`. For the running VTA that is
+  `DIDCommBridge::end_session`: it unpublishes the session's wiring, so no
+  send packs onto its socket from here, and cancels the session's end signal.
+- **The session ended is the one installed.** `connect_once` starts the
+  signal (`DIDCommBridge::begin_session`) with the session's install, under
+  the same lock, so a connect racing the rotation is either installed first
+  and ended, or copies the secrets after the swap. The rotation tests that
+  race a connect assert the session installed meanwhile is ended.
+- **One socket per DID, no duel.** The supervisor's inbound loop
+  (`run_inbound_loop_until`) returns on the signal, and the supervisor tears
+  the session down as for any ended session — unpublish, then
+  `graceful_shutdown` — before it connects again. No second socket is
+  opened beside the old one, and there is still one reconnect loop.
+- **A reconnect authenticates with the new keys only.** `connect_once`
+  copies the own keys held at that moment (`own_identity::session_secrets`).
+  After the `did:webvh` rotation those are the successors under the same ids.
+  After a `did:webs` rotation, which loads no successor until the restart, an
+  own key named is missing, and the connect refuses rather than
+  authenticate with nothing or come up unable to decrypt. The supervisor
+  retries at the capped backoff until the restart, and frames for the new
+  key wait at the mediator. Its alert now says the session was ended.
+- **R1.1, R6.2.** Across the gap, a send fails fast ("not initialized"), and a
+  guaranteed send stays in the outbox for the next session, as for any
+  reconnect. The connection state reads from the transport, so it goes false
+  with the socket. Nothing is latched.
+- **The cost.** The swap of the VTA's own `did:webvh` runs at the local
+  commit, before the entry is published, so the mediator can refuse the new
+  key until the entry is published and it resolves the new document. The
+  reconnect backoff (cap `reconnect_backoff_cap_secs`, default never giving
+  up) covers that. It is availability given up in the key's favour, the same
+  trade-off the swap itself makes.
+- **Not done.** The own-identity refusal of `keys/rotate`, `keys/retire`,
+  `keys/revoke` and `dids/upgrade` stands: following new method ids needs
+  `signing_vm_id` and the bridge's signer to change, which a restart does.
+- **Tests.**
+  - `own_identity::tests::replacing_own_keys_ends_the_session_after_they_are_gone`:
+    under the lock, and after both passes.
+  - `a_session_is_not_built_without_an_own_key`.
+  - `didcomm_bridge::tests::ending_a_session_cancels_its_signal_once`.
+  - The two connect-race tests, which now also assert that the session is
+    ended.
+  - No test runs a live mediator reconnect. The supervisor's teardown and
+    reconnect path is the one every ended session already takes.
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

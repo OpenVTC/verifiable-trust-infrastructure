@@ -130,6 +130,10 @@ pub struct DIDCommBridge {
     /// DIDComm is wired, without a mediator.
     #[cfg(test)]
     pretend_sender: RwLock<Option<String>>,
+    /// The live mediator session's end signal ([`Self::begin_session`],
+    /// [`Self::end_session`]): the supervisor's inbound loop ends when it is
+    /// cancelled, tears the session down and reconnects.
+    session_end: RwLock<Option<tokio_util::sync::CancellationToken>>,
 }
 
 impl DIDCommBridge {
@@ -142,6 +146,44 @@ impl DIDCommBridge {
             listener_id: listener_id.into(),
             #[cfg(test)]
             pretend_sender: RwLock::new(None),
+            session_end: RwLock::new(None),
+        }
+    }
+
+    /// Start the end signal of the session just published
+    /// ([`Self::set_messaging`]) and hand it to the supervisor, whose inbound
+    /// loop runs until it is cancelled. `server::MessagingConnect` calls this
+    /// under `own_identity::OWN_SECRETS_LOCK`, with the session's install, so
+    /// [`Self::end_session`] — which a rotation of this VTA's own keys calls
+    /// under the same lock — always ends the session it means.
+    pub fn begin_session(&self) -> tokio_util::sync::CancellationToken {
+        let end = tokio_util::sync::CancellationToken::new();
+        *self.session_end.write().unwrap_or_else(|p| p.into_inner()) = Some(end.clone());
+        end
+    }
+
+    /// End the live mediator session now (key-roles step 10d): unpublish its
+    /// wiring, so no send packs onto its socket from here, and signal its
+    /// inbound loop, so the supervisor stops the socket — the mediator's one
+    /// socket for this DID — before it connects again with the secrets held
+    /// then. For a rotation of this VTA's own keys: the session was
+    /// authenticated to its mediator by a key now retired, and a retired key is
+    /// used for nothing, a session it opened included (VTI-KEY-125). `false`
+    /// when no session is live (the next connect copies the secrets as they
+    /// are now).
+    pub fn end_session(&self) -> bool {
+        let end = self
+            .session_end
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.clear_messaging();
+        match end {
+            Some(end) => {
+                end.cancel();
+                true
+            }
+            None => false,
         }
     }
 
@@ -292,6 +334,12 @@ impl DIDCommBridge {
     /// it published would have callers queue sends onto a dead socket that can
     /// only fail. Failing fast is the honest signal.
     pub fn clear_messaging(&self) {
+        // The session's end signal goes with it: a later
+        // [`end_session`](Self::end_session) has no session to end.
+        self.session_end
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         if self.write_inner().take().is_some() {
             debug!("DIDComm bridge wiring cleared (mediator session ended)");
         }
@@ -598,6 +646,25 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    /// Key-roles step 10d: ending the session cancels the end signal of the
+    /// session begun last, once; with no session live — none begun, or the
+    /// supervisor cleared it — there is nothing to end, and a cleared
+    /// session's signal is never cancelled after the fact.
+    #[test]
+    fn ending_a_session_cancels_its_signal_once() {
+        let bridge = DIDCommBridge::placeholder();
+        assert!(!bridge.end_session(), "no session begun");
+        let first = bridge.begin_session();
+        assert!(bridge.end_session());
+        assert!(first.is_cancelled());
+        assert!(!bridge.end_session(), "ended once");
+        let second = bridge.begin_session();
+        assert!(!second.is_cancelled(), "a new session's signal is its own");
+        bridge.clear_messaging();
+        assert!(!bridge.end_session(), "cleared: nothing to end");
+        assert!(!second.is_cancelled());
+    }
 
     /// The status the operator actually receives — drive the real
     /// `IntoResponse` rather than re-asserting the variant, so a future

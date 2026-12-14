@@ -990,8 +990,9 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             did = %record.did,
             retired = ?out_of_use,
             "restart required: this VTA's own role keys were rotated; the replaced keys were \
-             taken out of its live secrets and its messaging session, so it signs and encrypts \
-             nothing as itself with them, and the new keys load at restart"
+             taken out of its live secrets and its messaging session, which was ended because a \
+             replaced key authenticated it, so it signs, encrypts and connects as itself with \
+             nothing until the restart loads the new keys"
         );
     }
     let mut rotated = Vec::new();

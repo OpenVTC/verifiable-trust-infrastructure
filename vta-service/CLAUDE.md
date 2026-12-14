@@ -162,7 +162,12 @@ When adding a flow, add it here and a line to the root index.
   keeps auto-reconnecting while holding the mediator's one-socket-per-DID slot,
   so a retry loop without teardown leaks one duelling socket per attempt;
   (3) a session must last `MIN_HEALTHY_SESSION` before it resets the backoff,
-  else a flapping mediator gets retried at full rate.
+  else a flapping mediator gets retried at full rate; (4) a rotation of the
+  VTA's own keys ends the live session (`own_identity::replace_own_secrets` →
+  `DIDCommBridge::end_session`, under `OWN_SECRETS_LOCK`, key-roles step 10d),
+  and a connect never starts with an own key missing
+  (`own_identity::session_secrets`) — never re-open a socket beside the old
+  one, never keep a session a retired key authenticated.
 - **Code**: `vta-service/src/messaging/readiness.rs`,
   `vta-service/src/server.rs` (`MessagingConnect`),
   `vta-service/src/messaging/service.rs` (`build_messaging`,

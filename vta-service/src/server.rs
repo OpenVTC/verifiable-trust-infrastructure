@@ -4097,7 +4097,7 @@ impl MessagingConnect {
             // attempt, paced by the backoff below.
             if probe.is_resolvable().await {
                 match self.connect_once().await {
-                    Ok(messaging) => {
+                    Ok((messaging, end)) => {
                         info!("DIDComm messaging started");
                         let session_started = tokio::time::Instant::now();
 
@@ -4110,12 +4110,13 @@ impl MessagingConnect {
 
                         // Await the inbound loop rather than detaching it: its
                         // return is the only signal that this session is over.
-                        crate::messaging::service::run_inbound_loop(
+                        crate::messaging::service::run_inbound_loop_until(
                             messaging.clone(),
                             self.app_state.clone(),
                             self.vta_did.clone(),
                             self.shutdown.clone(),
                             reconnects.clone(),
+                            end.clone(),
                         )
                         .await;
                         if let Some(account) = account {
@@ -4135,10 +4136,18 @@ impl MessagingConnect {
                         }
 
                         let lasted = session_started.elapsed();
-                        warn!(
-                            session_secs = lasted.as_secs(),
-                            "mediator session ended unexpectedly; reconnecting"
-                        );
+                        if end.is_cancelled() {
+                            warn!(
+                                session_secs = lasted.as_secs(),
+                                "mediator session ended for a replacement of this VTA's own \
+                                 keys; reconnecting with the keys held now"
+                            );
+                        } else {
+                            warn!(
+                                session_secs = lasted.as_secs(),
+                                "mediator session ended unexpectedly; reconnecting"
+                            );
+                        }
                         if policy.session_was_healthy(lasted) {
                             attempt = 0;
                             window_started = tokio::time::Instant::now();
@@ -4260,7 +4269,15 @@ impl MessagingConnect {
     /// the bridge/registry/ACL and hand the live session back to the caller,
     /// which owns its inbound loop. Returns `Err` (to be retried) if the connect
     /// fails; `build_messaging` tears its own socket down on every error path.
-    async fn connect_once(&self) -> Result<Arc<crate::messaging::service::VtaMessaging>, String> {
+    async fn connect_once(
+        &self,
+    ) -> Result<
+        (
+            Arc<crate::messaging::service::VtaMessaging>,
+            tokio_util::sync::CancellationToken,
+        ),
+        String,
+    > {
         let app_state = &self.app_state;
         let messaging_config = &self.messaging_config;
         let vta_did = self.vta_did.as_str();
@@ -4281,17 +4298,15 @@ impl MessagingConnect {
 
         // Collect secrets using the VM IDs from init_auth (correct for both
         // did:key and did:webvh — avoids hardcoding #key-0/#key-1 fragments).
-        let mut secrets = Vec::new();
-        if let Some(ref signing_id) = app_state.signing_vm_id
-            && let Some(s) = sr.get_secret(signing_id).await
-        {
-            secrets.push(s);
-        }
-        if let Some(ref ka_id) = app_state.ka_vm_id
-            && let Some(s) = sr.get_secret(ka_id).await
-        {
-            secrets.push(s);
-        }
+        // One named but no longer held was retired by a rotation of this
+        // VTA's own keys with no successor loaded: no session until the
+        // restart loads it (key-roles step 10d).
+        let secrets = crate::operations::own_identity::session_secrets(
+            &**sr,
+            app_state.signing_vm_id.as_deref(),
+            app_state.ka_vm_id.as_deref(),
+        )
+        .await?;
 
         let messaging = Arc::new(
             crate::messaging::service::build_messaging(
@@ -4317,6 +4332,10 @@ impl MessagingConnect {
             messaging.profile.clone(),
             vta_did.to_string(),
         );
+        // Its end signal, started under the lock with the install: a rotation
+        // of this VTA's own keys, under the same lock, ends exactly this
+        // session (`DIDCommBridge::end_session`; key-roles step 10d).
+        let end = app_state.didcomm_bridge.begin_session();
 
         // A belt to `OWN_SECRETS_LOCK`: read the shared resolver again now
         // that this session is the installed one; an own id it no longer
@@ -4357,7 +4376,7 @@ impl MessagingConnect {
             })
             .await;
 
-        Ok(messaging)
+        Ok((messaging, end))
     }
 }
 

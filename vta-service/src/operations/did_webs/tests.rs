@@ -1883,11 +1883,16 @@ fn a_publication_is_checked_against_the_hosts_did_id_not_its_url() {
 /// does on a reconnect.
 struct InstalledHolders(
     std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+    crate::didcomm_bridge::DIDCommBridge,
 );
 
 impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
     fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
         self.0.lock().unwrap().clone()
+    }
+
+    fn end_sessions(&self) -> bool {
+        self.1.end_session()
     }
 }
 
@@ -1913,7 +1918,11 @@ async fn a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
         |id: &str| affinidi_secrets_resolver::secrets::Secret::generate_ed25519(Some(id), None);
     let (shared, _t1) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
     shared.insert(secret(&old_operational)).await;
-    let installed = InstalledHolders(std::sync::Mutex::new(vec![shared.clone()]));
+    let installed = InstalledHolders(
+        std::sync::Mutex::new(vec![shared.clone()]),
+        crate::didcomm_bridge::DIDCommBridge::placeholder(),
+    );
+    let session_end = std::sync::OnceLock::new();
     let published_before = host.published.lock().unwrap().len();
 
     // The connect: it holds the lock while it copies the secrets and builds
@@ -1953,10 +1962,20 @@ async fn a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
         );
         // The session is installed (`set_messaging`), then the lock released.
         installed.0.lock().unwrap().push(session.clone());
+        session_end.set(installed.1.begin_session()).unwrap();
         drop(connecting);
     };
     let (rotated, ()) = tokio::join!(rotation, connect);
     assert!(rotated.expect("rotated").own_identity);
+    // Authenticated to its mediator by a retired key: ended, and with no
+    // successor loaded it does not connect again until the restart
+    // (key-roles step 10d).
+    assert!(session_end.get().unwrap().is_cancelled());
+    assert!(
+        crate::operations::own_identity::session_secrets(&shared, Some(&old_operational), None)
+            .await
+            .is_err()
+    );
     assert!(shared.get_secret(&old_operational).await.is_none());
     assert!(
         session.get_secret(&old_operational).await.is_none(),

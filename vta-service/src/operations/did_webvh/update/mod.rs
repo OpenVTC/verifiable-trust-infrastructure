@@ -3151,11 +3151,16 @@ mod pre_rotation_e2e_tests {
     /// session does on a reconnect.
     struct InstalledHolders(
         std::sync::Mutex<Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
+        crate::didcomm_bridge::DIDCommBridge,
     );
 
     impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
         fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
             self.0.lock().unwrap().clone()
+        }
+
+        fn end_sessions(&self) -> bool {
+            self.1.end_session()
         }
     }
 
@@ -3165,7 +3170,9 @@ mod pre_rotation_e2e_tests {
     /// (`OWN_SECRETS_LOCK`), then reaches the installed session: once the
     /// rotation returns, neither the shared resolver nor the session holds
     /// the retired `#key-0` / `#key-1`, and both hold the successors under the
-    /// same ids.
+    /// same ids. And the session installed meanwhile, authenticated to its
+    /// mediator by a retired key, is ended so it reconnects with the
+    /// successors (key-roles step 10d).
     #[tokio::test]
     async fn an_own_webvh_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
         use affinidi_tdk::secrets_resolver::{SecretsResolver, ThreadedSecretsResolver};
@@ -3207,9 +3214,11 @@ mod pre_rotation_e2e_tests {
             shared.insert(s.clone()).await;
             session.insert(s.clone()).await;
         }
-        let installed = Arc::new(InstalledHolders(std::sync::Mutex::new(vec![
-            shared.clone(),
-        ])));
+        let installed = Arc::new(InstalledHolders(
+            std::sync::Mutex::new(vec![shared.clone()]),
+            crate::didcomm_bridge::DIDCommBridge::placeholder(),
+        ));
+        let session_end = std::sync::OnceLock::new();
 
         // The connect: it holds the lock while it copies the secrets and
         // builds its session.
@@ -3250,10 +3259,15 @@ mod pre_rotation_e2e_tests {
             // The session is installed (`set_messaging`), then the lock
             // released.
             installed.0.lock().unwrap().push(session.clone());
+            session_end.set(installed.1.begin_session()).unwrap();
             drop(connecting);
         };
         let (rotated, ()) = tokio::join!(rotation, connect);
         rotated.expect("rotate own DID");
+        assert!(
+            session_end.get().unwrap().is_cancelled(),
+            "the session installed during the rotation is ended"
+        );
 
         for (id, old) in ids.iter().zip(&old_secrets) {
             let new_public = public_of(id.clone()).await;

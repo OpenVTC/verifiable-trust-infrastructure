@@ -375,6 +375,29 @@ pub async fn run_inbound_loop(
     shutdown: CancellationToken,
     reconnects: Arc<vti_common::inbox::ReconnectGovernor>,
 ) {
+    run_inbound_loop_until(
+        messaging,
+        app_state,
+        vta_did,
+        shutdown,
+        reconnects,
+        CancellationToken::new(),
+    )
+    .await;
+}
+
+/// [`run_inbound_loop`], also ending when `end` is cancelled: the session's
+/// own end signal (`DIDCommBridge::begin_session`), which a rotation of this
+/// VTA's own keys cancels so the supervisor rebuilds the session with the
+/// keys held then (key-roles step 10d).
+pub async fn run_inbound_loop_until(
+    messaging: Arc<VtaMessaging>,
+    app_state: AppState,
+    vta_did: String,
+    shutdown: CancellationToken,
+    reconnects: Arc<vti_common::inbox::ReconnectGovernor>,
+    end: CancellationToken,
+) {
     // Handler state for the DIDComm dispatcher only — TSP's spine entry
     // (`tsp_inbound::dispatch_one`) takes `AppState` directly, so a TSP-only
     // build never assembles this.
@@ -492,6 +515,13 @@ pub async fn run_inbound_loop(
             }
             _ = shutdown.cancelled() => {
                 info!("VTA messaging stopping (shutdown signalled)");
+                break;
+            }
+            _ = end.cancelled() => {
+                info!(
+                    "ending the mediator session: this VTA's own keys were replaced, and the \
+                     session was authenticated by a replaced key"
+                );
                 break;
             }
         }

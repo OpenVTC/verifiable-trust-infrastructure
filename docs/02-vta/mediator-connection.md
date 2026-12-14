@@ -84,6 +84,22 @@ The teardown is not optional: the mediator permits **one socket per DID**, so
 reconnecting while the old socket is still auto-reconnecting would have the two
 duel over the slot (each evicting the other as `duplicate-channel`).
 
+A rotation of the VTA's own keys ends the session the same way (key-roles step
+10d): the session was authenticated to the mediator by a key now retired, and a
+retired key is used for nothing, a session it opened included. The rotation
+takes the replaced keys out of every holder and then, under the same lock a
+connect holds from copying the secrets to installing its session
+(`own_identity::OWN_SECRETS_LOCK`), unpublishes the session's wiring and signals
+its inbound loop (`DIDCommBridge::end_session`). The supervisor tears it down as
+above — the old socket is stopped before any new one opens — and reconnects with
+the keys held then: the successors for the legacy `webvh/dids/rotate-keys` of
+the VTA's own `did:webvh`, which installs them under the same ids. A `did:webs`
+rotation loads no successor until the restart, so the connect refuses to start
+without the key (`own_identity::session_secrets`) and keeps retrying at the
+capped backoff until the restart; frames for the new key wait at the mediator.
+A reconnect after a `did:webvh` rotation can be refused until the entry is
+published and the mediator resolves the new document; the backoff covers it.
+
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed
 attempt, so a flapping mediator escalates the backoff instead of being retried at
