@@ -95,6 +95,104 @@ fn every_own_secret_read_goes_through_a_gated_door() {
     );
 }
 
+/// The messaging SDK's door (#3298 review, M1): a resolver handed to a TDK
+/// (`with_secrets_resolver`) is read inside the SDK, where `own_secret` never
+/// sees it, so it must be `own_identity::gated_sdk_resolver` over the shared
+/// store. Secrets put straight into a TDK's own resolver are pinned here with
+/// why the gate is not needed there.
+const SDK_INSERTS: &[(&str, usize, &str)] = &[
+    (
+        "vta-service/src/messaging/service.rs",
+        1,
+        "the session ATM's copy of the own keys: built by connect_once under OWN_SECRETS_LOCK \
+         from own_identity::session_secrets (refused keys are never copied, and the supervisor \
+         connects only past the own-rotation gate); a rotation removes them from it and ends \
+         the session",
+    ),
+    (
+        "vta-service/src/messaging/transient_handshake.rs",
+        1,
+        "the first-enable handshake's copy: trust_tasks::services takes it under \
+         OWN_SECRETS_LOCK, through own_secret, which refuses a refused key",
+    ),
+    (
+        "vta-service/src/messaging/collector.rs",
+        1,
+        "persona DIDs the VTA collects for: never this VTA's own keys \
+         (the collector never opens a session for its own DID, collector::own_did)",
+    ),
+    (
+        "vta-service/src/messaging/watch_addresses.rs",
+        1,
+        "fresh did:peer watch addresses minted per watch: never this VTA's own keys",
+    ),
+    (
+        "vta-service/src/status.rs",
+        4,
+        "the offline `vta status` command's trust-ping: a separate process with no running \
+         VTA, loading the key records itself",
+    ),
+];
+
+#[test]
+fn every_resolver_handed_to_the_sdk_is_gated() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mut problems = Vec::new();
+    let mut inserts: BTreeMap<String, usize> = BTreeMap::new();
+    for file in rust_files(&workspace.join("vta-service/src")) {
+        let rel = file
+            .strip_prefix(workspace)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.ends_with("_tests.rs") || rel.ends_with("/tests.rs") {
+            continue;
+        }
+        let text = production_part(&std::fs::read_to_string(&file).unwrap());
+        let handed = count_calls(&text, ".with_secrets_resolver(");
+        let gated = count_calls(&text, "gated_sdk_resolver(");
+        if handed > gated {
+            problems.push(format!(
+                "  UNGATED {rel}: {handed} with_secrets_resolver, {gated} gated_sdk_resolver"
+            ));
+        }
+        if rel.ends_with("test_support.rs") {
+            continue;
+        }
+        let n = count_calls(&text, ".secrets_resolver().insert");
+        if n > 0 {
+            inserts.insert(rel, n);
+        }
+    }
+    let allowed: BTreeMap<&str, usize> = SDK_INSERTS.iter().map(|(f, n, _)| (*f, *n)).collect();
+    for (file, n) in &inserts {
+        match allowed.get(file.as_str()) {
+            None => problems.push(format!("  NEW   {file}: {n}")),
+            Some(a) if a != n => problems.push(format!("  COUNT {file}: {a} -> {n}")),
+            _ => {}
+        }
+    }
+    for (file, a) in &allowed {
+        if !inserts.contains_key(*file) {
+            problems.push(format!("  GONE  {file}: {a} -> 0 (remove the entry)"));
+        }
+    }
+    for (file, _, reason) in SDK_INSERTS {
+        if reason.len() < 20 {
+            problems.push(format!("  {file}: state why the gate is not needed"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "secrets reach the messaging SDK past the own-key refusal gate; hand a TDK \
+         own_identity::gated_sdk_resolver(shared), or justify the insert in \
+         tests/it/own_secret_census.rs:\n{}",
+        problems.join("\n"),
+    );
+}
+
 #[test]
 fn every_allowed_entry_states_a_reason() {
     for (file, _, reason) in ALLOWED {

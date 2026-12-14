@@ -151,10 +151,18 @@ pub async fn rotate_did_webvh_keys(
     // inert staging records nothing uses, and the replaced keys work as
     // before: they are retired by the publish that names their successors,
     // and that publish is their last use (VTI-KEY-122, VTI-KEY-125).
-    // A did:scid VTA's own log is not deferred: its live secrets are held
-    // under the did:scid's method ids, which the swap here does not reach
-    // (a gap recorded in docs/02-vta/mediator-connection.md).
-    let own_identity = vta_did == Some(record.did.as_str());
+    // This VTA's own log ([`is_own_log`]): a did:scid VTA is configured as
+    // its did:scid, and its log is the did:webvh log its `ScidIdentity`
+    // names — deferred and swapped exactly as a did:webvh VTA's. Compared as
+    // strings, the rotation was taken for another DID's: swapped at the
+    // commit, before any publish, into ids nothing signs under, so the
+    // replaced keys stayed live.
+    let own_identity = match vta_did {
+        Some(own) => is_own_log(deps.webvh_ks, own, &record.did)
+            .await
+            .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+        None => false,
+    };
     let deferred = own_identity && record.server_id != "serverless";
 
     let did_log = webvh_store::get_did_log(deps.webvh_ks, &record.did)
@@ -313,10 +321,11 @@ pub async fn rotate_did_webvh_keys(
     } else {
         None
     };
-    let own_secrets = if own_identity {
+    let own_secrets = if let (true, Some(own_did)) = (own_identity, vta_did) {
         match identity_secrets {
             Some(holders) => Some((
                 holders,
+                own_did.to_string(),
                 own_identity_secrets(deps.keys_ks, engine, seed_id, &context.base_path, &rotated)
                     .await,
             )),
@@ -369,8 +378,8 @@ pub async fn rotate_did_webvh_keys(
                 // promotion is finished by the boot recovery; returning
                 // before the swap left the live session on the retired keys
                 // until a restart (#3268 review).
-                if let Some((holders, secrets)) = own_secrets {
-                    install_own_identity(&*holders, &rotated, secrets).await;
+                if let Some((holders, own_did, secrets)) = own_secrets {
+                    install_own_identity(&*holders, &own_did, &rotated, secrets).await;
                 }
                 if promoted.is_err() {
                     revoke_unpromoted_predecessors(&keys_ks, &rotated).await;
@@ -491,11 +500,13 @@ pub async fn rotate_did_webvh_keys(
                 // While it stays pending, the daemon's background retry
                 // (`retry_pending_own_rotation`) keeps at it.
                 set_own_rotation_pending(&record.did, true);
-                let completed = match &completion_holders {
-                    Some(holders) => {
-                        complete_own_rotation(deps, &record.did, &**holders, false).await
+                // Completed as the DID the VTA is configured as and signs as
+                // (a did:scid VTA's did:scid), which finds its log.
+                let completed = match (&completion_holders, vta_did) {
+                    (Some(holders), Some(own_did)) => {
+                        complete_own_rotation(deps, own_did, &**holders, false).await
                     }
-                    None => Err(UpdateDidWebvhError::Persistence(
+                    _ => Err(UpdateDidWebvhError::Persistence(
                         "no live secrets resolver to complete it with".into(),
                     )),
                 };
@@ -630,19 +641,26 @@ fn resolver_holds(key_type: &KeyType) -> bool {
 /// [`crate::operations::own_identity::OWN_SECRETS_LOCK`]: a messaging connect
 /// racing the rotation either copies the new keys or is installed first and
 /// reached here (VTI-KEY-122, VTI-KEY-125).
+///
+/// `rotated` and `secrets` are named by the log's method ids; the holders
+/// hold them under the ids of `own_did`, the VTA's configured DID
+/// (`own_identity::as_live_secrets`: a did:scid VTA's are the did:scid's).
 async fn install_own_identity(
     holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    own_did: &str,
     rotated: &[Rotated],
     secrets: Vec<Secret>,
 ) {
     let retired: Vec<String> = rotated.iter().map(|r| r.vm_id.clone()).collect();
+    let installed: Vec<String> = secrets.iter().map(|s| s.id.clone()).collect();
+    let (retired, secrets) =
+        crate::operations::own_identity::as_live_secrets(own_did, &retired, secrets);
     // Every method's key is replaced, the messaging keys among them: the
     // session they authenticated is ended.
     crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
-    let installed: Vec<&str> = secrets.iter().map(|s| s.id.as_str()).collect();
     for r in rotated {
         let id = &r.vm_id;
-        if installed.contains(&id.as_str()) {
+        if installed.contains(id) {
             tracing::info!(vm_id = %id, "live secret replaced after rotation");
         } else if resolver_holds(&r.key_type) {
             tracing::error!(
@@ -807,6 +825,27 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
     true
 }
 
+/// Whether `did`, a log DID this VTA holds, is this VTA's own (`own_did`,
+/// as configured): the same DID, or — a did:scid VTA — the did:webvh log its
+/// stored `ScidIdentity` names (`webvh_store::log_did_for`). Exactly that
+/// log, never any DID carrying the same SCID (#3298 review, L1): another log
+/// of that SCID, under another domain, is not this VTA's identity, and its
+/// rotation is never deferred or swapped into this VTA's live keys. The maps
+/// keyed by identity (`own_identity::own_identity_key`) stay so keyed.
+pub(crate) async fn is_own_log(
+    webvh_ks: &KeyspaceHandle,
+    own_did: &str,
+    did: &str,
+) -> Result<bool, AppError> {
+    if did == own_did {
+        return Ok(true);
+    }
+    Ok(webvh_store::log_did_for(webvh_ks, own_did)
+        .await?
+        .as_deref()
+        == Some(did))
+}
+
 /// Finish, at boot, every rotation a crash interrupted between its log write
 /// and its promotion.
 ///
@@ -823,7 +862,11 @@ fn refuse_own_keys_if_pending(did: &str, material: &RefusedMaterial) -> bool {
 /// record belongs to another context, or the DID's log cannot be parsed: those
 /// need an operator, not a guess.
 ///
-/// `own_did` is this VTA's own DID. A rotation of it that its local log
+/// `own_did` is this VTA's own DID, as configured: a `did:scid`'s rotations
+/// are its `did:webvh` log's, matched exactly ([`is_own_log`]); an
+/// undecodable staging record is still taken as its own by identity
+/// (`own_identity::own_identity_key`), which fails the recovery closed. A
+/// rotation of it that its local log
 /// commits but whose entry is not confirmed published (its hosting server's
 /// `published` marker short of the local head) is held, not promoted: the
 /// served document still lists the replaced keys, which the VTA keeps until
@@ -954,7 +997,15 @@ async fn recover(
         let publishes = |k: &Option<String>| k.as_deref() == Some(staged.public_key.as_str());
 
         if history.last().is_some_and(|(_, k)| publishes(k)) {
-            if own_did == Some(did)
+            // Its own log ([`is_own_log`]): a did:scid VTA's own staging
+            // records are named under its did:webvh log, which a raw
+            // comparison with the configured did:scid never matched, so its
+            // unconfirmed rotation was promoted at boot unheld.
+            let own = match own_did {
+                Some(own) => is_own_log(webvh_ks, own, did).await?,
+                None => false,
+            };
+            if own
                 && let Some((head, _)) = history.last()
                 && !own_head_confirmed(webvh_ks, did, head).await?
             {
@@ -1239,10 +1290,14 @@ async fn held_material(
 /// refused or did not answer — the head if the published document, resolved,
 /// lists every staged key. `refused`: the keys are refused, and this is the
 /// one ask a refusal allows ([`own_identity::asking_the_host`]); an answer
-/// clears the refusal (#3284 sixth review, L19, L20).
+/// clears the refusal (#3284 sixth review, L19, L20). `log_did` is the DID
+/// whose log is published — `vta_did` itself, or a did:scid VTA's
+/// did:webvh log, whose method ids the staging records are named by.
+#[allow(clippy::too_many_arguments)]
 async fn ask_the_host(
     deps: &super::super::WebvhDeps<'_>,
     vta_did: &str,
+    log_did: &str,
     server: &vta_sdk::webvh::WebvhServerRecord,
     mnemonic: &str,
     head: &str,
@@ -1299,7 +1354,7 @@ async fn ask_the_host(
             } else {
                 None
             };
-            let doc = match published_own_document(deps.did_resolver, vta_did).await {
+            let doc = match published_own_document(deps.did_resolver, log_did).await {
                 Ok(doc) => doc,
                 Err(r) => {
                     return Err(OwnCompletionFailed {
@@ -1312,7 +1367,7 @@ async fn ask_the_host(
                     });
                 }
             };
-            if !publishes_staged(deps.keys_ks, &doc, vta_did, staged)
+            if !publishes_staged(deps.keys_ks, &doc, log_did, staged)
                 .await
                 .map_err(|e| persistence("read staged rotations", e))?
             {
@@ -1362,11 +1417,6 @@ async fn try_complete_own_rotation(
         held: HeldKeys::Unknown,
         refused_now: None,
     };
-    let _guard = if locked {
-        None
-    } else {
-        Some(DID_UPDATE_LOCKS.acquire(vta_did).await)
-    };
     // A did:scid VTA's DID record, log and key records are its did:webvh
     // log DID's, never the did:scid's: looked up under the did:scid, the
     // record is never found, and "no record" would clear the pending
@@ -1406,6 +1456,14 @@ async fn try_complete_own_rotation(
         vta_did.to_string()
     };
     let store_did = store_did.as_str();
+    // The log's lock, the one its updates and rotations take (a did:scid
+    // VTA's did:webvh log's, never the did:scid's), taken once the log DID
+    // is known.
+    let _guard = if locked {
+        None
+    } else {
+        Some(DID_UPDATE_LOCKS.acquire(store_did).await)
+    };
     let Some(record) = webvh_store::get_did(deps.webvh_ks, store_did)
         .await
         .map_err(|e| persistence("get_did", e))?
@@ -1463,19 +1521,6 @@ async fn try_complete_own_rotation(
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     }
-    // Completing a staged rotation of a did:scid VTA's own keys is not
-    // supported: its live secrets are held under the did:scid's method ids,
-    // which the swap below does not reach, so it would leave the replaced
-    // keys live. It stays pending and refused; a restart's boot recovery,
-    // which promotes it like any DID's, is the way out (a gap recorded in
-    // docs/02-vta/mediator-connection.md).
-    if scid_vta {
-        return Err(own_scid_refused(
-            vta_did,
-            "a rotation of its keys is staged, and completing one of a did:scid VTA's own keys \
-             here is not supported: restart the VTA, whose boot recovery promotes it",
-        ));
-    }
     // A boot that could not read the staged rotations refused every record
     // that could be its own: now that they are read, and every record they
     // replace, the refusal is the keys they replace, as a boot that read them
@@ -1486,7 +1531,11 @@ async fn try_complete_own_rotation(
         .await
         .map_err(|e| persistence("read the keys the staged rotations replace", e))?;
 
-    if !own_head_confirmed(deps.webvh_ks, vta_did, &head)
+    // The log's records — its `published` marker, its published document,
+    // its staging records — are read and written under `store_did`; what is
+    // signed is signed as `vta_did`, the DID the VTA is configured as and
+    // holds its keys under (a did:scid VTA's did:scid).
+    if !own_head_confirmed(deps.webvh_ks, store_did, &head)
         .await
         .map_err(|e| persistence("get_published_version", e))?
     {
@@ -1511,8 +1560,8 @@ async fn try_complete_own_rotation(
         // clears the refusal: the host verified them against what it serves.
         let refused = crate::operations::own_identity::own_keys_refused(vta_did);
         let published = refused
-            && match published_own_document(deps.did_resolver, vta_did).await {
-                Ok(doc) => publishes_staged(deps.keys_ks, &doc, vta_did, &staged)
+            && match published_own_document(deps.did_resolver, store_did).await {
+                Ok(doc) => publishes_staged(deps.keys_ks, &doc, store_did, &staged)
                     .await
                     .map_err(|e| persistence("read staged rotations", e))?,
                 Err(_) => false,
@@ -1531,6 +1580,7 @@ async fn try_complete_own_rotation(
             ask_the_host(
                 deps,
                 vta_did,
+                store_did,
                 &server,
                 &record.mnemonic,
                 &head,
@@ -1577,7 +1627,7 @@ async fn try_complete_own_rotation(
                 });
             }
         }
-        webvh_store::set_published_version(deps.webvh_ks, vta_did, &head)
+        webvh_store::set_published_version(deps.webvh_ks, store_did, &head)
             .await
             .map_err(|e| persistence("set_published_version", e))?;
     }
@@ -1586,7 +1636,7 @@ async fn try_complete_own_rotation(
         deps.keys_ks,
         deps.webvh_ks,
         Some(vta_did),
-        Some(vta_did),
+        Some(store_did),
         false,
     )
     .await
@@ -1623,6 +1673,11 @@ async fn try_complete_own_rotation(
             ),
         }
     }
+    // Named by the log's method ids; held under the configured DID's
+    // (a did:scid VTA's did:scid ids): the swap, the session end and the
+    // push re-issue reach the keys every signer reads.
+    let (retired, secrets) =
+        crate::operations::own_identity::as_live_secrets(vta_did, &retired, secrets);
     crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
     set_own_rotation_pending(vta_did, false);
     tracing::warn!(

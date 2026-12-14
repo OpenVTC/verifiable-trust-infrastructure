@@ -233,9 +233,12 @@ pub fn presume_all_own_keys_refused(did: &str, records: RecordsRefused) {
 static NAMES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The material of the records refused by name, as last scanned, the
-/// [`NAMES_GENERATION`] it was scanned at, and the key store's write ticket
-/// (`KeyspaceHandle::cache_ticket`) it was read under.
-type NamedMaterial = (u64, u64, std::collections::BTreeSet<String>);
+/// [`NAMES_GENERATION`] it was scanned at, and the key store it was read
+/// from and its write ticket then (`KeyspaceHandle::cache_scope`,
+/// `cache_ticket`). A ticket counts one keyspace's writes, so the scope keeps
+/// two stores in one process (tests) from reading each other's scan (#3292
+/// review, L-b).
+type NamedMaterial = (u64, (u64, u64), std::collections::BTreeSet<String>);
 static NAMED_MATERIAL: std::sync::Mutex<Option<NamedMaterial>> = std::sync::Mutex::new(None);
 
 /// The generation of the records refused by name now: read before a scan
@@ -245,10 +248,10 @@ pub fn names_generation() -> u64 {
 }
 
 /// The material of the records refused by name, if scanned since they last
-/// changed and since the key store was last written (`ticket`, its current
-/// write ticket) (#3292 re-review, N-L1: one scan per refusal state, not one
-/// per key load).
-pub fn named_material_cached(ticket: u64) -> Option<std::collections::BTreeSet<String>> {
+/// changed and since the key store was last written (`ticket`: the store's
+/// `(cache_scope, cache_ticket)` now) (#3292 re-review, N-L1: one scan per
+/// refusal state, not one per key load).
+pub fn named_material_cached(ticket: (u64, u64)) -> Option<std::collections::BTreeSet<String>> {
     let cache = NAMED_MATERIAL.lock().unwrap_or_else(|p| p.into_inner());
     cache
         .as_ref()
@@ -256,12 +259,12 @@ pub fn named_material_cached(ticket: u64) -> Option<std::collections::BTreeSet<S
         .map(|(_, _, m)| m.clone())
 }
 
-/// Keep `material`, a complete scan made at `generation` under the key
-/// store's write ticket `ticket`. Never keep a scan that failed: a failed
-/// scan refuses, and the next load scans again.
+/// Keep `material`, a complete scan made at `generation` of the key store
+/// `ticket` names (`(cache_scope, cache_ticket)`). Never keep a scan that
+/// failed: a failed scan refuses, and the next load scans again.
 pub fn cache_named_material(
     generation: u64,
-    ticket: u64,
+    ticket: (u64, u64),
     material: std::collections::BTreeSet<String>,
 ) {
     *NAMED_MATERIAL.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -349,7 +352,9 @@ pub fn own_key_refused_message(did: &str) -> String {
 /// with them may still be queued (#3284 sixth review, L21): set by
 /// [`replace_own_secrets`], cleared by the REST push drain once it has
 /// re-issued them (`trust_task_push::reissue_unsent`). The push drains send
-/// nothing for a DID here.
+/// nothing for a DID here. Keyed by identity ([`own_identity_key`]), like
+/// the refusals: a `did:scid` VTA's drains ask under its configured
+/// `did:scid`, whatever form named the keys replaced (#3292 review, L-a).
 static OWN_PUSH_REISSUE_DUE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -360,7 +365,7 @@ pub fn own_push_reissue_due(did: &str) -> bool {
     OWN_PUSH_REISSUE_DUE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(did)
+        .contains(&own_identity_key(did))
 }
 
 /// Mark the pushes `did` signed due to be re-issued, or done.
@@ -369,10 +374,68 @@ pub fn set_own_push_reissue_due(did: &str, due: bool) {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if due {
-        set.insert(did.to_string());
+        set.insert(own_identity_key(did));
     } else {
-        set.remove(did);
+        set.remove(&own_identity_key(did));
     }
+}
+
+/// The ids the VTA registers one of its own secrets under, `vta_did` its
+/// configured DID: the method id in its document — under the bare DID, for a
+/// did:scid (VTI-KEY-161) — and, where the configured DID carries a `src`,
+/// the same id with it, which is how this VTA names the key when it signs as
+/// that DID URL (VTI-KEY-163).
+pub fn self_secret_ids(vta_did: &str, fragment: &str) -> Vec<String> {
+    let bare = format!("{}#{fragment}", vta_sdk::did_scid::strip_src(vta_did));
+    let presented = format!("{vta_did}#{fragment}");
+    if presented == bare {
+        vec![bare]
+    } else {
+        vec![bare, presented]
+    }
+}
+
+/// The ids the running VTA holds the secret of its own key record
+/// `record_id` under, `vta_did` its configured DID. Key records are named by
+/// the method ids of the log that minted them: a `did:scid` VTA's by its
+/// `did:webvh` log's (`did:webvh:<scid>:host#key-0`), while its live secrets
+/// are registered under the `did:scid`'s ([`self_secret_ids`]). A rotation
+/// that swapped the log's ids would leave the replaced keys live under the
+/// ids every signer reads. A record of another identity keeps its own id.
+pub fn live_secret_ids(vta_did: &str, record_id: &str) -> Vec<String> {
+    match record_id.split_once('#') {
+        Some((did, fragment)) if own_identity_key(did) == own_identity_key(vta_did) => {
+            self_secret_ids(vta_did, fragment)
+        }
+        _ => vec![record_id.to_string()],
+    }
+}
+
+/// `retired` (key record ids) and `installed` (secrets named by record id)
+/// as the running VTA holds them ([`live_secret_ids`]): what
+/// [`replace_own_secrets`] takes out of and puts into every holder.
+pub fn as_live_secrets(
+    vta_did: &str,
+    retired: &[String],
+    installed: Vec<Secret>,
+) -> (Vec<String>, Vec<Secret>) {
+    let retired = retired
+        .iter()
+        .flat_map(|id| live_secret_ids(vta_did, id))
+        .collect();
+    let installed = installed
+        .into_iter()
+        .flat_map(|secret| {
+            live_secret_ids(vta_did, &secret.id)
+                .into_iter()
+                .map(move |id| {
+                    let mut s = secret.clone();
+                    s.id = id;
+                    s
+                })
+        })
+        .collect();
+    (retired, installed)
 }
 
 /// Every read of this VTA's own secret `vm_id` from a resolver: `Err` with
@@ -388,6 +451,74 @@ pub async fn own_secret<R: affinidi_tdk::secrets_resolver::SecretsResolver + ?Si
         return Err(own_key_refused_message(did));
     }
     Ok(resolver.get_secret(vm_id).await)
+}
+
+/// Whether a secret id names a key of this VTA's own that is refused now
+/// ([`own_keys_refused`]). Unlike [`own_signature_refused`], the one ask a
+/// refusal allows ([`asking_the_host`]) does not lift it: that ask signs
+/// through [`own_secret`] in its own task, never through the messaging SDK.
+fn own_id_refused(secret_id: &str) -> bool {
+    let did = secret_id.split('#').next().unwrap_or_default();
+    !did.is_empty() && own_keys_refused(did)
+}
+
+/// The resolver to hand the messaging SDK (a TDK's `with_secrets_resolver`)
+/// in place of `shared`, the process's store of this VTA's own secrets.
+///
+/// The SDK reads a secret from its resolver inside its own code — to unpack
+/// an authcrypt JWE, to pack one as the VTA, to authenticate to a mediator —
+/// so [`own_secret`] never sees those reads. This one is answered by a task
+/// that refuses, at the SDK's one door, every read of an own key while it is
+/// refused (#3298 review, M1; VTI-KEY-125, the retired-key rule): a
+/// `get_secret` answers `None` and a `find_secrets` leaves the id out, so
+/// nothing is decrypted, packed or authenticated with a retired key, whatever
+/// the SDK path. Fails closed: when `shared` cannot answer, nothing is
+/// answered either. Writes and removals pass through to `shared` in order,
+/// so the store stays one store; the SDK's `Terminate` ends only this task.
+pub async fn gated_sdk_resolver(shared: ThreadedSecretsResolver) -> ThreadedSecretsResolver {
+    use affinidi_tdk::secrets_resolver::task::SecretTaskCommand as Cmd;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Cmd>(32);
+    tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Cmd::GetSecret { key_id, tx } => {
+                    let answer = if own_id_refused(&key_id) {
+                        tracing::error!(
+                            security_alert = true,
+                            key_id = %key_id,
+                            "the messaging SDK asked for a retired key of this VTA's own; refused"
+                        );
+                        None
+                    } else {
+                        shared.try_get_secret(&key_id).await.unwrap_or(None)
+                    };
+                    let _ = tx.send(answer);
+                }
+                Cmd::FindSecrets { keys, tx } => {
+                    let open: Vec<String> =
+                        keys.into_iter().filter(|k| !own_id_refused(k)).collect();
+                    let _ = tx.send(shared.try_find_secrets(&open).await.unwrap_or_default());
+                }
+                Cmd::AddSecret { secret } => {
+                    let _ = shared.try_insert_vec(&[secret]).await;
+                }
+                Cmd::AddSecrets { secrets } => {
+                    let _ = shared.try_insert_vec(&secrets).await;
+                }
+                Cmd::RemoveSecret { key_id } => {
+                    let _ = shared.try_remove_secret(&key_id).await;
+                }
+                Cmd::SecretsStored { tx } => {
+                    // Dropping `tx` on a failure fails the caller's wait.
+                    if let Ok(n) = shared.try_len().await {
+                        let _ = tx.send(n);
+                    }
+                }
+                Cmd::Terminate => break,
+            }
+        }
+    });
+    ThreadedSecretsResolver::new(Some(tx)).await.0
 }
 
 /// What [`OwnSecretHolders::end_sessions`] returns: whether a session was
@@ -627,6 +758,101 @@ mod tests {
         let malformed = RecordsRefused::of_own_did("did:scid:zz:nothing");
         assert!(malformed.every_record, "fails closed");
         assert!(malformed.names("did:webvh:QmAnything:anywhere.example"));
+    }
+
+    /// A did:scid VTA's rotation names its keys by its did:webvh log's
+    /// method ids; its live secrets are held under the did:scid's — the bare
+    /// one, and the `src` form where the configured DID carries one — so the
+    /// swap reaches the ids every signer reads. Another DID's ids, and a
+    /// did:webvh VTA's own, are left as they are.
+    #[test]
+    fn a_did_scid_vtas_log_ids_map_to_its_live_secret_ids() {
+        let log = "did:webvh:QmScid:vta.example";
+        let bare = "did:scid:vh:1:QmScid";
+        assert_eq!(
+            live_secret_ids(bare, &format!("{log}#key-0")),
+            vec![format!("{bare}#key-0")]
+        );
+        let presented = format!("{bare}?src=vta.example");
+        assert_eq!(
+            live_secret_ids(&presented, &format!("{log}#key-1")),
+            vec![format!("{bare}#key-1"), format!("{presented}#key-1")]
+        );
+        assert_eq!(
+            live_secret_ids(bare, "did:webvh:QmOther:vta.example#key-0"),
+            vec!["did:webvh:QmOther:vta.example#key-0".to_string()]
+        );
+        assert_eq!(
+            live_secret_ids(log, &format!("{log}#key-0")),
+            vec![format!("{log}#key-0")]
+        );
+
+        let (retired, installed) = as_live_secrets(
+            bare,
+            &[format!("{log}#key-0")],
+            vec![secret(&format!("{log}#key-0"), 7)],
+        );
+        assert_eq!(retired, vec![format!("{bare}#key-0")]);
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].id, format!("{bare}#key-0"));
+    }
+
+    /// #3298 review, M1: the resolver handed to the messaging SDK answers
+    /// nothing for an own key while it is refused — not its secret, not that
+    /// it is held — so the SDK decrypts, packs and authenticates with no
+    /// retired key; another DID's keys are untouched, writes and removals
+    /// reach the shared store, and the key answers again once the refusal
+    /// ends. The startup queue recovery, which authenticates to the mediator
+    /// as the VTA, is held back meanwhile.
+    #[tokio::test]
+    async fn the_sdk_resolver_refuses_an_own_key_while_it_is_refused() {
+        let own = "did:webvh:QmSdkGate:vta.example";
+        let other = "did:key:z6MkSdkGateOther";
+        let (shared, _t) = ThreadedSecretsResolver::new(None).await;
+        shared.insert(secret(&format!("{own}#key-0"), 1)).await;
+        shared.insert(secret(&format!("{other}#k"), 2)).await;
+        let sdk = gated_sdk_resolver(shared.clone()).await;
+        let ids = vec![format!("{own}#key-0"), format!("{other}#k")];
+        assert!(sdk.get_secret(&ids[0]).await.is_some());
+
+        // Refused under its did:scid: one identity with its log.
+        let scid = "did:scid:vh:1:QmSdkGate";
+        presume_own_keys_refused(scid, &[]);
+        assert!(sdk.get_secret(&ids[0]).await.is_none(), "refused");
+        assert!(sdk.get_secret(&ids[1]).await.is_some(), "another DID's");
+        assert_eq!(sdk.find_secrets(&ids).await, vec![ids[1].clone()]);
+        assert!(
+            shared.get_secret(&ids[0]).await.is_some(),
+            "still held: the gate refused it"
+        );
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        assert!(!crate::server::startup_recovery_may_run(own));
+
+        // Writes and removals pass through, in order.
+        sdk.insert(secret(&format!("{other}#new"), 3)).await;
+        assert!(shared.get_secret(&format!("{other}#new")).await.is_some());
+        sdk.remove_secret(&format!("{other}#new")).await;
+        assert!(shared.get_secret(&format!("{other}#new")).await.is_none());
+
+        clear_own_keys_refused(scid);
+        assert!(sdk.get_secret(&ids[0]).await.is_some(), "answers again");
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        assert!(crate::server::startup_recovery_may_run(own));
+    }
+
+    /// #3292 review, L-a: the push re-issue is due for an identity, so a
+    /// did:scid VTA's, set by the rotation of its did:webvh log, is read by
+    /// the push gates under the did:scid it pushes as.
+    #[test]
+    fn the_push_reissue_is_due_for_an_identity() {
+        let log = "did:webvh:QmReissue:vta.example";
+        let bare = "did:scid:vh:1:QmReissue";
+        set_own_push_reissue_due(log, true);
+        assert!(own_push_reissue_due(bare));
+        assert!(own_push_reissue_due(&format!("{bare}?src=vta.example")));
+        assert!(!own_push_reissue_due("did:scid:vh:1:QmOtherReissue"));
+        set_own_push_reissue_due(bare, false);
+        assert!(!own_push_reissue_due(log));
     }
 
     fn secret(id: &str, seed: u8) -> Secret {

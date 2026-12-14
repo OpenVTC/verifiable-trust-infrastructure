@@ -1263,8 +1263,15 @@ async fn run_update(
         // refused once the host served the rotation (a reply lost), and a
         // publish without the swap after it would sign with the replaced key
         // against a document that no longer lists it.
-        if vta_did == Some(record.did.as_str()) {
-            super::rotate::complete_own_rotation(deps, &record.did, &**deps.didcomm_bridge, true)
+        // Its own log exactly (`rotate::is_own_log`), completed as the
+        // configured DID it signs as: a did:scid VTA's log is the did:webvh
+        // its `ScidIdentity` names.
+        if let Some(own_did) = vta_did
+            && super::rotate::is_own_log(webvh_ks, own_did, &record.did)
+                .await
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?
+        {
+            super::rotate::complete_own_rotation(deps, own_did, &**deps.didcomm_bridge, true)
                 .await?;
         }
         let confirmed = webvh_store::get_published_version(webvh_ks, &record.did)

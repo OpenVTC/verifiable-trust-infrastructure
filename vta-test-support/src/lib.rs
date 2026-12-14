@@ -305,11 +305,53 @@ type StubHeads = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Strin
 
 /// The document `did` has at the head of a log this host serves, if it serves
 /// one for it.
+///
+/// A `did:scid:vh:1` issuer is served by the `did:webvh` log carrying its
+/// SCID that lists it in `alsoKnownAs` (VTI-KEY-164, VTI-KEY-166), its
+/// document read as a resolver reads the did:scid: the log's head with every
+/// id under the did:scid (VTI-KEY-161). So a did:scid VTA's requests are
+/// verified against what the host serves, as a did:webvh VTA's are.
+///
+/// A stub, not a resolver. What it leaves out:
+/// - **`alsoKnownAs` is required.** A did:scid issuer is served only by a log
+///   that lists it; whatever a resolver would make of a log that does not,
+///   this stub finds no document, so a test of an unlisted alias needs
+///   another host.
+/// - **No resolver cache.** Every request is checked against the head as it
+///   is now; a host whose resolver still holds the previous document — the
+///   window a rotation's publish-then-swap exists for — is not modelled.
+/// - **No deactivation check.** A deactivated log's head is served like any
+///   other.
+/// - **No `src` routing.** A `?src=` on the issuer is ignored: every log the
+///   stub holds is searched for the SCID, wherever `src` points.
 fn served_document(logs: &StubHeads, did: &str) -> Option<serde_json::Value> {
+    let scid_identity = vta_sdk::did_scid::is_scid(did).then(|| vta_sdk::did_scid::identity(did));
     logs.lock().unwrap().values().find_map(|log| {
         let head: serde_json::Value =
             serde_json::from_str(log.lines().rev().find(|l| !l.trim().is_empty())?).ok()?;
-        (head["state"]["id"] == did).then(|| head["state"].clone())
+        let state = &head["state"];
+        if state["id"] == did {
+            return Some(state.clone());
+        }
+        let bare = scid_identity.as_deref()?;
+        let webvh = state["id"].as_str()?;
+        if vta_sdk::did_scid::scid_forms(webvh)?.0 != bare {
+            return None;
+        }
+        let listed = state["alsoKnownAs"].as_array().is_some_and(|aka| {
+            aka.iter().any(|a| {
+                a.as_str()
+                    .is_some_and(|a| vta_sdk::did_scid::identity(a) == bare)
+            })
+        });
+        if !listed {
+            return None;
+        }
+        let text = serde_json::to_string(state)
+            .ok()?
+            .replace(&format!("\"{webvh}\""), &format!("\"{bare}\""))
+            .replace(&format!("\"{webvh}#"), &format!("\"{bare}#"));
+        serde_json::from_str(&text).ok()
     })
 }
 
