@@ -1243,7 +1243,9 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
                 // Written before the rotation staged its successor.
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(
+                    chrono::DateTime::<chrono::Utc>::from(staged.created_at).timestamp() - 60,
+                ),
                 also: vec![],
             },
         )
@@ -1283,7 +1285,9 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     let later = MarkOwner {
         preview_id: "a-later-compromise".into(),
         did: did.clone(),
-        marked_at: Some(successor.created_at.timestamp() + 60),
+        marked_at: Some(
+            chrono::DateTime::<chrono::Utc>::from(successor.created_at).timestamp() + 60,
+        ),
     };
     let staged = stage_again();
     h.state
@@ -1298,7 +1302,9 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             &RetirementMark {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(
+                    chrono::DateTime::<chrono::Utc>::from(staged.created_at).timestamp() - 60,
+                ),
                 also: vec![later.clone()],
             },
         )
@@ -1386,7 +1392,9 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
             &RetirementMark {
                 preview_id: preview_id.clone(),
                 did: did.clone(),
-                marked_at: Some(staged.created_at.timestamp() - 60),
+                marked_at: Some(
+                    chrono::DateTime::<chrono::Utc>::from(staged.created_at).timestamp() - 60,
+                ),
                 also: vec![later.clone()],
             },
         )

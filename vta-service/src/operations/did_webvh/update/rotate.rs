@@ -664,8 +664,12 @@ pub async fn recover_staged_rotations(
                     // is the successor's, and must stay. Everything the
                     // recovery releases is bounded; only `promote`'s release
                     // at the install is not.
-                    release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp()))
-                        .await?;
+                    release_replaced_mark(
+                        keys_ks,
+                        &vm_id,
+                        Some(chrono::DateTime::<chrono::Utc>::from(staged.created_at).timestamp()),
+                    )
+                    .await?;
                 }
             } else {
                 // Installed before the process stopped, but the staging
@@ -679,7 +683,12 @@ pub async fn recover_staged_rotations(
                 // whose recovery failed), and a claim written since then is
                 // on the successor — a revocation for compromise of it,
                 // which must stay (#3283 final review, V1).
-                release_replaced_mark(keys_ks, &vm_id, Some(staged.created_at.timestamp())).await?;
+                release_replaced_mark(
+                    keys_ks,
+                    &vm_id,
+                    Some(chrono::DateTime::<chrono::Utc>::from(staged.created_at).timestamp()),
+                )
+                .await?;
             }
             keys_ks.remove(store_key(&staged.key_id)).await?;
             tracing::warn!(vm_id = %vm_id, "promoted the key of an interrupted rotation");
