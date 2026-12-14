@@ -206,6 +206,7 @@ pub(crate) fn decide_with_extended(
 
 /// Why the policy rules refuse a request the VTA makes itself, on another's
 /// authority ([`decide_scheduled`]).
+#[cfg(feature = "webvh")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScheduledRefusal {
     /// A rule denies it; the rule's explanation.
@@ -225,6 +226,7 @@ pub(crate) enum ScheduledRefusal {
 /// consent request raised. Anything but `allow` refuses: a `requireStepUp` or
 /// `requireConsent` cannot be answered by a request nobody sent, and a consent
 /// grant is consumed by the one task it was approved for, never by a later one.
+#[cfg(feature = "webvh")]
 pub(crate) async fn decide_scheduled(
     state: &AppState,
     auth: &AuthClaims,

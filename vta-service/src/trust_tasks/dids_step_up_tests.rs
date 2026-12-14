@@ -416,6 +416,7 @@ async fn conventions_6_3_the_identity_itself_is_not_offered_a_step_up() {
 /// #3281 review, L2: words that do not fit even shortened are never cut —
 /// a cut could drop the clause the approver consents to. `fit_reason` returns
 /// them whole, and the hold refuses them (`internalError`): fail closed.
+#[cfg(feature = "webvh")]
 #[tokio::test]
 async fn a_reason_that_never_fits_is_refused_never_cut() {
     use crate::trust_tasks::dids_step_up::{REASON_MAX_CHARS, fit_reason};
@@ -443,6 +444,7 @@ async fn a_reason_that_never_fits_is_refused_never_cut() {
 
 /// #3281 review, nit: the base version id is kept through the first elision,
 /// so a medium-length DID still names the version the change is made over.
+#[cfg(feature = "webvh")]
 #[test]
 fn the_base_version_survives_the_first_elision() {
     use crate::trust_tasks::dids_step_up::{REASON_MAX_CHARS, fit_reason};

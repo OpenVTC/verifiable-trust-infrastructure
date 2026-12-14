@@ -345,17 +345,20 @@ pub(super) async fn answer(
 /// `auth/step-up/approve-request/0.6`'s `maxLength` for `reason`, in
 /// characters (JSON Schema counts code points). A longer reason fails the
 /// hold's own conformance check, and the change could never be approved.
+#[cfg(feature = "webvh")]
 pub(crate) const REASON_MAX_CHARS: usize = 500;
 
 /// How far [`fit_reason`] has had to shorten a reason: what a composer reads
 /// to write each degradable part.
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "webvh")]
 pub(crate) struct Fit<'a> {
     base: Option<&'a str>,
     terse: bool,
     id_max: Option<usize>,
 }
 
+#[cfg(feature = "webvh")]
 impl<'a> Fit<'a> {
     /// The base version id, if the change has one, until it is dropped after
     /// the first elision.
@@ -382,6 +385,7 @@ impl<'a> Fit<'a> {
     }
 }
 
+#[cfg(feature = "webvh")]
 fn elide_middle(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max || max < 3 {
@@ -409,6 +413,7 @@ fn elide_middle(s: &str, max: usize) -> String {
 /// returned whole, logged, and the hold's own conformance check against
 /// `approve-request/0.6` refuses them with `internalError`: fail closed
 /// (#3281 review, L2).
+#[cfg(feature = "webvh")]
 pub(crate) fn fit_reason(base: Option<&str>, compose: impl Fn(&Fit<'_>) -> String) -> String {
     let fits = |s: &String| s.chars().count() <= REASON_MAX_CHARS;
     let mut stages = vec![

@@ -211,6 +211,8 @@ pub(crate) mod step_up;
 pub(crate) use step_up::wake_devices_in_context;
 // The pre-dispatch gate's decision for a request the VTA makes itself on
 // another's authority (`key_roles_auto_retire`, #3275 review M1).
+// Used only by the auto-retire sweep, which is behind `webvh`.
+#[cfg(feature = "webvh")]
 pub(crate) use policy_gate::{ScheduledRefusal, decide_scheduled};
 mod vault;
 #[cfg(feature = "webs")]

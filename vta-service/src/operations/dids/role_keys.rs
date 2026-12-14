@@ -139,6 +139,11 @@ pub async fn schedules_for(
 /// gone, audited with `security_alert`.
 pub const RETIRE_PENDING_PREFIX: &str = "retire_pending:";
 
+/// The audit action of a revocation (CONVENTIONS §12): every outcome of
+/// `vta/dids/keys/revoke`, and each record outside the identity a revocation
+/// for compromise revoked with it ([`audit_compromised_revoked`]).
+pub const DID_KEYS_REVOKE_ACTION: &str = "did.keys.revoke";
+
 /// What a [`RETIRE_PENDING_PREFIX`] row holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1667,7 +1672,7 @@ pub async fn audit_compromised_revoked(
         );
         vta_audit::record_with_detail_best_effort(
             audit,
-            crate::operations::did_webvh::key_roles_revoke::DID_KEYS_REVOKE_ACTION,
+            DID_KEYS_REVOKE_ACTION,
             actor,
             Some(&record.key_id),
             "success",

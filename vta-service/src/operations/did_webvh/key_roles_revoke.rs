@@ -106,8 +106,10 @@ use crate::operations::dids::{self, DidStores};
 use crate::operations::key_custody::key_out_of_force;
 use crate::webvh_store;
 
-/// The audit action of a revocation (CONVENTIONS §12).
-pub const DID_KEYS_REVOKE_ACTION: &str = "did.keys.revoke";
+/// The audit action of a revocation (CONVENTIONS §12). Defined beside the
+/// key-role records, which are not behind `webvh`, because the activation that
+/// revokes a foreign record audits it there.
+pub use crate::operations::dids::role_keys::DID_KEYS_REVOKE_ACTION;
 
 const CHANNEL: &str = "trust-task";
 
