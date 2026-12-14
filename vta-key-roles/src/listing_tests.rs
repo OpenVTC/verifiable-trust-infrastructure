@@ -351,3 +351,163 @@ fn a_history_of_one_version_has_no_rotation() {
     let h = [version("1-Qa", &doc, &ed_mb(9), &["n"])];
     assert!(rotations(&h, &roles_asked(None)).is_empty());
 }
+
+/// The two rows a planned rotation of `role` writes (`role_schedule:`), one
+/// per side, as the activation of its phase-1 entry writes them.
+fn rotation_rows(
+    rotation_id: &str,
+    role: IdentityKeyRole,
+    predecessor: &str,
+    successor: &str,
+    started: &str,
+    switch_at: i64,
+) -> Vec<KeySchedule> {
+    let row = |key_id: &str, side, counterpart: &str| KeySchedule {
+        key_id: key_id.into(),
+        did: DID.into(),
+        role: role.to_string(),
+        rotation_id: rotation_id.into(),
+        side,
+        counterpart: counterpart.into(),
+        started_in_version_id: started.into(),
+        cache_horizon_at: switch_at - 10,
+        switch_at,
+        overlap_until: switch_at + 100,
+        auto_retire: true,
+        initiated_by: Some("did:key:zInitiator".into()),
+    };
+    vec![
+        row(successor, ScheduleSide::Successor, predecessor),
+        row(predecessor, ScheduleSide::Predecessor, successor),
+    ]
+}
+
+/// The operational key 3 replaced by 5 under a planned rotation: created,
+/// phase 1 (both published), and phase 4 (the predecessor retired).
+fn operational_rotation_docs() -> (Value, Value, Value) {
+    let created = level2(1, &[]);
+    let mut keys = layout(1);
+    keys.push(key(IdentityKeyRole::Operational, KeyType::Ed25519, 5));
+    let staged = render(&base(), &keys, &[], &Assurance::RoleSeparated).unwrap();
+    keys.remove(1);
+    let retired = render(&base(), &keys, &[], &Assurance::RoleSeparated).unwrap();
+    (created, staged, retired)
+}
+
+/// CONVENTIONS §10.2, §11; VTI-KEY-122: a planned rotation the schedules
+/// record is one change record — `planned`, `staged` before the switch and
+/// `overlapping` from it, with its times, keys and initiator — and it stands
+/// in place of the phase-1 entry the history alone reads as an addition.
+#[test]
+fn vti_key_122_a_planned_rotation_is_read_from_its_schedules_conventions_10_2() {
+    let (created, staged, _) = operational_rotation_docs();
+    let (old, new) = (vm(KeyType::Ed25519, 3), vm(KeyType::Ed25519, 5));
+    let h = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+    ];
+    let rows = rotation_rows(
+        "prv-1",
+        IdentityKeyRole::Operational,
+        &old,
+        &new,
+        "2-Qb",
+        1_000,
+    );
+    let asked = roles_asked(None);
+
+    let before = planned_rotations(&h, &asked, &rows, 999);
+    assert_eq!(before.len(), 1);
+    let r = &before[0];
+    assert_eq!(r.rotation_id, "prv-1");
+    assert_eq!(r.role, IdentityKeyRole::Operational);
+    assert_eq!(r.kind, ChangeKind::Planned);
+    assert_eq!(r.state, ChangeState::Staged);
+    assert_eq!(r.predecessors, vec![old.clone()]);
+    assert_eq!(r.successors, vec![new.clone()]);
+    assert_eq!(r.ended_in_version_id, None);
+    let json = serde_json::to_value(r).unwrap();
+    assert_eq!(json["state"], "staged");
+    assert_eq!(json["activatesAt"], "1970-01-01T00:16:40Z");
+    assert_eq!(json["cacheHorizonAt"], "1970-01-01T00:16:30Z");
+    assert_eq!(json["overlapUntil"], "1970-01-01T00:18:20Z");
+    assert_eq!(json["autoRetire"], true);
+    assert_eq!(json["initiatedBy"], "did:key:zInitiator");
+    assert!(json.get("endedInVersionId").is_none());
+
+    let after = planned_rotations(&h, &asked, &rows, 1_000);
+    assert_eq!(after[0].state, ChangeState::Overlapping);
+
+    // The history alone reads phase 1 as an addition; the rotation stands in
+    // its place, and in no other record's.
+    let history = rotations(&h, &asked);
+    let superseded: Vec<&RotationRecord> = history.iter().filter(|x| r.supersedes(x)).collect();
+    assert_eq!(superseded.len(), 1);
+    assert_eq!(superseded[0].kind, ChangeKind::Addition);
+    assert_eq!(superseded[0].role, IdentityKeyRole::Operational);
+
+    // A role not asked is not answered.
+    assert!(planned_rotations(&h, &[IdentityKeyRole::Messaging], &rows, 999).is_empty());
+}
+
+/// CONVENTIONS §6.4, §10.2: where the history shows a rotation ended, its
+/// state and ending version are the history's: every predecessor out of the
+/// role is `completed`; a successor out of it (retired instead), or a
+/// revoked predecessor (VTI-KEY-182: a revocation supersedes it), `aborted`.
+#[test]
+fn a_planned_rotation_ends_where_the_history_shows_it_conventions_6_4() {
+    let (created, staged, retired) = operational_rotation_docs();
+    let (old, new) = (vm(KeyType::Ed25519, 3), vm(KeyType::Ed25519, 5));
+    let asked = roles_asked(None);
+    let rows = rotation_rows(
+        "prv-1",
+        IdentityKeyRole::Operational,
+        &old,
+        &new,
+        "2-Qb",
+        1_000,
+    );
+
+    let completed = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+        version("3-Qc", &retired, &ed_mb(11), &["n3"]),
+    ];
+    let r = &planned_rotations(&completed, &asked, &rows, 5_000)[0];
+    assert_eq!(r.state, ChangeState::Completed);
+    assert_eq!(r.ended_in_version_id.as_deref(), Some("3-Qc"));
+
+    // The successor retired instead: back to the created layout.
+    let aborted = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+        version("3-Qc", &created, &ed_mb(11), &["n3"]),
+    ];
+    let r = &planned_rotations(&aborted, &asked, &rows, 5_000)[0];
+    assert_eq!(r.state, ChangeState::Aborted);
+    assert_eq!(r.ended_in_version_id.as_deref(), Some("3-Qc"));
+
+    // The predecessor revoked for compromise.
+    let mut keys = layout(1);
+    keys.remove(1);
+    keys.push(key(IdentityKeyRole::Operational, KeyType::Ed25519, 5));
+    let revoked = render(
+        &base(),
+        &keys,
+        &[RevokedKey {
+            key_type: KeyType::Ed25519,
+            public_key: vec![3; 32],
+            compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        }],
+        &Assurance::RoleSeparated,
+    )
+    .unwrap();
+    let superseded = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+        version("3-Qc", &revoked, &ed_mb(11), &["n3"]),
+    ];
+    let r = &planned_rotations(&superseded, &asked, &rows, 5_000)[0];
+    assert_eq!(r.state, ChangeState::Aborted);
+    assert_eq!(r.ended_in_version_id.as_deref(), Some("3-Qc"));
+}

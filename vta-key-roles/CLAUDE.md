@@ -59,7 +59,12 @@ The method-neutral, pure part of the key-roles work
   `keyRoles` only; a commitment's encoding is the method adapter's, never
   computed here. `rotations` reads the change records from the same history
   (CONVENTIONS §11); a change not yet published (`pendingApproval`) is a plan,
-  which only `vta-service`'s custody projection states.
+  which only `vta-service`'s custody projection states. `planned_rotations`
+  states a planned rotation from its `KeySchedule` rows and the history
+  (`staged` / `overlapping`, or `completed` / `aborted` where the history
+  shows it ended) — custody projection only, since its state and times say
+  which published key is not in use. It states only what the rows and the
+  history record; never infer a member neither holds.
 - **Addition** (`add`): `add_key` is `vta/dids/keys/add`'s document — the
   head re-rendered with one more key in a role it takes. It refuses rather
   than repairs: level 2 only, a head that does not round-trip through the

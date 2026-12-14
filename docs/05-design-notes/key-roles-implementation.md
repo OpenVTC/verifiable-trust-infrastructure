@@ -1367,8 +1367,9 @@ in `retry_safety`.
   response states the schedule, and `keys/list`'s custody projection reads
   the key `retiring` (with `retireAfter`) and its successor `staged` (with
   `activatesAt`) from the schedules; the public projection lists both as
-  `active`, which is what a resolver sees (§11). The history still records
-  the phase-1 entry as an addition, not as a rotation's change record.
+  `active`, which is what a resolver sees (§11). The history alone records
+  the phase-1 entry as an addition; since 10e the custody projection states
+  the rotation in its place while its schedules stand (*Step 10e, as built*).
 - **Tests** (`trust_tasks::dids_keys_rotate`):
   `vti_key_124_update_rotates_to_its_committed_successor_at_level_2`,
   `vti_key_122_an_operational_key_is_staged_then_switched_at_level_2`
@@ -1404,7 +1405,9 @@ every schedule its key is on in the activating batch so a staged successor of
 a revoked key never activates (VTI-KEY-182, §6.4 `aborted`) (built: *Step
 10c, as built*); **10d** forcing
 the live mediator session to reconnect after an own-identity key swap (the
-follow-up of #3268 below) (built: *Step 10d, as built*).
+follow-up of #3268 below) (built: *Step 10d, as built*). A fifth, **10e**,
+states a planned rotation in `keys/list`'s history (built: *Step 10e, as
+built*).
 
 **Step 10a, as built (`keys/retire` at level 2).** `vta/dids/keys/retire/1.1`
 and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
@@ -1527,8 +1530,10 @@ and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
 - **API.** `RetirementMark` gains `marked_at` (serde `markedAt`, optional):
   a new field of a public struct in a published crate, so the change is
   marked breaking.
-- **Not yet:** the history still records no rotation (`includeHistory`
-  answers `rotations: []`). Auto-retire landed in 10b (below); a predecessor
+- **Not yet:** the history records no rotation, only the entries carrying
+  it. 10e states an in-progress rotation from its schedules (custody
+  projection); an ended one, its schedules removed, is still read from the
+  history alone (*Step 10e, as built*). Auto-retire landed in 10b (below); a predecessor
   of a rotation with `autoRetire: false` stays published past `overlapUntil`,
   `retired` in the gate, until it is retired by request.
 - **Tests** (`trust_tasks::dids_keys_rotate::tests::retire`):
@@ -2385,6 +2390,79 @@ is used for nothing, a session it opened included (VTI-KEY-125).
   - `didcomm_bridge::tests::a_torn_down_session_keeps_no_key_and_cannot_authenticate`.
   - No test runs a live mediator reconnect. The supervisor's teardown and
     reconnect path is the one every ended session already takes.
+- **Documented** (#3284 review follow-up, `docs/02-vta/mediator-connection.md`):
+  after a restart with an own rotation pending the VTA signs nothing until
+  its host answers, so a Trust Task success is answered `cannot_sign` while
+  the host is unreachable — fail closed, by choice; and a boot whose recovery
+  of staged rotations errors closes only the resolver's door (the refusal
+  carries no material) until the first completion attempt decides.
+
+**Step 10e, as built (`keys/list` states a planned rotation).** Before it,
+`includeHistory` read every change from the verified history alone
+(`vta_key_roles::listing::rotations`, one record per version and role), so a
+planned rotation's phase-1 entry read as an `addition`, `completed`, and its
+retirement as a separate change: the history records no rotation, only the
+entries that carry one.
+
+- **What the VTA records, and for how long.** A rotation's identity (its
+  `rotationId`, the plan's `previewId`), its sides, its times, `autoRetire`
+  and initiator are in its two `role_schedule:` rows
+  (`vta_key_roles::rotate::KeySchedule`), written in the activation batch of
+  the phase-1 entry. The plan is deleted at activation. The rows are removed
+  as the rotation ends (`role_keys::end_schedules`: completion past the
+  switch, an abort, a revocation for compromise). Nothing else ties a
+  predecessor to its successor afterwards: the successor's `role_binding`
+  keeps the plan's `previewId` but not which task minted it, the retired
+  record keeps no plan, `ChangePurpose` is never stored, and the audit rows
+  (`did.keys.rotate` / `retire` / `autoRetire` / `revoke`) are pruned by
+  retention and are a log, not a store a read answers from.
+- **So the record is built for what the rows still describe.**
+  `vta_key_roles::listing::planned_rotations` groups the rows of the
+  identity's own keys (read by the ids of its custodian records, never a
+  caller's) by `rotationId` and states `KeyChangeRecord` with every required
+  member and only recorded optional ones: `kind: planned`, `role`,
+  `startedInVersionId`, `cacheHorizonAt`, `activatesAt`, `overlapUntil`,
+  `autoRetire`, `initiatedBy` (absent on rows from before 10b), `predecessors`,
+  `successors`. The state is the history's where it shows the rotation ended
+  (a successor out of the role or a predecessor revoked: `aborted`, §6.4;
+  every predecessor out: `completed`), with `endedInVersionId` the first
+  version showing it; otherwise the schedule's: `staged` before the switch,
+  `overlapping` from it (a predecessor past `overlapUntil` is used for
+  nothing but still published until its retirement entry). Left out because
+  nothing records them: `startedAt` (no publication time is kept),
+  `endedAt`, `reason` (never stored), `approvals` (the plan held them).
+- **In place of the phase-1 entry.** `PlannedRotation::supersedes` matches
+  the history's `addition` at the rotation's start version whose keys are all
+  its successors; the custody projection states the rotation there instead.
+  A rotation whose start the log does not hold is stated before the
+  published changes. The retirement entry that ends one stays its own record
+  (it is a published change, and an ended rotation's rows are usually gone).
+- **Custody projection only** (CONVENTIONS §11): `staged` and `overlapping`
+  state which published key the VTA is not signing with, and the times are
+  deadlines. The public projection keeps the history's records, the phase-1
+  entry an `addition`. The gate is `keys/list`'s own: a context `admin` with
+  act scope over the identity's context (`has_context_access`) or a
+  super-admin.
+- **Not done — the data is missing, not the code.** A completed or aborted
+  rotation whose rows `end_schedules` removed is again read from the history
+  alone (its phase-1 addition and its retirement). Stating it as one planned
+  record, `completed` / `aborted`, needs a durable change record written at
+  activation and closed at the end (`endedAt`, `endedInVersionId`, the ending
+  purpose: retirement by request, auto-retire, abort, compromise revocation),
+  beside the schedules in the backed-up `keys` keyspace. That is a new stored
+  record and a decision for the maintainers; nothing was inferred in its
+  place.
+- **API.** `ChangeState` gains `Staged`, `Overlapping` and `Aborted`
+  (`#[non_exhaustive]`), and `PlannedRotation` / `planned_rotations` are new:
+  additive.
+- **Tests.** `vta_key_roles::listing`'s
+  `vti_key_122_a_planned_rotation_is_read_from_its_schedules_conventions_10_2`
+  and `a_planned_rotation_ends_where_the_history_shows_it_conventions_6_4`;
+  `trust_tasks::dids_keys_rotate::tests::vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only`
+  (custody record equal to `keys/rotate`'s, staged then overlapping, no
+  phase-1 addition beside it; the public projection without the plan, a
+  deadline, `staged` / `overlapping` or an initiator; the successor's private
+  half, derived, in no encoding in either projection).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

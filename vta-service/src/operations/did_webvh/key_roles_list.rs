@@ -31,7 +31,14 @@
 //! - **Rotations** (`includeHistory`): every change the verified history
 //!   records, role by role, newest first ([`vta_key_roles::listing::rotations`]);
 //!   in the custody projection, the plans not yet published before them, as
-//!   `pendingApproval` with their initiator.
+//!   `pendingApproval` with their initiator, and each planned rotation the
+//!   schedules of the identity's keys record
+//!   ([`vta_key_roles::listing::planned_rotations`]: `staged`, `overlapping`,
+//!   or where the history shows it ended, `completed` / `aborted`) in place
+//!   of its phase-1 entry, which the history alone reads as an addition. A
+//!   rotation whose schedules are gone — they end with it — is read from the
+//!   history alone: nothing else the VTA keeps links its predecessor to its
+//!   successor once its plan and schedules are spent.
 //!
 //! Every refusal is audited as `did.keys.list`, outcome `denied`, with its
 //! code. A successful read is not: it changes nothing (CONVENTIONS §12 lists
@@ -256,9 +263,14 @@ async fn list(
     } else {
         Vec::new()
     };
+    // The identity's own custodian records, read for the custody projection
+    // only.
+    let held = if custody {
+        crate::operations::dids::role_keys::bindings_for(deps.stores.keys_ks, &log_did).await?
+    } else {
+        Vec::new()
+    };
     if custody {
-        let held =
-            crate::operations::dids::role_keys::bindings_for(deps.stores.keys_ks, &log_did).await?;
         let protection = super::key_roles::derived_protection(deps.config);
         let now = chrono::Utc::now().timestamp();
         for summary in roles.as_array_mut().into_iter().flatten() {
@@ -288,18 +300,68 @@ async fn list(
     if include_history {
         // The published changes, read from the verified history (newest
         // first); in the custody projection, the plans awaiting their
-        // approval or their apply before them (§11: initiators are custody
-        // data).
+        // approval before them (§11: initiators are custody data), and each
+        // planned rotation the schedules record in place of the phase-1
+        // entry the history alone reads as an addition.
         let mut rotations: Vec<Value> = plans
             .iter()
             .filter_map(|p| pending_record(&log_did, p, &asked))
             .collect();
+        let planned = if custody {
+            planned_rotations(deps.stores.keys_ks, &held, &log_did, &versions, &asked).await?
+        } else {
+            Vec::new()
+        };
+        let mut placed = vec![false; planned.len()];
+        let mut published = Vec::new();
         for record in listing::rotations(&versions, &asked) {
-            rotations.push(serde_json::to_value(record).map_err(AppError::from)?);
+            if let Some(i) = planned.iter().position(|p| p.supersedes(&record)) {
+                if !placed[i] {
+                    placed[i] = true;
+                    published.push(serde_json::to_value(&planned[i]).map_err(AppError::from)?);
+                }
+                continue;
+            }
+            published.push(serde_json::to_value(record).map_err(AppError::from)?);
         }
+        // A rotation whose phase-1 entry the history does not show (its
+        // start is not in this log) is stated before the published changes.
+        for (p, _) in planned.iter().zip(&placed).filter(|(_, placed)| !**placed) {
+            rotations.push(serde_json::to_value(p).map_err(AppError::from)?);
+        }
+        rotations.extend(published);
         response["rotations"] = Value::Array(rotations);
     }
     Ok(response)
+}
+
+/// The planned rotations of `asked` the schedules of the identity's own keys
+/// record (custody projection only, CONVENTIONS §11): each key `held` names is
+/// looked up by its id, never by a caller's, and a row naming another identity
+/// is not this one's. An unreadable row is an error, as everywhere a schedule
+/// is read (VTI-KEY-074).
+async fn planned_rotations(
+    keys_ks: &crate::store::KeyspaceHandle,
+    held: &[(RoleBinding, Option<KeyRecord>)],
+    did: &str,
+    versions: &[Version<'_>],
+    asked: &[IdentityKeyRole],
+) -> Result<Vec<listing::PlannedRotation>, AppError> {
+    let mut rows = Vec::new();
+    for (binding, _) in held {
+        if let Some(row) =
+            crate::operations::dids::role_keys::schedule(keys_ks, &binding.key_id).await?
+            && row.did == did
+        {
+            rows.push(row);
+        }
+    }
+    Ok(listing::planned_rotations(
+        versions,
+        asked,
+        &rows,
+        chrono::Utc::now().timestamp(),
+    ))
 }
 
 /// The plans for `did` that still hold their keys `pending`: neither lapsed,
