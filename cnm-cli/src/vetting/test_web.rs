@@ -13,7 +13,7 @@ use pgp::composed::{
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::ser::Serialize as _;
-use pgp::types::{Duration, KeyDetails, Password, Tag, Timestamp};
+use pgp::types::{ExpirationDuration, KeyDetails, Password, Tag, Timestamp};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -93,9 +93,11 @@ impl Person {
         ];
         if let Some(after) = expires_after {
             config.hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::SignatureExpirationTime(Duration::from_secs(
-                    u32::try_from(after).unwrap(),
-                )))
+                Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                    ExpirationDuration::from_secs(
+                        std::num::NonZero::new(u32::try_from(after).unwrap()).unwrap(),
+                    ),
+                ))
                 .unwrap(),
             );
         }
