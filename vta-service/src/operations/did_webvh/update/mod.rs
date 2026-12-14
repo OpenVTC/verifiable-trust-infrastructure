@@ -823,7 +823,16 @@ mod pre_rotation_e2e_tests {
     async fn setup(context_id: &str) -> (TestStore, crate::keys::engine::KeyEngine) {
         let ts = open_test_store().await;
         let seed_store = PlaintextSeedStore::new(&ts.data_dir);
-        crate::keys::seed_store::SeedStore::set(&seed_store, &[0xAAu8; 64])
+        // A fresh seed per test, never a shared constant: every fixture's
+        // first context gets the same base path, so one seed for all of them
+        // gave every test the same keys, and DIDs created in the same second
+        // the same SCID. The VTA's own-identity state (refusals, pending
+        // rotations, the key-custody test hooks) is process-wide and keyed
+        // by DID and key material, as production has one VTA per process,
+        // so tests running in parallel under `cargo test` saw each other's.
+        let mut seed = [0u8; 64];
+        rand::fill(&mut seed);
+        crate::keys::seed_store::SeedStore::set(&seed_store, &seed)
             .await
             .expect("write seed");
         crate::keys::seeds::save_seed_record(
