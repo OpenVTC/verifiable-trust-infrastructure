@@ -238,7 +238,7 @@ mod tests {
                 .expect("ML-DSA-87 key")
                 .public_key()
                 .to_did_key();
-        assert!(did.len() > 3_500, "an ML-DSA-87 did:key: {}", did.len());
+        assert!(did.len() > 3_400, "an ML-DSA-87 did:key: {}", did.len());
         validate_did("did", &did).expect("an ML-DSA-87 did:key passes");
     }
 

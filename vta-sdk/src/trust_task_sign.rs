@@ -79,11 +79,11 @@ impl std::fmt::Display for TrustTaskSignError {
 
 impl std::error::Error for TrustTaskSignError {}
 
-/// The `did:key:zXxx#zXxx` verification-method id the Data-Integrity resolver
-/// recognises for a `did:key` holder.
+/// The verification-method id the Data-Integrity resolver recognises for a
+/// `did:key` holder: `did:key:zXxx#zXxx`, or `did:key:uXxx#vm` for an ML-DSA
+/// key (w3c-ccg/did-key-spec#78).
 pub fn did_key_to_vm(did: &str) -> Option<String> {
-    let mb = did.strip_prefix("did:key:")?;
-    Some(format!("{did}#{mb}"))
+    vta_signing::did_key_vm(did)
 }
 
 /// An unsigned Trust Task addressed from `issuer` to `recipient`, with a fresh

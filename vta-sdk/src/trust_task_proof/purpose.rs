@@ -29,7 +29,9 @@
 //!
 //! `keyAgreement` is never a signing purpose; [`ProofPurpose::parse`] refuses
 //! it along with any unknown value. `did:key` has implicit relationships: its
-//! key `did:key:<id>#<id>` is authorised for all four signing purposes.
+//! one verification method — `did:key:<id>#<id>`, or `did:key:<id>#vm` for an
+//! ML-DSA / SLH-DSA key (w3c-ccg/did-key-spec#78) — is authorised for all four
+//! signing purposes.
 //!
 //! Refusals name the rule that failed, never the document, a DID or key
 //! material — they reach logs.
@@ -312,20 +314,28 @@ pub fn split_vm(vm: &str) -> Result<(&str, &str), DataIntegrityError> {
     }
 }
 
-/// `did:key`'s implicit relationships: the only method is
-/// `did:key:<id>#<id>`, authorised for every signing purpose. Refuses any
-/// other method URI.
+/// `did:key`'s implicit relationships: the only method is the DID's own key,
+/// authorised for every signing purpose. Its fragment is fixed by the key type
+/// (w3c-ccg/did-key-spec#78): `did:key:<id>#<id>` for a classical key,
+/// `did:key:<id>#vm` for ML-DSA / SLH-DSA (the pre-#78 `#<id>` of those is
+/// still accepted, as `affinidi-data-integrity` accepts it). Refuses any other
+/// method URI, a DID URL with no fragment, and a did:key whose multibase header
+/// is not its key type's.
 pub fn check_did_key_method(vm: &str) -> Result<(), DataIntegrityError> {
-    let (did, fragment) = split_vm(vm)?;
-    let id = did.strip_prefix("did:key:").ok_or_else(|| {
-        DataIntegrityError::Resolver("verificationMethod is not a did:key".to_string())
-    })?;
-    if fragment != id {
+    let (did, _) = split_vm(vm)?;
+    if !did.starts_with("did:key:") {
         return Err(DataIntegrityError::Resolver(
-            "verificationMethod is not the did:key's own key (fragment must repeat the key id)"
-                .to_string(),
+            "verificationMethod is not a did:key".to_string(),
         ));
     }
+    // The did:key rules live in one place: the resolver the proof's key is
+    // decoded with checks the header, the key and the fragment.
+    affinidi_data_integrity::did_vm::resolve_did_key(vm).map_err(|_| {
+        DataIntegrityError::Resolver(
+            "verificationMethod is not the did:key's own key (wrong fragment, or not a valid did:key signing key)"
+                .to_string(),
+        )
+    })?;
     Ok(())
 }
 
@@ -543,7 +553,26 @@ mod tests {
         let id = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
         check_did_key_method(&format!("did:key:{id}#{id}")).expect("its own key");
         assert!(check_did_key_method(&format!("did:key:{id}#key-0")).is_err());
+        assert!(check_did_key_method(&format!("did:key:{id}#vm")).is_err());
         assert!(check_did_key_method(&format!("did:key:{id}")).is_err());
+        let other = "z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+        assert!(check_did_key_method(&format!("did:key:{id}#{other}")).is_err());
+    }
+
+    /// An ML-DSA did:key's method is `did:key:u…#vm` (w3c-ccg/did-key-spec#78);
+    /// the pre-#78 `#u…` still counts, any other fragment and a base58btc (`z`)
+    /// ML-DSA did:key do not.
+    #[test]
+    fn a_post_quantum_did_key_names_its_vm_method() {
+        let secret =
+            affinidi_secrets_resolver::secrets::Secret::generate_ml_dsa_44(None, Some(&[0x44; 32]));
+        let u = secret.get_public_multikey().expect("multikey");
+        let z = secret.get_public_keymultibase().expect("multikey");
+        check_did_key_method(&format!("did:key:{u}#vm")).expect("spec form");
+        check_did_key_method(&format!("did:key:{u}#{u}")).expect("legacy form");
+        assert!(check_did_key_method(&format!("did:key:{u}#key-0")).is_err());
+        assert!(check_did_key_method(&format!("did:key:{z}#vm")).is_err());
+        assert!(check_did_key_method(&format!("did:key:{z}#{z}")).is_err());
     }
 
     #[test]

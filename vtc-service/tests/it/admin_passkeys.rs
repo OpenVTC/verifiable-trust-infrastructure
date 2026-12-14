@@ -833,7 +833,7 @@ async fn a_passkey_login_with_no_browser_key_binds_none() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-/// A login naming a post-quantum subject — an ML-DSA-87 `did:key`, 3,552
+/// A login naming a post-quantum subject — an ML-DSA-87 `did:key`, 3,468
 /// characters — gets its challenge like any other; the old 1,024-byte DID bound
 /// refused it. A subject past the convention's 4,096 is still refused
 /// (trust-tasks-tf #1541).
@@ -846,7 +846,7 @@ async fn a_passkey_login_names_a_post_quantum_subject() {
             .expect("ML-DSA-87 key")
             .public_key()
             .to_did_key();
-    assert!(did.len() > 3_500, "an ML-DSA-87 did:key: {}", did.len());
+    assert!(did.len() > 3_400, "an ML-DSA-87 did:key: {}", did.len());
     let (status, body, _) = login_leg(&fix, "start", json!({ "subject": did })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["authId"].is_string(), "{body}");
