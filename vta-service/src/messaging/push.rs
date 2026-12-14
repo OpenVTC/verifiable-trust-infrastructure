@@ -367,6 +367,7 @@ pub(crate) type DrainGate =
 /// A drain's gate for pushes signed as `own_did`: closed while its keys are
 /// refused, or while the pushes they signed wait to be re-issued (the TSP
 /// drain: the REST drain re-issues them).
+#[cfg(any(feature = "tsp", test))]
 pub(crate) fn own_keys_gate(own_did: Option<String>) -> DrainGate {
     Arc::new(move || {
         let open = own_did.as_deref().is_none_or(|did| {
