@@ -636,6 +636,33 @@ verification-method fragment is the SHA2-256 multihash of the key rather than
 its ~1 770-character multibase, which would make an unusable DID URL; it is
 still derived from the key alone (VTI-KEY-150).
 
+### Signing as a key-role identity (`vta/dids/attest/0.1`)
+
+An `attestation` key signs nothing but an attestation artefact of its own
+identity — a W3C VC 2.0 credential or a Bitstring Status List credential whose
+`issuer` is that identity — and only through `vta/dids/attest/0.1`
+(VTI-VTA-009). No other door loads it: the signing oracle, the internal
+loaders and messaging all refuse it. The VTA parses the document, signs it
+with every active attestation key (a proof set), records the signing and
+returns the document unchanged with its `proof`. `VtaClient::attest` sends it.
+
+The caller needs `sign-attestation` for the identity (Appendix C.2):
+
+- an `administrator` holds it by its role for the identities its act scope
+  reaches — for the VTA's own identity only with unrestricted act scope;
+- an `application` entry holds it only by a grant qualified by one
+  identity's DID, written with `acl/grant/0.3` or `acl/update/0.3`
+  (`pnm acl create ... --role application --capabilities
+  sign,sign-attestation@did:webvh:...`). An unqualified grant is refused, and
+  a grant does not make the identity reachable: the entry's act scope must
+  still reach it. A grant for the VTA's own identity is written only by an
+  administrator with unrestricted act scope, and counts only while that
+  writer still is one.
+
+At level 2 or 3, `vta/credentials/issue` and provisioning sign the VTA's
+own credentials through this door too (`provision-integration.md`,
+precondition 5).
+
 ## Tips
 
 - Prefer **one template per concern**. If you need "mediator with TLS" and

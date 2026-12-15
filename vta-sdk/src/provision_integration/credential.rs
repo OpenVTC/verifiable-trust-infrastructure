@@ -153,24 +153,7 @@ async fn issue_at(
                 signer.verification_method()
             ))
         })?;
-    // A window RFC 3339 cannot write is refused, not truncated.
-    let out_of_range =
-        || ProvisionIntegrationError::DataIntegrity("VC build: validity out of range".into());
-    let valid_until = now.checked_add(params.validity).ok_or_else(out_of_range)?;
-    let valid_from = rfc3339(now).ok_or_else(out_of_range)?;
-    let valid_until = rfc3339(valid_until).ok_or_else(out_of_range)?;
-
-    let subject_value = subject_to_map(&params.subject)?;
-
-    let mut vc = CredentialBuilder::v2()
-        .context(VTA_AUTHORIZATION_CONTEXT_URL)
-        .issuer_uri(issuer_did)
-        .add_type("VtaAuthorizationCredential")
-        .valid_from(valid_from)
-        .valid_until(valid_until)
-        .subject(subject_value)
-        .build()
-        .map_err(|e| ProvisionIntegrationError::DataIntegrity(format!("VC build: {e}")))?;
+    let mut vc = unsigned_vta_authorization_credential(&issuer_did, params, now)?;
 
     // Sign the VC document (absent the `proof` field).
     let proof = DataIntegrityProof::sign(&vc, signer, SignOptions::new())
@@ -183,6 +166,42 @@ async fn issue_at(
         })?);
 
     Ok(vc)
+}
+
+/// A `VtaAuthorizationCredential` issued by `issuer_did` at `now`, **without**
+/// a proof: the document an issuer whose key-role identity signs through its
+/// attestation door (`vta/dids/attest/0.1`, VTI-VTA-009) hands to that door,
+/// which adds the whole proof set. Its members are exactly those
+/// [`issue_vta_authorization_credential_with_signer`] signs.
+///
+/// # Errors
+///
+/// [`ProvisionIntegrationError::DataIntegrity`] for a validity window RFC 3339
+/// cannot write, or a claim that does not serialise.
+pub fn unsigned_vta_authorization_credential(
+    issuer_did: &str,
+    params: VtaAuthorizationParams,
+    now: std::time::SystemTime,
+) -> Result<VerifiableCredential, ProvisionIntegrationError> {
+    let issuer_did = issuer_did.to_string();
+    // A window RFC 3339 cannot write is refused, not truncated.
+    let out_of_range =
+        || ProvisionIntegrationError::DataIntegrity("VC build: validity out of range".into());
+    let valid_until = now.checked_add(params.validity).ok_or_else(out_of_range)?;
+    let valid_from = rfc3339(now).ok_or_else(out_of_range)?;
+    let valid_until = rfc3339(valid_until).ok_or_else(out_of_range)?;
+
+    let subject_value = subject_to_map(&params.subject)?;
+
+    CredentialBuilder::v2()
+        .context(VTA_AUTHORIZATION_CONTEXT_URL)
+        .issuer_uri(issuer_did)
+        .add_type("VtaAuthorizationCredential")
+        .valid_from(valid_from)
+        .valid_until(valid_until)
+        .subject(subject_value)
+        .build()
+        .map_err(|e| ProvisionIntegrationError::DataIntegrity(format!("VC build: {e}")))
 }
 
 /// A `VtaAuthorizationCredential` whose proof, validity window, type, and

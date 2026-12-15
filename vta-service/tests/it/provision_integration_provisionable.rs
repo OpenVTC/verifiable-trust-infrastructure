@@ -40,6 +40,8 @@ async fn provisionable_vta_reaches_render_seal_issue_for_both_assertion_modes() 
             &deps,
             &super_admin_claims(),
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: PROVISIONABLE_CONTEXT.into(),
                 admin_scope: AdminScope::Context,
@@ -79,6 +81,8 @@ async fn plain_bootstrap_test_vta_errors_before_render_without_a_context() {
         &deps,
         &super_admin_claims(),
         ProvisionIntegrationParams {
+            origin_id: None,
+            origin_task: None,
             request,
             context: PROVISIONABLE_CONTEXT.into(),
             admin_scope: AdminScope::Context,

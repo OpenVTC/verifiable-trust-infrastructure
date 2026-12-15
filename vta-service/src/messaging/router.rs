@@ -173,6 +173,8 @@ impl From<&VtaState> for crate::operations::provision_integration::ProvisionInte
             webvh_ks: state.webvh_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
+            internal_ks: state.internal_ks.clone(),
+            issued_credentials_ks: state.issued_credentials_ks.clone(),
             key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),

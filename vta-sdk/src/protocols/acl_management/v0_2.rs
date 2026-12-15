@@ -169,6 +169,18 @@ impl CapabilityGrant {
             additive,
         }
     }
+
+    /// A grant of `capability` qualified by `resource` (VTI-ACL-035): it
+    /// covers that one resource and no other. A VTA accepts a qualifier on
+    /// `sign-attestation` alone, naming the DID of the identity it covers
+    /// (Appendix C.2).
+    pub fn qualified(capability: impl Into<String>, resource: impl Into<String>) -> Self {
+        Self {
+            capability: capability.into(),
+            resource: Some(resource.into()),
+            additive: false,
+        }
+    }
 }
 
 /// `capabilities` — `#CapabilityScope`.

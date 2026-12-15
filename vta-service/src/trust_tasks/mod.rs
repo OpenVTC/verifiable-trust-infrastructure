@@ -110,8 +110,9 @@ pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
 #[cfg(feature = "webvh")]
-mod dids_create;
+mod dids_attest;
 #[cfg(feature = "webvh")]
+mod dids_create;
 mod dids_keys;
 #[cfg(feature = "webvh")]
 mod dids_keys_add;
@@ -4431,6 +4432,11 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2 => dids_keys::handle_keys_list
         [ None Metadata false ],
+    // An attestation artefact signed as a key-role identity, with every active
+    // `attestation` key (VTI-VTA-009): the one door an attestation key signs
+    // through. Mutating (the signing record), acting as the subject.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1 => dids_attest::handle_attest
+        [ Mutating None true ],
     // A key-role identity's non-key members (key-roles plan, step 8b): one
     // did:webvh log entry, which also moves the update key to its committed
     // successor — the specification's `destructive`, as the level-1 update

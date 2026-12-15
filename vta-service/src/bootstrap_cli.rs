@@ -654,6 +654,8 @@ pub async fn run_provision_integration(
         &deps,
         &auth,
         ProvisionIntegrationParams {
+            origin_id: None,
+            origin_task: None,
             request: verified,
             context: target_context,
             // The offline path provisions an integration into a context the

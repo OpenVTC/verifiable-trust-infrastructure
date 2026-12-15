@@ -90,6 +90,27 @@ impl VtaClient {
         }
     }
 
+    /// `vta/dids/attest/0.1`: the VTA signs `document`, an unsigned W3C
+    /// Verifiable Credentials 2.0 credential (or, for
+    /// [`ArtefactKind::StatusList`](dids::attest::v0_1::ArtefactKind), a
+    /// `BitstringStatusListCredential`) whose `issuer` is `did`, with every
+    /// active `attestation` key of that key-role identity, and answers it with
+    /// `proof` added and nothing else changed (VTI-VTA-009, VTI-KEY-103).
+    ///
+    /// The caller needs `sign-attestation` for `did` (Appendix C.2). Deliver
+    /// or publish the returned `document` exactly as returned: a verifier
+    /// accepts the proof set only whole (VTI-KEY-222).
+    pub async fn attest(
+        &self,
+        did: &str,
+        kind: dids::attest::v0_1::ArtefactKind,
+        document: serde_json::Map<String, Value>,
+    ) -> Result<dids::attest::v0_1::Response, VtaError> {
+        let payload = json!({ "did": did, "kind": kind, "document": document });
+        self.dids_call(trust_tasks::TASK_VTA_DIDS_ATTEST_0_1, payload)
+            .await
+    }
+
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the
     /// whole listing; [`Self::list_dids`] reads to the end.
     pub async fn list_dids_page(

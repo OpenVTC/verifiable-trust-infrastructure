@@ -324,6 +324,11 @@ pub fn role_capability_ceiling(role: &str) -> Option<&'static [&'static str]> {
         "pcs-trustee",
         "witness-request",
         "credential-present",
+        // Appendix C.2: implied by the administrator role within its act
+        // scope. Never in `application`'s list: that role holds it only by a
+        // grant qualified by one identity's DID, which a client states as a
+        // `resource`-qualified grant beside this enumeration.
+        "sign-attestation",
     ];
     const INITIATOR: &[&str] = &[
         "vault-read",

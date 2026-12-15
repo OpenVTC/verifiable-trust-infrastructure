@@ -55,8 +55,8 @@ pub enum KeyUse<'a> {
         did: &'a str,
     },
     /// An attestation artefact of `did`, parsed as one by the operation that
-    /// signs it (VTI-VTA-009). No door uses this yet: the operation is the
-    /// open VTI-VTA-009 row of the specification's Appendix F.
+    /// signs it (VTI-VTA-009): the one door is `vta/dids/attest/0.1`, which
+    /// every artefact the VTA issues as a key-role identity goes through.
     AttestationArtefact {
         /// The identity the artefact is issued as.
         did: &'a str,

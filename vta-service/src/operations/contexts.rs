@@ -3374,6 +3374,7 @@ mod tests {
             presentation_lifetime_secs: None,
             handoff: None,
             purposes: Default::default(),
+            attestation_grants: Vec::new(),
         };
         vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await

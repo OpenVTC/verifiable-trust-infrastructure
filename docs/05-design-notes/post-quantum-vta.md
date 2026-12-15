@@ -1101,6 +1101,38 @@ interleaved because D4 pulls them forward.
    SHOULD and no post-quantum proof VTI makes with it yet.
 9. Raise the VTA's own identity to level 2 with post-quantum keys; sign with
    both (§6.5); then the templates for VTCs and integrations.
+   *Slice 4, as built:* every attestation signing goes through one door,
+   `vta/dids/attest/0.1` (trustoverip/dtgwg-trust-tasks-tf#1568;
+   `operations::did_attest`, the handler `trust_tasks::dids_attest`). It
+   resolves the identity among those the caller reaches (`vta/dids:notFound`,
+   then `notKeyRoleIdentity`), authorizes by the `sign-attestation`
+   capability of Appendix C.2 (dtgwg-vti-spec#189), parses the document in the
+   specification's order (`notAttestationArtefact` with its `reason`,
+   `proofPresent`, `issuerMismatch`, RFC 8785), signs it with every active
+   attestation key through the audited chokepoint
+   (`keys::sign_attestation_bytes`, `KeyUse::AttestationArtefact`) and
+   `vta_signing::di`'s proof set — all or nothing, `proof` an object for one
+   key — and writes the durable record (`issued_credentials` ▸ `attest:`: who,
+   held by role or by whose grant, the originating task, the document's digest
+   and identifiers, never the document) and a `did.attest` audit row before it
+   answers. `sign-attestation` is implied by `administrator` within its act
+   scope (for the VTA's own identity only by unrestricted act scope), held by
+   an `application` entry only by a grant qualified by one identity's DID
+   (`AclEntry::attestation_grants`, `acl/grant|update/0.3`, `pnm acl ...
+   --capabilities sign-attestation@<did>`), refused unqualified or on any other
+   role; a grant for the VTA's own identity counts only while its writer is an
+   unrestricted administrator, checked when written and again at each use, and
+   no grant makes an identity reachable. `vta/credentials/issue` and
+   provisioning's `VtaAuthorizationCredential` sign through the same door
+   when the VTA's own identity has an `attestation` role (level 2 or 3), from
+   their caller: provisioning is refused before anything is minted unless the
+   caller holds `sign-attestation` for it (in practice a super-admin, since
+   provisioning takes an administrator and C.2 grants only `application`
+   entries), with the corrected command in the error. At level 1 nothing
+   changes (VTI-KEY-195). The internal loaders refuse an `attestation` key as
+   they refuse an `update` key (`key_custody::require_internally_loadable`),
+   and `tests/it/attestation_door_census.rs` fails on any other use of the
+   VTA's attestation keys.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).
 
 ## 11. Open questions

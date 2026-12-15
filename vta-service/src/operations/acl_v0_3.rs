@@ -37,7 +37,10 @@
 //! | `approveCapabilities: listed` | refused: the VTA's approve authority has no capability axis |
 //! | `keys` | `allowed_keys`: `all` → no filter, `none` → `Some(∅)`, `listed` → the ids |
 //!
-//! A resource qualifier is refused: the VTA's capabilities name no resource.
+//! A resource qualifier is refused, with one exception: `sign-attestation`
+//! qualified by the DID of one identity (Appendix C.2, VTI-ACL-035), which an
+//! `application` entry holds as an [`AttestationGrant`] and no other role may
+//! hold at all ([`attestation_grants_to_write`]).
 //!
 //! Because role and act scope are independent in 0.2 (§4 rule 3), nothing
 //! here computes one from the other: `acl/change-role/0.3` carries the act
@@ -60,9 +63,9 @@ use vta_sdk::protocols::acl_management::v0_2::{
 
 use super::acl::{self as v1, CreateAclParams, UpdateAclParams};
 use crate::acl::{
-    AclEntry, ApproveScope, Capability, ContextDirection, PurposeScope, Role, act_scope_for,
-    capabilities_beyond_role, derived_capabilities_for_role, effective_capabilities, get_acl_entry,
-    is_acl_entry_auditable, is_additive, list_acl_entries,
+    AclEntry, ApproveScope, AttestationGrant, Capability, ContextDirection, PurposeScope, Role,
+    act_scope_for, capabilities_beyond_role, derived_capabilities_for_role, effective_capabilities,
+    get_acl_entry, is_acl_entry_auditable, is_additive, list_acl_entries,
 };
 use crate::auth::AuthClaims;
 use crate::error::AppError;
@@ -142,8 +145,12 @@ fn cap_name(c: Capability) -> String {
 /// `listed` reads the non-additive part as the narrowing, so it is rendered as
 /// the role's ceiling enumerated, plus the additive grants. The effective set
 /// is identical.
-fn capability_scope(role: &Role, caps: &[Capability]) -> CapabilityScope {
-    if caps.is_empty() {
+fn capability_scope(
+    role: &Role,
+    caps: &[Capability],
+    attestation: &[AttestationGrant],
+) -> CapabilityScope {
+    if caps.is_empty() && attestation.is_empty() {
         return CapabilityScope::Ceiling;
     }
     let narrowing: Vec<Capability> = caps.iter().copied().filter(|c| !is_additive(*c)).collect();
@@ -163,6 +170,13 @@ fn capability_scope(role: &Role, caps: &[Capability]) -> CapabilityScope {
             .copied()
             .filter(|c| is_additive(*c))
             .map(|c| CapabilityGrant::new(cap_name(c), true)),
+    );
+    // The DID-qualified `sign-attestation` grants (Appendix C.2), each covering
+    // one identity (VTI-ACL-035).
+    grants.extend(
+        attestation
+            .iter()
+            .map(|g| CapabilityGrant::qualified(cap_name(Capability::SignAttestation), &g.did)),
     );
     if grants.is_empty() {
         // A role with an empty ceiling and nothing additive holds nothing.
@@ -219,7 +233,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         e.role.to_string(),
         act,
         keys,
-        capability_scope(&e.role, &e.capabilities),
+        capability_scope(&e.role, &e.capabilities, &e.attestation_grants),
     );
     // Stated even when it confers nothing (grant producer item 2's SHOULD,
     // applied to what this maintainer emits).
@@ -396,6 +410,192 @@ fn approve_scope(
     })
 }
 
+/// `capabilities` as the stored list for `role` (grant item 3), with the DIDs
+/// its qualified `sign-attestation` grants name ([`qualified_attestation`]).
+fn capabilities_and_attestation(
+    role: &Role,
+    scope: &CapabilityScope,
+) -> Result<(Vec<Capability>, Vec<String>), V03Error> {
+    let dids = match scope {
+        CapabilityScope::Listed { grants } => qualified_attestation(role, grants)?,
+        _ => Vec::new(),
+    };
+    let caps = match scope {
+        CapabilityScope::Listed { grants } if !dids.is_empty() => {
+            let unqualified: Vec<CapabilityGrant> = grants
+                .iter()
+                .filter(|g| g.resource.is_none())
+                .cloned()
+                .collect();
+            if unqualified.is_empty() {
+                return Err(V03Error::Unsupported(
+                    "a listed scope naming only qualified sign-attestation grants holds none of \
+                     the role's capabilities; this VTA cannot hold that. List the role \
+                     capabilities the entry keeps beside them"
+                        .into(),
+                ));
+            }
+            capabilities(
+                role,
+                &CapabilityScope::Listed {
+                    grants: unqualified,
+                },
+            )?
+        }
+        other => capabilities(role, other)?,
+    };
+    Ok((caps, dids))
+}
+
+/// The DIDs `grants`' qualified `sign-attestation` grants name, once each.
+///
+/// A qualifier is accepted on `sign-attestation` alone, and only on an
+/// `application` entry: Appendix C.2 puts the capability in `application`'s
+/// ceiling only by a grant qualified by one identity's DID, and in no other
+/// role's but `administrator`'s, which implies it — so a qualified grant to any
+/// other role is outside its ceiling (VTI-ACL-031). Every other qualifier is
+/// refused, as before: the VTA's other capabilities name no resource.
+fn qualified_attestation(role: &Role, grants: &[CapabilityGrant]) -> Result<Vec<String>, V03Error> {
+    let sign_attestation = cap_name(Capability::SignAttestation);
+    let mut dids: Vec<String> = Vec::new();
+    for g in grants {
+        let Some(resource) = g.resource.as_deref() else {
+            continue;
+        };
+        if g.capability != sign_attestation {
+            return Err(V03Error::Unsupported(format!(
+                "this VTA's capabilities name no resource except sign-attestation's; `{}` cannot \
+                 be qualified by `{resource}`",
+                g.capability
+            )));
+        }
+        if *role != Role::Application || g.additive {
+            return Err(V03Error::CapabilityOutsideCeiling {
+                role: role.to_string(),
+                caps: vec![format!("{}@{resource}", g.capability)],
+            });
+        }
+        if !is_plain_did(resource) {
+            return Err(V03Error::App(AppError::Validation(format!(
+                "a sign-attestation grant is qualified by the DID of one identity (VTI-ACL-035), \
+                 never a DID URL or another resource; found `{resource}`"
+            ))));
+        }
+        if !dids.iter().any(|d| d == resource) {
+            dids.push(resource.to_string());
+        }
+    }
+    Ok(dids)
+}
+
+/// A DID with no path, query or fragment.
+fn is_plain_did(s: &str) -> bool {
+    let mut parts = s.splitn(3, ':');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("did"), Some(m), Some(id)) if !m.is_empty() && !id.is_empty()
+    ) && !s.contains(['/', '?', '#'])
+        && !s.chars().any(char::is_whitespace)
+}
+
+/// What a write of DID-qualified `sign-attestation` grants is judged against:
+/// the identities this VTA holds, and which DIDs are its own.
+pub struct AttestationGrantWriter<'a> {
+    pub stores: crate::operations::dids::DidStores<'a>,
+    /// The VTA's own DID and, for a `did:scid` VTA, the `did:webvh` its records
+    /// are named for.
+    pub own_dids: Vec<String>,
+}
+
+impl<'a> AttestationGrantWriter<'a> {
+    /// From the running service.
+    pub async fn from_state(state: &'a crate::server::AppState) -> Self {
+        let vta_did = state.config.read().await.vta_did.clone();
+        Self {
+            stores: crate::operations::dids::DidStores::from_state(state),
+            own_dids: crate::operations::did_attest::own_dids(vta_did.as_deref(), state).await,
+        }
+    }
+}
+
+/// The `sign-attestation` grants an entry holds after a write naming `dids`
+/// (Appendix C.2; `vta/dids/attest/0.1` *Authorization*).
+///
+/// A grant the entry already holds for the same DID is kept as written, with
+/// its writer: stating it again writes nothing new. Each new one is judged
+/// against its writer, `auth`:
+///
+/// - **The VTA's own identity**: only a writer with unrestricted act authority
+///   writes it. A context administrator, whose role implies the capability only
+///   within its scope, cannot hand the VTA's seal to an `application` entry of
+///   its own making, which VTI-ACL-037 alone would not stop.
+/// - **Any other identity**: it must be one this VTA holds and the writer
+///   reaches, and the writer must itself hold `sign-attestation` for it (an
+///   administrator whose act scope reaches the identity's context), so the
+///   grant is no wider than the granter's own (VTI-ACL-037). An identity the
+///   writer cannot see is refused alike, whether or not the VTA holds it.
+///
+/// With no `writer` (a path that does not take them), any grant is refused.
+pub async fn attestation_grants_to_write(
+    writer: Option<&AttestationGrantWriter<'_>>,
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    dids: &[String],
+    existing: Option<&AclEntry>,
+) -> Result<Vec<AttestationGrant>, V03Error> {
+    if dids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(writer) = writer else {
+        return Err(V03Error::Unsupported(
+            "this path writes no sign-attestation grant qualified by an identity's DID; use \
+             acl/grant/0.3 or acl/update/0.3"
+                .into(),
+        ));
+    };
+    let me = get_acl_entry(acl_ks, &auth.did).await?;
+    let unrestricted = match &me {
+        Some(me) => me.role == Role::Admin && me.act_scope().is_unrestricted(),
+        None => auth.is_super_admin(),
+    };
+    let mut out = Vec::with_capacity(dids.len());
+    for did in dids {
+        if let Some(kept) = existing.and_then(|e| e.attestation_grant_for(did)) {
+            out.push(kept.clone());
+            continue;
+        }
+        if writer.own_dids.iter().any(|o| o == did) {
+            if !unrestricted {
+                return Err(V03Error::App(AppError::Forbidden(format!(
+                    "a sign-attestation grant for this VTA's own identity ({did}) is written only \
+                     by an entry with unrestricted act authority (Appendix C.2); ask a \
+                     super-admin to write it"
+                ))));
+            }
+        } else {
+            let reached = crate::operations::dids::get(writer.stores, auth, did)
+                .await?
+                .is_some();
+            let holds = match &me {
+                Some(me) => {
+                    me.role == Role::Admin
+                        && crate::acl::entry_has_capability(me, Capability::SignAttestation)
+                }
+                None => auth.role == Role::Admin,
+            };
+            if !reached || !holds {
+                return Err(V03Error::App(AppError::Forbidden(format!(
+                    "a sign-attestation grant for {did} must name an identity this VTA holds in a \
+                     context you administer, and be no wider than your own authority \
+                     (VTI-ACL-037, Appendix C.2)"
+                ))));
+            }
+        }
+        out.push(AttestationGrant::new(did.clone(), auth.did.clone()));
+    }
+    Ok(out)
+}
+
 /// `capabilities` as the stored list for `role` (grant item 3).
 fn capabilities(role: &Role, scope: &CapabilityScope) -> Result<Vec<Capability>, V03Error> {
     let grants = match scope {
@@ -495,12 +695,14 @@ pub async fn grant(
     auth: &AuthClaims,
     entry: WireEntry,
     purposes: PurposeScope,
+    attestation: Option<&AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<Value, V03Error> {
     let role = parse_role(&entry.role)?;
     purposes_within_caller(acl_ks, auth, &purposes).await?;
     let allowed_contexts = act_contexts(&role, &entry.act)?;
-    let capabilities = capabilities(&role, &entry.capabilities)?;
+    let (capabilities, attestation_dids) =
+        capabilities_and_attestation(&role, &entry.capabilities)?;
     let approve_scope = approve_scope(entry.approve.as_ref(), entry.approve_capabilities.as_ref())?;
     let handoff = vta_sdk::protocols::acl_management::entry::handoff_from_ext(entry.ext.as_ref())
         .map_err(|r| V03Error::App(AppError::Validation(r)))?;
@@ -558,8 +760,10 @@ pub async fn grant(
             rooms,
             presentation_lifetime,
         };
-        return update(acl_ks, audit, contexts_ks, auth, body, channel).await;
+        return update(acl_ks, audit, contexts_ks, auth, body, attestation, channel).await;
     }
+    let attestation_grants =
+        attestation_grants_to_write(attestation, acl_ks, auth, &attestation_dids, None).await?;
 
     let stored = v1::create_acl(
         acl_ks,
@@ -568,6 +772,7 @@ pub async fn grant(
         contexts_ks,
         auth,
         CreateAclParams {
+            attestation_grants,
             did: entry.subject.clone(),
             role,
             label: entry.label.clone(),
@@ -655,7 +860,11 @@ pub async fn rollover(
         )));
     }
     let allowed_contexts = act_contexts(&role, &entry.act)?;
-    let capabilities = capabilities(&role, &entry.capabilities)?;
+    // A successor carries the marked entry's authority and writes none of its
+    // own, so no sign-attestation grant either.
+    let (capabilities, attestation_dids) =
+        capabilities_and_attestation(&role, &entry.capabilities)?;
+    attestation_grants_to_write(None, acl_ks, auth, &attestation_dids, None).await?;
     let stored = v1::exercise_handoff(
         acl_ks,
         audit,
@@ -710,9 +919,15 @@ fn narrowed_axis(held: &WireEntry, requested: &WireEntry) -> Option<&'static str
         match c {
             CapabilityScope::Ceiling => None,
             CapabilityScope::None => Some(Vec::new()),
-            CapabilityScope::Listed { grants } => {
-                Some(grants.iter().map(|g| g.capability.clone()).collect())
-            }
+            CapabilityScope::Listed { grants } => Some(
+                grants
+                    .iter()
+                    .map(|g| match &g.resource {
+                        Some(r) => format!("{}@{r}", g.capability),
+                        None => g.capability.clone(),
+                    })
+                    .collect(),
+            ),
         }
     };
     let held_additive = matches!(
@@ -1007,6 +1222,7 @@ pub async fn update(
     contexts_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     body: UpdateBody,
+    attestation: Option<&AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<Value, V03Error> {
     let stored = get_acl_entry(acl_ks, &body.subject)
@@ -1027,9 +1243,15 @@ pub async fn update(
             Some(act_contexts(&stored.role, act)?)
         }
     };
-    let capabilities = match &body.capabilities {
-        None => None,
-        Some(scope) => Some(capabilities(&stored.role, scope)?),
+    let (capabilities, attestation_grants) = match &body.capabilities {
+        None => (None, None),
+        Some(scope) => {
+            let (caps, dids) = capabilities_and_attestation(&stored.role, scope)?;
+            let grants =
+                attestation_grants_to_write(attestation, acl_ks, auth, &dids, Some(&stored))
+                    .await?;
+            (Some(caps), Some(grants))
+        }
     };
     // The approve pair is judged as a pair: replacing one keeps the other as
     // stored (an `approve` with `approveCapabilities` left absent keeps the
@@ -1056,6 +1278,7 @@ pub async fn update(
     }
 
     let params = UpdateAclParams {
+        attestation_grants,
         role: None,
         label: body.label.clone().map(|l| l.unwrap_or_default()),
         allowed_contexts,
@@ -1182,6 +1405,7 @@ pub async fn revoke(
                 auth,
                 &did,
                 UpdateAclParams {
+                    attestation_grants: None,
                     allowed_contexts: Some(contexts),
                     reason,
                     ..UpdateAclParams::unchanged()
@@ -1360,6 +1584,170 @@ mod tests {
         assert!(matches!(
             capabilities(&Role::Admin, &listed(vec![qualified])),
             Err(V03Error::Unsupported(_))
+        ));
+    }
+
+    fn qualified(did: &str) -> CapabilityGrant {
+        CapabilityGrant::qualified("sign-attestation", did)
+    }
+
+    /// Appendix C.2, VTI-ACL-031, VTI-ACL-035: `sign-attestation` reaches an
+    /// `application` entry only by a grant qualified by one identity's DID;
+    /// the qualified grant is held beside the role's own capabilities, and is
+    /// refused on any other role, flagged additive, on another capability or
+    /// naming anything but a plain DID.
+    #[test]
+    fn c2_a_sign_attestation_grant_is_qualified_and_on_application_only() {
+        let listed = |gs: Vec<CapabilityGrant>| CapabilityScope::Listed { grants: gs };
+        let did = "did:webvh:QmIssuer:issuer.example";
+        let (caps, dids) = capabilities_and_attestation(
+            &Role::Application,
+            &listed(vec![CapabilityGrant::new("sign", false), qualified(did)]),
+        )
+        .expect("a qualified grant on an application entry");
+        assert_eq!(caps, vec![Capability::Sign]);
+        assert_eq!(dids, vec![did.to_string()]);
+
+        // Unqualified: outside application's ceiling.
+        assert!(matches!(
+            capabilities_and_attestation(
+                &Role::Application,
+                &listed(vec![
+                    CapabilityGrant::new("sign", false),
+                    CapabilityGrant::new("sign-attestation", false),
+                ])
+            ),
+            Err(V03Error::CapabilityOutsideCeiling { .. })
+        ));
+        // Another role.
+        for role in [Role::Admin, Role::Reader, Role::Initiator] {
+            assert!(
+                matches!(
+                    capabilities_and_attestation(
+                        &role,
+                        &listed(vec![CapabilityGrant::new("sign", false), qualified(did)])
+                    ),
+                    Err(V03Error::CapabilityOutsideCeiling { .. })
+                ),
+                "{role}"
+            );
+        }
+        // Additive.
+        let mut additive = qualified(did);
+        additive.additive = true;
+        assert!(matches!(
+            capabilities_and_attestation(
+                &Role::Application,
+                &listed(vec![CapabilityGrant::new("sign", false), additive])
+            ),
+            Err(V03Error::CapabilityOutsideCeiling { .. })
+        ));
+        // Not a plain DID.
+        for resource in [
+            format!("{did}#key-0"),
+            format!("{did}/path"),
+            "ctx:a".into(),
+        ] {
+            assert!(
+                matches!(
+                    capabilities_and_attestation(
+                        &Role::Application,
+                        &listed(vec![
+                            CapabilityGrant::new("sign", false),
+                            qualified(&resource)
+                        ])
+                    ),
+                    Err(V03Error::App(AppError::Validation(_)))
+                ),
+                "{resource}"
+            );
+        }
+        // Only qualified grants: nothing of the role kept.
+        assert!(matches!(
+            capabilities_and_attestation(&Role::Application, &listed(vec![qualified(did)])),
+            Err(V03Error::Unsupported(_))
+        ));
+    }
+
+    /// Appendix C.2, *The VTA's own identity*: a grant for the VTA's own DID is
+    /// written only by an entry with unrestricted act authority; a context
+    /// administrator is refused, a grant already held is kept with its
+    /// writer, and a path that takes no writer writes none.
+    #[tokio::test]
+    async fn c2_an_own_identity_grant_is_written_only_by_an_unrestricted_admin() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let dids = vec![own.clone()];
+
+        let context_admin = AuthClaims {
+            did: "did:key:z6MkContextAdmin".into(),
+            ..crate::test_support::admin_claims_for_context("ctx")
+        };
+        crate::test_support::seed_acl_entry(
+            &state.acl_ks,
+            &context_admin.did,
+            Role::Admin,
+            vec!["ctx".into()],
+        )
+        .await;
+        assert!(matches!(
+            attestation_grants_to_write(Some(&writer), &state.acl_ks, &context_admin, &dids, None)
+                .await,
+            Err(V03Error::App(AppError::Forbidden(_)))
+        ));
+
+        let root = crate::test_support::super_admin_claims();
+        let written = attestation_grants_to_write(Some(&writer), &state.acl_ks, &root, &dids, None)
+            .await
+            .expect("a super-admin writes it");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].did, own);
+        assert_eq!(written[0].granted_by, root.did);
+
+        // Kept as written when stated again, whoever states it.
+        let mut held = AclEntry::new("did:key:zApp", Role::Application, &root.did);
+        held.attestation_grants = written.clone();
+        let kept = attestation_grants_to_write(
+            Some(&writer),
+            &state.acl_ks,
+            &context_admin,
+            &dids,
+            Some(&held),
+        )
+        .await
+        .expect("an unchanged grant writes nothing new");
+        assert_eq!(kept, written);
+
+        assert!(matches!(
+            attestation_grants_to_write(None, &state.acl_ks, &root, &dids, None).await,
+            Err(V03Error::Unsupported(_))
+        ));
+    }
+
+    /// VTI-ACL-037, Appendix C.2: a grant for an identity other than the VTA's
+    /// own must name one the writer reaches; an identity the VTA does not hold
+    /// is refused like one the writer cannot see.
+    #[tokio::test]
+    async fn c2_a_grant_for_an_identity_not_reached_is_refused() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec!["did:webvh:QmOwn:vta.example".into()],
+        };
+        assert!(matches!(
+            attestation_grants_to_write(
+                Some(&writer),
+                &state.acl_ks,
+                &crate::test_support::super_admin_claims(),
+                &["did:webvh:QmNotHeld:other.example".to_string()],
+                None,
+            )
+            .await,
+            Err(V03Error::App(AppError::Forbidden(_)))
         ));
     }
 

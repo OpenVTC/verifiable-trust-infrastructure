@@ -816,6 +816,13 @@ pub const ISSUED_CREDENTIALS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"cred:",
             segments: &[Segment::hidden_rest()],
         },
+        // `attest:<record id>`: the record of one `vta/dids/attest` signing
+        // (VTI-VTA-006, VTI-VTA-009), never the artefact itself.
+        Family {
+            name: "attest",
+            head: b"attest:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

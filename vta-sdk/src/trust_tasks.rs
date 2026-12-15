@@ -654,6 +654,16 @@ pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
     "https://trusttasks.org/spec/vta/dids/keys/list/1.2"
 );
 
+/// `spec/vta/dids/attest/0.1` — sign an attestation artefact (a verifiable
+/// credential or a status list credential) as a key-role identity the VTA
+/// holds, with every active `attestation` key, as one proof set (VTI-VTA-009,
+/// VTI-KEY-103). Gated on `sign-attestation` (Appendix C.2).
+pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::attest::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/attest/0.1"
+);
+
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
     vta,
@@ -5520,6 +5530,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_CREATE_1_4,
     TASK_VTA_DIDS_KEYS_LIST_1_2,
+    TASK_VTA_DIDS_ATTEST_0_1,
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,

@@ -112,6 +112,56 @@ pub(super) async fn sign_payload_recorded(
     })
 }
 
+/// One proof of an attestation artefact's proof set (`vta/dids/attest/0.1`,
+/// VTI-VTA-009): the bytes `vta_signing::di::prepare_proof_set` built for
+/// `key_id`, signed through the oracle's every gate as
+/// [`vta_key_roles::key_use::KeyUse::AttestationArtefact`] for `did`, so only
+/// an `attestation` key of that one identity serves, and recorded as
+/// `did.attest.sign` with `detail` (no row, no signature: VTI-VTA-006).
+///
+/// The only door by which an `attestation` key signs: reached from
+/// `operations::did_attest` alone, which has parsed the artefact and checked
+/// the caller's `sign-attestation` before it builds the bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sign_attestation_bytes(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    did: &str,
+    payload: &[u8],
+    algorithm: &SignAlgorithm,
+    channel: &str,
+    detail: &str,
+) -> Result<Vec<u8>, AppError> {
+    sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        payload,
+        algorithm,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "did.attest.sign",
+            detail: Some(detail),
+        },
+        vta_key_roles::key_use::KeyUse::AttestationArtefact { did },
+    )
+    .await
+}
+
 /// [`sign_payload_recorded`], returning the signature's bytes rather than its
 /// wire form, for an operation that puts them into a format of its own (a
 /// JWS, a CSR, a Data Integrity proof).

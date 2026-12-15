@@ -42,7 +42,7 @@ async fn provision_self_keys(
 /// The VTA's signing key (`{vta_did}#key-0` on a did:webvh), held in custody,
 /// for the VtaAuthorization VC's Data-Integrity proof: it signs and is never
 /// read out.
-pub(super) async fn load_vta_vc_issuance_signer<'a>(
+async fn load_vta_vc_issuance_signer<'a>(
     state: &'a ProvisionIntegrationDeps,
     vta_did: &str,
 ) -> Result<crate::operations::keys::InternalKeySigner<'a>, AppError> {
@@ -61,6 +61,155 @@ pub(super) async fn load_vta_vc_issuance_signer<'a>(
     )
     .await?;
     Ok(signer.with_verification_method(keys.signing.vm_id))
+}
+
+/// The task a provisioning answers, recorded with the authorization
+/// credential when the attestation door signs it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProvisionOrigin<'a> {
+    pub task: Option<&'a str>,
+    pub id: Option<&'a str>,
+}
+
+impl<'a> ProvisionOrigin<'a> {
+    fn originating(self) -> crate::operations::did_attest::Originating<'a> {
+        crate::operations::did_attest::Originating {
+            // Offline (`vta bootstrap provision-integration`) no document
+            // carries the request; it is still provisioning.
+            task: self
+                .task
+                .unwrap_or(vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5),
+            id: self.id,
+        }
+    }
+}
+
+/// The attestation door's view of provisioning's stores.
+async fn attest_deps<'a>(
+    state: &'a ProvisionIntegrationDeps,
+    vta_did: &str,
+) -> crate::operations::did_attest::AttestDeps<'a> {
+    crate::operations::did_attest::AttestDeps {
+        keys_ks: &state.keys_ks,
+        imported_ks: &state.imported_ks,
+        internal_ks: &state.internal_ks,
+        contexts_ks: &state.contexts_ks,
+        acl_ks: &state.acl_ks,
+        webvh_ks: &state.webvh_ks,
+        webs_ks: &state.webs_ks,
+        issued_credentials_ks: &state.issued_credentials_ks,
+        engine: &state.key_engine,
+        audit: &state.audit,
+        own_dids: crate::operations::did_attest::own_dids_with(Some(vta_did), &state.webvh_ks)
+            .await,
+    }
+}
+
+/// The operator's way past a level-2 provisioning refusal: provisioning
+/// signs the authorization credential as this VTA's own identity, which needs
+/// `sign-attestation` for it, so only a super-admin provisions.
+fn provisioning_refusal(
+    refusal: crate::operations::did_attest::AttestRefusal,
+    auth: &crate::auth::AuthClaims,
+    vta_did: &str,
+) -> AppError {
+    use crate::operations::did_attest::AttestRefusal;
+    match refusal {
+        AttestRefusal::NotFound | AttestRefusal::PermissionDenied(_) => {
+            AppError::Forbidden(format!(
+                "provisioning an integration issues its authorization credential as this VTA's own \
+                 identity ({vta_did}), which is at key assurance level 2 or 3, so the caller must \
+                 hold sign-attestation for it (vta/dids/attest/0.1, VTI-VTA-009): an administrator \
+                 with unrestricted act scope whose capabilities include sign-attestation. {} does \
+                 not. Run the provisioning from a super-admin's session, or have a super-admin \
+                 restore the capability to an entry it narrowed: `pnm acl update {} \
+                 --capabilities-all`",
+                auth.did, auth.did
+            ))
+        }
+        other => other.into_app_error(),
+    }
+}
+
+/// Refuse, before anything is minted (R2.1), a provisioning whose caller the
+/// attestation door would refuse: at level 2 or 3 the authorization
+/// credential is an attestation artefact of this VTA's own identity, and the
+/// caller must hold `sign-attestation` for it itself (vta/dids/attest/0.1,
+/// *The VTA's own identity*). At level 1 the task does not apply
+/// (VTI-KEY-195) and nothing changes.
+pub(super) async fn require_attestation_authority(
+    state: &ProvisionIntegrationDeps,
+    auth: &crate::auth::AuthClaims,
+    vta_did: &str,
+    origin: ProvisionOrigin<'_>,
+) -> Result<(), AppError> {
+    let deps = attest_deps(state, vta_did).await;
+    if !crate::operations::did_attest::is_key_role_identity(&deps, vta_did).await {
+        return Ok(());
+    }
+    crate::operations::did_attest::preflight(
+        &deps,
+        auth,
+        vta_did,
+        origin.originating(),
+        "provision-integration",
+    )
+    .await
+    .map_err(|r| provisioning_refusal(r, auth, vta_did))
+}
+
+/// The `VtaAuthorizationCredential`, signed as this VTA. At level 2 or 3
+/// through the attestation door, from `auth` (VTI-VTA-009); at level 1 with
+/// the signing key, as before.
+pub(super) async fn issue_authorization_credential(
+    state: &ProvisionIntegrationDeps,
+    auth: &crate::auth::AuthClaims,
+    vta_did: &str,
+    params: vta_sdk::provision_integration::credential::VtaAuthorizationParams,
+    origin: ProvisionOrigin<'_>,
+) -> Result<serde_json::Value, AppError> {
+    let deps = attest_deps(state, vta_did).await;
+    if crate::operations::did_attest::is_key_role_identity(&deps, vta_did).await {
+        let vc = vta_sdk::provision_integration::credential::unsigned_vta_authorization_credential(
+            vta_did,
+            params,
+            affinidi_time::now(),
+        )
+        .map_err(|e| AppError::Internal(format!("build VTA authorization VC: {e}")))?;
+        let mut document = match serde_json::to_value(&vc) {
+            Ok(serde_json::Value::Object(m)) => m,
+            Ok(_) => return Err(AppError::Internal("the VC is not a JSON object".into())),
+            Err(e) => return Err(AppError::Internal(format!("serialize VC: {e}"))),
+        };
+        // The unsigned credential states no proof; a serialiser that writes
+        // the absent member as `null` would read as one.
+        if document
+            .get("proof")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            document.remove("proof");
+        }
+        let attested = crate::operations::did_attest::attest(
+            &deps,
+            auth,
+            vta_did,
+            vti_specs::vta::dids::attest::v0_1::ArtefactKind::Credential,
+            document,
+            Some(origin.originating()),
+            "provision-integration",
+        )
+        .await
+        .map_err(|r| provisioning_refusal(r, auth, vta_did))?;
+        return Ok(attested.document);
+    }
+    let vc_issuer = load_vta_vc_issuance_signer(state, vta_did).await?;
+    let vc =
+        vta_sdk::provision_integration::credential::issue_vta_authorization_credential_with_signer(
+            &vc_issuer, params,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
+    serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))
 }
 
 /// Load `{vta_did}#sealed-transfer-0` for signing the sealed-transfer
@@ -486,6 +635,356 @@ mod tests {
         sealed_transfer_signer(&deps, &did, &keys, &operational)
             .await
             .expect("the operational key signs it");
+    }
+
+    fn authorization_params() -> vta_sdk::provision_integration::credential::VtaAuthorizationParams
+    {
+        use vta_sdk::provision_integration::credential::{
+            AdminOfClaim, VtaAuthorizationClaim, VtaAuthorizationParams,
+        };
+        VtaAuthorizationParams::new(VtaAuthorizationClaim {
+            id: "did:key:z6MkAdmin".into(),
+            admin_of: AdminOfClaim {
+                vta: String::new(),
+                context: "ctx".into(),
+                role: "admin".into(),
+            },
+            operator_of: None,
+        })
+    }
+
+    const NO_ORIGIN: ProvisionOrigin<'static> = ProvisionOrigin {
+        task: None,
+        id: None,
+    };
+
+    async fn audit_rows(
+        ts: &crate::test_support::TestStore,
+        action: &str,
+    ) -> Vec<(String, Option<String>)> {
+        ts.audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| {
+                serde_json::from_slice::<vta_sdk::protocols::audit_management::list::AuditLogEntry>(
+                    v,
+                )
+                .ok()
+            })
+            .filter(|e| e.action == action)
+            .map(|e| (e.outcome, e.detail))
+            .collect()
+    }
+
+    /// VTI-VTA-009, VTI-KEY-103: at level 2 a key-role VTA signs the
+    /// provisioning authorization credential through the attestation door,
+    /// from its caller — a super-admin, which holds `sign-attestation` for the
+    /// VTA's own identity by unrestricted act scope: every active attestation
+    /// key signs (one proof object for one key, an array for more), the
+    /// credential verifies against the VTA's own document, the signing is
+    /// recorded without the document, and a `did.attest` row is written.
+    #[tokio::test]
+    async fn vti_vta_009_a_key_role_vta_signs_its_authorization_credential_through_the_door() {
+        let (ts, deps, did, document) = own_key_role_webs_vta().await;
+        let auth = crate::test_support::super_admin_claims();
+        let origin = ProvisionOrigin {
+            task: Some(vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5),
+            id: Some("urn:uuid:provision-1"),
+        };
+        require_attestation_authority(&deps, &auth, &did, origin)
+            .await
+            .expect("a super-admin holds sign-attestation for the VTA's own identity");
+        let vc = issue_authorization_credential(&deps, &auth, &did, authorization_params(), origin)
+            .await
+            .expect("signed through the door");
+
+        let ids = vta_sdk::node_keys::NodeKeyIds::from_document(&did, &document).unwrap();
+        let proofs: Vec<serde_json::Value> = match &vc["proof"] {
+            serde_json::Value::Array(a) => {
+                assert!(ids.attestation.len() > 1, "an array only for more keys");
+                a.clone()
+            }
+            one @ serde_json::Value::Object(_) => {
+                assert_eq!(ids.attestation.len(), 1, "one key, one proof object");
+                vec![one.clone()]
+            }
+            other => panic!("no proof: {other}"),
+        };
+        for (proof, vm) in proofs.iter().zip(&ids.attestation) {
+            assert_eq!(proof["verificationMethod"], serde_json::json!(vm));
+            assert_eq!(proof["proofPurpose"], "assertionMethod");
+        }
+        let parsed: affinidi_vc::VerifiableCredential = serde_json::from_value(vc.clone()).unwrap();
+        vta_sdk::provision_integration::credential::verify_vta_authorization_credential_against(
+            &parsed,
+            &did,
+            &document,
+            std::time::Duration::from_secs(60),
+        )
+        .expect("verifies against the VTA's own document");
+
+        let records = ts
+            .issued_credentials_ks
+            .prefix_iter_raw("attest:")
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1, "one record");
+        let record: crate::operations::did_attest::AttestationRecord =
+            serde_json::from_slice(&records[0].1).unwrap();
+        assert_eq!(record.did, did);
+        assert_eq!(record.caller, auth.did);
+        assert_eq!(record.held_by, crate::operations::did_attest::HeldBy::Role);
+        assert_eq!(
+            record.originating_task.as_deref(),
+            Some(vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5)
+        );
+        assert_eq!(
+            record.originating_id.as_deref(),
+            Some("urn:uuid:provision-1")
+        );
+        assert_eq!(record.proofs.len(), proofs.len());
+        assert!(
+            !String::from_utf8_lossy(&records[0].1).contains("credentialSubject"),
+            "the record never holds the document"
+        );
+        let rows = audit_rows(&ts, "did.attest").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "success");
+    }
+
+    /// The specification's *The VTA's own identity*, provisioning at level 2
+    /// (VTI-VTA-009, Appendix C.2): a context administrator does not hold
+    /// `sign-attestation` for the VTA's own identity, so it cannot provision an
+    /// integration; it is refused before anything is minted, the refusal
+    /// audited as `did.attest`, and the error names the way past it.
+    #[tokio::test]
+    async fn vti_vta_009_a_context_admin_cannot_provision_at_level_2() {
+        let (ts, deps, did, _) = own_key_role_webs_vta().await;
+        let admin = "did:key:z6MkContextAdmin";
+        let entry = crate::acl::AclEntry::new(admin, crate::acl::Role::Admin, "did:key:zRoot")
+            .with_contexts(vec!["ctx".into()]);
+        crate::acl::store_acl_entry(&deps.acl_ks, &entry)
+            .await
+            .unwrap();
+        let auth = crate::auth::AuthClaims {
+            did: admin.into(),
+            role: crate::acl::Role::Admin,
+            allowed_contexts: vec!["ctx".into()],
+            ..Default::default()
+        };
+        let err = require_attestation_authority(&deps, &auth, &did, NO_ORIGIN)
+            .await
+            .expect_err("refused at level 2");
+        let AppError::Forbidden(message) = &err else {
+            panic!("a refusal of authority: {err:?}");
+        };
+        assert!(message.contains("pnm acl update"), "{message}");
+        assert!(message.contains("sign-attestation"), "{message}");
+        let rows = audit_rows(&ts, "did.attest").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "denied");
+        // And the issuance itself refuses alike.
+        assert!(matches!(
+            issue_authorization_credential(&deps, &auth, &did, authorization_params(), NO_ORIGIN)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(
+            ts.issued_credentials_ks
+                .prefix_iter_raw("attest:")
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing signed, nothing recorded"
+        );
+    }
+
+    /// VTI-VTA-009: an administrator whose own entry narrows its capabilities
+    /// to leave out `sign-attestation` is refused, even with unrestricted act
+    /// scope.
+    #[tokio::test]
+    async fn vti_vta_009_an_admin_narrowed_past_sign_attestation_is_refused() {
+        let (_ts, deps, did, _) = own_key_role_webs_vta().await;
+        let admin = "did:key:z6MkNarrowedAdmin";
+        let entry = crate::acl::AclEntry::new(admin, crate::acl::Role::Admin, "did:key:zRoot")
+            .with_capabilities(vec![crate::acl::Capability::Sign]);
+        crate::acl::store_acl_entry(&deps.acl_ks, &entry)
+            .await
+            .unwrap();
+        let auth = crate::auth::AuthClaims {
+            did: admin.into(),
+            role: crate::acl::Role::Admin,
+            ..Default::default()
+        };
+        let err =
+            issue_authorization_credential(&deps, &auth, &did, authorization_params(), NO_ORIGIN)
+                .await
+                .expect_err("refused");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+
+    /// Appendix C.2, *The VTA's own identity*: an `application` entry that
+    /// reaches the VTA's own identity (act scope over its context: a grant
+    /// does not make an identity reachable) and holds a grant for it, written
+    /// by a super-admin, signs through the door; and the writer is checked again at each use: once
+    /// the writer's entry is narrowed to a context, the same grant is refused
+    /// (`permissionDenied`), and a context-scoped administrator's own token
+    /// is refused for the own identity even with `sign-attestation` in its
+    /// role.
+    #[tokio::test]
+    async fn c2_an_own_identity_grant_counts_only_while_its_writer_is_unrestricted() {
+        use crate::operations::did_attest::{AttestRefusal, HeldBy, attest};
+        let (_ts, deps, did, _) = own_key_role_webs_vta().await;
+        let writer = "did:key:z6MkGrantWriter";
+        crate::test_support::seed_acl_entry(&deps.acl_ks, writer, crate::acl::Role::Admin, vec![])
+            .await;
+        let app = "did:key:z6MkIssuingApp";
+        let mut entry = crate::acl::AclEntry::new(app, crate::acl::Role::Application, writer)
+            .with_contexts(vec!["vta".into()]);
+        entry.attestation_grants = vec![crate::acl::AttestationGrant::new(did.clone(), writer)];
+        crate::acl::store_acl_entry(&deps.acl_ks, &entry)
+            .await
+            .unwrap();
+        let auth = crate::auth::AuthClaims {
+            did: app.into(),
+            role: crate::acl::Role::Application,
+            allowed_contexts: vec!["vta".into()],
+            ..Default::default()
+        };
+        let document = |did: &str| {
+            serde_json::json!({
+                "@context": ["https://www.w3.org/ns/credentials/v2"],
+                "type": ["VerifiableCredential"],
+                "issuer": did,
+                "credentialSubject": { "id": "did:key:z6MkHolder" },
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let attest_deps = attest_deps(&deps, &did).await;
+        let kind = vta_sdk::specs::vta::dids::attest::v0_1::ArtefactKind::Credential;
+        let attested = attest(
+            &attest_deps,
+            &auth,
+            &did,
+            kind,
+            document(&did),
+            None,
+            "test",
+        )
+        .await
+        .expect("a grant a super-admin wrote");
+        assert!(attested.document.get("proof").is_some());
+        let records = _ts
+            .issued_credentials_ks
+            .prefix_iter_raw("attest:")
+            .await
+            .unwrap();
+        let record: crate::operations::did_attest::AttestationRecord =
+            serde_json::from_slice(&records[0].1).unwrap();
+        assert_eq!(
+            record.held_by,
+            HeldBy::Grant {
+                granted_by: writer.into()
+            }
+        );
+
+        // The writer narrowed to the VTA's own context, which it still reaches
+        // but no longer holds unrestricted: the grant no longer counts.
+        crate::test_support::seed_acl_entry(
+            &deps.acl_ks,
+            writer,
+            crate::acl::Role::Admin,
+            vec!["vta".into()],
+        )
+        .await;
+        assert!(matches!(
+            attest(
+                &attest_deps,
+                &auth,
+                &did,
+                kind,
+                document(&did),
+                None,
+                "test"
+            )
+            .await,
+            Err(AttestRefusal::PermissionDenied(_))
+        ));
+        // Nor does the writer itself, its role's sign-attestation reaching the
+        // own identity only with unrestricted act scope.
+        let narrowed = crate::auth::AuthClaims {
+            did: writer.into(),
+            role: crate::acl::Role::Admin,
+            allowed_contexts: vec!["vta".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            attest(
+                &attest_deps,
+                &narrowed,
+                &did,
+                kind,
+                document(&did),
+                None,
+                "test"
+            )
+            .await,
+            Err(AttestRefusal::PermissionDenied(_))
+        ));
+    }
+
+    /// VTI-VTA-009 at the loaders: the internal signer refuses the VTA's own
+    /// attestation key once a custodian record binds it, so no path but the
+    /// door signs with it; the door still does.
+    #[tokio::test]
+    async fn vti_vta_009_the_issuer_loader_refuses_a_bound_attestation_key() {
+        use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
+        let (_ts, deps, did, _) = own_key_role_webs_vta().await;
+        let keys = provision_self_keys(&deps, &did).await;
+        let attestation = keys.signing.record_id.clone();
+        let binding = RoleBinding {
+            key_id: attestation.clone(),
+            did: did.clone(),
+            role: "attestation".into(),
+            slot: KeySlot::Current,
+            assurance_level: 2,
+            export: ExportPolicy {
+                never_exportable: true,
+                in_backups: true,
+            },
+            preview_id: "p".into(),
+            bound_at: 0,
+        };
+        deps.keys_ks
+            .insert_raw(
+                format!(
+                    "{}{attestation}",
+                    crate::operations::dids::role_keys::BINDING_PREFIX
+                ),
+                serde_json::to_vec(&binding).unwrap(),
+            )
+            .await
+            .unwrap();
+        let Err(err) = load_vta_vc_issuance_signer(&deps, &did).await else {
+            panic!("an attestation key does not load");
+        };
+        assert!(
+            crate::operations::key_custody::is_key_role_refusal(&err),
+            "{err:?}"
+        );
+        issue_authorization_credential(
+            &deps,
+            &crate::test_support::super_admin_claims(),
+            &did,
+            authorization_params(),
+            NO_ORIGIN,
+        )
+        .await
+        .expect("the door admits a key bound to attestation of this identity");
     }
 }
 
