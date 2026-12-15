@@ -26,6 +26,10 @@
 //! then commit `trust-tasks.toml`, `trust-tasks.lock` and the bundle under
 //! `trust-tasks/` (the workspace CLAUDE.md has the details).
 //!
+//! The draft `payments/*` family (`vti-specs-payments`, re-exported as
+//! [`affinidi`]) is behind the `payments` feature, **off** by default: its
+//! Type URIs are under a provisional authority, not `trusttasks.org`.
+//!
 //! Each generated crate is behind a feature of the same family name (`core`,
 //! `vta`, `vtc`, `vtn`, `hcp`, `rooms`), all on by default. A family that is
 //! off is absent from the re-exports and from [`schema_index`], so its Type
@@ -44,6 +48,10 @@ pub use vti_specs_core::{
 };
 #[cfg(feature = "hcp")]
 pub use vti_specs_hcp::hcp;
+/// The draft `payments/*` family, under its source's name: the tasks are at
+/// `affinidi::payments::…`. Feature `payments`, off by default.
+#[cfg(feature = "payments")]
+pub use vti_specs_payments::affinidi;
 #[cfg(feature = "rooms")]
 pub use vti_specs_rooms::rooms;
 #[cfg(feature = "vta")]
@@ -80,6 +88,8 @@ pub fn declare_extends() {
     vti_specs_vtn::declare_extends();
     #[cfg(feature = "hcp")]
     vti_specs_hcp::declare_extends();
+    #[cfg(feature = "payments")]
+    vti_specs_payments::declare_extends();
 }
 
 /// Type URI → payload schema and consumer policy, for exactly the versions VTI
@@ -113,6 +123,8 @@ pub mod schema_index {
         vti_specs_vtn::schema_index::INDEX,
         #[cfg(feature = "hcp")]
         vti_specs_hcp::schema_index::INDEX,
+        #[cfg(feature = "payments")]
+        vti_specs_payments::schema_index::INDEX,
     ];
 
     /// Every pinned Type URI — each version's bare request URI and its

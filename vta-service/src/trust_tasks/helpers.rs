@@ -289,6 +289,13 @@ pub(super) async fn require_capability(
     ))
 }
 
+/// Whether the caller carries `cap`, as [`require_capability`] decides it,
+/// for a handler that describes the caller instead of refusing here.
+#[cfg_attr(not(feature = "payments"), allow(dead_code))]
+pub(super) async fn holds_capability(state: &AppState, auth: &AuthClaims, cap: Capability) -> bool {
+    crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await
+}
+
 /// Reject with a code the task's own specification declares
 /// (`<slug>:<local>`, SPEC §8.5), from its generated `error_codes`.
 #[cfg_attr(not(any(feature = "webvh", feature = "tee")), allow(dead_code))]

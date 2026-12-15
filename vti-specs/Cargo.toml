@@ -25,6 +25,10 @@ vtc = ["dep:vti-specs-vtc"]
 vtn = ["dep:vti-specs-vtn"]
 hcp = ["dep:vti-specs-hcp"]
 rooms = ["dep:vti-specs-rooms"]
+# The draft `payments/*` family (agent payments). Off by default: its Type URIs
+# are under a provisional authority of their own, not `trusttasks.org`, and
+# only a VTA built with `vta-service`'s `payments` feature speaks them.
+payments = ["dep:vti-specs-payments"]
 
 [dependencies]
 trust-tasks-rs = { workspace = true }
@@ -34,6 +38,7 @@ vti-specs-vta = { path = "../vti-specs-vta", version = "0.21", optional = true }
 vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.14.1", optional = true }
 vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.6.2", optional = true }
 vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.6", optional = true }
+vti-specs-payments = { path = "../vti-specs-payments", version = "0.1", optional = true }
 
 [lints]
 workspace = true

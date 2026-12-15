@@ -70,6 +70,40 @@ impl Default for NotificationsConfig {
     }
 }
 
+/// Agent payments (`[payments]`, read only by a VTA built with
+/// `vta-service`'s `payments` feature; docs/05-design-notes/payments.md).
+///
+/// Absent, the VTA serves the `payments/*` tasks with no rail: nothing can be
+/// enrolled and nothing can be paid.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PaymentsConfig {
+    /// **Development only.** Run the simulated rail and the simulated seller
+    /// in place of any real provider: no money moves, and nothing it records
+    /// is evidence of a payment. The simulated seller sells only what a test
+    /// has priced. Default `false`.
+    #[serde(default)]
+    pub simulated: bool,
+    /// Let an agent pay a seller whose identity is not verified, which is
+    /// every seller reached over plain MPP. Default `false`: such a payment
+    /// waits for its owner whatever mandate the agent holds.
+    #[serde(default)]
+    pub allow_unverified_sellers: bool,
+}
+
+impl PaymentsConfig {
+    /// The simulated rail and seller, for a test VTA.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn simulated_for_tests() -> Self {
+        Self {
+            simulated: true,
+            allow_unverified_sellers: false,
+        }
+    }
+}
+
 /// The Human Context Protocol provider (`[hcp]`, read only by a VTA built
 /// with `vta-service`'s `hcp` feature; docs/05-design-notes/hcp.md §4.1, §5.2,
 /// decisions 9 and 10).
@@ -942,6 +976,9 @@ pub struct AppConfig {
     /// `hcp` feature: purposes, the Client Operator, the Management Client.
     #[serde(default)]
     pub hcp: HcpConfig,
+    /// Agent payments (`[payments]`), read only with the `payments` feature.
+    #[serde(default)]
+    pub payments: PaymentsConfig,
     #[serde(default)]
     pub secrets: SecretsConfig,
     /// Verifier DIDs the holder **auto-consents** to when answering a

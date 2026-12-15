@@ -171,6 +171,8 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         collection: Default::default(),
         calendar: Default::default(),
         hcp: Default::default(),
+        // The simulated rail and seller: a test VTA moves no money.
+        payments: vta_config::PaymentsConfig::simulated_for_tests(),
         policy: Default::default(),
         secrets: Default::default(),
         tee: Default::default(),
@@ -1547,15 +1549,24 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
 
     let policy_ks = store.keyspace(crate::keyspaces::POLICY).unwrap();
     let memory_locks = crate::operations::app_state::NamespaceLocks::default();
+    // The chained sink, as `build_app_state` installs in production: a test
+    // VTA that writes a flat, keyless trail cannot show what a real one
+    // records — the chain, or the commitments that stand in for personal
+    // data (VTI-AUD-004/005).
+    let audit_sink = vta_audit::shared_chained_sink(
+        store.keyspace(crate::keyspaces::AUDIT).unwrap(),
+        store.keyspace(crate::keyspaces::AUDIT_KEY).unwrap(),
+    );
     let state = crate::server::AppState {
-        // The chained sink, as `build_app_state` installs in production: a test
-        // VTA that writes a flat, keyless trail cannot show what a real one
-        // records — the chain, or the commitments that stand in for personal
-        // data (VTI-AUD-004/005).
-        audit_sink: vta_audit::shared_chained_sink(
-            store.keyspace(crate::keyspaces::AUDIT).unwrap(),
-            store.keyspace(crate::keyspaces::AUDIT_KEY).unwrap(),
-        ),
+        // The simulated rail and seller: a test VTA moves no money.
+        #[cfg(feature = "payments")]
+        payments: crate::operations::payments::PaymentsState::build(
+            |name| store.keyspace(name),
+            audit_sink.clone(),
+            &vta_config::PaymentsConfig::simulated_for_tests(),
+        )
+        .unwrap(),
+        audit_sink,
         audit_checkpoint_ks: store.keyspace(crate::keyspaces::AUDIT_CHECKPOINT).unwrap(),
         internal_ks: store.keyspace(crate::keyspaces::INTERNAL_KEYS).unwrap(),
         readiness: vti_common::health::ReadinessProbe::new(

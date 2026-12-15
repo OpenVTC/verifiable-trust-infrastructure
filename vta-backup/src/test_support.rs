@@ -71,6 +71,7 @@ pub fn test_app_config(data_dir: PathBuf) -> AppConfig {
         collection: Default::default(),
         calendar: Default::default(),
         hcp: Default::default(),
+        payments: Default::default(),
         policy: Default::default(),
         secrets: Default::default(),
         hardened: Default::default(),

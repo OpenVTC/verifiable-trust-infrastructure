@@ -277,6 +277,9 @@ pub struct AppState {
     /// the HCP task modules land (docs/05-design-notes/hcp.md).
     #[cfg(feature = "hcp")]
     pub hcp: crate::operations::hcp::HcpState,
+    /// Agent payments (feature `payments`).
+    #[cfg(feature = "payments")]
+    pub payments: crate::operations::payments::PaymentsState,
     /// The operation budgets Trust Tasks are charged against on every
     /// transport — appliance, per client, unauthenticated
     /// (`trust_tasks::operation_budget`, VTI-TRN-029). Built from `[server]`
@@ -818,6 +821,13 @@ pub async fn build_app_state(
         .audit_sink
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
+    #[cfg(feature = "payments")]
+    let payments = crate::operations::payments::PaymentsState::build(
+        |name| store.keyspace(name),
+        audit_sink.clone(),
+        &config.payments,
+    )?;
+
     // The node's key engine: the one holder of the seed store past this point.
     let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
 
@@ -922,6 +932,8 @@ pub async fn build_app_state(
         did_resolve_rate: Arc::new(crate::trust_tasks::ResolveRateLimiter::new()),
         #[cfg(feature = "hcp")]
         hcp,
+        #[cfg(feature = "payments")]
+        payments,
         operation_budget: Arc::new(
             crate::trust_tasks::operation_budget::OperationBudget::from_config(&config.server),
         ),

@@ -1872,3 +1872,30 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/messaging/auth.rs`, `vta-service/src/operations/hcp.rs`,
   `vta-hcp/`, `vta_sdk::trust_tasks::HCP_URIS`, `vta_sdk::retry_safety`.
 - **Docs**: `docs/05-design-notes/hcp.md`, `docs/05-design-notes/hcp-tasks.md`.
+
+### Agent payments (`payments/*/0.1`, feature `payments`)
+- **What**: The VTA holds payment instruments, their limits and the mandates
+  an owner gives an agent, and pays a seller on the agent's behalf; the agent
+  never holds a credential. The subsystem is `vta-payments`
+  (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
+  is the spine's half: it authenticates and describes the caller, the
+  subsystem decides. Fifteen draft tasks, pinned in `vti-specs-payments`
+  under a provisional authority (`trust-tasks.affinidi.com`), are served
+  behind the feature.
+- **Invariants to preserve**: the seven `payment-*` capabilities are
+  **additive** — never add one to a role's derived set; a handler reads them
+  from the stored ACL entry (`caller_has_capability`). Never decide anything
+  about money, ownership or audit in the handler: every rule is in
+  `vta_payments::service`. A declared code is sent only where the task's
+  specification declares it (`payments::refuse` looks it up in
+  `vti_specs::schema_index`); anything else is `internalError`. No card
+  number reaches this VTA: no schema has a member for one and the guard in
+  `vta-payments` refuses what reads as one. Every outbound fetch is
+  `operations::payments::ForeignFetch` (the foreign-fetch profile) — never
+  `reqwest::Client::new()`. `[payments] simulated` is development only and
+  says so at boot. No real rail is constructed yet.
+- **Code**: `vta-service/src/operations/payments.rs`,
+  `vta-service/src/trust_tasks/{payments,payments_tests}.rs`, `vta-payments/`,
+  `vti-specs-payments/`.
+- **Docs**: `docs/05-design-notes/payments.md`,
+  `docs/05-design-notes/payments-tasks.md`.

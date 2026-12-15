@@ -145,6 +145,8 @@ mod metrics;
 pub mod operation_budget;
 #[cfg(all(feature = "webvh", feature = "didcomm"))]
 mod passkey_vms;
+#[cfg(feature = "payments")]
+pub(crate) mod payments;
 mod pcs;
 pub mod pending_replies;
 mod persona;
@@ -4673,6 +4675,52 @@ dispatch_table! {
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_DIRECTIVES_SET_0_1 => hcp::handle_directives_set
         [ Mutating Metadata false ],
+    // Agent payments (feature `payments`): the draft `payments/*` family.
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_ENROL => payments::handle_instruments_enrol
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_LIST => payments::handle_instruments_list
+        [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_GET => payments::handle_instruments_get
+        [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_SUSPEND => payments::handle_instruments_suspend
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_RESUME => payments::handle_instruments_resume
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_DELETE => payments::handle_instruments_delete
+        [ Destructive None false ],
+    #[cfg(feature = "payments")]
+    payments::uris::POLICY_SET => payments::handle_policy_set
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::MANDATES_CREATE => payments::handle_mandates_create
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::MANDATES_LIST => payments::handle_mandates_list
+        [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::MANDATES_REVOKE => payments::handle_mandates_revoke
+        [ Destructive None false ],
+    #[cfg(feature = "payments")]
+    payments::uris::PAY => payments::handle_pay
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::STATUS => payments::handle_status
+        [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::CANCEL => payments::handle_cancel
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::BUDGET_USAGE => payments::handle_budget_usage
+        [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::TRANSACTIONS_LIST => payments::handle_transactions_list
+        [ None Metadata false ],
     // Standing rules (HCP 6.3): governance, the Management Client's only.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1 => hcp::handle_rules_set

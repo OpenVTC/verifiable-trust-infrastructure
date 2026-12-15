@@ -1265,6 +1265,12 @@ jobs:
       - name: vta-service hcp
         run: cargo clippy -p vta-service --features hcp --all-targets -- -D warnings
 
+      # Agent payments (`vta-payments`), off by default, so no other step
+      # compiles its `cfg(feature = "payments")` code or the draft
+      # `payments/*` family it turns on in `vti-specs`.
+      - name: vta-service payments
+        run: cargo clippy -p vta-service --features payments --all-targets -- -D warnings
+
   features-vta-service-tests:
     # The two vta-service steps that RUN tests under a non-default feature set.
     # ~10.5 min (setup wizard 5.8, TEE Mode B carve-out 4.6).

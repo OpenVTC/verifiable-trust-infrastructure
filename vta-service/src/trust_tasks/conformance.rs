@@ -9018,6 +9018,21 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // The `payments/*` tasks (feature `payments`), gated with their dispatch entries.
+    #[cfg(feature = "payments")]
+    for (uri, req, resp) in payments_witnesses() {
+        t.push((
+            uri,
+            Conformance::Checked(Witness {
+                request: req.0,
+                parse_request: req.1,
+                validate_request: req.2,
+                response: resp.0,
+                parse_response: resp.1,
+            }),
+        ));
+    }
+
     // Gated with their dispatch entries: the sweep requires the two to agree in
     // both directions.
     #[cfg(feature = "webs")]
@@ -9051,6 +9066,190 @@ fn hcp_pq_did() -> String {
         .expect("ML-DSA-87 key")
         .public_key()
         .to_did_key()
+}
+
+/// Witnesses for the draft `payments/*` family (feature `payments`): each
+/// response is one the simulated rail and seller produced.
+#[cfg(feature = "payments")]
+fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
+    use super::payments::uris as p;
+    use vti_specs_payments::affinidi::payments as w;
+    vec![
+        (
+            p::INSTRUMENTS_ENROL,
+            (
+                json!({"label": "Everyday card", "railId": "org.openvtc.payments.simulated", "scope": {"kind": "contextTree", "path": "home"}, "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}}),
+                parses::<w::instruments::enrol::v0_1::Payload>,
+                validates::<w::instruments::enrol::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"brand": "simulated", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Everyday card", "lastFour": "0000", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["org.openvtc.payments.simulated"], "scope": {"kind": "contextTree", "path": "home"}, "status": "active"}}),
+                parses::<w::instruments::enrol::v0_1::Response>,
+            ),
+        ),
+        (
+            p::INSTRUMENTS_LIST,
+            (
+                json!({}),
+                parses::<w::instruments::list::v0_1::Payload>,
+                validates::<w::instruments::list::v0_1::Payload>,
+            ),
+            (
+                json!({"instruments": [{"brand": "simulated", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Everyday card", "lastFour": "0000", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["org.openvtc.payments.simulated"], "scope": {"kind": "contextTree", "path": "home"}, "status": "active"}]}),
+                parses::<w::instruments::list::v0_1::Response>,
+            ),
+        ),
+        (
+            p::INSTRUMENTS_GET,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::instruments::get::v0_1::Payload>,
+                validates::<w::instruments::get::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"brand": "simulated", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Everyday card", "lastFour": "0000", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["org.openvtc.payments.simulated"], "scope": {"kind": "contextTree", "path": "home"}, "status": "active"}, "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}}),
+                parses::<w::instruments::get::v0_1::Response>,
+            ),
+        ),
+        (
+            p::INSTRUMENTS_SUSPEND,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::instruments::suspend::v0_1::Payload>,
+                validates::<w::instruments::suspend::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"brand": "simulated", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Everyday card", "lastFour": "0000", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["org.openvtc.payments.simulated"], "scope": {"kind": "contextTree", "path": "home"}, "status": "suspended"}}),
+                parses::<w::instruments::suspend::v0_1::Response>,
+            ),
+        ),
+        (
+            p::INSTRUMENTS_RESUME,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::instruments::resume::v0_1::Payload>,
+                validates::<w::instruments::resume::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"brand": "simulated", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Everyday card", "lastFour": "0000", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["org.openvtc.payments.simulated"], "scope": {"kind": "contextTree", "path": "home"}, "status": "active"}}),
+                parses::<w::instruments::resume::v0_1::Response>,
+            ),
+        ),
+        (
+            p::INSTRUMENTS_DELETE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::instruments::delete::v0_1::Payload>,
+                validates::<w::instruments::delete::v0_1::Payload>,
+            ),
+            (json!({}), parses::<w::instruments::delete::v0_1::Response>),
+        ),
+        (
+            p::POLICY_SET,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}}),
+                parses::<w::policy::set::v0_1::Payload>,
+                validates::<w::policy::set::v0_1::Payload>,
+            ),
+            (
+                json!({"policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}}),
+                parses::<w::policy::set::v0_1::Response>,
+            ),
+        ),
+        (
+            p::MANDATES_CREATE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "agent": "did:key:z6MkPaymentsAgentExample", "terms": {"kind": "open", "notAfter": "2099-01-01T00:00:00Z", "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}, "sellers": {"kind": "anyVerified"}}}),
+                parses::<w::mandates::create::v0_1::Payload>,
+                validates::<w::mandates::create::v0_1::Payload>,
+            ),
+            (
+                json!({"mandate": {"agent": "did:key:z6MkPaymentsAgentExample", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "issuedAt": "2026-12-15T12:22:58Z", "mandateId": "eafb9d784704402fa34df83636c99045", "owner": "did:key:z6MkPaymentsOwnerExample", "terms": {"kind": "open", "notAfter": "2099-01-01T00:00:00Z", "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}, "sellers": {"kind": "anyVerified"}}}}),
+                parses::<w::mandates::create::v0_1::Response>,
+            ),
+        ),
+        (
+            p::MANDATES_LIST,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::mandates::list::v0_1::Payload>,
+                validates::<w::mandates::list::v0_1::Payload>,
+            ),
+            (
+                json!({"mandates": [{"agent": "did:key:z6MkPaymentsAgentExample", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "issuedAt": "2026-12-15T12:22:58Z", "mandateId": "eafb9d784704402fa34df83636c99045", "owner": "did:key:z6MkPaymentsOwnerExample", "terms": {"kind": "open", "notAfter": "2099-01-01T00:00:00Z", "policy": {"lines": [{"currency": "USD", "day": {"amount": 10000, "count": 10}, "month": {"amount": 100000, "count": 120}, "perPayment": 5000, "week": {"amount": 50000, "count": 40}}]}, "sellers": {"kind": "anyVerified"}}}]}),
+                parses::<w::mandates::list::v0_1::Response>,
+            ),
+        ),
+        (
+            p::MANDATES_REVOKE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045"}),
+                parses::<w::mandates::revoke::v0_1::Payload>,
+                validates::<w::mandates::revoke::v0_1::Payload>,
+            ),
+            (json!({}), parses::<w::mandates::revoke::v0_1::Response>),
+        ),
+        (
+            p::PAY,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1", "context": "home", "target": "https://seller.example/forecast"}),
+                parses::<w::pay::v0_1::Payload>,
+                validates::<w::pay::v0_1::Payload>,
+            ),
+            (
+                json!({"next": "paid", "payment": {"agent": "did:key:z6MkPaymentsAgentExample", "amount": {"amount": 1250, "currency": "USD"}, "charge": "sim_charge_order-1", "context": "home", "description": "one forecast", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045", "receiptVerified": true, "reference": "order-1", "requestedAt": "2026-12-15T12:22:58Z", "seller": {"did": "did:example:simulated-seller", "displayName": "Simulated Seller", "id": "simulated-seller", "verified": true}, "state": "captured", "target": "https://seller.example/forecast", "unattended": true, "updatedAt": "2026-12-15T12:22:58Z"}}),
+                parses::<w::pay::v0_1::Response>,
+            ),
+        ),
+        (
+            p::STATUS,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1"}),
+                parses::<w::status::v0_1::Payload>,
+                validates::<w::status::v0_1::Payload>,
+            ),
+            (
+                json!({"payment": {"agent": "did:key:z6MkPaymentsAgentExample", "amount": {"amount": 1250, "currency": "USD"}, "charge": "sim_charge_order-1", "context": "home", "description": "one forecast", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045", "receiptVerified": true, "reference": "order-1", "requestedAt": "2026-12-15T12:22:58Z", "seller": {"did": "did:example:simulated-seller", "displayName": "Simulated Seller", "id": "simulated-seller", "verified": true}, "state": "captured", "target": "https://seller.example/forecast", "unattended": true, "updatedAt": "2026-12-15T12:22:58Z"}}),
+                parses::<w::status::v0_1::Response>,
+            ),
+        ),
+        (
+            p::CANCEL,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1"}),
+                parses::<w::cancel::v0_1::Payload>,
+                validates::<w::cancel::v0_1::Payload>,
+            ),
+            (
+                json!({"payment": {"agent": "did:key:z6MkPaymentsAgentExample", "amount": {"amount": 1250, "currency": "USD"}, "charge": "sim_charge_order-1", "context": "home", "description": "one forecast", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045", "receiptVerified": true, "reference": "order-1", "requestedAt": "2026-12-15T12:22:58Z", "seller": {"did": "did:example:simulated-seller", "displayName": "Simulated Seller", "id": "simulated-seller", "verified": true}, "state": "captured", "target": "https://seller.example/forecast", "unattended": true, "updatedAt": "2026-12-15T12:22:58Z"}}),
+                parses::<w::cancel::v0_1::Response>,
+            ),
+        ),
+        (
+            p::BUDGET_USAGE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "currency": "USD"}),
+                parses::<w::budget::usage::v0_1::Payload>,
+                validates::<w::budget::usage::v0_1::Payload>,
+            ),
+            (
+                json!({"currency": "USD", "day": {"amountLimit": 10000, "amountUsed": 1250, "countLimit": 10, "countUsed": 1}, "week": {"amountLimit": 50000, "amountUsed": 1250, "countLimit": 40, "countUsed": 1}, "month": {"amountLimit": 100000, "amountUsed": 1250, "countLimit": 120, "countUsed": 1}, "perPayment": 5000}),
+                parses::<w::budget::usage::v0_1::Response>,
+            ),
+        ),
+        (
+            p::TRANSACTIONS_LIST,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::transactions::list::v0_1::Payload>,
+                validates::<w::transactions::list::v0_1::Payload>,
+            ),
+            (
+                json!({"payments": [{"agent": "did:key:z6MkPaymentsAgentExample", "amount": {"amount": 1250, "currency": "USD"}, "charge": "sim_charge_order-1", "context": "home", "description": "one forecast", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045", "receiptVerified": true, "reference": "order-1", "requestedAt": "2026-12-15T12:22:58Z", "seller": {"did": "did:example:simulated-seller", "displayName": "Simulated Seller", "id": "simulated-seller", "verified": true}, "state": "captured", "target": "https://seller.example/forecast", "unattended": true, "updatedAt": "2026-12-15T12:22:58Z"}]}),
+                parses::<w::transactions::list::v0_1::Response>,
+            ),
+        ),
+    ]
 }
 
 #[cfg(feature = "hcp")]

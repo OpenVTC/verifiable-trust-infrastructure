@@ -65,8 +65,9 @@ Layer 0 (leaves: no internal dependencies):
   vti-webauthn
 
 Layer 1 (longest internal chain 1):
-  vti-specs              → vti-specs-core, vti-specs-hcp, vti-specs-rooms,
-                           vti-specs-vta, vti-specs-vtc, vti-specs-vtn
+  vti-specs              → vti-specs-core, vti-specs-hcp, vti-specs-payments,
+                           vti-specs-rooms, vti-specs-vta, vti-specs-vtc,
+                           vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
   vta-sdk                → vta-signing, vti-specs
@@ -141,10 +142,11 @@ Layer 7 (longest internal chain 7):
 Layer 8 (longest internal chain 8):
   vta-service            → vta-audit, vta-backup, vta-cli-common, vta-config,
                            vta-external, vta-hcp, vta-key-roles, vta-keys,
-                           vta-keyspaces, vta-persona, vta-policy, vta-sdk,
-                           vta-signing, vta-support, vta-sweepers, vta-tee,
-                           vta-vault, vta-webvh, vti-common, vti-passkey,
-                           vti-rooms, vti-rooms-dtg, vti-secrets, vti-specs,
+                           vta-keyspaces, vta-payments, vta-persona,
+                           vta-policy, vta-sdk, vta-signing, vta-support,
+                           vta-sweepers, vta-tee, vta-vault, vta-webvh,
+                           vti-common, vti-passkey, vti-rooms, vti-rooms-dtg,
+                           vti-secrets, vti-specs, vti-specs-payments,
                            vti-trust-task-server, vti-vetting-pcs, vti-voting,
                            vti-webauthn
 
@@ -561,7 +563,7 @@ docs — lives in the CLAUDE.md of the crate that owns it. **Read that entry
 before changing the flow.** When adding a flow, add its entry there and a
 line here.
 
-- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Approvals + task consent; External accounts; Room revocation; Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
+- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Approvals + task consent; External accounts; Room revocation; Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`); Agent payments (`payments/*`, feature `payments`).
 - **`vtc-service/CLAUDE.md`**: first-boot setup; community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
 - **`vti-witness/CLAUDE.md`**: Witness host service.
 

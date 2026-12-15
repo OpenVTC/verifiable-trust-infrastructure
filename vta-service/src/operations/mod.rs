@@ -101,6 +101,9 @@ pub mod passkey_requirement;
 /// `docs/02-vta/passkey-verification-methods.md`.
 #[cfg(feature = "webvh")]
 pub mod passkey_vms;
+/// Agent payments: the `vta-payments` subsystem as `AppState` holds it.
+#[cfg(feature = "payments")]
+pub mod payments;
 pub mod pcs;
 pub mod pcs_member;
 pub mod pcs_trustee;

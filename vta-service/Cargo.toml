@@ -94,6 +94,11 @@ webs = ["webvh", "dep:affinidi-did-webs", "dep:affinidi-keri", "dep:affinidi-ker
 # by default, and empty until the HCP V0 tasks land
 # (docs/05-design-notes/hcp-tasks.md).
 hcp = ["dep:vta-hcp"]
+# Agent payments (docs/05-design-notes/payments.md): the VTA as the holder of
+# payment instruments, their limits and mandates, paying a seller on an
+# agent's behalf, in the `vta-payments` subsystem crate. Off by default. Serves
+# the draft `payments/*` tasks of `vti-specs-payments`.
+payments = ["dep:vta-payments", "dep:vti-specs-payments", "vti-specs/payments"]
 # BBS+ (`bbs-2023`) credential support in the vault — pulls in the BLS12-381
 # curve (`affinidi-bbs`) + the `bbs-2023` Data-Integrity cryptosuite. Off by
 # default; the holder/verifier paths (receive, present, verify) build behind
@@ -278,6 +283,8 @@ vta-tee = { path = "../vta-tee", version = "0.63", optional = true }
 # The Human Context Protocol provider, behind this crate's `hcp` feature. It
 # does not depend on this crate.
 vta-hcp = { path = "../vta-hcp", version = "0.14", optional = true }
+vta-payments = { path = "../vta-payments", version = "0.1", optional = true }
+vti-specs-payments = { path = "../vti-specs-payments", version = "0.1", optional = true }
 # Policy subsystem (regorus engine, default bundle, consent model), extracted
 # and re-exported as crate::policy.
 vta-policy = { path = "../vta-policy", version = "0.59" }

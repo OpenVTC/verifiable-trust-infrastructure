@@ -415,6 +415,32 @@ pub enum Capability {
     /// inserted before another shifts its implicit discriminant, which is a
     /// breaking change to a published enum.
     ContextCreate,
+    /// See the payment instruments the caller owns or may use, their limits,
+    /// usage and its own mandates (`payments/*`, `vta-service` feature
+    /// `payments`).
+    ///
+    /// This and the six that follow are additive (see
+    /// [`ADDITIVE_CAPABILITIES`]): no role derives them, so being an
+    /// administrator of this VTA does not by itself let a credential spend,
+    /// or see what is spent, and an upgrade confers none of them on an entry
+    /// that already exists. A capability lets a party ask; ownership of the
+    /// instrument decides.
+    PaymentInstrumentRead,
+    /// Enrol a payment instrument, and suspend, resume or delete one the
+    /// caller owns.
+    PaymentInstrumentManage,
+    /// Set the limits of an instrument the caller owns.
+    PaymentPolicyManage,
+    /// Give and revoke mandates on an instrument the caller owns, and deny a
+    /// waiting payment.
+    PaymentPay,
+    /// Ask for a payment in a context the caller may act in, and read or
+    /// withdraw its own. What an agent holds.
+    PaymentRequest,
+    /// Read every payment on an instrument the caller may see.
+    PaymentHistoryRead,
+    /// Reserved for the export task.
+    PaymentHistoryExport,
 }
 
 /// Capabilities that no role derives, and that an entry therefore holds only
@@ -424,8 +450,17 @@ pub enum Capability {
 /// "a role is an upper bound on its entries", so each has to be argued for
 /// individually and be visible in one place to a reviewer asking what can exceed
 /// a role.
-pub const ADDITIVE_CAPABILITIES: &[Capability] =
-    &[Capability::PersonaHolder, Capability::ContextCreate];
+pub const ADDITIVE_CAPABILITIES: &[Capability] = &[
+    Capability::PersonaHolder,
+    Capability::ContextCreate,
+    Capability::PaymentInstrumentRead,
+    Capability::PaymentInstrumentManage,
+    Capability::PaymentPolicyManage,
+    Capability::PaymentPay,
+    Capability::PaymentRequest,
+    Capability::PaymentHistoryRead,
+    Capability::PaymentHistoryExport,
+];
 
 /// Whether `cap` is granted on its own rather than derived from a role.
 #[must_use]

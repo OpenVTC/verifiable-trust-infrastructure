@@ -249,12 +249,20 @@ const TRUST_TASK_SPEC_PREFIX: &str = "https://trusttasks.org/spec/";
 /// The problem-report comment for a DIDComm message whose `type` is a Trust
 /// Task URI, or `None` when it is not one.
 ///
+/// A family published under another authority (the draft `payments/*` tasks)
+/// is recognised by its shape: an `https` URI that parses as a framework Type
+/// URI.
+///
 /// Keyed on the published-spec prefix rather than on `dispatched_uris()`: the
 /// carriage is wrong for *every* Trust Task URI, served or not, and an
 /// unserved task sent in the envelope gets the spine's own `trust-task-error`,
 /// which is the better answer.
 pub(crate) fn trust_task_needs_envelope(typ: &str) -> Option<String> {
-    typ.starts_with(TRUST_TASK_SPEC_PREFIX).then(|| {
+    let is_type_uri = typ.starts_with(TRUST_TASK_SPEC_PREFIX)
+        || (typ.starts_with("https://")
+            && typ.contains("/spec/")
+            && typ.parse::<trust_tasks_rs::TypeUri>().is_ok());
+    is_type_uri.then(|| {
         format!(
             "unsupported message type: {typ} — Trust Tasks must be carried in the DIDComm \
              binding envelope `{TRUST_TASK_ENVELOPE_TYPE}` with the task document as the body"

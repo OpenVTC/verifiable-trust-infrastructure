@@ -159,14 +159,24 @@ growing an allowlist.
   caller cannot reach does not exist for it), the wire mapping, and the loop
   that carries `payments/pay` forward with the compare-and-set commit.
   - Verify: `cargo test -p vta-payments service_tests`.
-- [ ] **W3 — The `payments` feature.** Optional dependency in `vta-service`,
-  off by default, a feature-flags row and a feature-combination CI step.
-- [ ] **W4 — Capabilities.** The seven capabilities of the family's
-  `CONVENTIONS.md` §3, in the ACL.
-- [ ] **W5b — Dispatch.** The spine routes each pinned Type URI to
-  `service::Payments`, builds the `Caller` from the authenticated ACL entry,
-  and maps `ServiceError` to the framework's and the family's codes.
-  - Deps: W3, W4.
+- [x] **W3 — The `payments` feature.** `vta-service` feature `payments`, off
+  by default (`vta-payments`, `vti-specs-payments`, `vti-specs/payments`);
+  `AppState.payments` (`operations::payments::PaymentsState`); `[payments]`
+  in `vta-config`; a feature-flags row and a CI clippy step.
+- [x] **W4 — Capabilities.** Seven `payment-*` capabilities in
+  `vti_common::acl::Capability`, all **additive**: no role derives one, so an
+  administrator does not spend, or see spending, by being an administrator,
+  and only a super-admin can grant one.
+- [x] **W5b — Dispatch.** `trust_tasks/payments.rs`: fifteen rows in the
+  dispatch table, the `Caller` built from the stored ACL entry and the
+  caller's context scope, and `ServiceError` mapped to the framework's codes
+  and to the family's, each sent only where its task declares it. Conformance
+  witnesses for all fifteen.
+  - Verify: `cargo nextest run -p vta-service --features payments --lib -E
+    'test(payments) | test(census) | test(every_)'`.
+  - Not done: `vta_sdk` Type URI constants and `retry_safety` rows (wait for
+    the family's home, S1b); the MCP guard's census refuses a Type URI
+    outside `trusttasks.org`, which A1 has to settle.
 - [ ] **W6 — The consent effect.** `payment.authorize` through task consent.
   - Deps: S2.
 
@@ -187,10 +197,13 @@ growing an allowlist.
   challenge with a body digest, since it sends no body. The paid resource is
   kept for `take_delivery`, once.
   - Verify: `cargo test -p vta-payments mpp_checkout`.
-- [ ] **M1c — `HttpFetch` over the workspace client.** In `vta-service`, on
-  the foreign-fetch profile (timeouts, public addresses only, capped body,
-  no redirects).
-  - Deps: W3.
+- [x] **M1c — `HttpFetch` over the workspace client.**
+  `operations::payments::ForeignFetch`, on the foreign-fetch profile (public
+  addresses only, no redirects, bounded time, a 1 MiB body). Not exercised
+  by a test: it needs a public HTTPS seller.
+- [ ] **M1d — Configure the Stripe rail.** `StripeRail` is not constructed by
+  `PaymentsState::build`: where the VTA keeps the restricted key is not
+  decided (an external account under `vta-external` is the likely home).
 - [x] **M2 — The Stripe client.** `stripe::StripeRail::call`: our own, over
   `HttpFetch`; restricted keys only (a secret key is refused at
   construction); the API version pinned; the guard on every response.
