@@ -709,6 +709,7 @@ async fn register_at(
     // Authorization item 2: `permissionDenied`, before the host is contacted.
     let owner_key = match crate::operations::room_host::owner_signing_key(
         crate::operations::room_host::OwnerKeyStores::from_state(state),
+        &state.audit_sink,
         auth,
         &owner_did,
         vta_did.as_deref(),
@@ -737,6 +738,7 @@ async fn register_at(
             &owner_key.key_id,
             owner_did,
             &owner_key.verification_method,
+            owner_key.relationship,
             task,
             &format!("{task}#response"),
             body,

@@ -570,6 +570,16 @@ pub struct CryptoPolicyConfig {
     /// every recipient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_sealed_transfer_version: Option<u8>,
+    /// VTA only: advertise `didcomm/v2;env=pq-hybrid` on the VTA's own DID
+    /// when its document lists an ML-KEM-1024 key-agreement key this VTA
+    /// holds, so senders that opt in use the hybrid post-quantum envelope
+    /// (`docs/05-design-notes/post-quantum-vta.md` §6.4). Off by default:
+    /// a mediator before 0.64 refuses to forward an authcrypt envelope whose
+    /// `alg` is `ECDH-1PU+MLKEM1024+A256KW` to a local recipient, so turn it on
+    /// only once the VTA's mediator is 0.64 or later. Takes effect on the
+    /// VTA's next own-DID update, never by an automatic republication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pq_hybrid_didcomm: bool,
 }
 
 impl CryptoPolicyConfig {

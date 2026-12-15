@@ -306,6 +306,11 @@ fn count_calls(text: &str, pattern: &str) -> usize {
 /// reading string, raw-string and char literals as literals (#3306 review):
 /// a `//` or `/*` inside `"https://…"` starts no comment, so a call later on
 /// that line is still counted.
+///
+/// The census reads only code that compiles, so a file ending inside a block
+/// comment, a string, a raw string or a char literal is a bug in this lexer,
+/// never real input: it panics rather than drop the rest of the file and
+/// undercount (#3307 review).
 fn strip_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -336,12 +341,18 @@ fn strip_comments(text: &str) -> String {
                         i += 1;
                     }
                 }
+                assert!(
+                    depth == 0,
+                    "strip_comments: the file ends inside a block comment (a lexer bug: \
+                     compiling code cannot)"
+                );
                 out.push(' ');
             }
             '"' => {
                 // An ordinary (or byte) string: up to the unescaped `"`.
                 out.push(c);
                 i += 1;
+                let mut closed = false;
                 while i < chars.len() {
                     out.push(chars[i]);
                     if chars[i] == '\\' {
@@ -353,9 +364,15 @@ fn strip_comments(text: &str) -> String {
                     }
                     i += 1;
                     if chars[i - 1] == '"' {
+                        closed = true;
                         break;
                     }
                 }
+                assert!(
+                    closed,
+                    "strip_comments: the file ends inside a string literal (a lexer bug: \
+                     compiling code cannot)"
+                );
             }
             'r' if raw_string_hashes(&chars, i).is_some() => {
                 // `r"…"`, `r#"…"#` (and `br…`): no escapes, ends at `"` and
@@ -364,6 +381,7 @@ fn strip_comments(text: &str) -> String {
                 let open = 1 + hashes + 1;
                 out.extend(&chars[i..i + open]);
                 i += open;
+                let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == '"'
                         && chars[i + 1..]
@@ -375,19 +393,33 @@ fn strip_comments(text: &str) -> String {
                     {
                         out.extend(&chars[i..i + 1 + hashes]);
                         i += 1 + hashes;
+                        closed = true;
                         break;
                     }
                     out.push(chars[i]);
                     i += 1;
                 }
+                assert!(
+                    closed,
+                    "strip_comments: the file ends inside a raw string literal (a lexer bug: \
+                     compiling code cannot)"
+                );
             }
             '\'' => {
                 // A char literal (`'"'`, `'\''`), or a lifetime, left as is.
                 let len = if next == Some('\\') {
-                    chars[i + 2..]
-                        .iter()
-                        .position(|&ch| ch == '\'')
-                        .map(|p| p + 3)
+                    // An escape: skip the escaped character, which may itself
+                    // be `'`, then find the closing quote (`'\''`, `'\\'`,
+                    // `'\u{…}'`). Only a char literal has a backslash here.
+                    let close = chars
+                        .get(i + 3..)
+                        .and_then(|rest| rest.iter().position(|&ch| ch == '\''));
+                    assert!(
+                        close.is_some(),
+                        "strip_comments: the file ends inside a char literal (a lexer bug: \
+                         compiling code cannot)"
+                    );
+                    close.map(|p| p + 4)
                 } else if chars.get(i + 2) == Some(&'\'') {
                     Some(3)
                 } else {
@@ -461,6 +493,66 @@ fn the_census_reads_strings_and_block_comments() {
     assert_eq!(count_calls(nested, ".secrets_resolver().insert"), 0);
     let after = "/* gone */ tdk.secrets_resolver().insert(s);\n";
     assert_eq!(count_calls(after, ".secrets_resolver().insert"), 1);
+}
+
+/// An escaped quote in a char literal (`'\''`, `b'\''`) ends where the
+/// literal does, so what follows lexes as code: a comment after it still
+/// hides a call, and a `"` after it opens no string (#3307 review). Before
+/// the fix the escaped quote closed the literal and a later `'"'` opened a
+/// string that swallowed the comment.
+#[test]
+fn the_census_reads_an_escaped_quote_char() {
+    let quote = "let q = ['\\'','\"']; // \" tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(quote, ".secrets_resolver().insert"), 0);
+    assert_eq!(strip_comments("let q = '\\'';"), "let q = '\\'';");
+
+    let byte = "let q = [b'\\'',b'\"']; // \" tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(byte, ".secrets_resolver().insert"), 0);
+    assert_eq!(strip_comments("let q = b'\\'';"), "let q = b'\\'';");
+
+    let backslash = "let q = '\\\\'; tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(backslash, ".secrets_resolver().insert"), 1);
+    let replace = "s.replace('\\'', \"&#39;\"); tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(replace, ".secrets_resolver().insert"), 1);
+}
+
+/// A `/*` inside a string literal opens no comment, so a call after the
+/// string is counted (#3307 review).
+#[test]
+fn the_census_reads_a_block_opener_inside_a_string() {
+    let s = "let p = \"x/*y\"; tdk.secrets_resolver().insert(s);\n";
+    assert_eq!(count_calls(s, ".secrets_resolver().insert"), 1);
+}
+
+/// A file ending inside a block comment cannot compile, so reaching it is a
+/// lexer bug and fails loud rather than hide the rest of the file (#3307
+/// review).
+#[test]
+#[should_panic(expected = "ends inside a block comment")]
+fn the_census_refuses_an_unterminated_block_comment() {
+    strip_comments("fn f() {} /* tdk.secrets_resolver().insert(s);\n");
+}
+
+/// Likewise a string, a raw string or a char literal left open at the end.
+#[test]
+fn the_census_refuses_an_unterminated_literal() {
+    for (text, what) in [
+        ("let s = \"open;\n", "a string literal"),
+        ("let s = r#\"open\";\n", "a raw string literal"),
+        ("let c = '\\'", "a char literal"),
+    ] {
+        let caught = std::panic::catch_unwind(|| strip_comments(text));
+        let payload = caught.expect_err(what);
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|m| m.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            message.contains(&format!("ends inside {what}")),
+            "{message}"
+        );
+    }
 }
 
 fn rust_files(dir: &Path) -> Vec<PathBuf> {

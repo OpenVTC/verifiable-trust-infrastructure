@@ -2,7 +2,7 @@
 
 Status: **Draft — for review**; implementation in progress (the order of work in §10 records what has landed)
 Owner: Glenn Gore
-Last updated: 2026-12-08
+Last updated: 2026-12-14
 Prompted by: NSA *Immediate Actions to Push Toward Post-Quantum* (PP-26-4956,
 1–2 December 2026). The PDF refuses automated fetches, so the advisory's
 content here comes from secondary write-ups (sources at the end); check any
@@ -771,7 +771,9 @@ the follow-on once the operational ML-DSA-65 key exists.
   document. How TSP Rev 3 expects a DID to publish ML-DSA-65 and
   MLKEM768-X25519 keys (multicodec, relationship) has to be settled in the TSP
   specification and the TDK first.
-- DIDComm stays X25519. Because TSP is preferred, two parties that both publish
+- DIDComm stays X25519 by default. The VTA's own DID may opt in to the
+  hybrid ML-KEM-1024 envelope (`[crypto] pq_hybrid_didcomm`, §9.1.1).
+  Because TSP is preferred, two parties that both publish
   hybrid keys get post-quantum confidentiality; whether a VTA should *refuse*
   classical messaging is decided (D2): it does not. Secret payloads are sealed
   transfer v2 inside the message, so they stay post-quantum on a classical
@@ -913,6 +915,65 @@ Every format introduced here is versioned so a CNSA 2.0 move is additive:
   rotate 1.3 refuses `autoRetire: false` on a rotation that mints or replaces
   an ML-KEM-1024 key (`vta/dids:notApplicableToRole`): the predecessor would
   wait for a retire request that cannot be sent.
+
+#### 9.1.1 Advertising the hybrid DIDComm profile (`didcomm/v2;env=pq-hybrid`)
+
+An ML-KEM key in `keyAgreement` is not enough for a sender to use it: the
+messaging SDK (`affinidi-messaging-sdk` 0.55.2) packs the hybrid envelope
+(`ECDH-ES+MLKEM1024+A256KW`, or `ECDH-1PU+MLKEM1024+A256KW` when the sender's
+own DID opts in too) only when the recipient's `DIDCommMessaging` service also
+accepts `didcomm/v2;env=pq-hybrid`, and prefers an ML-KEM-1024 key to a 768
+one. Advertising the profile promises that whoever receives the DID's DIDComm
+can open that envelope, so the VTA makes the promise only where it is true
+(`vta-service` `operations::did_webvh::pq_accept`):
+
+- **Only the VTA's own DID.** Every other DID the VTA publishes is received by
+  someone else — an app, an agent, a community, a client collecting for a
+  persona — and a role key is VTA-custodied and normally never released, so
+  the receiver may not hold the ML-KEM private key. The VTA never adds the
+  profile to such a DID; a holder that does have the key asks for it itself
+  (`didcomm_service_post_quantum` as the template's `SERVICE_DIDCOMM`, or its
+  own `vta/dids/update`), and what a caller supplies is published as given.
+- **Managed on the own DID.** On every `vta/dids/keys/add` and
+  `vta/dids/update` entry of the VTA's own key-role identity, the profile is
+  present exactly when `[crypto] pq_hybrid_didcomm` is on, the document lists
+  an ML-KEM-1024 key in `keyAgreement`, and the VTA holds every such key's
+  secret; otherwise it is taken away. Plain `didcomm/v2` always stays, so a
+  classical sender still can. A DID without an ML-KEM key is untouched.
+- **The VTA holds the key.** Boot loads each ML-KEM-1024 key-agreement key its
+  own document lists (`server::load_own_ml_kem_secrets`, through key custody's
+  record door) into the shared resolver under the ids its other own secrets
+  take, and the messaging session copies it (`own_identity::held_session_secrets`
+  — optional, unlike the signing and X25519 keys). A `keys/add` of an ML-KEM
+  key to the own identity installs it into every holder when it applies
+  (`pq_accept::install_added`), so the entry that publishes the profile is
+  answered at once. A key that fails to load is left out and the profile is
+  not advertised for it.
+- **No automatic republication.** Turning the setting on publishes nothing.
+  The own identity gains the profile in an entry the operator asked for: the
+  `keys/add` that adds the key, or — for an identity that already carries one
+  (added before this change, or while the setting was off) — the next
+  `vta/dids/update`; sending the current document back is enough, since the
+  profile moving makes it a change.
+- **Why the setting, off by default.** The VTA's mediator relays the inner
+  envelope, but before storing a forward for a *local* recipient a 0.63
+  mediator reads its header (`MetaEnvelope::new`, for the anonymous-receive
+  check). Its `affinidi-messaging-didcomm` 0.17.2 knows the 768 authcrypt
+  `alg` only, so `ECDH-1PU+MLKEM1024+A256KW` reads as an unsupported authcrypt
+  and the forward is refused (`message.envelope.read`); an anoncrypt 1024
+  envelope passes. Authcrypt is the VTA's traffic, so turn
+  `pq_hybrid_didcomm` on only once the VTA's mediator is 0.64 or later (0.17.3,
+  which knows the 1024 `alg`s). A remote next hop is relayed without being read.
+
+**Compatibility.** A sender without the `post-quantum` feature, or an older
+SDK, ignores the profile and packs classical DIDComm to the X25519 key, which
+the VTA still opens. A peer resolving the document sees one more `accept` entry
+and, where the endpoint was a bare mediator DID, the DIDComm v2.1 object form
+`[{ "uri", "accept" }]`. A VTA rolled back to a build before this change keeps
+the published profile but loads no ML-KEM secret, so hybrid envelopes to it go
+unopened (kept at the mediator, not deleted, since they name a key it has not
+loaded) until it runs this build again or publishes a document without the
+profile; roll the setting off and send an update first.
 
 ## 10. Order of work
 
