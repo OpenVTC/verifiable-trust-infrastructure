@@ -2,6 +2,79 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.50.0...vtc-service-v0.51.0) — 2026-12-15
+
+
+### Fixed
+
+- **vta-sdk,vta-signing**: ML-DSA did:keys use the #vm verification method (did-key-spec#78) ([#3315](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3315))
+
+w3c-ccg/did-key-spec#78 gives an ML-DSA (and SLH-DSA) did:key the
+  base64url header and the fixed #vm verification method. The TDK
+  releases that implement it (affinidi-encoding 0.2.4, affinidi-did-common
+  0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs 0.10.2) refuse a
+  base58btc ML-DSA did:key, so:
+
+  - vta-signing PublicKey::to_did_key writes ML-DSA in base64url; new
+    to_did_key_vm and did_key_vm name the method (#vm for u, #<key id>
+    otherwise); did_key_methods uses them.
+  - vta-sdk did_key_to_vm and JwsKey::did_key follow the same rule.
+    JwsKey::from_did_key reads an ML-DSA key in base64url, and still in
+    base58btc, which is how a VTA stores the keys it minted.
+  - check_did_key_method accepts the fragment did:key fixes for the key
+    type (the legacy #<key id> of a PQ key included) and nothing else.
+
+- **vta-sdk**: Own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082) ([#3308](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3308))
+
+* fix(vta-sdk)!: own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082)
+
+  A key-role identity's sealed-transfer producer assertion was signed with
+  its attestation key: NodeKeyIds::from_document mapped `sealed_transfer`
+  to `keyRoles.attestation[0]`. The assertion tells the bundle's one
+  recipient which node sealed it and asserts no decision about anyone's
+  membership, standing, authority or status, so under VTI-KEY-082 it is
+  operational material, and VTI-VTA-009 forbids an attestation key from
+  signing anything but attestation artefacts. This reached running VTAs:
+  a did:webs VTA's own identity is minted with key roles, and its role keys
+  carry no custodian record, so no key-use gate noticed.
+
+  - vta-sdk `node_keys`: a key-role document maps `sealed_transfer` to its
+    `operational` key (the authentication key), lists every
+    `keyRoles.attestation` key in document order in the new
+    `NodeKeyIds::attestation` (the ML-DSA-44 sibling included; VTI-KEY-080,
+    VTI-KEY-103), and refuses, with the new `NodeKeyError::NoOperationalKey`,
+    a key-role document whose only authentication candidate is an
+    attestation key, rather than authenticating and sealing with it
+    (VTI-KEY-081). Both types are `#[non_exhaustive]`.
+  - vta-key-roles: `KeyUse::OperationalMaterial { did }`, served only by
+    `did`'s own `operational` key; attestation, update and messaging keys
+    are refused it.
+  - vta-service: `SelfKeys` gains `attestation` (every attestation key) and
+    `is_attestation`; `is_own_record` covers them. The producer-assertion
+    signer goes through the new `key_custody::require_own_operational_key`
+    before its key is loaded: a key the own document binds to
+    `attestation` is refused whether or not a custodian record binds it,
+    and a bound key is held to `KeyUse::OperationalMaterial`. Refusals are
+    audited as `key.role_use_refused` with `security_alert`.
+  - vtc-service: a key-role VTC bundle's ids mirror the document the same
+    way.
+
+- **vtc**: Report a member refresh's expiresAt from the token's own expiry ([#3305](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3305))
+
+`POST /v1/member/auth/refresh` answered `expiresAt` as a fresh
+  `now_epoch()` plus `expires_in`, which the shared refresh handler had
+  computed from its own earlier clock reading. When the two readings
+  straddled a second boundary the response reported one second past the
+  token's real expiry — past the session's `notAfter` when the token was
+  clamped to it — which made
+  `member_portal_oob::a_member_refresh_near_the_end_is_clamped_to_it` flaky.
+
+  The route now takes the handler's `session.expiresAt` (the access token's
+  expiry, from the handler's single clock reading) instead of reading the
+  clock again.
+
+
+
 ## [0.50.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.49.0...vtc-service-v0.50.0) — 2026-12-14
 
 

@@ -2,6 +2,30 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.3.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.3.0...vta-signing-v0.3.1) — 2026-12-15
+
+
+### Fixed
+
+- **vta-sdk,vta-signing**: ML-DSA did:keys use the #vm verification method (did-key-spec#78) ([#3315](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3315))
+
+w3c-ccg/did-key-spec#78 gives an ML-DSA (and SLH-DSA) did:key the
+  base64url header and the fixed #vm verification method. The TDK
+  releases that implement it (affinidi-encoding 0.2.4, affinidi-did-common
+  0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs 0.10.2) refuse a
+  base58btc ML-DSA did:key, so:
+
+  - vta-signing PublicKey::to_did_key writes ML-DSA in base64url; new
+    to_did_key_vm and did_key_vm name the method (#vm for u, #<key id>
+    otherwise); did_key_methods uses them.
+  - vta-sdk did_key_to_vm and JwsKey::did_key follow the same rule.
+    JwsKey::from_did_key reads an ML-DSA key in base64url, and still in
+    base58btc, which is how a VTA stores the keys it minted.
+  - check_did_key_method accepts the fragment did:key fixes for the key
+    type (the legacy #<key id> of a PQ key included) and nothing else.
+
+
+
 ## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.2.0...vta-signing-v0.3.0) — 2026-12-13
 
 

@@ -2,6 +2,43 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.60.0...vta-keyspaces-v0.61.0) — 2026-12-15
+
+
+### Added
+
+- **key-roles**: A durable record per planned rotation, so keys/list states an ended rotation as one change ([#3323](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3323))
+
+* feat(key-roles): a durable record per planned rotation, so keys/list states an ended rotation as one change
+
+  Key-roles plan step 10f, the open item of #3290's review. Once a planned
+  rotation had ended its schedule rows were mostly gone and its plan deleted,
+  so keys/list showed the retired key and its successor as two records (the
+  phase-1 addition and the retirement), and with the start missing from the
+  log endedAt was only an upper bound (L5).
+
+  The VTA now keeps a KeyRotationRecord per rotation in the backed-up keys
+  keyspace (rotation_record:<did>|<rotationId>, declared in KEYS_LAYOUT),
+  written in the activation batch of its phase-1 entry and closed in the
+  activation batch of the entry that ends it, compare-and-set, after the
+  entry is durable (R2.1): retirement by request, auto-retire, abort and
+  compromise revocation (VTI-KEY-182) all pass through that batch. The cause
+  follows KeyChangeState's definitions, including #3290's S1.
+
+  keys/list (custody) reads a rotation from its record where there is one:
+  startedAt, endedAt and endedInVersionId exact, and the retirement it names
+  as its end not listed beside it. A compromise stays its own record
+  (VTI-KEY-120). A rotation with no record (a VTA from before this) is read
+  as before. The pinned vta/dids/keys/list KeyChangeRecord has no member for
+  why a rotation ended beyond completed/aborted, so the end cause stays
+  internal until the specification adds one.
+
+  Additive in vta-key-roles: rotation_record (non_exhaustive types),
+  listing::planned_rotations_recorded, PlannedRotation::absorbs and its
+  started_at.
+
+
+
 ## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.59.0...vta-keyspaces-v0.60.0) — 2026-12-14
 
 

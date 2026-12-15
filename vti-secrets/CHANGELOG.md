@@ -2,6 +2,20 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.60.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.59.0...vti-secrets-v0.60.0) — 2026-12-15
+
+
+### Added
+
+- **vta-sdk**: Make the vti-specs spec families optional features ([#3296](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3296))
+
+A consumer of any part of vta-sdk compiled all six generated vti-specs
+  crates. Those are the largest units in the graph (rustc peaks at about
+  8.5 GB on vti-specs-vtc, 6.5 GB on vti-specs-core, 6 GB on vti-specs-vta),
+  and trust-registry's CI ran out of memory on 16 GB runners because of it.
+
+
+
 ## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-secrets-v0.58.0...vti-secrets-v0.59.0) — 2026-12-14
 
 

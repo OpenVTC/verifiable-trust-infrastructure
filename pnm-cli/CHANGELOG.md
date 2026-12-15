@@ -2,6 +2,52 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.82.0...pnm-cli-v0.83.0) — 2026-12-15
+
+
+### Added
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+
+
+### Fixed
+
+- **vta**: Contexts/update sets only a DID the context holds ([#3293](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3293))
+
+* fix(vta)!: contexts/update sets only a DID the context holds
+
+  `vta/contexts/update-did/1.2` refuses an administrator's DID that the VTA
+  does not hold in that context, or whose class may not be the context's
+  identity (VTI-KEY-193). `vta/contexts/update/1.0` still stored any `did`
+  it was sent, so `pnm contexts update <id> --did` bypassed that rule.
+
+  A `did` sent through `contexts/update` now passes the same check
+  (`require_held_identity`, shared with update-did). A refused request
+  changes nothing, its other fields included. 1.0 declares only `notFound`,
+  so the refusals are sent as the standard `malformedRequest` and
+  `taskFailed` codes, with update-did's wording.
+
+
+
 ## [0.82.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.81.0...pnm-cli-v0.82.0) — 2026-12-14
 
 
