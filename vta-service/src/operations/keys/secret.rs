@@ -612,6 +612,17 @@ pub async fn get_key_secret_internal(
         channel,
     )
     .await?;
+    // Nor an `update` key: it signs only entries in its identity's history,
+    // through the history signer, and a process that loaded it here could
+    // write that history (VTI-KEY-113).
+    crate::operations::key_custody::require_not_update_key(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
 
     let (public_key_multibase, private_key_multibase) = match record.origin {
         // Unreachable: the early return above refuses internal keys. Kept as a
@@ -803,6 +814,16 @@ pub async fn get_key_signer_internal<'a>(
     // As for `get_key_secret_internal`: a key out of force signs nothing,
     // the VTA's own identity included (VTI-KEY-122, VTI-KEY-125).
     crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
+    // Nor an `update` key, which signs only its identity's history, through
+    // the history signer (VTI-KEY-113).
+    crate::operations::key_custody::require_not_update_key(
         keys_ks,
         audit,
         &authority.audit_actor(),
