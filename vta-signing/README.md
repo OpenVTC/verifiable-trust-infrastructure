@@ -24,7 +24,12 @@ It holds everything that is the same wherever a key signs:
   `0.5`, which admits a signer DID of up to 4,096 characters so an ML-DSA-65
   or -87 `did:key` may sign), the suite chosen by the key and its
   `proofValue` base by the suite (base58btc `z`, or base64url `u` for the two
-  W3C suites), a proof in another base refused.
+  W3C suites), a proof in another base refused. **Proof sets**
+  (VTI-KEY-103): `prepare_proof_set` / `finish_proof_set` / `sign_proof_set`
+  make one independent `assertionMethod` proof per key over the unsigned
+  document, all with one `created`, written as a `proof` array — how a node
+  signs an attestation artefact with every `attestation` key. A document that
+  already carries a proof is refused, as for a single proof.
 - **SSHSIG** (`keys/sign-sshsig/0.1`) — the statement an SSH signature covers.
 - **Signer rules** — which key may sign as which DID, read from a DID document.
 
