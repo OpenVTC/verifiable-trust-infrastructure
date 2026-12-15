@@ -207,6 +207,18 @@ pub struct DidTemplateRef {
 }
 
 impl BootstrapRequest {
+    /// The suite this request asks the VTA to seal under: v2 (X-Wing) when it
+    /// carries `kemKey`, v1 (X25519) otherwise. The holder opens the answering
+    /// bundle with it
+    /// ([`open_requested_bundle`](crate::sealed_transfer::open_requested_bundle)).
+    pub fn requested_suite(&self) -> crate::sealed_transfer::RequestedSuite {
+        if self.kem_key.is_some() {
+            crate::sealed_transfer::RequestedSuite::V2
+        } else {
+            crate::sealed_transfer::RequestedSuite::V1
+        }
+    }
+
     /// Build + sign a bootstrap request with the holder's Ed25519 seed.
     ///
     /// `ed25519_seed` must be the private seed whose public derivation
@@ -833,10 +845,15 @@ impl ProvisionRequestBuilder {
     /// (addressed by `bundle_id`) somewhere retrievable at bundle-open
     /// time.
     ///
-    /// The HPKE recipient secret used by
+    /// Open the answering bundle with
+    /// [`SignedEphemeralRequest::open_bundle`] — or, once only the seed is
+    /// persisted, with
+    /// [`sealed_transfer::open_requested_bundle`](crate::sealed_transfer::open_requested_bundle)
+    /// and the persisted [`SignedEphemeralRequest::requested_suite`]. Either
+    /// derives the secret for the suite the request asked for (v2 by default,
+    /// see [`sealed_transfer_v1`](Self::sealed_transfer_v1)); calling
     /// [`sealed_transfer::open_bundle`](crate::sealed_transfer::open_bundle)
-    /// derives from this seed via
-    /// [`sealed_transfer::ed25519_seed_to_x25519_secret`][crate::sealed_transfer::ed25519_seed_to_x25519_secret].
+    /// directly opens only v1.
     pub async fn sign_ephemeral(self) -> Result<SignedEphemeralRequest, ProvisionIntegrationError> {
         let (seed, pub_bytes) = crate::sealed_transfer::generate_ed25519_keypair();
         let client_did = did_key_helpers::ed25519_pub_to_did_key(&pub_bytes);
@@ -896,6 +913,48 @@ pub struct SignedEphemeralRequest {
     /// 16-byte nonce used both as the VP's `nonce` field and as the
     /// sealed-bundle id. Lookup key for the persisted seed.
     pub bundle_id: [u8; 16],
+}
+
+impl SignedEphemeralRequest {
+    /// The suite this request asked for: v2 when it carries `kemKey`.
+    /// Persist it beside [`seed`](Self::seed) (it serialises as `"v1"` /
+    /// `"v2"`) when the bundle is opened in a later phase.
+    ///
+    /// If a later phase finds no persisted suite, it must not default to v1.
+    /// Recover it from the signed request only after the request's proof
+    /// verifies, its holder is the seed's `did:key`, and any `kemKey` equals
+    /// the seed's X-Wing key; otherwise refuse the open
+    /// ([`RequestedSuite`](crate::sealed_transfer::RequestedSuite)).
+    pub fn requested_suite(&self) -> crate::sealed_transfer::RequestedSuite {
+        self.request.requested_suite()
+    }
+
+    /// Open the bundle that answers this request with the suite it asked for
+    /// ([`open_requested_bundle`](crate::sealed_transfer::open_requested_bundle)),
+    /// after checking the bundle is sealed to this request (`bundle_id`).
+    ///
+    /// A v2 request refuses a v1 bundle
+    /// ([`SealedTransferError::Downgrade`]), so a relay that stripped
+    /// `kemKey` cannot downgrade the transfer.
+    pub fn open_bundle(
+        &self,
+        bundle: &crate::sealed_transfer::SealedBundle,
+        expect_digest: Option<&str>,
+        pinned_policy: crate::sealed_transfer::PinnedOnlyPolicy,
+    ) -> Result<crate::sealed_transfer::OpenedBundle, SealedTransferError> {
+        if bundle.bundle_id != self.bundle_id {
+            return Err(SealedTransferError::Wire(
+                "the bundle was sealed to a different request (bundle id does not match)".into(),
+            ));
+        }
+        crate::sealed_transfer::open_requested_bundle(
+            &self.seed,
+            self.requested_suite(),
+            bundle,
+            expect_digest,
+            pinned_policy,
+        )
+    }
 }
 
 /// Written by hand so the seed never reaches a log: a derived `Debug` would print it.
@@ -1389,6 +1448,121 @@ mod tests {
         let x_secret = ed25519_seed_to_x25519_secret(&seed);
         let opened = open(&x_secret, &sealed, b"aad").unwrap();
         assert_eq!(opened, b"hello");
+    }
+
+    // ── SignedEphemeralRequest::open_bundle ─────────────────────────
+
+    /// Seal an empty key set to what `signed` asks for, as the VTA does:
+    /// to the verified request's recipient, under its nonce.
+    async fn seal_answer(signed: &SignedEphemeralRequest) -> crate::sealed_transfer::SealedBundle {
+        use crate::sealed_transfer::{
+            AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1, seal_payload_to,
+        };
+        let verified = signed.request.clone().verify().expect("verify VP");
+        seal_payload_to(
+            &verified.recipient().expect("recipient"),
+            verified.decode_nonce().unwrap(),
+            ProducerAssertion {
+                producer_did: "did:key:zP".into(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::AdminKeySet(vec![]),
+            &InMemoryNonceStore::new(),
+        )
+        .await
+        .expect("seal")
+    }
+
+    /// The default request asks for v2 and opens its v2 bundle from its own
+    /// seed, without the caller choosing an opener.
+    #[tokio::test]
+    async fn signed_ephemeral_opens_its_v2_bundle() {
+        use crate::sealed_transfer::{PinnedOnlyPolicy, RequestedSuite, bundle_digest};
+        let signed = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sign_ephemeral()
+            .await
+            .expect("sign_ephemeral");
+        assert_eq!(signed.requested_suite(), RequestedSuite::V2);
+        let bundle = seal_answer(&signed).await;
+        let digest = bundle_digest(&bundle);
+        let opened = signed
+            .open_bundle(&bundle, Some(&digest), PinnedOnlyPolicy::RequireOobDigest)
+            .expect("open v2");
+        assert_eq!(opened.version, crate::sealed_transfer::VERSION_V2);
+        assert_eq!(opened.bundle_id, signed.bundle_id);
+    }
+
+    /// A `sealed_transfer_v1` request opens its v1 bundle the same way.
+    #[tokio::test]
+    async fn signed_ephemeral_opens_its_v1_bundle() {
+        use crate::sealed_transfer::{PinnedOnlyPolicy, RequestedSuite, bundle_digest};
+        let signed = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sealed_transfer_v1()
+            .sign_ephemeral()
+            .await
+            .expect("sign_ephemeral");
+        assert_eq!(signed.requested_suite(), RequestedSuite::V1);
+        let bundle = seal_answer(&signed).await;
+        let digest = bundle_digest(&bundle);
+        let opened = signed
+            .open_bundle(&bundle, Some(&digest), PinnedOnlyPolicy::RequireOobDigest)
+            .expect("open v1");
+        assert_eq!(opened.version, crate::sealed_transfer::VERSION);
+    }
+
+    /// A v2 request refuses a v1 bundle sealed to its own seed's X25519 key —
+    /// what a relay that stripped `kemKey` would get the VTA to produce.
+    #[tokio::test]
+    async fn signed_ephemeral_v2_refuses_a_v1_bundle() {
+        use crate::sealed_transfer::{PinnedOnlyPolicy, SealedTransferError, bundle_digest};
+        let mut signed = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sign_ephemeral()
+            .await
+            .expect("sign_ephemeral");
+        let v1 = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sealed_transfer_v1()
+            .sign_with(&signed.seed, &signed.client_did)
+            .await
+            .expect("sign v1");
+        let bundle_id = {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&v1.nonce)
+                .unwrap()
+        };
+        let stripped = SignedEphemeralRequest {
+            request: v1,
+            client_did: signed.client_did.clone(),
+            seed: signed.seed.clone(),
+            bundle_id: bundle_id.try_into().unwrap(),
+        };
+        let bundle = seal_answer(&stripped).await;
+        signed.bundle_id = stripped.bundle_id;
+        let digest = bundle_digest(&bundle);
+        assert!(matches!(
+            signed.open_bundle(&bundle, Some(&digest), PinnedOnlyPolicy::RequireOobDigest),
+            Err(SealedTransferError::Downgrade { asked: 2, got: 1 })
+        ));
+    }
+
+    /// A bundle sealed to another request is refused before any open.
+    #[tokio::test]
+    async fn signed_ephemeral_refuses_another_requests_bundle() {
+        use crate::sealed_transfer::{PinnedOnlyPolicy, SealedTransferError};
+        let signed = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sign_ephemeral()
+            .await
+            .expect("sign_ephemeral");
+        let mut bundle = seal_answer(&signed).await;
+        bundle.bundle_id[0] ^= 1;
+        assert!(matches!(
+            signed.open_bundle(
+                &bundle,
+                None,
+                PinnedOnlyPolicy::CallerHasIndependentTrustAnchor
+            ),
+            Err(SealedTransferError::Wire(_))
+        ));
     }
 
     // ── ProvisionRequestBuilder ─────────────────────────────────────

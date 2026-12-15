@@ -1320,7 +1320,9 @@ jobs:
     needs: [clippy, affects]
     if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_sdk_tee != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 31-37 min when it passes; cancelled at 45 in 3 of 5 main runs on
+    # 2026-12-14/15 (and #3312), always in the last step.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

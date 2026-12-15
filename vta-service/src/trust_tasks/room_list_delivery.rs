@@ -83,6 +83,9 @@ pub(crate) struct Schedule {
     /// The deliveries parked at the cap ([`Attempt::Unsignable`]), so a park is audited
     /// once, when it begins, rather than at every hourly attempt.
     parked: HashSet<(String, String)>,
+    /// The delivery rows of this sweeper's store that do not read and have been reported,
+    /// so each is reported once while it stays unreadable — per store, not per process.
+    unreadable: room_revocation::UnreadableDeliveries,
 }
 
 impl Schedule {
@@ -178,7 +181,12 @@ pub(crate) async fn redeliver_due(
     now: Instant,
 ) -> Result<Vec<(OutstandingDelivery, Attempt)>, vti_common::error::AppError> {
     let mut out = Vec::new();
-    let outstanding = room_revocation::outstanding_deliveries(&state.room_groups_ks).await?;
+    let outstanding = room_revocation::outstanding_deliveries(
+        &state.room_groups_ks,
+        &state.audit_sink,
+        &mut schedule.unreadable,
+    )
+    .await?;
     schedule.retain(&outstanding);
     for d in outstanding {
         if !schedule.is_due(&d, now) {

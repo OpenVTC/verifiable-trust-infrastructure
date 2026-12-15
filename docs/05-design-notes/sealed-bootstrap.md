@@ -89,6 +89,24 @@ sealed_transfer/
   which refuses a v1 bundle (`SealedTransferError::Downgrade`) — otherwise
   whoever relays the request could strip `kem_key` and have it sealed under
   X25519 alone.
+- **The request names the opener**: a consumer opens its own request's bundle
+  with `open_requested_bundle(seed, suite, ..)`, where `suite` is the
+  `RequestedSuite` the request asked for (`requested_suite()` on either
+  request type, or on `SignedEphemeralRequest`, whose `open_bundle` does the
+  same), persisted beside the seed as `"v1"` / `"v2"`. It derives the X25519
+  or X-Wing secret from the seed, so the consumer cannot pick the wrong suite.
+  The v1-only `open_bundle`, and `open_bundle_by_version` given no X-Wing
+  secret, refuse a v2 bundle with `SealedTransferError::PostQuantumBundle`,
+  which says the bundle is sealed with the post-quantum suite and names the
+  way to open it.
+- **A missing persisted suite is never v1**: a later phase that finds no
+  suite beside the seed (a seed stored before the suite was) must not default
+  to `RequestedSuite::V1` — that reopens the downgrade. It may recover the
+  suite only from the signed request, after the request's proof verifies, its
+  holder is the seed's own `did:key`, and any `kemKey` it carries equals the
+  seed's X-Wing key (`derive_xwing_keypair`); otherwise the open is refused.
+  `RequestedSuite` deserialises only `"v1"` / `"v2"`, so a later suite name
+  fails closed; it has no fallback variant.
 - A v2 `DidSigned` assertion signs
   `vta-sealed-transfer/v2\0 || client X25519 key || SHA-256(kem_key) || bundle_id`
   (`verify::did_signed_message_v2`); the ML-DSA-65 member of its proof set

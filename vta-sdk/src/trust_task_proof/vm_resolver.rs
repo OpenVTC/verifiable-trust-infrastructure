@@ -932,7 +932,10 @@ mod tests {
             .resolve_vm_for_purpose(&format!("{did}#key-0"), ProofPurpose::Authentication)
             .await
             .expect_err("a did:key has no #key-0");
-        assert!(err.to_string().contains("fragment must repeat"), "{err}");
+        assert!(
+            err.to_string().contains("not the did:key's own key"),
+            "{err}"
+        );
     }
 
     /// VTI-KEY-022, did:peer: a V key is listed under authentication and

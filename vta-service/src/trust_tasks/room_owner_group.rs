@@ -4930,9 +4930,13 @@ mod tests {
     async fn outstanding(
         o: &Owner,
     ) -> Vec<crate::operations::room_revocation::OutstandingDelivery> {
-        crate::operations::room_revocation::outstanding_deliveries(&o.state.room_groups_ks)
-            .await
-            .unwrap()
+        crate::operations::room_revocation::outstanding_deliveries(
+            &o.state.room_groups_ks,
+            &o.state.audit_sink,
+            &mut Default::default(),
+        )
+        .await
+        .unwrap()
     }
 
     fn puts(o: &Owner) -> usize {

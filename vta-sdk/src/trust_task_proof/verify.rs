@@ -815,9 +815,11 @@ mod tests {
                 "mldsa65-jcs-2024",
             ),
         ] {
-            let mb = secret.get_public_keymultibase().expect("multibase");
+            // did:key:u…#vm, the did:key form for ML-DSA
+            // (w3c-ccg/did-key-spec#78).
+            let mb = secret.get_public_multikey().expect("multikey");
             let did = format!("did:key:{mb}");
-            secret.id = format!("{did}#{mb}");
+            secret.id = format!("{did}#vm");
             let mut doc = serde_json::json!({
                 "id": "urn:uuid:55555555-5555-4555-8555-555555555555",
                 "type": "https://trusttasks.org/spec/vta/contexts/create/1.0",

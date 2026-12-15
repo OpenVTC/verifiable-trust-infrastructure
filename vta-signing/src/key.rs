@@ -166,12 +166,39 @@ impl PublicKey {
         multibase::encode(multibase::Base::Base58Btc, prefixed)
     }
 
-    /// The `did:key` of this key (`z6Mk…` for Ed25519, `zDn…` for P-256). An
-    /// ML-DSA `did:key` is kilobytes long, over the length many resolvers
-    /// accept; publish such a key as a `Multikey` method of a DID document
-    /// ([`Self::to_multibase`]) rather than as a `did:key`.
+    /// The `did:key` of this key (`z6Mk…` for Ed25519, `zDn…` for P-256,
+    /// `u…` for ML-DSA). did:key fixes the multibase header per key type
+    /// (w3c-ccg/did-key-spec#78): base58btc for Ed25519 and P-256, base64url
+    /// for ML-DSA, whose verification method is then `#vm`
+    /// ([`Self::to_did_key_vm`]). An ML-DSA `did:key` is kilobytes long, over
+    /// the length many resolvers accept; publish such a key as a `Multikey`
+    /// method of a DID document ([`Self::to_multibase`]) rather than as a
+    /// `did:key` where it can.
     pub fn to_did_key(&self) -> String {
-        format!("did:key:{}", self.to_multibase())
+        match self {
+            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => {
+                format!("did:key:{}", self.to_base64url_multikey())
+            }
+            _ => format!("did:key:{}", self.to_multibase()),
+        }
+    }
+
+    /// The verification method of [`Self::to_did_key`]:
+    /// `did:key:z…#z…`, or `did:key:u…#vm` for ML-DSA.
+    pub fn to_did_key_vm(&self) -> String {
+        did_key_vm(&self.to_did_key()).expect("a did:key")
+    }
+
+    fn to_base64url_multikey(&self) -> String {
+        let mut prefixed = match self {
+            Self::Ed25519(_) => ED25519_PUB_CODEC.to_vec(),
+            Self::P256(_) => P256_PUB_CODEC.to_vec(),
+            Self::MlDsa44(_) => ParameterSet::MlDsa44.public_codec().to_vec(),
+            Self::MlDsa65(_) => ParameterSet::MlDsa65.public_codec().to_vec(),
+            Self::MlDsa87(_) => ParameterSet::MlDsa87.public_codec().to_vec(),
+        };
+        prefixed.extend_from_slice(self.as_bytes());
+        multibase::encode(multibase::Base::Base64Url, prefixed)
     }
 
     /// A public key from a `did:key` or from the multibase string alone: an
@@ -392,6 +419,22 @@ impl fmt::Debug for SigningSecret {
     }
 }
 
+/// The verification method a `did:key` names its key by: `#vm` for a
+/// base64url (`u`) did:key — the ML-DSA and SLH-DSA form of
+/// w3c-ccg/did-key-spec#78 — and the key id itself otherwise. `None` when
+/// `did` is not a `did:key`.
+pub fn did_key_vm(did: &str) -> Option<String> {
+    let id = did.strip_prefix("did:key:")?;
+    if id.is_empty() || id.contains('#') {
+        return None;
+    }
+    Some(if id.starts_with('u') {
+        format!("{did}#vm")
+    } else {
+        format!("{did}#{id}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,6 +570,8 @@ mod tests {
 
         assert!(ed.to_did_key().starts_with("did:key:z6Mk"));
         assert!(p256.to_did_key().starts_with("did:key:zDn"));
+        let id = &ed.to_did_key()["did:key:".len()..];
+        assert_eq!(ed.to_did_key_vm(), format!("did:key:{id}#{id}"));
         for key in [ed, p256] {
             assert_eq!(PublicKey::from_did_key(&key.to_did_key()), Ok(key.clone()));
             assert_eq!(PublicKey::from_did_key(&key.to_multibase()), Ok(key));
@@ -643,6 +688,11 @@ mod tests {
             assert_eq!(
                 PublicKey::from_did_key(&public.to_did_key()),
                 Ok(public.clone())
+            );
+            assert!(public.to_did_key().starts_with("did:key:u"));
+            assert_eq!(
+                public.to_did_key_vm(),
+                format!("{}#vm", public.to_did_key())
             );
             assert_eq!(
                 PublicKey::ml_dsa(algorithm, public.as_bytes()),
