@@ -4156,6 +4156,52 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
+    /// advertise or withdraw the hybrid post-quantum DIDComm profile
+    /// (`vta/webvh/dids/update/1.3`).
+    ///
+    /// The VTA mints the key from its seed under the DID's context and keeps
+    /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
+    /// listed under `keyAgreement` after the X25519 key, and exported to
+    /// whoever operates the DID (`vta/contexts/secrets`): a mediator whose DID
+    /// the VTA manages loads it at its next refresh (at most an hour) or
+    /// restart. `--pq-hybrid` adds `didcomm/v2;env=pq-hybrid` to the DIDComm
+    /// services' `accept` lists — on the VTA's own DID only while `[crypto]
+    /// pq_hybrid_didcomm` is on; on any other DID you vouch that its receivers
+    /// hold the key (audited). Like any document change this publishes an
+    /// entry and ROTATES the DID's update key.
+    #[command(group(
+        clap::ArgGroup::new("ml_kem")
+            .required(true)
+            .multiple(true)
+            .args(["list", "remove", "pq_hybrid", "no_pq_hybrid"])
+    ))]
+    MlKemKeyDid {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List an ML-KEM-1024 key under `keyAgreement` (minted unless one the
+        /// VTA holds is already listed).
+        #[arg(long, visible_alias = "on", conflicts_with = "remove")]
+        list: bool,
+        /// Remove every ML-KEM-1024 key-agreement method — and, with the last,
+        /// the hybrid profile.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Advertise the hybrid post-quantum DIDComm profile.
+        #[arg(long, conflicts_with = "no_pq_hybrid")]
+        pq_hybrid: bool,
+        /// Withdraw the hybrid post-quantum DIDComm profile.
+        #[arg(long)]
+        no_pq_hybrid: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// Register an existing serverless WebVH DID with a webvh hosting server.
     ///
     /// Pushes the local `did.jsonl` to the host atomically (single
@@ -4610,6 +4656,52 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
+    /// advertise or withdraw the hybrid post-quantum DIDComm profile
+    /// (`vta/webvh/dids/update/1.3`).
+    ///
+    /// The VTA mints the key from its seed under the DID's context and keeps
+    /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
+    /// listed under `keyAgreement` after the X25519 key, and exported to
+    /// whoever operates the DID (`vta/contexts/secrets`): a mediator whose DID
+    /// the VTA manages loads it at its next refresh (at most an hour) or
+    /// restart. `--pq-hybrid` adds `didcomm/v2;env=pq-hybrid` to the DIDComm
+    /// services' `accept` lists — on the VTA's own DID only while `[crypto]
+    /// pq_hybrid_didcomm` is on; on any other DID you vouch that its receivers
+    /// hold the key (audited). Like any document change this publishes an
+    /// entry and ROTATES the DID's update key.
+    #[command(group(
+        clap::ArgGroup::new("ml_kem")
+            .required(true)
+            .multiple(true)
+            .args(["list", "remove", "pq_hybrid", "no_pq_hybrid"])
+    ))]
+    MlKemKey {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List an ML-KEM-1024 key under `keyAgreement` (minted unless one the
+        /// VTA holds is already listed).
+        #[arg(long, visible_alias = "on", conflicts_with = "remove")]
+        list: bool,
+        /// Remove every ML-KEM-1024 key-agreement method — and, with the last,
+        /// the hybrid profile.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Advertise the hybrid post-quantum DIDComm profile.
+        #[arg(long, conflicts_with = "no_pq_hybrid")]
+        pq_hybrid: bool,
+        /// Withdraw the hybrid post-quantum DIDComm profile.
+        #[arg(long)]
+        no_pq_hybrid: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// Register an existing serverless DID with a registered
     /// DID-hosting server.
     ///
@@ -4835,6 +4927,23 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     did,
                     list,
                     remove,
+                    label,
+                    no_confirm,
+                },
+                DidMgmtDidCommands::MlKemKey {
+                    did,
+                    list,
+                    remove,
+                    pq_hybrid,
+                    no_pq_hybrid,
+                    label,
+                    no_confirm,
+                } => WebvhCommands::MlKemKeyDid {
+                    did,
+                    list,
+                    remove,
+                    pq_hybrid,
+                    no_pq_hybrid,
                     label,
                     no_confirm,
                 },

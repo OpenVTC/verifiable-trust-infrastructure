@@ -30,7 +30,7 @@ use crate::keys::store_key;
 use crate::store::KeyspaceHandle;
 
 /// `id` as an absolute method id of `did`.
-fn absolute(did: &str, id: &str) -> String {
+pub(super) fn absolute(did: &str, id: &str) -> String {
     if id.starts_with('#') {
         format!("{did}{id}")
     } else {
@@ -40,7 +40,7 @@ fn absolute(did: &str, id: &str) -> String {
 
 /// Every method object `doc` defines: in `verificationMethod`, or embedded in
 /// a relationship.
-fn methods(doc: &Value) -> Vec<&Value> {
+pub(super) fn methods(doc: &Value) -> Vec<&Value> {
     let Some(obj) = doc.as_object() else {
         return Vec::new();
     };
@@ -59,7 +59,7 @@ fn methods(doc: &Value) -> Vec<&Value> {
 }
 
 /// The ids of `doc`'s `keyAgreement` entries, by reference or embedded.
-fn key_agreement_ids(doc: &Value, did: &str) -> Vec<String> {
+pub(super) fn key_agreement_ids(doc: &Value, did: &str) -> Vec<String> {
     doc.get("keyAgreement")
         .and_then(Value::as_array)
         .map(|entries| {
@@ -78,7 +78,7 @@ fn key_agreement_ids(doc: &Value, did: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn is_xwing(vm: &Value) -> bool {
+pub(super) fn is_xwing(vm: &Value) -> bool {
     vm.get("type").and_then(Value::as_str) == Some(XWING_KEY_AGREEMENT_TYPE)
 }
 
@@ -256,7 +256,7 @@ fn xwing_listed_last(doc: &Value, did: &str) -> bool {
 }
 
 /// The absolute ids of every X-Wing method `doc` defines.
-fn xwing_ids(doc: &Value, did: &str) -> Vec<String> {
+pub(super) fn xwing_ids(doc: &Value, did: &str) -> Vec<String> {
     methods(doc)
         .into_iter()
         .filter(|vm| is_xwing(vm))
@@ -369,7 +369,7 @@ pub(super) async fn apply(
 }
 
 /// The entry's absolute id, whether a reference or an embedded method.
-fn entry_id(entry: &Value, did: &str) -> Option<String> {
+pub(super) fn entry_id(entry: &Value, did: &str) -> Option<String> {
     match entry {
         Value::String(id) => Some(absolute(did, id)),
         Value::Object(o) => o
@@ -382,7 +382,7 @@ fn entry_id(entry: &Value, did: &str) -> Option<String> {
 
 /// Remove the methods `ids` from `verificationMethod` and every relationship,
 /// by reference or embedded.
-fn remove_methods(doc: &mut Value, did: &str, ids: &[String]) {
+pub(super) fn remove_methods(doc: &mut Value, did: &str, ids: &[String]) {
     if ids.is_empty() {
         return;
     }

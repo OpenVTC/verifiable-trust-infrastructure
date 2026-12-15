@@ -90,6 +90,45 @@ pub struct UpdateDidWebvhOptions {
     /// change nothing into `NoChange`. See `xwing::apply`.
     #[serde(default)]
     pub xwing_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.3`: list (`Some(true)`) an ML-KEM-1024
+    /// key-agreement key this VTA mints and holds, or remove (`Some(false)`)
+    /// every one — with, in the same entry, the `didcomm/v2;env=pq-hybrid`
+    /// profile once none is left. Applied after the X-Wing step, to
+    /// [`Self::document`] or, absent one, to the current document. See
+    /// `ml_kem::apply`.
+    #[serde(default)]
+    pub ml_kem_1024_key_agreement: Option<bool>,
+    /// `vta/webvh/dids/update/1.3`: add (`Some(true)`) or remove
+    /// (`Some(false)`) `didcomm/v2;env=pq-hybrid` on every `DIDCommMessaging`
+    /// service, after [`Self::ml_kem_1024_key_agreement`]. On this VTA's own
+    /// DID `pq_accept` stays authoritative (see [`Self::own_pq_hybrid`]);
+    /// on any other DID the profile is only ever added when asked for, the
+    /// caller vouching for whoever receives the DID's DIDComm (audited).
+    #[serde(default)]
+    pub pq_hybrid_didcomm: Option<bool>,
+    /// This VTA's own DID and its `[crypto] pq_hybrid_didcomm` setting, set
+    /// by the server — never read from a request. `Some` lets an update of
+    /// the VTA's own DID manage the hybrid profile as `did_webvh::pq_accept`
+    /// does (present exactly when the setting is on, an ML-KEM-1024 key is
+    /// listed and the VTA holds every such key). `None` — a path that does not
+    /// know the setting, such as a rotation or a passkey enrolment — leaves the
+    /// profile as the document has it on every DID, and refuses
+    /// `pq_hybrid_didcomm: Some(true)`, which only a path that can tell the
+    /// VTA's own DID from another may grant.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub own_pq_hybrid: Option<OwnPqHybrid>,
+}
+
+/// What an update needs to manage the hybrid post-quantum DIDComm profile of
+/// this VTA's own DID (`did_webvh::pq_accept`): the DID, as configured, and
+/// whether `[crypto] pq_hybrid_didcomm` is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnPqHybrid {
+    /// `vta_did`, as configured (a did:scid VTA's did:scid).
+    pub vta_did: String,
+    /// `[crypto] pq_hybrid_didcomm`.
+    pub enabled: bool,
 }
 
 // `UpdateDidWebvhResult` is now an alias for

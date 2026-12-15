@@ -86,10 +86,11 @@ async fn run(state: &AppState, auth: &AuthClaims, uri: &str, did: &str) -> Strin
         .to_string()
 }
 
-const LEVEL_ONE_TASKS: [&str; 4] = [
+const LEVEL_ONE_TASKS: [&str; 5] = [
     uris::TASK_WEBVH_DIDS_UPDATE_1_0,
     uris::TASK_WEBVH_DIDS_UPDATE_1_1,
     uris::TASK_WEBVH_DIDS_UPDATE_1_2,
+    uris::TASK_WEBVH_DIDS_UPDATE_1_3,
     uris::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
 ];
 
