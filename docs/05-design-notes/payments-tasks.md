@@ -134,8 +134,16 @@ growing an allowlist.
 
 ## P1c: MPP and Stripe
 
-- [ ] **M1 — The MPP adapter.** Parses the challenge, checks expiry and body
-  digest, builds the credential, reads the receipt; Stripe charge only.
+- [x] **M1a — MPP on the wire.** `vta_payments::mpp`: reads a `Payment`
+  challenge and a Stripe charge request, builds the credential (the
+  challenge echoed exactly, the token and the payment reference as
+  `externalId`), reads the receipt and the problem types. No HTTP, no key.
+  Written against draft-httpauth-payment-01 and draft-stripe-charge-00.
+  - Verify: `cargo test -p vta-payments mpp`.
+- [ ] **M1b — The MPP adapter over HTTP.** A `CheckoutProtocol` that fetches
+  the seller's 402, checks the body digest, sends the credential over HTTPS
+  only, and maps the answers. Needs the workspace HTTP client, so it lives
+  above the core.
 - [ ] **M2 — The Stripe client.** Our own, over the workspace HTTP client;
   restricted keys; the guard on every response.
 - [ ] **M3 — The Stripe account rail.**

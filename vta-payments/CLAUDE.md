@@ -42,5 +42,10 @@ Rules to keep:
 - **The rail and the credential's expiry are fixed before minting**
   (`choose_rail`), so every repeat is the same mint request. Never choose
   another rail for a payment that may already have a credential.
+- **`mpp` echoes a challenge exactly as it arrived.** The seller checks its
+  binding over the wire strings, so never re-encode `request` or `opaque`,
+  and never build a credential from anything but a `spt_` token.
+- **A plain MPP seller is unverified.** Do not mark a quote verified from
+  anything the challenge itself says.
 - **A new rail passes `conformance::run`** before it is offered to the router.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.

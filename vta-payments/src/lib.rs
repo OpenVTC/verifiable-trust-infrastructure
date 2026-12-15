@@ -26,6 +26,8 @@
 //!   step, and never pays twice.
 //! - [`simulated_seller`] and [`checkout_conformance`]: the reference seller
 //!   and the checks every checkout protocol passes.
+//! - [`mpp`]: the Machine Payments Protocol on the wire for card charges:
+//!   the challenge, the credential and the receipt. No HTTP and no key.
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -58,6 +60,7 @@ pub mod limits;
 pub mod mandate;
 pub mod model;
 pub mod money;
+pub mod mpp;
 pub mod rail;
 pub mod router;
 pub mod simulated;

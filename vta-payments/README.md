@@ -24,6 +24,8 @@ What is here so far is the part that needs no provider, no key and no storage:
 - `simulated`, `simulated_seller`: a rail and a seller with nothing behind
   them, for tests and local runs.
 - `checkout_conformance`: the checks every checkout protocol passes.
+- `mpp`: the Machine Payments Protocol on the wire for card charges
+  (challenge, credential, receipt). No HTTP and no key.
 - `conformance`: the checks every rail passes.
 
 Storage, the Trust Task handlers and the real provider rails follow
