@@ -441,6 +441,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/device.rs",
             "vta-service/src/trust_tasks/hcp.rs",
             "vta-service/src/trust_tasks/hcp_fetch.rs",
+            // The owner's approval of a waiting payment: a bound consent
+            // request raised, and its grant spent (payments.md §8).
+            "vta-service/src/trust_tasks/payments/approval.rs",
             "vta-service/src/trust_tasks/policy_gate.rs",
             "vta-service/src/trust_tasks/task_consent.rs",
             "vta-service/src/trust_tasks/vault.rs",

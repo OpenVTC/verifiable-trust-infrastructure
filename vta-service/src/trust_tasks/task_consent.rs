@@ -390,6 +390,9 @@ pub(super) async fn handle_decision(
         // A held `hcp/grants/request` ends at a decline (hcp.md §5.2).
         #[cfg(feature = "hcp")]
         super::hcp::consent_decided(state, &pending, &approver, false).await;
+        // A waiting payment is denied by its owner's decline.
+        #[cfg(feature = "payments")]
+        super::payments::approval::consent_decided(state, &pending, &approver, false).await;
         return success_response(
             &doc,
             json!({ "status": "denied", "payloadDigest": payload.payload_digest }),
@@ -511,6 +514,10 @@ pub(super) async fn handle_decision(
         // (hcp.md §5.2, decision 10).
         #[cfg(feature = "hcp")]
         super::hcp::consent_decided(state, &updated, &approver, true).await;
+        // A waiting payment: the owner's approval becomes a mandate for
+        // exactly that payment (payments.md §8).
+        #[cfg(feature = "payments")]
+        super::payments::approval::consent_decided(state, &updated, &approver, true).await;
         // Nudge the requester that a grant is ready, so it re-submits at once
         // instead of polling. Best-effort — the grant is already durable; a lost
         // notice only costs the requester a poll cycle.

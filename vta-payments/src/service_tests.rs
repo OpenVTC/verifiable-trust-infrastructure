@@ -456,8 +456,27 @@ async fn with_no_mandate_the_owner_approves_exactly_what_the_seller_asked_for() 
         "awaitingApproval"
     );
 
+    // What the host shows the owner is what the seller asked for.
+    let reference = crate::model::PaymentReference::new("order-1").unwrap();
+    let shown = world
+        .payments
+        .waiting(&id, &reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((shown.owner.as_str(), shown.agent.as_str()), (OWNER, AGENT));
+    assert_eq!(
+        shown.amount,
+        Money::new(1_250, Currency::new("USD").unwrap())
+    );
+    assert_eq!(json!(shown.seller_id), seller);
+    assert_eq!(world.payments.waiting_of(OWNER).await.unwrap(), vec![shown]);
+    assert!(world.payments.waiting_of(AGENT).await.unwrap().is_empty());
+
     approve(1_250, "order-1", AGENT).await.unwrap();
     let paid = world.pay(&agent(AGENT), &id, "order-1").await;
+    // Paid, so no longer waiting.
+    assert_eq!(world.payments.waiting(&id, &reference).await.unwrap(), None);
     assert_eq!(paid["next"], "paid");
     assert_eq!(paid["payment"]["unattended"], false);
 }

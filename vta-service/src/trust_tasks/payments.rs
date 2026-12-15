@@ -142,7 +142,41 @@ handler!(
 );
 handler!(handle_mandates_list, mandates::list, list_mandates);
 handler!(handle_mandates_revoke, mandates::revoke, revoke_mandate);
-handler!(handle_pay, pay, pay, chrono::Utc::now());
+
+/// `payments/pay/0.1`. A payment left waiting for its owner is put to them
+/// (payments.md §8): a consent request to the owner's device, raised once.
+pub(super) async fn handle_pay(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: vti_specs::affinidi::payments::pay::v0_1::Payload = match parse_payload(&doc) {
+        Ok(payload) => payload,
+        Err(refusal) => return refusal,
+    };
+    let acts_in = |context: &str| auth.has_context_access(context);
+    let caller = Caller {
+        did: &auth.did,
+        capabilities: capabilities(state, auth).await,
+        acts_in: &acts_in,
+        channel: TRANSPORT_TRUST_TASK,
+    };
+    let now = chrono::Utc::now();
+    match state.payments.service.pay(&caller, &payload, now).await {
+        Ok(response) => {
+            let answer = serde_json::to_value(&response).unwrap_or(Value::Null);
+            if answer["payment"]["state"] == "awaitingApproval" {
+                approval::ask_owner(state, &answer["payment"], doc.thread_id.as_deref()).await;
+            }
+            success_response(&doc, response)
+        }
+        Err(error) => refuse(&doc, error),
+    }
+}
+
+/// The owner's approval of a waiting payment, through task consent.
+pub(crate) mod approval;
+
 handler!(handle_status, status, status);
 handler!(handle_cancel, cancel, cancel, chrono::Utc::now());
 handler!(

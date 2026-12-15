@@ -1901,6 +1901,14 @@ When adding a flow, add it here and a line to the root index.
   `operations::payments::StripeAccountRail` — never put the key in config,
   never cache it past a change of the account's secret, and answer
   "unavailable" (never a refusal) while the account cannot supply one.
+  A payment left waiting is put to the instrument's owner alone
+  (`trust_tasks/payments/approval.rs`): one bound `task-consent/request`
+  with the `payment.authorize` effect, built from what the VTA fetched from
+  the seller. The owner's decision is applied only as the owner's own
+  `mandates/create` (closed) or `cancel`, so never add a path that approves
+  a payment without going through `vta_payments::service` as the owner, never
+  let an approver set or a role stand in for the owner, and spend the
+  consent grant before acting on it.
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

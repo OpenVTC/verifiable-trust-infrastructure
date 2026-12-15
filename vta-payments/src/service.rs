@@ -85,6 +85,34 @@ pub struct Caller<'a> {
     pub channel: &'a str,
 }
 
+/// A payment waiting for its owner, as the host shows it to them: what the
+/// VTA fetched from the seller and checked, never an agent's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// The instrument it would be paid with.
+    pub instrument_id: String,
+    /// The instrument's label, as its owner named it.
+    pub label: String,
+    /// The card's last four digits, when the provider gave them.
+    pub last_four: Option<String>,
+    /// The instrument's owner: the only party whose decision counts.
+    pub owner: String,
+    /// The agent that asked.
+    pub agent: String,
+    /// The payment.
+    pub reference: PaymentReference,
+    /// The seller's stable identifier.
+    pub seller_id: String,
+    /// The seller's name. The seller's own text: untrusted.
+    pub seller_name: String,
+    /// Whether the seller's identity was verified.
+    pub seller_verified: bool,
+    /// What the seller asks for.
+    pub amount: crate::money::Money,
+    /// When the seller's request lapses.
+    pub expires_at: DateTime<Utc>,
+}
+
 /// What the host knows about the contexts and parties instruments name.
 ///
 /// An instrument is checked against it each time it is about to pay, so a
@@ -520,6 +548,59 @@ impl Payments {
             mode,
             config,
         }
+    }
+
+    fn waiting_from(instrument: &Instrument, payment: &PaymentRecord) -> Option<Waiting> {
+        if payment.state != PaymentState::AwaitingApproval {
+            return None;
+        }
+        let quote = payment.quote.as_ref()?;
+        Some(Waiting {
+            instrument_id: instrument.id.clone(),
+            label: instrument.label.clone(),
+            last_four: instrument
+                .last_four
+                .as_ref()
+                .map(|four| four.as_str().to_owned()),
+            owner: instrument.owner.clone(),
+            agent: payment.agent.clone(),
+            reference: payment.reference.clone(),
+            seller_id: quote.seller.id.clone(),
+            seller_name: quote.seller.display_name.clone(),
+            seller_verified: matches!(quote.seller.identity, SellerIdentity::Verified { .. }),
+            amount: quote.amount.clone(),
+            expires_at: quote.expires_at,
+        })
+    }
+
+    /// The payment `reference` on `instrument`, if it is waiting for its
+    /// owner. For the host, which asks the owner; it answers no caller.
+    pub async fn waiting(
+        &self,
+        instrument: &str,
+        reference: &PaymentReference,
+    ) -> Result<Option<Waiting>, ServiceError> {
+        let (Some(record), Some(payment)) = (
+            self.stores.instrument(instrument).await?,
+            self.stores.payment(instrument, reference).await?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Self::waiting_from(&record.instrument, &payment))
+    }
+
+    /// Every payment waiting for `owner`, on the instruments they own.
+    pub async fn waiting_of(&self, owner: &str) -> Result<Vec<Waiting>, ServiceError> {
+        let mut waiting = Vec::new();
+        for record in self.stores.instruments().await? {
+            if record.instrument.owner != owner {
+                continue;
+            }
+            for payment in self.stores.payments(&record.instrument.id).await? {
+                waiting.extend(Self::waiting_from(&record.instrument, &payment));
+            }
+        }
+        Ok(waiting)
     }
 
     /// Whether an instrument's owner and scope still stand: its owner still

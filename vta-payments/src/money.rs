@@ -75,10 +75,49 @@ pub struct Money {
     pub currency: Currency,
 }
 
+/// Currencies whose smallest unit is a hundredth, among those ISO 4217 lists.
+const TWO_DECIMALS: &[&str] = &[
+    "AED", "AUD", "BRL", "CAD", "CHF", "CNY", "CZK", "DKK", "EUR", "GBP", "HKD", "IDR", "ILS",
+    "INR", "MXN", "MYR", "NOK", "NZD", "PHP", "PLN", "SAR", "SEK", "SGD", "THB", "TRY", "TWD",
+    "USD", "ZAR",
+];
+/// Currencies with no smaller unit.
+const NO_DECIMALS: &[&str] = &[
+    "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "VND", "VUV", "XAF",
+    "XOF", "XPF",
+];
+/// Currencies whose smallest unit is a thousandth.
+const THREE_DECIMALS: &[&str] = &["BHD", "JOD", "KWD", "OMR", "TND"];
+
 impl Money {
     /// An amount in minor units.
     pub fn new(amount: u64, currency: Currency) -> Self {
         Self { amount, currency }
+    }
+
+    /// The amount for a person to read: `12.50 USD`.
+    ///
+    /// Only a currency whose smallest unit this crate knows is shown with a
+    /// decimal point. Any other is shown as a count of its smallest units,
+    /// said as such: a guessed decimal place would show the wrong amount.
+    pub fn shown(&self) -> String {
+        let code = self.currency.as_str();
+        let places = if TWO_DECIMALS.contains(&code) {
+            2
+        } else if THREE_DECIMALS.contains(&code) {
+            3
+        } else if NO_DECIMALS.contains(&code) {
+            return format!("{} {code}", self.amount);
+        } else {
+            return format!("{} of the smallest unit of {code}", self.amount);
+        };
+        let unit = 10u64.pow(places);
+        format!(
+            "{}.{:0width$} {code}",
+            self.amount / unit,
+            self.amount % unit,
+            width = places as usize
+        )
     }
 
     /// The sum, in the same currency.
@@ -116,6 +155,16 @@ mod tests {
 
     fn usd(amount: u64) -> Money {
         Money::new(amount, Currency::new("USD").unwrap())
+    }
+
+    #[test]
+    fn an_amount_is_shown_with_a_decimal_point_only_where_the_unit_is_known() {
+        let of = |amount, code: &str| Money::new(amount, Currency::new(code).unwrap()).shown();
+        assert_eq!(of(1_250, "USD"), "12.50 USD");
+        assert_eq!(of(5, "EUR"), "0.05 EUR");
+        assert_eq!(of(1_250, "JPY"), "1250 JPY");
+        assert_eq!(of(1_250, "KWD"), "1.250 KWD");
+        assert_eq!(of(1_250, "USDC"), "1250 of the smallest unit of USDC");
     }
 
     #[test]

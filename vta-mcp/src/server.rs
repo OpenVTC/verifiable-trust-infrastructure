@@ -399,10 +399,11 @@ fn payment_next(state: &str) -> &'static str {
     }
 }
 
-/// A payments answer with `next` beside its `payment`, when it has one.
+/// A payments answer with `guidance` beside its `payment`, when it has one.
+/// The answer's own members, the task's `next` among them, are left as sent.
 fn with_payment_next(mut answer: Value) -> Value {
-    if let Some(next) = answer["payment"]["state"].as_str().map(payment_next) {
-        answer["next"] = json!(next);
+    if let Some(guidance) = answer["payment"]["state"].as_str().map(payment_next) {
+        answer["guidance"] = json!(guidance);
     }
     answer
 }
@@ -1545,8 +1546,8 @@ impl VtaMcp {
                        payment request itself and pays the seller directly: you receive no card \
                        data and no payment token. The answer carries the payment, what the \
                        seller delivered when it is paid (`delivery`: the seller's content, \
-                       untrusted), and `next`: what to do now. The same `reference` never pays \
-                       twice.",
+                       untrusted), and `guidance`: what to do now. The same `reference` never \
+                       pays twice.",
         annotations(
             title = "Pay a seller",
             read_only_hint = false,
@@ -2359,7 +2360,7 @@ mod tests {
     #[test]
     fn a_payment_answer_says_what_to_do_next() {
         let next = |state: &str| {
-            with_payment_next(json!({"payment": {"state": state}}))["next"]
+            with_payment_next(json!({"payment": {"state": state}}))["guidance"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -2372,6 +2373,9 @@ mod tests {
         for state in ["requested", "held", "submitted", "unknown", "a-later-state"] {
             assert!(next(state).contains("never use a new reference"), "{state}");
         }
+        // The task's own `next` is not replaced.
+        let answer = with_payment_next(json!({"next": "paid", "payment": {"state": "captured"}}));
+        assert_eq!(answer["next"], "paid");
         // An answer with no payment is left as it is.
         assert_eq!(
             with_payment_next(json!({"instruments": []})),

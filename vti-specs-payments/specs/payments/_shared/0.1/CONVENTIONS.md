@@ -59,3 +59,42 @@ instrument also requires its issuer to be the instrument's owner.
 
 Amounts are whole numbers of the currency's smallest unit. Windows are calendar
 windows in UTC; a week starts on Monday. Instants are RFC 3339.
+
+## 5. The owner's approval
+
+A payment that no mandate covers waits (`awaitingApproval`) for the
+instrument's owner. A Wallet that can reach the owner asks them through
+`task-consent`:
+
+1. **Who is asked.** The request is put to the instrument's owner and to
+   nobody else. No approver set, role or capability stands in for the owner,
+   and a decision from any other party is not acted on.
+2. **What is shown.** The request carries exactly one effect, of kind
+   `payment.authorize`. Its `summary` states the amount, the seller's name,
+   whether the seller's identity was verified, and the instrument by its
+   label and last four digits. Its `detail` carries `instrumentId`,
+   `reference`, `agent`, `seller`, `sellerName`, `sellerVerified`, `amount`
+   (in the currency's smallest unit), `currency` and `expiresAt`. Every value
+   is what the Wallet fetched from the seller and checked; none is the
+   agent's text. The seller's name is the seller's own words: a consumer
+   shows it as such. No card number, credential or token is carried.
+3. **What a decision binds.** The digest the owner signs covers
+   `instrumentId`, `reference`, `agent`, `seller` and the amount with its
+   currency. A seller that then asks for anything else is asked about again;
+   the earlier decision approves nothing.
+4. **What a decision does.** An approval is exactly a
+   [`payments/mandates/create`](../../mandates/create/0.1/spec.md) with
+   `closed` terms for that payment, given by the owner, lapsing with the
+   seller's request; a decline is exactly the owner's
+   [`payments/cancel`](../../cancel/0.1/spec.md). Each is subject to every
+   rule of that task, `PaymentPay` and ownership included. An approval is
+   used once.
+5. **Asked once.** A Wallet asks once for a payment on given terms. The
+   agent asking again while the payment waits does not ask the owner again.
+6. **Nothing is paid by the decision.** The payment is carried on when the
+   agent next sends [`payments/pay`](../../pay/0.1/spec.md) with the same
+   reference.
+
+The request lapses when the seller's request does. A Wallet that cannot reach
+the owner leaves the payment waiting; the owner can still decide with the two
+tasks above.

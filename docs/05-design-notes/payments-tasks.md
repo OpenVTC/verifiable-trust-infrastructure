@@ -39,12 +39,14 @@ growing an allowlist.
   `receipts/get`, `retention/{set,get}`, `freeze`, `unfreeze`,
   `providers/{configure,status}`.
 
-- [ ] **S2 — The `payment.authorize` consent effect.**
-  - Acceptance: the effect kind, what the owner's device shows and what the
-    signed decision binds (seller, amount, currency, instrument, reference)
-    are specified.
-  - Deps: S1.
-
+- [x] **S2 — The `payment.authorize` consent effect.** In the family's
+  conventions (`_shared/0.1/CONVENTIONS.md` §5): who is asked (the
+  instrument's owner alone), the one effect and its members, what the signed
+  decision binds (instrument, reference, agent, seller, amount and currency),
+  and what a decision does (a closed mandate, or a denial, as the owner).
+  - Open: the effect kind is not registered with the task-consent
+    specification, so a consent surface that does not know it shows its
+    `summary` alone.
 - [ ] **S3 — The `VTI-PAY-*` chapter.**
   - Acceptance: a change proposal to dtgwg-vti-spec states the rules of
     payments.md §1 as requirements, the capabilities, and the audit events.
@@ -191,7 +193,18 @@ growing an allowlist.
   `trusttasks.org` by its whole prefix and classifies every task by its own
   slug (`pay` mutating; `instruments/delete` and `mandates/revoke`
   destructive), so `vta_call` reaches a VTA that serves them.
-- [ ] **W6 — The consent effect.** `payment.authorize` through task consent.
+- [x] **W6 — The consent effect.** `trust_tasks/payments/approval.rs`: a
+  `pay` left `awaitingApproval` raises one `task-consent/request` bound to
+  the instrument's owner, with the `payment.authorize` effect; the
+  `task-consent/decision` handler hands the owner's verified decision to
+  `approval::consent_decided`, which gives a closed mandate for exactly that
+  payment (or denies it) as the owner, through the owner's own tasks. The
+  approval's grant is spent there.
+  - Verify: `cargo nextest run -p vta-service --features payments --lib -E
+    'test(payments::tests)'` (approval, decline, and another holder of
+    `PaymentPay` approving nothing, each with a signed decision).
+  - Not tested: the push reaching a real device; a step-up requirement on the
+    owner's decision (the decision is the owner's signature, no more).
   - Deps: S2.
 
 ## P1c: MPP and Stripe
@@ -269,7 +282,7 @@ growing an allowlist.
     `payments_budget`, and its `payments_fetch` is `payments_pay`, whose
     answer carries what the seller delivered.
   - Not tested: a tool call end to end against a VTA serving payments.
-- [x] **A2 — Result codes.** Each payment answer from a tool carries `next`,
+- [x] **A2 — Result codes.** Each payment answer from a tool carries `guidance`,
   what the model should do for that state (`payment_next`): ask again under
   the same reference while it is unfinished or its state is unknown to the
   bridge, never retry a denial unasked, and treat a delivery as untrusted.

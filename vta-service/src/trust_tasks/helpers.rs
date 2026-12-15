@@ -296,6 +296,24 @@ pub(super) async fn holds_capability(state: &AppState, auth: &AuthClaims, cap: C
     crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await
 }
 
+/// Whether `did` holds a live ACL entry carrying `cap`: for a party that is
+/// not the caller, such as the owner whose signed decision is acted on. No
+/// entry, an expired one or an unreadable store is "no".
+#[cfg_attr(not(feature = "payments"), allow(dead_code))]
+pub(super) async fn did_holds_capability(state: &AppState, did: &str, cap: Capability) -> bool {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    match vti_common::acl::get_acl_entry(&state.acl_ks, did).await {
+        Ok(Some(entry)) => {
+            !entry.is_expired(now) && vti_common::acl::entry_has_capability(&entry, cap)
+        }
+        Ok(None) => false,
+        Err(error) => {
+            tracing::error!(%error, capability = ?cap, "ACL entry not read for a capability check");
+            false
+        }
+    }
+}
+
 /// Reject with a code the task's own specification declares
 /// (`<slug>:<local>`, SPEC §8.5), from its generated `error_codes`.
 #[cfg_attr(not(any(feature = "webvh", feature = "tee")), allow(dead_code))]

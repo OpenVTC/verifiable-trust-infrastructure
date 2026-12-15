@@ -242,3 +242,161 @@ fn each_declared_code_is_sent_only_where_its_task_declares_it() {
     let out = refuse(&request, ServiceError::Declared("payments:notCancellable"));
     assert_eq!(code(&out), "internalError", "{:#}", body(&out));
 }
+
+// ── The owner's approval on their device (payments.md §8) ──────────────────
+
+use crate::test_support::{did_for_seed, sign_as_for};
+
+const OWNER_SEED: u8 = 0xC1;
+const OTHER_OWNER_SEED: u8 = 0xC2;
+const DECISION: &str = vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2;
+
+/// A VTA whose instrument owner holds a key, so its decision can be signed,
+/// with an instrument enrolled and a payment by the agent left waiting.
+/// Returns the state, the instrument and the consent request the owner got.
+async fn waiting_world() -> (AppState, tempfile::TempDir, String, Value) {
+    let (state, dir) = world().await;
+    // A mediator route, so the consent request is pushed to the owner.
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
+    let owner = did_for_seed(OWNER_SEED).0;
+    for seed in [OWNER_SEED, OTHER_OWNER_SEED] {
+        grant(
+            &state,
+            &did_for_seed(seed).0,
+            Role::Admin,
+            &[
+                Capability::PaymentInstrumentRead,
+                Capability::PaymentInstrumentManage,
+                Capability::PaymentPolicyManage,
+                Capability::PaymentPay,
+            ],
+        )
+        .await;
+    }
+    let enrolled = ok(&handle_instruments_enrol(
+        &state,
+        &claims(&owner, Role::Admin),
+        doc(uris::INSTRUMENTS_ENROL, enrol_payload()),
+    )
+    .await);
+    let id = enrolled["instrument"]["instrumentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::messaging::push::take_pushes(&state);
+
+    let waiting = pay(&state, &id).await;
+    assert_eq!(waiting["payment"]["state"], "awaitingApproval");
+    let mut asked = consent_requests(&state);
+    assert_eq!(asked.len(), 1, "the owner is asked once");
+    let (to, request) = asked.remove(0);
+    assert_eq!(to, owner, "and nobody else is");
+    (state, dir, id, request)
+}
+
+async fn pay(state: &AppState, instrument: &str) -> Value {
+    let payload = json!({
+        "reference": "order-1", "instrumentId": instrument, "context": "home", "target": TARGET,
+    });
+    let agent = claims(AGENT, Role::Application);
+    ok(&handle_pay(state, &agent, doc(uris::PAY, payload)).await)
+}
+
+fn consent_requests(state: &AppState) -> Vec<(String, Value)> {
+    crate::messaging::push::take_pushes(state)
+        .into_iter()
+        .filter(|p| {
+            p.body["type"].as_str() == Some("https://trusttasks.org/spec/task-consent/request/0.1")
+        })
+        .map(|p| (p.recipient_did, p.body))
+        .collect()
+}
+
+/// `seed`'s signed decision on `request`, over DIDComm.
+async fn decide(state: &AppState, seed: u8, request: &Value, decision: &str) -> Value {
+    let mut doc = doc(
+        DECISION,
+        json!({
+            "challenge": request["payload"]["challenge"],
+            "payloadDigest": request["payload"]["payloadDigest"],
+            "decision": decision,
+        }),
+    );
+    doc.issuer = Some(did_for_seed(seed).0);
+    doc.recipient = state.config.read().await.vta_did.clone();
+    doc.issued_at = Some(trust_tasks_rs::issued_at_now());
+    sign_as_for(seed, "assertionMethod", &mut doc);
+    let outcome = super::super::transport::with_binding(
+        "didcomm",
+        super::super::accept_from_proven_sender(
+            state,
+            &did_for_seed(seed).0,
+            &serde_json::to_vec(&doc).unwrap(),
+            super::super::transport::TransportConfidentiality::EndToEnd,
+        ),
+    )
+    .await;
+    serde_json::from_slice(&outcome.body).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_waiting_payment_is_put_to_its_owner_and_paid_on_their_approval() {
+    let (state, _dir, id, request) = waiting_world().await;
+
+    // What the owner's device shows is what the seller asked for.
+    let effects = request["payload"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{request:#}");
+    assert_eq!(effects[0]["kind"], approval::EFFECT_KIND);
+    let summary = effects[0]["summary"].as_str().unwrap();
+    assert!(summary.starts_with("Pay 12.50 USD to "), "{summary}");
+    assert!(summary.contains("Everyday card"), "{summary}");
+    assert_eq!(effects[0]["detail"]["amount"], 1_250);
+    assert_eq!(effects[0]["detail"]["reference"], "order-1");
+    assert_eq!(effects[0]["detail"]["agent"], AGENT);
+    // No card number, token or credential is shown or sent.
+    assert!(vta_payments::guard::check_json(&request).is_ok());
+
+    // Asking again while it waits rings nobody again.
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+    assert!(consent_requests(&state).is_empty());
+
+    let decided = decide(&state, OWNER_SEED, &request, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    let paid = pay(&state, &id).await;
+    assert_eq!(paid["payment"]["state"], "captured", "{paid:#}");
+    assert_eq!(paid["payment"]["unattended"], false);
+    // One approval, one payment: the approval is spent.
+    let again = decide(&state, OWNER_SEED, &request, "approve").await;
+    assert_ne!(again["payload"]["status"], "granted", "{again:#}");
+}
+
+#[tokio::test]
+async fn the_owners_decline_denies_the_payment() {
+    let (state, _dir, id, request) = waiting_world().await;
+    let decided = decide(&state, OWNER_SEED, &request, "deny").await;
+    assert_eq!(decided["payload"]["status"], "denied", "{decided:#}");
+    let after = pay(&state, &id).await;
+    assert_eq!(after["payment"]["state"], "denied", "{after:#}");
+    assert_eq!(after["payment"]["reason"], "ownerDenied");
+}
+
+#[tokio::test]
+async fn nobody_but_the_instruments_owner_approves_its_payment() {
+    let (state, _dir, id, request) = waiting_world().await;
+    // Another party holding every owner capability, on a card that is not theirs.
+    let decided = decide(&state, OTHER_OWNER_SEED, &request, "approve").await;
+    assert_ne!(decided["payload"]["status"], "granted", "{decided:#}");
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+}

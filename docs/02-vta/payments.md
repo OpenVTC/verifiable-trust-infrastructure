@@ -96,6 +96,20 @@ everything under it. It pays only while its owner still holds an entry and
 the context it names still exists: a context deleted and created again at the
 same path inherits no instrument.
 
+## When a payment needs its owner
+
+A payment no mandate covers waits. The VTA sends the instrument's owner, and
+nobody else, a consent request showing the amount, the seller (and whether
+its identity was verified) and the card by its label and last four digits:
+what the VTA read from the seller, never the agent's description. The owner's
+signed approval allows exactly that payment once; a decline denies it. A
+seller that then asks for a different amount is asked about again. The agent
+carries the payment on by asking again with the same reference.
+
+The owner can also decide without a device prompt, with
+`payments/mandates/create` (a mandate for that one payment) or
+`payments/cancel`.
+
 ## For an assistant
 
 `vta-mcp` has `payments_instruments`, `payments_budget`, `payments_pay`,
@@ -105,6 +119,5 @@ bridge refuses `payments_pay`.
 
 ## Not built yet
 
-The owner's approval on their device (today the owner approves a waiting
-payment by giving a mandate for exactly that payment, `payments/mandates/create`), Link, card-network and stablecoin rails, a community's shared
+A step-up (a passkey or PIN) on the owner's approval, Link, card-network and stablecoin rails, a community's shared
 instruments in the VTC, receipts and export, and reading a provider's events.
