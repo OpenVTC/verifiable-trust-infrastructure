@@ -2599,6 +2599,81 @@ mod tests {
         );
     }
 
+    /// The did:key path's DID and key are the ones it minted: a request naming
+    /// either as a template variable is refused, and nothing is minted.
+    #[tokio::test]
+    async fn a_did_key_template_refuses_a_caller_key_or_did() {
+        let ts = open_test_store().await;
+        let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+        crate::contexts::create_context(&ts.contexts_ks, "signer-ctx", "Local signers")
+            .await
+            .expect("create context");
+        let tpl = DidTemplate::from_json(serde_json::json!({
+            "schemaVersion": 1,
+            "name": "local-signer",
+            "kind": "signer",
+            "methods": ["key"],
+            "requiredVars": [],
+            "document": {
+                "id": "{DID}",
+                "verificationMethod": [{
+                    "id": "{DID}#{SIGNING_KEY_MB}",
+                    "type": "Multikey",
+                    "controller": "{DID}",
+                    "publicKeyMultibase": "{SIGNING_KEY_MB}"
+                }],
+                "assertionMethod": ["{DID}#{SIGNING_KEY_MB}"]
+            }
+        }))
+        .expect("valid template");
+        crate::did_templates::store_context_template(
+            &ts.did_templates_ks,
+            "signer-ctx",
+            &DidTemplateRecord {
+                template: tpl,
+                scope: Scope::Context {
+                    context_id: "signer-ctx".into(),
+                },
+                created_at: 0,
+                updated_at: 0,
+                created_by: "test".into(),
+            },
+        )
+        .await
+        .expect("store context template");
+
+        for name in ["SIGNING_KEY_MB", "DID"] {
+            let vars = BTreeMap::from([(
+                name.to_string(),
+                serde_json::json!("z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"),
+            )]);
+            let request = signed_request_with_vars("local-signer", "signer-ctx", vars).await;
+            let err = provision_integration(
+                &deps,
+                &super_admin_claims(),
+                ProvisionIntegrationParams {
+                    request,
+                    context: "signer-ctx".into(),
+                    admin_scope: AdminScope::Context,
+                    assertion_mode: AssertionMode::PinnedOnly,
+                    vc_validity: None,
+                },
+            )
+            .await
+            .err()
+            .expect("a reserved variable from the caller is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains(name)),
+                "{name}: {err}"
+            );
+        }
+        let ctx_after = crate::contexts::get_context(&ts.contexts_ks, "signer-ctx")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(ctx_after.did.is_none(), "nothing was minted or bound");
+    }
+
     #[tokio::test]
     async fn provision_integration_mints_did_peer_when_template_methods_is_peer() {
         // The did:peer path: a template declaring `methods: ["peer"]`

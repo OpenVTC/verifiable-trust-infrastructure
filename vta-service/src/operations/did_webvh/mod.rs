@@ -748,7 +748,9 @@ pub struct CreateDidWebvhParams {
     pub template_context: Option<String>,
     /// Caller-supplied template variables. Server injects `DID`,
     /// `SIGNING_KEY_MB`, `KA_KEY_MB`, `VTA_DID`, `VTA_URL`, `CONTEXT_ID`,
-    /// `CONTEXT_DID`, `NOW` automatically.
+    /// `CONTEXT_DID`, `NOW` and every key slot's placeholders itself; a
+    /// request naming any of them is refused
+    /// (`did_templates::refuse_reserved_caller_vars`).
     pub template_vars: std::collections::HashMap<String, serde_json::Value>,
     /// When `true`, this DID *is* the VTA's own identity — mint a third
     /// key (`{did}#sealed-transfer-0`) and add it to the DID document.
@@ -1371,6 +1373,13 @@ pub async fn create_did_webvh(
             channel,
         )
         .await?;
+        // The DID, its keys and the VTA's own values are the VTA's to fill in:
+        // the document must publish the keys minted below, which this VTA
+        // holds. Refused before any key is minted.
+        crate::operations::did_templates::refuse_reserved_caller_vars(
+            &record.template,
+            params.template_vars.keys().map(String::as_str),
+        )?;
     }
 
     // A template that says `defaults.portable: false` is binding, not a hint:
@@ -1682,7 +1691,13 @@ pub async fn create_did_webvh(
     // `{DID}` is passed through as a sentinel — `didwebvh-rs` substitutes
     // it with the computed DID after SCID generation.
     if let (Some(template_name), Some(record)) = (params.template.as_ref(), template_record) {
+        // The caller's variables first, so every value the VTA supplies below
+        // is the one rendered. A caller naming one of them was refused above
+        // (`refuse_reserved_caller_vars`); this order is the second guard.
         let mut vars = vta_sdk::did_templates::TemplateVars::new();
+        for (k, v) in &params.template_vars {
+            vars.insert(k.clone(), v.clone());
+        }
         vars.insert_string("DID", "{DID}");
         vars.insert_string("SIGNING_KEY_MB", derived.signing_pub.clone());
         // A JWK form is offered where the key has one; ML-DSA keys have none,
@@ -1727,21 +1742,14 @@ pub async fn create_did_webvh(
             vars.insert_string("CONTEXT_DID", did.clone());
         }
         vars.insert_string("NOW", Utc::now().to_rfc3339());
-        for (k, v) in &params.template_vars {
-            vars.insert(k.clone(), v.clone());
-        }
-        // The ML-KEM-1024 key-agreement key this VTA minted — after the
-        // caller's variables, so a caller cannot publish a key of its own
-        // choosing under the slot.
+        // The ML-KEM-1024 key-agreement key this VTA minted.
         if let Some(key) = &ml_kem_key {
             vars.insert_string(
                 vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
                 key.public_multibase.clone(),
             );
         }
-        // The X-Wing key-agreement key, derived from the X25519 one — after
-        // the caller's variables, so a caller cannot publish a key of its own
-        // choosing under the slot.
+        // The X-Wing key-agreement key, derived from the X25519 one.
         if let Some(slot) = &slot_plan.xwing_slot {
             if !has_ka {
                 return Err(AppError::Validation(format!(
@@ -3759,6 +3767,300 @@ mod key_slot_plan_tests {
         assert!(
             msg.contains("ed25519") && msg.contains("additional signing slot"),
             "the refusal must say why and what to do instead: {msg}"
+        );
+    }
+}
+
+/// Reserved template variables cannot be supplied by the caller: a DID made
+/// from a template publishes the keys this VTA minted and holds, under the DID
+/// it computed, whatever the request's `template_vars` say.
+#[cfg(test)]
+mod reserved_template_vars_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+    use serde_json::{Value, json};
+    use vta_sdk::did_templates::{DidTemplate, DidTemplateRecord, Scope};
+
+    use super::*;
+    use crate::didcomm_bridge::DIDCommBridge;
+    use crate::keys::seed_store::PlaintextSeedStore;
+    use crate::test_support::{TestStore, open_test_store, test_app_config};
+
+    const CTX: &str = "reserved";
+    const TEMPLATE: &str = "three-slot";
+    /// A key nobody here holds.
+    const FOREIGN_MB: &str = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    struct Fx {
+        ts: TestStore,
+        engine: crate::keys::engine::KeyEngine,
+        resolver: DIDCacheClient,
+        bridge: Arc<DIDCommBridge>,
+    }
+
+    impl Fx {
+        async fn new() -> Self {
+            let ts = open_test_store().await;
+            let seed_store = PlaintextSeedStore::new(&ts.data_dir);
+            crate::keys::seed_store::SeedStore::set(&seed_store, &[0x5Au8; 64])
+                .await
+                .unwrap();
+            crate::keys::seeds::save_seed_record(
+                &ts.keys_ks,
+                &crate::keys::seeds::SeedRecord {
+                    id: 0,
+                    seed_hex: None,
+                    seed_enc: None,
+                    created_at: Utc::now(),
+                    retired_at: None,
+                },
+            )
+            .await
+            .unwrap();
+            crate::keys::seeds::set_active_seed_id(&ts.keys_ks, 0)
+                .await
+                .unwrap();
+            crate::contexts::create_context(&ts.contexts_ks, CTX, "reserved vars")
+                .await
+                .unwrap();
+            // Signing, key agreement and a third (post-quantum) signing slot.
+            let template = DidTemplate::from_json(json!({
+                "schemaVersion": 2,
+                "name": TEMPLATE,
+                "kind": "vtc-host",
+                "requiredVars": [],
+                "optionalVars": { "LABEL": "node" },
+                "keys": {
+                    "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+                    "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+                    "pq-signing": { "purpose": "signing", "algorithms": ["mldsa44"] }
+                },
+                "document": {
+                    "id": "{DID}",
+                    "verificationMethod": [
+                        { "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+                        { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{KA_KEY_MB}" },
+                        { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+                          "publicKeyMultibase": "{PQ_SIGNING_KEY_MB}" }
+                    ],
+                    "authentication": ["{DID}#key-0"],
+                    "assertionMethod": ["{DID}#key-0", "{DID}#key-2"],
+                    "keyAgreement": ["{DID}#key-1"]
+                }
+            }))
+            .expect("template");
+            crate::did_templates::store_global_template(
+                &ts.did_templates_ks,
+                &DidTemplateRecord {
+                    template,
+                    scope: Scope::Global,
+                    created_at: 0,
+                    updated_at: 0,
+                    created_by: "did:key:z6MkTest".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let engine = crate::keys::engine::KeyEngine::new(Arc::new(seed_store));
+            let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+                .await
+                .unwrap();
+            Self {
+                ts,
+                engine,
+                resolver,
+                bridge: Arc::new(DIDCommBridge::placeholder()),
+            }
+        }
+
+        async fn create(
+            &self,
+            template_vars: HashMap<String, Value>,
+        ) -> Result<CreateDidWebvhResultBody, AppError> {
+            let config = test_app_config(self.ts.data_dir.clone());
+            let deps = CreateDidWebvhDeps {
+                keys_ks: &self.ts.keys_ks,
+                imported_ks: &self.ts.imported_ks,
+                contexts_ks: &self.ts.contexts_ks,
+                webvh_ks: &self.ts.webvh_ks,
+                did_templates_ks: &self.ts.did_templates_ks,
+                audit: &self.ts.audit,
+                key_engine: &self.engine,
+                config: &config,
+                did_resolver: &self.resolver,
+                didcomm_bridge: &self.bridge,
+                acl_ks: None,
+                #[cfg(feature = "tsp")]
+                tsp: None,
+            };
+            create_did_webvh(
+                &deps,
+                &crate::test_support::admin_claims_for_context(CTX),
+                CreateDidWebvhParams {
+                    context_id: CTX.into(),
+                    server_id: None,
+                    url: Some("https://node.example.com".into()),
+                    path_mode: Default::default(),
+                    domain: None,
+                    label: Some("node".into()),
+                    portable: true,
+                    add_mediator_service: false,
+                    add_tsp_service: Some(false),
+                    additional_services: None,
+                    pre_rotation_count: 0,
+                    did_document: None,
+                    did_log: None,
+                    set_primary: false,
+                    pre_derived: None,
+                    signing_key_id: None,
+                    ka_key_id: None,
+                    template: Some(TEMPLATE.into()),
+                    template_context: None,
+                    template_vars,
+                    is_vta_identity: false,
+                    did_method: None,
+                    scid_also_known_as: Some(false),
+                },
+                "test",
+            )
+            .await
+        }
+
+        /// Every public key this VTA holds a record for.
+        async fn held_keys(&self) -> Vec<String> {
+            self.ts
+                .keys_ks
+                .prefix_iter_raw("key:")
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|(_, v)| serde_json::from_slice::<KeyRecord>(v).ok())
+                .map(|r| r.public_key)
+                .collect()
+        }
+    }
+
+    fn vars(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect()
+    }
+
+    /// Each VTA-supplied name is refused, by name, before anything is minted
+    /// or recorded.
+    #[tokio::test]
+    async fn a_caller_value_for_a_reserved_variable_is_refused() {
+        let fx = Fx::new().await;
+        for name in [
+            "SIGNING_KEY_MB",
+            "KA_KEY_MB",
+            "PQ_SIGNING_KEY_MB",
+            "SIGNING_KEY_JWK",
+            "PQ_SIGNING_KEY_JWK",
+            "DID",
+            "VTA_DID",
+            "VTA_URL",
+            "CONTEXT_ID",
+            "CONTEXT_DID",
+            "NOW",
+        ] {
+            let err = fx
+                .create(vars(&[(name, json!(FOREIGN_MB)), ("LABEL", json!("x"))]))
+                .await
+                .expect_err("a reserved variable from the caller is refused");
+            assert!(
+                matches!(&err, AppError::Validation(m) if m.contains(name)),
+                "{name}: {err}"
+            );
+        }
+        assert!(
+            webvh_store::list_dids(&fx.ts.webvh_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a refused request records no DID"
+        );
+        assert!(
+            fx.held_keys().await.is_empty(),
+            "a refused request mints no key"
+        );
+    }
+
+    /// The same request without the reserved names succeeds, and every key the
+    /// document publishes is one this VTA holds.
+    #[tokio::test]
+    async fn the_published_document_carries_the_keys_the_vta_minted() {
+        let fx = Fx::new().await;
+        let created = fx
+            .create(vars(&[("LABEL", json!("x"))]))
+            .await
+            .expect("create");
+        let doc = created.did_document.expect("document");
+        let held = fx.held_keys().await;
+        let published: Vec<&str> = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|vm| vm["publicKeyMultibase"].as_str().unwrap())
+            .collect();
+        assert_eq!(published.len(), 3, "{doc}");
+        for key in published {
+            assert_ne!(key, FOREIGN_MB);
+            assert!(
+                held.iter().any(|h| h == key),
+                "{key} is not a key this VTA holds"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reserved_set_is_the_ambient_names_and_the_slot_placeholders() {
+        let tpl = DidTemplate::from_json(json!({
+            "schemaVersion": 2,
+            "name": "t",
+            "kind": "vtc-host",
+            "requiredVars": ["URL"],
+            "keys": {
+                "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+                "pq-signing": { "purpose": "signing", "algorithms": ["mldsa44"] }
+            },
+            "document": {
+                "id": "{DID}",
+                "verificationMethod": [
+                    { "id": "{DID}#a", "publicKeyMultibase": "{SIGNING_KEY_MB}" },
+                    { "id": "{DID}#b", "publicKeyMultibase": "{PQ_SIGNING_KEY_MB}" }
+                ],
+                "service": [{ "id": "#s", "type": "X", "serviceEndpoint": "{URL}" }]
+            }
+        }))
+        .unwrap();
+        let reserved = crate::operations::did_templates::reserved_caller_vars(
+            &tpl,
+            [
+                "URL",
+                "OTHER",
+                "PQ_SIGNING_KEY_MB",
+                "PQ_SIGNING_KEY_JWK",
+                "KA_KEY_JWK",
+                "NOW",
+            ],
+        );
+        assert_eq!(
+            reserved,
+            [
+                "KA_KEY_JWK",
+                "NOW",
+                "PQ_SIGNING_KEY_JWK",
+                "PQ_SIGNING_KEY_MB"
+            ]
+        );
+        assert!(
+            crate::operations::did_templates::refuse_reserved_caller_vars(&tpl, ["URL"]).is_ok()
         );
     }
 }
