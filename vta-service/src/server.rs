@@ -3647,6 +3647,25 @@ async fn init_auth(
             }
             Err(e) => warn!("failed to derive VTA key-agreement key: {e}"),
         }
+
+        // ML-KEM-1024 key-agreement keys, which open the hybrid post-quantum
+        // envelope a sender uses once the document also advertises
+        // `didcomm/v2;env=pq-hybrid` (post-quantum design note §6.4). Optional:
+        // one that fails to load leaves the classical path as it is, and the
+        // profile is only advertised while the key is held
+        // (`did_webvh::pq_accept`).
+        for secret in load_own_ml_kem_secrets(
+            &vta_did,
+            &crate::self_keys::ml_kem_keys(&vta_did, webvh_ks, webs_ks).await,
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+        )
+        .await
+        {
+            secrets_resolver.insert(secret).await;
+        }
     }
 
     // 3. The session-token key (random, not BIP-32 derived), read here from
@@ -4098,6 +4117,82 @@ const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 /// The VTA loads only active records as its own identity: a revoked record
 /// (retired by a rotation, or revoked outright) or a rotation's inert staging
 /// record must never become the key it signs or decrypts with.
+/// The secrets of this VTA's own ML-KEM-1024 key-agreement keys (`keys`, from
+/// `self_keys::ml_kem_keys`), each derived through key custody's record door
+/// under the ids its other own secrets take (`own_identity::self_secret_ids`).
+/// A key that is missing, inactive, of another type or refused is left out
+/// with a warning: the VTA then does not hold it, and does not advertise the
+/// hybrid profile for it.
+pub(crate) async fn load_own_ml_kem_secrets(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
+    let mut out = Vec::new();
+    for key in keys {
+        let record: Option<KeyRecord> = keys_ks
+            .get(crate::keys::store_key(&key.record_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(record) = record else {
+            warn!(key_id = %key.record_id, "VTA ML-KEM-1024 key record not found; not loaded");
+            continue;
+        };
+        if record.key_type != vta_sdk::keys::KeyType::MlKem1024 {
+            warn!(key_id = %key.record_id, "VTA key-agreement record is not ML-KEM-1024; not loaded");
+            continue;
+        }
+        if let Err(e) = require_active(&record) {
+            warn!(key_id = %key.record_id, "{e}");
+            continue;
+        }
+        let secret = match crate::operations::key_custody::derive_record_key(
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            VTA_IDENTITY_ACTOR,
+            &record,
+            "boot",
+        )
+        .await
+        .and_then(|k| k.ml_kem_1024_secret())
+        {
+            Ok(secret) => secret,
+            Err(e) => {
+                error!(
+                    security_alert = matches!(e, AppError::Forbidden(_)),
+                    key_id = %key.record_id,
+                    "VTA ML-KEM-1024 key refused or underivable: {e}; not loaded"
+                );
+                continue;
+            }
+        };
+        match secret.get_public_keymultibase() {
+            Ok(runtime_pub) if runtime_pub == record.public_key => {}
+            _ => {
+                error!(
+                    key_id = %key.vm_id,
+                    "ML-KEM-1024 KEY MISMATCH: the runtime-derived key does not match the one \
+                     published; not loaded"
+                );
+                continue;
+            }
+        }
+        for id in crate::operations::own_identity::self_secret_ids(vta_did, key.fragment()) {
+            let mut s = secret.clone();
+            s.id = id;
+            out.push(s);
+        }
+        info!(key_id = %key.vm_id, "ML-KEM-1024 key-agreement key loaded");
+    }
+    out
+}
+
 fn require_active(record: &KeyRecord) -> Result<(), AppError> {
     if record.status != vta_sdk::keys::KeyStatus::Active {
         return Err(AppError::Forbidden(format!(
@@ -4508,12 +4603,23 @@ impl MessagingConnect {
         // One named but no longer held was retired by a rotation of this
         // VTA's own keys with no successor loaded: no session until the
         // restart loads it (key-roles step 10d).
-        let secrets = crate::operations::own_identity::session_secrets(
+        let mut secrets = crate::operations::own_identity::session_secrets(
             &**sr,
             app_state.signing_vm_id.as_deref(),
             app_state.ka_vm_id.as_deref(),
         )
         .await?;
+        // The ML-KEM-1024 key-agreement keys that open a hybrid post-quantum
+        // envelope, where held: optional, so a VTA without one connects as
+        // before (post-quantum design note §6.4).
+        let ml_kem_ids: Vec<String> = crate::self_keys::ml_kem_keys_from_state(app_state, vta_did)
+            .await
+            .iter()
+            .flat_map(|k| crate::operations::own_identity::self_secret_ids(vta_did, k.fragment()))
+            .collect();
+        secrets.extend(
+            crate::operations::own_identity::held_session_secrets(&**sr, &ml_kem_ids).await?,
+        );
 
         let messaging = Arc::new(
             crate::messaging::service::build_messaging(
@@ -4558,6 +4664,7 @@ impl MessagingConnect {
             ]
             .into_iter()
             .flatten()
+            .chain(ml_kem_ids.iter().map(String::as_str))
             {
                 if sr.get_secret(id).await.is_none() && session.get_secret(id).await.is_some() {
                     session.remove_secret(id).await;

@@ -503,12 +503,27 @@ async fn preview(
         .try_into()
         .map_err(|_| AppError::Internal("the mint returned the wrong number of keys".into()))?;
     added.label = request.label.clone();
-    let document = add_key(
+    let mut document = add_key(
         &head.document,
         request.role,
         request.key_type,
         &added.raw_public_key()?,
     )?;
+    // The VTA's own identity advertises the hybrid post-quantum DIDComm
+    // profile exactly while it holds every ML-KEM key it lists; the one added
+    // here is installed when the entry applies (`pq_accept`).
+    let adding_ml_kem = match request.key_type {
+        KeyType::Mlkem1024 => Some(added.fragment()?),
+        _ => None,
+    };
+    super::pq_accept::manage_own(
+        deps,
+        request.did,
+        did,
+        &mut document,
+        adding_ml_kem.as_deref(),
+    )
+    .await?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
     let now = Utc::now().timestamp();
@@ -670,6 +685,18 @@ async fn apply(
             Err(e) => return Err(apply_error(e, request.did)),
         };
     let did = &appended.entry.did;
+    if request.key_type == KeyType::Mlkem1024
+        && super::key_roles_rotate::is_own_identity(deps, request.did, &head.record.did).await?
+    {
+        for key in plan
+            .pending_keys
+            .iter()
+            .filter(|k| k.slot != KeySlot::Successor && k.key_type == KeyType::Mlkem1024)
+        {
+            super::pq_accept::install_added(deps, &head.record.did, &key.public_key_multibase)
+                .await;
+        }
+    }
     let protection = derived_protection(deps.config);
     let commitment = appended.entry.successor_commitment.clone();
     let keys = plan

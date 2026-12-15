@@ -280,7 +280,13 @@ async fn update(
     if let Some(doc) = &request.change.document {
         check_document(doc, &head)?;
     }
-    if request.change.is_noop(&head) {
+    // The VTA's own identity advertises the hybrid post-quantum DIDComm
+    // profile exactly while it holds every ML-KEM key it lists (`pq_accept`):
+    // an update is how an identity already carrying one gains it, so the
+    // current document sent back is a change when the profile moves.
+    let mut document = request.change.resulting_document(&head);
+    super::pq_accept::manage_own(deps, did, &log_did, &mut document, None).await?;
+    if document == head.document {
         return Err(AppError::Validation(format!(
             "the request changes nothing of {did} but its update key; rotating the update key \
              is vta/dids/keys/rotate"
@@ -293,6 +299,7 @@ async fn update(
         auth,
         &request,
         &head,
+        document,
         &context_id,
         summary.method,
         level,
@@ -391,6 +398,7 @@ async fn preview(
     auth: &AuthClaims,
     request: &Request<'_>,
     head: &IdentityHead,
+    document: Value,
     context_id: &str,
     method: &str,
     level: KeyAssuranceLevel,
@@ -434,7 +442,7 @@ async fn preview(
                 "commitment": commitment,
             },
         ],
-        "document": request.change.resulting_document(head),
+        "document": document,
         // Every did:webvh entry under pre-rotation moves the update key.
         "updateKeyRotates": true,
         "warnings": warnings,
@@ -529,10 +537,18 @@ async fn apply(
         step_up: requires_bound_step_up(KeyChange::Update, level),
         authority: key_role_append::EntryAuthority::RoleKey,
     };
-    // The plan binds this request, whose document is the change.
-    let change = request.change.clone();
-    let outcome =
-        key_role_append::claim_and_append(deps, auth, args, |_| Ok(change), CHANNEL).await;
+    // The entry publishes the plan's own document, the one the approver was
+    // shown (CONVENTIONS §6.1 item 1): the request's, with the VTA's own
+    // identity's post-quantum profile settled at preview (`pq_accept`).
+    let change = |plan: &vta_key_roles::plan::Plan| match plan.preview.get("document") {
+        Some(doc) if doc.is_object() => Ok(EntryChange {
+            document: Some(doc.clone()),
+        }),
+        _ => Err(AppError::Internal(
+            "the plan holds no document to publish".into(),
+        )),
+    };
+    let outcome = key_role_append::claim_and_append(deps, auth, args, change, CHANNEL).await;
     let appended = match outcome {
         Ok(ApplyOutcome::AwaitingStepUp(plan)) => return Ok(KeyRoleUpdate::AwaitingStepUp(plan)),
         Ok(ApplyOutcome::Applied { appended, .. }) => appended,
