@@ -10,8 +10,10 @@
 # authorized by a member of this community?".
 #
 # The handler answers that before the policy runs — the session
-# is authenticated, and for a pairwise VRC the caller has proven
-# control of the issuing DID. What is left for the policy is the
+# is authenticated, for a pairwise VRC the caller has proven
+# control of the issuing DID, and the caller's membership is
+# complete (grant + bound acknowledgement, both in force; DTG
+# Credentials §Edge Verifiability), which no policy can widen. What is left for the policy is the
 # membership check and whatever the community wants to add.
 #
 # ## Identifier form
@@ -46,7 +48,7 @@
 #
 # Input shape (enriched by the handler):
 #   { vrc,
-#     authenticated_member: { did, is_current },
+#     authenticated_member: { did, is_current, membership_complete },
 #     identifier_form: "attributed" | "pairwise",
 #     issuer:  { did, is_current },
 #     subject: { did, is_current },

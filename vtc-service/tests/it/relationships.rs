@@ -142,6 +142,18 @@ async fn build_fixture() -> Fixture {
     }
 }
 
+/// A member record whose membership edge is complete: the community's grant
+/// and the member's acknowledgement, bound to it. Without bodies, both halves
+/// read as inside their windows. Publishing requires this (DTG Credentials
+/// §Edge Verifiability).
+fn completed_member(did: &str) -> Member {
+    let mut m = Member::fresh(did);
+    m.current_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+    m.member_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+    m.member_vmc_bound = true;
+    m
+}
+
 fn fake_vrc(issuer: &str, subject: &str) -> Value {
     json!({
         "@context": [
@@ -861,7 +873,7 @@ mod pairwise {
         )
         .await
         .unwrap();
-        store_member(&vtc.state.members_ks, &Member::fresh(&member))
+        store_member(&vtc.state.members_ks, &completed_member(&member))
             .await
             .unwrap();
 
@@ -1342,6 +1354,42 @@ mod pairwise {
         )
         .await;
         assert_eq!(post_doc(&fix, doc).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A current member whose membership is not complete — the community holds
+    /// no bound acknowledgement of its grant — may not publish, on either
+    /// route. DTG Credentials §Edge Verifiability: an edge counts only when its
+    /// issuer's membership is complete, and everything this community stores is
+    /// counted as one. Nothing is stored.
+    #[tokio::test]
+    async fn rejects_a_member_whose_membership_is_incomplete() {
+        let fix = fixture().await;
+        let members_ks = &fix._vtc.state.members_ks;
+        let mut unbound = completed_member(&did_for(MEMBER));
+        unbound.member_vmc_bound = false;
+        store_member(members_ks, &unbound).await.unwrap();
+
+        let v = vrc(RDID, PEER_RDID).await;
+        let (status, body) = body_value(post(&fix, &v, true).await).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert!(
+            body.to_string().contains("MembershipIncomplete"),
+            "the refusal names the cause and the fix: {body}"
+        );
+        assert!(
+            vtc_service::relationships::list_all(&fix.relationships_ks)
+                .await
+                .unwrap()
+                .is_empty(),
+            "nothing is stored for an incomplete membership"
+        );
+
+        // Completing the membership is the whole fix.
+        store_member(members_ks, &completed_member(&did_for(MEMBER)))
+            .await
+            .unwrap();
+        let (status, body) = body_value(post(&fix, &v, true).await).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
     }
 
     // ─── A relationship DID must be unique per counterparty ───
