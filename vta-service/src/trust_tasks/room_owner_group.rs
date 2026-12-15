@@ -5241,33 +5241,137 @@ mod tests {
         );
     }
 
-    /// Review of #3318, low 2: a delivery whose persona this agent no longer holds at all
-    /// can never be made. The sweeper sends nothing, drops the record and audits the drop,
-    /// rather than parking and warning about it hourly for ever.
-    #[tokio::test]
-    async fn the_sweeper_drops_a_delivery_whose_persona_is_no_longer_held() {
-        use super::super::room_list_delivery::Attempt;
-        let o = owner().await;
-        let gone = Party::new().did;
-        retain_list_for(&o, &gone).await;
+    /// Overwrite the key records named `key_ids` as `how` says: `"revoked"` keeps each
+    /// record but marks it revoked; `"unparseable"` leaves bytes no build reads as one.
+    async fn spoil_key_records(o: &Owner, key_ids: &[String], how: &str) {
+        for key_id in key_ids {
+            let at = crate::keys::store_key(key_id);
+            match how {
+                "revoked" => {
+                    let mut record: vta_sdk::keys::KeyRecord = o
+                        .state
+                        .keys_ks
+                        .get(at.clone())
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("a record for {key_id}"));
+                    record.status = vta_sdk::keys::KeyStatus::Revoked;
+                    o.state.keys_ks.insert(at, &record).await.unwrap();
+                }
+                _ => o
+                    .state
+                    .keys_ks
+                    .insert_raw(at, b"not a key record".to_vec())
+                    .await
+                    .unwrap(),
+            }
+        }
+    }
 
-        let attempts = sweep(&o, &mut Default::default(), tokio::time::Instant::now()).await;
+    /// Review of #3318 (must-fix): no held, active key found for the persona is not proof
+    /// that the persona is gone — a revoked record (a rotation part done), one that does not
+    /// parse (a newer build's, a restore part applied), a DID this build never held all read
+    /// the same. The delivery is parked and audited, never dropped: the host still lacks the
+    /// list, and dropping it would leave a withdrawn credential honoured there for good.
+    #[tokio::test]
+    async fn the_sweeper_parks_never_drops_a_delivery_whose_persona_key_is_not_found() {
+        use super::super::room_list_delivery::Attempt;
+        let mut cases: Vec<(Owner, String, Vec<String>, &str)> = Vec::new();
+        for how in ["revoked", "unparseable"] {
+            let o = owner().await;
+            let member = o.member.clone();
+            let multibase = member.strip_prefix("did:key:").unwrap().to_string();
+            cases.push((
+                o,
+                member.clone(),
+                vec![format!("{member}#{multibase}")],
+                how,
+            ));
+            #[cfg(feature = "webvh")]
+            {
+                let o = owner_as(OwnerPersona::KeyRole).await;
+                let member = o.member.clone();
+                let keys = vec![
+                    "key-role-owner".to_string(),
+                    "key-role-owner-attestation".to_string(),
+                ];
+                cases.push((o, member, keys, how));
+            }
+        }
+        let never_held = owner().await;
+        cases.push((never_held, Party::new().did, Vec::new(), "never held"));
+
+        for (o, persona, keys, how) in cases {
+            retain_list_for(&o, &persona).await;
+            spoil_key_records(&o, &keys, how).await;
+            let attempts = sweep(&o, &mut Default::default(), tokio::time::Instant::now()).await;
+            assert!(
+                matches!(&attempts[..], [Attempt::Unsignable { .. }]),
+                "{how} {persona}: {attempts:?}"
+            );
+            assert_eq!(
+                outstanding(&o).await.len(),
+                1,
+                "{how} {persona}: kept, never dropped"
+            );
+            assert_eq!(puts(&o), 0, "{how} {persona}: nothing was sent");
+            assert_eq!(
+                audited(&o, "rooms.owner.register.redelivery-parked").await,
+                1,
+                "{how} {persona}: the park is audited"
+            );
+        }
+    }
+
+    /// Review of #3318 (low): the schedule keeps only what is still outstanding. A delivery
+    /// settled elsewhere — `rooms/owner/revoke`, the remedy for a parked one — leaves it at
+    /// the next sweep, so it neither grows without end nor keeps a later park of the same
+    /// room and host from being audited.
+    #[tokio::test]
+    async fn the_schedule_forgets_a_delivery_settled_elsewhere() {
+        use super::super::room_list_delivery::Attempt;
+        use crate::operations::room_revocation as revocation;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner().await;
+        let unheld = Party::new().did;
+        retain_list_for(&o, &unheld).await;
+        let mut schedule = super::super::room_list_delivery::Schedule::default();
+        let now = tokio::time::Instant::now();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert!(schedule.tracks(&o.room.did, &o.host.did));
+        assert_eq!(audited(&o, PARKED).await, 1);
+
+        // Settled elsewhere, as `deliver_list` settles it for `rooms/owner/revoke`.
+        revocation::drop_delivery(&o.state.room_groups_ks, &o.room.did, &o.host.did)
+            .await
+            .unwrap();
+        assert!(sweep(&o, &mut schedule, now).await.is_empty());
         assert!(
-            matches!(&attempts[..], [Attempt::Abandoned { why }] if why.contains(&gone)),
-            "{attempts:?}"
+            !schedule.tracks(&o.room.did, &o.host.did),
+            "nothing kept for a delivery that is gone"
         );
-        assert!(outstanding(&o).await.is_empty(), "the record is dropped");
-        assert_eq!(puts(&o), 0, "nothing was sent");
-        assert_eq!(
-            audited(&o, "rooms.owner.register.redelivery-abandoned").await,
-            1,
-            "the drop is audited"
-        );
-        assert!(
-            sweep(&o, &mut Default::default(), tokio::time::Instant::now())
-                .await
-                .is_empty()
-        );
+
+        // Owed again, and parked again: due at once, and the new park is audited.
+        let sequence = held_list(&o).await.unwrap().sequence();
+        revocation::retain_delivery(
+            &o.state.room_groups_ks,
+            &revocation::OutstandingDelivery {
+                room_id: o.room.did.clone(),
+                host: o.host.did.clone(),
+                sequence,
+                persona: unheld,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert_eq!(audited(&o, PARKED).await, 2, "the new park is audited");
     }
 
     /// `rooms/owner/revoke` delivering the room's list to that host settles the outstanding

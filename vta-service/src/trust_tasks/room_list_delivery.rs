@@ -15,16 +15,16 @@
 //!   `warn` with `security_alert`;
 //! - anything else (no answer, another head, no `admin` grant to present yet) keeps it, and
 //!   the next attempt waits a capped exponential backoff with full jitter;
-//! - a persona whose DID document lists no key this agent holds under `authentication` can
-//!   sign no request (VTI-KEY-081), and no number of retries changes that: the delivery is
-//!   kept — the host still lacks the list, and an amended document makes it deliverable —
-//!   but is reported as such at `warn` and parked at the backoff's cap at once
-//!   ([`Attempt::Unsignable`]), not retried on the climb a transient failure gets; the
-//!   first park of a delivery is audited (`rooms.owner.register.redelivery-parked`);
-//! - a persona this agent no longer holds at all (deleted, or a deactivated did:webs) can
-//!   never deliver again: the record is dropped and the drop audited
-//!   (`rooms.owner.register.redelivery-abandoned`, [`Attempt::Abandoned`]). The owner
-//!   delivers the list again with `rooms/owner/revoke` as a persona it does hold.
+//! - a persona this agent cannot sign a request as — its DID document lists no key this
+//!   agent holds under `authentication` (VTI-KEY-081), or no key of it is found held and
+//!   active at all — is not retried on the climb a transient failure gets: the delivery is
+//!   parked at the backoff's cap at once ([`Attempt::Unsignable`]), reported at `warn`, and
+//!   its first park audited (`rooms.owner.register.redelivery-parked`). It is **kept, never
+//!   dropped**: the host still lacks the list, and a "no key found" here cannot be told
+//!   from a record that will read again (one being rotated, migrated or restored, or of a
+//!   method this build does not resolve). Dropping it would leave a withdrawn credential
+//!   honoured at the host for good; keeping it costs an hourly local read. Abandoning a
+//!   delivery only on positive evidence that the persona is gone is left for later.
 //!
 //! Remote first and crash-safe: the record is written before the first delivery and removed
 //! only after the host's answer, so a process that dies mid-delivery leaves it for the next
@@ -68,13 +68,10 @@ pub(crate) enum Attempt {
     Refused { code: String },
     /// No usable answer. The record stays.
     Pending { why: String },
-    /// The persona the record names lists no key this agent holds under `authentication`,
-    /// so nothing can be signed as it. Nothing was sent. The record stays, and the next
-    /// attempt waits [`BACKOFF_CAP`]: only a change to the persona's document ends this.
+    /// This agent cannot sign a request as the persona the record names: its document lists
+    /// no key held under `authentication`, or no key of it is found held and active. Nothing
+    /// was sent. The record stays, and the next attempt waits [`BACKOFF_CAP`].
     Unsignable { why: String },
-    /// This agent no longer holds the persona the record names, so no delivery can ever be
-    /// made as it. Nothing was sent. The record is gone, and the drop audited.
-    Abandoned { why: String },
     /// Nothing left to deliver — the room's list is no longer held here. The record is gone.
     Nothing,
 }
@@ -89,6 +86,25 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    /// Keep only what `outstanding` still holds: a delivery settled elsewhere — by
+    /// `rooms/owner/revoke`, the operator's remedy for a parked one — is gone from the
+    /// store, and a schedule kept for it would grow without end and, should the same room
+    /// and host be parked again, keep that park from being audited.
+    fn retain(&mut self, outstanding: &[OutstandingDelivery]) {
+        let live: HashSet<(String, String)> = outstanding
+            .iter()
+            .map(|d| (d.room_id.clone(), d.host.clone()))
+            .collect();
+        self.due.retain(|k, _| live.contains(k));
+        self.parked.retain(|k| live.contains(k));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, room_id: &str, host: &str) -> bool {
+        let key = (room_id.to_string(), host.to_string());
+        self.due.contains_key(&key) || self.parked.contains(&key)
+    }
+
     fn is_due(&self, d: &OutstandingDelivery, now: Instant) -> bool {
         self.due
             .get(&(d.room_id.clone(), d.host.clone()))
@@ -162,7 +178,9 @@ pub(crate) async fn redeliver_due(
     now: Instant,
 ) -> Result<Vec<(OutstandingDelivery, Attempt)>, vti_common::error::AppError> {
     let mut out = Vec::new();
-    for d in room_revocation::outstanding_deliveries(&state.room_groups_ks).await? {
+    let outstanding = room_revocation::outstanding_deliveries(&state.room_groups_ks).await?;
+    schedule.retain(&outstanding);
+    for d in outstanding {
         if !schedule.is_due(&d, now) {
             continue;
         }
@@ -185,10 +203,11 @@ pub(crate) async fn redeliver_due(
                 }
                 tracing::warn!(room = %d.room_id, host = %d.host, persona = %d.persona,
                     reason = %why,
-                    "a room's revocation list cannot be redelivered: the persona it is \
-                     delivered as lists no key this agent holds under `authentication`, so no \
-                     request can be signed as it. The host serves the room without its \
-                     withdrawals until the persona's DID document lists one; retrying hourly");
+                    "a room's revocation list cannot be redelivered: this agent cannot sign a \
+                     request as the persona it is delivered as. The host serves the room \
+                     without its withdrawals until it can — the persona's DID document listing \
+                     a key it holds under `authentication` — or until the owner delivers the \
+                     list with rooms/owner/revoke; kept, retrying hourly");
             }
             _ => schedule.forget(&d),
         }
@@ -221,26 +240,8 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
     let auth = match acting_as(state, &d.persona).await {
         Ok(a) => a,
         Err(Acting::Failed(why)) => return pending(why),
-        Err(Acting::Gone(why)) => {
-            if let Err(e) = room_revocation::drop_delivery(groups, room_id, host).await {
-                return pending(format!(
-                    "the persona is no longer held, and the delivery could not be dropped: {e}"
-                ));
-            }
-            tracing::warn!(room = %room_id, %host, persona = %d.persona, reason = %why,
-                "a room's revocation list can no longer be redelivered: this agent no longer \
-                 holds the persona it was to be delivered as. It is dropped; the host serves \
-                 the room without its withdrawals until the owner delivers the list again \
-                 with rooms/owner/revoke as a persona this agent holds");
-            super::room_group::record(
-                state,
-                "rooms.owner.register.redelivery-abandoned",
-                &own_claims(),
-                room_id,
-            )
-            .await;
-            return Attempt::Abandoned { why };
-        }
+        // Never dropped on this: see the module docs.
+        Err(Acting::Unheld(why)) => return Attempt::Unsignable { why },
     };
     let host_call =
         match HostCall::for_persona(state, &auth, &resolver, room_id, Some(&d.persona)).await {
@@ -303,10 +304,11 @@ fn own_claims() -> AuthClaims {
 
 /// Why a redelivery cannot act as the persona a record names.
 enum Acting {
-    /// This agent no longer holds the persona: no key its document lists under either
-    /// relationship, or a key with no record. Permanent.
-    Gone(String),
-    /// A read that failed. Retried.
+    /// No key of the persona is found held and active under either relationship. Not proof
+    /// that the persona is gone — a record being rotated, migrated or restored, or a method
+    /// this build does not resolve, reads the same — so it parks, and is never dropped.
+    Unheld(String),
+    /// A read that failed, or a record gone between two reads. Retried.
     Failed(String),
 }
 
@@ -328,7 +330,9 @@ async fn acting_as(state: &AppState, persona: &str) -> Result<AuthClaims, Acting
         None => persona_key_for(stores, &own, persona, Relationship::Authentication)
             .await
             .map_err(failed)?
-            .ok_or_else(|| Acting::Gone(format!("this agent holds no key for `{persona}`")))?,
+            .ok_or_else(|| {
+                Acting::Unheld(format!("this agent finds no held key for `{persona}`"))
+            })?,
     };
     let record = state
         .keys_ks
@@ -339,7 +343,9 @@ async fn acting_as(state: &AppState, persona: &str) -> Result<AuthClaims, Acting
         Some(r) => r.context_id,
         // A `did:webvh` persona's key is named for its verification method, and its record
         // carries its context too; a key with no record here is not one to act as.
-        None => return Err(Acting::Gone(format!("no key record for `{persona}`"))),
+        // Found by the read before: a record renamed or moved since, which the next sweep
+        // reads again.
+        None => return Err(Acting::Failed(format!("no key record for `{persona}`"))),
     };
     Ok(AuthClaims {
         allowed_contexts: context.into_iter().collect(),

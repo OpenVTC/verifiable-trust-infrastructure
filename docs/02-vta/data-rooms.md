@@ -193,9 +193,10 @@ under another purpose. An owner task (`rooms/owner/group/{add,remove,renew}`,
 revocation list still owed to a host on such a persona's behalf is kept, audited
 and reported at `warn` when it is parked, and retried only hourly until the
 persona's DID document lists a key there: add the key to `authentication` to
-deliver it. One owed on behalf of a persona your VTA no longer holds at all is
-dropped, and the drop audited; deliver the list again with `rooms/owner/revoke`
-as a persona it does hold.
+deliver it. The same holds when your VTA finds no held, active key for the
+persona at all. Such a delivery is never dropped, because "no key found" cannot
+be told apart from a record being rotated or restored. Delivering the list with
+`rooms/owner/revoke`, as a persona that can sign, settles it.
 
 A persona held in a context you cannot act in is refused in exactly the words
 used for a DID your VTA does not hold at all, so a refusal never tells you whose
