@@ -85,3 +85,16 @@ one of them.
 End to end over both transports against a real VTA and mediator:
 `cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (`src/hcp_e2e.rs`).
 Docs: `docs/02-vta/vta-mcp.md` §1.2.
+
+## The payments tools
+
+`payments_instruments`, `payments_budget`, `payments_pay`, `payments_status`
+and `payments_cancel` wrap five `payments/*` tasks (`VtaMcp::payments_task`),
+each gated under its own Type URI and refused `notServed` on a VTA without the
+`payments` feature. They run as the bridge's identity, which needs the
+additive `payment-*` capabilities. Rules: no tool takes an amount, a seller or
+a card detail (the VTA reads the seller's request from `target`); none returns
+a credential; `payments_pay` requires the caller's `reference` and never
+invents one, since a new reference is a new payment. The owner's tasks
+(enrol, policy, mandates, suspend, delete) have no tool; they are reachable
+through `vta_call`, under the guard's own row for each.

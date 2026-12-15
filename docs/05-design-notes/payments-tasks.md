@@ -252,5 +252,9 @@ growing an allowlist.
 
 ## P1d: the agent
 
-- [ ] **A1 — The MCP tools** and their guard classification.
+- [x] **A1 — The MCP tools** and their guard classification. `vta-mcp` has
+  `payments_instruments`, `payments_budget`, `payments_pay`, `payments_status`
+  and `payments_cancel`, each gated under its task's Type URI; the other ten
+  tasks are reached through `vta_call`. Classification is W5c's.
+  - Not tested: a tool call end to end against a VTA serving payments.
 - [ ] **A2 — Result codes** and the seller result mapping.

@@ -61,6 +61,8 @@ convenience tools for the common operations and the client-side bits.
 | `device_heartbeat` | Check in; returns queued operations | mutating |
 | `resolve_did` | Resolve any DID via the resolver cache | read-only |
 | `issue_vp` | Build a holder-bound OID4VP `vp_token`, signed locally | sensitive |
+| `payments_instruments` / `payments_budget` / `payments_status` | The instruments this identity may see (brand, last four digits, limits), what is left of a budget, where a payment stands | read-only |
+| `payments_pay` / `payments_cancel` | Pay a seller from an address within the person's limits and mandate (the VTA pays; no card data or token is returned), or cancel an unfinished payment. Only on a VTA built with the `payments` feature | mutating |
 
 Plus three read-only resources: `vta://status`, `vta://operations`,
 `vta://calls/recent`.

@@ -76,6 +76,16 @@ mod wire {
     pub const VAULT_RELEASE: &str = t::TASK_VAULT_RELEASE_0_2;
     /// `device/heartbeat/0.3`.
     pub const DEVICE_HEARTBEAT: &str = t::TASK_DEVICE_HEARTBEAT_0_3;
+    /// `payments/instruments/list/0.1`.
+    pub const PAYMENTS_INSTRUMENTS: &str = t::TASK_PAYMENTS_INSTRUMENTS_LIST_0_1;
+    /// `payments/budget/usage/0.1`.
+    pub const PAYMENTS_BUDGET: &str = t::TASK_PAYMENTS_BUDGET_USAGE_0_1;
+    /// `payments/pay/0.1`.
+    pub const PAYMENTS_PAY: &str = t::TASK_PAYMENTS_PAY_0_1;
+    /// `payments/status/0.1`.
+    pub const PAYMENTS_STATUS: &str = t::TASK_PAYMENTS_STATUS_0_1;
+    /// `payments/cancel/0.1`.
+    pub const PAYMENTS_CANCEL: &str = t::TASK_PAYMENTS_CANCEL_0_1;
 }
 
 /// Resource URI for the bridge's own state.
@@ -329,6 +339,36 @@ fn check_served(operation: &str, served: &[String]) -> Option<ToolError> {
 /// text content. (Returning the raw `CallToolResult` rather than a typed
 /// `Json<T>` avoids rmcp deriving an output schema — `serde_json::Value` has no
 /// fixed object schema, which the MCP spec rejects.)
+impl VtaMcp {
+    /// One `payments/*` task behind a dedicated tool: gated under its own
+    /// Type URI, refused at once when the VTA does not serve it.
+    async fn payments_task(
+        &self,
+        tool: &'static str,
+        uri: &'static str,
+        payload: Value,
+        peer: &Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let call = match self.begin(tool, Some(uri), payload.clone(), peer).await {
+            Ok(call) => call,
+            Err(refused) => return *refused,
+        };
+        if let Some(served) = self.served().await
+            && let Some(refusal) = check_served(uri, &served)
+        {
+            return call.finish(Err(refusal));
+        }
+        let result = match self.client() {
+            Ok(client) => client
+                .dispatch_trust_task(uri, payload, 30)
+                .await
+                .map_err(to_tool),
+            Err(e) => Err(e),
+        };
+        call.finish(result)
+    }
+}
+
 fn ok_json(value: impl serde::Serialize) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string_pretty(&value)
         .map_err(|e| McpError::internal_error(format!("serialising result: {e}"), None))?;
@@ -413,6 +453,48 @@ pub struct ListOperationsParams {
     /// exact slug (`vta/calendar/list`). Omit for everything.
     #[serde(default)]
     pub patterns: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PaymentsInstrumentsParams {
+    /// Only instruments usable in this context. Omit for every instrument
+    /// this identity may see.
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentsBudgetParams {
+    /// The instrument, from `payments_instruments`.
+    pub instrument_id: String,
+    /// The currency, as its three-letter code (`USD`).
+    pub currency: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentsPayParams {
+    /// Your own reference for this payment: choose one and keep it. Calling
+    /// again with the same reference asks about the same payment and never
+    /// pays twice; a new reference is a new payment.
+    pub reference: String,
+    /// The instrument to pay with, from `payments_instruments`.
+    pub instrument_id: String,
+    /// The context the payment is made in.
+    pub context: String,
+    /// The address of what is bought. The person's VTA fetches the seller's
+    /// payment request from it; you never state an amount or a seller.
+    pub target: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PaymentsReferenceParams {
+    /// The instrument the payment was made with.
+    pub instrument_id: String,
+    /// The reference the payment was started under.
+    pub reference: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1372,6 +1454,127 @@ impl VtaMcp {
     }
 
     #[tool(
+        description = "List the payment instruments (cards) the person lets this identity see, each with its brand, last four digits, state and limits. No card number exists at the VTA or is ever returned.",
+        annotations(
+            title = "List payment instruments",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn payments_instruments(
+        &self,
+        Parameters(p): Parameters<PaymentsInstrumentsParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = match p.context {
+            Some(context) => json!({ "context": context }),
+            None => json!({}),
+        };
+        self.payments_task(
+            "payments_instruments",
+            wire::PAYMENTS_INSTRUMENTS,
+            payload,
+            &peer,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read what is left of an instrument's limits in one currency: per day, week and month, and the number of payments. Check it before paying.",
+        annotations(
+            title = "Read a payment budget",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn payments_budget(
+        &self,
+        Parameters(p): Parameters<PaymentsBudgetParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = json!({ "instrumentId": p.instrument_id, "currency": p.currency });
+        self.payments_task("payments_budget", wire::PAYMENTS_BUDGET, payload, &peer)
+            .await
+    }
+
+    #[tool(
+        description = "Pay for what is at an address, with one of the person's instruments, \
+                       within the limits and mandate the person set. The VTA reads the seller's \
+                       payment request itself and pays the seller directly: you receive no card \
+                       data and no payment token, only where the payment stands. A state of \
+                       `awaitingApproval` means the person is being asked, and `unknown` that \
+                       the outcome is not yet known: call again later with the same `reference` \
+                       to carry the payment on. The same `reference` never pays twice.",
+        annotations(
+            title = "Pay a seller",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn payments_pay(
+        &self,
+        Parameters(p): Parameters<PaymentsPayParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = json!({
+            "reference": p.reference,
+            "instrumentId": p.instrument_id,
+            "context": p.context,
+            "target": p.target,
+        });
+        self.payments_task("payments_pay", wire::PAYMENTS_PAY, payload, &peer)
+            .await
+    }
+
+    #[tool(
+        description = "Read where a payment stands, by the reference it was started under. \
+                       Changes nothing: to carry a waiting payment on, call `payments_pay` again \
+                       with the same reference.",
+        annotations(
+            title = "Read a payment",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn payments_status(
+        &self,
+        Parameters(p): Parameters<PaymentsReferenceParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = json!({ "instrumentId": p.instrument_id, "reference": p.reference });
+        self.payments_task("payments_status", wire::PAYMENTS_STATUS, payload, &peer)
+            .await
+    }
+
+    #[tool(
+        description = "Cancel a payment that has not completed, releasing what it holds of the budget. A payment already made is not undone by this.",
+        annotations(
+            title = "Cancel a payment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn payments_cancel(
+        &self,
+        Parameters(p): Parameters<PaymentsReferenceParams>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let payload = json!({ "instrumentId": p.instrument_id, "reference": p.reference });
+        self.payments_task("payments_cancel", wire::PAYMENTS_CANCEL, payload, &peer)
+            .await
+    }
+
+    #[tool(
         description = "Resolve any DID to its DID document via the shared resolver cache \
                        (independent of the VTA's own identity).",
         annotations(
@@ -1941,7 +2144,9 @@ impl ServerHandler for VtaMcp {
         .with_instructions(
             "Bridges a Verifiable Trust Agent (VTA) to MCP. Convenience tools: \
              vta_supported_tasks, list_keys, sign (signing oracle), vault_list, vault_get, \
-             vault_release (DIDComm only), device_heartbeat, resolve_did, issue_vp. For the FULL \
+             vault_release (DIDComm only), device_heartbeat, resolve_did, issue_vp, and, where the \
+             VTA serves agent payments, payments_instruments, payments_budget, payments_pay, \
+             payments_status, payments_cancel. For the FULL \
              management surface (contexts, keys, acl, did-management, webvh, did-templates, \
              device, vault, seeds, audit, backup, …) use vta_list_operations to discover operation \
              URIs and vta_call to invoke any of them. Call vta_status when anything fails — it \
@@ -2062,6 +2267,11 @@ mod tests {
             "hcp_report_share",
             "hcp_read_grant",
             "hcp_relinquish",
+            "payments_instruments",
+            "payments_budget",
+            "payments_pay",
+            "payments_status",
+            "payments_cancel",
         ];
         let have: Vec<String> = router
             .list_all()
@@ -2101,6 +2311,11 @@ mod tests {
         ("hcp_report_share", Some(crate::hcp::SHARES_REPORT)),
         ("hcp_read_grant", Some(crate::hcp::GRANTS_READ_OWN)),
         ("hcp_relinquish", Some(crate::hcp::GRANTS_RELINQUISH)),
+        ("payments_instruments", Some(wire::PAYMENTS_INSTRUMENTS)),
+        ("payments_budget", Some(wire::PAYMENTS_BUDGET)),
+        ("payments_pay", Some(wire::PAYMENTS_PAY)),
+        ("payments_status", Some(wire::PAYMENTS_STATUS)),
+        ("payments_cancel", Some(wire::PAYMENTS_CANCEL)),
     ];
 
     /// Hosts render `readOnlyHint` and some gate on it, so a mutating tool
