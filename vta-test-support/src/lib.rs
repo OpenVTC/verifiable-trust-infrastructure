@@ -1910,13 +1910,27 @@ mod transport_harness_tests {
     /// Provisioning over TSP with a DID the mediator has never seen: the VTA's
     /// reply reaches it only once its inbox is open, and a run that cannot
     /// open it stops before the one-shot call rather than spend the grant.
+    ///
+    /// The mediator refuses in two different places: the account may not
+    /// change itself (`selfChangeDenied`, from the task's handler), or the
+    /// mediator does not serve the task (`unsupportedType`, before it).
     #[tokio::test]
     async fn tsp_provisioning_opens_the_setup_dids_inbox_before_the_one_shot_call() {
+        use affinidi_tdk::messaging::tasks::messaging::account::update::v0_2::Payload as AccountUpdate;
+        use trust_tasks_rs::Payload as _;
         use vta_sdk::provision_client::{ProvisionAsk, provision_admin_rotation_via_tsp};
 
-        for (self_manageable, seed) in [(true, 0x61), (false, 0x62)] {
+        for (self_manageable, served, seed) in
+            [(true, true, 0x61), (false, true, 0x62), (true, false, 0x63)]
+        {
+            let opens = self_manageable && served;
             let mock = MockVta::start_with_transports_using(|b| {
-                b.global_acl_default(inbox_closed_by_default(self_manageable))
+                let b = b.global_acl_default(inbox_closed_by_default(self_manageable));
+                if served {
+                    b
+                } else {
+                    b.withhold_task_types([AccountUpdate::TYPE_URI])
+                }
             })
             .await;
             let (setup_did, setup_key) = did_key_from_seed(seed);
@@ -1934,7 +1948,7 @@ mod transport_harness_tests {
                 .await
                 .expect("read the VTA's ACL");
 
-            if self_manageable {
+            if opens {
                 let reply = result.expect("the reply reaches a setup DID whose inbox was opened");
                 assert_ne!(
                     reply.admin_did, setup_did,

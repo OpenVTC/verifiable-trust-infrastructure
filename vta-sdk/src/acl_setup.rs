@@ -337,9 +337,15 @@ pub async fn set_client_acl_over_tsp(
 /// [`set_client_acl_over_tsp`], returning the outcome instead of logging it,
 /// for a caller that must not go on with its account closed.
 ///
-/// `Ok` still means only that the mediator took the request (see there). `Err`
-/// means it did not: the request could not be built, the mediator refused it,
-/// or it did not answer the send in time.
+/// `Err` means the mediator did not take it: the request could not be built,
+/// the mediator refused it, or it did not answer the send in time. The send
+/// is an HTTP POST the mediator answers only after it has run the task, so
+/// every refusal of the task itself (proof, freshness, permission, a type it
+/// withholds) is the POST's status and lands here.
+///
+/// `Ok` is the mediator's 200, which one case does not make a confirmation:
+/// a mediator that does not know this task version at all files the message
+/// as mail for itself and answers 200 just the same.
 #[cfg(feature = "tsp")]
 pub async fn try_set_client_acl_over_tsp(
     atm: &ATM,
