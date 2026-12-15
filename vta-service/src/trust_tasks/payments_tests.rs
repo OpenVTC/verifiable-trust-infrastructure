@@ -77,6 +77,10 @@ fn enrol_payload() -> Value {
 /// agent may read instruments and ask for payments.
 async fn world() -> (AppState, tempfile::TempDir) {
     let (state, dir) = build_signing_test_app_state().await;
+    // The context the instrument is scoped to: an instrument names one that exists.
+    vta_support::contexts::create_context(&state.contexts_ks, "home", "Home")
+        .await
+        .unwrap();
     grant(
         &state,
         OWNER,

@@ -55,6 +55,10 @@ impl PaymentsState {
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
     {
+        let directory = Arc::new(VtaDirectory {
+            contexts: open(crate::keyspaces::CONTEXTS)?,
+            acl: open(crate::keyspaces::ACL)?,
+        });
         let stores = PaymentStores::open_with(open)
             .map_err(|e| AppError::Internal(format!("payments keyspaces: {e}")))?;
         let mut simulated_seller = None;
@@ -95,8 +99,38 @@ impl PaymentsState {
                 Arc::new(|| uuid::Uuid::new_v4().simple().to_string()),
                 DeploymentMode::Personal,
                 engine,
+                directory,
             ),
         })
+    }
+}
+
+/// The VTA's contexts and access list, as the payments subsystem asks about
+/// them before an instrument pays.
+struct VtaDirectory {
+    contexts: KeyspaceHandle,
+    acl: KeyspaceHandle,
+}
+
+#[async_trait]
+impl vta_payments::service::Directory for VtaDirectory {
+    async fn context_created_at(
+        &self,
+        path: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, vta_payments::service::DirectoryError> {
+        let context = vta_support::contexts::get_context(&self.contexts, path)
+            .await
+            .map_err(|_| vta_payments::service::DirectoryError)?;
+        Ok(context.map(|context| context.created_at.into()))
+    }
+
+    async fn holds_entry(&self, did: &str) -> Result<bool, vta_payments::service::DirectoryError> {
+        // An entry that is live: one that has expired holds nothing.
+        let entry = vti_common::acl::get_acl_entry(&self.acl, did)
+            .await
+            .map_err(|_| vta_payments::service::DirectoryError)?;
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        Ok(entry.is_some_and(|entry| !entry.is_expired(now)))
     }
 }
 

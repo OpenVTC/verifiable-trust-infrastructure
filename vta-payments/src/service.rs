@@ -85,6 +85,24 @@ pub struct Caller<'a> {
     pub channel: &'a str,
 }
 
+/// What the host knows about the contexts and parties instruments name.
+///
+/// An instrument is checked against it each time it is about to pay, so a
+/// deletion made by any path, online or offline, binds the next payment.
+#[async_trait::async_trait]
+pub trait Directory: Send + Sync {
+    /// When the context at `path` was created; `None` when there is none.
+    async fn context_created_at(&self, path: &str)
+    -> Result<Option<DateTime<Utc>>, DirectoryError>;
+    /// Whether `did` still holds an entry on the host's access list.
+    async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError>;
+}
+
+/// The directory could not be read. Nothing is decided without it.
+#[derive(Debug, thiserror::Error)]
+#[error("the directory could not be read")]
+pub struct DirectoryError;
+
 /// A task was refused.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -193,6 +211,7 @@ pub struct Payments {
     ids: IdSource,
     mode: DeploymentMode,
     config: EngineConfig,
+    directory: Arc<dyn Directory>,
 }
 
 fn from_wire<T: Serialize>(value: &T) -> Result<Value, ServiceError> {
@@ -489,8 +508,10 @@ impl Payments {
         ids: IdSource,
         mode: DeploymentMode,
         config: EngineConfig,
+        directory: Arc<dyn Directory>,
     ) -> Self {
         Self {
+            directory,
             stores,
             rails,
             checkout,
@@ -498,6 +519,34 @@ impl Payments {
             ids,
             mode,
             config,
+        }
+    }
+
+    /// Whether an instrument's owner and scope still stand: its owner still
+    /// holds an entry, and a scope naming a context names one that exists and
+    /// is no newer than the scope. A context deleted and created again at the
+    /// same path is a different context, and inherits no instrument.
+    async fn stands(&self, record: &InstrumentRecord) -> Result<bool, ServiceError> {
+        let unread = |_| ServiceError::Internal("the directory could not be read".into());
+        if !self
+            .directory
+            .holds_entry(&record.instrument.owner)
+            .await
+            .map_err(unread)?
+        {
+            return Ok(false);
+        }
+        match &record.instrument.scope {
+            Scope::Context { path } | Scope::ContextTree { path } => Ok(self
+                .directory
+                .context_created_at(path)
+                .await
+                .map_err(unread)?
+                .is_some_and(|created| created <= record.scope_since)),
+            Scope::Vta => Ok(true),
+            // A scope added later stands only once it is given a rule here.
+            #[allow(unreachable_patterns)]
+            _ => Ok(false),
         }
     }
 
@@ -664,6 +713,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::instruments::enrol::v0_1::Payload,
+        now: DateTime<Utc>,
     ) -> Result<wire::instruments::enrol::v0_1::Response, ServiceError> {
         if !caller.capabilities.instrument_manage {
             return Err(self.refused(caller, actions::INSTRUMENT_ENROL, "-").await);
@@ -693,7 +743,11 @@ impl Payments {
             },
             policy: policy_from_wire(&payload["policy"])?,
             pending_rail: Some(rail_id.clone()),
+            scope_since: now,
         };
+        if !self.stands(&record).await? {
+            return Err(ServiceError::Malformed("the scope names no context"));
+        }
         self.audit(
             caller,
             actions::INSTRUMENT_ENROL,
@@ -1037,6 +1091,13 @@ impl Payments {
             // Everything is read fresh for each step: the instrument may
             // have been suspended, a mandate given or withdrawn.
             let instrument = self.visible(caller, id, Some(context)).await?;
+            // A new payment needs the owner and the scope to stand still; one
+            // already begun runs its course.
+            if self.stores.payment(id, &reference).await?.is_none()
+                && !self.stands(&instrument).await?
+            {
+                return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+            }
             let mandates = self.stores.mandates(id).await?;
             let read = self.stores.ledger(id).await?;
             let mut record = match self.stores.payment(id, &reference).await? {

@@ -1901,6 +1901,9 @@ When adding a flow, add it here and a line to the root index.
   `operations::payments::StripeAccountRail` — never put the key in config,
   never cache it past a change of the account's secret, and answer
   "unavailable" (never a refusal) while the account cannot supply one.
+  Deletions bind at the payment: `operations::payments::VtaDirectory` answers
+  from the contexts and the access list, so no deletion path calls into
+  payments, and none needs to.
 - **Code**: `vta-service/src/operations/payments.rs`,
   `vta-service/src/trust_tasks/{payments,payments_tests}.rs`, `vta-payments/`,
   `vti-specs-payments/`.

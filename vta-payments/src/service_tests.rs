@@ -12,7 +12,9 @@ use crate::engine::EngineConfig;
 use crate::model::DeploymentMode;
 use crate::money::{Currency, Money};
 use crate::rail::Rail;
-use crate::service::{Caller, Capabilities, Payments, ServiceError, actions, codes};
+use crate::service::{
+    Caller, Capabilities, Directory, DirectoryError, Payments, ServiceError, actions, codes,
+};
 use crate::simulated::{SIMULATED_RAIL_ID, SimulatedRail};
 use crate::simulated_seller::SimulatedSeller;
 use crate::store::PaymentStores;
@@ -85,7 +87,30 @@ fn limits(per_payment: u64, day: u64) -> Value {
     }]})
 }
 
+/// The contexts and parties a test VTA has: `home` and its tree, made
+/// before anything is enrolled, and every party, until a test says otherwise.
+#[derive(Default)]
+struct TestDirectory {
+    /// When `home` was created; `None` once it is deleted.
+    home: std::sync::Mutex<Option<DateTime<Utc>>>,
+    gone: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Directory for TestDirectory {
+    async fn context_created_at(
+        &self,
+        path: &str,
+    ) -> Result<Option<DateTime<Utc>>, DirectoryError> {
+        Ok(in_home(path).then(|| *self.home.lock().unwrap()).flatten())
+    }
+    async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError> {
+        Ok(!self.gone.lock().unwrap().iter().any(|gone| gone == did))
+    }
+}
+
 struct World {
+    directory: Arc<TestDirectory>,
     _dir: tempfile::TempDir,
     payments: Payments,
     rail: Arc<SimulatedRail>,
@@ -114,6 +139,8 @@ impl World {
             "one forecast",
         );
         let serial = AtomicU64::new(0);
+        let directory = Arc::new(TestDirectory::default());
+        *directory.home.lock().unwrap() = Some(now() - chrono::Duration::days(1));
         let payments = Payments::new(
             PaymentStores::open(&store).unwrap(),
             vec![rail.clone() as Arc<dyn Rail>],
@@ -122,8 +149,10 @@ impl World {
             Arc::new(move || format!("id_{}", serial.fetch_add(1, Ordering::Relaxed))),
             DeploymentMode::Personal,
             EngineConfig::default(),
+            directory.clone(),
         );
         Self {
+            directory,
             _dir: dir,
             payments,
             rail,
@@ -143,6 +172,7 @@ impl World {
                     "scope": {"kind": "contextTree", "path": "home"},
                     "policy": limits(5_000, 10_000),
                 })),
+                now(),
             )
             .await
             .unwrap();
@@ -295,7 +325,7 @@ async fn enrolment_is_refused_without_the_capability_for_an_unknown_rail_and_for
     assert!(matches!(
         world
             .payments
-            .enrol(&agent(AGENT), &payload("x", SIMULATED_RAIL_ID))
+            .enrol(&agent(AGENT), &payload("x", SIMULATED_RAIL_ID), now())
             .await,
         Err(ServiceError::PermissionDenied)
     ));
@@ -303,7 +333,7 @@ async fn enrolment_is_refused_without_the_capability_for_an_unknown_rail_and_for
         declared(
             world
                 .payments
-                .enrol(&owner(), &payload("x", "test.absent"))
+                .enrol(&owner(), &payload("x", "test.absent"), now())
                 .await
         ),
         codes::RAIL_UNKNOWN
@@ -312,7 +342,11 @@ async fn enrolment_is_refused_without_the_capability_for_an_unknown_rail_and_for
         declared(
             world
                 .payments
-                .enrol(&owner(), &payload("4242 4242 4242 4242", SIMULATED_RAIL_ID))
+                .enrol(
+                    &owner(),
+                    &payload("4242 4242 4242 4242", SIMULATED_RAIL_ID),
+                    now()
+                )
                 .await
         ),
         codes::CARD_DATA_REFUSED
@@ -853,4 +887,72 @@ async fn every_change_leaves_an_audit_row() {
             "no {action} in {recorded:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_deleted_context_takes_its_instrument_out_of_use_and_a_new_one_at_its_path_inherits_nothing()
+ {
+    let world = World::new();
+    let instrument = world.enrolled().await;
+    world.open_mandate(&instrument, AGENT).await;
+    assert_eq!(
+        world.pay(&agent(AGENT), &instrument, "before").await["payment"]["state"],
+        "captured"
+    );
+
+    // The context is deleted: the instrument pays nowhere.
+    *world.directory.home.lock().unwrap() = None;
+    assert_eq!(
+        declared(
+            world
+                .try_pay(&agent(AGENT), &instrument, "gone", TARGET)
+                .await
+        ),
+        codes::INSTRUMENT_NOT_FOUND
+    );
+    // A context made again at the same path is another context.
+    *world.directory.home.lock().unwrap() = Some(now() + chrono::Duration::seconds(1));
+    assert_eq!(
+        declared(
+            world
+                .try_pay(&agent(AGENT), &instrument, "again", TARGET)
+                .await
+        ),
+        codes::INSTRUMENT_NOT_FOUND
+    );
+    // A payment already made is still read, and asking again pays nothing.
+    assert_eq!(
+        world.pay(&agent(AGENT), &instrument, "before").await["payment"]["state"],
+        "captured"
+    );
+    // Nothing can be enrolled into a context that is not there.
+    *world.directory.home.lock().unwrap() = None;
+    let enrol = world
+        .payments
+        .enrol(
+            &owner(),
+            &wire(json!({
+                "label": "x", "railId": SIMULATED_RAIL_ID,
+                "scope": {"kind": "context", "path": "home"}, "policy": limits(1, 1),
+            })),
+            now(),
+        )
+        .await;
+    assert!(matches!(enrol, Err(ServiceError::Malformed(_))));
+}
+
+#[tokio::test]
+async fn an_instrument_whose_owner_is_gone_pays_nothing() {
+    let world = World::new();
+    let instrument = world.enrolled().await;
+    world.open_mandate(&instrument, AGENT).await;
+    world.directory.gone.lock().unwrap().push(OWNER.to_owned());
+    assert_eq!(
+        declared(
+            world
+                .try_pay(&agent(AGENT), &instrument, "ownerless", TARGET)
+                .await
+        ),
+        codes::INSTRUMENT_NOT_FOUND
+    );
 }

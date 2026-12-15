@@ -66,6 +66,12 @@ Rules to keep:
   whatever the caller's role.
 - **Not visible is not found.** Use `visible` / `visible_payment`; never
   answer `permissionDenied` for an instrument the caller cannot see.
+- **An instrument is checked against the host before it pays.**
+  `Payments::stands` asks the `Directory` whether the owner still holds an
+  entry and whether the scope's context exists and is no newer than
+  `scope_since`. Never authorise a new payment without it, never read a
+  missing context or an unreadable directory as "stands", and set
+  `scope_since` whenever a scope is set.
 - **Audit first.** `Payments::audit` before a change, and stop if it fails.
   A new action is added to `service::actions` and its `ALL`.
 - **Responses are built as JSON and parsed into the generated type**

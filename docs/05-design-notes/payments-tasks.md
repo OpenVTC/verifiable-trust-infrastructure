@@ -141,12 +141,21 @@ growing an allowlist.
   `vta_payments::store::PaymentStores`, whose `commit` writes a step only if
   the ledger is unchanged since it was read.
   - Verify: `cargo test -p vta-payments store`, `cargo test -p vta-keyspaces`.
-- [ ] **W7 — What deletions do.** A context deletion withdraws the scope of
-  an instrument scoped to it (a context recreated at the same path must not
-  inherit a card); deleting an owner's DID is blocked while they have an
-  active instrument; deleting an agent's withdraws its mandates. After a
-  restore, each instrument is reconciled against its rails' events before it
-  pays.
+- [ ] **W7 — What deletions do.** Decided at the payment, not at the
+  deletion, so a deletion by any path (a task, the offline CLI, a restore)
+  binds the next payment with no hook to forget.
+  - Done: `service::Directory` (the host's contexts and access list). A new
+    payment is refused `instrumentNotFound` unless the instrument's owner
+    still holds a live entry and, for a scope naming a context, that context
+    exists and is no newer than the scope (`InstrumentRecord::scope_since`):
+    a context created again at the same path inherits no instrument. A
+    payment already begun runs its course. Enrolment into a context that is
+    not there is refused.
+  - Open: an agent's entry deleted and granted again keeps its mandates (an
+    ACL entry records no creation time to compare a mandate with); a rotated
+    owner DID (`acl/swap-key`, rollover) leaves its instruments ownerless
+    until they are carried; reconciling each instrument against its rails'
+    events after a restore, which waits on `Rail::events`.
   - Deps: W5.
 - [x] **W2 — Audit vocabulary.** `service::actions`: ten `payments.*`
   dotted actions in the chained audit sink, written before the change and

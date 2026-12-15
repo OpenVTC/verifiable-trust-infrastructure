@@ -122,7 +122,12 @@ macro_rules! handler {
     };
 }
 
-handler!(handle_instruments_enrol, instruments::enrol, enrol);
+handler!(
+    handle_instruments_enrol,
+    instruments::enrol,
+    enrol,
+    chrono::Utc::now()
+);
 handler!(handle_instruments_list, instruments::list, list_instruments);
 handler!(handle_instruments_get, instruments::get, get_instrument);
 handler!(handle_instruments_suspend, instruments::suspend, suspend);

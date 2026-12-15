@@ -15,6 +15,7 @@
 //! Nothing here can hold a card number: the stored types have no field for
 //! one, and every record is run through [`guard`] before it is written.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle, Store};
@@ -56,6 +57,9 @@ pub struct InstrumentRecord {
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rail: Option<RailId>,
+    /// When the instrument was given its scope. A scope names a context as
+    /// it existed then: one created later at the same path is not it.
+    pub scope_since: DateTime<Utc>,
 }
 
 /// A ledger as read, with what a later [`PaymentStores::commit`] compares.
@@ -286,6 +290,7 @@ mod tests {
             },
             policy: policy(),
             pending_rail: None,
+            scope_since: now(),
         }
     }
 
