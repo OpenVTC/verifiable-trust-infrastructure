@@ -1594,9 +1594,21 @@ impl VtaClient {
                 session.provision_client_acl(client_name).await;
             }
             #[cfg(feature = "tsp")]
-            Transport::Tsp { .. } => {
+            // Still best-effort, but said aloud: the next call that waits for
+            // a reply would otherwise time out with nothing explaining it.
+            Transport::Tsp {
+                session,
+                mediator_did,
+                ..
+            } => {
                 if let Err(e) = self.open_tsp_inbox().await {
-                    tracing::debug!(client = client_name, error = %e, "mediator account not opened over TSP");
+                    tracing::warn!(
+                        client = client_name,
+                        client_did = %session.client_did(),
+                        mediator = %mediator_did,
+                        error = %e,
+                        "could not open this DID's mediator inbox over TSP; replies to it may not be delivered"
+                    );
                 }
             }
             Transport::Rest { .. } => {}
