@@ -2048,6 +2048,44 @@ pub const HCP_SETTINGS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     }],
 };
 
+/// [`PAYMENTS_INSTRUMENTS`]. Visible: the literal heads. An instrument id never holds NUL (`vta_payments::store` refuses one), so `\0` always ends it.
+pub const PAYMENTS_INSTRUMENTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
+    keyspace: PAYMENTS_INSTRUMENTS,
+    families: &[
+        // `inst:<instrument id>`: point reads and one whole-family scan.
+        Family {
+            name: "inst",
+            head: b"inst:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `mandate:<instrument id>\0<mandate id>`, scanned per instrument.
+        Family {
+            name: "mandate",
+            head: b"mandate:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+    ],
+};
+
+/// [`PAYMENTS_LEDGER`]. Visible: the literal heads.
+pub const PAYMENTS_LEDGER_LAYOUT: KeyspaceLayout = KeyspaceLayout {
+    keyspace: PAYMENTS_LEDGER,
+    families: &[
+        // `ledger:<instrument id>`.
+        Family {
+            name: "ledger",
+            head: b"ledger:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `pay:<instrument id>\0<payment reference>`, scanned per instrument.
+        Family {
+            name: "pay",
+            head: b"pay:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
+    ],
+};
+
 /// Every keyspace's layout, for [`vti_common::store::Store::with_layouts`].
 pub static LAYOUTS: &[KeyspaceLayout] = &[
     KEYS_LAYOUT,
@@ -2105,6 +2143,8 @@ pub static LAYOUTS: &[KeyspaceLayout] = &[
     HCP_AUDIT_INDEX_LAYOUT,
     HCP_TRANSFERS_LAYOUT,
     HCP_SETTINGS_LAYOUT,
+    PAYMENTS_INSTRUMENTS_LAYOUT,
+    PAYMENTS_LEDGER_LAYOUT,
 ];
 
 #[cfg(test)]

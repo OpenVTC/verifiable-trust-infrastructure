@@ -47,5 +47,18 @@ Rules to keep:
   and never build a credential from anything but a `spt_` token.
 - **A plain MPP seller is unverified.** Do not mark a quote verified from
   anything the challenge itself says.
+- **A payment's step is written with `PaymentStores::commit`**, never as two
+  writes: the ledger and the record go in one batch, conditional on the
+  ledger being unchanged. On `false`, read again and decide again; never
+  retry the write with the stale ledger.
+- **A new keyspace or key family is declared in `vta-keyspaces`** (name,
+  owner, backup partition, both deletion answers, layout) before anything
+  writes to it.
+- **No HTTP client in this crate.** An adapter takes an `http::HttpFetch`;
+  `vta-service` implements it over the guarded workspace client. Never add
+  `reqwest` here, and never print an `HttpRequest`'s header values.
+- **After a credential is sent, "no clear answer" is `Unknown`**, never
+  declined: a served answer without a receipt, a 403, an already-used
+  challenge. The rail then says whether the token was charged.
 - **A new rail passes `conformance::run`** before it is offered to the router.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.

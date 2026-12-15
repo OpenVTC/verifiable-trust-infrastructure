@@ -24,6 +24,9 @@ What is here so far is the part that needs no provider, no key and no storage:
 - `simulated`, `simulated_seller`: a rail and a seller with nothing behind
   them, for tests and local runs.
 - `checkout_conformance`: the checks every checkout protocol passes.
+- `store`: the instruments, mandates, ledgers and payments at rest.
+- `http`, `mpp_checkout`: the HTTP seam adapters use, and the checkout
+  protocol that pays a seller over MPP.
 - `mpp`: the Machine Payments Protocol on the wire for card charges
   (challenge, credential, receipt). No HTTP and no key.
 - `conformance`: the checks every rail passes.

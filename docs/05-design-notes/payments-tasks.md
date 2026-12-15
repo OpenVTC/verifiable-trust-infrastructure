@@ -120,8 +120,20 @@ growing an allowlist.
 
 ## P1b: storage and the spine
 
-- [ ] **W1 — Keyspaces and stores.** `payments_*` names in `vta-keyspaces`,
-  the backup partition decided for each, the stores over them.
+- [x] **W1 — Keyspaces and stores.** `payments_instruments` (instruments
+  with their limits, mandates) and `payments_ledger` (each instrument's
+  ledger and payments, in one keyspace so a step is one batch), both backed
+  up, with key layouts and the DID- and context-deletion answers.
+  `vta_payments::store::PaymentStores`, whose `commit` writes a step only if
+  the ledger is unchanged since it was read.
+  - Verify: `cargo test -p vta-payments store`, `cargo test -p vta-keyspaces`.
+- [ ] **W7 — What deletions do.** A context deletion withdraws the scope of
+  an instrument scoped to it (a context recreated at the same path must not
+  inherit a card); deleting an owner's DID is blocked while they have an
+  active instrument; deleting an agent's withdraws its mandates. After a
+  restore, each instrument is reconciled against its rails' events before it
+  pays.
+  - Deps: W5.
 - [ ] **W2 — Audit vocabulary.** `payments.*` actions; audit before the state
   change, failing closed.
 - [ ] **W3 — The `payments` feature.** Optional dependency in `vta-service`,
@@ -140,10 +152,19 @@ growing an allowlist.
   `externalId`), reads the receipt and the problem types. No HTTP, no key.
   Written against draft-httpauth-payment-01 and draft-stripe-charge-00.
   - Verify: `cargo test -p vta-payments mpp`.
-- [ ] **M1b — The MPP adapter over HTTP.** A `CheckoutProtocol` that fetches
-  the seller's 402, checks the body digest, sends the credential over HTTPS
-  only, and maps the answers. Needs the workspace HTTP client, so it lives
-  above the core.
+- [x] **M1b — The MPP adapter.** `mpp_checkout::MppCheckout`, a
+  `CheckoutProtocol` over `http::HttpFetch`: fetches the seller's 402 over
+  HTTPS only, takes the card-charge challenge among several, sends the
+  credential, and reads the answer (a receipt for this payment is paid; a
+  served answer without one, or a 403, is unknown and settled by the rail;
+  problem types map to expired, already used and declined). It refuses a
+  challenge with a body digest, since it sends no body. The paid resource is
+  kept for `take_delivery`, once.
+  - Verify: `cargo test -p vta-payments mpp_checkout`.
+- [ ] **M1c — `HttpFetch` over the workspace client.** In `vta-service`, on
+  the foreign-fetch profile (timeouts, public addresses only, capped body,
+  no redirects).
+  - Deps: W3.
 - [ ] **M2 — The Stripe client.** Our own, over the workspace HTTP client;
   restricted keys; the guard on every response.
 - [ ] **M3 — The Stripe account rail.**

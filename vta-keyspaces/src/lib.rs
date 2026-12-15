@@ -579,6 +579,35 @@ pub const HCP: &[&str] = &[
     HCP_SETTINGS,
 ];
 
+// ---------------------------------------------------------------------------
+// Payments (`vta-payments`, `vta-service` feature `payments`)
+// ---------------------------------------------------------------------------
+//
+// docs/05-design-notes/payments.md. In [`ALL`] whatever the build's features,
+// like every other keyspace. No row in either holds a card number: the types
+// stored have no field for one, and what a provider returns is checked by
+// `vta_payments::guard` before it is stored.
+
+/// Payment instruments, each with its own limits (`inst:<id>`), and the
+/// mandates in force on them (`mandate:<instrument>\0<id>`).
+///
+/// In [`BACKED_UP`]: the owner's instruments, limits and standing approvals.
+/// An instrument row holds a provider's reference to an enrolled payment
+/// method, a brand and at most the last four digits, never a card number.
+pub const PAYMENTS_INSTRUMENTS: &str = "payments_instruments";
+/// Each instrument's ledger (`ledger:<instrument>`) and its payments
+/// (`pay:<instrument>\0<reference>`), in one keyspace so that a payment's step
+/// writes the ledger and the payment's record in one batch.
+///
+/// In [`BACKED_UP`]: what was spent is what the limits are checked against,
+/// and the payments are the owner's history. A restore of an older backup
+/// loses the holds and payments made after it was taken, so a restored VTA
+/// reconciles each instrument against its rails' events before it pays.
+pub const PAYMENTS_LEDGER: &str = "payments_ledger";
+
+/// Every payments keyspace.
+pub const PAYMENTS: &[&str] = &[PAYMENTS_INSTRUMENTS, PAYMENTS_LEDGER];
+
 /// The crate that owns each keyspace: the one implementing its record families
 /// (post-quantum-vta design note, §5.8.3). `vta-service` owns what no
 /// subsystem crate has taken yet, and as the composition root it opens every
@@ -613,6 +642,8 @@ pub const OWNERS: &[(&str, &str)] = &[
     (HCP_AUDIT_INDEX, "vta-hcp"),
     (HCP_TRANSFERS, "vta-hcp"),
     (HCP_SETTINGS, "vta-hcp"),
+    (PAYMENTS_INSTRUMENTS, "vta-payments"),
+    (PAYMENTS_LEDGER, "vta-payments"),
     (SESSIONS, "vta-service"),
     (ACL, "vta-service"),
     (DID_TEMPLATES, "vta-service"),
@@ -714,6 +745,8 @@ pub const ALL: &[&str] = &[
     HCP_AUDIT_INDEX,
     HCP_TRANSFERS,
     HCP_SETTINGS,
+    PAYMENTS_INSTRUMENTS,
+    PAYMENTS_LEDGER,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -810,6 +843,10 @@ pub const BACKED_UP: &[&str] = &[
     HCP_DIRECTIVES,
     HCP_NOTICES,
     HCP_SETTINGS,
+    // The owner's payment instruments, limits and mandates, and what was
+    // spent against them (payments.md). No row holds a card number.
+    PAYMENTS_INSTRUMENTS,
+    PAYMENTS_LEDGER,
 ];
 
 /// Keyspaces deliberately **not** in a backup, each for a stated reason.
@@ -1216,6 +1253,13 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         b"hcp_holds" | b"hcp_entries" | b"hcp_directives" | b"hcp_notices" => Unrelated,
         b"hcp_audit_index" | b"hcp_transfers" | b"hcp_settings" => Unrelated,
 
+        // An instrument names its owner's DID, and a mandate the agent's.
+        // Deleting the owner's DID should *block* while an instrument of
+        // theirs is active, and deleting an agent's should withdraw its
+        // mandates; nothing does either yet. A payment names the agent that
+        // asked and is history either way.
+        b"payments_instruments" | b"payments_ledger" => Orphaned,
+
         _ => return None,
     })
 }
@@ -1358,6 +1402,13 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // recreated context's personas are new DIDs and cannot reach them; a
         // consumed invitation must stay consumed (single use).
         b"room_groups" | b"room_invitations" => Retained,
+
+        // An instrument is its owner's, scoped to contexts but not held in
+        // one, and its payments are a financial record that outlives any
+        // context. An instrument scoped to a deleted context is usable in a
+        // context recreated at the same path: the payments handlers must
+        // withdraw that scope when the context goes (payments-tasks.md W7).
+        b"payments_instruments" | b"payments_ledger" => Retained,
 
         // ---- Expire on their own ----------------------------------------
         // Live sessions keep the context in their access token's `contexts`

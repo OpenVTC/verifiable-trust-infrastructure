@@ -12038,8 +12038,11 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "vta-keyspaces",
+ "vti-common",
  "zeroize",
 ]
 

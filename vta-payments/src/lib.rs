@@ -28,6 +28,10 @@
 //!   and the checks every checkout protocol passes.
 //! - [`mpp`]: the Machine Payments Protocol on the wire for card charges:
 //!   the challenge, the credential and the receipt. No HTTP and no key.
+//! - [`store`]: the instruments, mandates, ledgers and payments at rest, with
+//!   the compare-and-set that makes one instrument one writer.
+//! - [`mpp_checkout`]: [`mpp_checkout::MppCheckout`], the checkout protocol that
+//!   pays a seller over MPP through an [`http::HttpFetch`].
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -54,6 +58,7 @@ pub mod checkout_conformance;
 pub mod conformance;
 pub mod engine;
 pub mod guard;
+pub mod http;
 pub mod identity;
 pub mod ledger;
 pub mod limits;
@@ -61,10 +66,12 @@ pub mod mandate;
 pub mod model;
 pub mod money;
 pub mod mpp;
+pub mod mpp_checkout;
 pub mod rail;
 pub mod router;
 pub mod simulated;
 pub mod simulated_seller;
+pub mod store;
 pub mod wallet_link;
 
 #[cfg(test)]
