@@ -3882,6 +3882,14 @@ mod reserved_template_vars_tests {
             &self,
             template_vars: HashMap<String, Value>,
         ) -> Result<CreateDidWebvhResultBody, AppError> {
+            self.create_from(TEMPLATE, template_vars).await
+        }
+
+        async fn create_from(
+            &self,
+            template: &str,
+            template_vars: HashMap<String, Value>,
+        ) -> Result<CreateDidWebvhResultBody, AppError> {
             let config = test_app_config(self.ts.data_dir.clone());
             let deps = CreateDidWebvhDeps {
                 keys_ks: &self.ts.keys_ks,
@@ -3919,7 +3927,7 @@ mod reserved_template_vars_tests {
                     pre_derived: None,
                     signing_key_id: None,
                     ka_key_id: None,
-                    template: Some(TEMPLATE.into()),
+                    template: Some(template.into()),
                     template_context: None,
                     template_vars,
                     is_vta_identity: false,
@@ -3990,6 +3998,81 @@ mod reserved_template_vars_tests {
             fx.held_keys().await.is_empty(),
             "a refused request mints no key"
         );
+    }
+
+    /// A community minted from the built-in `vtc-host` publishes the X-Wing key
+    /// derived from its X25519 secret, after that key, and a DIDComm or TSP
+    /// peer still finds the X25519 key: TDK's TSP resolver takes the first
+    /// `keyAgreement` method that decodes as X25519, and its DIDComm key
+    /// negotiation skips a method it cannot read. A peer that broke on the
+    /// unknown method would lose the community altogether, so this runs the
+    /// real resolver and negotiation on the minted document.
+    #[tokio::test]
+    async fn a_vtc_host_community_publishes_xwing_and_peers_still_find_its_x25519_key() {
+        use affinidi_crypto::jose::key_agreement::Curve;
+        use affinidi_did_common::key_negotiation::{DEFAULT_CURVE_PREFERENCE, negotiate_authcrypt};
+
+        let fx = Fx::new().await;
+        let created = fx
+            .create_from(
+                "vtc-host",
+                vars(&[("URL", json!("https://vtc.example.com"))]),
+            )
+            .await
+            .expect("create");
+        let did = created.did.clone();
+        let doc = created.did_document.expect("document");
+
+        let ka: Vec<&str> = doc["keyAgreement"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap())
+            .collect();
+        let method = |id: &str| {
+            doc["verificationMethod"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|vm| vm["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(ka.len(), 2, "{doc}");
+        assert_eq!(method(ka[0])["type"], "Multikey", "X25519 first");
+        let xwing = method(ka[1]);
+        assert_eq!(
+            xwing["type"],
+            vta_sdk::sealed_transfer::xwing_vm::XWING_KEY_AGREEMENT_TYPE
+        );
+
+        let x25519_mb = method(ka[0])["publicKeyMultibase"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let document: affinidi_did_common::Document =
+            serde_json::from_value(doc.clone()).expect("a DID document");
+
+        // DIDComm: negotiation lands on the X25519 key.
+        let found =
+            negotiate_authcrypt(&[Curve::X25519], &document, &ka, &DEFAULT_CURVE_PREFERENCE)
+                .expect("an X25519 recipient key");
+        assert_eq!(found.recipient_kid, ka[0]);
+
+        // TSP: the resolver reads the X25519 key as the encryption key.
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        client.add_did_document(&did, document).await;
+        let vid = affinidi_tsp::DidVidResolver::new(client)
+            .resolve_did(&did)
+            .await
+            .expect("TSP resolves the community");
+        // A multikey: the varint of `x25519-pub` (0xec 0x01), then the key.
+        let (_, multikey) = multibase::decode(&x25519_mb).unwrap();
+        assert_eq!(&multikey[..2], &[0xec, 0x01]);
+        assert_eq!(vid.encryption_key.as_slice(), &multikey[2..]);
     }
 
     /// The same request without the reserved names succeeds, and every key the

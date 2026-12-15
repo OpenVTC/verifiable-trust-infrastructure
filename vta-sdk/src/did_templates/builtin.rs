@@ -109,6 +109,14 @@ pub fn load_embedded(name: &str) -> Result<DidTemplate, TemplateError> {
 /// The `vtc-host` slot `vtc-host-classical` leaves out.
 pub(super) const VTC_HOST_PQ_SLOT: &str = "pq-signing";
 
+/// The `vtc-host` X-Wing key-agreement slot `vtc-host-classical` also leaves
+/// out: a did:webs key state designates only keys it carries, and an X-Wing
+/// key is derived beside one, never carried (CONVENTIONS §7).
+pub(super) const VTC_HOST_PQ_KA_SLOT: &str = "pq-ka";
+
+/// The `@context` entry `vtc-host` defines its X-Wing method's type in.
+const XWING_TERM: &str = "XWingKeyAgreementKey2026";
+
 /// `vtc-host` without its post-quantum second signing key: the VTC identity a
 /// DID method that holds one signing key can carry.
 ///
@@ -127,11 +135,16 @@ pub(super) const VTC_HOST_PQ_SLOT: &str = "pq-signing";
 fn vtc_host_classical() -> Result<DidTemplate, TemplateError> {
     let mut value: Value = serde_json::from_str(VTC_HOST)?;
     without_key_slot(&mut value, VTC_HOST_PQ_SLOT)?;
+    without_key_slot(&mut value, VTC_HOST_PQ_KA_SLOT)?;
+    if let Some(context) = value["document"]["@context"].as_array_mut() {
+        context.retain(|e| !e.as_object().is_some_and(|o| o.contains_key(XWING_TERM)));
+    }
     value["name"] = Value::from("vtc-host-classical");
     value["methods"] = serde_json::json!(["webvh", "web", "webs"]);
     value["description"] = Value::from(
         "Verifiable Trust Community (VTC) service identity with one signing key: vtc-host \
-         without its post-quantum second signing key (pq-signing), so an Ed25519 signing key \
+         without its post-quantum second signing key (pq-signing) or its X-Wing key-agreement \
+         key (pq-ka), so an Ed25519 signing key \
          (authentication and assertionMethod) and an X25519 key-agreement key, with every \
          vtc-host service and variable. For a VTC whose DID method holds one signing key — a \
          level-1 did:webs (CONVENTIONS.md 0.2 §9.2 refuses vtc-host's second signing slot) — \
@@ -259,6 +272,7 @@ mod tests {
         assert_eq!(classical.defaults, full.defaults);
         let mut slots = full.key_slots();
         assert!(slots.remove(VTC_HOST_PQ_SLOT).is_some());
+        assert!(slots.remove(VTC_HOST_PQ_KA_SLOT).is_some());
         assert_eq!(
             classical.key_slots().keys().collect::<Vec<_>>(),
             slots.keys().collect::<Vec<_>>()
@@ -270,20 +284,30 @@ mod tests {
             ("SIGNING_KEY_MB", "z6MkSigning"),
             ("KA_KEY_MB", "z6LSKa"),
             ("PQ_SIGNING_KEY_MB", "zPq"),
+            ("PQ_KA_KEY_MB", "zXWing"),
             ("URL", "https://vtc.example"),
         ] {
             vars.insert_string(k, v);
         }
         let mut want = full.render(&vars).unwrap();
         let pq = "did:webvh:QmScid:vtc.example#key-2";
+        let xwing = "did:webvh:QmScid:vtc.example#key-3";
         want["verificationMethod"]
             .as_array_mut()
             .unwrap()
-            .retain(|vm| vm["id"] != pq);
+            .retain(|vm| vm["id"] != pq && vm["id"] != xwing);
         want["assertionMethod"]
             .as_array_mut()
             .unwrap()
             .retain(|r| r != pq);
+        want["keyAgreement"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r != xwing);
+        want["@context"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| !e.is_object());
         assert_eq!(classical.render(&vars).unwrap(), want);
     }
 

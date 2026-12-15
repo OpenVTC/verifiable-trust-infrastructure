@@ -448,6 +448,10 @@ aes-gcm = { workspace = true }
 hmac = { workspace = true }
 
 [dev-dependencies]
+# TDK's own TSP resolver, already in the tree through the messaging SDK: the
+# check that a `vtc-host` document listing an X-Wing key still resolves to its
+# X25519 key for a TSP peer.
+affinidi-tsp = "0.7"
 # `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
 # they hold.
 vti-webauthn = { path = "../vti-webauthn", version = "0.6", features = ["test-store"] }

@@ -23,6 +23,12 @@ minutes, and never uses one for another room or the bucket as a whole
 (`vtc/storage/configs/create/0.3`, "Room-scoped credentials"). If it cannot get one,
 the operation fails — it never falls back to the unscoped identity or key.
 
+With `vta-account` the VTA seals each credential to the community: sealed transfer v2
+(X-Wing) when the community's DID publishes an `XWingKeyAgreementKey2026` key, v1 when
+it does not (`external/credentials/issue/0.4`). A community minted from `vtc-host`
+publishes one, and then refuses a v1 answer, so its VTA must serve `issue/0.4` (Fig does
+not). What a VTA's floor refuses is under [the sealed-transfer floor](#the-sealed-transfer-floor).
+
 **`sealed` does not protect the credential from whoever operates this machine.** The
 process must be able to use the key, so an operator with access to the process or
 its secret store can reconstruct it. It protects against every administrator through

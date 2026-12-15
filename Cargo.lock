@@ -12167,6 +12167,7 @@ dependencies = [
  "affinidi-tdk",
  "affinidi-tdk-common",
  "affinidi-time",
+ "affinidi-tsp",
  "affinidi-vc",
  "agent-names",
  "async-trait",
