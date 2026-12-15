@@ -1901,6 +1901,9 @@ When adding a flow, add it here and a line to the root index.
   `operations::payments::StripeAccountRail` — never put the key in config,
   never cache it past a change of the account's secret, and answer
   "unavailable" (never a refusal) while the account cannot supply one.
+  `[payments.stripe] test_mode` (default off) and the key's mode must agree,
+  and the seller's challenge is read in that mode: never let a test key run
+  a VTA set for live mode, or the reverse.
   A payment left waiting is put to the instrument's owner alone
   (`trust_tasks/payments/approval.rs`): one bound `task-consent/request`
   with the `payment.authorize` effect, built from what the VTA fetched from

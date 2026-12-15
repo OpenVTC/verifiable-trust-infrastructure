@@ -78,11 +78,22 @@ impl PaymentsState {
             if let Some(stripe) = &config.stripe {
                 rails.push(Arc::new(StripeAccountRail::new(stripe, keys)?));
             }
-            // Plain MPP over HTTPS, in live mode: a seller's test-mode
-            // challenge is refused.
+            // Plain MPP over HTTPS, in the mode the Stripe rail runs in: a
+            // seller's challenge for the other mode is refused. Live unless
+            // `[payments.stripe] test_mode` says otherwise.
+            let test_mode = config
+                .stripe
+                .as_ref()
+                .is_some_and(|stripe| stripe.test_mode);
+            if test_mode {
+                tracing::warn!(
+                    "[payments.stripe] test_mode = true: only a Stripe test key and \
+                     sellers in test mode are used. No money moves."
+                );
+            }
             (
                 rails,
-                Arc::new(MppCheckout::new(ForeignFetch, chrono::Utc::now, true)),
+                Arc::new(MppCheckout::new(ForeignFetch, chrono::Utc::now, !test_mode)),
             )
         };
         let engine = EngineConfig {
@@ -161,6 +172,7 @@ pub struct StripeAccountRail {
     account: String,
     enrol_return_url: String,
     currencies: Vec<Currency>,
+    test_mode: bool,
     built: tokio::sync::Mutex<Option<(String, Arc<StripeRail<ForeignFetch>>)>>,
 }
 
@@ -188,6 +200,7 @@ impl StripeAccountRail {
             account: config.account.clone(),
             enrol_return_url: config.enrol_return_url.clone(),
             currencies,
+            test_mode: config.test_mode,
             built: tokio::sync::Mutex::new(None),
         })
     }
@@ -249,6 +262,15 @@ impl StripeAccountRail {
         )
         // Not a restricted key. The reason never names the key.
         .map_err(|_| unavailable("the secret is not a Stripe restricted key"))?;
+        // The key and the setting must agree: a test key never runs a VTA
+        // set for live mode, and a live key never one set for test mode.
+        if rail.livemode() == self.test_mode {
+            return Err(unavailable(if self.test_mode {
+                "test_mode is on and the key is a live-mode key"
+            } else {
+                "the key is a test-mode key and test_mode is off"
+            }));
+        }
         let rail = Arc::new(rail);
         *built = Some((info.fingerprint.clone(), rail.clone()));
         Ok(rail)
@@ -341,9 +363,14 @@ mod tests {
     use vta_external::static_secret::{STRIPE_BASE_URL, STRIPE_DRIVER};
 
     fn rail(state: &crate::server::AppState) -> StripeAccountRail {
+        rail_in(state, true)
+    }
+
+    fn rail_in(state: &crate::server::AppState, test_mode: bool) -> StripeAccountRail {
         let config: crate::config::StripePaymentsConfig = serde_json::from_value(json!({
             "context": "home", "account": "stripe",
             "enrol_return_url": "https://wallet.example/enrolled",
+            "test_mode": test_mode,
         }))
         .unwrap();
         StripeAccountRail::new(
@@ -418,6 +445,32 @@ mod tests {
         // A new secret is a new rail.
         account(&state, "active", Some("rk_test_abcdef")).await;
         assert!(!Arc::ptr_eq(&first, &rail.rail().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_stripe_key_and_the_test_mode_setting_must_agree() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        // Absent means live.
+        let config: crate::config::StripePaymentsConfig = serde_json::from_value(json!({
+            "context": "home", "account": "stripe",
+            "enrol_return_url": "https://wallet.example/enrolled",
+        }))
+        .unwrap();
+        assert!(!config.test_mode);
+
+        account(&state, "active", Some("rk_test_abc")).await;
+        assert!(matches!(
+            rail_in(&state, false).rail().await,
+            Err(RailError::Unavailable)
+        ));
+        assert!(rail_in(&state, true).rail().await.is_ok());
+
+        account(&state, "active", Some("rk_live_abc")).await;
+        assert!(matches!(
+            rail_in(&state, true).rail().await,
+            Err(RailError::Unavailable)
+        ));
+        assert!(rail_in(&state, false).rail().await.is_ok());
     }
 
     #[tokio::test]

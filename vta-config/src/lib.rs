@@ -116,6 +116,14 @@ pub struct StripePaymentsConfig {
     /// The ISO 4217 currencies tokens are issued in. Default `["USD"]`.
     #[serde(default = "default_stripe_currencies")]
     pub currencies: Vec<String>,
+    /// Run against Stripe's test mode: no money moves. Default false.
+    ///
+    /// The setting and the key must agree. With it on, only a test key
+    /// (`rk_test_…`) is used and only a seller in test mode is paid; with it
+    /// off, only a live key and a seller in live mode. A key of the other
+    /// mode leaves the rail unavailable.
+    #[serde(default)]
+    pub test_mode: bool,
 }
 
 fn default_stripe_currencies() -> Vec<String> {

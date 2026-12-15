@@ -33,7 +33,13 @@ context = "home"                 # the context of the external account below
 account = "stripe"               # that account's id
 enrol_return_url = "https://wallet.example/enrolled"   # https only
 currencies = ["USD"]
+test_mode = false                # true: Stripe test mode, no money moves
 ```
+
+`test_mode` and the key must agree. With it on, only a test key (`rk_test_…`)
+is used and only a seller in Stripe test mode is paid; with it off (the
+default), only a live key and a seller in live mode. A key of the other mode
+leaves the rail unavailable, and the log says why.
 
 With no `[payments.stripe]` no rail runs: the tasks are served, and nothing
 can be enrolled or paid. `simulated = true` runs a simulated rail and seller

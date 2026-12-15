@@ -152,7 +152,8 @@ impl<H: HttpFetch> StripeRail<H> {
         })
     }
 
-    fn livemode(&self) -> bool {
+    /// Whether the rail's key is a live-mode key.
+    pub fn livemode(&self) -> bool {
         self.config.restricted_key.starts_with("rk_live_")
     }
 
