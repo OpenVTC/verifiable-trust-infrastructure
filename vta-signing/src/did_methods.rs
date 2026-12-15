@@ -179,13 +179,14 @@ pub fn signer_methods(did: &str, document: &Value) -> Vec<SignerMethod> {
 }
 
 /// The methods of a `did:key`, read from the identifier itself: one Ed25519
-/// or ML-DSA key, listed under every signing relationship.
+/// or ML-DSA key, listed under every signing relationship, as `#<key id>`
+/// or, for a base64url ML-DSA did:key, `#vm` (w3c-ccg/did-key-spec#78).
 pub fn did_key_methods(did: &str) -> Option<Vec<SignerMethod>> {
     let mb = did.strip_prefix("did:key:")?;
     // An X25519 or P-256 did:key makes no document proof here.
     let key = proof_key(PublicKey::from_did_key(mb).ok()?)?;
     Some(vec![SignerMethod {
-        id: format!("{did}#{mb}"),
+        id: crate::key::did_key_vm(did)?,
         key,
         purposes: DOCUMENT_PROOF_PURPOSES.to_vec(),
     }])

@@ -16,7 +16,7 @@
 //!   [`RoomKeySigner`], which reaches the key only through `keys::sign_payload` — the same
 //!   path, and the same custody gates, that mint the room's credentials.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use affinidi_data_integrity::DataIntegrityProof;
@@ -85,22 +85,103 @@ pub async fn retain_delivery(
     groups.persist().await
 }
 
-/// Every outstanding delivery, in key order. A row that does not read is one no build can
-/// act on, and is dropped rather than retried forever.
+/// The audit action of an outstanding delivery this build cannot read.
+pub const UNREADABLE_DELIVERY_ACTION: &str = "rooms.owner.register.delivery-unreadable";
+
+/// What an operator does about an outstanding delivery this build cannot read.
+pub const UNREADABLE_DELIVERY_REMEDY: &str = "run a build that can read it, or re-deliver \
+     with rooms/owner/revoke, which overwrites it";
+
+/// The unreadable delivery rows already reported, by store key: held by the caller beside
+/// the store it reads (the redelivery sweeper keeps one per store it sweeps), so a second
+/// store in the same process reports its own rows.
+#[derive(Debug, Default)]
+pub struct UnreadableDeliveries {
+    reported: HashSet<Vec<u8>>,
+}
+
+impl UnreadableDeliveries {
+    /// Whether the row at `key` has been reported and is still unreadable.
+    pub fn reported(&self, key: &[u8]) -> bool {
+        self.reported.contains(key)
+    }
+}
+
+/// Every outstanding delivery this build reads, in key order.
+///
+/// A row that does not read is **skipped and kept**, never removed. It stands for a list a
+/// host may still lack (`rooms/owner/register/0.2` item 4), and "this build cannot read it"
+/// is no evidence that the host has it: the row may have been written by a newer build
+/// (a rollback after an upgrade), or caught by a partly applied restore. Removing it would
+/// leave the host serving the room without its withdrawals, for good; keeping it costs a
+/// read per sweep, and a build that reads it delivers it. It is not attempted here, so no
+/// backoff is kept for it.
+///
+/// Each such row is reported once while it stays unreadable, as `reports` records: an
+/// `error` with `security_alert`, and one audit entry ([`UNREADABLE_DELIVERY_ACTION`])
+/// naming the room and host, both carrying [`UNREADABLE_DELIVERY_REMEDY`]. An audit write
+/// that fails is tried again at the next read. A row that reads again, or is gone, leaves
+/// `reports`, so one that later becomes unreadable again is reported again. No operation
+/// removes the row; that is left to an operator.
 pub async fn outstanding_deliveries(
     groups: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    reports: &mut UnreadableDeliveries,
 ) -> Result<Vec<OutstandingDelivery>, AppError> {
     let mut out = Vec::new();
+    let mut unreadable = HashSet::new();
     for (key, raw) in groups.prefix_iter_raw(DELIVERY_PREFIX).await? {
         match serde_json::from_slice::<OutstandingDelivery>(&raw) {
             Ok(d) => out.push(d),
             Err(e) => {
-                tracing::warn!(error = %e, "an outstanding revocation-list delivery does not read; dropped");
-                groups.remove(key).await?;
+                if !reports.reported.contains(&key) && report_unreadable(audit, &key, &e).await {
+                    reports.reported.insert(key.clone());
+                }
+                unreadable.insert(key);
             }
         }
     }
+    reports.reported.retain(|k| unreadable.contains(k));
     Ok(out)
+}
+
+/// Report the unreadable delivery row at `key`. Returns whether the audit entry landed.
+async fn report_unreadable(
+    audit: &vta_audit::SharedAuditSink,
+    key: &[u8],
+    e: &serde_json::Error,
+) -> bool {
+    let raw_key = String::from_utf8_lossy(key);
+    let resource = raw_key.strip_prefix(DELIVERY_PREFIX).unwrap_or(&raw_key);
+    let (room, host) = resource.split_once('|').unwrap_or((resource, ""));
+    tracing::error!(room = %room, host = %host, error = %e, security_alert = true,
+        remedy = UNREADABLE_DELIVERY_REMEDY,
+        "an outstanding revocation-list delivery does not read in this build; it is kept and \
+         not attempted, and until it is delivered the host may serve the room without its \
+         withdrawals");
+    let detail = format!(
+        "the delivery record does not read in this build; kept: {e}. Remedy: \
+         {UNREADABLE_DELIVERY_REMEDY}"
+    );
+    match vta_audit::record_with_detail(
+        audit,
+        UNREADABLE_DELIVERY_ACTION,
+        vta_audit::SYSTEM_ACTOR,
+        Some(resource),
+        "failure",
+        None,
+        None,
+        Some(&detail),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!(room = %room, host = %host, error = %err,
+                "could not audit an unreadable revocation-list delivery; trying again next read");
+            false
+        }
+    }
 }
 
 /// The outstanding delivery of `room_id`'s list to `host`, if there is one.
@@ -356,6 +437,57 @@ mod tests {
         (dir, ks)
     }
 
+    /// An audit sink that keeps what it is given, for a test to count, and refuses the next
+    /// `.1` writes.
+    #[derive(Default)]
+    struct Recorded(
+        Mutex<Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry>>,
+        std::sync::atomic::AtomicUsize,
+    );
+
+    impl Recorded {
+        fn unreadable(&self) -> Vec<vta_sdk::protocols::audit_management::list::AuditLogEntry> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.action == UNREADABLE_DELIVERY_ACTION)
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl vta_audit::AuditSink for Recorded {
+        async fn record(
+            &self,
+            entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+        ) -> Result<(), AppError> {
+            use std::sync::atomic::Ordering;
+            if self
+                .1
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(AppError::Internal("the audit sink is unavailable".into()));
+            }
+            self.0.lock().unwrap().push(entry.clone());
+            Ok(())
+        }
+    }
+
+    /// Write `raw` as the delivery row of `room_id` to `host`, as another build would.
+    async fn put_row(groups: &KeyspaceHandle, room_id: &str, host: &str, raw: &[u8]) -> String {
+        let key = delivery_key(room_id, host);
+        groups.insert_raw(key.clone(), raw.to_vec()).await.unwrap();
+        key
+    }
+
+    fn recorded() -> (Arc<Recorded>, vta_audit::SharedAuditSink) {
+        let r = Arc::new(Recorded::default());
+        (r.clone(), r)
+    }
+
     fn pk(p: &Party) -> Vec<u8> {
         vta_sdk::did_key::decode_ed25519_public_key_multibase(
             p.did.strip_prefix("did:key:").unwrap(),
@@ -453,9 +585,13 @@ mod tests {
             sequence: 3,
             persona: "did:example:owner".into(),
         };
+        let (_, audit) = recorded();
+        let mut reports = UnreadableDeliveries::default();
         retain_delivery(&groups, &d).await.unwrap();
         assert_eq!(
-            outstanding_deliveries(&groups).await.unwrap(),
+            outstanding_deliveries(&groups, &audit, &mut reports)
+                .await
+                .unwrap(),
             vec![d.clone()]
         );
         assert!(
@@ -473,6 +609,170 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(outstanding_deliveries(&groups).await.unwrap().is_empty());
+        assert!(
+            outstanding_deliveries(&groups, &audit, &mut reports)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// `rooms/owner/register/0.2` item 4: a delivery record this build cannot read — one
+    /// written by a newer build, or caught by a partly applied restore — still stands for a
+    /// list the host may lack. It is kept and not returned, it is reported once while it
+    /// stays unreadable, with the remedy, and a readable record beside it is still returned.
+    #[tokio::test]
+    async fn an_unreadable_delivery_is_kept_and_audited_once_not_dropped() {
+        let (_d, groups) = ks().await;
+        let (seen, audit) = recorded();
+        let mut reports = UnreadableDeliveries::default();
+        let room = "did:example:room";
+        let valid = OutstandingDelivery {
+            room_id: room.into(),
+            host: "did:example:host-a".into(),
+            sequence: 2,
+            persona: "did:example:owner".into(),
+        };
+        retain_delivery(&groups, &valid).await.unwrap();
+        // A newer build's record: a field this build's `deny_unknown_fields` refuses.
+        let raw = serde_json::json!({
+            "roomId": room, "host": "did:example:host-b", "sequence": 3,
+            "persona": "did:example:owner", "attempts": 4,
+        });
+        let newer = put_row(
+            &groups,
+            room,
+            "did:example:host-b",
+            &serde_json::to_vec(&raw).unwrap(),
+        )
+        .await;
+        // A partly restored one: not JSON at all.
+        let torn = put_row(&groups, room, "did:example:host-c", b"{\"roomId\":").await;
+
+        for _ in 0..3 {
+            assert_eq!(
+                outstanding_deliveries(&groups, &audit, &mut reports)
+                    .await
+                    .unwrap(),
+                vec![valid.clone()],
+                "only the readable record is returned"
+            );
+        }
+
+        for key in [&newer, &torn] {
+            assert!(
+                groups.get_raw(key.clone()).await.unwrap().is_some(),
+                "an unreadable record is kept: {key}"
+            );
+            assert!(reports.reported(key.as_bytes()));
+        }
+        let unreadable = seen.unreadable();
+        assert_eq!(
+            unreadable.len(),
+            2,
+            "one audit entry per record, however many reads"
+        );
+        for host in ["did:example:host-b", "did:example:host-c"] {
+            let resource = format!("{room}|{host}");
+            let rows: Vec<_> = unreadable
+                .iter()
+                .filter(|e| e.resource.as_deref() == Some(resource.as_str()))
+                .collect();
+            assert_eq!(rows.len(), 1, "audited once: {resource}");
+            assert!(
+                rows[0]
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains(UNREADABLE_DELIVERY_REMEDY)),
+                "the audit entry names the remedy"
+            );
+        }
+        assert_eq!(seen.0.lock().unwrap().len(), 2, "nothing else is audited");
+    }
+
+    /// The record of what was reported is held per store, not per process: a second store
+    /// with a row under the same room and host reports its own.
+    #[tokio::test]
+    async fn a_second_store_reports_its_own_unreadable_row() {
+        let (seen, audit) = recorded();
+        let (_d1, first) = ks().await;
+        let (_d2, second) = ks().await;
+        put_row(&first, "did:example:room", "did:example:host", b"{").await;
+        put_row(&second, "did:example:room", "did:example:host", b"{").await;
+        let mut first_reports = UnreadableDeliveries::default();
+        let mut second_reports = UnreadableDeliveries::default();
+        outstanding_deliveries(&first, &audit, &mut first_reports)
+            .await
+            .unwrap();
+        outstanding_deliveries(&second, &audit, &mut second_reports)
+            .await
+            .unwrap();
+        assert_eq!(seen.unreadable().len(), 2);
+    }
+
+    /// A row that reads again, or is gone, is forgotten, so one that later becomes
+    /// unreadable again is reported again.
+    #[tokio::test]
+    async fn a_row_unreadable_again_is_reported_again() {
+        let (_d, groups) = ks().await;
+        let (seen, audit) = recorded();
+        let mut reports = UnreadableDeliveries::default();
+        let key = put_row(&groups, "did:example:room", "did:example:host", b"{").await;
+        outstanding_deliveries(&groups, &audit, &mut reports)
+            .await
+            .unwrap();
+        assert_eq!(seen.unreadable().len(), 1);
+
+        // A build that reads it re-delivered it: the row is readable now.
+        let d = OutstandingDelivery {
+            room_id: "did:example:room".into(),
+            host: "did:example:host".into(),
+            sequence: 4,
+            persona: "did:example:owner".into(),
+        };
+        retain_delivery(&groups, &d).await.unwrap();
+        assert_eq!(
+            outstanding_deliveries(&groups, &audit, &mut reports)
+                .await
+                .unwrap(),
+            vec![d]
+        );
+        assert!(!reports.reported(key.as_bytes()));
+
+        put_row(&groups, "did:example:room", "did:example:host", b"{").await;
+        outstanding_deliveries(&groups, &audit, &mut reports)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.unreadable().len(),
+            2,
+            "unreadable again, reported again"
+        );
+    }
+
+    /// An audit write that fails is tried again at the next read, and once it lands the row
+    /// is not reported again.
+    #[tokio::test]
+    async fn a_failed_audit_of_an_unreadable_row_is_retried() {
+        let (_d, groups) = ks().await;
+        let seen = Arc::new(Recorded::default());
+        seen.1.store(1, std::sync::atomic::Ordering::SeqCst);
+        let audit: vta_audit::SharedAuditSink = seen.clone();
+        let mut reports = UnreadableDeliveries::default();
+        let key = put_row(&groups, "did:example:room", "did:example:host", b"{").await;
+
+        outstanding_deliveries(&groups, &audit, &mut reports)
+            .await
+            .unwrap();
+        assert!(seen.unreadable().is_empty(), "the first write was refused");
+        assert!(!reports.reported(key.as_bytes()));
+
+        for _ in 0..2 {
+            outstanding_deliveries(&groups, &audit, &mut reports)
+                .await
+                .unwrap();
+        }
+        assert_eq!(seen.unreadable().len(), 1, "retried once, then not again");
+        assert!(reports.reported(key.as_bytes()));
     }
 }

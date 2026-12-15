@@ -654,6 +654,46 @@ async fn founding_member(
     )))
 }
 
+/// Why a [`HostCall`] could not be made as the owner persona.
+#[derive(Debug)]
+pub(super) enum HostCallError {
+    /// The persona's DID document lists no key this agent holds under `authentication`, so
+    /// no request can be signed as it (VTI-KEY-081). Only a change to that document ends
+    /// it: retrying on a timer does not.
+    NoRequestKey(String),
+    /// Anything else — no `admin` grant stored for the persona yet, a read that failed.
+    Other(AppError),
+}
+
+impl From<AppError> for HostCallError {
+    fn from(e: AppError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl std::fmt::Display for HostCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRequestKey(why) => f.write_str(why),
+            Self::Other(e) => e.fmt(f),
+        }
+    }
+}
+
+/// The key every request is signed with as `owner`: the one its document lists under
+/// `authentication` ([`crate::operations::room_act::authentication_key`]), its absence
+/// kept apart from a failed read.
+async fn request_key(
+    state: &AppState,
+    auth: &AuthClaims,
+    owner: &str,
+) -> Result<crate::operations::persona::PersonaKey, HostCallError> {
+    use crate::operations::room_act::{held_authentication_key, no_authentication_key};
+    held_authentication_key(state, auth, owner)
+        .await?
+        .ok_or_else(|| HostCallError::NoRequestKey(no_authentication_key(owner)))
+}
+
 /// What `add`, `remove` and `renew` need to speak to a host **as the owner's persona**.
 ///
 /// `rooms/owner/group/{add,remove,renew}` have the key holder speak "to the host as its
@@ -702,11 +742,25 @@ impl<'a> HostCall<'a> {
             Ok(m) => m,
             Err(e) => return Err(app_error_to_reject(doc, e)),
         };
-        let request_key =
-            match crate::operations::room_act::authentication_key(state, auth, &owner.did).await {
-                Ok(k) => k,
-                Err(e) => return Err(app_error_to_reject(doc, e)),
-            };
+        // No declared code fits an owner persona this agent cannot sign a request as.
+        // `noAuthority` means no `admin` credential is held — here it is, and a client
+        // switching on that code would send its user for a grant they already have. So this
+        // stays the generic refusal, saying what is missing, until the specification
+        // declares a code for it (a dtgwg-trust-tasks-tf change to the four owner tasks).
+        let request_key = match request_key(state, auth, &owner.did).await {
+            Ok(k) => k,
+            Err(HostCallError::NoRequestKey(e)) => {
+                return Err(app_error_to_reject(
+                    doc,
+                    AppError::Forbidden(format!(
+                        "this agent cannot speak to a host as room `{room_id}`'s owner: {e}. \
+                         List a key it holds for the persona under `authentication` in the \
+                         persona's DID document"
+                    )),
+                ));
+            }
+            Err(HostCallError::Other(e)) => return Err(app_error_to_reject(doc, e)),
+        };
         Ok(Self {
             state,
             auth,
@@ -720,18 +774,19 @@ impl<'a> HostCall<'a> {
 
     /// [`Self::as_owner`] as a plain error, for a caller with no request to answer — the
     /// revocation-list redelivery sweeper — and narrowed to `persona` when it is named.
+    /// [`HostCallError::NoRequestKey`] keeps apart the one refusal that waiting does not
+    /// end.
     pub(super) async fn for_persona(
         state: &'a AppState,
         auth: &'a AuthClaims,
         resolver: &'a affinidi_did_resolver_cache_sdk::DIDCacheClient,
         room_id: &'a str,
         persona: Option<&str>,
-    ) -> Result<Self, AppError> {
+    ) -> Result<Self, HostCallError> {
         let owner =
             crate::operations::room_oracle::principal_named(state, auth, room_id, persona).await?;
         let owner_member = room_member::member_as(state, auth, room_id, &owner.did).await?;
-        let request_key =
-            crate::operations::room_act::authentication_key(state, auth, &owner.did).await?;
+        let request_key = request_key(state, auth, &owner.did).await?;
         Ok(Self {
             state,
             auth,
@@ -2080,14 +2135,88 @@ mod tests {
         state: AppState,
         _dir: tempfile::TempDir,
         member: String,
+        /// The owner persona's DID document, when it is a `did:webvh` — for a test resolver
+        /// to serve as a host would resolve it.
+        #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
+        member_document: Option<Value>,
         room: Party,
         room_key: String,
         host: StubHost,
     }
 
     async fn owner() -> Owner {
+        owner_as(OwnerPersona::DidKey).await
+    }
+
+    /// The shape of the owner's persona.
+    #[derive(Clone, Copy)]
+    enum OwnerPersona {
+        /// A `did:key`, whose one key serves every purpose.
+        DidKey,
+        /// A key-role `did:webvh`: its operational key under `authentication` alone, its
+        /// attestation key under `assertionMethod` alone.
+        #[cfg(feature = "webvh")]
+        KeyRole,
+        /// A `did:webvh` whose one key is under `assertionMethod` alone.
+        #[cfg(feature = "webvh")]
+        AssertionOnly,
+    }
+
+    /// A `did:webvh` persona of `shape`, minted in context `rooms`. Returns its DID and its
+    /// document.
+    #[cfg(feature = "webvh")]
+    async fn webvh_persona(state: &AppState, shape: OwnerPersona) -> (String, Value) {
+        use crate::operations::persona::test_fixture as fx;
+        crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
+            .await
+            .expect("create context");
+        let p = match shape {
+            OwnerPersona::KeyRole => {
+                fx::key_role_webvh_persona(
+                    &state.keys_ks,
+                    &state.internal_ks,
+                    &state.contexts_ks,
+                    &state.acl_ks,
+                    &state.webvh_ks,
+                    &state.key_engine,
+                    &state.audit_sink,
+                    "rooms",
+                    "key-role-owner",
+                )
+                .await
+            }
+            OwnerPersona::AssertionOnly => {
+                fx::assertion_only_webvh_persona(
+                    &state.keys_ks,
+                    &state.internal_ks,
+                    &state.contexts_ks,
+                    &state.acl_ks,
+                    &state.webvh_ks,
+                    &state.key_engine,
+                    &state.audit_sink,
+                    "rooms",
+                    "assertion-only-owner",
+                )
+                .await
+            }
+            OwnerPersona::DidKey => unreachable!("not a did:webvh"),
+        };
+        (p.did, p.document)
+    }
+
+    async fn owner_as(shape: OwnerPersona) -> Owner {
         let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
-        let member = crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await;
+        let (member, member_document) = match shape {
+            OwnerPersona::DidKey => (
+                crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await,
+                None,
+            ),
+            #[cfg(feature = "webvh")]
+            OwnerPersona::KeyRole | OwnerPersona::AssertionOnly => {
+                let (did, document) = webvh_persona(&state, shape).await;
+                (did, Some(document))
+            }
+        };
         let room_signing = crate::test_support::seed_holder_key(&state, ROOM_KEY_PATH, None).await;
         let room_key = format!(
             "{room_signing}#{}",
@@ -2136,6 +2265,7 @@ mod tests {
             state,
             _dir: dir,
             member,
+            member_document,
             room,
             room_key,
             host,
@@ -3762,6 +3892,141 @@ mod tests {
         assert_eq!(leaf["proof"]["proofPurpose"], "assertionMethod", "{leaf}");
     }
 
+    /// A resolver serving `o`'s owner persona document, checking each key against the
+    /// purpose a proof declares, as a host resolves the owner (VTI-KEY-022).
+    #[cfg(feature = "webvh")]
+    async fn owner_resolver(o: &Owner) -> vti_common::auth::TrustTaskVmResolver {
+        let mut cache = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .expect("resolver");
+        cache
+            .add_did_document(
+                &o.member,
+                serde_json::from_value(o.member_document.clone().expect("a did:webvh owner"))
+                    .unwrap(),
+            )
+            .await;
+        vti_common::auth::TrustTaskVmResolver::new(cache)
+    }
+
+    /// The Ed25519 key `o`'s owner document publishes as `#fragment`.
+    #[cfg(feature = "webvh")]
+    fn published_key(o: &Owner, fragment: &str) -> [u8; 32] {
+        let document = o.member_document.as_ref().expect("a did:webvh owner");
+        let method = document["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == format!("{}#{fragment}", o.member))
+            .unwrap_or_else(|| panic!("#{fragment} in {document}"));
+        vta_sdk::did_key::decode_ed25519_public_key_multibase(
+            method["publicKeyMultibase"].as_str().unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// VTI-KEY-081, VTI-KEY-082, #3314 (review of #3316, low 3): a key-role group owner
+    /// signs its `rooms/epoch/mint` request with its **operational** key, the one its
+    /// document lists under `authentication` alone, for `authentication`; and the
+    /// presentation's leaf with its **attestation** key, under `assertionMethod` alone, for
+    /// `assertionMethod`. The two are different keys, and each verifies as a host verifies
+    /// it — over the document as received, the key checked against the declared purpose.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn vti_key_081_a_key_role_group_owner_signs_requests_and_leaves_with_different_keys() {
+        let o = owner_as(OwnerPersona::KeyRole).await;
+        create(&o, &o.room_key).await;
+        let (_s, _d, did, kp) = joiner(&o.room.did).await;
+        let out = add(&o, &did, &kp).await;
+        assert_eq!(out["payload"]["epoch"], 2, "{out}");
+
+        let (request, leaf) = {
+            let h = o.host.state.lock().unwrap();
+            let request = h.last_mint_request.clone().expect("a mint was sent");
+            let leaf: Value = serde_json::from_str(
+                h.last_mint.as_ref().expect("a mint")["presentation"]["authority"][0]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            (request, leaf)
+        };
+        let operational = published_key(&o, "key-1");
+        let attestation = published_key(&o, "key-2");
+        assert_ne!(
+            operational, attestation,
+            "two keys, not one under two names"
+        );
+        let resolver = owner_resolver(&o).await;
+
+        // The request: the operational key, for `authentication`.
+        assert_eq!(
+            request["proof"]["verificationMethod"],
+            format!("{}#key-1", o.member),
+            "{request}"
+        );
+        assert_eq!(
+            request["proof"]["proofPurpose"], "authentication",
+            "{request}"
+        );
+        let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+            .await
+            .expect("a host accepts the owner's request");
+        assert_eq!(signer, o.member);
+        let verify_with = |doc: &Value, key: &[u8; 32]| {
+            let proof: affinidi_data_integrity::DataIntegrityProof =
+                serde_json::from_value(doc["proof"].clone()).unwrap();
+            let mut unsigned = doc.clone();
+            unsigned.as_object_mut().unwrap().remove("proof");
+            proof.verify_with_public_key(
+                &unsigned,
+                key,
+                vta_sdk::data_integrity_suites::verify_options(),
+            )
+        };
+        verify_with(&request, &operational).expect("signed by the operational key");
+        assert!(
+            verify_with(&request, &attestation).is_err(),
+            "not by the attestation key"
+        );
+
+        // The leaf: the attestation key, for `assertionMethod`.
+        assert_eq!(
+            leaf["proof"]["verificationMethod"],
+            format!("{}#key-2", o.member),
+            "{leaf}"
+        );
+        assert_eq!(leaf["proof"]["proofPurpose"], "assertionMethod", "{leaf}");
+        verify_with(&leaf, &attestation).expect("signed by the attestation key");
+        assert!(
+            verify_with(&leaf, &operational).is_err(),
+            "not by the operational key"
+        );
+    }
+
+    /// VTI-KEY-081 (review of #3316 item 3, review of #3318): an owner persona listing no
+    /// key this agent holds under `authentication` is refused before anything is signed or
+    /// reaches a host, saying what is missing. Not with `noAuthority`: that code means no
+    /// `admin` credential is held, and here one is. No declared code fits, so it is the
+    /// generic refusal until the specification declares one.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn an_owner_that_can_sign_no_request_is_refused_before_anything_is_built() {
+        let o = owner_as(OwnerPersona::AssertionOnly).await;
+        let out = revoke(&o, serde_json::json!([{ "kind": "room" }])).await;
+        assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
+        assert!(
+            out["payload"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`authentication`")),
+            "names what is missing: {out}"
+        );
+        assert!(host_log(&o).is_empty(), "nothing reaches the host");
+        assert!(held_list(&o).await.is_none(), "nothing was signed");
+    }
+
     // ─── rooms/owner/group/renew/0.2 ─────────────────────────────────────────────────
 
     /// Item 1: no group — an `open` room renews with rooms/epoch/mint, not here.
@@ -4665,9 +4930,13 @@ mod tests {
     async fn outstanding(
         o: &Owner,
     ) -> Vec<crate::operations::room_revocation::OutstandingDelivery> {
-        crate::operations::room_revocation::outstanding_deliveries(&o.state.room_groups_ks)
-            .await
-            .unwrap()
+        crate::operations::room_revocation::outstanding_deliveries(
+            &o.state.room_groups_ks,
+            &o.state.audit_sink,
+            &mut Default::default(),
+        )
+        .await
+        .unwrap()
     }
 
     fn puts(o: &Owner) -> usize {
@@ -4882,6 +5151,231 @@ mod tests {
                 "{refusal}: never delivered again on its own"
             );
         }
+    }
+
+    /// The room's list kept, as `revoke` would have kept it, and a delivery of it to the
+    /// owner's host retained as `persona`'s.
+    async fn retain_list_for(o: &Owner, persona: &str) {
+        use crate::operations::room_revocation as revocation;
+        let auth = crate::test_support::super_admin_claims();
+        let list = revocation::sign_next(
+            super::super::room_group::signing_context(&o.state, &auth),
+            &o.room_key,
+            &o.room.did,
+            None,
+            &[vti_rooms::revocation::Entry::Room {
+                revoked_at: Utc::now(),
+                until: None,
+            }],
+            Utc::now(),
+        )
+        .await
+        .expect("the room signs its list");
+        revocation::keep(&o.state.room_groups_ks, &list)
+            .await
+            .unwrap();
+        revocation::retain_delivery(
+            &o.state.room_groups_ks,
+            &revocation::OutstandingDelivery {
+                room_id: o.room.did.clone(),
+                host: o.host.did.clone(),
+                sequence: list.sequence(),
+                persona: persona.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// How many audit rows the VTA wrote for `action`.
+    async fn audited(o: &Owner, action: &str) -> usize {
+        o.state
+            .audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, v)| String::from_utf8_lossy(v).contains(action))
+            .count()
+    }
+
+    /// Review of #3316, low 2, and of #3318, low 1: a delivery whose persona lists no key
+    /// this agent holds under `authentication` is not a transient failure. The sweeper sends
+    /// nothing, reports it as what it is ([`Attempt::Unsignable`], not "no `admin` grant"),
+    /// keeps the record — the host still lacks the list — parks it at the backoff's cap
+    /// rather than retrying it on the climb, and audits the park once, when it begins.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn the_sweeper_parks_a_delivery_whose_persona_can_sign_no_request() {
+        use super::super::room_list_delivery::Attempt;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner_as(OwnerPersona::AssertionOnly).await;
+        // `revoke` itself refuses this owner.
+        retain_list_for(&o, &o.member).await;
+
+        let mut schedule = Default::default();
+        let now = tokio::time::Instant::now();
+        let attempts = sweep(&o, &mut schedule, now).await;
+        assert!(
+            matches!(&attempts[..], [Attempt::Unsignable { why }] if why.contains("`authentication`")),
+            "{attempts:?}"
+        );
+        assert_eq!(
+            outstanding(&o).await.len(),
+            1,
+            "kept: the host lacks the list"
+        );
+        assert_eq!(puts(&o), 0, "nothing was sent");
+        assert_eq!(audited(&o, PARKED).await, 1, "the park is audited");
+
+        // A transient failure's first retry is due within the backoff's base; this one waits
+        // the cap.
+        let half_an_hour = now + std::time::Duration::from_secs(30 * 60);
+        assert!(sweep(&o, &mut schedule, half_an_hour).await.is_empty());
+        let past_the_cap = now + std::time::Duration::from_secs(61 * 60);
+        assert!(matches!(
+            &sweep(&o, &mut schedule, past_the_cap).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert_eq!(puts(&o), 0);
+        assert_eq!(
+            audited(&o, PARKED).await,
+            1,
+            "once, when it begins, not at every hourly attempt"
+        );
+    }
+
+    /// Overwrite the key records named `key_ids` as `how` says: `"revoked"` keeps each
+    /// record but marks it revoked; `"unparseable"` leaves bytes no build reads as one.
+    async fn spoil_key_records(o: &Owner, key_ids: &[String], how: &str) {
+        for key_id in key_ids {
+            let at = crate::keys::store_key(key_id);
+            match how {
+                "revoked" => {
+                    let mut record: vta_sdk::keys::KeyRecord = o
+                        .state
+                        .keys_ks
+                        .get(at.clone())
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("a record for {key_id}"));
+                    record.status = vta_sdk::keys::KeyStatus::Revoked;
+                    o.state.keys_ks.insert(at, &record).await.unwrap();
+                }
+                _ => o
+                    .state
+                    .keys_ks
+                    .insert_raw(at, b"not a key record".to_vec())
+                    .await
+                    .unwrap(),
+            }
+        }
+    }
+
+    /// Review of #3318 (must-fix): no held, active key found for the persona is not proof
+    /// that the persona is gone — a revoked record (a rotation part done), one that does not
+    /// parse (a newer build's, a restore part applied), a DID this build never held all read
+    /// the same. The delivery is parked and audited, never dropped: the host still lacks the
+    /// list, and dropping it would leave a withdrawn credential honoured there for good.
+    #[tokio::test]
+    async fn the_sweeper_parks_never_drops_a_delivery_whose_persona_key_is_not_found() {
+        use super::super::room_list_delivery::Attempt;
+        let mut cases: Vec<(Owner, String, Vec<String>, &str)> = Vec::new();
+        for how in ["revoked", "unparseable"] {
+            let o = owner().await;
+            let member = o.member.clone();
+            let multibase = member.strip_prefix("did:key:").unwrap().to_string();
+            cases.push((
+                o,
+                member.clone(),
+                vec![format!("{member}#{multibase}")],
+                how,
+            ));
+            #[cfg(feature = "webvh")]
+            {
+                let o = owner_as(OwnerPersona::KeyRole).await;
+                let member = o.member.clone();
+                let keys = vec![
+                    "key-role-owner".to_string(),
+                    "key-role-owner-attestation".to_string(),
+                ];
+                cases.push((o, member, keys, how));
+            }
+        }
+        let never_held = owner().await;
+        cases.push((never_held, Party::new().did, Vec::new(), "never held"));
+
+        for (o, persona, keys, how) in cases {
+            retain_list_for(&o, &persona).await;
+            spoil_key_records(&o, &keys, how).await;
+            let attempts = sweep(&o, &mut Default::default(), tokio::time::Instant::now()).await;
+            assert!(
+                matches!(&attempts[..], [Attempt::Unsignable { .. }]),
+                "{how} {persona}: {attempts:?}"
+            );
+            assert_eq!(
+                outstanding(&o).await.len(),
+                1,
+                "{how} {persona}: kept, never dropped"
+            );
+            assert_eq!(puts(&o), 0, "{how} {persona}: nothing was sent");
+            assert_eq!(
+                audited(&o, "rooms.owner.register.redelivery-parked").await,
+                1,
+                "{how} {persona}: the park is audited"
+            );
+        }
+    }
+
+    /// Review of #3318 (low): the schedule keeps only what is still outstanding. A delivery
+    /// settled elsewhere — `rooms/owner/revoke`, the remedy for a parked one — leaves it at
+    /// the next sweep, so it neither grows without end nor keeps a later park of the same
+    /// room and host from being audited.
+    #[tokio::test]
+    async fn the_schedule_forgets_a_delivery_settled_elsewhere() {
+        use super::super::room_list_delivery::Attempt;
+        use crate::operations::room_revocation as revocation;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner().await;
+        let unheld = Party::new().did;
+        retain_list_for(&o, &unheld).await;
+        let mut schedule = super::super::room_list_delivery::Schedule::default();
+        let now = tokio::time::Instant::now();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert!(schedule.tracks(&o.room.did, &o.host.did));
+        assert_eq!(audited(&o, PARKED).await, 1);
+
+        // Settled elsewhere, as `deliver_list` settles it for `rooms/owner/revoke`.
+        revocation::drop_delivery(&o.state.room_groups_ks, &o.room.did, &o.host.did)
+            .await
+            .unwrap();
+        assert!(sweep(&o, &mut schedule, now).await.is_empty());
+        assert!(
+            !schedule.tracks(&o.room.did, &o.host.did),
+            "nothing kept for a delivery that is gone"
+        );
+
+        // Owed again, and parked again: due at once, and the new park is audited.
+        let sequence = held_list(&o).await.unwrap().sequence();
+        revocation::retain_delivery(
+            &o.state.room_groups_ks,
+            &revocation::OutstandingDelivery {
+                room_id: o.room.did.clone(),
+                host: o.host.did.clone(),
+                sequence,
+                persona: unheld,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &sweep(&o, &mut schedule, now).await[..],
+            [Attempt::Unsignable { .. }]
+        ));
+        assert_eq!(audited(&o, PARKED).await, 2, "the new park is audited");
     }
 
     /// `rooms/owner/revoke` delivering the room's list to that host settles the outstanding

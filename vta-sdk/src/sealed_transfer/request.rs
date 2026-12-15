@@ -28,12 +28,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use super::Recipient;
 use super::chunk::{VERSION, VERSION_V2, VERSION_V3};
 use super::error::SealedTransferError;
 use super::hpke::{
     MlKem1024PublicKey, XWingPublicKey, derive_mlkem1024_keypair, derive_xwing_keypair,
 };
+use super::{Recipient, RequestedSuite};
 
 /// Domain tag of the signature binding a v2 request's KEM key to its
 /// `client_did`. Used for nothing else.
@@ -215,6 +215,13 @@ impl BootstrapRequest {
             accepts: None,
             accepts_proof: None,
         }
+    }
+
+    /// The suite this request asks the producer to seal under, by its
+    /// `version`: what the consumer opens the answering bundle with
+    /// ([`super::open_requested_bundle`]).
+    pub fn requested_suite(&self) -> Result<RequestedSuite, SealedTransferError> {
+        RequestedSuite::from_version(self.version)
     }
 
     /// The key to seal to, and so the suite: X25519 from `client_did` for a

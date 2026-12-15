@@ -47,5 +47,7 @@ mod refusal;
 pub mod sshsig;
 
 pub use error::{KeyParseError, SecretError, SignError, VerifyError};
-pub use key::{Algorithm, PublicKey, Signer, SigningSecret, decode_ed25519_public_key_multibase};
+pub use key::{
+    Algorithm, PublicKey, Signer, SigningSecret, decode_ed25519_public_key_multibase, did_key_vm,
+};
 pub use refusal::FormatRefusal;
