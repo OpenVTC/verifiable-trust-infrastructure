@@ -68,9 +68,11 @@
 //! On this VTA's own DID the successor reaches the live secrets when the
 //! completion promotes it, through `server::load_own_ml_kem_secrets` — never
 //! through the classical-key path ([`resolver_holds`] excludes it), and without
-//! ending the session for it alone. A rotation of the own DID that is not
-//! deferred (serverless, so promoted by the write itself) loads the successor at
-//! the next start.
+//! ending the session for it alone ([`install_own_ml_kem`], after the
+//! promotion — deferred or, serverless, by the write itself — and
+//! `try_complete_own_rotation` when the completion is what promotes it). The
+//! predecessor leaves every holder with the classical keys, so from then on
+//! nothing sealed to it opens.
 //!
 //! The authorization keys and the pre-rotation commitment rotate as a
 //! consequence of the document update (see [`super::update_did_webvh`]),
@@ -337,6 +339,15 @@ pub async fn rotate_did_webvh_keys(
     } else {
         None
     };
+    // Kept for loading the ML-KEM-1024 successors once promoted: the
+    // promotion task holds no key engine, and their loader reads the records
+    // it promotes ([`install_own_ml_kem`]).
+    let ml_kem_holders = match (own_identity, vta_did) {
+        (true, Some(own_did)) => identity_secrets
+            .clone()
+            .map(|holders| (holders, own_did.to_string())),
+        _ => None,
+    };
     let own_secrets = if let (true, Some(own_did)) = (own_identity, vta_did) {
         match identity_secrets {
             Some(holders) => Some((
@@ -482,9 +493,18 @@ pub async fn rotate_did_webvh_keys(
                     )));
                 }
             }
+            if let Some((holders, own_did)) = &ml_kem_holders {
+                install_own_ml_kem(deps, &**holders, own_did, &rotated).await;
+            }
             result
         }
-        Ok(result) => result,
+        // This VTA's own, serverless: promoted and swapped by the write.
+        Ok(result) => {
+            if let Some((holders, own_did)) = &ml_kem_holders {
+                install_own_ml_kem(deps, &**holders, own_did, &rotated).await;
+            }
+            result
+        }
         Err((e, Commit::NotCommitted)) => {
             // Nothing was written: unstage, leaving the active records as
             // they were.
@@ -691,6 +711,54 @@ async fn install_own_identity(
             );
         }
     }
+}
+
+/// Load the successors of the ML-KEM-1024 keys a rotation of this VTA's own
+/// DID promoted into every holder of its live secrets, through the one loader
+/// (`server::load_own_ml_kem_secrets`: active records only, derived through
+/// key custody), once [`install_own_identity`] has taken the predecessors out
+/// under the same ids. Run after the promotion: until then the successors are
+/// inert staging records the loader refuses, so the keys are missing for that
+/// moment, never the predecessor kept. No session is ended for them: an
+/// ML-KEM key only opens what senders encapsulate to it.
+async fn install_own_ml_kem(
+    deps: &super::super::WebvhDeps<'_>,
+    holders: &dyn crate::operations::own_identity::OwnSecretHolders,
+    own_did: &str,
+    rotated: &[Rotated],
+) {
+    let keys: Vec<crate::self_keys::SelfKey> = rotated
+        .iter()
+        .filter(|r| r.key_type == KeyType::MlKem1024)
+        .filter_map(|r| {
+            vta_sdk::node_keys::fragment(&r.vm_id).map(|fragment| crate::self_keys::SelfKey {
+                vm_id: format!("{own_did}#{fragment}"),
+                record_id: r.vm_id.clone(),
+            })
+        })
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    let secrets = crate::server::load_own_ml_kem_secrets(
+        own_did,
+        &keys,
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        "own-rotation",
+    )
+    .await;
+    if secrets.len() < keys.len() {
+        tracing::error!(
+            security_alert = true,
+            did = %own_did,
+            "a rotated ML-KEM-1024 key of this VTA's own DID was taken out of its live secrets \
+             with no successor loaded; restart the VTA to load it"
+        );
+    }
+    crate::operations::own_identity::replace_own_secrets(holders, &[], &secrets, false).await;
 }
 
 /// The id a rotated key's path is staged under until the entry publishing it
@@ -2515,6 +2583,68 @@ mod tests {
             alerts,
             [true, false, false, false, false, false],
             "alerted once"
+        );
+    }
+
+    /// The refusal while a rotation of the own DID is pending (#3284 sixth
+    /// review, S8) covers an ML-KEM-1024 predecessor exactly as a classical
+    /// one: its material is read from the active record its staging record
+    /// replaces, and while the refusal stands the store's door refuses that
+    /// record a use (VTI-KEY-125). The completion clears it with the rest.
+    #[tokio::test]
+    async fn a_pending_own_rotation_refuses_its_ml_kem_1024_predecessor_by_material() {
+        use crate::operations::own_identity::own_material_refused;
+        let ts = crate::test_support::open_test_store().await;
+        let did = format!("did:webvh:Qm{}:vta.example", uuid::Uuid::new_v4().simple());
+        let vm_id = format!("{did}#mlkem1024-0");
+        let predecessor = format!("zMlKemPredecessor{}", uuid::Uuid::new_v4().simple());
+        let mut active = super::super::ml_kem::staged_record(
+            &vm_id,
+            &vm_id,
+            "m/26'/2'/0'/5'",
+            &predecessor,
+            "ctx",
+            0,
+        );
+        active.status = KeyStatus::Active;
+        ts.keys_ks.insert(store_key(&vm_id), &active).await.unwrap();
+        let staged = staging_id(&vm_id, &uuid::Uuid::new_v4());
+        ts.keys_ks
+            .insert(
+                store_key(&staged),
+                &super::super::ml_kem::staged_record(
+                    &staged,
+                    &vm_id,
+                    "m/26'/2'/0'/6'",
+                    "zMlKemSuccessor",
+                    "ctx",
+                    0,
+                ),
+            )
+            .await
+            .unwrap();
+
+        let material = RefusedMaterial::of(&ts.keys_ks, std::slice::from_ref(&staged)).await;
+        assert_eq!(material, RefusedMaterial::Read(vec![predecessor.clone()]));
+        set_own_rotation_pending(&did, true);
+        assert!(refuse_own_keys_if_pending(&did, &material));
+        assert!(own_material_refused(&predecessor));
+        assert!(
+            crate::operations::key_custody::require_key_in_force(
+                &ts.keys_ks,
+                &ts.audit,
+                "test",
+                &vm_id,
+                "test",
+            )
+            .await
+            .is_err(),
+            "the predecessor is refused at the store's door"
+        );
+        set_own_rotation_pending(&did, false);
+        assert!(
+            !own_material_refused(&predecessor),
+            "cleared by the completion"
         );
     }
 
