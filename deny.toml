@@ -408,6 +408,11 @@ skip = [
   { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
   { crate = "jiff-core:<1", reason = "via jiff 0.2" },
 
+  # The workspace is on didwebvh-rs 0.11; the published mediator the test
+  # harness embeds (affinidi-messaging-test-mediator 0.62) is still on 0.10.
+  # Drops when the test harness moves to a mediator on didwebvh-rs 0.11.
+  { crate = "didwebvh-rs:<0.11", reason = "via affinidi-messaging-mediator (test harness only)" },
+
   # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
   # tss-esapi-sys (TPM, build only) is still on 0.12.
   { crate = "target-lexicon:<0.13", reason = "via tss-esapi-sys" },
