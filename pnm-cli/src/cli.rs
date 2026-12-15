@@ -3412,9 +3412,14 @@ pub(crate) enum BootstrapCommands {
         label: Option<String>,
         /// Make a version 1 (X25519-only) request, for a producer that takes
         /// only a did:key and a nonce — such as a VTA serving only
-        /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum.
-        #[arg(long)]
+        /// `vta/attestation/mnemonic-export/1.1`. Not post-quantum. The
+        /// same as `--suite v1`.
+        #[arg(long, conflicts_with = "suite")]
         classical: bool,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum)]
+        suite: Option<vta_cli_common::sealed_consumer::SuiteArg>,
         /// Leave out the declaration that this pnm can take up a context
         /// admin grant: a reprovision then mints an admin key and seals it in.
         /// Needed only for a producer too old to read the declaration (it
@@ -3592,6 +3597,11 @@ pub(crate) enum BootstrapCommands {
         /// Free-form human label echoed back in audit logs.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default,
+        /// `provision/integration/0.4`), v3 (ML-KEM-1024, `0.5`) or v1
+        /// (`0.3`).
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Output path for the signed BootstrapRequest JSON.
         #[arg(long)]
         out: std::path::PathBuf,
@@ -3882,7 +3892,7 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
-    /// Open a sealed `vta/attestation/mnemonic-export` (1.1 or 1.2) backup bundle.
+    /// Open a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3) backup bundle.
     Mnemonic {
         #[command(subcommand)]
         command: MnemonicCommands,

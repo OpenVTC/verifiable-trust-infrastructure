@@ -325,18 +325,29 @@ fn open_provision_armor(
             ));
         }
     }
+    if let Some(sent) = &vp.ml_kem_1024_key {
+        let (_, pk) = crate::sealed_transfer::derive_mlkem1024_keypair(seed);
+        if pk.to_wire() != *sent {
+            return Err(ProvisionError::Armor(
+                "the VP's mlKem1024Key is not the one this seed derives — the bundle cannot                  be opened with this key"
+                    .into(),
+            ));
+        }
+    }
+    let suite = vp.requested_suite();
     let opened = open_requested_bundle(
         seed,
-        vp.requested_suite(),
+        suite,
         bundle,
         expected.as_deref(),
         PinnedOnlyPolicy::RequireOobDigest,
     )
     .map_err(|e| match e {
         SealedTransferError::Downgrade { got, .. } => ProvisionError::Armor(format!(
-            "the request asked for a post-quantum (version 2) bundle and the VTA's \
+            "the request asked for a post-quantum (version {}) bundle and the VTA's \
              reply holds a version {got} one; refused, since a relay could have \
-             stripped the request's kemKey"
+             stripped the request's KEM key",
+            suite.version()
         )),
         other => ProvisionError::Open(other),
     })?;

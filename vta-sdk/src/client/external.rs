@@ -390,13 +390,16 @@ pub fn presign_split_at(len: usize, details: Option<&serde_json::Value>) -> Opti
 
 /// Seal an external account's secret in the client, to `wrapping_did_key` (the
 /// `wrappingKey` of a fresh `keys/import-wrapping-key` answer) — or to its
-/// `kemKey` under the post-quantum v2 when the answer (`0.2`) carried one — naming the
+/// `kemKey` under the post-quantum v2 when the answer (`0.2`) carried one, or to its
+/// `mlKem1024Key` under the post-quantum v3 when the answer (`0.3`) carried
+/// that, which is preferred — naming the
 /// account it is for — and, for `s3-static-presign`, the access key id it
 /// belongs to. Returns the armor `secret/set` carries.
 #[cfg(feature = "sealed-transfer")]
 pub async fn seal_external_secret(
     wrapping_did_key: &str,
     kem_key: Option<&str>,
+    ml_kem_1024_key: Option<&str>,
     context: &str,
     account: &str,
     secret: &str,
@@ -406,7 +409,7 @@ pub async fn seal_external_secret(
         AssertionProof, ExternalSecretPayload, InMemoryNonceStore, ProducerAssertion, Recipient,
         SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload_to,
     };
-    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key)
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key, ml_kem_1024_key)
         .map_err(|e| VtaError::Validation(format!("wrapping key is not usable: {e}")))?;
     // The request carrying the bundle is authenticated, and the wrapping key is
     // single-use and seconds old, so `PinnedOnly` is the honest assertion: no
@@ -501,6 +504,9 @@ pub fn open_external_credential_either(
     let opened = open_bundle_by_version(
         x25519_secret,
         Some(xwing_secret),
+        // An issued credential is sealed to a key the consumer's DID publishes,
+        // which is never an ML-KEM-1024 key today: a v3 bundle is refused.
+        None,
         bundle,
         None,
         PinnedOnlyPolicy::CallerHasIndependentTrustAnchor,

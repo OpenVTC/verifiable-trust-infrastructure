@@ -19,7 +19,7 @@ use trust_tasks_rs::{RejectReason, TrustTask};
 use vta_sdk::sealed_transfer::BootstrapRequest;
 use vti_common::error::AppError;
 // 1.2 is 1.1 plus an optional `kemKey`, so its payload type reads both.
-use vti_specs::vta::attestation::mnemonic_export::v1_2 as mnemonic_export_spec;
+use vti_specs::vta::attestation::mnemonic_export::v1_3 as mnemonic_export_spec;
 
 use super::helpers::{
     TrustTaskOutcome, app_error_to_reject, parse_payload, reject_declared, reject_with,
@@ -239,10 +239,12 @@ pub(super) async fn handle_mnemonic_status(
     typed_response::<mnemonic_status_spec::Response>(&doc, body)
 }
 
-/// `spec/vta/attestation/mnemonic-export/1.1` and `1.2` — release the TEE VTA's
+/// `spec/vta/attestation/mnemonic-export/1.1` – `1.3` — release the TEE VTA's
 /// seed mnemonic, sealed to the requester, over one of the two paths the
-/// specification's *Channel* section defines. A 1.2 request carrying `kemKey`
-/// is answered under the post-quantum sealed transfer v2, sealed to that key.
+/// specification's *Channel* section defines. A 1.2 or 1.3 request carrying
+/// `kemKey` is answered under the post-quantum sealed transfer v2, sealed to
+/// that key; a 1.3 request carrying `mlKem1024Key` under v3. A request carrying
+/// both is refused.
 ///
 /// Entitlement first (super admin holding `key-export`), then the path. Both
 /// paths need the request signed by the caller ([`signed_by_the_caller`]):
@@ -270,32 +272,39 @@ pub(super) async fn handle_mnemonic_export(
         Err(resp) => return resp,
     };
     let client_did = payload.client_did.to_string();
-    // `kemKey` is a 1.2 member: the 1.1 schema refuses it already, and this
-    // keeps a 1.1 request from asking for v2 by a member its version lacks.
-    let kem_key = match payload.kem_key.as_deref() {
-        Some(_)
-            if doc.type_uri.to_string()
-                != vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2 =>
-        {
-            return reject_with(
-                &doc,
-                RejectReason::MalformedRequest {
-                    reason: "kemKey is a vta/attestation/mnemonic-export/1.2 member".into(),
-                },
-            );
+    let uri = doc.type_uri.to_string();
+    let is_1_3 = uri == vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3;
+    let is_1_2 = uri == vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2;
+    let malformed = |reason: String| reject_with(&doc, RejectReason::MalformedRequest { reason });
+    // `kemKey` is a 1.2 member and `mlKem1024Key` a 1.3 one: the earlier
+    // schemas refuse them already, and this keeps a request from asking for a
+    // suite by a member its version lacks.
+    if payload.kem_key.is_some() && !(is_1_2 || is_1_3) {
+        return malformed("kemKey is a vta/attestation/mnemonic-export/1.2 member".into());
+    }
+    if payload.ml_kem1024_key.is_some() && !is_1_3 {
+        return malformed("mlKem1024Key is a vta/attestation/mnemonic-export/1.3 member".into());
+    }
+    // 1.3: at most one of the two; the agent MUST refuse a request with both
+    // rather than pick a suite the requester may refuse.
+    let pq_recipient = match (
+        payload.kem_key.as_deref(),
+        payload.ml_kem1024_key.as_deref(),
+    ) {
+        (Some(_), Some(_)) => {
+            return malformed("a request carries at most one of kemKey and mlKem1024Key".into());
         }
-        Some(k) => match vta_sdk::sealed_transfer::XWingPublicKey::from_wire(k) {
-            Ok(k) => Some(k),
-            Err(e) => {
-                return reject_with(
-                    &doc,
-                    RejectReason::MalformedRequest {
-                        reason: format!("kemKey: {e}"),
-                    },
-                );
-            }
+        (Some(k), None) => match vta_sdk::sealed_transfer::XWingPublicKey::from_wire(k) {
+            Ok(k) => Some(vta_sdk::sealed_transfer::Recipient::XWing(k)),
+            Err(e) => return malformed(format!("kemKey: {e}")),
         },
-        None => None,
+        // A key FIPS 203 does not accept is refused, never sealed with
+        // another suite.
+        (None, Some(k)) => match vta_sdk::sealed_transfer::MlKem1024PublicKey::from_wire(k) {
+            Ok(k) => Some(vta_sdk::sealed_transfer::Recipient::MlKem1024(k)),
+            Err(e) => return malformed(format!("mlKem1024Key: {e}")),
+        },
+        (None, None) => None,
     };
     if let Err(e) = entitled(state, auth).await {
         return app_error_to_reject(&doc, e);
@@ -317,7 +326,7 @@ pub(super) async fn handle_mnemonic_export(
         client_did,
         nonce: payload.nonce.to_string(),
         label: payload.label.map(|l| l.to_string()),
-        // The 1.2 `kemKey` is bound to `clientDid` by the request's own proof
+        // The 1.2 `kemKey` (1.3 `mlKem1024Key`) is bound to `clientDid` by the request's own proof
         // (checked by `signed_by_the_caller` and the spine), not by a
         // sealed-transfer `kem_key_proof`, so it travels beside the request.
         kem_key: None,
@@ -330,7 +339,7 @@ pub(super) async fn handle_mnemonic_export(
         state,
         auth,
         req,
-        kem_key,
+        pq_recipient,
         transport::audit_channel(),
     )
     .await

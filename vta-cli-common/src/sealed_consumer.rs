@@ -14,7 +14,10 @@
 //! name is the record that this host asked for v2 — a bundle for it that
 //! arrives as v1 is refused, so whoever relays the request cannot downgrade
 //! it. [`create_bootstrap_request_classical`] still makes a v1 request
-//! (`<bundle_id>.key`) for a producer that cannot seal v2 yet.
+//! (`<bundle_id>.key`) for a producer that cannot seal v2 yet, and
+//! [`create_bootstrap_request_for`] a version 3 one (ML-KEM-1024,
+//! `<bundle_id>.v3.key`) on request — opt-in, since a producer that does not
+//! seal v3 yet refuses it.
 
 use std::fs;
 use std::io::Write;
@@ -25,15 +28,51 @@ use std::path::{Path, PathBuf};
 use vta_sdk::credentials::CredentialBundle;
 use vta_sdk::sealed_transfer::verify::{
     VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
-    verify_producer_assertion_with_pubkey,
+    verify_producer_assertion_v3_with_pubkey, verify_producer_assertion_with_pubkey,
 };
 use vta_sdk::sealed_transfer::{
-    AssertionProof, BootstrapRequest, PinnedOnlyPolicy, RequestedSuite, SealedPayloadV1,
-    SealedTransferError, XWingPublicKey, armor, bundle_digest, derive_xwing_keypair,
-    generate_ed25519_keypair, open_requested_bundle,
+    AssertionProof, BootstrapRequest, MlKem1024PublicKey, PinnedOnlyPolicy, RequestedSuite,
+    SealedPayloadV1, SealedTransferError, XWingPublicKey, armor, bundle_digest,
+    derive_mlkem1024_keypair, derive_xwing_keypair, generate_ed25519_keypair,
+    open_requested_bundle,
 };
 
 const SECRETS_SUBDIR: &str = "bootstrap-secrets";
+
+/// `--suite`: which sealed-transfer suite a request asks the producer for.
+/// Version 2 is the default; version 3 is opt-in, since a producer that does
+/// not seal it yet refuses the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum SuiteArg {
+    /// Version 1: X25519 only. Not post-quantum; for a producer that takes
+    /// only a did:key and a nonce.
+    V1,
+    /// Version 2: X-Wing (ML-KEM-768 + X25519), post-quantum hybrid.
+    #[default]
+    V2,
+    /// Version 3: ML-KEM-1024 with HKDF-SHA384 and AES-256-GCM.
+    V3,
+}
+
+impl SuiteArg {
+    /// The suite the request names.
+    pub fn requested(self) -> RequestedSuite {
+        match self {
+            Self::V1 => RequestedSuite::V1,
+            Self::V2 => RequestedSuite::V2,
+            Self::V3 => RequestedSuite::V3,
+        }
+    }
+
+    /// One line for the banner a request command prints.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::V1 => "version 1 (X25519 only, not post-quantum)",
+            Self::V2 => "version 2 (X-Wing, post-quantum hybrid)",
+            Self::V3 => "version 3 (ML-KEM-1024, post-quantum)",
+        }
+    }
+}
 
 /// Resolve the per-config bootstrap secrets directory, creating it on first
 /// use with owner-only permissions (0700 on Unix, user-only DACL on
@@ -57,7 +96,7 @@ fn secret_path(
     config_dir: &Path,
     bundle_id_hex: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    Ok(secrets_dir(config_dir)?.join(format!("{bundle_id_hex}.key")))
+    secret_path_for(config_dir, bundle_id_hex, RequestedSuite::V1)
 }
 
 /// Where a version 2 request's seed is stored. A seed here means this host
@@ -66,8 +105,29 @@ fn secret_path_v2(
     config_dir: &Path,
     bundle_id_hex: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    Ok(secrets_dir(config_dir)?.join(format!("{bundle_id_hex}.v2.key")))
+    secret_path_for(config_dir, bundle_id_hex, RequestedSuite::V2)
 }
+
+/// Where the seed of a request for `suite` is stored: `<bundle_id>.key` for
+/// v1, `<bundle_id>.v2.key` and `<bundle_id>.v3.key` for the post-quantum
+/// suites. The name is the record of what this host asked for, so only a
+/// bundle of that version opens with the seed.
+fn secret_path_for(
+    config_dir: &Path,
+    bundle_id_hex: &str,
+    suite: RequestedSuite,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let name = match suite.version() {
+        1 => format!("{bundle_id_hex}.key"),
+        v => format!("{bundle_id_hex}.v{v}.key"),
+    };
+    Ok(secrets_dir(config_dir)?.join(name))
+}
+
+/// The suites a stored seed may record, newest first: the order the opener
+/// looks for them in.
+const STORED_SUITES: [RequestedSuite; 3] =
+    [RequestedSuite::V3, RequestedSuite::V2, RequestedSuite::V1];
 
 fn write_secret(path: &Path, secret: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = fs::OpenOptions::new();
@@ -174,29 +234,36 @@ pub fn create_bootstrap_request(
     })
 }
 
-/// [`create_bootstrap_request`] (or, `classical`, its version 1 form) that
-/// also declares, signed by the request key, the payload kinds this consumer
-/// can take up (`BootstrapRequest::accepts`) — `pnm` declares
+/// [`create_bootstrap_request`] for the suite named: version 1 (X25519),
+/// 2 (X-Wing, the default elsewhere) or 3 (ML-KEM-1024). The bundle that comes
+/// back must be of that version.
+pub fn create_bootstrap_request_for(
+    config_dir: &Path,
+    label: Option<String>,
+    suite: RequestedSuite,
+) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
+    create_bootstrap_request_accepting(config_dir, label, suite, &[])
+}
+
+/// A request for `suite` (as [`create_bootstrap_request_for`]) that also
+/// declares, signed by the request key, the payload kinds this consumer can
+/// take up (`BootstrapRequest::accepts`) — `pnm` declares
 /// `context_admin_grant`, which its `bootstrap open --out` takes up.
 pub fn create_bootstrap_request_accepting(
     config_dir: &Path,
     label: Option<String>,
-    classical: bool,
+    suite: RequestedSuite,
     accepts: &[&str],
 ) -> Result<CreatedRequest, Box<dyn std::error::Error>> {
     let (seed, public) = generate_ed25519_keypair();
     let nonce: [u8; 16] = rand::random();
     let bundle_id_hex = hex_lower(&nonce);
-    let (sp, request) = if classical {
-        (
-            secret_path(config_dir, &bundle_id_hex)?,
-            BootstrapRequest::new(public, nonce, label),
-        )
-    } else {
-        (
-            secret_path_v2(config_dir, &bundle_id_hex)?,
-            BootstrapRequest::new_v2(&seed, nonce, label),
-        )
+    let sp = secret_path_for(config_dir, &bundle_id_hex, suite)?;
+    let request = match suite {
+        RequestedSuite::V1 => BootstrapRequest::new(public, nonce, label),
+        RequestedSuite::V2 => BootstrapRequest::new_v2(&seed, nonce, label),
+        RequestedSuite::V3 => BootstrapRequest::new_v3(&seed, nonce, label),
+        other => return Err(format!("no request can be made for suite {other:?}").into()),
     };
     let request = if accepts.is_empty() {
         request
@@ -254,15 +321,28 @@ pub struct OpenedArmored {
     /// The X-Wing key the bundle was sealed to, when it is a v2 bundle: a v2
     /// `DidSigned` assertion binds it.
     pub kem_key: Option<XWingPublicKey>,
+    /// The ML-KEM-1024 key the bundle was sealed to, when it is a v3 bundle: a
+    /// v3 `DidSigned` assertion binds it.
+    pub ml_kem_1024_key: Option<MlKem1024PublicKey>,
 }
 
 impl OpenedArmored {
     /// Dispatch the producer assertion under the rules of the bundle's
-    /// version — v1's domain tag, or v2's, which also binds [`Self::kem_key`].
+    /// version — v1's domain tag, v2's, which also binds [`Self::kem_key`], or
+    /// v3's, which binds [`Self::ml_kem_1024_key`].
     pub fn verify_producer(
         &self,
         producer_ed25519_pubkey: Option<&[u8; 32]>,
     ) -> Result<VerifiedAssertion<'_>, SealedTransferError> {
+        if let Some(ml_kem) = &self.ml_kem_1024_key {
+            return verify_producer_assertion_v3_with_pubkey(
+                &self.producer,
+                &self.client_x25519_pub,
+                ml_kem,
+                &self.bundle_id,
+                producer_ed25519_pubkey,
+            );
+        }
         match &self.kem_key {
             Some(kem_key) => verify_producer_assertion_v2_with_pubkey(
                 &self.producer,
@@ -340,17 +420,19 @@ pub fn open_armored_bundle_keeping_secret(
     let bundle = &bundles[0];
     let bundle_id_hex = hex_lower(&bundle.bundle_id);
 
-    let sp_v2 = secret_path_v2(config_dir, &bundle_id_hex)?;
-    let sp_v1 = secret_path(config_dir, &bundle_id_hex)?;
-    let (sp, asked_v2) = if sp_v2.exists() {
-        (sp_v2, true)
-    } else if sp_v1.exists() {
-        (sp_v1, false)
-    } else {
+    let mut found = None;
+    for suite in STORED_SUITES {
+        let path = secret_path_for(config_dir, &bundle_id_hex, suite)?;
+        if path.exists() {
+            found = Some((path, suite));
+            break;
+        }
+    }
+    let Some((sp, suite)) = found else {
         return Err(format!(
             "no stored secret for bundle_id {bundle_id_hex} (expected at {}). \
              Did you run `bootstrap request` on this host?",
-            sp_v2.display()
+            secret_path_v2(config_dir, &bundle_id_hex)?.display()
         )
         .into());
     };
@@ -371,11 +453,6 @@ pub fn open_armored_bundle_keeping_secret(
     };
 
     let digest = bundle_digest(bundle);
-    let suite = if asked_v2 {
-        RequestedSuite::V2
-    } else {
-        RequestedSuite::V1
-    };
     let opened = open_requested_bundle(
         &ed_seed,
         suite,
@@ -386,20 +463,23 @@ pub fn open_armored_bundle_keeping_secret(
     .map_err(|e| -> Box<dyn std::error::Error> {
         match e {
             SealedTransferError::Downgrade { got, .. } => format!(
-                "this host asked for a post-quantum (version 2) bundle, but {} holds a \
-                 version {got} one; refusing it, since a relay could have stripped the \
-                 request's v2 key. Send the producer the request file itself \
+                "this host asked for a post-quantum (version {asked}) bundle, but {} holds \
+                 a version {got} one; refusing it, since a relay could have stripped or \
+                 swapped the request's KEM key. Send the producer the request file itself \
                  (`--recipient <file>`), not its did:key and nonce, and have them seal \
                  again",
-                bundle_path.display()
+                bundle_path.display(),
+                asked = suite.version(),
             )
             .into(),
             other => other.into(),
         }
     })?;
-    // The KEM key the producer's v2 assertion binds, derived while the seed
-    // is still at hand.
-    let kem_key = asked_v2.then(|| derive_xwing_keypair(&ed_seed).1);
+    // The KEM key the producer's v2 or v3 assertion binds, derived while the
+    // seed is still at hand.
+    let kem_key = (suite == RequestedSuite::V2).then(|| derive_xwing_keypair(&ed_seed).1);
+    let ml_kem_1024_key =
+        (suite == RequestedSuite::V3).then(|| derive_mlkem1024_keypair(&ed_seed).1);
 
     Ok((
         OpenedArmored {
@@ -410,6 +490,7 @@ pub fn open_armored_bundle_keeping_secret(
             digest,
             client_x25519_pub,
             kem_key,
+            ml_kem_1024_key,
         },
         sp,
     ))
@@ -474,14 +555,11 @@ pub async fn create_provision_request(
 ) -> Result<CreatedProvisionRequest, Box<dyn std::error::Error>> {
     let signed = builder.sign_ephemeral().await?;
     let bundle_id_hex = hex_lower(&signed.bundle_id);
-    // A request carrying `kemKey` (`provision/integration/0.4`) asked for v2:
-    // the seed goes where `open_armored_bundle` reads "this host asked for v2",
-    // so a v1 bundle for it is refused as the downgrade it would be.
-    let sp = if signed.request.kem_key.is_some() {
-        secret_path_v2(config_dir, &bundle_id_hex)?
-    } else {
-        secret_path(config_dir, &bundle_id_hex)?
-    };
+    // A request carrying `kemKey` (`provision/integration/0.4`) asked for v2,
+    // one carrying `mlKem1024Key` (`0.5`) for v3: the seed goes where
+    // `open_armored_bundle` reads what this host asked for, so a bundle of any
+    // other version is refused as the downgrade it would be.
+    let sp = secret_path_for(config_dir, &bundle_id_hex, signed.request.requested_suite())?;
     write_secret(&sp, &signed.seed)?;
     Ok(CreatedProvisionRequest {
         request: signed.request,
