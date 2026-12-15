@@ -1007,6 +1007,57 @@ pub async fn require_unbound(
     Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
 }
 
+/// Require that `key_id` is not an `update` key: for the internal-authority
+/// loaders (`keys::get_key_secret_internal`, `keys::get_key_signer_internal`),
+/// which hand the VTA a key to sign or decrypt with as it chooses.
+///
+/// An `update` key signs only entries in its own identity's verifiable
+/// history, through the history signers' own door
+/// (`keys::sign_history_entry`, [`require_bound_key_use`] with
+/// [`vta_key_roles::key_use::KeyUse::HistoryEntry`]). A process holding it
+/// through a general loader could write that history (VTI-KEY-113), so the
+/// loaders refuse it. A custodian record this VTA cannot read, or whose role
+/// it does not register, is refused too (VTI-KEY-074). An unbound key passes.
+///
+/// An `attestation` key is deliberately **not** refused here yet. The VTA
+/// issues its own credentials (`vta/credentials/issue`, the provisioning
+/// `VtaAuthorizationCredential`) by loading its signing key through these
+/// loaders, and the attestation-artefact operation that is to take that over
+/// (VTI-VTA-009) waits on its upstream Trust Task. Refusing it now would stop
+/// issuance on a key-role VTA. Its other uses are already held to the role at
+/// their own doors ([`require_key_use`], [`require_own_operational_key`]).
+///
+/// A refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`.
+pub async fn require_not_update_key(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
+        return Ok(());
+    };
+    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    let role = vta_key_roles::registry::registration_by_name(&binding.role)
+        .map(|r| r.role())
+        // The record step 5 reads in place of one it cannot parse names no
+        // identity: nothing is permitted to it (VTI-KEY-074).
+        .filter(|_| !binding.did.is_empty());
+    let reason = match role {
+        None => vta_key_roles::key_use::KeyUseRefusal::Unrecognised.to_string(),
+        Some(IdentityKeyRole::Update) => format!(
+            "the key is the `update` key of {} and signs only entries in that identity's \
+             history, through the history signer; the VTA's internal loaders never load it \
+             (VTI-KEY-113)",
+            binding.did
+        ),
+        Some(_) => return Ok(()),
+    };
+    Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
+}
+
 /// Audit action for the one admission of a level-1 identity's update key to
 /// sign the entry raising it to level 2 ([`require_raise_key_use`]).
 pub const KEY_RAISE_USE_ACTION: &str = "key.raise_use";
