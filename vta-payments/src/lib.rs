@@ -32,6 +32,8 @@
 //!   the compare-and-set that makes one instrument one writer.
 //! - [`mpp_checkout`]: [`mpp_checkout::MppCheckout`], the checkout protocol that
 //!   pays a seller over MPP through an [`http::HttpFetch`].
+//! - [`service`]: [`service::Payments`], the `payments/*` tasks over the core:
+//!   who may do what, the wire mapping, the audit row before each change.
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -69,6 +71,7 @@ pub mod mpp;
 pub mod mpp_checkout;
 pub mod rail;
 pub mod router;
+pub mod service;
 pub mod simulated;
 pub mod simulated_seller;
 pub mod store;
@@ -76,6 +79,8 @@ pub mod wallet_link;
 
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod service_tests;
 
 pub use ledger::{Authorized, HoldRequest, Ledger, LedgerError};
 pub use limits::{Limits, Policy, Window};

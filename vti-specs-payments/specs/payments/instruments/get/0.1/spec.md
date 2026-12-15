@@ -139,6 +139,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 ## Rules
 
 1. An instrument the issuer may not see is answered exactly as one that does not exist.
+2. For an instrument that is `pending`, the Wallet MAY ask the rail's provider whether enrolment has finished and, if it has, answer with the instrument `active`. That is the Wallet catching up with the provider, not a change the issuer made.
 
 ## Errors
 

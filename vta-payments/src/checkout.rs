@@ -221,6 +221,22 @@ pub trait CheckoutProtocol: Send + Sync {
         target: &str,
         reference: &PaymentReference,
     ) -> Result<SellerStatus, CheckoutError>;
+
+    /// Takes what the seller served for a paid request, where the protocol
+    /// returns the thing bought with the payment. Once; `None` for a protocol
+    /// that delivers some other way.
+    fn take_delivery(&self, _reference: &PaymentReference) -> Option<Delivery> {
+        None
+    }
+}
+
+/// What a seller served for a paid request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    /// The body's media type, as the seller named it.
+    pub content_type: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
 }
 
 #[cfg(test)]

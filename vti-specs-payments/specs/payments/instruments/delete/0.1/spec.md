@@ -51,10 +51,6 @@ errorCodes:
       The instrument has a payment that is held, submitted or of unknown outcome. It can be deleted once each has
       ended.
     retryable: true
-  - code: payments:railUnavailable
-    meaning: >-
-      The rail's provider could not be reached. Nothing was changed.
-    retryable: true
 related:
   - payments/instruments/enrol
   - payments/instruments/list
@@ -65,7 +61,7 @@ related:
 
 ## Abstract
 
-The **Payments — Delete Instrument** Trust Task. An *Owner* tells a *Wallet* to remove an instrument. The Wallet withdraws it from every rail it is enrolled on, withdraws its mandates, and marks it `removed`. Its payments stay as history.
+The **Payments — Delete Instrument** Trust Task. An *Owner* tells a *Wallet* to remove an instrument. The Wallet stops using it, withdraws its mandates, and marks it `removed`. Its payments stay as history. Removing the payment method at the provider itself is done at the provider.
 
 It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
 
@@ -135,7 +131,6 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 |---|---|---|
 | `payments:instrumentNotFound` | No instrument has this identifier, or the caller may not see it. The two are not told apart. | no |
 | `payments:paymentsOutstanding` | The instrument has a payment that is held, submitted or of unknown outcome. It can be deleted once each has ended. | yes |
-| `payments:railUnavailable` | The rail's provider could not be reached. Nothing was changed. | yes |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 

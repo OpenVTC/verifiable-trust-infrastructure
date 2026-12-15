@@ -98,7 +98,8 @@ Layer 5 (longest internal chain 5):
   vta-config             → vta-sdk, vti-common, vti-passkey, vti-secrets
   vta-hcp                → vta-audit, vta-keyspaces, vta-sdk, vti-common,
                            vti-specs-hcp
-  vta-payments           → vta-keyspaces, vti-common
+  vta-payments           → vta-audit, vta-keyspaces, vti-common,
+                           vti-specs-payments
   vta-sweepers           → vta-audit, vta-vault, vti-common
   vtc-client             → vta-sdk, vti-rooms, vti-specs
   vti-oob-server         → vti-common, vti-specs-core, vti-trust-task-server

@@ -148,13 +148,25 @@ growing an allowlist.
   restore, each instrument is reconciled against its rails' events before it
   pays.
   - Deps: W5.
-- [ ] **W2 — Audit vocabulary.** `payments.*` actions; audit before the state
-  change, failing closed.
+- [x] **W2 — Audit vocabulary.** `service::actions`: ten `payments.*`
+  dotted actions in the chained audit sink, written before the change and
+  failing closed; a refusal is recorded as `denied`. A payment's row is
+  written before its step is committed, and names the reference, the states,
+  the amount and the seller, never a credential.
+- [x] **W5a — The tasks over the core.** `service::Payments`: one method per
+  pinned task, generated payload in and generated response out. Capability
+  and ownership checks (only the owner changes an instrument; an instrument a
+  caller cannot reach does not exist for it), the wire mapping, and the loop
+  that carries `payments/pay` forward with the compare-and-set commit.
+  - Verify: `cargo test -p vta-payments service_tests`.
 - [ ] **W3 — The `payments` feature.** Optional dependency in `vta-service`,
   off by default, a feature-flags row and a feature-combination CI step.
-- [ ] **W4 — Capabilities.** The seven capabilities of payments.md §7.
-- [ ] **W5 — Handlers.** One per pinned task, on the generated types.
-  - Deps: S1 pinned.
+- [ ] **W4 — Capabilities.** The seven capabilities of the family's
+  `CONVENTIONS.md` §3, in the ACL.
+- [ ] **W5b — Dispatch.** The spine routes each pinned Type URI to
+  `service::Payments`, builds the `Caller` from the authenticated ACL entry,
+  and maps `ServiceError` to the framework's and the family's codes.
+  - Deps: W3, W4.
 - [ ] **W6 — The consent effect.** `payment.authorize` through task consent.
   - Deps: S2.
 

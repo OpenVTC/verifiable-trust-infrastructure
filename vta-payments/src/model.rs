@@ -209,6 +209,8 @@ impl Scope {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum InstrumentStatus {
+    /// Enrolment at the rail's provider is not finished. Not usable.
+    Pending,
     /// Usable.
     Active,
     /// Paused by its owner.

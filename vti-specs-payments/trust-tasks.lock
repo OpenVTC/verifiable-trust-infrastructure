@@ -24,7 +24,7 @@ source = "affinidi"
 slug = "payments/instruments/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"
-digest = "sha256:cdcc9d1b4b7f46afbcc906975847d0637461220ecfc2c68f7047751b2c447559"
+digest = "sha256:de1236c000aa9e790f7146c62f95ceab586e2294f7d87e2d67e6a4014cd1025b"
 
 [[task]]
 source = "affinidi"

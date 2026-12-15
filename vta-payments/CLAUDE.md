@@ -60,5 +60,16 @@ Rules to keep:
 - **After a credential is sent, "no clear answer" is `Unknown`**, never
   declined: a served answer without a receipt, a 403, an already-used
   challenge. The rail then says whether the token was charged.
+- **Only the owner changes an instrument.** Every changing method in
+  `service` goes through `owned`, which checks the capability *and* that the
+  caller's DID is the instrument's owner. A capability alone is never enough,
+  whatever the caller's role.
+- **Not visible is not found.** Use `visible` / `visible_payment`; never
+  answer `permissionDenied` for an instrument the caller cannot see.
+- **Audit first.** `Payments::audit` before a change, and stop if it fails.
+  A new action is added to `service::actions` and its `ALL`.
+- **Responses are built as JSON and parsed into the generated type**
+  (`to_wire`), so a response the schema refuses is an internal error, never
+  sent. Never hand-write a payload or response struct for a pinned task.
 - **A new rail passes `conformance::run`** before it is offered to the router.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.

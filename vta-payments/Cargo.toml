@@ -20,6 +20,11 @@ repository.workspace = true
 # `Rail` is an object-safe async trait: adapters are chosen at run time from
 # configuration.
 async-trait = { workspace = true }
+# `service`: the generated `payments/*` wire types.
+vti-specs-payments = { path = "../vti-specs-payments", version = "0.1" }
+# `service`: the chained audit sink every change is recorded in first.
+vta-audit = { path = "../vta-audit", version = "0.58" }
+tracing = { workspace = true }
 # `store`: `KeyspaceHandle`, `Store`, `Batch` and `AppError`.
 vti-common = { path = "../vti-common", version = "0.86" }
 # `store`: the keyspace names (`PAYMENTS_*`), so none is named by a literal.

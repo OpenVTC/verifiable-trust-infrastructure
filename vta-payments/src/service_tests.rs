@@ -1,0 +1,856 @@
+//! The `payments/*` tasks end to end: the generated wire types in, the
+//! generated wire types out, on the simulated rail and seller.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::engine::EngineConfig;
+use crate::model::DeploymentMode;
+use crate::money::{Currency, Money};
+use crate::rail::Rail;
+use crate::service::{Caller, Capabilities, Payments, ServiceError, actions, codes};
+use crate::simulated::{SIMULATED_RAIL_ID, SimulatedRail};
+use crate::simulated_seller::SimulatedSeller;
+use crate::store::PaymentStores;
+
+const OWNER: &str = "did:example:owner";
+const AGENT: &str = "did:example:agent";
+const OTHER_AGENT: &str = "did:example:other-agent";
+const TARGET: &str = "https://seller.example/forecast";
+
+fn now() -> DateTime<Utc> {
+    "2026-12-16T12:00:00Z".parse().unwrap()
+}
+
+fn everywhere(_: &str) -> bool {
+    true
+}
+
+fn in_home(context: &str) -> bool {
+    context == "home" || context.starts_with("home/")
+}
+
+fn nowhere(_: &str) -> bool {
+    false
+}
+
+fn owner() -> Caller<'static> {
+    Caller {
+        did: OWNER,
+        capabilities: Capabilities {
+            instrument_read: true,
+            instrument_manage: true,
+            policy_manage: true,
+            pay: true,
+            request: false,
+            history_read: true,
+        },
+        acts_in: &everywhere,
+        channel: "test",
+    }
+}
+
+fn agent(did: &'static str) -> Caller<'static> {
+    Caller {
+        did,
+        capabilities: Capabilities {
+            instrument_read: true,
+            request: true,
+            ..Capabilities::default()
+        },
+        acts_in: &in_home,
+        channel: "test",
+    }
+}
+
+/// A payload or response as its generated type, from JSON.
+fn wire<T: DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+fn json_of<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+fn limits(per_payment: u64, day: u64) -> Value {
+    json!({"lines": [{
+        "currency": "USD", "perPayment": per_payment,
+        "day": {"amount": day, "count": 10},
+        "week": {"amount": day * 7, "count": 40},
+        "month": {"amount": day * 30, "count": 120},
+    }]})
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    payments: Payments,
+    rail: Arc<SimulatedRail>,
+    seller: Arc<SimulatedSeller>,
+    audit: vti_common::store::KeyspaceHandle,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = vta_keyspaces::PAYMENTS.to_vec();
+        names.extend([vta_keyspaces::AUDIT, vta_keyspaces::AUDIT_KEY]);
+        let store = vti_common::store::test_fixture::open_with_keyspaces(dir.path(), &names)
+            .unwrap()
+            .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let audit = store.keyspace(vta_keyspaces::AUDIT).unwrap();
+        let sink = vta_audit::shared_chained_sink(
+            audit.clone(),
+            store.keyspace(vta_keyspaces::AUDIT_KEY).unwrap(),
+        );
+        let rail = Arc::new(SimulatedRail::new());
+        let seller = Arc::new(SimulatedSeller::new(rail.clone(), now()));
+        seller.set_price(
+            TARGET,
+            Money::new(1_250, Currency::new("USD").unwrap()),
+            "one forecast",
+        );
+        let serial = AtomicU64::new(0);
+        let payments = Payments::new(
+            PaymentStores::open(&store).unwrap(),
+            vec![rail.clone() as Arc<dyn Rail>],
+            seller.clone(),
+            sink,
+            Arc::new(move || format!("id_{}", serial.fetch_add(1, Ordering::Relaxed))),
+            DeploymentMode::Personal,
+            EngineConfig::default(),
+        );
+        Self {
+            _dir: dir,
+            payments,
+            rail,
+            seller,
+            audit,
+        }
+    }
+
+    /// Enrols an instrument for the `home` tree and returns its id.
+    async fn enrolled(&self) -> String {
+        let response = self
+            .payments
+            .enrol(
+                &owner(),
+                &wire(json!({
+                    "label": "Everyday card", "railId": SIMULATED_RAIL_ID,
+                    "scope": {"kind": "contextTree", "path": "home"},
+                    "policy": limits(5_000, 10_000),
+                })),
+            )
+            .await
+            .unwrap();
+        json_of(&response)["instrument"]["instrumentId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn open_mandate(&self, instrument: &str, agent: &str) -> String {
+        let response = self
+            .payments
+            .create_mandate(
+                &owner(),
+                &wire(json!({
+                    "instrumentId": instrument, "agent": agent,
+                    "terms": {
+                        "kind": "open", "notAfter": "2027-01-16T12:00:00Z",
+                        "policy": limits(2_000, 3_000), "sellers": {"kind": "anyVerified"},
+                    },
+                })),
+                now(),
+            )
+            .await
+            .unwrap();
+        json_of(&response)["mandate"]["mandateId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn pay(&self, caller: &Caller<'_>, instrument: &str, reference: &str) -> Value {
+        json_of(
+            &self
+                .try_pay(caller, instrument, reference, TARGET)
+                .await
+                .unwrap(),
+        )
+    }
+
+    async fn try_pay(
+        &self,
+        caller: &Caller<'_>,
+        instrument: &str,
+        reference: &str,
+        target: &str,
+    ) -> Result<vti_specs_payments::affinidi::payments::pay::v0_1::Response, ServiceError> {
+        self.payments
+            .pay(
+                caller,
+                &wire(json!({
+                    "reference": reference, "instrumentId": instrument,
+                    "context": "home/shopping", "target": target,
+                })),
+                now(),
+            )
+            .await
+    }
+
+    async fn instrument_status(&self, id: &str) -> Value {
+        let got = self
+            .payments
+            .get_instrument(&owner(), &wire(json!({"instrumentId": id})))
+            .await
+            .unwrap();
+        json_of(&got)["instrument"]["status"].clone()
+    }
+
+    async fn mandate_count(&self, caller: &Caller<'_>, id: &str) -> usize {
+        let listed = self
+            .payments
+            .list_mandates(caller, &wire(json!({"instrumentId": id})))
+            .await
+            .unwrap();
+        json_of(&listed)["mandates"].as_array().unwrap().len()
+    }
+
+    async fn page(&self, caller: &Caller<'_>, payload: Value) -> Result<Value, ServiceError> {
+        let listed = self.payments.list_payments(caller, &wire(payload)).await?;
+        Ok(json_of(&listed))
+    }
+
+    async fn set_policy(&self, id: &str, policy: Value) -> Result<Value, ServiceError> {
+        let payload = wire(json!({"instrumentId": id, "policy": policy}));
+        Ok(json_of(
+            &self.payments.set_policy(&owner(), &payload).await?,
+        ))
+    }
+
+    async fn create_mandate(&self, id: &str, terms: Value) -> Result<Value, ServiceError> {
+        let payload = wire(json!({"instrumentId": id, "agent": AGENT, "terms": terms}));
+        Ok(json_of(
+            &self
+                .payments
+                .create_mandate(&owner(), &payload, now())
+                .await?,
+        ))
+    }
+
+    async fn audit_actions(&self) -> Vec<String> {
+        let mut actions = Vec::new();
+        for (_, value) in self.audit.prefix_iter_raw(Vec::new()).await.unwrap() {
+            let text = String::from_utf8_lossy(&value).into_owned();
+            for action in actions::ALL {
+                if text.contains(&format!("\"{action}\"")) {
+                    actions.push((*action).to_owned());
+                }
+            }
+        }
+        actions
+    }
+}
+
+fn declared(result: Result<impl Sized, ServiceError>) -> &'static str {
+    match result {
+        Err(ServiceError::Declared(code)) => code,
+        Err(other) => panic!("refused with {other:?}"),
+        Ok(_) => panic!("not refused"),
+    }
+}
+
+#[tokio::test]
+async fn an_owner_enrols_an_instrument_and_it_shows_no_more_than_brand_and_last_four() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let got = world
+        .payments
+        .get_instrument(&owner(), &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    let got = json_of(&got);
+    assert_eq!(got["instrument"]["status"], "active");
+    assert_eq!(got["instrument"]["owner"], OWNER);
+    assert_eq!(got["instrument"]["brand"], "simulated");
+    assert_eq!(got["instrument"]["lastFour"], "0000");
+    assert_eq!(got["instrument"]["rails"], json!([SIMULATED_RAIL_ID]));
+    assert_eq!(got["policy"], limits(5_000, 10_000));
+    // The provider's reference to the payment method is not disclosed.
+    assert!(!got.to_string().contains("sim_pm_"));
+}
+
+#[tokio::test]
+async fn enrolment_is_refused_without_the_capability_for_an_unknown_rail_and_for_card_data() {
+    let world = World::new();
+    let payload = |label: &str, rail: &str| {
+        wire(json!({
+            "label": label, "railId": rail, "scope": {"kind": "vta"}, "policy": limits(1, 1),
+        }))
+    };
+    assert!(matches!(
+        world
+            .payments
+            .enrol(&agent(AGENT), &payload("x", SIMULATED_RAIL_ID))
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .enrol(&owner(), &payload("x", "test.absent"))
+                .await
+        ),
+        codes::RAIL_UNKNOWN
+    );
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .enrol(&owner(), &payload("4242 4242 4242 4242", SIMULATED_RAIL_ID))
+                .await
+        ),
+        codes::CARD_DATA_REFUSED
+    );
+    // Nothing was stored by any of them.
+    let listed = world
+        .payments
+        .list_instruments(&owner(), &wire(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(json_of(&listed)["instruments"], json!([]));
+}
+
+#[tokio::test]
+async fn an_enrolment_the_provider_has_not_finished_stays_pending_until_it_has() {
+    use crate::conformance::FaultInjection;
+    let world = World::new();
+    world.rail.outage_next();
+    let id = world.enrolled().await;
+    // Stored pending, and nothing can be paid with it.
+    world.rail.outage_next();
+    assert_eq!(world.instrument_status(&id).await, "pending");
+    world.open_mandate(&id, AGENT).await;
+    let paid = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(paid["next"], "ended");
+    assert_eq!(paid["payment"]["reason"], "instrumentNotUsable");
+    // The next read finds the provider and finishes.
+    assert_eq!(world.instrument_status(&id).await, "active");
+}
+
+#[tokio::test]
+async fn an_agent_pays_inside_an_open_mandate_and_never_sees_a_credential() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let mandate = world.open_mandate(&id, AGENT).await;
+
+    let paid = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(paid["next"], "paid");
+    assert_eq!(paid["payment"]["state"], "captured");
+    assert_eq!(
+        paid["payment"]["amount"],
+        json!({"amount": 1_250, "currency": "USD"})
+    );
+    assert_eq!(paid["payment"]["seller"]["verified"], true);
+    assert_eq!(paid["payment"]["mandateId"], mandate.as_str());
+    assert_eq!(paid["payment"]["unattended"], true);
+    assert!(!paid.to_string().contains("sim_secret"), "{paid}");
+
+    // Asking again is asking about the same payment.
+    let again = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(again["next"], "paid");
+    let events = world.rail.events(Default::default()).await.unwrap().events;
+    assert_eq!(events.len(), 1, "{events:?}");
+
+    let usage = world
+        .payments
+        .usage(
+            &agent(AGENT),
+            &wire(json!({"instrumentId": id, "currency": "USD"})),
+            now(),
+        )
+        .await;
+    // The agent acts in `home/shopping`, and the tree's root is `home`.
+    let usage = json_of(&usage.unwrap());
+    assert_eq!(usage["day"]["amountUsed"], 1_250);
+    assert_eq!(usage["day"]["amountLimit"], 10_000);
+    assert_eq!(usage["day"]["countUsed"], 1);
+    assert_eq!(usage["perPayment"], 5_000);
+}
+
+#[tokio::test]
+async fn with_no_mandate_the_owner_approves_exactly_what_the_seller_asked_for() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let waiting = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(waiting["next"], "awaitingApproval");
+    assert_eq!(waiting["payment"]["state"], "awaitingApproval");
+    let seller = waiting["payment"]["seller"]["id"].clone();
+
+    let approve = |amount: u64, reference: &str, to: &str| {
+        let payload = wire(json!({
+            "instrumentId": id, "agent": to,
+            "terms": {
+                "kind": "closed", "notAfter": "2026-12-16T12:15:00Z",
+                "reference": reference, "seller": seller,
+                "amount": {"amount": amount, "currency": "USD"},
+            },
+        }));
+        let payments = &world.payments;
+        async move { payments.create_mandate(&owner(), &payload, now()).await }
+    };
+    // Another amount, another payment or another agent approves nothing.
+    assert_eq!(
+        declared(approve(1_300, "order-1", AGENT).await),
+        codes::NOT_APPROVABLE
+    );
+    assert_eq!(
+        declared(approve(1_250, "order-2", AGENT).await),
+        codes::NOT_APPROVABLE
+    );
+    assert_eq!(
+        declared(approve(1_250, "order-1", OTHER_AGENT).await),
+        codes::NOT_APPROVABLE
+    );
+    assert_eq!(
+        world.pay(&agent(AGENT), &id, "order-1").await["next"],
+        "awaitingApproval"
+    );
+
+    approve(1_250, "order-1", AGENT).await.unwrap();
+    let paid = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(paid["next"], "paid");
+    assert_eq!(paid["payment"]["unattended"], false);
+}
+
+#[tokio::test]
+async fn the_owner_denies_a_waiting_payment_and_it_stays_ended() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    let payload = || wire(json!({"instrumentId": id, "reference": "order-1"}));
+
+    // Another agent can neither see nor stop it.
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .cancel(&agent(OTHER_AGENT), &payload(), now())
+                .await
+        ),
+        codes::PAYMENT_NOT_FOUND
+    );
+    let denied = world
+        .payments
+        .cancel(&owner(), &payload(), now())
+        .await
+        .unwrap();
+    let denied = json_of(&denied);
+    assert_eq!(denied["payment"]["state"], "denied");
+    assert_eq!(denied["payment"]["reason"], "ownerDenied");
+    // Idempotent, and the agent asking again does not revive it.
+    world
+        .payments
+        .cancel(&owner(), &payload(), now())
+        .await
+        .unwrap();
+    let again = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(again["next"], "ended");
+    assert_eq!(again["payment"]["reason"], "ownerDenied");
+}
+
+#[tokio::test]
+async fn a_paid_payment_cannot_be_cancelled() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .cancel(
+                    &agent(AGENT),
+                    &wire(json!({"instrumentId": id, "reference": "order-1"})),
+                    now()
+                )
+                .await
+        ),
+        codes::NOT_CANCELLABLE
+    );
+}
+
+#[tokio::test]
+async fn a_payment_the_limits_refuse_is_a_payment_that_ended_not_an_error() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    // The mandate allows 3,000 a day and each payment is 1,250.
+    for reference in ["order-1", "order-2"] {
+        assert_eq!(
+            world.pay(&agent(AGENT), &id, reference).await["next"],
+            "paid"
+        );
+    }
+    let third = world.pay(&agent(AGENT), &id, "order-3").await;
+    assert_eq!(third["next"], "ended");
+    assert_eq!(third["payment"]["state"], "denied");
+    assert_eq!(third["payment"]["reason"], "overBudget");
+
+    let listed = world
+        .payments
+        .list_payments(
+            &owner(),
+            &wire(json!({"instrumentId": id, "state": "denied"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_of(&listed)["payments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_reference_is_one_payment() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    world.open_mandate(&id, OTHER_AGENT).await;
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    // Another address, or another agent, under the same reference.
+    assert_eq!(
+        declared(
+            world
+                .try_pay(
+                    &agent(AGENT),
+                    &id,
+                    "order-1",
+                    "https://seller.example/other"
+                )
+                .await
+        ),
+        codes::REFERENCE_REUSED
+    );
+    assert_eq!(
+        declared(
+            world
+                .try_pay(&agent(OTHER_AGENT), &id, "order-1", TARGET)
+                .await
+        ),
+        codes::REFERENCE_REUSED
+    );
+}
+
+#[tokio::test]
+async fn only_the_owner_changes_an_instrument_whatever_capabilities_another_holds() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    // Every capability, in every context, and not the owner.
+    let mut admin = owner();
+    admin.did = "did:example:admin";
+    let by_id = || wire(json!({"instrumentId": id}));
+
+    assert!(matches!(
+        world.payments.suspend(&admin, &by_id()).await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    assert!(matches!(
+        world
+            .payments
+            .delete(&admin, &wire(json!({"instrumentId": id})))
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    assert!(matches!(
+        world
+            .payments
+            .set_policy(
+                &admin,
+                &wire(json!({"instrumentId": id, "policy": limits(9, 9)}))
+            )
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    let mandate = wire(json!({
+        "instrumentId": id, "agent": "did:example:admin",
+        "terms": {"kind": "open", "notAfter": "2027-01-16T12:00:00Z",
+                  "policy": limits(9, 9), "sellers": {"kind": "anyVerified"}},
+    }));
+    assert!(matches!(
+        world.payments.create_mandate(&admin, &mandate, now()).await,
+        Err(ServiceError::PermissionDenied)
+    ));
+
+    // The owner can.
+    let suspended = world.payments.suspend(&owner(), &by_id()).await.unwrap();
+    assert_eq!(json_of(&suspended)["instrument"]["status"], "suspended");
+    world.open_mandate(&id, AGENT).await;
+    let refused = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(refused["payment"]["reason"], "instrumentNotUsable");
+    let resumed = world
+        .payments
+        .resume(&owner(), &wire(json!({"instrumentId": id})))
+        .await;
+    assert_eq!(json_of(&resumed.unwrap())["instrument"]["status"], "active");
+}
+
+#[tokio::test]
+async fn an_instrument_a_caller_cannot_reach_does_not_exist_for_it() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    let mut stranger = agent("did:example:stranger");
+    stranger.acts_in = &nowhere;
+
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .get_instrument(&stranger, &wire(json!({"instrumentId": id})))
+                .await
+        ),
+        codes::INSTRUMENT_NOT_FOUND
+    );
+    let listed = world
+        .payments
+        .list_instruments(&stranger, &wire(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(json_of(&listed)["instruments"], json!([]));
+    // And it cannot pay in a context it does not act in.
+    assert!(matches!(
+        world.try_pay(&stranger, &id, "order-1", TARGET).await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    // An agent that acts in `home` cannot use it in a context outside the
+    // instrument's scope.
+    let outside = world
+        .payments
+        .pay(
+            &owner(),
+            &wire(
+                json!({"reference": "o", "instrumentId": id, "context": "work", "target": TARGET}),
+            ),
+            now(),
+        )
+        .await;
+    // The owner holds no `PaymentRequest` here.
+    assert!(matches!(outside, Err(ServiceError::PermissionDenied)));
+}
+
+#[tokio::test]
+async fn an_agent_sees_its_own_mandates_and_payments_and_nobody_elses() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    world.open_mandate(&id, OTHER_AGENT).await;
+    world.pay(&agent(AGENT), &id, "order-a").await;
+    world.pay(&agent(OTHER_AGENT), &id, "order-b").await;
+
+    assert_eq!(world.mandate_count(&owner(), &id).await, 2);
+    assert_eq!(world.mandate_count(&agent(AGENT), &id).await, 1);
+
+    let by_id = || json!({"instrumentId": id});
+    let all = world.page(&owner(), by_id()).await.unwrap();
+    assert_eq!(all["payments"].as_array().unwrap().len(), 2);
+    let own = world.page(&agent(AGENT), by_id()).await.unwrap();
+    assert_eq!(own["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(own["payments"][0]["reference"], "order-a");
+
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .status(
+                    &agent(AGENT),
+                    &wire(json!({"instrumentId": id, "reference": "order-b"}))
+                )
+                .await
+        ),
+        codes::PAYMENT_NOT_FOUND
+    );
+    let own = world
+        .payments
+        .status(
+            &agent(AGENT),
+            &wire(json!({"instrumentId": id, "reference": "order-a"})),
+        )
+        .await;
+    assert_eq!(json_of(&own.unwrap())["payment"]["state"], "captured");
+}
+
+#[tokio::test]
+async fn payments_are_listed_in_pages_and_a_cursor_is_bound_to_its_filter() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    for reference in ["a", "b", "c"] {
+        world.pay(&agent(AGENT), &id, reference).await;
+    }
+    let first = world
+        .page(&owner(), json!({"instrumentId": id, "limit": 2}))
+        .await
+        .unwrap();
+    assert_eq!(first["payments"].as_array().unwrap().len(), 2);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let second = world
+        .page(
+            &owner(),
+            json!({"instrumentId": id, "limit": 2, "cursor": cursor}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second["payments"].as_array().unwrap().len(), 1);
+    assert_eq!(second["payments"][0]["reference"], "c");
+    assert!(second.get("nextCursor").is_none());
+    // The cursor of one filter is refused for another.
+    assert!(matches!(
+        world
+            .page(
+                &owner(),
+                json!({"instrumentId": id, "state": "denied", "cursor": cursor})
+            )
+            .await,
+        Err(ServiceError::Malformed(_))
+    ));
+}
+
+#[tokio::test]
+async fn deleting_waits_for_outstanding_payments_and_takes_the_mandates_with_it() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    // A payment the seller is reviewing: its budget is held.
+    world.seller.review_next();
+    let held = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(held["next"], "tryLater");
+    assert_eq!(held["wait"], "sellerReview");
+    let by_id = || wire(json!({"instrumentId": id}));
+    assert_eq!(
+        declared(world.payments.delete(&owner(), &by_id()).await),
+        codes::PAYMENTS_OUTSTANDING
+    );
+
+    world
+        .seller
+        .end_review(&crate::model::PaymentReference::new("order-1").unwrap());
+    assert_eq!(
+        world.pay(&agent(AGENT), &id, "order-1").await["next"],
+        "paid"
+    );
+    world.payments.delete(&owner(), &by_id()).await.unwrap();
+    world.payments.delete(&owner(), &by_id()).await.unwrap();
+
+    // Gone for the agent; history kept for the owner.
+    assert_eq!(
+        declared(world.try_pay(&agent(AGENT), &id, "order-2", TARGET).await),
+        codes::INSTRUMENT_NOT_FOUND
+    );
+    let got = world
+        .payments
+        .get_instrument(&owner(), &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    assert_eq!(json_of(&got)["instrument"]["status"], "removed");
+    let listed = world
+        .payments
+        .list_mandates(&owner(), &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    assert_eq!(json_of(&listed)["mandates"], json!([]));
+    let history = world
+        .payments
+        .list_payments(&owner(), &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    assert_eq!(json_of(&history)["payments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn new_limits_replace_the_old_and_a_currency_cannot_appear_twice() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let response = world.set_policy(&id, limits(100, 200)).await.unwrap();
+    assert_eq!(response["policy"], limits(100, 200));
+
+    let mut twice = limits(1, 1);
+    let line = twice["lines"][0].clone();
+    twice["lines"].as_array_mut().unwrap().push(line);
+    assert!(matches!(
+        world.set_policy(&id, twice).await,
+        Err(ServiceError::Malformed(_))
+    ));
+
+    // The new per-payment limit refuses what the old one allowed.
+    world.open_mandate(&id, AGENT).await;
+    let refused = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(refused["payment"]["reason"], "overBudget");
+}
+
+#[tokio::test]
+async fn a_mandate_that_has_ended_or_does_not_fit_its_kind_is_refused() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let open = |not_after: &str| {
+        json!({"kind": "open", "notAfter": not_after,
+               "policy": limits(1, 1), "sellers": {"kind": "anyVerified"}})
+    };
+    assert!(matches!(
+        world
+            .create_mandate(&id, open("2026-12-16T12:00:00Z"))
+            .await,
+        Err(ServiceError::Malformed(_))
+    ));
+    // An open mandate carrying a closed one's member.
+    let mut mixed = open("2027-01-01T00:00:00Z");
+    mixed["reference"] = json!("order-1");
+    assert!(matches!(
+        world.create_mandate(&id, mixed).await,
+        Err(ServiceError::Malformed(_))
+    ));
+    // `only` with no sellers named.
+    let mut nobody = open("2027-01-01T00:00:00Z");
+    nobody["sellers"] = json!({"kind": "only"});
+    assert!(matches!(
+        world.create_mandate(&id, nobody).await,
+        Err(ServiceError::Malformed(_))
+    ));
+}
+
+#[tokio::test]
+async fn every_change_leaves_an_audit_row() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let mandate = world.open_mandate(&id, AGENT).await;
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    world
+        .payments
+        .revoke_mandate(
+            &owner(),
+            &wire(json!({"instrumentId": id, "mandateId": mandate})),
+        )
+        .await
+        .unwrap();
+    world
+        .payments
+        .suspend(&owner(), &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+
+    let recorded = world.audit_actions().await;
+    for action in [
+        actions::INSTRUMENT_ENROL,
+        actions::INSTRUMENT_ACTIVATE,
+        actions::MANDATE_CREATE,
+        actions::PAYMENT_STEP,
+        actions::MANDATE_REVOKE,
+        actions::INSTRUMENT_SUSPEND,
+    ] {
+        assert!(
+            recorded.iter().any(|seen| seen == action),
+            "no {action} in {recorded:?}"
+        );
+    }
+}

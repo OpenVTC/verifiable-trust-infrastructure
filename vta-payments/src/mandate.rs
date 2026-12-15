@@ -32,7 +32,12 @@ pub enum SellerRule {
 
 /// What a mandate authorises.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind",
+    deny_unknown_fields
+)]
 #[non_exhaustive]
 pub enum MandateTerms {
     /// A budget an agent may spend from with nobody present.

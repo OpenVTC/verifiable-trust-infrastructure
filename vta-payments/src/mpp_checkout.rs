@@ -12,7 +12,7 @@
 //! - **No status lookup.** When an answer is lost, the provider is the only
 //!   witness: the engine asks the rail whether the token was used.
 //! - **The paid resource arrives once.** The seller's answer to the paid
-//!   request is the thing bought. It is kept for [`MppCheckout::take_delivery`]
+//!   request is the thing bought. It is kept for [`CheckoutProtocol::take_delivery`]
 //!   and is lost if the process stops first; the payment is still recorded.
 //!
 //! A seller gateway that signs its identity and answers a status lookup lifts
@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::checkout::{
-    CheckoutDescriptor, CheckoutError, CheckoutOutcome, CheckoutProtocol, Quote, Receipt,
+    CheckoutDescriptor, CheckoutError, CheckoutOutcome, CheckoutProtocol, Delivery, Quote, Receipt,
     SellerStatus,
 };
 use crate::http::{HttpError, HttpFetch, HttpRequest, HttpResponse};
@@ -39,15 +39,6 @@ pub const MPP_CHECKOUT_ID: &str = "org.openvtc.payments.mpp";
 pub const MPP_VERSION: &str = "draft-httpauth-payment-01+draft-stripe-charge-00";
 /// The most deliveries kept waiting to be taken.
 const MAX_DELIVERIES: usize = 64;
-
-/// What the seller served for a paid request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Delivery {
-    /// The body's media type, as the seller named it.
-    pub content_type: Option<String>,
-    /// The body.
-    pub body: Vec<u8>,
-}
 
 /// The MPP checkout protocol, for `method="stripe"`, `intent="charge"`.
 pub struct MppCheckout<H, C> {
@@ -72,11 +63,6 @@ where
             livemode,
             deliveries: Mutex::new(BTreeMap::new()),
         }
-    }
-
-    /// Takes what the seller served for a paid request. Once.
-    pub fn take_delivery(&self, reference: &PaymentReference) -> Option<Delivery> {
-        self.deliveries().remove(reference)
     }
 
     // Never held across an await.
@@ -310,6 +296,10 @@ where
         _reference: &PaymentReference,
     ) -> Result<SellerStatus, CheckoutError> {
         Err(CheckoutError::NoStatusLookup)
+    }
+
+    fn take_delivery(&self, reference: &PaymentReference) -> Option<Delivery> {
+        self.deliveries().remove(reference)
     }
 }
 

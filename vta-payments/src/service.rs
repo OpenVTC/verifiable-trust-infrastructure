@@ -1,0 +1,1326 @@
+//! The `payments/*` tasks, over the core.
+//!
+//! [`Payments`] takes a task's generated payload and the [`Caller`] the spine
+//! authenticated, and answers with the task's generated response or a
+//! [`ServiceError`]. It is everything between the wire and the core:
+//! who may do what, the mapping to and from the wire, the audit row before
+//! each change, and the loop that carries a payment forward.
+//!
+//! The rules it holds (the family's `CONVENTIONS.md`):
+//!
+//! - **Only the owner changes an instrument.** A capability lets a party ask;
+//!   ownership decides. Every changing operation checks both.
+//! - **An instrument a caller may not see does not exist** for that caller:
+//!   the same `instrumentNotFound` either way.
+//! - **Audit before the change, failing closed.** A row that did not land
+//!   stops the operation. For a payment the row is written before the step
+//!   is committed, and a step that was not committed is run again: the rail
+//!   and the seller treat the reference as the same payment.
+//! - **Nothing here returns a credential.** The engine keeps a credential's
+//!   secret out of the record, and a response is built from the record.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use vta_audit::SharedAuditSink;
+use vti_specs_payments::affinidi::payments as wire;
+
+use crate::checkout::{CheckoutProtocol, SellerIdentity};
+use crate::engine::{
+    self, Authority, Denial, EngineConfig, Env, PaymentRecord, Step, Wait, advance,
+};
+use crate::guard;
+use crate::ledger::EntryState;
+use crate::limits::{Limits, Policy, Window, WindowLimit};
+use crate::mandate::{Mandate, MandateTerms};
+use crate::model::{
+    DeploymentMode, Instrument, InstrumentKind, InstrumentStatus, PaymentReference, PaymentState,
+    RailBinding, RailId, Scope,
+};
+use crate::money::Currency;
+use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
+use crate::store::{InstrumentRecord, PaymentStores, StoreError};
+
+/// The most steps one `payments/pay` takes before it answers.
+const MAX_STEPS: usize = 16;
+/// How often a step is run again after another writer changed the ledger.
+const MAX_CONTENTION: usize = 6;
+/// The largest delivery returned with a payment.
+const MAX_DELIVERY_BYTES: usize = 1024 * 1024;
+/// The page size of `payments/transactions/list` when none is asked for.
+const DEFAULT_PAGE: usize = 50;
+
+/// What the caller's ACL entry allows, as the spine read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `PaymentInstrumentRead`.
+    pub instrument_read: bool,
+    /// `PaymentInstrumentManage`.
+    pub instrument_manage: bool,
+    /// `PaymentPolicyManage`.
+    pub policy_manage: bool,
+    /// `PaymentPay`.
+    pub pay: bool,
+    /// `PaymentRequest`.
+    pub request: bool,
+    /// `PaymentHistoryRead`.
+    pub history_read: bool,
+}
+
+/// The authenticated party a task came from.
+#[derive(Clone, Copy)]
+pub struct Caller<'a> {
+    /// Its DID.
+    pub did: &'a str,
+    /// What it may ask for.
+    pub capabilities: Capabilities,
+    /// Whether it may act in a context.
+    pub acts_in: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    /// The transport the task arrived on, for the audit row.
+    pub channel: &'a str,
+}
+
+/// A task was refused.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServiceError {
+    /// The caller may not do this → the framework's `permissionDenied`.
+    #[error("not permitted")]
+    PermissionDenied,
+    /// The payload passed its schema and still makes no sense →
+    /// `malformedRequest`. The text is public.
+    #[error("malformed request: {0}")]
+    Malformed(&'static str),
+    /// One of the family's declared codes, such as
+    /// `payments:instrumentNotFound`.
+    #[error("{0}")]
+    Declared(&'static str),
+    /// The audit row could not be written, so nothing was done. Retryable.
+    #[error("the audit log is unavailable")]
+    AuditUnavailable,
+    /// The VTA failed. The text is for the operator's log, never the caller.
+    #[error("internal: {0}")]
+    Internal(String),
+}
+
+impl From<StoreError> for ServiceError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::CardData(_) => Self::Declared(codes::CARD_DATA_REFUSED),
+            StoreError::InvalidId => Self::Malformed("an identifier is not usable"),
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
+/// The family's error codes (`CONVENTIONS.md` §2).
+pub mod codes {
+    /// No such instrument, or not visible to the caller.
+    pub const INSTRUMENT_NOT_FOUND: &str = "payments:instrumentNotFound";
+    /// No such payment, or not visible to the caller.
+    pub const PAYMENT_NOT_FOUND: &str = "payments:paymentNotFound";
+    /// The reference names another payment.
+    pub const REFERENCE_REUSED: &str = "payments:referenceReused";
+    /// A payment on the instrument has not ended.
+    pub const PAYMENTS_OUTSTANDING: &str = "payments:paymentsOutstanding";
+    /// A credential may exist, so the payment runs its course.
+    pub const NOT_CANCELLABLE: &str = "payments:notCancellable";
+    /// No rail with that identifier is run here.
+    pub const RAIL_UNKNOWN: &str = "payments:railUnknown";
+    /// The rail's provider could not be reached.
+    pub const RAIL_UNAVAILABLE: &str = "payments:railUnavailable";
+    /// A member carried what reads as a card number.
+    pub const CARD_DATA_REFUSED: &str = "payments:cardDataRefused";
+    /// Nothing is waiting for that approval.
+    pub const NOT_APPROVABLE: &str = "payments:notApprovable";
+    /// The ledger changed under the request too many times.
+    pub const BUSY: &str = "payments:busy";
+}
+
+/// The `payments.*` audit actions. No other module names one.
+pub mod actions {
+    /// An instrument's enrolment was started.
+    pub const INSTRUMENT_ENROL: &str = "payments.instrument.enrol";
+    /// A pending instrument became active.
+    pub const INSTRUMENT_ACTIVATE: &str = "payments.instrument.activate";
+    /// An instrument was suspended.
+    pub const INSTRUMENT_SUSPEND: &str = "payments.instrument.suspend";
+    /// An instrument was resumed.
+    pub const INSTRUMENT_RESUME: &str = "payments.instrument.resume";
+    /// An instrument was deleted.
+    pub const INSTRUMENT_DELETE: &str = "payments.instrument.delete";
+    /// An instrument's limits were replaced.
+    pub const POLICY_SET: &str = "payments.policy.set";
+    /// A mandate was given.
+    pub const MANDATE_CREATE: &str = "payments.mandate.create";
+    /// A mandate was withdrawn.
+    pub const MANDATE_REVOKE: &str = "payments.mandate.revoke";
+    /// A payment moved from one state to another.
+    pub const PAYMENT_STEP: &str = "payments.payment.step";
+    /// A payment was stopped by its owner or its agent.
+    pub const PAYMENT_CANCEL: &str = "payments.payment.cancel";
+
+    /// Every action, for the census.
+    pub const ALL: &[&str] = &[
+        INSTRUMENT_ENROL,
+        INSTRUMENT_ACTIVATE,
+        INSTRUMENT_SUSPEND,
+        INSTRUMENT_RESUME,
+        INSTRUMENT_DELETE,
+        POLICY_SET,
+        MANDATE_CREATE,
+        MANDATE_REVOKE,
+        PAYMENT_STEP,
+        PAYMENT_CANCEL,
+    ];
+}
+
+/// Makes identifiers for new instruments and mandates.
+pub type IdSource = Arc<dyn Fn() -> String + Send + Sync>;
+
+/// The payments subsystem of one VTA.
+#[derive(Clone)]
+pub struct Payments {
+    stores: PaymentStores,
+    rails: Vec<Arc<dyn Rail>>,
+    checkout: Arc<dyn CheckoutProtocol>,
+    audit: SharedAuditSink,
+    ids: IdSource,
+    mode: DeploymentMode,
+    config: EngineConfig,
+}
+
+fn from_wire<T: Serialize>(value: &T) -> Result<Value, ServiceError> {
+    serde_json::to_value(value).map_err(|e| ServiceError::Internal(e.to_string()))
+}
+
+/// Builds a generated response from JSON. A value the schema refuses is a
+/// defect here, never something to send.
+fn to_wire<T: DeserializeOwned>(value: Value) -> Result<T, ServiceError> {
+    serde_json::from_value(value)
+        .map_err(|e| ServiceError::Internal(format!("response does not fit its schema: {e}")))
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> Result<&'a str, ServiceError> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or(ServiceError::Malformed("a required member is absent"))
+}
+
+/// At most `max` characters of `text`.
+fn bounded(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn policy_from_wire(value: &Value) -> Result<Policy, ServiceError> {
+    let lines = value
+        .get("lines")
+        .and_then(Value::as_array)
+        .ok_or(ServiceError::Malformed("a policy has lines"))?;
+    let mut policy = Policy::default();
+    for line in lines {
+        let currency = Currency::new(text(line, "currency")?)
+            .map_err(|_| ServiceError::Malformed("not a currency"))?;
+        let number = |value: &Value, name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_u64)
+                .ok_or(ServiceError::Malformed("a limit is absent"))
+        };
+        let window = |name: &str| -> Result<WindowLimit, ServiceError> {
+            let window = line
+                .get(name)
+                .ok_or(ServiceError::Malformed("a window is absent"))?;
+            Ok(WindowLimit {
+                amount: number(window, "amount")?,
+                count: u32::try_from(number(window, "count")?)
+                    .map_err(|_| ServiceError::Malformed("a count is too large"))?,
+            })
+        };
+        let limits = Limits {
+            per_payment: number(line, "perPayment")?,
+            day: window("day")?,
+            week: window("week")?,
+            month: window("month")?,
+        };
+        if policy.lines.insert(currency, limits).is_some() {
+            return Err(ServiceError::Malformed("a currency appears twice"));
+        }
+    }
+    Ok(policy)
+}
+
+fn policy_to_wire(policy: &Policy) -> Value {
+    let window = |limit: WindowLimit| json!({"amount": limit.amount, "count": limit.count});
+    let lines: Vec<Value> = policy
+        .lines
+        .iter()
+        .map(|(currency, limits)| {
+            json!({
+                "currency": currency.as_str(),
+                "perPayment": limits.per_payment,
+                "day": window(limits.day),
+                "week": window(limits.week),
+                "month": window(limits.month),
+            })
+        })
+        .collect();
+    json!({ "lines": lines })
+}
+
+fn instrument_to_wire(instrument: &Instrument) -> Value {
+    let status = match instrument.status {
+        InstrumentStatus::Pending => "pending",
+        InstrumentStatus::Active => "active",
+        InstrumentStatus::Suspended => "suspended",
+        InstrumentStatus::Deleted => "removed",
+        // Frozen, and any status added later: stopped, and not by the owner.
+        _ => "frozen",
+    };
+    let kind = match instrument.kind {
+        InstrumentKind::IssuedCard => "issuedCard",
+        InstrumentKind::StablecoinAccount => "stablecoinAccount",
+        _ => "ownerCard",
+    };
+    let mut wire = json!({
+        "instrumentId": instrument.id,
+        "kind": kind,
+        "owner": instrument.owner,
+        "label": instrument.label,
+        "scope": instrument.scope,
+        "status": status,
+        "rails": instrument.rails.iter().map(|binding| binding.rail.as_str()).collect::<Vec<_>>(),
+    });
+    // A brand is shown only in the form the schema allows.
+    let brand = instrument.brand.as_deref().map(str::to_ascii_lowercase);
+    if let Some(brand) = brand.filter(|brand| {
+        brand.len() <= 32
+            && brand.starts_with(|c: char| c.is_ascii_lowercase())
+            && brand
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    }) {
+        wire["brand"] = json!(brand);
+    }
+    if let Some(last_four) = &instrument.last_four {
+        wire["lastFour"] = json!(last_four.as_str());
+    }
+    wire
+}
+
+fn terms_to_wire(terms: &MandateTerms) -> Value {
+    match terms {
+        MandateTerms::Open {
+            policy,
+            sellers,
+            not_after,
+        } => json!({
+            "kind": "open",
+            "notAfter": not_after,
+            "policy": policy_to_wire(policy),
+            "sellers": sellers,
+        }),
+        MandateTerms::Closed {
+            reference,
+            seller,
+            amount,
+            not_after,
+        } => json!({
+            "kind": "closed",
+            "notAfter": not_after,
+            "reference": reference,
+            "seller": seller,
+            "amount": amount,
+        }),
+    }
+}
+
+fn terms_from_wire(value: &Value) -> Result<MandateTerms, ServiceError> {
+    let mut terms = value.clone();
+    let kind = text(value, "kind")?;
+    let has = |name: &str| value.get(name).is_some();
+    let (needed, refused): (&[&str], &[&str]) = match kind {
+        "open" => (&["policy", "sellers"], &["reference", "seller", "amount"]),
+        "closed" => (&["reference", "seller", "amount"], &["policy", "sellers"]),
+        _ => return Err(ServiceError::Malformed("not a kind of mandate")),
+    };
+    if !needed.iter().all(|name| has(name)) || refused.iter().any(|name| has(name)) {
+        return Err(ServiceError::Malformed(
+            "the members do not fit the kind of mandate",
+        ));
+    }
+    if kind == "open" {
+        // The core holds a policy by currency; the wire lists its lines.
+        let policy = policy_from_wire(&value["policy"])?;
+        terms["policy"] =
+            serde_json::to_value(policy).map_err(|e| ServiceError::Internal(e.to_string()))?;
+        let rule = text(&value["sellers"], "kind")?;
+        if (rule == "only") != value["sellers"].get("sellers").is_some() {
+            return Err(ServiceError::Malformed(
+                "the sellers do not fit the kind of rule",
+            ));
+        }
+    }
+    serde_json::from_value(terms).map_err(|_| ServiceError::Malformed("not a mandate's terms"))
+}
+
+fn mandate_to_wire(mandate: &Mandate) -> Value {
+    json!({
+        "mandateId": mandate.id,
+        "instrumentId": mandate.instrument,
+        "owner": mandate.owner,
+        "agent": mandate.agent,
+        "issuedAt": mandate.issued_at,
+        "terms": terms_to_wire(&mandate.terms),
+    })
+}
+
+fn state_to_wire(state: PaymentState) -> &'static str {
+    match state {
+        PaymentState::Requested => "requested",
+        PaymentState::AwaitingApproval => "awaitingApproval",
+        PaymentState::Denied => "denied",
+        PaymentState::Expired => "expired",
+        PaymentState::Held => "held",
+        PaymentState::Released => "released",
+        PaymentState::Submitted => "submitted",
+        PaymentState::Failed => "failed",
+        PaymentState::Captured => "captured",
+        PaymentState::Refunded => "refunded",
+        PaymentState::Disputed => "disputed",
+        // Unknown, and any state added later: the outcome is not known.
+        _ => "unknown",
+    }
+}
+
+fn denial_to_wire(denial: &Denial) -> (&'static str, Option<&str>) {
+    match denial {
+        Denial::InstrumentNotUsable => ("instrumentNotUsable", None),
+        Denial::SellerNotVerified => ("sellerNotVerified", None),
+        Denial::OverBudget { detail } => ("overBudget", Some(detail)),
+        Denial::NoRail => ("noRail", None),
+        Denial::SellerRequestInvalid { detail } => ("sellerRequestInvalid", Some(detail)),
+        Denial::CardDataInRequest => ("cardDataInRequest", None),
+        Denial::OwnerDenied => ("ownerDenied", None),
+        Denial::ApprovalExpired => ("approvalExpired", None),
+        Denial::Cancelled => ("cancelled", None),
+        Denial::HoldLapsed => ("holdLapsed", None),
+        Denial::TermsChanged => ("termsChanged", None),
+        Denial::RailDeclined { reason } => ("railDeclined", Some(reason)),
+        Denial::RailRefused { detail } => ("railRefused", Some(detail)),
+        Denial::SellerDeclined { reason } => ("sellerDeclined", Some(reason)),
+        Denial::NeverCharged => ("neverCharged", None),
+    }
+}
+
+fn payment_to_wire(record: &PaymentRecord) -> Value {
+    let at = |index: Option<&(DateTime<Utc>, PaymentState)>| index.map(|(at, _)| *at);
+    let mut wire = json!({
+        "reference": record.reference,
+        "instrumentId": record.instrument,
+        "context": record.context,
+        "agent": record.agent,
+        "target": record.target,
+        "state": state_to_wire(record.state),
+        "requestedAt": at(record.history.first()),
+        "updatedAt": at(record.history.last()),
+    });
+    if let Some(quote) = &record.quote {
+        wire["amount"] = json!(quote.amount);
+        let mut seller = json!({
+            "id": bounded(&quote.seller.id, 256),
+            "displayName": bounded(&quote.seller.display_name, 256),
+            "verified": false,
+        });
+        if let SellerIdentity::Verified { did } = &quote.seller.identity {
+            seller["verified"] = json!(true);
+            if did.starts_with("did:") {
+                seller["did"] = json!(did);
+            }
+        }
+        wire["seller"] = seller;
+        if !quote.description.is_empty() {
+            wire["description"] = json!(bounded(&quote.description, 1024));
+        }
+    }
+    if let Some(mandate) = &record.mandate {
+        wire["mandateId"] = json!(mandate);
+        wire["unattended"] = json!(record.unattended);
+    }
+    if let Some(receipt) = &record.receipt {
+        if !receipt.charge.is_empty() {
+            wire["charge"] = json!(bounded(&receipt.charge, 256));
+        }
+        wire["receiptVerified"] = json!(receipt.verified);
+    }
+    if let Some(denial) = &record.denial {
+        let (reason, detail) = denial_to_wire(denial);
+        wire["reason"] = json!(reason);
+        if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+            wire["reasonDetail"] = json!(bounded(detail, 512));
+        }
+    }
+    wire
+}
+
+/// Whether a payment has neither ended nor been paid: its budget is in play.
+fn is_outstanding(state: PaymentState) -> bool {
+    matches!(
+        state,
+        PaymentState::Held | PaymentState::Submitted | PaymentState::Unknown
+    )
+}
+
+impl Payments {
+    /// The payments subsystem over `stores`, paying through `rails` and
+    /// `checkout`, auditing to `audit`. `ids` makes identifiers for new
+    /// instruments and mandates; they must be unguessable and unique.
+    pub fn new(
+        stores: PaymentStores,
+        rails: Vec<Arc<dyn Rail>>,
+        checkout: Arc<dyn CheckoutProtocol>,
+        audit: SharedAuditSink,
+        ids: IdSource,
+        mode: DeploymentMode,
+        config: EngineConfig,
+    ) -> Self {
+        Self {
+            stores,
+            rails,
+            checkout,
+            audit,
+            ids,
+            mode,
+            config,
+        }
+    }
+
+    /// Writes the audit row for a change that is about to be made. Fails
+    /// closed: with no row, the caller makes no change.
+    async fn audit(
+        &self,
+        caller: &Caller<'_>,
+        action: &str,
+        resource: &str,
+        outcome: &str,
+        detail: Value,
+    ) -> Result<(), ServiceError> {
+        // References only; and nothing that reads as a card number, wherever
+        // it came from.
+        let detail = if guard::check_json(&detail).is_ok() {
+            detail.to_string()
+        } else {
+            json!({"withheld": "card data"}).to_string()
+        };
+        vta_audit::record_with_detail(
+            &self.audit,
+            action,
+            caller.did,
+            Some(resource),
+            outcome,
+            Some(caller.channel),
+            None,
+            Some(&detail),
+        )
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, action, "payments audit row not written; refusing");
+            ServiceError::AuditUnavailable
+        })
+    }
+
+    /// Records a refusal. Best effort: the refusal stands either way.
+    async fn refused(&self, caller: &Caller<'_>, action: &str, resource: &str) -> ServiceError {
+        vta_audit::record_with_detail_best_effort(
+            &self.audit,
+            action,
+            caller.did,
+            Some(resource),
+            "denied",
+            Some(caller.channel),
+            None,
+            None,
+        )
+        .await;
+        ServiceError::PermissionDenied
+    }
+
+    /// Whether `caller` may see `instrument` at all.
+    fn sees(caller: &Caller<'_>, instrument: &Instrument, context: Option<&str>) -> bool {
+        if instrument.owner == caller.did {
+            return true;
+        }
+        if instrument.status == InstrumentStatus::Deleted {
+            return false;
+        }
+        match context {
+            Some(context) => instrument.scope.covers(context) && (caller.acts_in)(context),
+            None => match &instrument.scope {
+                Scope::Vta => true,
+                Scope::Context { path } | Scope::ContextTree { path } => (caller.acts_in)(path),
+            },
+        }
+    }
+
+    /// The instrument, if `caller` may see it.
+    async fn visible(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        context: Option<&str>,
+    ) -> Result<InstrumentRecord, ServiceError> {
+        match self.stores.instrument(id).await? {
+            Some(record) if Self::sees(caller, &record.instrument, context) => Ok(record),
+            _ => Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND)),
+        }
+    }
+
+    /// The instrument, if `caller` owns it and holds `capability`. Anyone
+    /// else who can see it is refused; anyone who cannot is told it does not
+    /// exist.
+    async fn owned(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        capability: bool,
+        action: &str,
+    ) -> Result<InstrumentRecord, ServiceError> {
+        let record = self.visible(caller, id, None).await?;
+        if !capability || record.instrument.owner != caller.did {
+            return Err(self.refused(caller, action, id).await);
+        }
+        Ok(record)
+    }
+
+    fn rail(&self, id: &RailId) -> Option<&Arc<dyn Rail>> {
+        self.rails.iter().find(|rail| &rail.describe().id == id)
+    }
+
+    /// Asks the rail whether a pending enrolment has finished, and activates
+    /// the instrument if it has.
+    async fn settle_enrolment(
+        &self,
+        caller: &Caller<'_>,
+        record: &mut InstrumentRecord,
+    ) -> Result<Option<String>, ServiceError> {
+        let Some(rail_id) = record.pending_rail.clone() else {
+            return Ok(None);
+        };
+        let Some(rail) = self.rail(&rail_id) else {
+            return Ok(None);
+        };
+        let request = EnrolRequest {
+            owner: record.instrument.owner.clone(),
+            idempotency_key: record.instrument.id.clone(),
+        };
+        match rail.enrol(request).await {
+            Ok(EnrolOutcome::Continue { url }) => {
+                Ok(guard::check_text(&url).is_ok().then_some(url))
+            }
+            Ok(EnrolOutcome::Enrolled {
+                provider_reference,
+                brand,
+                last_four,
+            }) => {
+                if guard::check_text(&provider_reference).is_err() {
+                    return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+                }
+                record.instrument.brand = brand.filter(|brand| guard::check_text(brand).is_ok());
+                record.instrument.last_four = last_four;
+                record.instrument.rails = vec![RailBinding {
+                    rail: rail_id.clone(),
+                    provider_reference,
+                }];
+                record.instrument.status = InstrumentStatus::Active;
+                record.pending_rail = None;
+                self.audit(
+                    caller,
+                    actions::INSTRUMENT_ACTIVATE,
+                    &record.instrument.id,
+                    "success",
+                    json!({"rail": rail_id.as_str()}),
+                )
+                .await?;
+                self.stores.put_instrument(record).await?;
+                Ok(None)
+            }
+            // The provider is down: the instrument stays pending.
+            Err(RailError::Unavailable) => Ok(None),
+            Err(error) => {
+                tracing::warn!(%error, instrument = record.instrument.id, "enrolment not settled");
+                Ok(None)
+            }
+        }
+    }
+
+    /// `payments/instruments/enrol`.
+    pub async fn enrol(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::enrol::v0_1::Payload,
+    ) -> Result<wire::instruments::enrol::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_manage {
+            return Err(self.refused(caller, actions::INSTRUMENT_ENROL, "-").await);
+        }
+        let payload = from_wire(payload)?;
+        if guard::check_json(&payload).is_err() {
+            return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+        }
+        let rail_id = RailId::new(text(&payload, "railId")?)
+            .map_err(|_| ServiceError::Malformed("not a rail identifier"))?;
+        if self.rail(&rail_id).is_none() {
+            return Err(ServiceError::Declared(codes::RAIL_UNKNOWN));
+        }
+        let scope: Scope = serde_json::from_value(payload["scope"].clone())
+            .map_err(|_| ServiceError::Malformed("the path does not fit the kind of scope"))?;
+        let mut record = InstrumentRecord {
+            instrument: Instrument {
+                id: (self.ids)(),
+                kind: InstrumentKind::OwnerCard,
+                owner: caller.did.to_owned(),
+                label: text(&payload, "label")?.to_owned(),
+                brand: None,
+                last_four: None,
+                scope,
+                status: InstrumentStatus::Pending,
+                rails: Vec::new(),
+            },
+            policy: policy_from_wire(&payload["policy"])?,
+            pending_rail: Some(rail_id.clone()),
+        };
+        self.audit(
+            caller,
+            actions::INSTRUMENT_ENROL,
+            &record.instrument.id,
+            "success",
+            json!({"rail": rail_id.as_str(), "scope": record.instrument.scope}),
+        )
+        .await?;
+        // Stored pending before the provider is asked, so a provider that
+        // answers and a VTA that then stops still agree there is one.
+        self.stores.put_instrument(&record).await?;
+        let owner_action = self.settle_enrolment(caller, &mut record).await?;
+        let mut response = json!({ "instrument": instrument_to_wire(&record.instrument) });
+        if let Some(url) = owner_action.filter(|url| url.starts_with("https://")) {
+            response["ownerActionUrl"] = json!(url);
+        }
+        to_wire(response)
+    }
+
+    /// `payments/instruments/list`.
+    pub async fn list_instruments(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::list::v0_1::Payload,
+    ) -> Result<wire::instruments::list::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let context = payload.get("context").and_then(Value::as_str);
+        let instruments: Vec<Value> = self
+            .stores
+            .instruments()
+            .await?
+            .iter()
+            .filter(|record| Self::sees(caller, &record.instrument, context))
+            .filter(|record| context.is_none_or(|context| record.instrument.scope.covers(context)))
+            .take(256)
+            .map(|record| instrument_to_wire(&record.instrument))
+            .collect();
+        to_wire(json!({ "instruments": instruments }))
+    }
+
+    /// `payments/instruments/get`. For a pending instrument, asks the rail
+    /// whether enrolment has finished.
+    pub async fn get_instrument(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::get::v0_1::Payload,
+    ) -> Result<wire::instruments::get::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let mut record = self
+            .visible(caller, text(&payload, "instrumentId")?, None)
+            .await?;
+        if record.instrument.status == InstrumentStatus::Pending {
+            self.settle_enrolment(caller, &mut record).await?;
+        }
+        to_wire(json!({
+            "instrument": instrument_to_wire(&record.instrument),
+            "policy": policy_to_wire(&record.policy),
+        }))
+    }
+
+    async fn set_status(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        action: &str,
+        from: InstrumentStatus,
+        to: InstrumentStatus,
+    ) -> Result<Value, ServiceError> {
+        let mut record = self
+            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .await?;
+        if record.instrument.status == from {
+            self.audit(caller, action, id, "success", json!({})).await?;
+            record.instrument.status = to;
+            self.stores.put_instrument(&record).await?;
+        } else if record.instrument.status != to {
+            // Not the owner's to change this way: frozen, pending or removed.
+            return Err(self.refused(caller, action, id).await);
+        }
+        Ok(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+    }
+
+    /// `payments/instruments/suspend`.
+    pub async fn suspend(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::suspend::v0_1::Payload,
+    ) -> Result<wire::instruments::suspend::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let response = self
+            .set_status(
+                caller,
+                id,
+                actions::INSTRUMENT_SUSPEND,
+                InstrumentStatus::Active,
+                InstrumentStatus::Suspended,
+            )
+            .await?;
+        to_wire(response)
+    }
+
+    /// `payments/instruments/resume`.
+    pub async fn resume(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::resume::v0_1::Payload,
+    ) -> Result<wire::instruments::resume::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let response = self
+            .set_status(
+                caller,
+                id,
+                actions::INSTRUMENT_RESUME,
+                InstrumentStatus::Suspended,
+                InstrumentStatus::Active,
+            )
+            .await?;
+        to_wire(response)
+    }
+
+    /// `payments/instruments/delete`.
+    pub async fn delete(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::delete::v0_1::Payload,
+    ) -> Result<wire::instruments::delete::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::INSTRUMENT_DELETE;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .await?;
+        if record.instrument.status != InstrumentStatus::Deleted {
+            let ledger = self.stores.ledger(id).await?.ledger;
+            let outstanding = self.stores.payments(id).await?.iter().any(|payment| {
+                is_outstanding(payment.state)
+                    || matches!(
+                        ledger.entry(&payment.reference).map(|entry| entry.state),
+                        Some(EntryState::Held | EntryState::Submitted)
+                    )
+            });
+            if outstanding {
+                return Err(ServiceError::Declared(codes::PAYMENTS_OUTSTANDING));
+            }
+            self.audit(caller, action, id, "success", json!({})).await?;
+            // Stopped first, so nothing is authorised while its mandates go.
+            record.instrument.status = InstrumentStatus::Deleted;
+            record.pending_rail = None;
+            self.stores.put_instrument(&record).await?;
+            for mandate in self.stores.mandates(id).await? {
+                self.stores.remove_mandate(id, &mandate.id).await?;
+            }
+        }
+        to_wire(json!({}))
+    }
+
+    /// `payments/policy/set`.
+    pub async fn set_policy(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::policy::set::v0_1::Payload,
+    ) -> Result<wire::policy::set::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::POLICY_SET;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.policy_manage, action)
+            .await?;
+        if record.instrument.status == InstrumentStatus::Deleted {
+            return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+        }
+        let policy = policy_from_wire(&payload["policy"])?;
+        if policy != record.policy {
+            self.audit(
+                caller,
+                action,
+                id,
+                "success",
+                json!({"before": policy_to_wire(&record.policy), "after": policy_to_wire(&policy)}),
+            )
+            .await?;
+            record.policy = policy;
+            self.stores.put_instrument(&record).await?;
+        }
+        to_wire(json!({ "policy": policy_to_wire(&record.policy) }))
+    }
+
+    /// `payments/mandates/create`. A closed mandate is how an owner approves
+    /// a payment that is waiting for them.
+    pub async fn create_mandate(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::mandates::create::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::mandates::create::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::MANDATE_CREATE;
+        let record = self
+            .owned(caller, id, caller.capabilities.pay, action)
+            .await?;
+        if record.instrument.status == InstrumentStatus::Deleted {
+            return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+        }
+        let terms = terms_from_wire(&payload["terms"])?;
+        let agent = text(&payload, "agent")?;
+        let not_after = match &terms {
+            MandateTerms::Open { not_after, .. } | MandateTerms::Closed { not_after, .. } => {
+                *not_after
+            }
+        };
+        if not_after <= now {
+            return Err(ServiceError::Malformed("the mandate has already ended"));
+        }
+        if let MandateTerms::Closed {
+            reference,
+            seller,
+            amount,
+            ..
+        } = &terms
+        {
+            // The owner approves what the VTA fetched from the seller, never
+            // an agent's description of it.
+            let waiting = self.stores.payment(id, reference).await?;
+            let matches = waiting.is_some_and(|payment| {
+                payment.state == PaymentState::AwaitingApproval
+                    && payment.agent == agent
+                    && payment
+                        .quote
+                        .is_some_and(|quote| &quote.seller.id == seller && &quote.amount == amount)
+            });
+            if !matches {
+                return Err(ServiceError::Declared(codes::NOT_APPROVABLE));
+            }
+        }
+        let mandate = Mandate {
+            id: (self.ids)(),
+            instrument: id.to_owned(),
+            owner: caller.did.to_owned(),
+            agent: agent.to_owned(),
+            issued_at: now,
+            terms,
+        };
+        self.audit(
+            caller,
+            action,
+            id,
+            "success",
+            json!({"mandate": mandate.id, "agent": agent, "terms": terms_to_wire(&mandate.terms)}),
+        )
+        .await?;
+        self.stores.put_mandate(&mandate).await?;
+        to_wire(json!({ "mandate": mandate_to_wire(&mandate) }))
+    }
+
+    /// `payments/mandates/list`.
+    pub async fn list_mandates(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::mandates::list::v0_1::Payload,
+    ) -> Result<wire::mandates::list::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let record = self.visible(caller, id, None).await?;
+        let owner = record.instrument.owner == caller.did;
+        let mandates: Vec<Value> = self
+            .stores
+            .mandates(id)
+            .await?
+            .iter()
+            .filter(|mandate| owner || mandate.agent == caller.did)
+            .take(1024)
+            .map(mandate_to_wire)
+            .collect();
+        to_wire(json!({ "mandates": mandates }))
+    }
+
+    /// `payments/mandates/revoke`.
+    pub async fn revoke_mandate(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::mandates::revoke::v0_1::Payload,
+    ) -> Result<wire::mandates::revoke::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let mandate = text(&payload, "mandateId")?;
+        let action = actions::MANDATE_REVOKE;
+        self.owned(caller, id, caller.capabilities.pay, action)
+            .await?;
+        self.audit(caller, action, id, "success", json!({"mandate": mandate}))
+            .await?;
+        self.stores.remove_mandate(id, mandate).await?;
+        to_wire(json!({}))
+    }
+
+    /// `payments/pay`: carries the payment forward until it is paid, has
+    /// ended, or needs somebody.
+    pub async fn pay(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::pay::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::pay::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let (id, context, target) = (
+            text(&payload, "instrumentId")?,
+            text(&payload, "context")?,
+            text(&payload, "target")?,
+        );
+        if !caller.capabilities.request || !(caller.acts_in)(context) {
+            return Err(self.refused(caller, actions::PAYMENT_STEP, id).await);
+        }
+        if guard::check_json(&payload).is_err() {
+            return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+        }
+        let reference = PaymentReference::new(text(&payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        // Visible means usable in this context by this caller.
+        self.visible(caller, id, Some(context)).await?;
+
+        let rails: Vec<&dyn Rail> = self.rails.iter().map(AsRef::as_ref).collect();
+        let env = Env {
+            checkout: self.checkout.as_ref(),
+            rails: &rails,
+            mode: self.mode,
+            config: self.config,
+        };
+        let (mut contention, mut steps) = (0, 0);
+        let (record, step) = loop {
+            // Everything is read fresh for each step: the instrument may
+            // have been suspended, a mandate given or withdrawn.
+            let instrument = self.visible(caller, id, Some(context)).await?;
+            let mandates = self.stores.mandates(id).await?;
+            let read = self.stores.ledger(id).await?;
+            let mut record = match self.stores.payment(id, &reference).await? {
+                Some(record) => {
+                    if record.context != context
+                        || record.target != target
+                        || record.agent != caller.did
+                    {
+                        return Err(ServiceError::Declared(codes::REFERENCE_REUSED));
+                    }
+                    record
+                }
+                None => PaymentRecord::new(reference.clone(), id, context, caller.did, target, now),
+            };
+            let before = record.history.len();
+            let mut ledger = read.ledger.clone();
+            let authority = Authority {
+                instrument: &instrument.instrument,
+                policy: &instrument.policy,
+                mandates: &mandates,
+            };
+            let step = advance(&mut record, &mut ledger, &authority, &env, now).await;
+            let moved = record.history.len() > before;
+            let is_new = before == 1 && record.history.len() == 1 && read_is_new(&record, now);
+            if moved || is_new {
+                let states: Vec<&str> = record.history[before.saturating_sub(1)..]
+                    .iter()
+                    .map(|(_, state)| state_to_wire(*state))
+                    .collect();
+                self.audit(
+                    caller,
+                    actions::PAYMENT_STEP,
+                    id,
+                    "success",
+                    json!({
+                        "reference": reference,
+                        "states": states,
+                        "amount": record.quote.as_ref().map(|quote| &quote.amount),
+                        "seller": record.quote.as_ref().map(|quote| bounded(&quote.seller.id, 256)),
+                        "mandate": record.mandate,
+                        "reason": record.denial.as_ref().map(|denial| denial_to_wire(denial).0),
+                    }),
+                )
+                .await?;
+            }
+            if !self.stores.commit(&read, &ledger, &record).await? {
+                // Another request wrote this ledger first. Nothing of this
+                // step was stored; run it again on what is there now.
+                contention += 1;
+                if contention > MAX_CONTENTION {
+                    return Err(ServiceError::Declared(codes::BUSY));
+                }
+                continue;
+            }
+            steps += 1;
+            if step != Step::Continue || steps >= MAX_STEPS {
+                break (record, step);
+            }
+        };
+
+        let mut response = json!({ "payment": payment_to_wire(&record) });
+        match step {
+            Step::Paid => {
+                response["next"] = json!("paid");
+                if let Some(delivery) = self.checkout.take_delivery(&reference)
+                    && delivery.body.len() <= MAX_DELIVERY_BYTES
+                {
+                    let mut wire = json!({ "body": URL_SAFE_NO_PAD.encode(&delivery.body) });
+                    if let Some(kind) = delivery.content_type {
+                        wire["contentType"] = json!(bounded(&kind, 256));
+                    }
+                    response["delivery"] = wire;
+                }
+            }
+            Step::NeedsApproval => response["next"] = json!("awaitingApproval"),
+            Step::NeedsOwner { url } if url.starts_with("https://") => {
+                response["next"] = json!("ownerAction");
+                response["ownerActionUrl"] = json!(url);
+            }
+            Step::TryLater(wait) => {
+                response["next"] = json!("tryLater");
+                response["wait"] = json!(match wait {
+                    Wait::RailUnavailable => "railUnavailable",
+                    Wait::SellerUnavailable => "sellerUnavailable",
+                    Wait::SellerReview => "sellerReview",
+                    _ => "outcomeUnknown",
+                });
+            }
+            Step::Ended => response["next"] = json!("ended"),
+            // Still more to do after the most steps one request takes, or an
+            // owner action with nowhere to send the owner: ask again.
+            _ => {
+                response["next"] = json!("tryLater");
+                response["wait"] = json!("outcomeUnknown");
+            }
+        }
+        to_wire(response)
+    }
+
+    /// The payment, if `caller` may see it.
+    async fn visible_payment(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        reference: &PaymentReference,
+    ) -> Result<(InstrumentRecord, PaymentRecord), ServiceError> {
+        let not_found = ServiceError::Declared(codes::PAYMENT_NOT_FOUND);
+        let Some(payment) = self.stores.payment(id, reference).await? else {
+            // An instrument the caller cannot see answers as itself.
+            self.visible(caller, id, None).await?;
+            return Err(not_found);
+        };
+        let own = payment.agent == caller.did && caller.capabilities.request;
+        let instrument = match self.visible(caller, id, None).await {
+            Ok(instrument) => instrument,
+            // Its own payment, on an instrument it reached through a context.
+            Err(_) if own => self
+                .stores
+                .instrument(id)
+                .await?
+                .ok_or(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND))?,
+            Err(error) => return Err(error),
+        };
+        let owner = instrument.instrument.owner == caller.did;
+        if owner || own || caller.capabilities.history_read {
+            Ok((instrument, payment))
+        } else {
+            Err(not_found)
+        }
+    }
+
+    /// `payments/status`.
+    pub async fn status(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::status::v0_1::Payload,
+    ) -> Result<wire::status::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let reference = PaymentReference::new(text(&payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        let (_, payment) = self
+            .visible_payment(caller, text(&payload, "instrumentId")?, &reference)
+            .await?;
+        to_wire(json!({ "payment": payment_to_wire(&payment) }))
+    }
+
+    /// `payments/cancel`: the owner denies, or the agent withdraws, a payment
+    /// nothing has been sent for.
+    pub async fn cancel(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::cancel::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::cancel::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let reference = PaymentReference::new(text(&payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        let action = actions::PAYMENT_CANCEL;
+        for _ in 0..=MAX_CONTENTION {
+            let (instrument, mut payment) = self.visible_payment(caller, id, &reference).await?;
+            let as_owner = instrument.instrument.owner == caller.did && caller.capabilities.pay;
+            let as_agent = payment.agent == caller.did && caller.capabilities.request;
+            if !as_owner && !as_agent {
+                return Err(self.refused(caller, action, id).await);
+            }
+            match payment.state {
+                PaymentState::Denied
+                | PaymentState::Expired
+                | PaymentState::Released
+                | PaymentState::Failed => {
+                    return to_wire(json!({ "payment": payment_to_wire(&payment) }));
+                }
+                PaymentState::Requested | PaymentState::AwaitingApproval | PaymentState::Held => {}
+                _ => return Err(ServiceError::Declared(codes::NOT_CANCELLABLE)),
+            }
+            let read = self.stores.ledger(id).await?;
+            let mut ledger = read.ledger.clone();
+            if as_owner && payment.state == PaymentState::AwaitingApproval {
+                engine::owner_denied(&mut payment, now);
+            } else if !engine::cancel(&mut payment, &mut ledger, now) {
+                return Err(ServiceError::Declared(codes::NOT_CANCELLABLE));
+            }
+            self.audit(
+                caller,
+                action,
+                id,
+                "success",
+                json!({"reference": reference, "state": state_to_wire(payment.state)}),
+            )
+            .await?;
+            if self.stores.commit(&read, &ledger, &payment).await? {
+                return to_wire(json!({ "payment": payment_to_wire(&payment) }));
+            }
+        }
+        Err(ServiceError::Declared(codes::BUSY))
+    }
+
+    /// `payments/budget/usage`.
+    pub async fn usage(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::budget::usage::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::budget::usage::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let record = self.visible(caller, id, None).await?;
+        let currency = Currency::new(text(&payload, "currency")?)
+            .map_err(|_| ServiceError::Malformed("not a currency"))?;
+        let ledger = self.stores.ledger(id).await?.ledger;
+        let limits = record.policy.limits_for(&currency).copied();
+        let window = |window: Window| {
+            let limit = limits.map(|limits| limits.window(window));
+            let used = ledger.usage(&record.policy, &currency, window, now);
+            json!({
+                "amountUsed": used.map_or(0, |used| used.used),
+                "amountLimit": limit.map_or(0, |limit| limit.amount),
+                "countUsed": used.map_or(0, |used| used.payments),
+                "countLimit": limit.map_or(0, |limit| limit.count),
+            })
+        };
+        to_wire(json!({
+            "currency": currency.as_str(),
+            "perPayment": limits.map_or(0, |limits| limits.per_payment),
+            "day": window(Window::Day),
+            "week": window(Window::Week),
+            "month": window(Window::Month),
+        }))
+    }
+
+    /// `payments/transactions/list`.
+    pub async fn list_payments(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::transactions::list::v0_1::Payload,
+    ) -> Result<wire::transactions::list::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let record = self.visible(caller, id, None).await?;
+        let all = record.instrument.owner == caller.did || caller.capabilities.history_read;
+        if !all && !caller.capabilities.request {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let state = payload.get("state").and_then(Value::as_str);
+        let limit = payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_PAGE, |limit| limit.min(200) as usize);
+        // A cursor is the filter it was issued for and the last reference.
+        let filter = state.unwrap_or("");
+        let after = match payload.get("cursor").and_then(Value::as_str) {
+            None => None,
+            Some(cursor) => Some(
+                cursor
+                    .strip_prefix(filter)
+                    .and_then(|rest| rest.strip_prefix('|'))
+                    .ok_or(ServiceError::Malformed("the cursor is for another list"))?,
+            ),
+        };
+        let mut matching = self
+            .stores
+            .payments(id)
+            .await?
+            .into_iter()
+            .filter(|payment| all || payment.agent == caller.did)
+            .filter(|payment| state.is_none_or(|state| state_to_wire(payment.state) == state))
+            .filter(|payment| after.is_none_or(|after| payment.reference.as_str() > after));
+        let page: Vec<PaymentRecord> = matching.by_ref().take(limit).collect();
+        let mut response = json!({
+            "payments": page.iter().map(payment_to_wire).collect::<Vec<_>>(),
+        });
+        if let (Some(last), Some(_)) = (page.last(), matching.next()) {
+            response["nextCursor"] = json!(format!("{filter}|{}", last.reference.as_str()));
+        }
+        to_wire(response)
+    }
+}
+
+/// Whether a record was created by this request and not read from the store.
+fn read_is_new(record: &PaymentRecord, now: DateTime<Utc>) -> bool {
+    record.state == PaymentState::Requested
+        && record.history.first().is_some_and(|(at, _)| *at == now)
+}

@@ -24,6 +24,8 @@ What is here so far is the part that needs no provider, no key and no storage:
 - `simulated`, `simulated_seller`: a rail and a seller with nothing behind
   them, for tests and local runs.
 - `checkout_conformance`: the checks every checkout protocol passes.
+- `service`: the `payments/*` tasks over the core, on the generated wire
+  types of `vti-specs-payments`.
 - `store`: the instruments, mandates, ledgers and payments at rest.
 - `http`, `mpp_checkout`: the HTTP seam adapters use, and the checkout
   protocol that pays a seller over MPP.

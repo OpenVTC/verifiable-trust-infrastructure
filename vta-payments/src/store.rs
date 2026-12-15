@@ -24,7 +24,7 @@ use crate::guard;
 use crate::ledger::Ledger;
 use crate::limits::Policy;
 use crate::mandate::Mandate;
-use crate::model::{Instrument, PaymentReference};
+use crate::model::{Instrument, PaymentReference, RailId};
 
 /// A store call failed.
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +52,10 @@ pub struct InstrumentRecord {
     pub instrument: Instrument,
     /// Its limits, before any context or mandate narrows them.
     pub policy: Policy,
+    /// The rail an enrolment was started on and has not finished at. Present
+    /// only while the instrument is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rail: Option<RailId>,
 }
 
 /// A ledger as read, with what a later [`PaymentStores::commit`] compares.
@@ -281,6 +285,7 @@ mod tests {
                 rails: Vec::new(),
             },
             policy: policy(),
+            pending_rail: None,
         }
     }
 
