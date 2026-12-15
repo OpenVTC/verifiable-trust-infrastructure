@@ -484,6 +484,7 @@ impl ProofSetSigningInput {
 
 /// A document and the proof set that secures it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SecuredSet {
     /// The document with `proof` added, as an array of every proof.
     pub document: Value,
@@ -501,10 +502,16 @@ pub struct SecuredSet {
 /// carries a `previousProof`. A verifier may therefore check them in any order,
 /// and each keeps its own suite's `proofValue` base.
 ///
+/// Every proof of a set is by one controller (VTI-KEY-103): each member's
+/// verification method is a DID URL of the same DID, or a `#fragment`
+/// resolved against it, and each proof names its method absolute.
+///
 /// Refused, so that nothing is ever signed: a document that already carries a
 /// proof ([`FormatRefusal::ProofPresent`]: a set is made whole, never added
-/// to), an empty set, two members naming the same verification method, and a
-/// document RFC 8785 cannot canonicalise.
+/// to), an empty set, a verification method that is not a DID URL with a
+/// fragment, members of two DIDs (or only `#fragment`s, which name none), two
+/// members naming the same verification method once resolved (`#k` and
+/// `did:…#k` are one key), and a document RFC 8785 cannot canonicalise.
 pub fn prepare_proof_set(
     document: &Value,
     members: &[ProofSetMember],
@@ -518,24 +525,15 @@ pub fn prepare_proof_set(
             "a proof set needs at least one proof".to_string(),
         ));
     }
-    for (i, member) in members.iter().enumerate() {
-        if members[..i]
-            .iter()
-            .any(|m| m.verification_method == member.verification_method)
-        {
-            return Err(FormatRefusal::InvalidArgument(format!(
-                "a proof set names the verification method {} twice",
-                member.verification_method
-            )));
-        }
-    }
+    let methods = resolved_methods(members)?;
     let members = members
         .iter()
-        .map(|m| {
+        .zip(&methods)
+        .map(|(m, verification_method)| {
             prepare_document(
                 m.suite,
                 document,
-                &m.verification_method,
+                verification_method,
                 PROOF_SET_PURPOSE,
                 created,
                 None,
@@ -547,6 +545,62 @@ pub fn prepare_proof_set(
         document: document.clone(),
         members,
     })
+}
+
+/// The members' verification methods, absolute, once each is checked to be
+/// a method of the set's one DID and named once (VTI-KEY-103).
+fn resolved_methods(members: &[ProofSetMember]) -> Result<Vec<String>, FormatRefusal> {
+    let refuse = |m: String| Err(FormatRefusal::InvalidArgument(m));
+    let mut did: Option<&str> = None;
+    for member in members {
+        let vm = member.verification_method.as_str();
+        if vm.starts_with('#') {
+            continue;
+        }
+        let Some((member_did, _)) = vm
+            .split_once('#')
+            .filter(|(d, f)| d.starts_with("did:") && !f.is_empty())
+        else {
+            return refuse(format!(
+                "a proof set's verification method {vm} is not a DID URL naming a key"
+            ));
+        };
+        match did {
+            None => did = Some(member_did),
+            Some(d) if d == member_did => {}
+            Some(d) => {
+                return refuse(format!(
+                    "a proof set's proofs are by one controller (VTI-KEY-103), but its members \
+                     name {d} and {member_did}"
+                ));
+            }
+        }
+    }
+    let Some(did) = did else {
+        return refuse(
+            "a proof set's verification methods are all relative and name no DID".to_string(),
+        );
+    };
+    let mut resolved: Vec<String> = Vec::with_capacity(members.len());
+    for member in members {
+        let vm = &member.verification_method;
+        let absolute = match vm.strip_prefix('#') {
+            Some("") => {
+                return refuse(format!(
+                    "a proof set's verification method {vm} names no key"
+                ));
+            }
+            Some(fragment) => format!("{did}#{fragment}"),
+            None => vm.clone(),
+        };
+        if resolved.contains(&absolute) {
+            return refuse(format!(
+                "a proof set names the verification method {absolute} twice"
+            ));
+        }
+        resolved.push(absolute);
+    }
+    Ok(resolved)
 }
 
 /// The secured document: `input`'s document with `proof` set to the array of
@@ -587,6 +641,11 @@ pub fn finish_proof_set<S: AsRef<[u8]>>(
 /// then [`finish_proof_set`].
 ///
 /// A signer whose key no suite signs with is [`SignError::NoCryptosuite`].
+///
+/// The suite is the key's under every suite this crate implements, which is
+/// right for an attestation artefact. A set returned as a `keys/sign-document`
+/// answer would need that version's [`DocumentSuites`] gate as well, so that a
+/// 0.3 answer never carries a base64url ML-DSA-44 proof.
 pub fn sign_proof_set(
     signers: &[(&dyn Signer, &str)],
     document: &Value,
@@ -1398,6 +1457,65 @@ mod tests {
             finish_proof_set(input, &[vec![0u8; 64]]),
             Err(FormatRefusal::InvalidArgument(_))
         ));
+    }
+
+    /// VTI-KEY-103: every proof of a set is by one controller. Members of two
+    /// DIDs are refused, and so is a set of only `#fragment`s, which names
+    /// none.
+    #[test]
+    fn vti_key_103_a_set_of_two_controllers_is_refused() {
+        for members in [
+            vec![
+                ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                ProofSetMember::new(
+                    Cryptosuite::MlDsa44Jcs2024,
+                    "did:webvh:QmOther:evil.example#attest-mldsa",
+                ),
+            ],
+            vec![
+                ProofSetMember::new(Cryptosuite::EddsaJcs2022, "#attest-ed"),
+                ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, "#attest-mldsa"),
+            ],
+            vec![ProofSetMember::new(
+                Cryptosuite::EddsaJcs2022,
+                "not-a-did-url",
+            )],
+        ] {
+            assert!(
+                matches!(
+                    prepare_proof_set(&document(), &members, CREATED),
+                    Err(FormatRefusal::InvalidArgument(_))
+                ),
+                "{members:?}"
+            );
+        }
+    }
+
+    /// A relative and an absolute id for one key are one verification method:
+    /// the duplicate is refused, and a relative member is written absolute.
+    #[test]
+    fn a_relative_and_an_absolute_id_for_one_key_are_a_duplicate() {
+        assert!(matches!(
+            prepare_proof_set(
+                &document(),
+                &[
+                    ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                    ProofSetMember::new(Cryptosuite::EddsaJcs2022, "#attest-ed"),
+                ],
+                CREATED
+            ),
+            Err(FormatRefusal::InvalidArgument(_))
+        ));
+        let input = prepare_proof_set(
+            &document(),
+            &[
+                ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, "#attest-mldsa"),
+            ],
+            CREATED,
+        )
+        .unwrap();
+        assert_eq!(input.members()[1].config()["verificationMethod"], ML_VM);
     }
 
     /// A key no suite signs with makes no set, and nothing is signed.
