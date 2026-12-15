@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/budget/usage/0.1",
+  "title": "Payments — Budget Usage — payload",
+  "description": "The request payload of payments/budget/usage. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "currency"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "currency": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Currency",
+      "description": "The currency."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Budget Usage — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "currency",
+        "perPayment",
+        "day",
+        "week",
+        "month"
+      ],
+      "properties": {
+        "currency": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Currency",
+          "description": "The currency."
+        },
+        "perPayment": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+          "description": "The most one payment may be. Zero where the currency has no line."
+        },
+        "day": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amountUsed",
+            "amountLimit",
+            "countUsed",
+            "countLimit"
+          ],
+          "description": "The current day, in UTC.",
+          "properties": {
+            "amountUsed": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "Spent and held."
+            },
+            "amountLimit": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "The limit."
+            },
+            "countUsed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "Payments counted."
+            },
+            "countLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "The limit."
+            }
+          }
+        },
+        "week": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amountUsed",
+            "amountLimit",
+            "countUsed",
+            "countLimit"
+          ],
+          "description": "The current week, in UTC.",
+          "properties": {
+            "amountUsed": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "Spent and held."
+            },
+            "amountLimit": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "The limit."
+            },
+            "countUsed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "Payments counted."
+            },
+            "countLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "The limit."
+            }
+          }
+        },
+        "month": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "amountUsed",
+            "amountLimit",
+            "countUsed",
+            "countLimit"
+          ],
+          "description": "The current month, in UTC.",
+          "properties": {
+            "amountUsed": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "Spent and held."
+            },
+            "amountLimit": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MinorUnits",
+              "description": "The limit."
+            },
+            "countUsed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "Payments counted."
+            },
+            "countLimit": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000,
+              "description": "The limit."
+            }
+          }
+        }
+      }
+    }
+  }
+}

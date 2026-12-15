@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/pay/0.1",
+  "title": "Payments — Pay — payload",
+  "description": "The request payload of payments/pay. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reference",
+    "instrumentId",
+    "context",
+    "target"
+  ],
+  "properties": {
+    "reference": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The agent's reference for this payment. Sending it again is asking about the same payment, never paying again."
+    },
+    "instrumentId": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument to pay with."
+    },
+    "context": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/ContextPath",
+      "description": "The context the payment is made in."
+    },
+    "target": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://",
+      "description": "The address of what is bought. The Wallet fetches the seller's payment request from it."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Pay — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "payment",
+        "next"
+      ],
+      "properties": {
+        "payment": {
+          "$ref": "../../_shared/0.1/common.schema.json#/$defs/Payment",
+          "description": "The payment as it stands."
+        },
+        "next": {
+          "type": "string",
+          "enum": [
+            "paid",
+            "ended",
+            "awaitingApproval",
+            "ownerAction",
+            "tryLater"
+          ],
+          "description": "`paid`: done. `ended`: over without being paid; `payment.reason` says why. `awaitingApproval`: the owner must approve it. `ownerAction`: the owner must act at `ownerActionUrl`. `tryLater`: nothing can be done now; send the same request again later."
+        },
+        "ownerActionUrl": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the owner's device goes, when `next` is `ownerAction`."
+        },
+        "wait": {
+          "type": "string",
+          "enum": [
+            "railUnavailable",
+            "sellerUnavailable",
+            "sellerReview",
+            "outcomeUnknown"
+          ],
+          "description": "Why to try later, when `next` is `tryLater`."
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "body"
+          ],
+          "description": "What the seller served for the paid request, where the checkout protocol returns it with the payment. Present once, in the response that first reports `paid`.",
+          "properties": {
+            "contentType": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "The media type the seller named."
+            },
+            "body": {
+              "type": "string",
+              "maxLength": 1398104,
+              "pattern": "^[A-Za-z0-9_-]*$",
+              "description": "The body, base64url without padding. At most 1 MiB decoded."
+            }
+          }
+        }
+      }
+    }
+  }
+}

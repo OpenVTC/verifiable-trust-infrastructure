@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/mandates/create/0.1",
+  "title": "Payments — Create Mandate — payload",
+  "description": "The request payload of payments/mandates/create. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "agent",
+    "terms"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "agent": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Did",
+      "description": "The agent the mandate is given to."
+    },
+    "terms": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MandateTerms",
+      "description": "What it allows."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Create Mandate — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "mandate"
+      ],
+      "properties": {
+        "mandate": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Mandate",
+          "description": "The mandate as the Wallet holds it."
+        }
+      }
+    }
+  }
+}

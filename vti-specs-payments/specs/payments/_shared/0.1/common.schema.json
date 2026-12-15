@@ -1,0 +1,494 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/_shared/0.1/common.schema.json",
+  "title": "Payments — shared definitions",
+  "description": "Definitions shared by the payments/* family. No definition has a member for a card number, an expiry date or a security code: a card is entered at a payment provider and is known here only by a brand and its last four digits.",
+  "$defs": {
+    "InstrumentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The Wallet's identifier for a payment instrument. Opaque."
+    },
+    "PaymentReference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The payer's own reference for one payment, chosen by whoever asks for it. It is the idempotency key from the request to the seller: the same reference is the same payment."
+    },
+    "MandateId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "The Wallet's identifier for a mandate. Opaque."
+    },
+    "Did": {
+      "type": "string",
+      "minLength": 7,
+      "maxLength": 2048,
+      "pattern": "^did:[a-z0-9]+:.+$",
+      "description": "A decentralized identifier."
+    },
+    "Instant": {
+      "type": "string",
+      "format": "date-time",
+      "description": "An RFC 3339 instant."
+    },
+    "ContextPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+      "description": "A context of the Wallet, as a path of identifiers separated by `/`."
+    },
+    "Currency": {
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]{2,7}$",
+      "description": "A currency code in upper case: an ISO 4217 code, or an asset code of three to eight characters."
+    },
+    "MinorUnits": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "An amount in the currency's smallest unit (cents for USD). Never a decimal."
+    },
+    "Money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount",
+        "currency"
+      ],
+      "description": "An amount of one currency.",
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/MinorUnits"
+        },
+        "currency": {
+          "$ref": "#/$defs/Currency"
+        }
+      }
+    },
+    "Scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "Where an instrument may be used. `vta`: anywhere in the Wallet. `context`: in the one context at `path`. `contextTree`: in that context and every context beneath it. `path` is REQUIRED for `context` and `contextTree` and MUST be absent for `vta`.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "vta",
+            "context",
+            "contextTree"
+          ],
+          "description": "The kind of scope."
+        },
+        "path": {
+          "$ref": "#/$defs/ContextPath"
+        }
+      }
+    },
+    "WindowLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "amount",
+        "count"
+      ],
+      "description": "What may be spent in one window.",
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/MinorUnits",
+          "description": "The most that may be spent in the window, in minor units."
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "description": "The most payments in the window."
+        }
+      }
+    },
+    "Limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "perPayment",
+        "day",
+        "week",
+        "month"
+      ],
+      "description": "The limits for one currency. Every limit is REQUIRED: there is no unlimited. Windows are calendar windows in UTC; a week starts on Monday.",
+      "properties": {
+        "currency": {
+          "$ref": "#/$defs/Currency"
+        },
+        "perPayment": {
+          "$ref": "#/$defs/MinorUnits",
+          "description": "The most one payment may be, in minor units."
+        },
+        "day": {
+          "$ref": "#/$defs/WindowLimit"
+        },
+        "week": {
+          "$ref": "#/$defs/WindowLimit"
+        },
+        "month": {
+          "$ref": "#/$defs/WindowLimit"
+        }
+      }
+    },
+    "Policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lines"
+      ],
+      "description": "Limits by currency. A currency with no line cannot be spent at all.",
+      "properties": {
+        "lines": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/Limits"
+          },
+          "description": "One line per currency. A currency MUST NOT appear twice."
+        }
+      }
+    },
+    "Instrument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instrumentId",
+        "kind",
+        "owner",
+        "label",
+        "scope",
+        "status",
+        "rails"
+      ],
+      "description": "A payment instrument as the Wallet describes it. It carries no card number: at most a brand and the last four digits.",
+      "properties": {
+        "instrumentId": {
+          "$ref": "#/$defs/InstrumentId"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ownerCard",
+            "issuedCard",
+            "stablecoinAccount"
+          ],
+          "description": "What the instrument is."
+        },
+        "owner": {
+          "$ref": "#/$defs/Did",
+          "description": "The owner: the only party that may change the instrument, and the party answerable for what is paid with it."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "The owner's name for it."
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z][a-z0-9_-]*$",
+          "description": "The card brand, as the provider names it."
+        },
+        "lastFour": {
+          "type": "string",
+          "pattern": "^[0-9]{4}$",
+          "description": "The last four digits of the card. Exactly four; never more."
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "active",
+            "suspended",
+            "frozen",
+            "removed"
+          ],
+          "description": "`pending`: enrolment is not finished. `active`: usable. `suspended`: stopped by the owner. `frozen`: stopped by the Wallet or the provider. `removed`: deleted; kept for history."
+        },
+        "rails": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/RailId"
+          },
+          "description": "The rails the instrument is enrolled on."
+        }
+      }
+    },
+    "RailId": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9]+(\\.[a-z0-9-]+)+$",
+      "description": "A rail's identifier, in reverse-domain form. A rail is one way of turning an instrument into a credential a seller accepts; the identifier names an adapter, and no schema in this family names a provider."
+    },
+    "SellerRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "Which sellers an open mandate covers. `only`: the sellers listed in `sellers`. `anyVerified`: any seller whose identity verified. `sellers` is REQUIRED for `only` and MUST be absent for `anyVerified`.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "only",
+            "anyVerified"
+          ],
+          "description": "The kind of rule."
+        },
+        "sellers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "description": "Seller identifiers, as quotes name them."
+        }
+      }
+    },
+    "MandateTerms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "notAfter"
+      ],
+      "description": "What a mandate allows. `open`: a budget, for payments made with nobody present; REQUIRES `policy` and `sellers`. `closed`: one payment the owner has seen; REQUIRES `reference`, `seller` and `amount`. Members of the other kind MUST be absent.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed"
+          ],
+          "description": "The kind of mandate."
+        },
+        "notAfter": {
+          "$ref": "#/$defs/Instant",
+          "description": "The mandate covers nothing from this instant on."
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "description": "Open: the mandate's own limits. They narrow the instrument's limits and never widen them."
+        },
+        "sellers": {
+          "$ref": "#/$defs/SellerRule",
+          "description": "Open: which sellers."
+        },
+        "reference": {
+          "$ref": "#/$defs/PaymentReference",
+          "description": "Closed: the one payment."
+        },
+        "seller": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Closed: the seller's identifier, as the quote the owner saw named it."
+        },
+        "amount": {
+          "$ref": "#/$defs/Money",
+          "description": "Closed: exactly what the owner saw."
+        }
+      }
+    },
+    "Mandate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mandateId",
+        "instrumentId",
+        "owner",
+        "agent",
+        "issuedAt",
+        "terms"
+      ],
+      "description": "An owner's standing permission for an agent to pay with an instrument.",
+      "properties": {
+        "mandateId": {
+          "$ref": "#/$defs/MandateId"
+        },
+        "instrumentId": {
+          "$ref": "#/$defs/InstrumentId"
+        },
+        "owner": {
+          "$ref": "#/$defs/Did",
+          "description": "The owner who gave it."
+        },
+        "agent": {
+          "$ref": "#/$defs/Did",
+          "description": "The agent it is given to."
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/Instant"
+        },
+        "terms": {
+          "$ref": "#/$defs/MandateTerms"
+        }
+      }
+    },
+    "Seller": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "displayName",
+        "verified"
+      ],
+      "description": "Who is paid, as the Wallet read it from the seller's own request.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The seller's identifier."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "The seller's name for display. The seller's own words: untrusted."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the seller's identity was signed and the signature held."
+        },
+        "did": {
+          "$ref": "#/$defs/Did",
+          "description": "The seller's DID, where `verified` is true."
+        }
+      }
+    },
+    "PaymentState": {
+      "type": "string",
+      "enum": [
+        "requested",
+        "awaitingApproval",
+        "denied",
+        "expired",
+        "held",
+        "released",
+        "submitted",
+        "unknown",
+        "failed",
+        "captured",
+        "refunded",
+        "disputed"
+      ],
+      "description": "Where a payment stands. `requested`: asked for. `awaitingApproval`: the owner must approve it. `denied`, `expired`: ended before anything was held. `held`: budget is held. `released`: the hold was let go, nothing sent. `submitted`: a credential may exist. `unknown`: the outcome is not known yet; the budget stays held. `failed`: ended unpaid, the budget returned. `captured`: paid. `refunded`, `disputed`: after payment."
+    },
+    "Payment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "instrumentId",
+        "context",
+        "agent",
+        "target",
+        "state",
+        "requestedAt",
+        "updatedAt"
+      ],
+      "description": "One payment. It never holds a credential or anything that could pay.",
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/PaymentReference"
+        },
+        "instrumentId": {
+          "$ref": "#/$defs/InstrumentId"
+        },
+        "context": {
+          "$ref": "#/$defs/ContextPath",
+          "description": "The context it was asked for in."
+        },
+        "agent": {
+          "$ref": "#/$defs/Did",
+          "description": "The agent that asked."
+        },
+        "target": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the seller's request was fetched from."
+        },
+        "state": {
+          "$ref": "#/$defs/PaymentState"
+        },
+        "requestedAt": {
+          "$ref": "#/$defs/Instant"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Instant"
+        },
+        "amount": {
+          "$ref": "#/$defs/Money",
+          "description": "What the seller asks for, once the Wallet has fetched its request."
+        },
+        "seller": {
+          "$ref": "#/$defs/Seller"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1024,
+          "description": "The seller's description of what is bought. The seller's own words: untrusted."
+        },
+        "mandateId": {
+          "$ref": "#/$defs/MandateId",
+          "description": "The mandate that authorised it."
+        },
+        "unattended": {
+          "type": "boolean",
+          "description": "Whether it was authorised by an open mandate, with nobody present."
+        },
+        "charge": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The seller's or provider's identifier for the charge, once paid."
+        },
+        "receiptVerified": {
+          "type": "boolean",
+          "description": "Whether the seller's receipt was signed and the signature held."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][A-Za-z]*$",
+          "description": "Why it ended unpaid, or, while `unknown`, why it is expected to. Defined values: `instrumentNotUsable`, `sellerNotVerified`, `overBudget`, `noRail`, `sellerRequestInvalid`, `cardDataInRequest`, `ownerDenied`, `approvalExpired`, `cancelled`, `holdLapsed`, `termsChanged`, `railDeclined`, `railRefused`, `sellerDeclined`, `neverCharged`. A consumer MUST accept a value it does not know."
+        },
+        "reasonDetail": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "More about `reason`, for display."
+        }
+      }
+    }
+  }
+}

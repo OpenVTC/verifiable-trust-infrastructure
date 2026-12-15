@@ -1,0 +1,27 @@
+# The Trust Task specification versions this crate generates (trust-tasks-build).
+# Edit with the `trust-tasks` CLI — see the workspace CLAUDE.md, "Pinning a task version".
+#
+# The `payments/*` family is a draft written here, under `specs/`, and not in
+# the official registry. `scripts/build-payments-specs.sh` builds the registry
+# the source below reads and re-pins every task from it.
+registry = "https://trusttasks.org"
+
+[sources.affinidi]
+path = "registry"
+
+[tasks]
+"affinidi:payments/budget/usage" = "0.1"
+"affinidi:payments/cancel" = "0.1"
+"affinidi:payments/instruments/delete" = "0.1"
+"affinidi:payments/instruments/enrol" = "0.1"
+"affinidi:payments/instruments/get" = "0.1"
+"affinidi:payments/instruments/list" = "0.1"
+"affinidi:payments/instruments/resume" = "0.1"
+"affinidi:payments/instruments/suspend" = "0.1"
+"affinidi:payments/mandates/create" = "0.1"
+"affinidi:payments/mandates/list" = "0.1"
+"affinidi:payments/mandates/revoke" = "0.1"
+"affinidi:payments/pay" = "0.1"
+"affinidi:payments/policy/set" = "0.1"
+"affinidi:payments/status" = "0.1"
+"affinidi:payments/transactions/list" = "0.1"

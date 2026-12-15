@@ -1,0 +1,13 @@
+[
+  {
+    "note": "Missing `instrumentId`.",
+    "payload": {}
+  },
+  {
+    "variant": "response",
+    "note": "A member in the response.",
+    "payload": {
+      "deleted": true
+    }
+  }
+]

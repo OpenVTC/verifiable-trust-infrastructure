@@ -1,0 +1,66 @@
+[
+  {
+    "note": "An amount is not a member: the Wallet reads it from the seller.",
+    "payload": {
+      "reference": "r1",
+      "instrumentId": "ins_1",
+      "context": "home",
+      "target": "https://seller.example/x",
+      "amount": {
+        "amount": 100,
+        "currency": "USD"
+      }
+    }
+  },
+  {
+    "note": "`target` is not https.",
+    "payload": {
+      "reference": "r1",
+      "instrumentId": "ins_1",
+      "context": "home",
+      "target": "http://seller.example/x"
+    }
+  },
+  {
+    "note": "A reference with a space.",
+    "payload": {
+      "reference": "order 1",
+      "instrumentId": "ins_1",
+      "context": "home",
+      "target": "https://seller.example/x"
+    }
+  },
+  {
+    "variant": "response",
+    "note": "A credential is never a member of the response.",
+    "payload": {
+      "payment": {
+        "reference": "order-2026-12-16-001",
+        "instrumentId": "ins_7f3k2m",
+        "context": "home/shopping",
+        "agent": "did:web:agent.example",
+        "target": "https://seller.example/forecast",
+        "state": "captured",
+        "requestedAt": "2026-12-16T12:00:00Z",
+        "updatedAt": "2026-12-16T12:00:03Z",
+        "amount": {
+          "amount": 1250,
+          "currency": "USD"
+        },
+        "seller": {
+          "id": "profile_61Sx",
+          "displayName": "seller.example",
+          "verified": true,
+          "did": "did:web:seller.example"
+        },
+        "description": "One forecast",
+        "mandateId": "mnd_open_1",
+        "unattended": true,
+        "charge": "pi_3Qx",
+        "receiptVerified": false
+      },
+      "next": "paid",
+      "token": "spt_123"
+    }
+  }
+]

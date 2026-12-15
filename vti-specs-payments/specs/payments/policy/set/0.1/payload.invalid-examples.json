@@ -1,0 +1,76 @@
+[
+  {
+    "note": "A line missing `week`: every window has a limit.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "policy": {
+        "lines": [
+          {
+            "currency": "USD",
+            "perPayment": 1,
+            "day": {
+              "amount": 1,
+              "count": 1
+            },
+            "month": {
+              "amount": 1,
+              "count": 1
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "note": "A decimal amount: amounts are whole minor units.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "policy": {
+        "lines": [
+          {
+            "currency": "USD",
+            "perPayment": 12.5,
+            "day": {
+              "amount": 1,
+              "count": 1
+            },
+            "week": {
+              "amount": 1,
+              "count": 1
+            },
+            "month": {
+              "amount": 1,
+              "count": 1
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "note": "A lower-case currency.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "policy": {
+        "lines": [
+          {
+            "currency": "usd",
+            "perPayment": 1,
+            "day": {
+              "amount": 1,
+              "count": 1
+            },
+            "week": {
+              "amount": 1,
+              "count": 1
+            },
+            "month": {
+              "amount": 1,
+              "count": 1
+            }
+          }
+        ]
+      }
+    }
+  }
+]

@@ -12969,6 +12969,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vti-specs-payments"
+version = "0.1.0"
+dependencies = [
+ "trust-tasks-build",
+ "trust-tasks-rs",
+]
+
+[[package]]
 name = "vti-specs-rooms"
 version = "0.15.0"
 dependencies = [

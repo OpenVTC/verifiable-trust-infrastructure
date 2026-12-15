@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1",
+  "title": "Payments — Enrol Instrument — payload",
+  "description": "The request payload of payments/instruments/enrol. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "label",
+    "railId",
+    "scope",
+    "policy"
+  ],
+  "properties": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The owner's name for the instrument."
+    },
+    "railId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/RailId",
+      "description": "The rail to enrol on. It MUST be one the Wallet runs."
+    },
+    "scope": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Scope",
+      "description": "Where the instrument may be used."
+    },
+    "policy": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
+      "description": "The instrument's limits. A currency with no line cannot be spent."
+    },
+    "returnUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^https://",
+      "description": "Where the provider sends the owner's device when enrolment ends. OPTIONAL."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Enrol Instrument — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "instrument"
+      ],
+      "properties": {
+        "instrument": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instrument",
+          "description": "The instrument as the Wallet holds it."
+        },
+        "ownerActionUrl": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the owner's device goes to finish enrolling, at the rail's provider. Present while the instrument is `pending` and the provider needs the owner."
+        }
+      }
+    }
+  }
+}

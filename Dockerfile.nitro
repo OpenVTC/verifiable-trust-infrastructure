@@ -183,6 +183,7 @@ COPY vti-secrets/ vti-secrets/
 COPY vti-specs/ vti-specs/
 COPY vti-specs-core/ vti-specs-core/
 COPY vti-specs-hcp/ vti-specs-hcp/
+COPY vti-specs-payments/ vti-specs-payments/
 COPY vti-specs-rooms/ vti-specs-rooms/
 COPY vti-specs-vta/ vti-specs-vta/
 COPY vti-specs-vtc/ vti-specs-vtc/

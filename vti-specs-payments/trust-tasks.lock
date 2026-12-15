@@ -1,0 +1,111 @@
+# Written by `trust-tasks`. Do not edit by hand.
+version = 1
+registry = "https://trusttasks.org"
+
+[sources.affinidi]
+path = "registry"
+
+[[task]]
+source = "affinidi"
+slug = "payments/budget/usage"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/budget/usage/0.1"
+digest = "sha256:8fc401bf0d16fc8726c13d0298fcb85fff40df05084987e4de0fee8d12d652ba"
+
+[[task]]
+source = "affinidi"
+slug = "payments/cancel"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/cancel/0.1"
+digest = "sha256:4c6ca524eead7244ca102280ca3c7438e1120e4f4d919a5a48e271232786614c"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/delete"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"
+digest = "sha256:cdcc9d1b4b7f46afbcc906975847d0637461220ecfc2c68f7047751b2c447559"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/enrol"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1"
+digest = "sha256:11b634175f89dd08d3a76d5a462d98cd077bdb7beadf80e011d512db60b5f872"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/get"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"
+digest = "sha256:5307fb9f43b06a5cd9c3086d7f2b59073bb531f314def6ca603f09a7b2530951"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/list"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/list/0.1"
+digest = "sha256:4843377a01835a6b2bd211f5f2ace51fa48cb6afba9bbc033a2dd63b2e5e79f9"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/resume"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/resume/0.1"
+digest = "sha256:648782255c464a00161eee592a8241ab793165e5b5441914716b694103cc8418"
+
+[[task]]
+source = "affinidi"
+slug = "payments/instruments/suspend"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/suspend/0.1"
+digest = "sha256:7d8e9c9e566c6397ee6a3c755d3b70f84c9e52290eaaeba5bcc49a922e03c418"
+
+[[task]]
+source = "affinidi"
+slug = "payments/mandates/create"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/mandates/create/0.1"
+digest = "sha256:79c8e62b89a20520ff348b9fedb518392d281a2f5918bf3f99c6c174b0c0e9d5"
+
+[[task]]
+source = "affinidi"
+slug = "payments/mandates/list"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/mandates/list/0.1"
+digest = "sha256:1787fa790481fc7d4dbd8a28152a76def574f0d5a040506032c671970bb38831"
+
+[[task]]
+source = "affinidi"
+slug = "payments/mandates/revoke"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/mandates/revoke/0.1"
+digest = "sha256:55c3fa3b67e1bedd73bce1c230c1589c13d3d1b204a684a0111ea2dda490fb0b"
+
+[[task]]
+source = "affinidi"
+slug = "payments/pay"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/pay/0.1"
+digest = "sha256:09decea7d30658e73cd7c95279c1b790c3d5c3b80f051c89e2dc0ff90ed3c135"
+
+[[task]]
+source = "affinidi"
+slug = "payments/policy/set"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/policy/set/0.1"
+digest = "sha256:9c68fc55cd6e21ce9b64e75e801ec8647fd5dd32831d045746553d3dc37a1dca"
+
+[[task]]
+source = "affinidi"
+slug = "payments/status"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/status/0.1"
+digest = "sha256:1ae924c9eb8a9933402c4c1c1b9f4f66a5752139047b04505b3ea532b12d282d"
+
+[[task]]
+source = "affinidi"
+slug = "payments/transactions/list"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/list/0.1"
+digest = "sha256:0957b39f449367de94b540d7f95aa4ad0371c48c393aa09bb57fc56dc95937dc"

@@ -1,0 +1,14 @@
+[
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "owner": "did:web:owner.example"
+    }
+  },
+  {
+    "note": "`context` is not a context path.",
+    "payload": {
+      "context": "/home/"
+    }
+  }
+]

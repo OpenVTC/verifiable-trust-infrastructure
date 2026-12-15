@@ -16,14 +16,28 @@ growing an allowlist.
 
 ## P0: specifications and checks
 
-- [ ] **S1 — The `payments/*` family.**
-  - Acceptance: every task in payments.md §7 has `spec.md` and
-    `payload.schema.json` in the Affinidi Trust Task repository (not
-    dtgwg-trust-tasks-tf for now), with declared error codes;
-    no schema names a provider or has a field that could carry a card number.
-  - Verify: the family is published as `draft`; every fixture validates.
-  - Deps: the repository and its registry are named and reachable by the
-    `trust-tasks` CLI.
+- [x] **S1a — The `payments/*` family, phase 1 (draft, in this branch).**
+  Fifteen tasks at 0.1 under `vti-specs-payments/specs/`, each with
+  `spec.md`, `payload.schema.json` and invalid examples:
+  `instruments/{enrol,list,get,suspend,resume,delete}`, `policy/set`,
+  `mandates/{create,list,revoke}`, `pay`, `status`, `cancel`, `budget/usage`,
+  `transactions/list`. `_shared/0.1/CONVENTIONS.md` states the family's
+  rules, error codes and capabilities. An owner approves a waiting payment
+  with a closed mandate (`mandates/create`) and denies it with `cancel`, so
+  phase 1 needs no separate approval task. Built into a registry and pinned
+  as the source `affinidi` by `scripts/build-payments-specs.sh`; generated
+  by the new crate `vti-specs-payments`.
+  - Verify: `scripts/build-payments-specs.sh` (builds, pins, checks);
+    `cargo build -p vti-specs-payments`.
+- [ ] **S1b — The family's own repository.** Move `specs/` to the Affinidi
+  Trust Task repository, settle the Type URI authority
+  (`https://trust-tasks.affinidi.com` is provisional), publish its registry
+  and change the source from `path` to `url`.
+  - Deps: the repository is named.
+- [ ] **S1c — The rest of the family.** `scope/{set,get}`,
+  `credentials/{request,list,revoke}`, `transactions/{annotate,flag,export}`,
+  `receipts/get`, `retention/{set,get}`, `freeze`, `unfreeze`,
+  `providers/{configure,status}`.
 
 - [ ] **S2 — The `payment.authorize` consent effect.**
   - Acceptance: the effect kind, what the owner's device shows and what the

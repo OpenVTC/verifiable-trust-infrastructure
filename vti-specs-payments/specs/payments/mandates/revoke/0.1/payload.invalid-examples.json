@@ -1,0 +1,15 @@
+[
+  {
+    "note": "Missing `mandateId`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  },
+  {
+    "variant": "response",
+    "note": "A member in the response.",
+    "payload": {
+      "revoked": true
+    }
+  }
+]

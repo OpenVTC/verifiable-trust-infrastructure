@@ -1,0 +1,42 @@
+[
+  {
+    "note": "Missing `terms`.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "agent": "did:web:agent.example"
+    }
+  },
+  {
+    "note": "`terms` without `notAfter`: every mandate ends.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "agent": "did:web:agent.example",
+      "terms": {
+        "kind": "open",
+        "policy": {
+          "lines": []
+        },
+        "sellers": {
+          "kind": "anyVerified"
+        }
+      }
+    }
+  },
+  {
+    "note": "`agent` is not a DID.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "agent": "the shopping agent",
+      "terms": {
+        "kind": "closed",
+        "notAfter": "2026-12-16T12:15:00Z",
+        "reference": "r1",
+        "seller": "s",
+        "amount": {
+          "amount": 1,
+          "currency": "USD"
+        }
+      }
+    }
+  }
+]

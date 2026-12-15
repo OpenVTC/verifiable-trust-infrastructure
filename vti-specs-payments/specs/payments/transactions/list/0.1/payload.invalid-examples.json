@@ -1,0 +1,16 @@
+[
+  {
+    "note": "`limit` over 200.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "limit": 5000
+    }
+  },
+  {
+    "note": "An unknown state.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "state": "settled"
+    }
+  }
+]

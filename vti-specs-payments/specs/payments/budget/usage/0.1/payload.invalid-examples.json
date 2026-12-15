@@ -1,0 +1,8 @@
+[
+  {
+    "note": "Missing `currency`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  }
+]

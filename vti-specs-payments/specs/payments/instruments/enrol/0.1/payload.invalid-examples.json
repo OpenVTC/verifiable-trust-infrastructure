@@ -1,0 +1,40 @@
+[
+  {
+    "note": "A card number is not a member: a card is entered at the provider.",
+    "payload": {
+      "label": "x",
+      "railId": "a.b",
+      "scope": {
+        "kind": "vta"
+      },
+      "policy": {
+        "lines": []
+      },
+      "cardNumber": "4242424242424242"
+    }
+  },
+  {
+    "note": "Missing `policy`: an instrument has limits from the start.",
+    "payload": {
+      "label": "x",
+      "railId": "a.b",
+      "scope": {
+        "kind": "vta"
+      }
+    }
+  },
+  {
+    "note": "`returnUrl` is not https.",
+    "payload": {
+      "label": "x",
+      "railId": "a.b",
+      "scope": {
+        "kind": "vta"
+      },
+      "policy": {
+        "lines": []
+      },
+      "returnUrl": "http://owner.example/done"
+    }
+  }
+]

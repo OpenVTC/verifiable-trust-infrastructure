@@ -85,7 +85,7 @@ that branch. See [RELEASES.md](RELEASES.md#what-goes-on-a-release-branch).
 
 ## What gets published
 
-**46 of 57 crates publish.** This is the authoritative count: the eleven
+**47 of 58 crates publish.** This is the authoritative count: the eleven
 workspace members that stay internal set `publish = false` in their own
 `Cargo.toml`, each with a comment saying why, and are listed here —
 `scripts/check-docs.py` fails CI when this list, or any "N of M" count in
@@ -118,6 +118,7 @@ The fuzz crate (`vti-fuzz`, under `fuzz/`) is not a workspace member and is
 | the subsystem crates (`vta-*` incl. `vta-persona`, `vta-hcp`, `vta-payments`, `vti-webauthn`, `vti-passkey`, `vti-rooms`, `vti-rooms-dtg`, `vti-vetting-pcs`, `vti-voting`) | nothing directly; they are `vta-service`'s and `vtc-service`'s closure |
 | `vti-specs`, `vti-specs-{rooms,vta,vtc,vtn,core}` | `vta-sdk`'s closure: the generated Trust Task types it re-exports as `vta_sdk::specs`. Each package carries its `trust-tasks.lock` and vendored bundles, which its `build.rs` generates from |
 | `vti-specs-hcp` | `vta-hcp`'s closure once it uses the `hcp/*` wire types, and so `vta-service`'s; nothing pinned and not yet re-exported through `vti-specs` |
+| `vti-specs-payments` | `vta-payments`'s closure once it serves the `payments/*` wire types, and so `vta-service`'s; a draft family pinned from a registry built in the crate itself, not from the official one |
 
 ### npm: `@openvtc/vti-rooms-wasm`
 

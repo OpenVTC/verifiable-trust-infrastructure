@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/policy/set/0.1",
+  "title": "Payments — Set Limits — payload",
+  "description": "The request payload of payments/policy/set. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "policy"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "policy": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
+      "description": "The limits, replacing the ones in force."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Set Limits — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "policy"
+      ],
+      "properties": {
+        "policy": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
+          "description": "The limits now in force."
+        }
+      }
+    }
+  }
+}
