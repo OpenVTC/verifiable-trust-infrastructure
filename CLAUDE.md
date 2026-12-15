@@ -508,15 +508,17 @@ sealed via `vta_sdk::sealed_transfer` — HPKE-encrypted to a consumer-supplied
 (`PinnedOnly` / `DidSigned` / `Attested`) + out-of-band SHA-256 digest.
 
 Invariants (do not relax):
-- HPKE suites are hardcoded, one per wire version: v1 X25519-HKDF-SHA256,
-  v2 X-Wing (MLKEM768-X25519); both HKDF-SHA256 and ChaCha20-Poly1305. Not
-  negotiable: the consumer's request names the suite
-  (`BootstrapRequest::recipient`), and a consumer that asked for v2 refuses
-  v1 (`open_bundle_v2`) so a relay cannot downgrade it.
+- HPKE suites are hardcoded, one per wire version: v1 X25519-HKDF-SHA256 and
+  v2 X-Wing (MLKEM768-X25519), both with HKDF-SHA256 and ChaCha20-Poly1305;
+  v3 ML-KEM-1024 with HKDF-SHA384 and AES-256-GCM. Not negotiable: the consumer's request
+  names the suite (`BootstrapRequest::recipient`), and a consumer that asked
+  for v2 or v3 refuses any other version (`open_bundle_v2`, `open_bundle_v3`)
+  so a relay cannot downgrade it. A producer's floor
+  (`[crypto] min_sealed_transfer_version`) refuses to seal below it.
 - Info string is domain-bound: `b"vta-sealed-transfer/v1"`,
-  `b"vta-sealed-transfer/v2"`. New protocol → new info string, not a version
-  parameter.
-- A v2 recipient's X-Wing key (1216 bytes) is too large for a DID, so it rides
+  `b"vta-sealed-transfer/v2"`, `b"vta-sealed-transfer/v3"`. New protocol → new
+  info string, not a version parameter.
+- A v2 or v3 recipient's KEM key (1216 / 1568 bytes) is too large for a DID, so it rides
   beside the Ed25519 `client_did`, bound to it by that key's signature — the
   one recorded exception to "DIDs for public keys"; the binding identity is
   still a DID.
@@ -527,8 +529,8 @@ Invariants (do not relax):
   exists only as an explicit opt-out with a warning. (`pnm bootstrap connect`
   is not a sealed transfer since #2066 — no bundle, no digest; its anchor is
   `--expect-pcr0`. See *TEE Mode B bootstrap* in `vta-service/CLAUDE.md`.)
-- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` (v2:
-  `DID_SIGNED_DOMAIN_TAG_V2`, binding the consumer's KEM key too) prefixes the
+- `DID_SIGNED_DOMAIN_TAG = b"vta-sealed-transfer/v1\0"` (v2/v3:
+  `DID_SIGNED_DOMAIN_TAG_V2`/`_V3`, binding the consumer's KEM key too) prefixes the
   bytes that Ed25519 signs. Don't reuse these tags elsewhere.
 
 If you find yourself emitting plaintext JSON containing private keys, stop

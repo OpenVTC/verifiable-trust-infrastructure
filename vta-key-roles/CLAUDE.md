@@ -67,6 +67,12 @@ The method-neutral, pure part of the key-roles work
   projection only, since its state and times say
   which published key is not in use. It states only what the rows and the
   history record; never infer a member neither holds.
+  `planned_rotations_recorded` reads a rotation from its durable record
+  (`rotation_record::KeyRotationRecord`, step 10f) first — exact `startedAt`,
+  `endedAt`, `endedInVersionId` — and from its rows only where there is none;
+  `PlannedRotation::absorbs` drops the retirement a closed record names as
+  its end, never a compromise. `EndCause` has no wire member: keep it
+  internal until the specification adds one.
 - **Addition** (`add`): `add_key` is `vta/dids/keys/add`'s document — the
   head re-rendered with one more key in a role it takes. It refuses rather
   than repairs: level 2 only, a head that does not round-trip through the

@@ -563,6 +563,13 @@ pub struct CryptoPolicyConfig {
     /// Only suites this build accepts may be named, and not all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_cryptosuites: Vec<String>,
+    /// The lowest sealed-transfer wire version this node seals to: `1`
+    /// (X25519) or `2` (X-Wing). A recipient that offers only an older suite
+    /// is refused rather than sealed to. Absent: no floor. `3` (ML-KEM-1024)
+    /// is refused until a Trust Task carries a v3 key, as it would refuse
+    /// every recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sealed_transfer_version: Option<u8>,
     /// VTA only: advertise `didcomm/v2;env=pq-hybrid` on the VTA's own DID
     /// when its document lists an ML-KEM-1024 key-agreement key this VTA
     /// holds, so senders that opt in use the hybrid post-quantum envelope
@@ -581,6 +588,7 @@ impl CryptoPolicyConfig {
     /// before anything verifies; an invalid list is `AppError::Config`, so a
     /// node never starts accepting a suite its operator tried to retire.
     pub fn apply(&self) -> Result<(), crate::error::AppError> {
+        let floor = self.sealed_transfer_floor()?;
         vta_sdk::data_integrity_suites::retire(&self.retired_cryptosuites).map_err(|e| {
             crate::error::AppError::Config(format!("[crypto] retired_cryptosuites: {e}"))
         })?;
@@ -590,7 +598,35 @@ impl CryptoPolicyConfig {
                 "cryptosuites retired by configuration: proofs in them are refused (VTI-KEY-013)"
             );
         }
+        if let Some(min) = floor {
+            vta_sdk::sealed_transfer::set_minimum_version(min).map_err(|e| {
+                crate::error::AppError::Config(format!("[crypto] min_sealed_transfer_version: {e}"))
+            })?;
+            tracing::info!(
+                minimum = min,
+                "sealed transfers below this version are refused by configuration"
+            );
+        }
         Ok(())
+    }
+
+    /// `min_sealed_transfer_version`, checked. `3` is refused while no Trust
+    /// Task this build speaks carries an ML-KEM-1024 key: it would refuse
+    /// every recipient.
+    fn sealed_transfer_floor(&self) -> Result<Option<u8>, crate::error::AppError> {
+        match self.min_sealed_transfer_version {
+            None => Ok(None),
+            Some(v @ 1..=2) => Ok(Some(v)),
+            Some(3) => Err(crate::error::AppError::Config(
+                "[crypto] min_sealed_transfer_version = 3 is not supported yet: no Trust Task \
+                 carries an ML-KEM-1024 (v3) key, so every recipient would be refused; \
+                 2 is the strictest setting today"
+                    .into(),
+            )),
+            Some(v) => Err(crate::error::AppError::Config(format!(
+                "[crypto] min_sealed_transfer_version must be 1 or 2, not {v}"
+            ))),
+        }
     }
 }
 
@@ -859,6 +895,23 @@ impl Default for LogConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sealed_transfer_floor_of_three_or_more_is_refused() {
+        let floor = |v| {
+            CryptoPolicyConfig {
+                min_sealed_transfer_version: v,
+                ..Default::default()
+            }
+            .sealed_transfer_floor()
+        };
+        assert_eq!(floor(None).unwrap(), None);
+        assert_eq!(floor(Some(2)).unwrap(), Some(2));
+        let err = floor(Some(3)).unwrap_err().to_string();
+        assert!(err.contains("no Trust Task"), "{err}");
+        assert!(floor(Some(0)).is_err());
+        assert!(floor(Some(4)).is_err());
+    }
 
     /// `AuthConfig`'s Debug impl MUST NOT print the JWT signing key —
     /// it's the Ed25519 private key used to sign every access token. A

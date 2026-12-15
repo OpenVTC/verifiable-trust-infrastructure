@@ -33,13 +33,15 @@ pub use calendar::{
     CalendarCredentialPayload, CalendarIcsAddressPayload, seal_calendar_credential,
     seal_calendar_ics_address,
 };
-pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2};
+pub use chunk::{ChunkPlaintext, MAX_PAYLOAD_FRAGMENT, VERSION, VERSION_V2, VERSION_V3};
 pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{
-    HpkeSealed, HpkeSealedV2, XWingPublicKey, XWingSecret, derive_xwing_keypair,
-    derive_xwing_keypair_for_key_agreement, generate_keypair, generate_xwing_keypair,
-    open as hpke_open, open_v2 as hpke_open_v2, seal as hpke_seal, seal_v2 as hpke_seal_v2,
+    HpkeSealed, HpkeSealedV2, HpkeSealedV3, MlKem1024PublicKey, MlKem1024Secret, XWingPublicKey,
+    XWingSecret, derive_mlkem1024_keypair, derive_xwing_keypair,
+    derive_xwing_keypair_for_key_agreement, generate_keypair, generate_mlkem1024_keypair,
+    generate_xwing_keypair, open as hpke_open, open_v2 as hpke_open_v2, open_v3 as hpke_open_v3,
+    seal as hpke_seal, seal_v2 as hpke_seal_v2, seal_v3 as hpke_seal_v3,
 };
 pub use nonce::{InMemoryNonceStore, NonceStore};
 pub use request::{ACCEPTS_CONTEXT_ADMIN_GRANT, BootstrapRequest};
@@ -155,6 +157,8 @@ pub enum Recipient {
     /// v2: the X-Wing key the consumer bound to its `did:key`
     /// ([`BootstrapRequest::recipient`] checks the binding).
     XWing(XWingPublicKey),
+    /// v3: the ML-KEM-1024 key the consumer bound to its `did:key`.
+    MlKem1024(MlKem1024PublicKey),
 }
 
 impl Recipient {
@@ -181,8 +185,39 @@ impl Recipient {
         match self {
             Self::X25519(_) => VERSION,
             Self::XWing(_) => VERSION_V2,
+            Self::MlKem1024(_) => VERSION_V3,
         }
     }
+
+    /// Refuse this recipient when its suite is below `minimum`, the
+    /// producer's floor ([`minimum_version`]).
+    pub fn require_at_least(&self, minimum: u8) -> Result<(), SealedTransferError> {
+        let got = self.version();
+        if got < minimum {
+            return Err(SealedTransferError::BelowMinimumVersion { minimum, got });
+        }
+        Ok(())
+    }
+}
+
+/// The lowest wire version this process seals to; `1` (no floor) until
+/// [`set_minimum_version`] raises it.
+static MINIMUM_VERSION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(VERSION);
+
+/// Set the producer's floor: [`seal_payload_to`] refuses a recipient whose
+/// suite is below `version` rather than sealing under it. `3` admits only
+/// ML-KEM-1024. Called once at boot from the `[crypto]` policy.
+pub fn set_minimum_version(version: u8) -> Result<(), SealedTransferError> {
+    if !(VERSION..=VERSION_V3).contains(&version) {
+        return Err(SealedTransferError::UnsupportedVersion(version));
+    }
+    MINIMUM_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// The floor [`set_minimum_version`] set.
+pub fn minimum_version() -> u8 {
+    MINIMUM_VERSION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Seal a [`SealedPayloadV1`] for delivery to `recipient_pubkey` under the v1
@@ -218,6 +253,7 @@ pub async fn seal_payload_to(
     payload: &SealedPayloadV1,
     nonce_store: &dyn NonceStore,
 ) -> Result<SealedBundle, SealedTransferError> {
+    recipient.require_at_least(minimum_version())?;
     nonce_store.check_and_record(&bundle_id).await?;
 
     let version = recipient.version();
@@ -234,6 +270,9 @@ pub async fn seal_payload_to(
             }
             Recipient::XWing(pk) => {
                 ciborium::ser::into_writer(&hpke_seal_v2(pk, &pt_cbor, &aad)?, &mut sealed_cbor)
+            }
+            Recipient::MlKem1024(pk) => {
+                ciborium::ser::into_writer(&hpke_seal_v3(pk, &pt_cbor, &aad)?, &mut sealed_cbor)
             }
         }
         .map_err(|e| SealedTransferError::CborEncode(e.to_string()))?;
@@ -306,18 +345,22 @@ pub fn sealed_armor_len_bound(
 }
 
 /// [`sealed_armor_len_bound`] for a bundle of wire version `version`
-/// ([`Recipient::version`]). A v2 chunk carries a 1120-byte encapsulation, as
-/// a byte string, so its bound is fixed by length rather than by value.
+/// ([`Recipient::version`]). A v2 chunk carries a 1120-byte encapsulation, and
+/// a v3 chunk a 1568-byte one, as a byte string, so their bound is fixed by
+/// length rather than by value.
 pub fn sealed_armor_len_bound_for(
     version: u8,
     payload: &SealedPayloadV1,
     producer: &ProducerAssertion,
 ) -> Result<usize, SealedTransferError> {
-    /// ChaCha20-Poly1305's tag, appended to every HPKE ciphertext.
+    /// The AEAD tag (ChaCha20-Poly1305 and AES-256-GCM alike), appended to every HPKE ciphertext.
     const AEAD_TAG_LEN: usize = 16;
-    if version != VERSION && version != VERSION_V2 {
-        return Err(SealedTransferError::UnsupportedVersion(version));
-    }
+    let pq_encap_len = match version {
+        VERSION => None,
+        VERSION_V2 => Some(hpke::XWING_ENCAP_LEN),
+        VERSION_V3 => Some(hpke::MLKEM1024_ENCAP_LEN),
+        _ => return Err(SealedTransferError::UnsupportedVersion(version)),
+    };
     let widest_id = [0xff; 16];
     let mut chunks = Vec::new();
     for plaintext in chunk_plaintexts(version, payload, widest_id, producer)? {
@@ -325,9 +368,9 @@ pub fn sealed_armor_len_bound_for(
         ciborium::ser::into_writer(&plaintext, &mut pt_cbor)
             .map_err(|e| SealedTransferError::CborEncode(e.to_string()))?;
         let mut sealed_cbor = Vec::new();
-        if version == VERSION_V2 {
+        if let Some(encap_len) = pq_encap_len {
             let widest = HpkeSealedV2 {
-                kem_encap: vec![0xff; hpke::XWING_ENCAP_LEN],
+                kem_encap: vec![0xff; encap_len],
                 aead_ciphertext: vec![0xff; pt_cbor.len() + AEAD_TAG_LEN],
             };
             ciborium::ser::into_writer(&widest, &mut sealed_cbor)
@@ -472,6 +515,31 @@ pub fn open_bundle_v2(
     )
 }
 
+/// Open a v3 (ML-KEM-1024) bundle with the consumer's ML-KEM-1024 secret.
+///
+/// **Refuses every other version** ([`SealedTransferError::Downgrade`]), v2
+/// included: a consumer that asked for ML-KEM-1024 asked for exactly that
+/// suite. Otherwise as [`open_bundle_with_policy`].
+pub fn open_bundle_v3(
+    recipient_secret: &MlKem1024Secret,
+    bundle: &SealedBundle,
+    expect_digest: Option<&str>,
+    pinned_policy: PinnedOnlyPolicy,
+) -> Result<OpenedBundle, SealedTransferError> {
+    if bundle.version != VERSION_V3 {
+        return Err(SealedTransferError::Downgrade {
+            asked: VERSION_V3,
+            got: bundle.version,
+        });
+    }
+    open_inner(
+        Opener::MlKem1024(recipient_secret),
+        bundle,
+        expect_digest,
+        pinned_policy,
+    )
+}
+
 /// Open a bundle of either version, by the version its armor names: v1 with
 /// `x25519_secret`, v2 with `xwing_secret`.
 ///
@@ -591,6 +659,7 @@ pub fn open_requested_bundle(
 enum Opener<'a> {
     X25519(&'a [u8; 32]),
     XWing(&'a XWingSecret),
+    MlKem1024(&'a MlKem1024Secret),
 }
 
 fn open_inner(
@@ -634,6 +703,11 @@ fn open_inner(
                 let sealed: HpkeSealedV2 = ciborium::de::from_reader(&chunk.sealed_bytes[..])
                     .map_err(|e| SealedTransferError::CborDecode(e.to_string()))?;
                 hpke_open_v2(sk, &sealed, &aad)?
+            }
+            Opener::MlKem1024(sk) => {
+                let sealed: HpkeSealedV3 = ciborium::de::from_reader(&chunk.sealed_bytes[..])
+                    .map_err(|e| SealedTransferError::CborDecode(e.to_string()))?;
+                hpke_open_v3(sk, &sealed, &aad)?
             }
         };
         let pt: ChunkPlaintext = ciborium::de::from_reader(&pt_bytes[..])
@@ -1323,7 +1397,7 @@ mod tests {
         )
         .await
         .unwrap();
-        bundle.version = 3;
+        bundle.version = 4;
         assert!(
             open_bundle_v2(
                 &sk,
@@ -1336,11 +1410,75 @@ mod tests {
         let text = armor::encode(&bundle);
         assert!(matches!(
             armor::decode(&text),
-            Err(SealedTransferError::UnsupportedVersion(3))
+            Err(SealedTransferError::UnsupportedVersion(4))
         ));
     }
 
-    /// Both suites open what they seal at every payload size, not just the
+    /// A consumer that asked for v3 refuses a v2 bundle, as a v2 consumer
+    /// refuses v1; and a v3 bundle relabelled as v2 does not open.
+    #[tokio::test]
+    async fn v3_opener_refuses_v2_and_v2_opener_refuses_v3() {
+        let (seed, _) = generate_ed25519_keypair();
+        let (xw_sk, xw_pk) = derive_xwing_keypair(&seed);
+        let (ml_sk, ml_pk) = derive_mlkem1024_keypair(&seed);
+        let store = InMemoryNonceStore::new();
+        let seal = |r: Recipient, id: u8| {
+            let store = &store;
+            async move {
+                seal_payload_to(
+                    &r,
+                    [id; 16],
+                    sample_assertion("did:key:zP".into()),
+                    &sample_payload(),
+                    store,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let any = PinnedOnlyPolicy::CallerHasIndependentTrustAnchor;
+        let v2 = seal(Recipient::XWing(xw_pk), 1).await;
+        assert!(matches!(
+            open_bundle_v3(&ml_sk, &v2, None, any),
+            Err(SealedTransferError::Downgrade { asked: 3, got: 2 })
+        ));
+        let mut v3 = seal(Recipient::MlKem1024(ml_pk), 2).await;
+        assert!(matches!(
+            open_bundle_v2(&xw_sk, &v3, None, any),
+            Err(SealedTransferError::Downgrade { asked: 2, got: 3 })
+        ));
+        assert!(open_bundle_v3(&ml_sk, &v3, None, any).is_ok());
+        v3.version = VERSION_V2;
+        assert!(open_bundle_v2(&xw_sk, &v3, None, any).is_err());
+    }
+
+    /// A producer's floor refuses every suite below it; the default floor
+    /// admits all three.
+    #[test]
+    fn the_minimum_version_refuses_older_suites() {
+        let (_, xw) = generate_xwing_keypair();
+        let (_, ml) = generate_mlkem1024_keypair();
+        let recipients = [
+            Recipient::X25519([9u8; 32]),
+            Recipient::XWing(xw),
+            Recipient::MlKem1024(ml),
+        ];
+        for r in &recipients {
+            assert!(r.require_at_least(VERSION).is_ok());
+        }
+        for r in &recipients[..2] {
+            assert!(matches!(
+                r.require_at_least(VERSION_V3),
+                Err(SealedTransferError::BelowMinimumVersion { minimum: 3, .. })
+            ));
+        }
+        assert!(recipients[2].require_at_least(VERSION_V3).is_ok());
+        assert!(set_minimum_version(0).is_err());
+        assert!(set_minimum_version(4).is_err());
+        assert_eq!(minimum_version(), VERSION);
+    }
+
+    /// Every suite opens what it seals at every payload size, not just the
     /// one-line credential the other tests use: below and above ciborium's
     /// 4 KiB reader scratch buffer, at a full 32 KiB fragment, and across
     /// several chunks. Every v2 bundle over about 4 KiB once failed to open
@@ -1352,7 +1490,9 @@ mod tests {
         let x_pub = affinidi_crypto::did_key::ed25519_pub_to_x25519_bytes(&ed_pub).unwrap();
         let x_sk = ed25519_seed_to_x25519_secret(&seed);
         let (kem_sk, kem_pk) = derive_xwing_keypair(&seed);
+        let (ml_sk, ml_pk) = derive_mlkem1024_keypair(&seed);
         let store = InMemoryNonceStore::new();
+        let producer = sample_assertion("did:key:zP".into());
         for n in [0usize, 16, 64, 120, 400, 1200] {
             let keys: Vec<LabeledKey> = (0..n)
                 .map(|i| LabeledKey {
@@ -1362,30 +1502,27 @@ mod tests {
                 })
                 .collect();
             let payload = SealedPayloadV1::AdminKeySet(keys);
-            for recipient in [Recipient::X25519(x_pub), Recipient::XWing(kem_pk.clone())] {
+            for recipient in [
+                Recipient::X25519(x_pub),
+                Recipient::XWing(kem_pk.clone()),
+                Recipient::MlKem1024(ml_pk.clone()),
+            ] {
                 let version = recipient.version();
                 let mut id = [0u8; 16];
                 getrandom::fill(&mut id).unwrap();
-                let bundle = seal_payload_to(
-                    &recipient,
-                    id,
-                    sample_assertion("did:key:zP".into()),
-                    &payload,
-                    &store,
-                )
-                .await
-                .unwrap();
-                let decoded = armor::decode(&armor::encode(&bundle)).unwrap().remove(0);
+                let bundle = seal_payload_to(&recipient, id, producer.clone(), &payload, &store)
+                    .await
+                    .unwrap();
+                let text = armor::encode(&bundle);
+                let bound = sealed_armor_len_bound_for(version, &payload, &producer).unwrap();
+                assert!(text.len() <= bound, "v{version}: {} > {bound}", text.len());
+                let decoded = armor::decode(&text).unwrap().remove(0);
                 let digest = bundle_digest(&decoded);
-                let opened = if version == VERSION_V2 {
-                    open_bundle_v2(
-                        &kem_sk,
-                        &decoded,
-                        Some(&digest),
-                        PinnedOnlyPolicy::RequireOobDigest,
-                    )
-                } else {
-                    open_bundle(&x_sk, &decoded, Some(&digest))
+                let pinned = PinnedOnlyPolicy::RequireOobDigest;
+                let opened = match version {
+                    VERSION_V2 => open_bundle_v2(&kem_sk, &decoded, Some(&digest), pinned),
+                    VERSION_V3 => open_bundle_v3(&ml_sk, &decoded, Some(&digest), pinned),
+                    _ => open_bundle(&x_sk, &decoded, Some(&digest)),
                 }
                 .unwrap_or_else(|e| {
                     panic!(

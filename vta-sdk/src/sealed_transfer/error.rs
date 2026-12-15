@@ -37,6 +37,13 @@ pub enum SealedTransferError {
     )]
     Downgrade { asked: u8, got: u8 },
 
+    /// A producer whose floor is above the suite a recipient offers refuses
+    /// to seal rather than sealing under a weaker one.
+    #[error(
+        "sealed-transfer suite below this producer's minimum: version {got}, minimum {minimum}"
+    )]
+    BelowMinimumVersion { minimum: u8, got: u8 },
+
     /// A v1 (X25519) open was handed a v2 (X-Wing) bundle: only an X-Wing
     /// secret opens it. Says only what the bundle is, never what a request
     /// asked for — a published-key recipient made no request, and a consumer

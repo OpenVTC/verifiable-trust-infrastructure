@@ -1781,3 +1781,43 @@ async fn an_ml_kem_1024_key_is_revoked_by_1_3_and_refused_by_1_2() {
     .await;
     assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
 }
+
+/// Step 10f, VTI-KEY-182: revoking a rotation's predecessor for compromise
+/// closes its record — the revocation the cause, though the change retires
+/// the staged successor with it — and `keys/list` states the rotation
+/// `aborted`, exactly, with the compromise still its own record
+/// (VTI-KEY-120).
+#[tokio::test]
+async fn step_10f_a_revocation_closes_the_rotations_record() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (old, _, rotation_id, _) = rotated(&h, &sa, &did).await;
+    let (_, applied) = revoke(
+        &h,
+        &sa,
+        json!({ "did": did, "role": "operational", "verificationMethod": old, "compromisedSince": SINCE }),
+    )
+    .await;
+    let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
+    let end = rec.ended.as_ref().expect("closed");
+    assert_eq!(end.cause, EndCause::PredecessorRevoked);
+    assert_eq!(
+        end.in_version_id.as_deref(),
+        applied["newVersionId"].as_str()
+    );
+
+    let custody = super::retire::listed_history(&h, &sa, &did).await;
+    let records = super::retire::of_role(&custody, "operational");
+    let rotation = records
+        .iter()
+        .find(|r| r["rotationId"] == rotation_id.as_str())
+        .unwrap_or_else(|| panic!("{custody:#}"));
+    assert_eq!(rotation["state"], "aborted");
+    assert_eq!(rfc3339_secs(&rotation["endedAt"]), end.at);
+    assert!(
+        records.iter().any(|r| r["kind"] == "compromise"),
+        "the revocation stays its own record: {custody:#}"
+    );
+}
