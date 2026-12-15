@@ -25,11 +25,12 @@
 //!   one gains it — sending the current document is enough). Turning the
 //!   setting on publishes nothing by itself.
 //!
-//! Why the setting, off by default: a mediator before 0.64 reads a forwarded
+//! Why the setting (on by default): a mediator before 0.64 reads a forwarded
 //! envelope's `alg` before storing it for a local recipient and refuses
 //! `ECDH-1PU+MLKEM1024+A256KW` (its `affinidi-messaging-didcomm` 0.17.2 knows
 //! only the 768 authcrypt `alg`), so authcrypt to the VTA would fail at its own
-//! mediator. See `docs/05-design-notes/post-quantum-vta.md` §6.4.
+//! mediator. A VTA behind such a mediator sets it to `false`. See
+//! `docs/05-design-notes/post-quantum-vta.md` §6.4.
 
 use serde_json::Value;
 
