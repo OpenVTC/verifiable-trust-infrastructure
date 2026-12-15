@@ -960,15 +960,18 @@ can open that envelope, so the VTA makes the promise only where it is true
   (added before this change, or while the setting was off) — the next
   `vta/dids/update`; sending the current document back is enough, since the
   profile moving makes it a change.
-- **Why the setting, off by default.** The VTA's mediator relays the inner
+- **Why the setting (on by default since mediator 0.64).** The VTA's mediator relays the inner
   envelope, but before storing a forward for a *local* recipient a 0.63
   mediator reads its header (`MetaEnvelope::new`, for the anonymous-receive
   check). Its `affinidi-messaging-didcomm` 0.17.2 knows the 768 authcrypt
   `alg` only, so `ECDH-1PU+MLKEM1024+A256KW` reads as an unsupported authcrypt
   and the forward is refused (`message.envelope.read`); an anoncrypt 1024
-  envelope passes. Authcrypt is the VTA's traffic, so turn
-  `pq_hybrid_didcomm` on only once the VTA's mediator is 0.64 or later (0.17.3,
-  which knows the 1024 `alg`s). A remote next hop is relayed without being read.
+  envelope passes. Authcrypt is the VTA's traffic, so `pq_hybrid_didcomm`
+  needs the VTA's mediator to be 0.64 or later (0.17.3, which knows the 1024
+  `alg`s). It was off by default until mediator 0.64 shipped and is on by
+  default now; a VTA still behind an older mediator sets
+  `[crypto] pq_hybrid_didcomm = false`. A remote next hop is relayed without
+  being read.
 
 **Compatibility.** A sender without the `post-quantum` feature, or an older
 SDK, ignores the profile and packs classical DIDComm to the X25519 key, which
