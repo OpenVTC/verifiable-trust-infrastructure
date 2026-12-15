@@ -2,7 +2,7 @@
 name = "vtc-service"
 description = "Service for Verifiable Trust Communities"
 readme = "README.md"
-version = "0.50.0"
+version = "0.51.0"
 edition.workspace = true
 # Published, so an operator can install the VTC with `cargo install
 # vtc-service` (the `vtc` binary), the way `pnm-cli` and `cnm-cli` are installed.
@@ -250,7 +250,7 @@ png = "0.18"
 # factory + `*SecretStore` names are a thin facade over these). Per-backend
 # features are activated by this crate's matching features above.
 vti-secrets = { path = "../vti-secrets", version = "0.59" }
-vta-sdk = { path = "../vta-sdk", version = "0.110", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.111", features = [
   "didcomm",
   "session",
   "config-session",
