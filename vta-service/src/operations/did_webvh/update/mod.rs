@@ -34,6 +34,7 @@
 mod errors;
 pub(in crate::operations::did_webvh) mod keys;
 mod legacy;
+mod ml_kem;
 mod options;
 mod orchestrator;
 mod plan;
@@ -44,7 +45,10 @@ mod validate;
 mod xwing;
 
 pub use errors::{DID_NOT_REACHABLE, UpdateDidWebvhError};
-pub use options::{RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult};
+pub(crate) use ml_kem::report as ml_kem_1024_report;
+pub use options::{
+    OwnPqHybrid, RotateDidWebvhKeysOptions, UpdateDidWebvhOptions, UpdateDidWebvhResult,
+};
 pub use orchestrator::{
     AgentNameVerb, Commit, agent_name_op, check_agent_name, list_agent_names,
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
@@ -742,6 +746,8 @@ mod pre_rotation_e2e_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use super::ml_kem;
+    use crate::operations::did_webvh::{OwnPqHybrid, ml_kem_1024_report};
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
     use chrono::Utc;
     use serde_json::json;
@@ -2781,6 +2787,449 @@ mod pre_rotation_e2e_tests {
             b"credential"
         );
         assert_chain_validates(&ts, &did).await;
+    }
+
+    /// The latest document of `did`'s log.
+    async fn head_document(ts: &TestStore, did: &str) -> serde_json::Value {
+        let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        let state = state_from_jsonl(&log).unwrap();
+        didwebvh_rs::log_entry::LogEntryMethods::get_did_document(
+            &state.log_entries().last().unwrap().log_entry,
+        )
+        .unwrap()
+    }
+
+    /// `doc` with a DIDComm service routed through a mediator DID.
+    fn with_didcomm_service(mut doc: serde_json::Value) -> serde_json::Value {
+        doc["service"] = json!([{
+            "id": "#didcomm",
+            "type": "DIDCommMessaging",
+            "serviceEndpoint": [{
+                "uri": "did:web:mediator.example.com",
+                "accept": ["didcomm/v2"],
+            }],
+        }]);
+        doc
+    }
+
+    /// Every `accept` entry of the document's DIDComm services.
+    fn accepts(doc: &serde_json::Value) -> Vec<String> {
+        doc["service"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["serviceEndpoint"].as_array().cloned().unwrap_or_default())
+            .flat_map(|e| e["accept"].as_array().cloned().unwrap_or_default())
+            .filter_map(|a| a.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Another DID's configuration: the DID updated is not this VTA's own.
+    fn not_own(enabled: bool) -> Option<OwnPqHybrid> {
+        Some(OwnPqHybrid {
+            vta_did: "did:webvh:QmSomeOtherVta:vta.example.com".into(),
+            enabled,
+        })
+    }
+
+    /// `vta/webvh/dids/update/1.3` on a DID that is not this VTA's own (a
+    /// mediator it manages): the ML-KEM-1024 key is minted into the same log,
+    /// listed after the X25519 key, its record staged and promoted (serverless:
+    /// at once) with its path; `pqHybridDidcomm` adds the profile only when
+    /// asked; asking again is `noChange`; a rotation rotates the key in place;
+    /// removing it retires the record and drops the profile in the same entry.
+    #[tokio::test]
+    async fn update_1_3_mints_lists_rotates_and_removes_the_ml_kem_1024_key() {
+        use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType};
+
+        let ctx_id = "ctx-mlkem-mint";
+        let (ts, engine) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &engine, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let created = head_document(&ts, &did).await;
+
+        // The key alone: listed, no profile (never added unasked).
+        sleep(VERSION_TIME_GAP).await;
+        update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_didcomm_service(created.clone())),
+                ml_kem_1024_key_agreement: Some(true),
+                own_pq_hybrid: not_own(true),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("mint");
+        let doc = head_document(&ts, &did).await;
+        let vm_id = format!("{did}#mlkem1024-0");
+        let (listed, method, pq) = ml_kem_1024_report(&doc, &did);
+        assert!(listed, "{doc}");
+        assert_eq!(method.as_deref(), Some(vm_id.as_str()));
+        assert!(!pq, "never added unasked: {doc}");
+        let ka = vta_sdk::did_templates::ml_kem_key_agreement_ids(&doc);
+        assert_eq!(ka, vec![vm_id.clone()]);
+        let ka_all: Vec<String> = doc["keyAgreement"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ka_all.last(), Some(&vm_id), "after the X25519 key: {doc}");
+        assert!(ka_all.len() >= 2, "{doc}");
+        let published = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["id"] == vm_id.as_str())
+            .expect("the method")
+            .clone();
+        assert_eq!(published["type"], "Multikey");
+        assert_eq!(published["controller"], did.as_str());
+        assert!(
+            !doc.to_string().contains(ml_kem::PENDING_KEY),
+            "no placeholder is ever published"
+        );
+        let record: KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(&vm_id))
+            .await
+            .unwrap()
+            .expect("promoted under the method id");
+        assert_eq!(record.key_type, KeyType::MlKem1024);
+        assert_eq!(record.status, KeyStatus::Active);
+        assert_eq!(record.context_id.as_deref(), Some(ctx_id));
+        assert_eq!(
+            record.public_key,
+            published["publicKeyMultibase"].as_str().unwrap()
+        );
+        // The path recorded is the key: re-derived, it is the one published.
+        let rederived = engine
+            .public_key_at(
+                &ts.keys_ks,
+                record.seed_id.unwrap(),
+                &record.derivation_path,
+                &KeyType::MlKem1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rederived, record.public_key);
+        let staged: Vec<_> = ts
+            .keys_ks
+            .prefix_iter_raw("key:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| String::from_utf8_lossy(k).contains("@rotating-"))
+            .collect();
+        assert!(staged.is_empty(), "no staging record is left");
+        assert_chain_validates(&ts, &did).await;
+
+        // Asked again: the key the VTA holds is listed — `noChange`.
+        let again = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                ml_kem_1024_key_agreement: Some(true),
+                own_pq_hybrid: not_own(true),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect_err("already listed");
+        assert!(
+            matches!(again, UpdateDidWebvhError::NoChange(_)),
+            "{again:?}"
+        );
+
+        // The profile, asked for by name on a DID that is not the VTA's own.
+        sleep(VERSION_TIME_GAP).await;
+        update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                pq_hybrid_didcomm: Some(true),
+                own_pq_hybrid: not_own(false),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("the caller vouches for the receivers");
+        let doc = head_document(&ts, &did).await;
+        assert_eq!(
+            accepts(&doc),
+            vec!["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT]
+        );
+        assert!(ml_kem_1024_report(&doc, &did).2);
+
+        // A rotation replaces the key in place and retires the old record.
+        sleep(VERSION_TIME_GAP).await;
+        rotate_did_webvh_keys(
+            &deps,
+            &auth,
+            &scid,
+            RotateDidWebvhKeysOptions::default(),
+            None,
+            None,
+            "test",
+        )
+        .await
+        .expect("rotate");
+        let rotated: KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(&vm_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(rotated.public_key, record.public_key, "rotated");
+        assert_eq!(rotated.key_type, KeyType::MlKem1024);
+        let doc = head_document(&ts, &did).await;
+        assert_eq!(
+            vta_sdk::did_templates::ml_kem_key_agreement_ids(&doc),
+            vec![vm_id.clone()],
+            "same id"
+        );
+        assert!(doc.to_string().contains(&rotated.public_key));
+        assert!(ml_kem_1024_report(&doc, &did).2, "the profile stays true");
+
+        // Removed: the methods and, the last one gone, the profile — in one
+        // entry; the record retired under the version that last listed it.
+        let before_removal = crate::webvh_store::get_did_log(&ts.webvh_ks, &did)
+            .await
+            .unwrap()
+            .unwrap();
+        let last_version = state_from_jsonl(&before_removal)
+            .unwrap()
+            .log_entries()
+            .last()
+            .unwrap()
+            .get_version_id()
+            .to_string();
+        sleep(VERSION_TIME_GAP).await;
+        update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                ml_kem_1024_key_agreement: Some(false),
+                own_pq_hybrid: not_own(false),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("remove");
+        let doc = head_document(&ts, &did).await;
+        assert_eq!(ml_kem_1024_report(&doc, &did), (false, None, false));
+        assert_eq!(accepts(&doc), vec!["didcomm/v2"], "{doc}");
+        assert!(
+            ts.keys_ks
+                .get::<KeyRecord>(crate::keys::store_key(&vm_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "no active record is left"
+        );
+        let retired: KeyRecord = ts
+            .keys_ks
+            .get(crate::keys::store_key(&format!("{vm_id}@{last_version}")))
+            .await
+            .unwrap()
+            .expect("retired under the version that last listed it");
+        assert_eq!(retired.status, KeyStatus::Revoked);
+        assert_eq!(retired.public_key, rotated.public_key);
+        assert_chain_validates(&ts, &did).await;
+    }
+
+    /// The minted key's path is the last of the block the update allocates:
+    /// a plan peeks the key the execution mints.
+    #[tokio::test]
+    async fn update_1_3_plans_the_key_it_mints() {
+        let ctx_id = "ctx-mlkem-plan";
+        let (ts, engine) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &engine, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
+        sleep(VERSION_TIME_GAP).await;
+        let opts = || UpdateDidWebvhOptions {
+            ml_kem_1024_key_agreement: Some(true),
+            own_pq_hybrid: not_own(false),
+            ..Default::default()
+        };
+        let plan = plan_did_webvh_update(&deps, &auth, &scid, opts())
+            .await
+            .expect("plan");
+        update_did_webvh(&deps, &auth, &scid, opts(), None, "test")
+            .await
+            .expect("execute");
+        // Compared on what the update writes: the resolved head also carries
+        // the services did:webvh implies (`#files`, `#whois`).
+        let head = head_document(&ts, &did).await;
+        for member in ["verificationMethod", "keyAgreement"] {
+            assert_eq!(
+                plan.new_document[member], head[member],
+                "the plan is the update: {member}"
+            );
+        }
+    }
+
+    /// A caller never chooses the key a sender encapsulates to: a document
+    /// listing an ML-KEM-1024 key this VTA does not hold is `mlKemKeyNotHeld`,
+    /// with or without the 1.3 member.
+    #[tokio::test]
+    async fn an_unheld_ml_kem_1024_key_is_ml_kem_key_not_held() {
+        let ctx_id = "ctx-mlkem-unheld";
+        let (ts, engine) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &engine, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let mut doc = head_document(&ts, &did).await;
+        let root = vti_common::slip10::ExtendedSigningKey::from_seed(&[9u8; 64]).expect("root");
+        let foreign = {
+            use vta_keys::derivation::Bip32Extension;
+            root.derive_ml_kem_1024("m/26'/2'/9'/9'")
+                .unwrap()
+                .get_public_keymultibase()
+                .unwrap()
+        };
+        let id = format!("{did}#mlkem1024-0");
+        doc["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "id": id, "type": "Multikey", "controller": did,
+                          "publicKeyMultibase": foreign }));
+        doc["keyAgreement"].as_array_mut().unwrap().push(json!(id));
+        for list in [None, Some(true)] {
+            sleep(VERSION_TIME_GAP).await;
+            let err = update_did_webvh(
+                &deps,
+                &auth,
+                &scid,
+                UpdateDidWebvhOptions {
+                    document: Some(doc.clone()),
+                    ml_kem_1024_key_agreement: list,
+                    own_pq_hybrid: not_own(true),
+                    ..Default::default()
+                },
+                None,
+                "test",
+            )
+            .await
+            .expect_err("a key the caller chose");
+            assert!(
+                matches!(err, UpdateDidWebvhError::MlKemKeyNotHeld(_)),
+                "{list:?}: {err:?}"
+            );
+        }
+    }
+
+    /// On this VTA's own DID `did_webvh::pq_accept`'s rule stays in force:
+    /// `pqHybridDidcomm: true` while `[crypto] pq_hybrid_didcomm` is off is
+    /// refused naming the setting, and a path that cannot tell its own DID
+    /// refuses it too; nothing is published.
+    #[tokio::test]
+    async fn update_1_3_refuses_the_profile_on_the_own_did_while_the_setting_is_off() {
+        let ctx_id = "ctx-mlkem-own";
+        let (ts, engine) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let deps = webvh_deps(&ts, &engine, &resolver, &bridge);
+        let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let before = head_document(&ts, &did).await;
+        sleep(VERSION_TIME_GAP).await;
+        let err = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_didcomm_service(before.clone())),
+                ml_kem_1024_key_agreement: Some(true),
+                pq_hybrid_didcomm: Some(true),
+                own_pq_hybrid: Some(OwnPqHybrid {
+                    vta_did: did.clone(),
+                    enabled: false,
+                }),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect_err("the setting is off");
+        assert!(
+            matches!(&err, UpdateDidWebvhError::InvalidParameter(m) if m.contains("[crypto] pq_hybrid_didcomm")),
+            "{err:?}"
+        );
+        let err = update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_didcomm_service(before.clone())),
+                ml_kem_1024_key_agreement: Some(true),
+                pq_hybrid_didcomm: Some(true),
+                own_pq_hybrid: None,
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect_err("cannot tell its own DID");
+        assert!(
+            matches!(err, UpdateDidWebvhError::InvalidParameter(_)),
+            "{err:?}"
+        );
+        assert_eq!(head_document(&ts, &did).await, before, "nothing published");
+        // Not asked for, the rule decides: the setting is off, so the key is
+        // listed and the profile is not.
+        update_did_webvh(
+            &deps,
+            &auth,
+            &scid,
+            UpdateDidWebvhOptions {
+                document: Some(with_didcomm_service(before)),
+                ml_kem_1024_key_agreement: Some(true),
+                own_pq_hybrid: Some(OwnPqHybrid {
+                    vta_did: did.clone(),
+                    enabled: false,
+                }),
+                ..Default::default()
+            },
+            None,
+            "test",
+        )
+        .await
+        .expect("the key alone");
+        let doc = head_document(&ts, &did).await;
+        let (listed, _, pq) = ml_kem_1024_report(&doc, &did);
+        assert!(listed && !pq, "{doc}");
     }
 
     #[tokio::test]

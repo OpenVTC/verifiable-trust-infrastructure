@@ -159,8 +159,8 @@ async fn task_subject(
 /// row is the same handler and class belongs here; the
 /// `extended_versions_share_handler_class_and_plan` test pins the class and
 /// the dry-run.
-/// A chain is followed: 1.2 extends 1.1, which extends 1.0, so a rule naming
-/// any of the three gates 1.2.
+/// A chain is followed: 1.3 extends 1.2, which extends 1.1, which extends 1.0,
+/// so a rule naming any of them gates 1.3.
 pub(crate) const GATED_AS: &[(&str, &str)] = &[
     (
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
@@ -169,6 +169,10 @@ pub(crate) const GATED_AS: &[(&str, &str)] = &[
     (
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
     ),
 ];
 
@@ -2105,6 +2109,10 @@ mod tests {
         assert_eq!(
             gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2),
             Some(UPDATE_1_1)
+        );
+        assert_eq!(
+            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3),
+            Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2)
         );
         assert_eq!(gated_as(UPDATE_1_0), None);
         assert_eq!(gated_as(UNGATED_URI), None);

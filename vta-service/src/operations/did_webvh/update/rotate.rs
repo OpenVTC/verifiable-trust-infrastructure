@@ -56,6 +56,22 @@
 //! finished at boot by [`recover_staged_rotations`], which promotes a staging
 //! record whose key the DID's log publishes and removes every other one.
 //!
+//! # The ML-KEM-1024 key-agreement key: rotated with the rest
+//!
+//! A method whose record is an ML-KEM-1024 key — the one
+//! `vta/webvh/dids/update/1.3` mints (`#mlkem1024-N`), or a template's slot —
+//! is rotated like any other held key, deliberately: it is a key of the DID's
+//! context, recoverable from its path, and a rotation is the operator's "replace
+//! every key". It keeps its id and its place in `keyAgreement` (and so the
+//! hybrid profile stays true), its successor is staged and promoted as every
+//! other one, and the replaced record is retired to `{method id}@{versionId}`.
+//! On this VTA's own DID the successor reaches the live secrets when the
+//! completion promotes it, through `server::load_own_ml_kem_secrets` — never
+//! through the classical-key path ([`resolver_holds`] excludes it), and without
+//! ending the session for it alone. A rotation of the own DID that is not
+//! deferred (serverless, so promoted by the write itself) loads the successor at
+//! the next start.
+//!
 //! The authorization keys and the pre-rotation commitment rotate as a
 //! consequence of the document update (see [`super::update_did_webvh`]),
 //! except on an entry that *activates* pre-rotation, where the authorization
@@ -411,6 +427,9 @@ pub async fn rotate_did_webvh_keys(
             expected_version_id: Some(prior_version_id.clone()),
             scid_also_known_as: None,
             xwing_key_agreement: None,
+            ml_kem_1024_key_agreement: None,
+            pq_hybrid_didcomm: None,
+            own_pq_hybrid: None,
         },
         vta_did,
         channel,
@@ -676,7 +695,7 @@ async fn install_own_identity(
 
 /// The id a rotated key's path is staged under until the entry publishing it
 /// is appended — unique to one rotation.
-fn staging_id(vm_id: &str, rotation_id: &uuid::Uuid) -> String {
+pub(super) fn staging_id(vm_id: &str, rotation_id: &uuid::Uuid) -> String {
     format!("{vm_id}{STAGING_MARK}{rotation_id}")
 }
 
@@ -897,6 +916,21 @@ pub async fn recover_staged_rotations(
         crate::operations::own_identity::presume_own_keys_refused(did, &material);
     }
     Ok(report)
+}
+
+/// Promote the staging records the local head of `did` publishes — a key an
+/// update minted for it (`vta/webvh/dids/update/1.3`'s ML-KEM-1024 key) once
+/// its entry is published — under the DID's lock, which the caller holds.
+/// Never for this VTA's own DID, whose promotion waits for its host and swaps
+/// its live secrets ([`complete_own_rotation`]).
+pub(super) async fn promote_staged(
+    keys_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Vec<String>, AppError> {
+    Ok(recover(keys_ks, webvh_ks, None, Some(did), false)
+        .await?
+        .promoted)
 }
 
 /// [`recover_staged_rotations`], taking each DID's update lock unless the
@@ -1648,6 +1682,14 @@ async fn try_complete_own_rotation(
     }
     let mut retired = Vec::new();
     let mut secrets = Vec::new();
+    // ML-KEM-1024 keys promoted — a rotation's successor, or the key
+    // `vta/webvh/dids/update/1.3` minted — load through the one loader every
+    // own ML-KEM secret goes through (`server::load_own_ml_kem_secrets`).
+    let mut ml_kem = Vec::new();
+    // Whether a key a session signs, authcrypts or authenticates with changed:
+    // only then is the live session ended. An ML-KEM key alone opens what
+    // senders encapsulate to it, and joins the live session as it is.
+    let mut end_session = false;
     for vm_id in &report.promoted {
         let Some(promoted) = deps
             .keys_ks
@@ -1658,9 +1700,19 @@ async fn try_complete_own_rotation(
             continue;
         };
         retired.push(vm_id.clone());
+        if promoted.key_type == KeyType::MlKem1024
+            && let Some(fragment) = vta_sdk::node_keys::fragment(vm_id)
+        {
+            ml_kem.push(crate::self_keys::SelfKey {
+                vm_id: format!("{vta_did}#{fragment}"),
+                record_id: vm_id.clone(),
+            });
+            continue;
+        }
         if !resolver_holds(&promoted.key_type) {
             continue;
         }
+        end_session = true;
         match own_record_secret(deps, &promoted).await {
             Ok(mut secret) => {
                 secret.id = vm_id.clone();
@@ -1677,9 +1729,23 @@ async fn try_complete_own_rotation(
     // Named by the log's method ids; held under the configured DID's
     // (a did:scid VTA's did:scid ids): the swap, the session end and the
     // push re-issue reach the keys every signer reads.
-    let (retired, secrets) =
+    let (retired, mut secrets) =
         crate::operations::own_identity::as_live_secrets(vta_did, &retired, secrets);
-    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, true).await;
+    // Already under the configured DID's ids (`own_identity::self_secret_ids`).
+    secrets.extend(
+        crate::server::load_own_ml_kem_secrets(
+            vta_did,
+            &ml_kem,
+            deps.contexts_ks,
+            deps.keys_ks,
+            deps.key_engine,
+            deps.audit,
+            "own-rotation",
+        )
+        .await,
+    );
+    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, end_session)
+        .await;
     set_own_rotation_pending(vta_did, false);
     tracing::warn!(
         did = %vta_did,
@@ -1988,7 +2054,7 @@ async fn own_staged(
 /// Whether a rotation of `vm_id` is staged with the key `public_key`: one
 /// committed (the local head publishes it) and waiting for its publish to be
 /// confirmed.
-async fn held_rotation_of(
+pub(super) async fn held_rotation_of(
     keys_ks: &KeyspaceHandle,
     vm_id: &str,
     public_key: &str,
