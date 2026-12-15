@@ -289,7 +289,9 @@ impl VtaClient {
     ///
     /// Sends canonical `webvh/dids/update/1.0` on **every** transport, `1.1`
     /// when `body.scid_also_known_as` is set — the one member 1.0 does not
-    /// have — or `1.2` when `body.xwing_key_agreement` is. An unset member keeps the request a 1.0 request, so it still
+    /// have — `1.2` when `body.xwing_key_agreement` is, or `1.3` when
+    /// `body.ml_kem_1024_key_agreement` or `body.pq_hybrid_didcomm` is. An
+    /// unset member keeps the request a 1.0 request, so it still
     /// reaches a VTA that serves only 1.0 (the same rule as
     /// [`create_did_webvh_presented`](Self::create_did_webvh_presented) and
     /// `create/1.2`).
@@ -554,13 +556,16 @@ pub fn flatten_with_did<T: serde::Serialize>(
     Ok(serde_json::Value::Object(map))
 }
 
-/// The `vta/webvh/dids/update` version a body needs: `1.2` when it sets
+/// The `vta/webvh/dids/update` version a body needs: `1.3` when it sets
+/// `mlKem1024KeyAgreement` or `pqHybridDidcomm`, `1.2` when it sets
 /// `xwingKeyAgreement`, `1.1` when it sets `scidAlsoKnownAs` (the one member
 /// 1.0 does not define), and `1.0` otherwise — the oldest that carries it.
 pub fn update_task_for(
     body: &crate::protocols::did_management::update::UpdateDidWebvhBody,
 ) -> &'static str {
-    if body.xwing_key_agreement.is_some() {
+    if body.ml_kem_1024_key_agreement.is_some() || body.pq_hybrid_didcomm.is_some() {
+        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3
+    } else if body.xwing_key_agreement.is_some() {
         crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
     } else if body.scid_also_known_as.is_some() {
         crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1
@@ -609,6 +614,27 @@ mod update_version_tests {
                     ..Default::default()
                 }),
                 crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
+            );
+        }
+    }
+
+    /// The ML-KEM-1024 key and the hybrid DIDComm profile are 1.3 members,
+    /// alone or beside an earlier version's.
+    #[test]
+    fn the_ml_kem_key_or_the_pq_hybrid_profile_selects_1_3() {
+        for (ml_kem, pq, xwing) in [
+            (Some(true), None, None),
+            (None, Some(false), None),
+            (Some(false), Some(false), Some(true)),
+        ] {
+            assert_eq!(
+                update_task_for(&UpdateDidWebvhBody {
+                    ml_kem_1024_key_agreement: ml_kem,
+                    pq_hybrid_didcomm: pq,
+                    xwing_key_agreement: xwing,
+                    ..Default::default()
+                }),
+                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3
             );
         }
     }
