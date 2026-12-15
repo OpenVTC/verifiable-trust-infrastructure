@@ -582,7 +582,7 @@ async fn provision_vta_signing_identity(
     // Mirror the real VTA bootstrap: provision `#sealed-transfer-0`
     // (separate from `#key-0`, see review item 12) so
     // `provision_integration` can sign the producer assertion without
-    // hitting the "re-bootstrap required" guard in
+    // hitting the missing-key refusal in
     // `load_vta_sealed_transfer_signer`.
     let st_base_path = "m/26'/1'/1'";
     let st_dp: DerivationPath = st_base_path.parse().expect("st derivation path");

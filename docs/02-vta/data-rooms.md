@@ -178,6 +178,16 @@ applied the same way everywhere (`vta_service::operations::persona`):
   first `assertionMethod` key of its own published log held in that context;
 - a `did:key`: your VTA holds its key, in a context you act in.
 
+What the persona *attests* — a presentation's leaf, a record body, a profile
+statement — is signed for `assertionMethod` with that key. What it *sends* — every
+`rooms/*` request, including the owner's `rooms/create`, `rooms/epoch/mint` and
+`rooms/revocations/put` — is its operational material (VTI-KEY-081), signed for
+`authentication` with the first key its document lists there, since a host checks
+the key against the purpose the proof declares (VTI-KEY-022). A key-role persona
+lists its operational key under `authentication` alone; a persona listing no key
+your VTA holds there cannot send a room request and is refused, never signed for
+under another purpose.
+
 A persona held in a context you cannot act in is refused in exactly the words
 used for a DID your VTA does not hold at all, so a refusal never tells you whose
 personas live there. The VTA's own DID is **not** a persona: it is shared by

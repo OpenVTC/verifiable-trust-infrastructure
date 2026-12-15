@@ -912,6 +912,74 @@ pub async fn require_bound_key_use(
     require_key_use(keys_ks, audit_sink, actor, key_id, requested, channel).await
 }
 
+/// Require that `key_id`, one of this VTA's own keys, may sign `did`'s own
+/// operational material: a sealed-transfer producer assertion (VTI-KEY-081,
+/// VTI-KEY-082).
+///
+/// Two checks, both before any key material is loaded:
+///
+/// - **By the identity's own document**: a key the document binds to
+///   `attestation` (`attestation`, from [`crate::self_keys::SelfKeys`]) is
+///   refused whether or not a custodian record binds it — a `did:webs` own
+///   identity's role keys have none — because an `attestation` key signs
+///   nothing but attestation artefacts (VTI-VTA-009).
+/// - **By the custodian record**: [`require_key_use`] with
+///   [`vta_key_roles::key_use::KeyUse::OperationalMaterial`], so a bound key
+///   serves only as `did`'s own `operational` key, never an `attestation` or
+///   `update` key (VTI-KEY-113), and a key out of force serves nothing.
+///
+/// A refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
+/// `security_alert = true`.
+pub async fn require_own_operational_key(
+    keys_ks: &KeyspaceHandle,
+    audit_sink: &vta_audit::SharedAuditSink,
+    actor: &str,
+    key_id: &str,
+    did: &str,
+    attestation: &[crate::self_keys::SelfKey],
+    channel: &str,
+) -> Result<(), AppError> {
+    if attestation.iter().any(|k| k.record_id == key_id) {
+        let reason = format!(
+            "the key is an `attestation` key of {did} and signs nothing but that identity's \
+             attestation artefacts; operational material is signed with its `operational` key"
+        );
+        error!(
+            audit = true,
+            security_alert = true,
+            actor,
+            key_id,
+            did,
+            channel,
+            reason = %reason,
+            "an attestation key was refused a use for operational material",
+        );
+        audit::record_with_detail_best_effort(
+            audit_sink,
+            KEY_ROLE_USE_REFUSED_ACTION,
+            actor,
+            Some(key_id),
+            "denied",
+            Some(channel),
+            None,
+            Some(&reason),
+        )
+        .await;
+        return Err(AppError::Forbidden(format!(
+            "{KEY_ROLE_REFUSAL_PREFIX}{reason}"
+        )));
+    }
+    require_key_use(
+        keys_ks,
+        audit_sink,
+        actor,
+        key_id,
+        vta_key_roles::key_use::KeyUse::OperationalMaterial { did },
+        channel,
+    )
+    .await
+}
+
 /// Require that `key_id` is bound to no role of any identity: for a door that
 /// would make the key serve an identity other than the one it is bound to —
 /// a new identifier built from keys a caller names. A key serves one role of

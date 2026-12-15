@@ -676,9 +676,6 @@ pub(crate) mod test_fixture {
         context: &str,
         key_id: &str,
     ) -> Persona {
-        use didwebvh_rs::create::{CreateDIDConfig, create_did};
-        use didwebvh_rs::parameters::Parameters as WebVHParameters;
-
         let raw = mint_key(
             keys_ks,
             internal_ks,
@@ -691,14 +688,6 @@ pub(crate) mod test_fixture {
         )
         .await;
         let published = vta_sdk::did_key::ed25519_multibase_pubkey(&raw);
-
-        // The log's own update key is separate from the persona's signing key.
-        let mut update = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
-            None,
-            Some(&[9u8; 32]),
-        );
-        let update_pub = update.get_public_keymultibase().expect("update key");
-        update.id = format!("did:key:{update_pub}#{update_pub}");
         let document = serde_json::json!({
             "@context": ["https://www.w3.org/ns/did/v1"],
             "id": "{DID}",
@@ -709,6 +698,94 @@ pub(crate) mod test_fixture {
             "authentication": ["{DID}#key-1"],
             "assertionMethod": ["{DID}#key-1"],
         });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: raw,
+            document,
+        }
+    }
+
+    /// A **key-role-shaped** `did:webvh` persona in `context` (VTI-KEY-072): its operational
+    /// key, `#key-1` (record `key_id`), listed under `authentication` alone, and a separate
+    /// attestation key, `#key-2` (record `{key_id}-attestation`), under `assertionMethod`
+    /// alone. The persona returned names the operational key.
+    #[cfg(feature = "webvh")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn key_role_webvh_persona(
+        keys_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        contexts_ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        webvh_ks: &KeyspaceHandle,
+        engine: &crate::keys::engine::KeyEngine,
+        audit: &vta_audit::SharedAuditSink,
+        context: &str,
+        key_id: &str,
+    ) -> Persona {
+        let operational = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            key_id,
+        )
+        .await;
+        let attestation = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            &format!("{key_id}-attestation"),
+        )
+        .await;
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&operational) },
+                { "id": "{DID}#key-2", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&attestation) },
+            ],
+            "authentication": ["{DID}#key-1"],
+            "assertionMethod": ["{DID}#key-2"],
+        });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: operational,
+            document,
+        }
+    }
+
+    /// Publish `document` (with `{DID}` placeholders) as a `did:webvh` log this agent holds
+    /// in `context`, and return the DID and its current document.
+    #[cfg(feature = "webvh")]
+    async fn publish_webvh(
+        webvh_ks: &KeyspaceHandle,
+        context: &str,
+        key_id: &str,
+        document: Value,
+    ) -> (String, Value) {
+        use didwebvh_rs::create::{CreateDIDConfig, create_did};
+        use didwebvh_rs::parameters::Parameters as WebVHParameters;
+
+        // The log's own update key is separate from the persona's signing key.
+        let mut update = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
+            None,
+            Some(&[9u8; 32]),
+        );
+        let update_pub = update.get_public_keymultibase().expect("update key");
+        update.id = format!("did:key:{update_pub}#{update_pub}");
         let cfg = CreateDIDConfig::builder()
             .address(format!(
                 "https://example.invalid/{context}/{key_id}/did.jsonl"
@@ -748,12 +825,7 @@ pub(crate) mod test_fixture {
         .expect("store did record");
         let document = crate::operations::protocol::document::current_document_from_log(&log)
             .expect("the published document");
-        Persona {
-            did,
-            key_id: key_id.into(),
-            public_key: raw,
-            document,
-        }
+        (did, document)
     }
 }
 

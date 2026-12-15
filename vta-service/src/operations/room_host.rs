@@ -251,12 +251,14 @@ pub async fn refuse_if_caught(
 /// member's backfill that is the agent itself — the host binds the presentation
 /// to the DID that signed the envelope, so the presentation must have been
 /// minted for this same DID or the host will (correctly) refuse it.
-/// Send one room task to `host` and return the response document's `payload`.
 ///
-/// `signing_key_id` and `issuer` name the identity this VTA signs as. For a
-/// member's backfill that is the agent itself — the host binds the presentation
-/// to the DID that signed the envelope, so the presentation must have been
-/// minted for this same DID or the host will (correctly) refuse it.
+/// The request is signed for `authentication`: a `rooms/*` request is the signer's
+/// operational material (VTI-KEY-081, `purpose_for_document_type`), and a host checks the
+/// key against the purpose the proof declares (VTI-KEY-022). `verification_method` must
+/// therefore be a method `issuer`'s document lists under `authentication` — as
+/// [`crate::operations::persona::persona_key_for`] with
+/// [`crate::operations::persona::Relationship::Authentication`] answers it. A caller with
+/// a key listed elsewhere uses [`send_room_task_typed`] and names the purpose itself.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_room_task(
     ctx: SigningContext<'_>,
@@ -280,6 +282,7 @@ pub async fn send_room_task(
         signing_key_id,
         issuer,
         verification_method,
+        crate::operations::persona::Relationship::Authentication,
         task,
         response_task,
         payload,
@@ -292,6 +295,12 @@ pub async fn send_room_task(
 /// ([`RoomTaskError`]). Anything that fails before the request leaves is a
 /// definite non-event, and reported as `Unknown` only because it carries no
 /// host code; a caller that must reconcile treats it like any other.
+///
+/// The proof is made for `proof_purpose`, the relationship the signer's document
+/// lists `verification_method` under: a verifier checks the key against the
+/// purpose the proof declares (VTI-KEY-022), so a key-role identity's
+/// operational key, listed under `authentication` alone, must sign for
+/// `authentication` ([`owner_signing_key`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_room_task_typed(
     ctx: SigningContext<'_>,
@@ -302,6 +311,7 @@ pub async fn send_room_task_typed(
     signing_key_id: &str,
     issuer: &str,
     verification_method: &str,
+    proof_purpose: crate::operations::persona::Relationship,
     task: &str,
     response_task: &str,
     payload: Value,
@@ -316,7 +326,7 @@ pub async fn send_room_task_typed(
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         &document,
         &signer,
-        affinidi_data_integrity::SignOptions::new(),
+        affinidi_data_integrity::SignOptions::new().with_proof_purpose(proof_purpose.as_str()),
     )
     .await
     .map_err(|e| {
@@ -370,9 +380,18 @@ pub async fn send_signed_room_task_typed(
     read_reply_typed(&reply, response_task, host)
 }
 
-/// The key, and the verification method it is published as, that this agent signs
-/// with **as** `owner`.
-pub type OwnerKey = crate::operations::persona::PersonaKey;
+/// The key, the verification method it is published as, and the relationship that
+/// method is listed under, that this agent signs with **as** `owner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerKey {
+    /// The key record the gated oracle signs with.
+    pub key_id: String,
+    /// The method the owner's DID document lists the key under, which a proof names.
+    pub verification_method: String,
+    /// The relationship the document lists the method under, which the proof is made
+    /// for ([`send_room_task_typed`]'s `proof_purpose`).
+    pub relationship: crate::operations::persona::Relationship,
+}
 
 /// The stores [`owner_signing_key`] reads.
 pub type OwnerKeyStores<'a> = crate::operations::persona::PersonaStores<'a>;
@@ -386,11 +405,24 @@ pub type OwnerKeyStores<'a> = crate::operations::persona::PersonaStores<'a>;
 /// while naming someone else.
 ///
 /// The owner is a **persona** the caller may act as
-/// ([`crate::operations::persona::persona_signing_key`]: a `did:webvh` this agent minted, or
+/// ([`crate::operations::persona::persona_key_for`]: a `did:webvh` this agent minted, or
 /// a `did:key` it holds, in a context the caller acts in) — or, as before personas, **this
-/// agent's own DID**, signing with its `#key-0`; whether the caller may sign as the agent is
-/// the oracle's question, asked when the proof is made. That second case is kept here, and
-/// only here: the agent's DID is not a persona and no other room path accepts it.
+/// agent's own DID**. That second case is kept here, and only here: the agent's DID is not a
+/// persona and no other room path accepts it.
+///
+/// Either way the request is the signer's operational material (VTI-KEY-081), signed for
+/// `authentication` with the key the signer's document lists there, since a host checks the
+/// key against the purpose the proof declares (VTI-KEY-022). For a persona that is the key
+/// [`crate::operations::persona::persona_key_for`] finds under `authentication` — a key-role
+/// persona's operational key, which its document lists there alone; a persona listing no
+/// held key there is refused, never signed for under another purpose (#3314).
+///
+/// As the agent itself, it is signed with the agent's **operational** key — never its
+/// `attestation` key, which signs nothing but its attestation artefacts (VTI-VTA-009).
+/// [`crate::operations::key_custody::require_own_operational_key`] holds that before the key
+/// is named: a key-role `did:webs` own identity's role keys carry no custodian binding, so
+/// the oracle's record-based check alone would admit the attestation key. Whether the caller
+/// may sign as the agent is the oracle's question, asked when the proof is made.
 ///
 /// Anything else is refused as `Forbidden` — the same refusal whether the DID is unknown or
 /// held in a context the caller cannot reach, so the answer does not say which DIDs this
@@ -398,12 +430,13 @@ pub type OwnerKeyStores<'a> = crate::operations::persona::PersonaStores<'a>;
 /// *which* key; it confers nothing.
 pub async fn owner_signing_key(
     stores: OwnerKeyStores<'_>,
+    audit_sink: &vta_audit::SharedAuditSink,
     auth: &crate::auth::AuthClaims,
     owner: &str,
     vta_did: Option<&str>,
 ) -> Result<OwnerKey, AppError> {
     if vta_did == Some(owner) {
-        // This VTA's own signing key, as its own document lists it (VTI-KEY-150).
+        // This VTA's own operational key, as its own document lists it (VTI-KEY-150).
         #[cfg(feature = "webvh")]
         let webvh_ks = Some(stores.webvh_ks);
         #[cfg(not(feature = "webvh"))]
@@ -413,21 +446,46 @@ pub async fn owner_signing_key(
         #[cfg(not(feature = "webs"))]
         let webs_ks = None;
         let keys = crate::self_keys::self_keys(owner, webvh_ks, webs_ks).await;
+        let key = keys.authentication;
+        // The identity the records are named for: the VTA DID, or a did:scid VTA's
+        // did:webvh log (VTI-KEY-161).
+        let identity = key.record_id.split_once('#').map_or(owner, |(did, _)| did);
+        crate::operations::key_custody::require_own_operational_key(
+            stores.keys_ks,
+            audit_sink,
+            &auth.did,
+            &key.record_id,
+            identity,
+            &keys.attestation,
+            "rooms-owner-register",
+        )
+        .await?;
         return Ok(OwnerKey {
-            key_id: keys.signing.record_id,
-            verification_method: keys.signing.vm_id,
+            key_id: key.record_id,
+            verification_method: key.vm_id,
+            relationship: crate::operations::persona::Relationship::Authentication,
         });
     }
-    crate::operations::persona::persona_signing_key(stores, auth, owner)
-        .await?
-        .ok_or_else(|| {
-            AppError::Forbidden(format!(
-                "this agent holds no signing key for `{owner}` that you may use, so it cannot \
-                 register a room in its name. Name as `ownerDid` a DID this agent minted in a \
-                 context you act in — a host records as owner only the party that signed the \
-                 request"
-            ))
-        })
+    crate::operations::persona::persona_key_for(
+        stores,
+        auth,
+        owner,
+        crate::operations::persona::Relationship::Authentication,
+    )
+    .await?
+    .map(|key| OwnerKey {
+        key_id: key.key_id,
+        verification_method: key.verification_method,
+        relationship: crate::operations::persona::Relationship::Authentication,
+    })
+    .ok_or_else(|| {
+        AppError::Forbidden(format!(
+            "this agent holds no key that `{owner}` lists for `authentication` and that you \
+             may use, so it cannot register a room in its name. Name as `ownerDid` a DID this \
+             agent minted in a context you act in — a host records as owner only the party \
+             that signed the request"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -442,6 +500,8 @@ mod tests {
         did: String,
         key_id: String,
         public_key: [u8; 32],
+        /// The owner's DID document, as a host resolves it.
+        document: Value,
     }
 
     struct Fixture {
@@ -521,7 +581,91 @@ mod tests {
                 did: p.did,
                 key_id: p.key_id,
                 public_key: p.public_key,
+                document: p.document,
             }
+        }
+
+        /// A key-role-shaped owner in `context`: its operational key under `authentication`
+        /// alone, its attestation key under `assertionMethod` alone.
+        #[cfg(feature = "webvh")]
+        async fn key_role_owner_in(&self, context: &str) -> Owner {
+            let p = crate::operations::persona::test_fixture::key_role_webvh_persona(
+                &self.ts.keys_ks,
+                &self.ts.internal_ks,
+                &self.ts.contexts_ks,
+                &self.ts.acl_ks,
+                &self.ts.webvh_ks,
+                &self.engine,
+                &self.ts.audit,
+                context,
+                &format!("key-role-owner-{context}"),
+            )
+            .await;
+            Owner {
+                did: p.did,
+                key_id: p.key_id,
+                public_key: p.public_key,
+                document: p.document,
+            }
+        }
+
+        /// Sign `rooms/create` as `owner` with `key`, for the purpose the key names, and
+        /// verify it as a host does: over the document as received, the key checked against
+        /// the purpose the proof declares (VTI-KEY-022), the owner's document resolved.
+        /// Returns the signed document and the proven signer.
+        async fn register_at_a_host(
+            &self,
+            caller: &crate::auth::AuthClaims,
+            owner: &Owner,
+            key: &OwnerKey,
+        ) -> (Value, Result<String, String>) {
+            let room = "did:webvh:QmRoom:rooms.example:northwind";
+            let mut document = build_room_task(
+                vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
+                "did:webvh:QmHost:community.example",
+                &owner.did,
+                serde_json::json!({
+                    "roomId": room, "visibility": "attributed", "ownerDid": owner.did,
+                }),
+            );
+            let signer =
+                VtaKeySigner::new(self.signing(caller), &key.key_id, &key.verification_method);
+            let proof = affinidi_data_integrity::DataIntegrityProof::sign(
+                &document,
+                &signer,
+                affinidi_data_integrity::SignOptions::new()
+                    .with_proof_purpose(key.relationship.as_str()),
+            )
+            .await
+            .expect("sign as the owner");
+            document["proof"] = serde_json::to_value(&proof).unwrap();
+            // What travels is bytes: the host verifies what it parses from them.
+            let received: Value =
+                serde_json::from_str(&serde_json::to_string(&document).unwrap()).unwrap();
+
+            let mut cache = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+            )
+            .await
+            .expect("resolver");
+            cache
+                .add_did_document(
+                    &owner.did,
+                    serde_json::from_value(owner.document.clone()).unwrap(),
+                )
+                .await;
+            let verified = vti_common::auth::verify_trust_task_proof_value(
+                &received,
+                &vti_common::auth::TrustTaskVmResolver::new(cache),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            if let Ok(signer) = &verified {
+                vti_rooms::authz::authorize_create(room, &owner.did, &proof.verification_method)
+                    .expect("a host records the signer as the owner it names");
+                assert_eq!(signer, &owner.did);
+            }
+            (received, verified)
         }
     }
 
@@ -539,6 +683,7 @@ mod tests {
 
         let key = owner_signing_key(
             f.stores(),
+            &f.ts.audit,
             &caller,
             &owner.did,
             Some("did:webvh:QmAgent:agent.example"),
@@ -548,34 +693,85 @@ mod tests {
         assert_eq!(key.key_id, owner.key_id);
         assert_eq!(key.verification_method, format!("{}#key-1", owner.did));
 
-        let room = "did:webvh:QmRoom:rooms.example:northwind";
-        let document = build_room_task(
-            vti_rooms::wire::ROOMS_CREATE_V2_TYPE,
-            "did:webvh:QmHost:community.example",
-            &owner.did,
-            serde_json::json!({ "roomId": room, "visibility": "attributed", "ownerDid": owner.did }),
-        );
-        let signer = VtaKeySigner::new(f.signing(&caller), &key.key_id, &key.verification_method);
-        let proof = affinidi_data_integrity::DataIntegrityProof::sign(
-            &document,
-            &signer,
-            affinidi_data_integrity::SignOptions::new(),
-        )
-        .await
-        .expect("sign as the owner");
-
+        let (document, verified) = f.register_at_a_host(&caller, &owner, &key).await;
         assert_eq!(document["issuer"], owner.did);
-        assert_eq!(proof.verification_method, format!("{}#key-1", owner.did));
-        assert_eq!(proof.proof_purpose, "assertionMethod");
+        assert_eq!(
+            document["proof"]["verificationMethod"],
+            format!("{}#key-1", owner.did)
+        );
+        verified.expect("a host accepts the owner's request");
+        let proof: affinidi_data_integrity::DataIntegrityProof =
+            serde_json::from_value(document["proof"].clone()).unwrap();
+        let mut unsigned = document.clone();
+        unsigned.as_object_mut().unwrap().remove("proof");
         proof
             .verify_with_public_key(
-                &document,
+                &unsigned,
                 &owner.public_key,
                 affinidi_data_integrity::VerifyOptions::new(),
             )
             .expect("the proof verifies against the owner's published key");
-        vti_rooms::authz::authorize_create(room, &owner.did, &proof.verification_method)
-            .expect("a host records the signer as the owner it names");
+    }
+
+    /// VTI-KEY-081, #3314: a persona's `rooms/*` request is its operational material, so it
+    /// is signed for `authentication`, with the key the persona's document lists there — for
+    /// an existing persona, whose one key is listed under both relationships, the same key
+    /// as before, now declared for `authentication`.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn vti_key_081_a_personas_room_request_is_signed_for_authentication() {
+        let f = Fixture::new().await;
+        let owner = f.owner_in("rooms").await;
+        let caller = crate::test_support::admin_claims_for_context("rooms");
+
+        let key = owner_signing_key(f.stores(), &f.ts.audit, &caller, &owner.did, None)
+            .await
+            .expect("the owner's key");
+        assert_eq!(
+            key.relationship,
+            crate::operations::persona::Relationship::Authentication
+        );
+        let (document, verified) = f.register_at_a_host(&caller, &owner, &key).await;
+        assert_eq!(document["proof"]["proofPurpose"], "authentication");
+        assert_eq!(
+            verified.expect("a host accepts it"),
+            owner.did,
+            "the persona is the proven signer"
+        );
+    }
+
+    /// VTI-KEY-081, VTI-KEY-022, #3314: a key-role-shaped persona lists its operational key
+    /// under `authentication` alone. Its room request is signed with that key, for
+    /// `authentication`, and a host accepts it — never with its attestation key, which a host
+    /// would accept only for `assertionMethod`, the wrong purpose for a request.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn vti_key_081_a_key_role_personas_room_request_is_signed_by_its_operational_key() {
+        let f = Fixture::new().await;
+        let owner = f.key_role_owner_in("rooms").await;
+        let caller = crate::test_support::admin_claims_for_context("rooms");
+
+        let key = owner_signing_key(f.stores(), &f.ts.audit, &caller, &owner.did, None)
+            .await
+            .expect("the owner's operational key");
+        assert_eq!(key.key_id, owner.key_id, "the operational key");
+        assert_eq!(key.verification_method, format!("{}#key-1", owner.did));
+        assert_eq!(
+            key.relationship,
+            crate::operations::persona::Relationship::Authentication
+        );
+        let (document, verified) = f.register_at_a_host(&caller, &owner, &key).await;
+        assert_eq!(document["proof"]["proofPurpose"], "authentication");
+        assert_eq!(verified.expect("a host accepts it"), owner.did);
+
+        // The host's purpose check is real: the operational key declared for
+        // `assertionMethod`, where the document does not list it, is refused.
+        let misdeclared = OwnerKey {
+            relationship: crate::operations::persona::Relationship::AssertionMethod,
+            ..key
+        };
+        let (_, refused) = f.register_at_a_host(&caller, &owner, &misdeclared).await;
+        refused.expect_err("a key outside the declared purpose is refused");
     }
 
     /// A DID this agent holds for another context is not the caller's to speak as — and the
@@ -587,12 +783,13 @@ mod tests {
         let elsewhere = f.owner_in("other").await;
         let caller = crate::test_support::admin_claims_for_context("rooms");
 
-        let err = owner_signing_key(f.stores(), &caller, &elsewhere.did, None)
+        let err = owner_signing_key(f.stores(), &f.ts.audit, &caller, &elsewhere.did, None)
             .await
             .expect_err("another context's DID");
         assert!(matches!(err, AppError::Forbidden(_)), "{err}");
         let unknown = owner_signing_key(
             f.stores(),
+            &f.ts.audit,
             &caller,
             "did:webvh:QmNobody:nowhere.example",
             None,
@@ -615,7 +812,7 @@ mod tests {
     async fn a_caller_whose_key_this_agent_does_not_hold_is_refused() {
         let f = Fixture::new().await;
         let caller = crate::test_support::admin_claims_for_context("rooms");
-        let err = owner_signing_key(f.stores(), &caller, &caller.did, None)
+        let err = owner_signing_key(f.stores(), &f.ts.audit, &caller, &caller.did, None)
             .await
             .expect_err("a client-held key");
         assert!(matches!(err, AppError::Forbidden(_)), "{err}");
@@ -630,29 +827,109 @@ mod tests {
         let id = vta_sdk::did_key::ed25519_multibase_pubkey(&raw);
         let did = format!("did:key:{id}");
         let caller = crate::test_support::admin_claims_for_context("rooms");
-        let key = owner_signing_key(f.stores(), &caller, &did, None)
+        let key = owner_signing_key(f.stores(), &f.ts.audit, &caller, &did, None)
             .await
             .expect("a held did:key");
         assert_eq!(key.key_id, "a-did-key-owner");
         assert_eq!(key.verification_method, format!("{did}#{id}"));
 
         let other = crate::test_support::admin_claims_for_context("other");
-        owner_signing_key(f.stores(), &other, &did, None)
+        owner_signing_key(f.stores(), &f.ts.audit, &other, &did, None)
             .await
             .expect_err("not from another context");
     }
 
-    /// The agent's own DID keeps signing as the agent, as it did before.
+    /// The agent's own DID keeps signing as the agent: a webvh VTA's `#key-0`, which its
+    /// document lists under `authentication` as well as `assertionMethod`, now for
+    /// `authentication`.
+    ///
+    /// No key record is held here, and the gate names the key anyway: a key with no
+    /// record has no material, so the oracle's own load refuses it when the proof is
+    /// made — the gate refuses what a record says is out of force, never vouches that
+    /// a key exists.
     #[tokio::test]
     async fn the_agents_own_did_signs_with_its_own_key() {
         let f = Fixture::new().await;
         let caller = crate::test_support::super_admin_claims();
         let vta = "did:webvh:QmAgent:agent.example";
-        let key = owner_signing_key(f.stores(), &caller, vta, Some(vta))
+        let key = owner_signing_key(f.stores(), &f.ts.audit, &caller, vta, Some(vta))
             .await
             .expect("the agent itself");
         assert_eq!(key.key_id, format!("{vta}#key-0"));
         assert_eq!(key.verification_method, format!("{vta}#key-0"));
+        assert_eq!(
+            key.relationship,
+            crate::operations::persona::Relationship::Authentication
+        );
+    }
+
+    /// VTI-KEY-081, VTI-VTA-009: a key-role did:webs VTA registering a room as itself signs
+    /// the `rooms/create` request — its own operational material — with its `operational`
+    /// key, for `authentication`, and never with its `attestation` key.
+    #[cfg(feature = "webs")]
+    #[tokio::test]
+    async fn vti_vta_009_the_agents_own_room_request_is_signed_by_its_operational_key() {
+        use crate::operations::did_webs::{OwnWebsIdentity, WebsDeps, create_own_identity};
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+        let ts = crate::test_support::open_test_store().await;
+        let (_, deps) = crate::test_support::bootstrap_test_vta(&ts).await;
+        let mut config = deps.config.read().await.clone();
+        config.dids.webs_enabled = true;
+        config.vta_did = None;
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("resolver");
+        let webs = WebsDeps {
+            keys_ks: &deps.keys_ks,
+            contexts_ks: &deps.contexts_ks,
+            webvh_ks: &deps.webvh_ks,
+            webs_ks: &deps.webs_ks,
+            did_templates_ks: None,
+            acl_ks: None,
+            audit: &deps.audit,
+            key_engine: &deps.key_engine,
+            config: &config,
+            did_resolver: &resolver,
+            identity_secrets: None,
+        };
+        let did = create_own_identity(
+            &webs,
+            OwnWebsIdentity::new(
+                "did:webvh:QmHost:host.example",
+                "did.example.com",
+                "cli:setup",
+            ),
+            "setup",
+        )
+        .await
+        .expect("the VTA's own did:webs")
+        .did;
+        let keys = crate::self_keys::self_keys(&did, None, Some(&deps.webs_ks)).await;
+        assert!(!keys.attestation.is_empty(), "a key-role identity");
+
+        let stores = OwnerKeyStores {
+            keys_ks: &deps.keys_ks,
+            #[cfg(feature = "webvh")]
+            webvh_ks: &deps.webvh_ks,
+            webs_ks: &deps.webs_ks,
+        };
+        let caller = crate::test_support::super_admin_claims();
+        let key = owner_signing_key(stores, &deps.audit, &caller, &did, Some(&did))
+            .await
+            .expect("the agent itself");
+
+        assert_eq!(key.key_id, keys.authentication.record_id);
+        assert_eq!(key.verification_method, keys.authentication.vm_id);
+        assert_ne!(
+            key.key_id, keys.signing.record_id,
+            "not the attestation key"
+        );
+        assert!(!keys.is_attestation(&key.key_id), "no attestation key");
+        assert_eq!(
+            key.relationship,
+            crate::operations::persona::Relationship::Authentication
+        );
     }
 
     #[test]

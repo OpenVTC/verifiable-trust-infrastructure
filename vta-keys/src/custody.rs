@@ -944,6 +944,20 @@ impl RecordKey {
         self.root.derive_x25519(&self.path_str)
     }
 
+    /// ML-KEM-1024 [`Secret`] at the record's path: the key-agreement secret
+    /// that opens the hybrid post-quantum DIDComm envelope addressed to the
+    /// record's key. Refused for a record of any other type, since the
+    /// derivation would otherwise mint an ML-KEM key the record never named.
+    pub fn ml_kem_1024_secret(&self) -> Result<Secret, AppError> {
+        if self.key_type != KeyType::MlKem1024 {
+            return Err(AppError::Validation(format!(
+                "the record is a {} key, not an ML-KEM-1024 one",
+                self.key_type
+            )));
+        }
+        self.root.derive_ml_kem_1024(&self.path_str)
+    }
+
     /// P-256 secret at the record's path.
     pub fn p256_secret(&self) -> Result<P256Secret, AppError> {
         self.root.derive_p256(&self.path_str)

@@ -97,7 +97,12 @@ At render time the engine:
 
 1. Starts with `optionalVars` defaults.
 2. Merges server-supplied ambient vars.
-3. Merges caller-supplied vars (these override ambient and defaults).
+3. Merges caller-supplied vars (these override defaults). When the VTA
+   creates a DID from the template, a caller-supplied var naming a reserved
+   (ambient) variable below is refused with a validation error: the DID, its
+   keys and the VTA's own values are always the server's. The read-only
+   `render` operation mints nothing, so there the caller supplies `DID` and the
+   key placeholders itself.
 4. Fails loud if any `requiredVars` is missing.
 5. Substitutes placeholders throughout `document`.
 6. Fails loud if any `{TOKEN}` remains for a variable the caller didn't
@@ -108,7 +113,8 @@ At render time the engine:
 ### Reserved (ambient) — supplied automatically
 
 These are filled by the server during a DID-create flow. **Never put them in
-`requiredVars` or `optionalVars` — the loader rejects that.**
+`requiredVars` or `optionalVars` — the loader rejects that.** A create request
+whose template variables name one of them is refused.
 
 | Name | When available | Source |
 |---|---|---|

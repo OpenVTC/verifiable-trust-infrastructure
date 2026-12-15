@@ -324,22 +324,22 @@ mod tests {
         keys_ks: &KeyspaceHandle,
         webvh_ks: &KeyspaceHandle,
     ) -> (String, String, String) {
-        let mut signing = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
-            None,
-            Some(&[3u8; 32]),
-        );
+        // Fresh keys per call, never fixed seeds: fixed keys at a fixed
+        // address made every test's DID the same one when created in the
+        // same second, and the key-custody test hooks (`arm("realign", did)`)
+        // are process-wide, keyed by DID, so a parallel test consumed
+        // another's pause.
+        let mut signing =
+            affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(None, None);
         let signing_pub = signing
             .get_public_keymultibase()
             .expect("signing multibase");
         signing.id = format!("did:key:{signing_pub}#{signing_pub}");
-        let ka_pub = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
-            None,
-            Some(&[4u8; 32]),
-        )
-        .to_x25519()
-        .expect("x25519")
-        .get_public_keymultibase()
-        .expect("ka multibase");
+        let ka_pub = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(None, None)
+            .to_x25519()
+            .expect("x25519")
+            .get_public_keymultibase()
+            .expect("ka multibase");
 
         let document = json!({
             "@context": ["https://www.w3.org/ns/did/v1"],

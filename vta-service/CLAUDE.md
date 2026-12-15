@@ -715,8 +715,16 @@ When adding a flow, add it here and a line to the root index.
   key-agreement slot admit it, it never signs, and it is derived from the full
   64-byte seed under `ml-kem-1024-key-derivation`
   (`vta_keys::derive_ml_kem_1024_slot_key`). A DID advertises it to senders
-  with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`);
-  a retirement or revocation that removes its last ML-KEM key drops that
+  with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`).
+  The VTA adds that profile itself **only to its own DID**
+  (`did_webvh::pq_accept`, on `keys/add` and `update` entries): exactly when
+  `[crypto] pq_hybrid_didcomm` is on (off by default — a mediator before 0.64
+  refuses to forward an `ECDH-1PU+MLKEM1024` envelope to a local recipient),
+  the document lists an ML-KEM-1024 key-agreement key and the VTA holds every
+  such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
+  a `keys/add` applies). Never add it to a DID whose DIDComm someone else
+  receives, and never republish to add it (post-quantum design note §9.1.1).
+  A retirement or revocation that removes its last ML-KEM key drops that
   `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
   CONVENTIONS 0.4 §14 item 8).
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
