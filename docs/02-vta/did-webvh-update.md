@@ -51,6 +51,10 @@ TSP, DIDComm or HTTPS (`POST /trust-tasks`):
   `xwingKeyAgreement` (see *The X-Wing key-agreement key* below). It extends
   1.1, the same handler serves it, and an approval rule naming 1.0, 1.1 or 1.2
   holds it.
+- `https://trusttasks.org/spec/vta/webvh/dids/update/1.3` — 1.2 plus
+  `mlKem1024KeyAgreement` and `pqHybridDidcomm` (see *The ML-KEM-1024
+  key-agreement key* below). It extends 1.2, the same handler serves it, and an
+  approval rule naming any of 1.0 – 1.3 holds it.
 - `https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0`
 - `https://trusttasks.org/spec/vta/webvh/dids/realign-keys/1.0` — the repair
   that renames a DID's key records onto the verification-method ids its
@@ -155,6 +159,87 @@ minted before its template carried the key gets it this way:
 CLI: `pnm did-mgmt dids xwing-key --did <did> --list|--remove [--yes]`.
 `VtaClient::update_did_webvh_by_did` sends 1.2 when
 `UpdateDidWebvhBody::xwing_key_agreement` is set.
+
+### The ML-KEM-1024 key-agreement key and the hybrid DIDComm profile (`update/1.3`)
+
+A sender packs the hybrid post-quantum DIDComm envelope
+(`ECDH-ES/1PU+MLKEM1024+A256KW`) to a DID only when its document lists an
+ML-KEM-1024 key under `keyAgreement` **and** its `DIDCommMessaging` service
+accepts `didcomm/v2;env=pq-hybrid`. `update/1.3` adds both to a log that
+already exists — the same DID, in a new entry; no new DID is minted:
+
+```json
+{ "did": "did:webvh:Q...:host:slug", "mlKem1024KeyAgreement": true,
+  "pqHybridDidcomm": true, "expectedVersionId": "3-Qm..." }
+```
+
+- **The key is minted by the VTA and kept by it.** `true` with no ML-KEM-1024
+  method listed mints one from the seed under the DID's context (the
+  derivation a template's `mlkem1024` slot uses), at the end of the block of
+  paths the entry's update and pre-rotation keys take — so a plan peeks the
+  path the execution allocates. It is listed as `#mlkem1024-0` (or the first
+  unused `#mlkem1024-N`), `Multikey`, controller the DID, under
+  `keyAgreement` only, after every X25519 method and before any X-Wing one.
+  Its record is kept under the method id with its derivation path; a document
+  already listing one the VTA holds is left as it is. The caller never sends a
+  key, and a supplied `document` (any version) with an ML-KEM-1024 method the
+  VTA does not hold is refused `mlKemKeyNotHeld` — a method the latest entry
+  already publishes unchanged is left alone, so a rotation or an older
+  document still goes through.
+- **Not in force before it is published.** The record is staged inert before
+  the entry is committed and promoted only once the host has the entry (or at
+  once, for a serverless DID); until then nothing exports or loads it. A crash
+  in between is finished by the next update of the DID or at boot.
+- `false` removes every ML-KEM-1024 method and its references and, when none
+  is left, the `didcomm/v2;env=pq-hybrid` entries in the same entry; each
+  removed key's record is retired to `{method id}@{versionId}` (revoked).
+- `pqHybridDidcomm: true` adds `didcomm/v2;env=pq-hybrid` beside
+  `didcomm/v2` on every `DIDCommMessaging` service (a bare endpoint becomes
+  `[{ "uri", "accept" }]`); it needs an ML-KEM-1024 key the
+  VTA holds (or mints in the same request) and a `DIDCommMessaging` service, else
+  `pqHybridKeyUnavailable`. `false` removes it.
+- `noChange`, the update-key rotation and the response follow the X-Wing key:
+  the response adds `mlKem1024KeyAgreement`, `mlKem1024VerificationMethod` and
+  `pqHybridDidcomm` as published.
+- `vta/webvh/dids/rotate-keys` rotates the ML-KEM-1024 key with every other
+  held key (same id, new key, the old record retired).
+
+**Opting in the VTA's own DID.** The profile on the own DID follows
+`did_webvh::pq_accept`'s rule: present exactly while `[crypto]
+pq_hybrid_didcomm` is on, an ML-KEM-1024 key is listed and the VTA holds it.
+Turn the setting on first (once the VTA's mediator is 0.64 or later), then:
+
+```sh
+pnm did-mgmt dids ml-kem-key --did <vta-did> --list --pq-hybrid
+```
+
+`--pq-hybrid` while the setting is off is refused naming it. Without
+`--pq-hybrid`, the rule decides on any entry that changes the document. The
+minted key is loaded into the VTA's live secrets when the entry is published
+(the same completion a rotation of the own DID goes through), without ending
+the session.
+
+**Opting in a mediator DID the VTA manages.** The mediator receives with keys
+it fetches from the VTA (`vta/contexts/secrets`), which exports the key once
+it is in force:
+
+```sh
+pnm did-mgmt dids ml-kem-key --did <mediator-did> --list --pq-hybrid
+```
+
+On a DID that is not the VTA's own the profile is added **only** on this
+explicit request: you vouch that whoever receives its DIDComm holds the key
+and accepts the envelope (a mediator before 0.64 refuses
+`ECDH-1PU+MLKEM1024` forwards), and the VTA records that as
+`did.webvh.pq_hybrid_vouched`, naming the service endpoints. The mediator
+picks the key up at its next secrets refresh (at most an hour) or restart;
+send hybrid traffic after that. Resolvers that cached the previous document
+keep packing classical DIDComm until their cache expires.
+
+CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
+[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`).
+`VtaClient::update_did_webvh_by_did` sends 1.3 when
+`UpdateDidWebvhBody::ml_kem_1024_key_agreement` or `pq_hybrid_didcomm` is set.
 
 ### Rotate-keys payload
 
