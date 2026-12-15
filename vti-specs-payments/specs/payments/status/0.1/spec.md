@@ -49,9 +49,9 @@ related:
 
 ## Abstract
 
-The **Payments — Payment Status** Trust Task. A caller asks a *Wallet* where a payment stands. It reads what the Wallet has recorded and changes nothing: to carry a payment on, an agent sends [`payments/pay`](../pay/0.1/spec.md) again with the same reference.
+The **Payments — Payment Status** Trust Task. A caller asks a *Wallet* where a payment stands. It reads what the Wallet has recorded and changes nothing: to carry a payment on, an agent sends [`payments/pay`](../../pay/0.1/spec.md) again with the same reference.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

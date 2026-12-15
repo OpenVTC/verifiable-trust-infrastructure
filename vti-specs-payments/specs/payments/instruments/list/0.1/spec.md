@@ -46,7 +46,7 @@ related:
 
 The **Payments — List Instruments** Trust Task. A caller asks a *Wallet* which payment instruments it may see. An owner sees their own instruments; an agent sees the instruments usable in the contexts it may act in. Each is described by a label, a brand and the last four digits at most.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

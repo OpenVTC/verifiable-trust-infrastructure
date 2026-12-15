@@ -47,7 +47,7 @@ related:
 
 The **Payments — List Payments** Trust Task. A caller asks a *Wallet* for an instrument's payments: those paid, those refused and those still in progress. The owner sees all of them; an agent sees the ones it asked for.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

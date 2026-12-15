@@ -62,7 +62,7 @@ related:
 
 The **Payments — Cancel Payment** Trust Task. A caller asks a *Wallet* to stop a payment. The owner uses it to deny a payment that is `awaitingApproval`; the agent that asked uses it to withdraw one. A payment can be stopped only before a credential may exist: after that it runs its course, because a credential that might be with a seller cannot be unsent.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

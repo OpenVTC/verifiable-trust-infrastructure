@@ -54,7 +54,7 @@ related:
 
 The **Payments — Set Limits** Trust Task. An *Owner* tells a *Wallet* the limits for an instrument: per payment, and per day, week and month, by amount and by number of payments, for each currency. The new limits replace the old ones whole and apply to the next payment.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

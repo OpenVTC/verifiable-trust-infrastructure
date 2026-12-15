@@ -63,7 +63,7 @@ related:
 
 The **Payments — Delete Instrument** Trust Task. An *Owner* tells a *Wallet* to remove an instrument. The Wallet stops using it, withdraws its mandates, and marks it `removed`. Its payments stay as history. Removing the payment method at the provider itself is done at the provider.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

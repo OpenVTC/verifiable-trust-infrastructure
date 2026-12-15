@@ -67,7 +67,7 @@ related:
 
 The **Payments — Enrol Instrument** Trust Task. An *Owner* asks a *Wallet* to enrol a payment instrument on one of its rails. The request names the rail, a label, where the instrument may be used and its limits. It carries nothing of the card: where a rail needs the owner to enter one, the Wallet answers with an address at the rail's provider, and the owner's device goes there. The instrument is `pending` until the provider confirms it, and nothing can be paid with it before then.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

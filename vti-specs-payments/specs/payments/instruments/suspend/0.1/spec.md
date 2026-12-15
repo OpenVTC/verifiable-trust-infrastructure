@@ -58,7 +58,7 @@ related:
 
 The **Payments — Suspend Instrument** Trust Task. An *Owner* tells a *Wallet* to stop paying with an instrument. From the moment the Wallet answers, no new payment is authorised with it. A payment already submitted runs its course: its credential may already be with a seller.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

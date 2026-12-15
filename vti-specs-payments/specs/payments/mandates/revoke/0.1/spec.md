@@ -56,7 +56,7 @@ related:
 
 The **Payments — Revoke Mandate** Trust Task. An *Owner* withdraws a mandate. From the moment the Wallet answers, no new payment is authorised by it. A payment it already authorised and that has been submitted runs its course.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

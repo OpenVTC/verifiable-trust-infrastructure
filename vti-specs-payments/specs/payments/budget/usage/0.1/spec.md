@@ -47,7 +47,7 @@ related:
 
 The **Payments — Budget Usage** Trust Task. A caller asks a *Wallet* how much of an instrument's limits is used. An agent uses it to see whether a purchase would fit before asking; an owner to see what was spent. What is used counts payments that are held, submitted, of unknown outcome or captured.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

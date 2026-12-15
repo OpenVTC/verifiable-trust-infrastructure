@@ -75,9 +75,9 @@ related:
 
 ## Abstract
 
-The **Payments — Pay** Trust Task. An *Agent* asks a *Wallet* to pay for something at an address. The agent names the instrument, the context and the address, and gives its own `reference`. It does not say who is paid or how much: the Wallet fetches the seller's request itself and reads both from it. If a mandate covers the payment the Wallet pays; otherwise the payment waits for the owner, who approves it with [`payments/mandates/create`](../mandates/create/0.1/spec.md). The Wallet obtains a credential limited to that seller and amount, sends it to the seller itself, and records the result. No credential, token or card detail is ever returned to the agent.
+The **Payments — Pay** Trust Task. An *Agent* asks a *Wallet* to pay for something at an address. The agent names the instrument, the context and the address, and gives its own `reference`. It does not say who is paid or how much: the Wallet fetches the seller's request itself and reads both from it. If a mandate covers the payment the Wallet pays; otherwise the payment waits for the owner, who approves it with [`payments/mandates/create`](../../mandates/create/0.1/spec.md). The Wallet obtains a credential limited to that seller and amount, sends it to the seller itself, and records the result. No credential, token or card detail is ever returned to the agent.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 

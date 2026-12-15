@@ -62,7 +62,7 @@ related:
 
 The **Payments — Create Mandate** Trust Task. An *Owner* gives an *Agent* permission to pay with an instrument. An **open** mandate is a budget: its own limits, which sellers, and until when; payments inside it are made without asking the owner again. A **closed** mandate approves exactly one payment, by its reference, seller and amount: it is how an owner approves a payment that is `awaitingApproval`. The request is signed by the owner, and the Wallet keeps it as the evidence of what the owner allowed.
 
-It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../_shared/0.1/CONVENTIONS.md).
+It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
 
