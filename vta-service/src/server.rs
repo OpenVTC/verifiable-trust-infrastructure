@@ -4015,6 +4015,18 @@ async fn publish_own_webs_identity(state: &AppState) {
     match crate::operations::did_webs::publish_own_identity(&state.webs_ks, &vta_did, &host).await {
         Ok(true) => info!(did = %vta_did, "published this VTA's did:webs at its host"),
         Ok(false) => {}
+        // After this boot committed a staged role-key rotation
+        // (`commit_own_staged_role_rotation`), the identity is registered
+        // already: what failed is the republish, not a self-registration.
+        Err(e) if crate::operations::did_webs::own_rotation_republish() => error!(
+            security_alert = true,
+            did = %vta_did,
+            server = %server.did,
+            error = %e,
+            "could not publish this VTA's committed did:webs key event stream again; the host \
+             is unreachable or refused it, so it may still serve the stream before the rotation, \
+             whose replaced keys this VTA no longer uses. Retried at the next boot"
+        ),
         Err(e) => error!(
             did = %vta_did,
             server = %server.did,

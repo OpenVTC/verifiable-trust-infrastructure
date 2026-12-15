@@ -24,6 +24,9 @@ struct RecordingHost {
     down: std::sync::atomic::AtomicBool,
     /// Refuse every publication while set, as a host that declines it does.
     refuse: std::sync::atomic::AtomicBool,
+    /// Take every publication, then answer a refusal, as a host does to a
+    /// redelivery of a publication whose first reply was lost.
+    refuse_after_taking: std::sync::atomic::AtomicBool,
     deleted: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -51,6 +54,14 @@ impl WebsHost for RecordingHost {
             keri_cesr.to_string(),
             domain.map(str::to_string),
         ));
+        if self
+            .refuse_after_taking
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::Conflict(
+                "the hosting server refused the publication".into(),
+            ));
+        }
         let label = domain.unwrap_or("hosting.example").replace(':', "%3A");
         let did = format!("did:webs:{label}:{}", mnemonic.replace('/', ":"));
         Ok(RequestUriResponse {
@@ -71,6 +82,22 @@ impl WebsHost for RecordingHost {
             .unwrap()
             .push((mnemonic.to_string(), domain.map(str::to_string)));
         Ok(())
+    }
+
+    /// What it last took for the slot.
+    async fn served_stream(
+        &self,
+        mnemonic: &str,
+        _domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        Ok(self
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, ..)| m == mnemonic)
+            .map(|(_, stream, _)| stream.clone()))
     }
 }
 
@@ -2613,12 +2640,13 @@ async fn vti_key_125_a_restart_completes_an_own_role_rotation_and_never_loads_th
     );
 }
 
-/// VTI-KEY-125 (#3337 review, L-D): a host that refuses the event never
-/// served it, so the rotation never happened: its stage goes, its marks lift,
-/// and the keys it would have replaced are in force again — as a did:webvh
-/// plan's marks lift when its host never took the entry.
+/// VTI-KEY-125 (#3337 review, L-D, L-F): a host that refuses the event and
+/// still serves the old log never took it, so the rotation never happened:
+/// its stage goes, its marks lift, and the keys it would have replaced are in
+/// force again — as a did:webvh plan's marks lift when its host never took
+/// the entry.
 #[tokio::test]
-async fn vti_key_125_a_role_rotation_the_host_refuses_lifts_its_marks() {
+async fn vti_key_125_a_role_rotation_refused_while_the_old_log_is_served_lifts_its_marks() {
     use affinidi_did_webs::key_roles::KeyRole;
     let f = Fixture::new().await;
     let host = RecordingHost::default();
@@ -2780,4 +2808,58 @@ async fn vti_key_125_keys_revoke_revokes_a_refused_role_key_and_boot_never_rebin
         .await
         .is_err()
     );
+}
+
+/// VTI-KEY-125 (#3337 review, L-F): a refusal from a host that serves the
+/// staged event — a publication that landed and lost its reply, refused when
+/// it came again — is no proof the rotation never happened. The stage and
+/// the marks stay, the replaced keys stay refused, and the next write
+/// commits the rotation.
+#[tokio::test]
+async fn vti_key_125_a_role_rotation_refused_while_its_event_is_served_keeps_its_marks() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+    host.refuse_after_taking
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Attestation, KeyRole::Operational],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the host refused after taking it");
+    assert!(matches!(refused, WebsError::Refused(..)), "{refused:?}");
+    let held = record(&f, &created.did).await;
+    let staged = held
+        .staged_roles
+        .clone()
+        .expect("the rotation stays staged");
+    assert_eq!(host.last_stream().as_bytes(), staged.keri_cesr.as_slice());
+    assert!(marked(&f, &attestation).await && marked(&f, &operational).await);
+    assert_replaced_keys_refused(&f, &created.did, &attestation, &operational).await;
+
+    host.refuse_after_taking
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("the next write commits it");
+    for old in [&attestation, &operational] {
+        assert_eq!(key(&f, old).await.status, vta_sdk::keys::KeyStatus::Revoked);
+    }
 }

@@ -134,6 +134,23 @@ pub trait WebsHost {
         mnemonic: &str,
         domain: Option<&str>,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
+
+    /// The key event stream the host serves publicly for `mnemonic`, read
+    /// where resolvers read it; `None` when nothing is served there. A host
+    /// that cannot say answers an error, which a caller deciding on it reads
+    /// as "unknown" and fails closed on (VTI-KEY-125).
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        let _ = (mnemonic, domain);
+        async {
+            Err(AppError::Internal(
+                "this hosting client cannot read what the host serves".into(),
+            ))
+        }
+    }
 }
 
 /// A borrowed host is a host: the handler lends one it owns.
@@ -161,9 +178,27 @@ impl<T: WebsHost + Sync> WebsHost for &T {
     ) -> impl Future<Output = Result<(), AppError>> + Send {
         (**self).delete(mnemonic, domain)
     }
+
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        (**self).served_stream(mnemonic, domain)
+    }
 }
 
 impl WebsHost for crate::webvh_host::WebvhHostClient<'_> {
+    /// The log at the URL the host's record names, fetched as resolvers fetch
+    /// it ([`crate::webvh_host::WebvhHostClient::served_log`]).
+    async fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        self.served_log(mnemonic, domain).await
+    }
+
     async fn resolve_domain(&self, requested: Option<&str>) -> Result<String, AppError> {
         let domains = self.my_domains().await?.domains;
         let mut active = domains
@@ -1180,8 +1215,8 @@ mod lifecycle;
 pub use lifecycle::{
     DeleteDidWebsResult, RotateDidWebsResult, RotateRoleKeysResult, UpdateDidWebsParams,
     UpdateDidWebsResult, WebsServices, commit_own_staged_role_rotation, delete_did_webs,
-    rotate_did_webs_keys, rotate_did_webs_role_keys, staged_webs_rotations, update_did_webs,
-    version_id,
+    own_rotation_republish, rotate_did_webs_keys, rotate_did_webs_role_keys, staged_webs_rotations,
+    update_did_webs, version_id,
 };
 
 #[cfg(test)]

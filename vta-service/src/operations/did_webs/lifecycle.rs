@@ -827,8 +827,9 @@ pub struct RotateRoleKeysResult {
 /// Ed25519 key on its own path that is published nowhere (VTI-KEY-184).
 ///
 /// Staged and its replaced keys taken out of force before it is published,
-/// published before it is recorded (R2.1, VTI-KEY-125): the host's refusal
-/// withdraws it and leaves the keys as they were; any other failure from the
+/// published before it is recorded (R2.1, VTI-KEY-125): the host's refusal,
+/// with the host serving a stream without the event, withdraws it and leaves
+/// the keys as they were; any other failure from the
 /// publish on leaves the replaced keys refused and the event staged, for the
 /// next write (or, for this VTA's own identity, the next boot) to commit.
 ///
@@ -1024,6 +1025,8 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             },
         )
         .collect();
+    // The staged event's SAID: how a served stream is read for it.
+    let staged_said = state.last_said.clone();
     record.staged_roles = Some(StagedRoleRotation {
         preview_id: preview_id.clone(),
         keri_cesr: artifacts.keri_cesr.clone(),
@@ -1050,12 +1053,42 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
 
     match publish(host, &record, &artifacts.keri_cesr).await {
         Ok(()) => {}
-        // The host refused the event: it never served it, so the rotation
-        // never happened. Its stage goes and its marks lift — the replaced
+        // The host refused the event. A refusal alone does not prove it never
+        // took it: a publish that landed and lost its reply, answered again
+        // by a redelivery, is refused too. So what the host serves decides
+        // (VTI-KEY-125). Serving a stream without the event, the rotation
+        // never happened: its stage goes and its marks lift — the replaced
         // keys are the identity's, in force again — as a did:webvh plan's do
-        // when its host never took the entry (`dids::role_keys`, *Conformance*).
+        // when its host never took the entry (`dids::role_keys`,
+        // *Conformance*). Serving the event, nothing served, or a read that
+        // fails: unknown, so the stage and the marks stay (below).
         Err(e @ (WebsError::Refused(..) | WebsError::RefusedWith(..))) => {
-            discard_staged_roles(deps, record).await;
+            let served = host
+                .served_stream(&record.mnemonic, record.domain.as_deref())
+                .await;
+            match served {
+                Ok(Some(stream)) if !stream.contains(staged_said.as_str()) => {
+                    discard_staged_roles(deps, record).await;
+                }
+                other => {
+                    tracing::error!(
+                        security_alert = true,
+                        did = %record.did,
+                        preview_id = %preview_id,
+                        served = match &other {
+                            Ok(Some(_)) => "the staged event",
+                            Ok(None) => "nothing",
+                            Err(_) => "unknown (the read failed)",
+                        },
+                        "the host refused a role-key rotation it may have taken; the rotation \
+                         stays staged and its replaced keys stay refused until the next write \
+                         commits it"
+                    );
+                    if own_identity {
+                        drop_own_live_keys(deps, &record.did, &out_of_use, session_keys).await;
+                    }
+                }
+            }
             return Err(e);
         }
         // Unreachable, timed out, an answer naming another identifier: the
@@ -1326,7 +1359,21 @@ pub async fn commit_own_staged_role_rotation(
     // host is not asked to take.
     record.published = false;
     commit_staged_roles(keys_ks, webs_ks, record).await?;
+    OWN_ROTATION_REPUBLISH.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(true)
+}
+
+/// Set when this process committed its own identity's staged role-key
+/// rotation at boot ([`commit_own_staged_role_rotation`]): its first-boot
+/// publish is then a republish of a registered identity, not a
+/// self-registration, and a failure is reported as such.
+static OWN_ROTATION_REPUBLISH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this boot's publish of the VTA's own did:webs republishes a role-key
+/// rotation it committed ([`commit_own_staged_role_rotation`]).
+pub fn own_rotation_republish() -> bool {
+    OWN_ROTATION_REPUBLISH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// End `did`: a rotation committing to no next keys, then the slot removed

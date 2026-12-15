@@ -1153,8 +1153,11 @@ interleaved because D4 pulls them forward.
    door and at the boot that would reload them from the held stream. The
    next write commits the staged rotation; for the VTA's own identity, the
    next boot commits it before loading its keys and publishes it again. A
-   host's outright refusal withdraws the rotation and lifts the marks; a
-   publish whose fate is unknown keeps both.
+   host's refusal withdraws the rotation and lifts the marks only when the
+   host then serves a stream without the event (a lost reply would make a
+   redelivery's refusal look the same). If the host serves the event, or
+   the read fails, both stay, as they do for a publish whose fate is
+   unknown.
    (A setup- or enclave-minted `did:webs` VTA identity is key-role, so before
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
