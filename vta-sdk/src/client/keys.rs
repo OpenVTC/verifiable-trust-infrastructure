@@ -727,8 +727,14 @@ impl VtaClient {
                     .into(),
             ));
         }
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+        // 0.3 (`mlKem1024Key`), else 0.2 from a VTA that predates it: the
+        // request is the same empty object, and 0.2's answer is 0.3's without
+        // the member, so one response type reads both.
+        self.rpc_tt_newest(
+            &[
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            ],
             serde_json::json!({}),
             30,
         )

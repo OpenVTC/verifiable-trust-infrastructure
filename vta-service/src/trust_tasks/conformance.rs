@@ -267,10 +267,6 @@ enum Conformance {
     /// invites a fixture edited until it passes, which reports a
     /// non-conformant route as conformant and is the exact failure this whole
     /// module exists to catch.
-    #[expect(
-        dead_code,
-        reason = "no drift outstanding; kept so the next one can be recorded rather than hidden"
-    )]
     KnownDrift(&'static str),
 }
 
@@ -312,6 +308,13 @@ const TS: &str = "2026-07-29T00:00:00Z";
 #[allow(dead_code)] // feature-gated witnesses read it
 fn kem_key() -> String {
     "A".repeat(1622)
+}
+
+/// An `mlKem1024Key` of the shape the schemas pin: 1568 bytes, base64url
+/// without padding (2091 characters). Shape only.
+#[allow(dead_code)] // feature-gated witnesses read it
+fn ml_kem_1024_key() -> String {
+    "A".repeat(2091)
 }
 
 fn dt() -> chrono::DateTime<chrono::Utc> {
@@ -1365,6 +1368,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({
                     "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
                     "kemKey": kem_key(),
+                    "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
+                    "expiresAt": "2026-09-27T09:11:00Z"
+                })
+            ),
+        ),
+        // 0.3: plus the ML-KEM-1024 key generated with the wrapping key.
+        (
+            uris::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+            checked!(
+                specs::keys::import_wrapping_key::v0_3::Payload,
+                specs::keys::import_wrapping_key::v0_3::Response,
+                json!({}),
+                json!({
+                    "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+                    "kemKey": kem_key(),
+                    "mlKem1024Key": ml_kem_1024_key(),
                     "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
                     "expiresAt": "2026-09-27T09:11:00Z"
                 })
@@ -8272,6 +8291,38 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 applied
             ),
         ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key retired.
+        let mlkem_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "role": "messaging",
+            "expectedVersionId": "3-QmEntry",
+        });
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "retired",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": custody("zMlkemOld"),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+            checked!(
+                specs::vta::dids::keys::retire::v1_3::Payload,
+                specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
+            ),
+        ));
     }
 
     // ─── vta/dids/keys/revoke/1.1 and 1.2: a key revoked (step 10c) ─
@@ -8390,6 +8441,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::dids::keys::revoke::v1_2::Response,
                 request,
                 applied
+            ),
+        ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key revoked and
+        // replaced by another (CONVENTIONS §14 item 7).
+        let mlkem_request = json!({
+            "did": DID,
+            "role": "messaging",
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "compromisedSince": "2026-12-13T00:00:00Z",
+            "replacement": { "keyType": "mlkem1024" },
+        });
+        let mut mlkem_active = custody(false);
+        mlkem_active["keyId"] = json!(format!("{DID}#zMlkemNew"));
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "revoked",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "compromisedSince": "2026-12-13T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "active",
+                "publicKeyMultibase": "zMlkemNew",
+                "verificationMethod": format!("{DID}#zMlkemNew"),
+                "relationships": ["keyAgreement"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": mlkem_active,
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_3::Payload,
+                specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
             ),
         ));
     }
@@ -8726,8 +8822,32 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::provision::integration::v0_4::Payload,
                 specs::provision::integration::v0_4::Response,
-                request_0_4,
+                request_0_4.clone(),
                 response.clone()
+            ),
+        ));
+        // 0.5 is 0.4 with `mlKem1024Key` in the VP in place of `kemKey`.
+        let mut request_0_5 = request.clone();
+        request_0_5["request"]["mlKem1024Key"] = json!(
+            vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[9u8; 32])
+                .1
+                .to_wire()
+        );
+        serde_json::from_value::<prov::ProvisionIntegrationRequest>(request_0_5.clone())
+            .expect("a 0.5 request parses into ProvisionIntegrationRequest");
+        // What the spine checks on arrival — the schema itself — accepts it.
+        validates::<specs::provision::integration::v0_5::Payload>(&request_0_5)
+            .expect("a 0.5 request satisfies its schema");
+        t.push((
+            uris::TASK_PROVISION_INTEGRATION_0_5,
+            Conformance::KnownDrift(
+                "the generated v0_5 BootstrapRequest has neither kemKey nor mlKem1024Key: \
+                 trust-tasks-build drops both properties named in the schema's \
+                 `not: {required: [kemKey, mlKem1024Key]}`, so the generated type refuses \
+                 every 0.4/0.5 request that carries a key. Nothing here parses 0.5 into \
+                 the generated type (the spine validates against the schema, the handler \
+                 reads vta_sdk's BootstrapRequest); fix in trust-tasks-build, then restore \
+                 checked!",
             ),
         ));
         t.push((
@@ -8774,6 +8894,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({
                     "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
                     "kemKey": kem_key(),
+                    "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "label": "first boot",
+                }),
+                to_v(MnemonicExportResultBody {
+                    bundle: "-----BEGIN VTA SEALED BUNDLE-----".into(),
+                    digest: "0".repeat(64),
+                    window_remaining_seconds: 42,
+                })
+            ),
+        ));
+        // 1.3: 1.2 plus the requester's `mlKem1024Key`, sealed v3 to.
+        t.push((
+            uris::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
+            checked!(
+                specs::vta::attestation::mnemonic_export::v1_3::Payload,
+                specs::vta::attestation::mnemonic_export::v1_3::Response,
+                json!({
+                    "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "mlKem1024Key": ml_kem_1024_key(),
                     "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
                     "label": "first boot",
                 }),

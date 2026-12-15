@@ -55,6 +55,7 @@ impl std::fmt::Debug for CalendarCredentialPayload {
 pub async fn seal_calendar_credential(
     wrapping_did_key: &str,
     kem_key: Option<&str>,
+    ml_kem_1024_key: Option<&str>,
     endpoint: &str,
     username: &str,
     password: &str,
@@ -62,6 +63,7 @@ pub async fn seal_calendar_credential(
     seal(
         wrapping_did_key,
         kem_key,
+        ml_kem_1024_key,
         super::SealedPayloadV1::CalendarCredential(Box::new(CalendarCredentialPayload {
             endpoint: endpoint.to_string(),
             username: username.to_string(),
@@ -97,7 +99,8 @@ impl std::fmt::Debug for CalendarIcsAddressPayload {
 
 /// Seal a private iCalendar address in the client to `wrapping_did_key` (the
 /// `wrappingKey` of a fresh `keys/import-wrapping-key` answer), or to its
-/// `kemKey` under v2 when it carried one. Returns the
+/// `kemKey` under v2 when it carried one, or to its `mlKem1024Key` under v3
+/// (preferred) when it carried that. Returns the
 /// armor `ics.sealedAddress` / `icsAddress` carries (VTI-CAL-124).
 ///
 /// # Errors
@@ -105,11 +108,13 @@ impl std::fmt::Debug for CalendarIcsAddressPayload {
 pub async fn seal_calendar_ics_address(
     wrapping_did_key: &str,
     kem_key: Option<&str>,
+    ml_kem_1024_key: Option<&str>,
     address: &str,
 ) -> Result<String, super::SealedTransferError> {
     seal(
         wrapping_did_key,
         kem_key,
+        ml_kem_1024_key,
         super::SealedPayloadV1::CalendarIcsAddress(Box::new(CalendarIcsAddressPayload {
             address: address.to_string(),
         })),
@@ -120,15 +125,17 @@ pub async fn seal_calendar_ics_address(
 async fn seal(
     wrapping_did_key: &str,
     kem_key: Option<&str>,
+    ml_kem_1024_key: Option<&str>,
     payload: super::SealedPayloadV1,
 ) -> Result<String, super::SealedTransferError> {
     use super::{
         AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, armor,
         generate_ed25519_keypair, seal_payload_to,
     };
-    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key).map_err(|e| {
-        super::SealedTransferError::Hpke(format!("wrapping key is not usable: {e}"))
-    })?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key, ml_kem_1024_key)
+        .map_err(|e| {
+            super::SealedTransferError::Hpke(format!("wrapping key is not usable: {e}"))
+        })?;
     // The request carrying the bundle is authenticated and the wrapping key is
     // single-use and seconds old, so `PinnedOnly` is the honest assertion.
     let (_seed, producer) = generate_ed25519_keypair();

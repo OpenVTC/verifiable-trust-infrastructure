@@ -1921,6 +1921,20 @@ fn table() -> Vec<Conformance> {
             })
         ),
         checked!(
+            s::storage::credentials::recipient::v0_4::Payload,
+            s::storage::credentials::recipient::v0_4::Response,
+            json!({}),
+            json!({
+                "communityDid": "did:webs:vtc.example.com:EAbcAid",
+                "verificationMethod": "did:webs:vtc.example.com:EAbcAid#DKey",
+                "recipientKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                "kemKey": vta_sdk::sealed_transfer::derive_xwing_keypair(&[9u8; 32]).1.to_wire(),
+                // 0.4: the ML-KEM-1024 key the handler derives from the same seed
+                // (1568 bytes, 2091 characters).
+                "mlKem1024Key": vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[9u8; 32]).1.to_wire(),
+            })
+        ),
+        checked!(
             s::storage::configs::retire::v0_3::Payload,
             s::storage::configs::retire::v0_3::Response,
             json!({ "configId": "local", "reason": "moving to object storage" }),

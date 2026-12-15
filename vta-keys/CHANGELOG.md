@@ -2,6 +2,56 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.64.0...vta-keys-v0.65.0) — 2026-12-15
+
+
+### Added
+
+- **dids**: Advertise the hybrid post-quantum DIDComm profile on the VTA's own DID ([#3311](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3311))
+
+The VTA's own DID now advertises `didcomm/v2;env=pq-hybrid` (keeping
+  `didcomm/v2`) exactly when it is safe: `[crypto] pq_hybrid_didcomm` is on,
+  the document lists an ML-KEM-1024 key in keyAgreement, and the VTA holds
+  every such key's secret. It is managed on every `vta/dids/keys/add` and
+  `vta/dids/update` entry of the own key-role identity and never added to a
+  DID whose DIDComm someone else receives. Nothing is republished
+  automatically: an identity already carrying an ML-KEM key gains the profile
+  at its next update.
+
+  Boot loads the own ML-KEM-1024 key-agreement secrets through key custody
+  (`load_own_ml_kem_secrets`, `RecordKey::ml_kem_1024_secret`) and the
+  messaging session copies them as optional secrets; a `keys/add` of one to
+  the own identity installs it into every holder when it applies. The
+  key-role `vta/dids/update` now publishes the plan's own document, as
+  `keys/add` does.
+
+  `pq_hybrid_didcomm` defaults to off: a 0.63 mediator reads a forwarded
+  envelope's header before storing it for a local recipient and rejects
+  `ECDH-1PU+MLKEM1024+A256KW` (its didcomm 0.17.2 knows only the 768
+  authcrypt alg). Turn it on once the VTA's mediator is 0.64 or later.
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+
+
 ## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keys-v0.63.0...vta-keys-v0.64.0) — 2026-12-14
 
 

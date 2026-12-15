@@ -564,10 +564,13 @@ pub struct CryptoPolicyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_cryptosuites: Vec<String>,
     /// The lowest sealed-transfer wire version this node seals to: `1`
-    /// (X25519) or `2` (X-Wing). A recipient that offers only an older suite
-    /// is refused rather than sealed to. Absent: no floor. `3` (ML-KEM-1024)
-    /// is refused until a Trust Task carries a v3 key, as it would refuse
-    /// every recipient.
+    /// (X25519), `2` (X-Wing) or `3` (ML-KEM-1024). A recipient that offers
+    /// only an older suite is refused rather than sealed to. Absent: no floor.
+    /// `3` is accepted with a warning at boot: only requests that ask for v3
+    /// (`provision/integration/0.5`, `vta/attestation/mnemonic-export/1.3`,
+    /// `keys/import-wrapping-key/0.3`'s producers) are served, and every
+    /// external credential is refused, since no DID publishes an ML-KEM-1024
+    /// key to seal to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_sealed_transfer_version: Option<u8>,
     /// VTA only: advertise `didcomm/v2;env=pq-hybrid` on the VTA's own DID
@@ -606,29 +609,33 @@ impl CryptoPolicyConfig {
                 minimum = min,
                 "sealed transfers below this version are refused by configuration"
             );
+            if min == 3 {
+                tracing::warn!("{FLOOR_3_REFUSES}");
+            }
         }
         Ok(())
     }
 
-    /// `min_sealed_transfer_version`, checked. `3` is refused while no Trust
-    /// Task this build speaks carries an ML-KEM-1024 key: it would refuse
-    /// every recipient.
+    /// `min_sealed_transfer_version`, checked: 1 to 3.
     fn sealed_transfer_floor(&self) -> Result<Option<u8>, crate::error::AppError> {
         match self.min_sealed_transfer_version {
             None => Ok(None),
-            Some(v @ 1..=2) => Ok(Some(v)),
-            Some(3) => Err(crate::error::AppError::Config(
-                "[crypto] min_sealed_transfer_version = 3 is not supported yet: no Trust Task \
-                 carries an ML-KEM-1024 (v3) key, so every recipient would be refused; \
-                 2 is the strictest setting today"
-                    .into(),
-            )),
+            Some(v @ 1..=3) => Ok(Some(v)),
             Some(v) => Err(crate::error::AppError::Config(format!(
-                "[crypto] min_sealed_transfer_version must be 1 or 2, not {v}"
+                "[crypto] min_sealed_transfer_version must be 1, 2 or 3, not {v}"
             ))),
         }
     }
 }
+
+/// What a sealed-transfer floor of 3 refuses, said once at boot: every seal to
+/// a recipient that offers no ML-KEM-1024 key, which today is most of them.
+const FLOOR_3_REFUSES: &str = "[crypto] min_sealed_transfer_version = 3: only recipients that \
+     give an ML-KEM-1024 key are sealed to. Refused: provision/integration 0.3 and 0.4 requests \
+     (ask with --suite v3, 0.5), vta/attestation/mnemonic-export 1.1 and 1.2 and a 1.3 request \
+     without mlKem1024Key, every bootstrap request or `vta bootstrap seal` recipient that is not \
+     version 3, and every external/credentials/issue (no DID publishes an ML-KEM-1024 key to seal \
+     to). Imports sealed to this node are still opened; set 2 to serve X-Wing recipients";
 
 impl Default for DidCacheConfig {
     fn default() -> Self {
@@ -897,7 +904,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sealed_transfer_floor_of_three_or_more_is_refused() {
+    fn a_sealed_transfer_floor_is_one_to_three() {
         let floor = |v| {
             CryptoPolicyConfig {
                 min_sealed_transfer_version: v,
@@ -907,10 +914,10 @@ mod tests {
         };
         assert_eq!(floor(None).unwrap(), None);
         assert_eq!(floor(Some(2)).unwrap(), Some(2));
-        let err = floor(Some(3)).unwrap_err().to_string();
-        assert!(err.contains("no Trust Task"), "{err}");
+        assert_eq!(floor(Some(3)).unwrap(), Some(3));
         assert!(floor(Some(0)).is_err());
-        assert!(floor(Some(4)).is_err());
+        let err = floor(Some(4)).unwrap_err().to_string();
+        assert!(err.contains("1, 2 or 3"), "{err}");
     }
 
     /// `AuthConfig`'s Debug impl MUST NOT print the JWT signing key —

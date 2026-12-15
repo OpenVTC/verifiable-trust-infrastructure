@@ -28,7 +28,7 @@ use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use crate::add::{AddKeyError, held_keys};
 use crate::identity::check_key_role_identity;
-use crate::render::{Assurance, RenderError, fragment_for, render};
+use crate::render::{Assurance, RenderError, drop_pq_accept_if_last_ml_kem, fragment_for, render};
 use crate::rotate::{KeySchedule, ScheduleSide};
 
 /// `vta/dids:wouldEmptyRole` (CONVENTIONS §17): retiring the key would leave
@@ -291,13 +291,12 @@ pub fn retire_key(document: &Value, vm: &str) -> Result<Value, RetireError> {
             "{wanted} is not a published key of {did} in any role"
         )));
     };
-    keys.remove(at);
-    Ok(render(
-        document,
-        &keys,
-        &revoked,
-        &Assurance::RoleSeparated,
-    )?)
+    let removed = keys.remove(at);
+    let mut retired = render(document, &keys, &revoked, &Assurance::RoleSeparated)?;
+    // CONVENTIONS §14 item 8: the last ML-KEM key takes the post-quantum
+    // `accept` profile with it.
+    drop_pq_accept_if_last_ml_kem(&mut retired, &[removed.key_type], &keys);
+    Ok(retired)
 }
 
 fn rfc3339(secs: i64) -> String {

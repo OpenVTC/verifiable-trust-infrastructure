@@ -1,4 +1,4 @@
-//! `pnm vta mnemonic open` — decrypt a sealed `vta/attestation/mnemonic-export` (1.1 or 1.2)
+//! `pnm vta mnemonic open` — decrypt a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3)
 //! bundle locally, with the key that requested it.
 //!
 //! Thin, payload-specific wrapper over [`vta_cli_common::sealed_consumer`] (the

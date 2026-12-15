@@ -58,6 +58,19 @@ pub enum SealedTransferError {
     )]
     PostQuantumBundle,
 
+    /// A v1 (X25519) open was handed a v3 (ML-KEM-1024) bundle: only an
+    /// ML-KEM-1024 secret opens it. As [`Self::PostQuantumBundle`], it says
+    /// only what the bundle is.
+    #[error(
+        "this bundle is sealed with the post-quantum suite (version 3, ML-KEM-1024), and an \
+         X25519 (version 1) secret does not open it. Open it with an ML-KEM-1024 secret: \
+         open_bundle_v3, or open_bundle_by_version with the ML-KEM-1024 secret; for the answer \
+         to your own request, open_requested_bundle(seed, RequestedSuite::V3, ..) or \
+         SignedEphemeralRequest::open_bundle. If your request asked for version 1, this bundle \
+         was not sealed to it"
+    )]
+    MlKem1024Bundle,
+
     #[error("missing chunk(s) for bundle: have {have}, expected {expected}")]
     MissingChunks { have: usize, expected: usize },
 

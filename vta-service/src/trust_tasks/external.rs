@@ -669,9 +669,9 @@ fn verify_producer(
 ) -> Result<(), String> {
     use vta_sdk::sealed_transfer::verify::{
         VerifiedAssertion, verify_producer_assertion_v2_with_pubkey,
-        verify_producer_assertion_with_pubkey,
+        verify_producer_assertion_v3_with_pubkey, verify_producer_assertion_with_pubkey,
     };
-    use vta_sdk::sealed_transfer::{AssertionProof, VERSION_V2};
+    use vta_sdk::sealed_transfer::{AssertionProof, VERSION_V2, VERSION_V3};
     let producer = &opened.producer;
     let pubkey = match &producer.proof {
         AssertionProof::PinnedOnly => None,
@@ -681,9 +681,18 @@ fn verify_producer(
         ),
         _ => return Err("unexpected producer assertion for an administrator's secret".into()),
     };
-    // A v2 bundle's assertion binds the wrapping key's X-Wing key too, under
-    // its own domain tag, so it is verified as v2 — never as v1.
-    let verified = if opened.version == VERSION_V2 {
+    // A v2 bundle's assertion binds the wrapping key's X-Wing key too, and a
+    // v3 bundle's its ML-KEM-1024 key, each under its own domain tag, so each
+    // is verified as its own version — never as v1.
+    let verified = if opened.version == VERSION_V3 {
+        verify_producer_assertion_v3_with_pubkey(
+            producer,
+            &wrapping.x25519,
+            &wrapping.ml_kem_1024_key,
+            &opened.bundle_id,
+            pubkey.as_ref(),
+        )
+    } else if opened.version == VERSION_V2 {
         verify_producer_assertion_v2_with_pubkey(
             producer,
             &wrapping.x25519,
@@ -1921,11 +1930,12 @@ mod tests {
         access_key_id: Option<&str>,
     ) -> (String, String) {
         let key = state.wrapping_cache.generate().await;
-        // Sealed v2 to the wrapping key's `kemKey`, as a client given a
-        // `keys/import-wrapping-key/0.2` answer does.
+        // Sealed v3 to the wrapping key's `mlKem1024Key`, as a client given a
+        // `keys/import-wrapping-key/0.3` answer does.
         let armored = vta_sdk::client::seal_external_secret(
             &key.public_did,
             Some(&key.kem_key),
+            Some(&key.ml_kem_1024_key),
             context,
             account,
             secret,
@@ -1955,6 +1965,7 @@ mod tests {
         let wrapping = vta_keys::wrapping::WrappingRecipient {
             x25519: [4u8; 32],
             kem_key: kem_key.clone(),
+            ml_kem_1024_key: vta_sdk::sealed_transfer::generate_mlkem1024_keypair().1,
         };
         let bundle_id = [5u8; 16];
         let sig = signing.sign(&did_signed_message_v2(
@@ -1994,6 +2005,69 @@ mod tests {
         assert!(
             verify_producer(&opened(VERSION_V2), &elsewhere).is_err(),
             "not over another kemKey"
+        );
+    }
+
+    /// The same for a v3 bundle: its `DidSigned` assertion binds the wrapping
+    /// key's ML-KEM-1024 key under the v3 domain tag, and verifies neither as
+    /// v2 or v1 nor over another `mlKem1024Key`.
+    #[test]
+    fn a_v3_did_signed_assertion_binds_the_wrapping_keys_ml_kem_key() {
+        use ed25519_dalek::Signer as _;
+        use vta_sdk::sealed_transfer::verify::did_signed_message_v3;
+        use vta_sdk::sealed_transfer::{
+            AssertionProof, DidSignedAssertion, OpenedBundle, ProducerAssertion, SealedPayloadV1,
+            VERSION, VERSION_V2, VERSION_V3, generate_mlkem1024_keypair, generate_xwing_keypair,
+        };
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+        let producer =
+            affinidi_crypto::did_key::ed25519_pub_to_did_key(signing.verifying_key().as_bytes());
+        let (_, ml_kem) = generate_mlkem1024_keypair();
+        let wrapping = vta_keys::wrapping::WrappingRecipient {
+            x25519: [4u8; 32],
+            kem_key: generate_xwing_keypair().1,
+            ml_kem_1024_key: ml_kem.clone(),
+        };
+        let bundle_id = [5u8; 16];
+        let sig = signing.sign(&did_signed_message_v3(
+            &wrapping.x25519,
+            &ml_kem,
+            &bundle_id,
+        ));
+        let opened = |version| OpenedBundle {
+            version,
+            payload: SealedPayloadV1::RawPrivateKey(vta_sdk::sealed_transfer::RawPrivateKey {
+                key_type: "ed25519".into(),
+                key_bytes_b64: String::new(),
+            }),
+            producer: ProducerAssertion {
+                producer_did: producer.clone(),
+                proof: AssertionProof::DidSigned(DidSignedAssertion {
+                    did: producer.clone(),
+                    signature_b64: base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        sig.to_bytes(),
+                    ),
+                    verification_method: format!("{producer}#key-0"),
+                }),
+            },
+            bundle_id,
+        };
+        verify_producer(&opened(VERSION_V3), &wrapping).expect("the v3 assertion verifies");
+        for version in [VERSION_V2, VERSION] {
+            assert!(
+                verify_producer(&opened(version), &wrapping).is_err(),
+                "not as version {version}"
+            );
+        }
+        let elsewhere = vta_keys::wrapping::WrappingRecipient {
+            ml_kem_1024_key: generate_mlkem1024_keypair().1,
+            ..wrapping
+        };
+        assert!(
+            verify_producer(&opened(VERSION_V3), &elsewhere).is_err(),
+            "not over another mlKem1024Key"
         );
     }
 

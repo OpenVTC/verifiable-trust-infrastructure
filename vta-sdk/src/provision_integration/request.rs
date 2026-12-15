@@ -68,6 +68,18 @@ pub struct BootstrapRequest {
     #[serde(rename = "kemKey", default, skip_serializing_if = "Option::is_none")]
     pub kem_key: Option<String>,
 
+    /// The holder's ML-KEM-1024 encapsulation key, base64url without padding
+    /// (`provision/integration/0.5`). Covered by the proof. Present: the VTA
+    /// seals the bundle to it under the post-quantum sealed transfer v3, and
+    /// the holder refuses a v1 or v2 bundle. A VP carries at most one of
+    /// `kemKey` and `mlKem1024Key`.
+    #[serde(
+        rename = "mlKem1024Key",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ml_kem_1024_key: Option<String>,
+
     /// Freshness bound. ISO-8601 RFC 3339, UTC. Verifier allows ±5min
     /// skew.
     #[serde(rename = "validUntil")]
@@ -206,13 +218,22 @@ pub struct DidTemplateRef {
     pub vars: BTreeMap<String, Value>,
 }
 
+/// The KEM keys a signed request carries: at most one is `Some`.
+#[derive(Default)]
+struct KemKeys {
+    kem_key: Option<String>,
+    ml_kem_1024_key: Option<String>,
+}
+
 impl BootstrapRequest {
-    /// The suite this request asks the VTA to seal under: v2 (X-Wing) when it
-    /// carries `kemKey`, v1 (X25519) otherwise. The holder opens the answering
-    /// bundle with it
+    /// The suite this request asks the VTA to seal under: v3 (ML-KEM-1024)
+    /// when it carries `mlKem1024Key`, v2 (X-Wing) when it carries `kemKey`,
+    /// v1 (X25519) otherwise. The holder opens the answering bundle with it
     /// ([`open_requested_bundle`](crate::sealed_transfer::open_requested_bundle)).
     pub fn requested_suite(&self) -> crate::sealed_transfer::RequestedSuite {
-        if self.kem_key.is_some() {
+        if self.ml_kem_1024_key.is_some() {
+            crate::sealed_transfer::RequestedSuite::V3
+        } else if self.kem_key.is_some() {
             crate::sealed_transfer::RequestedSuite::V2
         } else {
             crate::sealed_transfer::RequestedSuite::V1
@@ -243,7 +264,7 @@ impl BootstrapRequest {
             validity,
             label,
             ask,
-            None,
+            KemKeys::default(),
             affinidi_time::now(),
         )
         .await
@@ -269,10 +290,67 @@ impl BootstrapRequest {
             validity,
             label,
             ask,
-            Some(kem_key.to_wire()),
+            KemKeys {
+                kem_key: Some(kem_key.to_wire()),
+                ml_kem_1024_key: None,
+            },
             affinidi_time::now(),
         )
         .await
+    }
+
+    /// [`sign`](Self::sign) with `mlKem1024Key`: the ML-KEM-1024 key derived
+    /// from `ed25519_seed` ([`crate::sealed_transfer::derive_mlkem1024_keypair`]),
+    /// so the same seed opens the v3 bundle that comes back
+    /// (`provision/integration/0.5`).
+    pub async fn sign_v3(
+        ed25519_seed: &[u8; 32],
+        client_did: &str,
+        nonce: [u8; 16],
+        validity: Duration,
+        label: Option<String>,
+        ask: BootstrapAsk,
+    ) -> Result<Self, ProvisionIntegrationError> {
+        let (_, key) = crate::sealed_transfer::derive_mlkem1024_keypair(ed25519_seed);
+        Self::sign_inner(
+            ed25519_seed,
+            client_did,
+            nonce,
+            validity,
+            label,
+            ask,
+            KemKeys {
+                kem_key: None,
+                ml_kem_1024_key: Some(key.to_wire()),
+            },
+            affinidi_time::now(),
+        )
+        .await
+    }
+
+    /// Sign for `suite`: [`sign`](Self::sign), [`sign_v2`](Self::sign_v2) or
+    /// [`sign_v3`](Self::sign_v3).
+    pub async fn sign_for_suite(
+        suite: crate::sealed_transfer::RequestedSuite,
+        ed25519_seed: &[u8; 32],
+        client_did: &str,
+        nonce: [u8; 16],
+        validity: Duration,
+        label: Option<String>,
+        ask: BootstrapAsk,
+    ) -> Result<Self, ProvisionIntegrationError> {
+        use crate::sealed_transfer::RequestedSuite;
+        match suite {
+            RequestedSuite::V1 => {
+                Self::sign(ed25519_seed, client_did, nonce, validity, label, ask).await
+            }
+            RequestedSuite::V2 => {
+                Self::sign_v2(ed25519_seed, client_did, nonce, validity, label, ask).await
+            }
+            RequestedSuite::V3 => {
+                Self::sign_v3(ed25519_seed, client_did, nonce, validity, label, ask).await
+            }
+        }
     }
 
     async fn sign_inner(
@@ -282,7 +360,7 @@ impl BootstrapRequest {
         validity: Duration,
         label: Option<String>,
         ask: BootstrapAsk,
-        kem_key: Option<String>,
+        keys: KemKeys,
         now: std::time::SystemTime,
     ) -> Result<Self, ProvisionIntegrationError> {
         use base64::Engine;
@@ -312,7 +390,8 @@ impl BootstrapRequest {
             id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             holder: client_did.to_string(),
             nonce: B64URL.encode(nonce),
-            kem_key,
+            kem_key: keys.kem_key,
+            ml_kem_1024_key: keys.ml_kem_1024_key,
             valid_until,
             label,
             ask,
@@ -423,6 +502,19 @@ impl BootstrapRequest {
             crate::sealed_transfer::XWingPublicKey::from_wire(kem)
                 .map_err(|e| ProvisionIntegrationError::InvalidClaim(format!("kemKey: {e}")))?;
         }
+        // Likewise an `mlKem1024Key` (FIPS 203 §7.2); and a VP asks for one
+        // suite, so one naming two is refused rather than sealed under either
+        // (`provision/integration/0.5`).
+        if let Some(key) = &req.ml_kem_1024_key {
+            if req.kem_key.is_some() {
+                return Err(ProvisionIntegrationError::InvalidClaim(
+                    "a request carries at most one of kemKey and mlKem1024Key".into(),
+                ));
+            }
+            crate::sealed_transfer::MlKem1024PublicKey::from_wire(key).map_err(|e| {
+                ProvisionIntegrationError::InvalidClaim(format!("mlKem1024Key: {e}"))
+            })?;
+        }
 
         // Holder DID must be a decodable did:key (Ed25519).
         let holder_ed_pub = did_key_helpers::did_key_to_ed25519_pub(&req.holder)
@@ -531,13 +623,21 @@ impl VerifiedBootstrapRequest {
         })
     }
 
-    /// Whom the bundle is sealed to: the holder's `kemKey` under v2 when the
-    /// request carried one (`provision/integration/0.4`), otherwise the
-    /// holder's X25519 derivation under v1. The VP proof covers `kemKey`, so
-    /// no separate binding is checked.
+    /// Whom the bundle is sealed to: the holder's `mlKem1024Key` under v3
+    /// when the request carried one (`provision/integration/0.5`), its
+    /// `kemKey` under v2 (`0.4`), otherwise the holder's X25519 derivation
+    /// under v1. The VP proof covers both keys, so no separate binding is
+    /// checked.
     pub fn recipient(
         &self,
     ) -> Result<crate::sealed_transfer::Recipient, ProvisionIntegrationError> {
+        if let Some(key) = &self.inner.ml_kem_1024_key {
+            return crate::sealed_transfer::MlKem1024PublicKey::from_wire(key)
+                .map(crate::sealed_transfer::Recipient::MlKem1024)
+                .map_err(|e| {
+                    ProvisionIntegrationError::InvalidClaim(format!("mlKem1024Key: {e}"))
+                });
+        }
         match &self.inner.kem_key {
             Some(kem) => crate::sealed_transfer::XWingPublicKey::from_wire(kem)
                 .map(crate::sealed_transfer::Recipient::XWing)
@@ -634,9 +734,10 @@ pub struct ProvisionRequestBuilder {
     validity: Duration,
     label: Option<String>,
     note: Option<String>,
-    /// Whether the request carries `kemKey` (the default). See
-    /// [`sealed_transfer_v1`](Self::sealed_transfer_v1).
-    post_quantum: bool,
+    /// The suite the request asks for: v2, carrying `kemKey`, by default. See
+    /// [`sealed_transfer_v1`](Self::sealed_transfer_v1) and
+    /// [`sealed_transfer_v3`](Self::sealed_transfer_v3).
+    suite: crate::sealed_transfer::RequestedSuite,
 }
 
 impl ProvisionRequestBuilder {
@@ -654,7 +755,7 @@ impl ProvisionRequestBuilder {
             validity: std::time::Duration::from_secs(3_600),
             label: None,
             note: None,
-            post_quantum: true,
+            suite: crate::sealed_transfer::RequestedSuite::V2,
         }
     }
 
@@ -680,7 +781,7 @@ impl ProvisionRequestBuilder {
             validity: std::time::Duration::from_secs(3_600),
             label: None,
             note: None,
-            post_quantum: true,
+            suite: crate::sealed_transfer::RequestedSuite::V2,
         }
     }
 
@@ -795,7 +896,27 @@ impl ProvisionRequestBuilder {
     /// for a VTA that serves `provision/integration/0.3` alone; the bundle's
     /// secrets are then exposed to a later quantum adversary that recorded it.
     pub fn sealed_transfer_v1(mut self) -> Self {
-        self.post_quantum = false;
+        self.suite = crate::sealed_transfer::RequestedSuite::V1;
+        self
+    }
+
+    /// Ask for the post-quantum sealed transfer v3: the request carries the
+    /// ML-KEM-1024 key derived from the signing seed as `mlKem1024Key`
+    /// (`provision/integration/0.5`) in place of `kemKey`, and the holder then
+    /// refuses a v1 or v2 bundle. v3 is pure ML-KEM-1024 (the CNSA 2.0
+    /// parameter set); the default v2 is the X-Wing hybrid, which also holds
+    /// while X25519 does. A VTA that serves no `provision/integration/0.5`
+    /// refuses the request.
+    pub fn sealed_transfer_v3(mut self) -> Self {
+        self.suite = crate::sealed_transfer::RequestedSuite::V3;
+        self
+    }
+
+    /// Ask for `suite` by value: [`Self::sealed_transfer_v1`], the default v2,
+    /// or [`Self::sealed_transfer_v3`]. For a caller whose suite comes from
+    /// configuration or a command line.
+    pub fn sealed_transfer_suite(mut self, suite: crate::sealed_transfer::RequestedSuite) -> Self {
+        self.suite = suite;
         self
     }
 
@@ -816,27 +937,16 @@ impl ProvisionRequestBuilder {
         getrandom::fill(&mut nonce)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("random nonce: {e}")))?;
         let ask = self.build_ask();
-        if self.post_quantum {
-            BootstrapRequest::sign_v2(
-                ed25519_seed,
-                client_did,
-                nonce,
-                self.validity,
-                self.label,
-                ask,
-            )
-            .await
-        } else {
-            BootstrapRequest::sign(
-                ed25519_seed,
-                client_did,
-                nonce,
-                self.validity,
-                self.label,
-                ask,
-            )
-            .await
-        }
+        BootstrapRequest::sign_for_suite(
+            self.suite,
+            ed25519_seed,
+            client_did,
+            nonce,
+            self.validity,
+            self.label,
+            ask,
+        )
+        .await
     }
 
     /// Mint a fresh ephemeral Ed25519 keypair, derive its `did:key`, and
@@ -861,27 +971,16 @@ impl ProvisionRequestBuilder {
         getrandom::fill(&mut bundle_id)
             .map_err(|e| ProvisionIntegrationError::Parse(format!("random nonce: {e}")))?;
         let ask = self.build_ask();
-        let request = if self.post_quantum {
-            BootstrapRequest::sign_v2(
-                &seed,
-                &client_did,
-                bundle_id,
-                self.validity,
-                self.label,
-                ask,
-            )
-            .await?
-        } else {
-            BootstrapRequest::sign(
-                &seed,
-                &client_did,
-                bundle_id,
-                self.validity,
-                self.label,
-                ask,
-            )
-            .await?
-        };
+        let request = BootstrapRequest::sign_for_suite(
+            self.suite,
+            &seed,
+            &client_did,
+            bundle_id,
+            self.validity,
+            self.label,
+            ask,
+        )
+        .await?;
         Ok(SignedEphemeralRequest {
             request,
             client_did,
@@ -916,14 +1015,16 @@ pub struct SignedEphemeralRequest {
 }
 
 impl SignedEphemeralRequest {
-    /// The suite this request asked for: v2 when it carries `kemKey`.
-    /// Persist it beside [`seed`](Self::seed) (it serialises as `"v1"` /
-    /// `"v2"`) when the bundle is opened in a later phase.
+    /// The suite this request asked for: v3 when it carries `mlKem1024Key`,
+    /// v2 when it carries `kemKey`. Persist it beside [`seed`](Self::seed) (it
+    /// serialises as `"v1"` / `"v2"` / `"v3"`) when the bundle is opened in a
+    /// later phase.
     ///
     /// If a later phase finds no persisted suite, it must not default to v1.
     /// Recover it from the signed request only after the request's proof
-    /// verifies, its holder is the seed's `did:key`, and any `kemKey` equals
-    /// the seed's X-Wing key; otherwise refuse the open
+    /// verifies, its holder is the seed's `did:key`, and any `kemKey` /
+    /// `mlKem1024Key` equals the seed's X-Wing / ML-KEM-1024 key; otherwise
+    /// refuse the open
     /// ([`RequestedSuite`](crate::sealed_transfer::RequestedSuite)).
     pub fn requested_suite(&self) -> crate::sealed_transfer::RequestedSuite {
         self.request.requested_suite()
@@ -933,9 +1034,9 @@ impl SignedEphemeralRequest {
     /// ([`open_requested_bundle`](crate::sealed_transfer::open_requested_bundle)),
     /// after checking the bundle is sealed to this request (`bundle_id`).
     ///
-    /// A v2 request refuses a v1 bundle
-    /// ([`SealedTransferError::Downgrade`]), so a relay that stripped
-    /// `kemKey` cannot downgrade the transfer.
+    /// A v2 or v3 request refuses every other version
+    /// ([`SealedTransferError::Downgrade`]), so a relay that stripped or
+    /// swapped its KEM key cannot downgrade the transfer.
     pub fn open_bundle(
         &self,
         bundle: &crate::sealed_transfer::SealedBundle,
@@ -1206,7 +1307,7 @@ mod tests {
             std::time::Duration::from_secs(3_600),
             None,
             sample_ask(),
-            None,
+            KemKeys::default(),
             affinidi_time::now() - std::time::Duration::from_secs(3 * 3_600),
         )
         .await
@@ -1361,6 +1462,90 @@ mod tests {
         ));
     }
 
+    /// `provision/integration/0.5`: a v3 request carries the ML-KEM-1024 key
+    /// derived from its seed in place of `kemKey`, the VTA seals to it, and
+    /// the proof covers it — a relay that strips or swaps it breaks the proof.
+    #[tokio::test]
+    async fn a_v3_request_names_its_ml_kem_key_under_the_proof() {
+        let (seed, did) = sample_client_did(11);
+        let vp = BootstrapRequest::sign_v3(
+            &seed,
+            &did,
+            [9u8; 16],
+            std::time::Duration::from_secs(3_600),
+            None,
+            sample_ask(),
+        )
+        .await
+        .unwrap();
+        let (_, want) = crate::sealed_transfer::derive_mlkem1024_keypair(&seed);
+        assert_eq!(vp.ml_kem_1024_key.as_deref(), Some(want.to_wire().as_str()));
+        assert!(vp.kem_key.is_none(), "one suite per request");
+        assert_eq!(
+            vp.requested_suite(),
+            crate::sealed_transfer::RequestedSuite::V3
+        );
+        let wire = vp.to_signed_wire_value().unwrap();
+        assert_eq!(wire["mlKem1024Key"].as_str().unwrap().len(), 2091);
+        assert!(wire.get("kemKey").is_none());
+
+        let verified = vp.clone().verify().unwrap();
+        match verified.recipient().unwrap() {
+            crate::sealed_transfer::Recipient::MlKem1024(k) => assert_eq!(k, want),
+            other => panic!("expected an ML-KEM-1024 recipient, got {other:?}"),
+        }
+
+        let mut stripped = vp.clone();
+        stripped.ml_kem_1024_key = None;
+        assert!(matches!(
+            stripped.verify().unwrap_err(),
+            ProvisionIntegrationError::BadProof(_)
+        ));
+        let mut swapped = vp;
+        let (_, theirs) = crate::sealed_transfer::generate_mlkem1024_keypair();
+        swapped.ml_kem_1024_key = Some(theirs.to_wire());
+        assert!(matches!(
+            swapped.verify().unwrap_err(),
+            ProvisionIntegrationError::BadProof(_)
+        ));
+    }
+
+    /// A VP naming both keys asks for two suites, and is refused even under a
+    /// valid proof rather than sealed under either.
+    #[tokio::test]
+    async fn a_request_carrying_both_kem_keys_is_refused() {
+        let (seed, did) = sample_client_did(12);
+        let vp = BootstrapRequest::sign_inner(
+            &seed,
+            &did,
+            [9u8; 16],
+            std::time::Duration::from_secs(3_600),
+            None,
+            sample_ask(),
+            KemKeys {
+                kem_key: Some(
+                    crate::sealed_transfer::derive_xwing_keypair(&seed)
+                        .1
+                        .to_wire(),
+                ),
+                ml_kem_1024_key: Some(
+                    crate::sealed_transfer::derive_mlkem1024_keypair(&seed)
+                        .1
+                        .to_wire(),
+                ),
+            },
+            affinidi_time::now(),
+        )
+        .await
+        .unwrap();
+        match vp.verify().unwrap_err() {
+            ProvisionIntegrationError::InvalidClaim(why) => {
+                assert!(why.contains("at most one"), "{why}")
+            }
+            other => panic!("expected InvalidClaim, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_v1_request_is_sealed_to_the_holders_x25519_key() {
         let (seed, did) = sample_client_did(10);
@@ -1435,6 +1620,7 @@ mod tests {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 16])
             },
             kem_key: None,
+            ml_kem_1024_key: None,
             valid_until: "2099-01-01T00:00:00Z".into(),
             label: None,
             ask: sample_ask(),
@@ -1490,6 +1676,56 @@ mod tests {
             .expect("open v2");
         assert_eq!(opened.version, crate::sealed_transfer::VERSION_V2);
         assert_eq!(opened.bundle_id, signed.bundle_id);
+    }
+
+    /// A `sealed_transfer_v3` request opens its v3 bundle from its own seed,
+    /// and refuses a v2 bundle sealed to the same seed — what a relay that
+    /// swapped `mlKem1024Key` for a `kemKey` would get the VTA to produce.
+    #[tokio::test]
+    async fn signed_ephemeral_opens_its_v3_bundle_and_refuses_v2() {
+        use crate::sealed_transfer::{
+            PinnedOnlyPolicy, RequestedSuite, SealedTransferError, bundle_digest,
+        };
+        let signed = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sealed_transfer_v3()
+            .sign_ephemeral()
+            .await
+            .expect("sign_ephemeral");
+        assert_eq!(signed.requested_suite(), RequestedSuite::V3);
+        let bundle = seal_answer(&signed).await;
+        let digest = bundle_digest(&bundle);
+        let opened = signed
+            .open_bundle(&bundle, Some(&digest), PinnedOnlyPolicy::RequireOobDigest)
+            .expect("open v3");
+        assert_eq!(opened.version, crate::sealed_transfer::VERSION_V3);
+
+        let v2 = ProvisionRequestBuilder::new("didcomm-mediator")
+            .sign_with(&signed.seed, &signed.client_did)
+            .await
+            .expect("sign v2");
+        let as_v2 = SignedEphemeralRequest {
+            request: v2,
+            client_did: signed.client_did.clone(),
+            seed: signed.seed.clone(),
+            bundle_id: signed.bundle_id,
+        };
+        let mut as_v2 = as_v2;
+        as_v2.bundle_id = {
+            use base64::Engine;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(&as_v2.request.nonce)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let bundle = seal_answer(&as_v2).await;
+        let mut signed = signed;
+        signed.bundle_id = as_v2.bundle_id;
+        let digest = bundle_digest(&bundle);
+        assert!(matches!(
+            signed.open_bundle(&bundle, Some(&digest), PinnedOnlyPolicy::RequireOobDigest),
+            Err(SealedTransferError::Downgrade { asked: 3, got: 2 })
+        ));
     }
 
     /// A `sealed_transfer_v1` request opens its v1 bundle the same way.

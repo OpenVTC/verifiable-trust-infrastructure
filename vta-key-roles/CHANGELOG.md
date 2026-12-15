@@ -2,6 +2,131 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.4.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.3.0...vta-key-roles-v0.4.0) — 2026-12-15
+
+
+### Added
+
+- **key-roles**: A durable record per planned rotation, so keys/list states an ended rotation as one change ([#3323](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3323))
+
+* feat(key-roles): a durable record per planned rotation, so keys/list states an ended rotation as one change
+
+  Key-roles plan step 10f, the open item of #3290's review. Once a planned
+  rotation had ended its schedule rows were mostly gone and its plan deleted,
+  so keys/list showed the retired key and its successor as two records (the
+  phase-1 addition and the retirement), and with the start missing from the
+  log endedAt was only an upper bound (L5).
+
+  The VTA now keeps a KeyRotationRecord per rotation in the backed-up keys
+  keyspace (rotation_record:<did>|<rotationId>, declared in KEYS_LAYOUT),
+  written in the activation batch of its phase-1 entry and closed in the
+  activation batch of the entry that ends it, compare-and-set, after the
+  entry is durable (R2.1): retirement by request, auto-retire, abort and
+  compromise revocation (VTI-KEY-182) all pass through that batch. The cause
+  follows KeyChangeState's definitions, including #3290's S1.
+
+  keys/list (custody) reads a rotation from its record where there is one:
+  startedAt, endedAt and endedInVersionId exact, and the retirement it names
+  as its end not listed beside it. A compromise stays its own record
+  (VTI-KEY-120). A rotation with no record (a VTA from before this) is read
+  as before. The pinned vta/dids/keys/list KeyChangeRecord has no member for
+  why a rotation ended beyond completed/aborted, so the end cause stays
+  internal until the specification adds one.
+
+  Additive in vta-key-roles: rotation_record (non_exhaustive types),
+  listing::planned_rotations_recorded, PlannedRotation::absorbs and its
+  started_at.
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+- **vta-sdk**: Make the vti-specs spec families optional features ([#3296](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3296))
+
+A consumer of any part of vta-sdk compiled all six generated vti-specs
+  crates. Those are the largest units in the graph (rustc peaks at about
+  8.5 GB on vti-specs-vtc, 6.5 GB on vti-specs-core, 6 GB on vti-specs-vta),
+  and trust-registry's CI ran out of memory on 16 GB runners because of it.
+
+- **key-roles**: Keys/list history states a planned rotation from its schedules (VTI-KEY-122, step 10e) ([#3290](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3290))
+
+* feat(key-roles): keys/list history states a planned rotation from its schedules (VTI-KEY-122, step 10e)
+
+  `vta/dids/keys/list` with `includeHistory` read every change from the
+  verified history alone, so a planned rotation's phase-1 entry read as an
+  `addition` and its retirement as a separate change. The custody projection
+  now states each planned rotation the identity's `role_schedule:` rows still
+  describe as one `KeyChangeRecord` (`kind: planned`, `staged` before the
+  switch, `overlapping` from it, or `completed` / `aborted` where the history
+  shows it ended), with its version, cache horizon, switch, overlap end,
+  `autoRetire`, initiator and keys, in place of that phase-1 addition. The
+  public projection is unchanged (CONVENTIONS §11: no deadlines, no
+  staged / retiring distinction, no initiator).
+
+  Only recorded data is stated: no `startedAt`, `endedAt`, `reason` or
+  `approvals`, which nothing keeps. A rotation whose schedules have been
+  removed (they end with it) is still read from the history alone: nothing
+  the VTA stores links its predecessor to its successor once the plan and
+  the schedules are spent. The design note records the durable change
+  record that would be needed.
+
+
+
+### Fixed
+
+- **vta-sdk**: Own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082) ([#3308](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3308))
+
+* fix(vta-sdk)!: own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082)
+
+  A key-role identity's sealed-transfer producer assertion was signed with
+  its attestation key: NodeKeyIds::from_document mapped `sealed_transfer`
+  to `keyRoles.attestation[0]`. The assertion tells the bundle's one
+  recipient which node sealed it and asserts no decision about anyone's
+  membership, standing, authority or status, so under VTI-KEY-082 it is
+  operational material, and VTI-VTA-009 forbids an attestation key from
+  signing anything but attestation artefacts. This reached running VTAs:
+  a did:webs VTA's own identity is minted with key roles, and its role keys
+  carry no custodian record, so no key-use gate noticed.
+
+  - vta-sdk `node_keys`: a key-role document maps `sealed_transfer` to its
+    `operational` key (the authentication key), lists every
+    `keyRoles.attestation` key in document order in the new
+    `NodeKeyIds::attestation` (the ML-DSA-44 sibling included; VTI-KEY-080,
+    VTI-KEY-103), and refuses, with the new `NodeKeyError::NoOperationalKey`,
+    a key-role document whose only authentication candidate is an
+    attestation key, rather than authenticating and sealing with it
+    (VTI-KEY-081). Both types are `#[non_exhaustive]`.
+  - vta-key-roles: `KeyUse::OperationalMaterial { did }`, served only by
+    `did`'s own `operational` key; attestation, update and messaging keys
+    are refused it.
+  - vta-service: `SelfKeys` gains `attestation` (every attestation key) and
+    `is_attestation`; `is_own_record` covers them. The producer-assertion
+    signer goes through the new `key_custody::require_own_operational_key`
+    before its key is loaded: a key the own document binds to
+    `attestation` is refused whether or not a custodian record binds it,
+    and a bound key is held to `KeyUse::OperationalMaterial`. Refusals are
+    audited as `key.role_use_refused` with `security_alert`.
+  - vtc-service: a key-role VTC bundle's ids mirror the document the same
+    way.
+
+
+
 ## [0.3.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.2.0...vta-key-roles-v0.3.0) — 2026-12-14
 
 

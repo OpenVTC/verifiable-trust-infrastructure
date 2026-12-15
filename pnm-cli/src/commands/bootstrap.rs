@@ -26,9 +26,20 @@ pub(crate) async fn run_offline(
             out,
             label,
             classical,
+            suite,
             no_admin_grant,
         } => Some(
-            bootstrap::run_request(out.clone(), label.clone(), *classical, !*no_admin_grant).await,
+            bootstrap::run_request(
+                out.clone(),
+                label.clone(),
+                if *classical {
+                    vta_cli_common::sealed_consumer::SuiteArg::V1
+                } else {
+                    suite.unwrap_or_default()
+                },
+                !*no_admin_grant,
+            )
+            .await,
         ),
         BootstrapCommands::Open {
             bundle,
@@ -85,6 +96,7 @@ pub(crate) async fn run_offline(
             admin_template,
             validity_hours,
             label,
+            suite,
             out,
         } => Some(
             bootstrap::run_provision_request(
@@ -93,6 +105,7 @@ pub(crate) async fn run_offline(
                 context_hint.clone(),
                 admin_template.clone(),
                 *validity_hours,
+                *suite,
                 label.clone(),
                 out.clone(),
             )
