@@ -905,16 +905,21 @@ Every format introduced here is versioned so a CNSA 2.0 move is additive:
   internal serialization error (HTTP 500). The record itself is untouched and
   reads again once the newer binary is back. The published DID document still
   lists the key, and the older binary cannot open a message encrypted to it.
-- **Retire and revoke cannot name it yet.** `vta/dids/keys/retire/1.2` and
+- **Retire and revoke: 1.3.** `vta/dids/keys/retire/1.2` and
   `vta/dids/keys/revoke/1.2` speak `_shared` 0.3, which has no `mlkem1024`, so
-  a request that would retire or revoke an ML-KEM-1024 key (or, for revoke,
-  mint one as the replacement) is refused with `vta/dids:unsupportedKeyType`
-  (CONVENTIONS §14 item 6) rather than answered. Until a follow-up adds
-  versions that can name it, replace or remove the key with
-  `vta/dids/keys/rotate/1.3` or `vta/dids/update/1.3`. For the same reason
-  rotate 1.3 refuses `autoRetire: false` on a rotation that mints or replaces
-  an ML-KEM-1024 key (`vta/dids:notApplicableToRole`): the predecessor would
-  wait for a retire request that cannot be sent.
+  a request to either that would retire or revoke an ML-KEM-1024 key (or, for
+  revoke, mint one as the replacement) is refused with
+  `vta/dids:unsupportedKeyType` (CONVENTIONS §14 item 6) rather than answered.
+  `vta/dids/keys/retire/1.3` and `vta/dids/keys/revoke/1.3` speak `_shared`
+  0.4 and take one: a rotation with `autoRetire: false` is completed or
+  aborted with retire 1.3, and a compromised ML-KEM key is revoked with revoke
+  1.3, whose replacement is an ML-KEM key of the same or a higher parameter
+  set (here always `mlkem1024`; an `x25519` key is never replaced by an
+  ML-KEM one, nor the reverse; CONVENTIONS §14 item 7). Rotate 1.3 no longer
+  refuses `autoRetire: false` for an ML-KEM rotation. When the change removes
+  the identity's last ML-KEM key, the `didcomm/v2;env=pq-hybrid` entry leaves
+  the DIDComm service's `accept` list in the same log entry (§14 item 8), so a
+  sender never follows it to a key that is gone.
 
 #### 9.1.1 Advertising the hybrid DIDComm profile (`didcomm/v2;env=pq-hybrid`)
 

@@ -1,4 +1,4 @@
-//! `vta/dids/keys/revoke/1.1` and `1.2` under the did:webvh profile
+//! `vta/dids/keys/revoke/1.1`, `1.2` and `1.3` under the did:webvh profile
 //! (key-roles plan, step 10c; `vta/dids/keys/revoke/1.2`, *Conformance*;
 //! CONVENTIONS §6.4, §7, §9, §12).
 //!
@@ -234,7 +234,8 @@ fn refuse_mlkem1024(what: &str, key_type: KeyType) -> Result<(), KeyRoleRevokeEr
         return Err(refused(
             vta_key_roles::UNSUPPORTED_KEY_TYPE,
             format!(
-                "{what} is an mlkem1024 key, which vta/dids/keys/revoke/1.1 and 1.2 cannot name"
+                "{what} is an mlkem1024 key, which vta/dids/keys/revoke/1.1 and 1.2 cannot name; \
+                 send vta/dids/keys/revoke/1.3"
             ),
         ));
     }
@@ -248,7 +249,7 @@ pub(crate) const OWN_IDENTITY_REFUSAL: &str = "the VTA's own identity is not cha
      follow a change to its own keys (VTI-KEY-122, VTI-KEY-123). If a key of this VTA's own \
      identity may be compromised, take this VTA out of service and provision a successor";
 
-/// `vta/dids/keys/revoke/1.1` or `1.2` for `auth`. `raw` has already been read
+/// `vta/dids/keys/revoke/1.1`, `1.2` or `1.3` for `auth`. `raw` has already been read
 /// against the task's schema; `issued_at` is the request's, against which
 /// `compromisedSince` is judged.
 pub async fn revoke_key_role_key(
@@ -564,7 +565,9 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
         ));
     }
-    if let Some(Some(replacement)) = request.replacement {
+    // 1.3 speaks `_shared` 0.4 and names an ML-KEM key; 1.1 and 1.2 do not.
+    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3;
+    if !names_ml_kem && let Some(Some(replacement)) = request.replacement {
         refuse_mlkem1024("the replacement", replacement)?;
     }
     // An apply resuming its own signed entry finishes what was checked and
@@ -647,7 +650,26 @@ async fn revoke(
         )));
     }
     if let Target::Key { key, .. } = &target {
-        refuse_mlkem1024(&key.verification_method, key.key_type)?;
+        if !names_ml_kem {
+            refuse_mlkem1024(&key.verification_method, key.key_type)?;
+        }
+        // CONVENTIONS 0.4 §14 item 7: a revoked ML-KEM key's replacement is an
+        // ML-KEM key of the same or a higher parameter set, and X25519 and
+        // ML-KEM never replace each other.
+        let replacement = replacement_type(request.replacement.flatten(), key.key_type);
+        if request.replacement.flatten().is_some()
+            && !vta_key_roles::revoke::replacement_keeps_family(key.key_type, replacement)
+        {
+            return Err(refused(
+                vta_key_roles::UNSUPPORTED_KEY_TYPE,
+                format!(
+                    "{} is an {} key; its replacement cannot be an {replacement} key: an ML-KEM \
+                     key is replaced by an ML-KEM key of the same or a higher parameter set, \
+                     and an X25519 key never by an ML-KEM one",
+                    key.verification_method, key.key_type
+                ),
+            ));
+        }
     }
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         return apply(

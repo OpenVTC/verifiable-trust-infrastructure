@@ -709,7 +709,8 @@ When adding a flow, add it here and a line to the root index.
   `keys/list/0.5`, `create/0.4`, `import/0.5`, `show/0.4`,
   `set-exportability/0.4`, `export-secret/0.4`; `vta/dids/` `create/1.4`,
   `keys/list/1.2`, `keys/add/1.4`, `update/1.3`, `keys/rotate/1.3`,
-  `upgrade/1.3`; and `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
+  `keys/retire/1.3`, `keys/revoke/1.3`, `upgrade/1.3`; and
+  `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
   only agrees keys: the `messaging` role and a second (non-`ka`) template
   key-agreement slot admit it, it never signs, and it is derived from the full
   64-byte seed under `ml-kem-1024-key-derivation`
@@ -723,6 +724,9 @@ When adding a flow, add it here and a line to the root index.
   such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
   a `keys/add` applies). Never add it to a DID whose DIDComm someone else
   receives, and never republish to add it (post-quantum design note §9.1.1).
+  A retirement or revocation that removes its last ML-KEM key drops that
+  `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
+  CONVENTIONS 0.4 §14 item 8).
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.

@@ -31,7 +31,10 @@ use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
 use crate::add::{AddKeyError, held_keys};
 use crate::identity::check_key_role_identity;
-use crate::render::{Assurance, RenderError, RevokedKey, RoleKey, fragment_for, render};
+use crate::render::{
+    Assurance, RenderError, RevokedKey, RoleKey, drop_pq_accept_if_last_ml_kem, fragment_for,
+    render,
+};
 use crate::retire::absolute;
 
 /// `vta/dids/keys/revoke:compromiseTimeInFuture`: `compromisedSince` is later
@@ -289,6 +292,7 @@ pub fn revoke_key(
         )));
     };
     let key = keys.remove(at);
+    let mut removed = vec![key.key_type];
     revoked.push(RevokedKey {
         key_type: key.key_type,
         public_key: key.public_key,
@@ -307,7 +311,7 @@ pub fn revoke_key(
                 "{other} is not a published key of {did} in any role"
             )));
         };
-        keys.remove(i);
+        removed.push(keys.remove(i).key_type);
     }
     if let Some(added) = replacement {
         let role = added.role;
@@ -317,18 +321,41 @@ pub fn revoke_key(
             .map_or(keys.len(), |i| i + 1);
         keys.insert(at, added);
     }
-    Ok(render(
-        document,
-        &keys,
-        &revoked,
-        &Assurance::RoleSeparated,
-    )?)
+    let mut changed = render(document, &keys, &revoked, &Assurance::RoleSeparated)?;
+    // CONVENTIONS §14 item 8: the last ML-KEM key takes the post-quantum
+    // `accept` profile with it; an ML-KEM replacement keeps it.
+    drop_pq_accept_if_last_ml_kem(&mut changed, &removed, &keys);
+    Ok(changed)
 }
 
 /// The key type of a replacement: the one asked for, or the revoked key's
 /// (`replacement` absent: "with the revoked key's algorithm").
 pub fn replacement_type(asked: Option<KeyType>, revoked: KeyType) -> KeyType {
     asked.unwrap_or(revoked)
+}
+
+/// An ML-KEM parameter set's rank: ML-KEM-768 below ML-KEM-1024.
+fn ml_kem_rank(key_type: KeyType) -> Option<u8> {
+    match key_type {
+        KeyType::Mlkem768 => Some(1),
+        KeyType::Mlkem1024 => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `replacement` may replace a revoked `revoked` key
+/// (`vta/dids/_shared/0.4` CONVENTIONS §14 item 7, `keys/revoke` 1.3
+/// *Conformance* item 9): a revoked ML-KEM key only by an ML-KEM key of the
+/// same or a higher parameter set, and a key of any other algorithm never by
+/// an ML-KEM one. Anything else is the caller's
+/// `vta/dids:unsupportedKeyType`. Other pairings are judged where they always
+/// were (the role's algorithms, CONVENTIONS §2.2).
+pub fn replacement_keeps_family(revoked: KeyType, replacement: KeyType) -> bool {
+    match (ml_kem_rank(revoked), ml_kem_rank(replacement)) {
+        (Some(was), Some(now)) => now >= was,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

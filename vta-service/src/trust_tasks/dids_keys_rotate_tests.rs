@@ -805,34 +805,22 @@ async fn schedules_and_members_out_of_place_are_refused() {
     }
 }
 
-/// Rotate 1.3 (CONVENTIONS §14 item 6): no retire version can name an
-/// `mlkem1024` key yet, so `autoRetire: false` — keep the predecessor until a
-/// retire request names it — is `notApplicableToRole` on a rotation that
-/// would mint or replace one. Left to the VTA's own retirement it previews.
+/// Rotate 1.3 (CONVENTIONS 0.4 §14 item 6): `vta/dids/keys/retire/1.3` names
+/// an `mlkem1024` key, so `autoRetire: false` — keep the predecessor until a
+/// retire request names it — is accepted on a rotation that would mint or
+/// replace one, as on any other.
 #[tokio::test]
-async fn auto_retire_false_is_refused_on_an_ml_kem_1024_rotation() {
+async fn auto_retire_false_is_accepted_on_an_ml_kem_1024_rotation() {
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, _) = h.create(&sa).await;
     let rotate_1_3 = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3;
-    let b = h
-        .call(
-            &sa,
-            rotate_1_3,
-            json!({
-                "did": did, "role": "messaging", "keyType": "mlkem1024",
-                "autoRetire": false, "dryRun": true,
-            }),
-        )
-        .await;
-    assert_eq!(code(&b), "vta/dids:notApplicableToRole", "{b}");
     for payload in [
-        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024", "dryRun": true }),
         json!({
             "did": did, "role": "messaging", "keyType": "mlkem1024",
-            "autoRetire": true, "dryRun": true,
+            "autoRetire": false, "dryRun": true,
         }),
-        // An X25519-only rotation may still keep its predecessor.
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024", "dryRun": true }),
         json!({ "did": did, "role": "messaging", "autoRetire": false, "dryRun": true }),
     ] {
         let b = h.call(&sa, rotate_1_3, payload).await;

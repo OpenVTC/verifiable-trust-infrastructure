@@ -235,3 +235,69 @@ fn a_recovery_member_beside_scope_key_is_refused() {
     assert!(check_recovery_members(Scope::Key, false, KeyAssuranceLevel::RoleSeparated).is_ok());
     assert!(check_recovery_members(Scope::Boundary, true, KeyAssuranceLevel::Recoverable).is_ok());
 }
+
+fn ml_kem(fill: u8) -> RoleKey {
+    RoleKey {
+        role: IdentityKeyRole::Messaging,
+        key_type: KeyType::Mlkem1024,
+        public_key: vec![fill; 1568],
+    }
+}
+
+fn with_pq_service(mut doc: Value) -> Value {
+    doc["service"] = json!([{
+        "id": format!("{DID}#didcomm"),
+        "type": "DIDCommMessaging",
+        "serviceEndpoint": [{
+            "uri": "did:webvh:QmMediator:mediator.example",
+            "accept": ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT],
+        }],
+    }]);
+    doc
+}
+
+/// CONVENTIONS 0.4 §14 item 7: a revoked ML-KEM key is replaced only by an
+/// ML-KEM key of the same or a higher parameter set; X25519 and ML-KEM never
+/// replace each other; other algorithms are judged as before.
+#[test]
+fn an_ml_kem_replacement_keeps_its_family_and_floor() {
+    use KeyType::*;
+    assert!(replacement_keeps_family(Mlkem1024, Mlkem1024));
+    assert!(replacement_keeps_family(Mlkem768, Mlkem768));
+    assert!(replacement_keeps_family(Mlkem768, Mlkem1024));
+    assert!(!replacement_keeps_family(Mlkem1024, Mlkem768));
+    assert!(!replacement_keeps_family(Mlkem1024, X25519));
+    assert!(!replacement_keeps_family(X25519, Mlkem1024));
+    assert!(replacement_keeps_family(X25519, X25519));
+    assert!(replacement_keeps_family(Ed25519, Mldsa87));
+}
+
+/// CONVENTIONS 0.4 §14 item 8: revoking the last ML-KEM key without an
+/// ML-KEM replacement drops the post-quantum `accept` profile; with one, it
+/// stays. The revoked method stays listed with `revoked` either way (§9.1).
+#[test]
+fn revoking_the_last_ml_kem_key_drops_the_pq_accept_profile_unless_replaced() {
+    let kem = ml_kem(9);
+    let doc = with_pq_service(rendered(&[
+        key(IdentityKeyRole::Attestation, KeyType::Ed25519, 1),
+        key(IdentityKeyRole::Operational, KeyType::Ed25519, 2),
+        key(IdentityKeyRole::Messaging, KeyType::X25519, 3),
+        kem.clone(),
+    ]));
+    let at = Utc.with_ymd_and_hms(2026, 12, 13, 0, 0, 0).unwrap();
+    let bare = revoke_key(&doc, &vm_of(&kem), at, None, None).unwrap();
+    assert_eq!(
+        bare["service"][0]["serviceEndpoint"][0]["accept"],
+        json!(["didcomm/v2"])
+    );
+    assert!(!bare["keyAgreement"].to_string().contains(&vm_of(&kem)));
+    assert!(bare["verificationMethod"].to_string().contains("revoked"));
+
+    let replaced = revoke_key(&doc, &vm_of(&kem), at, None, Some(ml_kem(11))).unwrap();
+    assert_eq!(replaced["service"], doc["service"]);
+    assert!(
+        replaced["keyAgreement"]
+            .to_string()
+            .contains(&vm_of(&ml_kem(11)))
+    );
+}
