@@ -47,6 +47,10 @@ TSP, DIDComm or HTTPS (`POST /trust-tasks`):
 - `https://trusttasks.org/spec/vta/webvh/dids/update/1.1` — 1.0 plus
   `scidAlsoKnownAs` (see *The did:scid alias* below). It extends 1.0, so the
   same handler serves both and an approval rule naming either holds both.
+- `https://trusttasks.org/spec/vta/webvh/dids/update/1.2` — 1.1 plus
+  `xwingKeyAgreement` (see *The X-Wing key-agreement key* below). It extends
+  1.1, the same handler serves it, and an approval rule naming 1.0, 1.1 or 1.2
+  holds it.
 - `https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0`
 - `https://trusttasks.org/spec/vta/webvh/dids/realign-keys/1.0` — the repair
   that renames a DID's key records onto the verification-method ids its
@@ -110,6 +114,47 @@ that already exists:
 CLI: `pnm did-mgmt dids scid-alias --did <did> --list|--remove [--yes]` (`--no-confirm` is still accepted).
 `VtaClient::update_did_webvh_by_did` sends 1.1 only when
 `UpdateDidWebvhBody::scid_also_known_as` is set, and 1.0 otherwise.
+
+### The X-Wing key-agreement key (`update/1.2`)
+
+A party receives the post-quantum sealed transfer (version 2) by publishing an
+`XWingKeyAgreementKey2026` method (keys/_shared/0.2 CONVENTIONS §7);
+`external/credentials/issue/0.4` seals to it when it finds one. `update/1.2`
+lists or removes it on a log that already exists — a `vtc-host` community
+minted before its template carried the key gets it this way:
+
+```json
+{ "did": "did:webvh:Q...:host:slug", "xwingKeyAgreement": true, "expectedVersionId": "3-Qm..." }
+```
+
+- The key is **derived from the DID's X25519 key-agreement secret**
+  (`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`; the
+  derivation and its test vector are in the specification), so every holder of
+  that secret opens what is sealed to it and no new secret is stored or
+  delivered. The caller never computes or sends it.
+- `true` needs exactly one X25519 key-agreement method in the document whose
+  secret this VTA holds, else `vta/webvh/dids/update:xwingKeyUnavailable`. It
+  removes any X-Wing method publishing another key, adds one with the derived
+  key unless it is listed, places it under `keyAgreement` **after every other
+  entry**, and defines the term in `@context`. `false` removes every X-Wing
+  method, its references and the term.
+- After the X25519 key because the X-Wing key has no multicodec prefix: a
+  DIDComm or TSP stack taking the first `keyAgreement` entry that decodes as
+  X25519 could otherwise take it.
+- Without `xwingKeyAgreement`, a supplied `document` (any version) carrying an
+  X-Wing method is refused unless the method publishes the derived key and
+  comes after the X25519 key — a caller never chooses the key a sender seals
+  to. A rotation of the X25519 key re-derives the X-Wing key in the same entry.
+- `noChange`, the update-key rotation and the response follow the alias: the
+  response adds `xwingKeyAgreement` as published.
+- Listing it changes what the identity accepts: a recipient publishing an
+  X-Wing key refuses a version 1 answer where a task says so
+  (`external/credentials/issue/0.4` consumer item 6). A community's VTA must
+  serve `issue/0.4` first.
+
+CLI: `pnm did-mgmt dids xwing-key --did <did> --list|--remove [--yes]`.
+`VtaClient::update_did_webvh_by_did` sends 1.2 when
+`UpdateDidWebvhBody::xwing_key_agreement` is set.
 
 ### Rotate-keys payload
 

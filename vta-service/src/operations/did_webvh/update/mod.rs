@@ -58,6 +58,7 @@ pub use rotate::{
     recover_staged_rotations, rotate_did_webvh_keys, set_own_rotation_pending,
 };
 pub use state::resolve_webvh_did;
+pub(crate) use xwing::publishes_xwing as publishes_xwing_key_agreement;
 
 /// Cross-module accessor for `state_from_jsonl`. `passkey_vms` uses
 /// it to read the current DID document before appending a passkey

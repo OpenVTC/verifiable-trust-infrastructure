@@ -410,6 +410,7 @@ pub async fn rotate_did_webvh_keys(
             label,
             expected_version_id: Some(prior_version_id.clone()),
             scid_also_known_as: None,
+            xwing_key_agreement: None,
         },
         vta_did,
         channel,
