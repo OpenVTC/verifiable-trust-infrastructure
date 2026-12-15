@@ -1874,3 +1874,265 @@ async fn a_raise_whose_marks_cannot_be_cleared_is_set_aside_and_fails_closed() {
         "never applied again: {b}"
     );
 }
+
+// ── Step 10f: the rotation's durable record ─────────────────────────────
+
+/// `keys/list` with its history, as `caller`.
+pub(super) async fn listed_history(h: &H, caller: &Caller, did: &str) -> Value {
+    body(
+        &crate::trust_tasks::dids_keys::handle_keys_list(
+            &h.state,
+            &caller.auth,
+            doc_with(
+                &caller.auth.did,
+                vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1,
+                json!({ "did": did, "includeHistory": true }),
+            ),
+        )
+        .await,
+    )["payload"]
+        .clone()
+}
+
+/// The history's records of `role`.
+pub(super) fn of_role(listed: &Value, role: &str) -> Vec<Value> {
+    listed["rotations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["role"] == role)
+        .cloned()
+        .collect()
+}
+
+/// Step 10f: the rotation's record is written at its activation — its sides
+/// paired, its start exact — and closed by the retirement of its predecessor
+/// with that entry's version and time; `keys/list` then states the ended
+/// rotation as one record (custody), the retirement not beside it. With the
+/// record gone (a VTA from before step 10f) the history's two records come
+/// back: the fallback.
+#[tokio::test]
+async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let old = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
+    let before = chrono::Utc::now().timestamp();
+    let (_, rotated) = h
+        .rotate(
+            &sa,
+            ROTATE,
+            json!({ "did": did, "role": "attestation", "replace": [old] }),
+        )
+        .await;
+    let rotation = &rotated["rotation"];
+    let rotation_id = rotation["rotationId"].as_str().unwrap().to_string();
+    let new = rotation["successors"][0].as_str().unwrap().to_string();
+
+    let rec = h
+        .rotation_record(&did, &rotation_id)
+        .await
+        .expect("written");
+    assert_eq!(rec.predecessors, vec![old.clone()]);
+    assert_eq!(rec.successors, vec![new.clone()]);
+    assert_eq!(
+        rec.started_in_version_id,
+        rotation["startedInVersionId"].as_str().unwrap()
+    );
+    assert!(
+        rec.started_at.unwrap() >= before - 1
+            && rec.started_at.unwrap() <= chrono::Utc::now().timestamp()
+    );
+    assert_eq!(rec.switch_at, rfc3339_secs(&rotation["activatesAt"]));
+    assert_eq!(rec.initiated_by.as_deref(), Some(sa.auth.did.as_str()));
+    assert!(rec.ended.is_none(), "open while it runs");
+
+    let switch = rfc3339_secs(&rotation["activatesAt"]);
+    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
+        .await;
+    let (_, applied) = retire(
+        &h,
+        &sa,
+        json!({
+            "did": did,
+            "verificationMethod": old,
+            "role": "attestation",
+            "rotationId": rotation_id,
+        }),
+    )
+    .await;
+    let ended_in = applied["newVersionId"].as_str().unwrap().to_string();
+    let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
+    let end = rec.ended.as_ref().expect("closed");
+    assert_eq!(end.cause, EndCause::PredecessorsRetired);
+    assert_eq!(end.in_version_id.as_deref(), Some(ended_in.as_str()));
+    assert_ne!(end.by, rotation_id, "closed by the retirement's plan");
+    assert!(end.at >= rec.started_at.unwrap());
+
+    // Custody: one record for the ended rotation, exact, paired.
+    let custody = listed_history(&h, &sa, &did).await;
+    let records = of_role(&custody, "attestation");
+    assert_eq!(records.len(), 1, "{custody:#}");
+    let r = &records[0];
+    assert_eq!(r["rotationId"], rotation_id.as_str());
+    assert_eq!(r["kind"], "planned");
+    assert_eq!(r["state"], "completed");
+    assert_eq!(r["predecessors"], json!([old]));
+    assert_eq!(r["successors"], json!([new]));
+    assert_eq!(r["endedInVersionId"], ended_in.as_str());
+    assert_eq!(Some(rfc3339_secs(&r["startedAt"])), rec.started_at);
+    assert_eq!(rfc3339_secs(&r["endedAt"]), end.at);
+
+    // Public: the history alone, unchanged — an addition and a retirement.
+    let reader = Caller {
+        sk: SigningKey::from_bytes(&[0x75; 32]),
+        auth: auth_as("did:key:z6MkReader", Role::Reader, &[CONTEXT]),
+    };
+    let public = listed_history(&h, &reader, &did).await;
+    assert_eq!(of_role(&public, "attestation").len(), 2, "{public:#}");
+    assert!(!public["rotations"].to_string().contains("startedAt"));
+
+    // The fallback: no record, no row left — the history's two records.
+    h.state
+        .keys_ks
+        .remove(crate::operations::dids::role_keys::rotation_record_key(
+            &did,
+            &rotation_id,
+        ))
+        .await
+        .unwrap();
+    let custody = listed_history(&h, &sa, &did).await;
+    let records = of_role(&custody, "attestation");
+    assert_eq!(records.len(), 2, "{custody:#}");
+    assert!(
+        records
+            .iter()
+            .all(|r| r["rotationId"] != rotation_id.as_str())
+    );
+}
+
+/// Step 10f, CONVENTIONS §10.2: retiring the successor before the switch
+/// closes the record as an abort; `keys/list` states it `aborted`, exactly,
+/// as one record.
+#[tokio::test]
+async fn step_10f_an_abort_closes_the_rotations_record() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation_id = rotated["rotation"]["rotationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new = rotated["rotation"]["successors"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, applied) = retire(
+        &h,
+        &sa,
+        json!({ "did": did, "verificationMethod": new, "role": "operational" }),
+    )
+    .await;
+    let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
+    let end = rec.ended.as_ref().expect("closed");
+    assert_eq!(end.cause, EndCause::SuccessorRetired);
+    assert_eq!(
+        end.in_version_id.as_deref(),
+        applied["newVersionId"].as_str()
+    );
+
+    let custody = listed_history(&h, &sa, &did).await;
+    let records = of_role(&custody, "operational");
+    assert_eq!(records.len(), 1, "{custody:#}");
+    assert_eq!(records[0]["state"], "aborted");
+    assert_eq!(rfc3339_secs(&records[0]["endedAt"]), end.at);
+    assert_eq!(records[0]["endedInVersionId"], applied["newVersionId"]);
+}
+
+/// Step 10f: the VTA's own retirement at `overlapUntil` closes the record,
+/// recognised as such; `keys/list` states the rotation `completed` at
+/// `overlapUntil`, the retirement entry named.
+#[tokio::test]
+async fn step_10f_auto_retire_closes_the_rotations_record() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    grant(&h, &sa, Role::Admin, &[]).await;
+    let (did, _) = h.create(&sa).await;
+    let (_, _, rotation_id) = rotated_past_overlap(&h, &sa, &did, "attestation", None).await;
+    let done = auto_retire_pass(&h).await;
+    let AutoRetired::Applied { version_id } = &done[0].1 else {
+        panic!("{done:?}");
+    };
+    let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
+    let end = rec.ended.as_ref().expect("closed");
+    assert_eq!(end.cause, EndCause::PredecessorsAutoRetired);
+    assert_eq!(end.in_version_id.as_deref(), Some(version_id.as_str()));
+
+    let custody = listed_history(&h, &sa, &did).await;
+    let records = of_role(&custody, "attestation");
+    assert_eq!(records.len(), 1, "{custody:#}");
+    assert_eq!(records[0]["state"], "completed");
+    assert_eq!(records[0]["endedInVersionId"], version_id.as_str());
+    assert_eq!(rfc3339_secs(&records[0]["endedAt"]), rec.overlap_until);
+}
+
+/// Step 10f: the record is history, and the backup carries it — a row of the
+/// backed-up `keys` keyspace, exported as it is stored.
+#[tokio::test]
+async fn step_10f_the_rotation_record_is_in_the_backup() {
+    use base64::Engine;
+    use vta_sdk::protocols::backup_management::types::BackupEnvironment;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let (_, rotated) = h
+        .rotate(&sa, ROTATE, json!({ "did": did, "role": "operational" }))
+        .await;
+    let rotation_id = rotated["rotation"]["rotationId"].as_str().unwrap();
+    let row = crate::operations::dids::role_keys::rotation_record_key(&did, rotation_id);
+    let stored = h.state.keys_ks.get_raw(row.clone()).await.unwrap().unwrap();
+    assert!(!vta_keyspaces::is_environment_bound(
+        vta_keyspaces::KEYS,
+        row.as_bytes()
+    ));
+
+    let access = h.state.backup_access();
+    let config = access.config.read().await.clone();
+    let password = "rotation-record-backup";
+    let envelope = vta_backup::ops::export_backup(
+        &vta_backup::BackupTarget {
+            store: access.store,
+            environment: if access.store.is_sealed() {
+                BackupEnvironment::Hardened
+            } else {
+                BackupEnvironment::Plain
+            },
+        },
+        access.seed_store,
+        &config,
+        &crate::test_support::super_admin_claims(),
+        password,
+        false,
+    )
+    .await
+    .unwrap();
+    let payload = vta_backup::ops::decrypt_backup(&envelope, password).unwrap();
+    let keys = payload
+        .keyspaces
+        .iter()
+        .find(|k| k.name == vta_keyspaces::KEYS)
+        .unwrap();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let carried = keys
+        .rows
+        .iter()
+        .find(|(k, _)| b64.decode(k).unwrap() == row.as_bytes())
+        .expect("the record is exported");
+    assert_eq!(b64.decode(&carried.1).unwrap(), stored.to_vec());
+}

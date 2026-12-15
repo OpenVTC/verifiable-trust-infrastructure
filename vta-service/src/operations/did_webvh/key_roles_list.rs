@@ -36,11 +36,15 @@
 //!   ([`vta_key_roles::listing::planned_rotations`]: `staged`, `overlapping`,
 //!   or `completed` / `aborted` as the history and the clock show it ended)
 //!   in place of its phase-1 entry, which the history alone reads as an
-//!   addition. Rows usually go when a rotation ends (`end_schedules`), but
-//!   not all: a predecessor's row outlives an abort after the switch, and a
-//!   row whose key stays active is kept. A rotation with no row left is read
-//!   from the history alone: nothing else the VTA keeps links its predecessor
-//!   to its successor once its plan and schedules are spent.
+//!   addition. Since step 10f each rotation has a durable record
+//!   (`role_keys::ROTATION_RECORD_PREFIX`), written at its activation and
+//!   closed by the entry that ends it, so an ended rotation is one record —
+//!   its sides paired, `startedAt` and `endedAt` exact — and the retirement
+//!   that ended it is not stated beside it (a revocation for compromise
+//!   still is). A rotation a VTA activated before records were kept is read
+//!   from its schedule rows, which usually go when it ends
+//!   (`end_schedules`), and with none left from the history alone, as an
+//!   addition and a retirement.
 //!
 //! Every refusal is audited as `did.keys.list`, outcome `denied`, with its
 //! code. A successful read is not: it changes nothing (CONVENTIONS §12 lists
@@ -334,6 +338,11 @@ async fn list(
         let mut placed = vec![false; planned.len()];
         let mut published = Vec::new();
         for record in listing::rotations(&versions, &asked) {
+            // The retirement an ended rotation's record names as its end is
+            // stated by that rotation, not beside it (step 10f).
+            if planned.iter().any(|p| p.absorbs(&record)) {
+                continue;
+            }
             if let Some(i) = planned.iter().position(|p| p.supersedes(&record)) {
                 if !placed[i] {
                     placed[i] = true;
@@ -354,8 +363,9 @@ async fn list(
     Ok(response)
 }
 
-/// The planned rotations of `asked` the schedules of the identity's own keys
-/// record (custody projection only, CONVENTIONS §11): each key `held` names is
+/// The planned rotations of `asked` the identity's rotation records (step
+/// 10f) and the schedules of its own keys record (custody projection only,
+/// CONVENTIONS §11): a record wins over rows; each key `held` names is
 /// looked up by its id, never by a caller's, and a row naming another identity
 /// is not this one's. An unreadable row is an error, as everywhere a schedule
 /// is read (VTI-KEY-074).
@@ -367,6 +377,10 @@ async fn planned_rotations(
     version_times: &[i64],
     asked: &[IdentityKeyRole],
 ) -> Result<Vec<listing::PlannedRotation>, AppError> {
+    // The rotations this VTA recorded (step 10f), read by the identity's own
+    // DID; a rotation with none is read from its schedules, as before
+    // records were kept.
+    let records = crate::operations::dids::role_keys::rotation_records_for(keys_ks, did).await?;
     let mut rows = Vec::new();
     for (binding, _) in held {
         if let Some(row) =
@@ -376,11 +390,12 @@ async fn planned_rotations(
             rows.push(row);
         }
     }
-    listing::planned_rotations(
+    listing::planned_rotations_recorded(
         versions,
         version_times,
         asked,
         &rows,
+        &records,
         chrono::Utc::now().timestamp(),
     )
     .map_err(|e| AppError::Internal(format!("read the rotations of {did}: {e}")))

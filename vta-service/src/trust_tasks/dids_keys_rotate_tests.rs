@@ -18,7 +18,7 @@ use crate::operations::did_webvh::key_role_append::{
     self as append, ApplyArgs, ApplyOutcome, ChangePurpose, EntryAuthority, EntryChange, read_head,
 };
 use crate::operations::dids::plans::PlanStore;
-use crate::operations::dids::role_keys::{SCHEDULE_PREFIX, schedule};
+use crate::operations::dids::role_keys::{ROTATION_RECORD_PREFIX, SCHEDULE_PREFIX, schedule};
 use crate::operations::key_custody::require_key_use;
 
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
@@ -371,6 +371,40 @@ impl H {
                 .await
                 .unwrap();
         }
+        // The rotation's record (step 10f) carries the same times.
+        for (key, raw) in self
+            .state
+            .keys_ks
+            .prefix_iter_raw(ROTATION_RECORD_PREFIX)
+            .await
+            .unwrap()
+        {
+            let mut r: Value = serde_json::from_slice(&raw).unwrap();
+            if r["rotationId"] != rotation_id {
+                continue;
+            }
+            for t in ["switchAt", "overlapUntil", "cacheHorizonAt"] {
+                r[t] = json!(r[t].as_i64().unwrap() - secs);
+            }
+            self.state
+                .keys_ks
+                .insert_raw(key, serde_json::to_vec(&r).unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The record of `did`'s rotation `rotation_id` (step 10f).
+    async fn rotation_record(
+        &self,
+        did: &str,
+        rotation_id: &str,
+    ) -> Option<vta_key_roles::rotation_record::KeyRotationRecord> {
+        crate::operations::dids::role_keys::rotation_records_for(&self.state.keys_ks, did)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.rotation_id == rotation_id)
     }
 }
 
@@ -1377,9 +1411,25 @@ async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only
         assert!(!text.contains("privateKey"), "{what}");
     }
 
+    // Step 10f: the custody record carries the exact `startedAt`, from the
+    // rotation's record.
+    let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
+    assert_eq!(
+        Some(rfc3339_secs(&find(&custody).unwrap()["startedAt"])),
+        rec.started_at
+    );
+
     // #3290 review L4: a row naming another identity is not this one's, even
-    // under one of its keys: the rotation is then read from the history
-    // alone.
+    // under one of its keys: with no record (a VTA from before step 10f) the
+    // rotation is then read from the history alone.
+    h.state
+        .keys_ks
+        .remove(crate::operations::dids::role_keys::rotation_record_key(
+            &did,
+            &rotation_id,
+        ))
+        .await
+        .unwrap();
     for (key, raw) in h
         .state
         .keys_ks
