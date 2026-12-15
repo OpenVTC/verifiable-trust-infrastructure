@@ -931,6 +931,20 @@ pub const TASK_KEYS_SIGN_JWS_0_3: &str = spec_uri!(
     "https://trusttasks.org/spec/keys/sign-jws/0.3"
 );
 
+/// `keys/sign-http-message/0.1` — an RFC 9421 HTTP message signature from a
+/// key the VTA holds. The VTA checks every covered component, writes
+/// `created`, `expires`, `alg` and `keyid` itself and builds the signature
+/// base, so the result verifies as an HTTP message signature and as nothing
+/// else.
+/// Payload: [`crate::protocols::key_management::sign_http_message::SignHttpMessagePayload`].
+/// Auth: write, plus the `sign-http-message` capability (`sign` is not
+/// accepted).
+pub const TASK_KEYS_SIGN_HTTP_MESSAGE_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_http_message::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-http-message/0.1"
+);
+
 /// `keys/sign-document/0.3` — `keys/sign-document/0.2`, and an ML-DSA-87 key
 /// signs as `mldsa87-jcs-2024` (ML-DSA-87 over JCS hash data with SHA-512,
 /// `proofValue` base58btc). A signer DID over the 2,048 characters `signerDid`
@@ -5613,6 +5627,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_IMPORT_0_5,
     TASK_KEYS_SET_EXPORTABILITY_0_4,
     TASK_KEYS_EXPORT_SECRET_0_4,
+    TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,

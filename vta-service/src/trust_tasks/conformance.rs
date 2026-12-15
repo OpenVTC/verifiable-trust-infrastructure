@@ -1671,6 +1671,37 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // The specification's worked example (RFC 9421 B.2.6's key and message).
+        (
+            uris::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+            checked!(
+                specs::keys::sign_http_message::v0_1::Payload,
+                specs::keys::sign_http_message::v0_1::Response,
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "keyOwner": OWNER_DID,
+                    "messageType": "request",
+                    "components": [
+                        { "component": "@method", "value": "POST" },
+                        { "component": "@authority", "value": "example.com" },
+                        { "component": "@path", "value": "/foo" },
+                        { "component": "content-digest", "value": "sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:" }
+                    ],
+                    "lifetime": 300,
+                    "tag": "web-bot-auth"
+                }),
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "algorithm": "ed25519",
+                    "label": "sig1",
+                    "signatureInput": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\");created=1618884473;expires=1618884773;alg=\"ed25519\";keyid=\"test-key\";tag=\"web-bot-auth\"",
+                    "signature": "sig1=:98p0K1J7WYdawr7CsBD16MKb+QgPGpGBDzxDT79IVoBBVp6H22E2d8pBwXQkwFBuz2wU+4ml8ZiNxfBB7n8TAA==:",
+                    "signatureBase": "\"@method\": POST\n\"@signature-params\": ()",
+                    "createdAt": "2021-04-20T02:07:53Z",
+                    "expiresAt": "2021-04-20T02:12:53Z"
+                })
+            ),
+        ),
         // ─── keys under owner namespaces (keys/_shared/0.2, VTI-B084) ────
         // Each names another owner's key with `keyOwner` and answers records
         // carrying `owner`, the members 0.1 forbids.

@@ -250,6 +250,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_1, ReadOnly),
+    // The same components build the same base apart from `created`, which the
+    // VTA writes; a retry yields another valid signature over the same
+    // components. Nothing durable beyond the audit row.
+    (trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_2, ReadOnly),
     // The same document and proof configuration hash to the same bytes, and
     // Ed25519 signs them the same way; with `created` left to the VTA a retry
