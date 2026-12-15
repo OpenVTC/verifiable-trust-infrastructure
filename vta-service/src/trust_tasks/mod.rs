@@ -312,6 +312,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
@@ -4540,6 +4541,12 @@ dispatch_table! {
     // update key exactly as 1.0's `document` does.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1 => webvh::handle_dids_update
+        [ Destructive None false ],
+    // 1.2 extends 1.1 (`xwingKeyAgreement`), the same handler, class and —
+    // down the `gated_as` chain — approval rules. Listing or removing the
+    // X-Wing key is a document change and rotates the update key.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2 => webvh::handle_dids_update
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys

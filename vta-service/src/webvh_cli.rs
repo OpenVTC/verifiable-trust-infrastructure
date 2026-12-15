@@ -723,6 +723,7 @@ pub async fn run_edit_did(
         label: body.label,
         expected_version_id: body.expected_version_id,
         scid_also_known_as: body.scid_also_known_as,
+        xwing_key_agreement: body.xwing_key_agreement,
     };
 
     let auth = cli_super_admin();

@@ -490,6 +490,113 @@ pub async fn cmd_webvh_did_scid_alias(
     Ok(())
 }
 
+/// List (`list == true`) or remove the X-Wing key-agreement key of an existing
+/// did:webvh DID (`vta/webvh/dids/update/1.2`, `xwingKeyAgreement`).
+///
+/// The VTA derives the key from the DID's X25519 key-agreement secret
+/// (keys/_shared/0.2 CONVENTIONS §7), so the operator never computes or sends
+/// it. Pinned to the version read here (`expectedVersionId`). Like any
+/// document change it publishes an entry and **rotates the DID's update key**,
+/// and listing it changes what the identity accepts — the confirmation says
+/// both before anything is sent (update 1.2, consent wording).
+pub async fn cmd_webvh_did_xwing_key(
+    client: &VtaClient,
+    did: &str,
+    list: bool,
+    label: Option<String>,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let log = client.get_did_webvh_log(did).await?;
+    let log_str = log.log.ok_or_else(|| -> Box<dyn std::error::Error> {
+        "DID has no published log on the VTA — nothing to update".into()
+    })?;
+    let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
+
+    let verb = if list { "List" } else { "Remove" };
+    eprintln!("{verb} the X-Wing key-agreement key of {did}.");
+    eprintln!(
+        "  This publishes a new log entry and ROTATES the DID's update key: the current \
+         update key stops being able to authorize further changes."
+    );
+    if list {
+        eprintln!(
+            "  Senders that find the key seal to it post-quantum (sealed transfer version 2), \
+             and a holder publishing it refuses a version 1 answer where a task says so \
+             (external/credentials/issue/0.4): counterparts that cannot yet seal version 2 \
+             stop reaching it."
+        );
+    } else {
+        eprintln!(
+            "  Without it, senders seal to the X25519 key alone (sealed transfer version 1)."
+        );
+    }
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+
+    let body = vta_sdk::protocols::did_management::update::UpdateDidWebvhBody {
+        xwing_key_agreement: Some(list),
+        expected_version_id,
+        label: Some(label.unwrap_or_else(|| {
+            if list {
+                "list the X-Wing key-agreement key".into()
+            } else {
+                "remove the X-Wing key-agreement key".into()
+            }
+        })),
+        ..Default::default()
+    };
+    // The same payload on every attempt, so a consent grant (bound to its
+    // digest) is consumed rather than re-asked.
+    let result = match crate::consent::with_consent(|| {
+        let body = body.clone();
+        async move { client.update_did_webvh_by_did(did, body).await }
+    })
+    .await?
+    {
+        Ok(result) => result,
+        Err(crate::consent::ConsentOutcome::Resolved) => {
+            eprintln!("Not approved — the request was denied or expired. Nothing was published.");
+            return Ok(());
+        }
+        Err(crate::consent::ConsentOutcome::TimedOut) => {
+            eprintln!(
+                "Gave up waiting. The request is still pending, so approving on your device and \
+                 re-running this command will publish it."
+            );
+            return Ok(());
+        }
+    };
+    println!(
+        "X-Wing key-agreement key {}.",
+        match result.xwing_key_agreement {
+            Some(true) => "listed",
+            Some(false) => "removed",
+            None => "updated",
+        }
+    );
+    println!("  DID:             {}", result.did);
+    println!("  New version ID:  {}", result.new_version_id);
+    println!(
+        "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
+        result.update_keys_count
+    );
+    println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
+    if client.vta_did() == Some(result.did.as_str()) {
+        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
+    } else {
+        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
+    }
+    Ok(())
+}
+
 // ── DID commands ────────────────────────────────────────────────────
 
 pub async fn cmd_webvh_did_create(

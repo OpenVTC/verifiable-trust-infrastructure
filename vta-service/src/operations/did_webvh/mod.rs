@@ -57,6 +57,7 @@ pub use servers::{
     list_webvh_server_domains, list_webvh_servers, reconcile_webvh_server_dids,
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
+pub(crate) use update::publishes_xwing_key_agreement;
 pub use update::{
     AgentNameVerb, Commit, DID_NOT_REACHABLE, RotateDidWebvhKeysOptions, StagedRotationRecovery,
     UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op,

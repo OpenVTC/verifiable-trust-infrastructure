@@ -287,9 +287,9 @@ impl VtaClient {
     /// Apply a generic update to an existing webvh DID, identified by the DID
     /// itself.
     ///
-    /// Sends canonical `webvh/dids/update/1.0` on **every** transport, or
-    /// `1.1` when `body.scid_also_known_as` is set — the one member 1.0 does
-    /// not have. An unset member keeps the request a 1.0 request, so it still
+    /// Sends canonical `webvh/dids/update/1.0` on **every** transport, `1.1`
+    /// when `body.scid_also_known_as` is set — the one member 1.0 does not
+    /// have — or `1.2` when `body.xwing_key_agreement` is. An unset member keeps the request a 1.0 request, so it still
     /// reaches a VTA that serves only 1.0 (the same rule as
     /// [`create_did_webvh_presented`](Self::create_did_webvh_presented) and
     /// `create/1.2`).
@@ -554,12 +554,15 @@ pub fn flatten_with_did<T: serde::Serialize>(
     Ok(serde_json::Value::Object(map))
 }
 
-/// The `vta/webvh/dids/update` version a body needs: `1.1` when it sets
-/// `scidAlsoKnownAs`, the one member 1.0 does not define, and `1.0` otherwise.
+/// The `vta/webvh/dids/update` version a body needs: `1.2` when it sets
+/// `xwingKeyAgreement`, `1.1` when it sets `scidAlsoKnownAs` (the one member
+/// 1.0 does not define), and `1.0` otherwise — the oldest that carries it.
 pub fn update_task_for(
     body: &crate::protocols::did_management::update::UpdateDidWebvhBody,
 ) -> &'static str {
-    if body.scid_also_known_as.is_some() {
+    if body.xwing_key_agreement.is_some() {
+        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
+    } else if body.scid_also_known_as.is_some() {
         crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1
     } else {
         crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0
@@ -591,6 +594,21 @@ mod update_version_tests {
                     ..Default::default()
                 }),
                 TASK_WEBVH_DIDS_UPDATE_1_1
+            );
+        }
+    }
+
+    /// The X-Wing key is a 1.2 member, alone or beside the alias.
+    #[test]
+    fn the_xwing_key_selects_1_2() {
+        for (on, alias) in [(true, None), (false, Some(true))] {
+            assert_eq!(
+                update_task_for(&UpdateDidWebvhBody {
+                    xwing_key_agreement: Some(on),
+                    scid_also_known_as: alias,
+                    ..Default::default()
+                }),
+                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
             );
         }
     }

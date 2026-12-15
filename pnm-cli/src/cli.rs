@@ -4123,6 +4123,39 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// List or remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.2`).
+    ///
+    /// The key is not a new one: the VTA derives it from the DID's X25519
+    /// key-agreement secret (keys/_shared/0.2 CONVENTIONS §7), so whoever holds
+    /// that secret opens what is sealed to it, and lists it after the X25519
+    /// key. A party publishing it receives the post-quantum sealed transfer
+    /// (version 2) — and refuses a version 1 answer where a task says so. Like
+    /// any document change this publishes an entry and ROTATES the DID's update
+    /// key.
+    #[command(group(
+        clap::ArgGroup::new("xwing")
+            .required(true)
+            .args(["list", "remove"])
+    ))]
+    XwingKeyDid {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List the derived X-Wing key under `keyAgreement`.
+        #[arg(long, visible_alias = "on")]
+        list: bool,
+        /// Remove every X-Wing key-agreement method.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// Register an existing serverless WebVH DID with a webvh hosting server.
     ///
     /// Pushes the local `did.jsonl` to the host atomically (single
@@ -4544,6 +4577,39 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// List or remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.2`).
+    ///
+    /// The key is not a new one: the VTA derives it from the DID's X25519
+    /// key-agreement secret (keys/_shared/0.2 CONVENTIONS §7), so whoever holds
+    /// that secret opens what is sealed to it, and lists it after the X25519
+    /// key. A party publishing it receives the post-quantum sealed transfer
+    /// (version 2) — and refuses a version 1 answer where a task says so. Like
+    /// any document change this publishes an entry and ROTATES the DID's update
+    /// key.
+    #[command(group(
+        clap::ArgGroup::new("xwing")
+            .required(true)
+            .args(["list", "remove"])
+    ))]
+    XwingKey {
+        /// The DID (its did:webvh or did:scid form).
+        #[arg(long)]
+        did: String,
+        /// List the derived X-Wing key under `keyAgreement`.
+        #[arg(long, visible_alias = "on")]
+        list: bool,
+        /// Remove every X-Wing key-agreement method.
+        #[arg(long, visible_alias = "off")]
+        remove: bool,
+        /// Audit label for this update.
+        #[arg(long)]
+        label: Option<String>,
+        /// Skip the "Publish?" confirmation prompt. `--yes`, as on every
+        /// other command; `--no-confirm` is still accepted (#2591).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// Register an existing serverless DID with a registered
     /// DID-hosting server.
     ///
@@ -4753,6 +4819,19 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     label,
                     no_confirm,
                 } => WebvhCommands::ScidAliasDid {
+                    did,
+                    list,
+                    remove,
+                    label,
+                    no_confirm,
+                },
+                DidMgmtDidCommands::XwingKey {
+                    did,
+                    list,
+                    remove,
+                    label,
+                    no_confirm,
+                } => WebvhCommands::XwingKeyDid {
                     did,
                     list,
                     remove,

@@ -86,6 +86,21 @@ pub struct UpdateDidWebvhBody {
     /// sends 1.1 only when this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_also_known_as: Option<bool>,
+    /// `vta/webvh/dids/update/1.2`: list (`Some(true)`) or remove
+    /// (`Some(false)`) the `XWingKeyAgreementKey2026` method whose key the VTA
+    /// derives from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
+    /// CONVENTIONS §7). The caller never computes or sends the key. Applied to
+    /// `document` when one is supplied, otherwise to the current document.
+    /// Changing it publishes an entry and so **rotates the update key**.
+    ///
+    /// Listing it changes what the identity accepts: a recipient publishing an
+    /// X-Wing key refuses a sealed-transfer version 1 answer where a task says
+    /// so (`external/credentials/issue/0.4` consumer item 6).
+    ///
+    /// `None` leaves X-Wing methods alone; the SDK sends 1.2 only when this is
+    /// set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_key_agreement: Option<bool>,
 }
 
 /// Caller-supplied parameters for a rotate-keys call.
@@ -152,6 +167,11 @@ pub struct UpdateDidWebvhResultBody {
     /// when [`Self::scid_also_known_as`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_did_url: Option<String>,
+    /// `vta/webvh/dids/update/1.2`: whether the published document lists an
+    /// `XWingKeyAgreementKey2026` method. A 1.2 response always carries it;
+    /// `None` from an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_key_agreement: Option<bool>,
 }
 
 #[cfg(test)]
@@ -178,6 +198,7 @@ mod tests {
             label: Some("rotate after audit".into()),
             expected_version_id: None,
             scid_also_known_as: None,
+            xwing_key_agreement: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         let restored: UpdateDidWebvhBody = serde_json::from_str(&json).unwrap();
@@ -226,6 +247,7 @@ mod tests {
             serverless: true,
             scid_also_known_as: None,
             scid_did_url: None,
+            xwing_key_agreement: None,
         };
         let json = serde_json::to_string(&r).unwrap();
         let restored: UpdateDidWebvhResultBody = serde_json::from_str(&json).unwrap();
@@ -409,6 +431,7 @@ mod casing_tests {
             serverless: false,
             scid_also_known_as: None,
             scid_did_url: None,
+            xwing_key_agreement: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         assert!(v.get("scidAlsoKnownAs").is_none() && v.get("scidDidUrl").is_none());

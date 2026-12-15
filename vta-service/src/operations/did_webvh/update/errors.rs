@@ -99,12 +99,20 @@ pub enum UpdateDidWebvhError {
     #[error("scidAliasRequired: {0}")]
     ScidAliasRequired(String),
 
-    /// A `scidAlsoKnownAs` update whose resulting document and parameters equal
+    /// A `scidAlsoKnownAs` or `xwingKeyAgreement` update whose resulting document and parameters equal
     /// the latest entry's. Nothing is published and the update key is not
     /// rotated. `vta/webvh/dids/update/1.1` answers with its declared
     /// `noChange`.
     #[error("noChange: {0}")]
     NoChange(String),
+
+    /// `xwingKeyAgreement: true`, but the document does not list exactly one
+    /// X25519 key-agreement method whose secret this VTA holds, so there is no
+    /// key to derive the X-Wing key from. Nothing is published.
+    /// `vta/webvh/dids/update/1.2` answers with its declared
+    /// `xwingKeyUnavailable`.
+    #[error("xwingKeyUnavailable: {0}")]
+    XwingKeyUnavailable(String),
 
     /// The DID is a key-role identity, whose history only the key-role log
     /// append writes (`vta/dids/*`; VTI-KEY-113, VTI-KEY-180). Refused on
@@ -181,9 +189,9 @@ impl From<UpdateDidWebvhError> for AppError {
             // Kept as the variant's own text: the declared code leads it, so an
             // operator on a path that cannot answer with the code (a 1.0
             // request, a consent dry-run) still reads which refusal it was.
-            e @ (UpdateDidWebvhError::ScidAliasRequired(_) | UpdateDidWebvhError::NoChange(_)) => {
-                AppError::Validation(e.to_string())
-            }
+            e @ (UpdateDidWebvhError::ScidAliasRequired(_)
+            | UpdateDidWebvhError::NoChange(_)
+            | UpdateDidWebvhError::XwingKeyUnavailable(_)) => AppError::Validation(e.to_string()),
             UpdateDidWebvhError::Library(msg)
             | UpdateDidWebvhError::Publish(msg)
             | UpdateDidWebvhError::Persistence(msg) => AppError::Internal(msg),

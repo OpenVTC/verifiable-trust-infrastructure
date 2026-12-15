@@ -909,24 +909,26 @@ async fn run_update(
             record.did
         )));
     }
+    let custody = super::xwing::Custody {
+        context_id: &record.context_id,
+        contexts_ks,
+        keys_ks,
+        engine: key_engine,
+        audit,
+        actor: &auth.did,
+        channel,
+    };
     // An X-Wing key-agreement method in the document must be the key this
-    // VTA's X25519 key-agreement secret derives, never one the caller chose
-    // (keys/_shared/0.2 CONVENTIONS §7). A rotation's document passes: its
-    // X25519 key is not the one the record holds yet, and the rotation
-    // derived the X-Wing key from the new one itself.
-    if let Some(doc) = &new_doc {
-        super::xwing::check_caller_document(
-            doc,
-            &record.did,
-            &record.context_id,
-            contexts_ks,
-            keys_ks,
-            key_engine,
-            audit,
-            &auth.did,
-            channel,
-        )
-        .await?;
+    // VTA's X25519 key-agreement secret derives, never one the caller chose,
+    // listed after the X25519 key (keys/_shared/0.2 CONVENTIONS §7; update 1.2
+    // item 4). A rotation's document passes the key check: its X25519 key is
+    // not the one the record holds yet, and the rotation derived the X-Wing
+    // key from the new one itself. With `xwingKeyAgreement` set, step 4d
+    // replaces or removes such a method instead (items 2 and 3).
+    if let Some(doc) = &new_doc
+        && opts.xwing_key_agreement.is_none()
+    {
+        super::xwing::check_caller_document(doc, &record.did, &custody).await?;
     }
     if let Some(ref w) = opts.witnesses {
         validate_witnesses(w, did_resolver).await?;
@@ -1164,6 +1166,19 @@ async fn run_update(
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
+    // 4d. The X-Wing key-agreement key (`vta/webvh/dids/update/1.2`,
+    //     keys/_shared/0.2 CONVENTIONS §7). Applied like the alias, to the
+    //     document the alias step left: a change goes through `new_doc` and so
+    //     rotates the update key; a request leaving the document as it is sets
+    //     none.
+    if let Some(list) = opts.xwing_key_agreement {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        super::xwing::apply(&mut doc, &record.did, list, &custody).await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    }
     // A presented did:scid identity keeps its alias, whichever way the request
     // would drop it — `scidAlsoKnownAs: false`, or a `document` without it,
     // with or without `scidAlsoKnownAs` (update 1.1 item 4).
@@ -1183,10 +1198,10 @@ async fn run_update(
             )));
         }
     }
-    // An alias request that would publish an entry identical to the latest —
-    // same document, same parameters — publishes nothing and rotates nothing
-    // (update 1.1 item 5).
-    if opts.scid_also_known_as.is_some() {
+    // An alias or X-Wing request that would publish an entry identical to the
+    // latest — same document, same parameters — publishes nothing and rotates
+    // nothing (update 1.1 item 5, update 1.2 item 5).
+    if opts.scid_also_known_as.is_some() || opts.xwing_key_agreement.is_some() {
         let document_unchanged = new_doc.as_ref().is_none_or(|d| *d == prior_document);
         let witnesses_unchanged = opts.witnesses.as_ref().is_none_or(|w| {
             serde_json::to_value(w).ok()
@@ -1209,15 +1224,21 @@ async fn run_update(
             && ttl_unchanged
             && pre_rotation_unchanged
         {
+            let states = |set: Option<bool>, what: &str| {
+                set.map(|on| format!("{} {what}", if on { "lists" } else { "omits" }))
+            };
+            let already = [
+                states(opts.scid_also_known_as, "its did:scid alias"),
+                states(opts.xwing_key_agreement, "the derived X-Wing key"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and ");
             return Err(UpdateDidWebvhError::NoChange(format!(
-                "{} already {} its did:scid alias and nothing else would change; nothing was \
-                 published and the update key was not rotated",
+                "{} already {already} and nothing else would change; nothing was published \
+                 and the update key was not rotated",
                 record.did,
-                if opts.scid_also_known_as == Some(true) {
-                    "lists"
-                } else {
-                    "omits"
-                }
             )));
         }
     }
@@ -1870,6 +1891,7 @@ async fn run_update(
         // without these members.
         scid_also_known_as: None,
         scid_did_url: None,
+        xwing_key_agreement: None,
     }))
 }
 

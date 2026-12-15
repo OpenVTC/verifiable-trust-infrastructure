@@ -83,6 +83,13 @@ pub struct UpdateDidWebvhOptions {
     /// change nothing into `NoChange`. See `scid_alias`.
     #[serde(default)]
     pub scid_also_known_as: Option<bool>,
+    /// `vta/webvh/dids/update/1.2`: list (`Some(true)`) or remove
+    /// (`Some(false)`) the X-Wing key-agreement method derived from the DID's
+    /// X25519 key-agreement secret, applied to [`Self::document`] or, absent
+    /// one, to the current document. `Some(_)` also turns an update that would
+    /// change nothing into `NoChange`. See `xwing::apply`.
+    #[serde(default)]
+    pub xwing_key_agreement: Option<bool>,
 }
 
 // `UpdateDidWebvhResult` is now an alias for
