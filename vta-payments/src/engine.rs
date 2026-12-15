@@ -673,7 +673,23 @@ async fn resolve(
             Step::TryLater(Wait::RailUnavailable)
         };
     };
-    let found = match rail.lookup(&record.reference).await {
+    // With the request it was minted by, where the record still has it: a
+    // provider may only be able to find a credential that way.
+    let request = match (&record.route, &record.quote, record.credential_expires_at) {
+        (Some(chosen), Some(quote), Some(expires_at)) => Some(MintRequest {
+            key: record.reference.clone(),
+            provider_reference: chosen.provider_reference.clone(),
+            amount: quote.amount.clone(),
+            seller: quote.seller.provider_account.clone(),
+            expires_at,
+        }),
+        _ => None,
+    };
+    let looked_up = match &request {
+        Some(request) => rail.lookup_request(request).await,
+        None => rail.lookup(&record.reference).await,
+    };
+    let found = match looked_up {
         Ok(found) => found,
         Err(_) => return Step::TryLater(Wait::RailUnavailable),
     };

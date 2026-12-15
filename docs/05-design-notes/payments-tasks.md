@@ -191,11 +191,22 @@ growing an allowlist.
   the foreign-fetch profile (timeouts, public addresses only, capped body,
   no redirects).
   - Deps: W3.
-- [ ] **M2 — The Stripe client.** Our own, over the workspace HTTP client;
-  restricted keys; the guard on every response.
-- [ ] **M3 — The Stripe account rail.**
+- [x] **M2 — The Stripe client.** `stripe::StripeRail::call`: our own, over
+  `HttpFetch`; restricted keys only (a secret key is refused at
+  construction); the API version pinned; the guard on every response.
+- [x] **M3 — The Stripe account rail.** `stripe::StripeRail`: enrolment on
+  Stripe's hosted page, a Shared Payment Token limited to the seller, amount
+  and expiry under the payment's reference as the idempotency key, revoke,
+  and lookup by repeating the request (`Rail::lookup_request`).
+  **Written from the published reference and not run against Stripe.** The
+  open points are marked `UNVERIFIED` in the module: the API version, the
+  unit of `max_amount`, `expand[]=setup_intent`, where a charge id comes
+  from, and reading token events. `conformance::run` has not been run on it.
+  - Verify: `cargo test -p vta-payments stripe` (a scripted `HttpFetch`).
 - [ ] **M4 — The Link rail.**
-- [ ] **M5 — The seller sandbox run.**
+- [ ] **M5 — The sandbox run.** `conformance::run` on `StripeRail` and an
+  MPP payment end to end against a Stripe sandbox; settle every
+  `UNVERIFIED` point. Needs a Stripe test account and restricted key.
 
 ## P1d: the agent
 

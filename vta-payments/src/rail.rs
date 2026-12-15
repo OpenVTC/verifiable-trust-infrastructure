@@ -344,6 +344,17 @@ pub trait Rail: Send + Sync {
     /// and to a crash between sending and recording.
     async fn lookup(&self, key: &PaymentReference) -> Result<Option<ProviderRecord>, RailError>;
 
+    /// [`lookup`](Self::lookup), given the request the credential was minted
+    /// with. A provider that cannot find a credential by its key alone
+    /// answers from the request, which a caller that still holds it passes
+    /// here; `None` still means that no credential exists for the key.
+    async fn lookup_request(
+        &self,
+        request: &MintRequest,
+    ) -> Result<Option<ProviderRecord>, RailError> {
+        self.lookup(&request.key).await
+    }
+
     /// What has happened at the provider since `since`.
     async fn events(&self, since: Cursor) -> Result<EventPage, RailError>;
 }

@@ -34,6 +34,8 @@
 //!   pays a seller over MPP through an [`http::HttpFetch`].
 //! - [`service`]: [`service::Payments`], the `payments/*` tasks over the core:
 //!   who may do what, the wire mapping, the audit row before each change.
+//! - [`stripe`]: the Stripe account rail (Shared Payment Tokens). Written
+//!   from the published reference and **not yet run against Stripe**.
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -75,6 +77,7 @@ pub mod service;
 pub mod simulated;
 pub mod simulated_seller;
 pub mod store;
+pub mod stripe;
 pub mod wallet_link;
 
 #[cfg(test)]
