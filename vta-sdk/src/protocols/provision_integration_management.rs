@@ -82,6 +82,17 @@ pub const CANONICAL_PROVISION_INTEGRATION_0_4: &str =
 pub const CANONICAL_PROVISION_INTEGRATION_0_4_RESULT: &str =
     "https://trusttasks.org/spec/provision/integration/0.4#response";
 
+/// Inbound VP + provisioning options — canonical Trust Task URI, v0.5: 0.4
+/// plus the holder's `mlKem1024Key` in the VP, asking for the post-quantum
+/// sealed transfer v3 (ML-KEM-1024). A VP carries at most one of `kemKey`
+/// and `mlKem1024Key`. The response is 0.3's.
+pub const CANONICAL_PROVISION_INTEGRATION_0_5: &str =
+    "https://trusttasks.org/spec/provision/integration/0.5";
+
+/// Outbound sealed bundle + summary — canonical Trust Task URI, v0.5.
+pub const CANONICAL_PROVISION_INTEGRATION_0_5_RESULT: &str =
+    "https://trusttasks.org/spec/provision/integration/0.5#response";
+
 /// Match the result URI to whichever request URI the caller used.
 /// Centralised here so the routing decision lives next to the URI
 /// constants — handlers downstream just call this.
@@ -147,6 +158,7 @@ pub enum ProvisionSpecVersion {
     V0_2,
     V0_3,
     V0_4,
+    V0_5,
 }
 
 impl ProvisionSpecVersion {
@@ -157,7 +169,7 @@ impl ProvisionSpecVersion {
     /// gets forgotten: `request_uri` below is an exhaustive `match`, so a new
     /// variant cannot compile without an entry, but nothing forced the
     /// corresponding *inbound* mapping to move — and at 0.3 it did not.
-    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3, Self::V0_4];
+    pub const ALL: &'static [Self] = &[Self::V0_1, Self::V0_2, Self::V0_3, Self::V0_4, Self::V0_5];
 
     /// The version every client in this workspace dispatches under.
     ///
@@ -174,14 +186,16 @@ impl ProvisionSpecVersion {
     /// that [`request_body_for_version`] and `is_v0_1` case bodies for, and
     /// they are public API. What they no longer are is something a client
     /// picks.
-    pub const CURRENT: Self = Self::V0_4;
+    pub const CURRENT: Self = Self::V0_5;
 
-    /// The version to send `req` under: [`CURRENT`](Self::CURRENT) when its VP
-    /// carries `kemKey`, which only 0.4 admits, and 0.3 when it does not — a
-    /// classical request means the same at both, and 0.3 still reaches a VTA
-    /// that serves nothing newer.
+    /// The oldest version that admits what `req`'s VP carries: 0.5 for an
+    /// `mlKem1024Key` (sealed transfer v3), 0.4 for a `kemKey` (v2), and 0.3
+    /// for neither — a request means the same at every version that admits
+    /// it, and the oldest reaches the most VTAs.
     pub fn for_request(req: &ProvisionIntegrationRequest) -> Self {
-        if req.request.get("kemKey").is_some() {
+        if req.request.get("mlKem1024Key").is_some() {
+            Self::V0_5
+        } else if req.request.get("kemKey").is_some() {
             Self::V0_4
         } else {
             Self::V0_3
@@ -195,6 +209,7 @@ impl ProvisionSpecVersion {
             ProvisionSpecVersion::V0_2 => CANONICAL_PROVISION_INTEGRATION_0_2,
             ProvisionSpecVersion::V0_3 => CANONICAL_PROVISION_INTEGRATION_0_3,
             ProvisionSpecVersion::V0_4 => CANONICAL_PROVISION_INTEGRATION_0_4,
+            ProvisionSpecVersion::V0_5 => CANONICAL_PROVISION_INTEGRATION_0_5,
         }
     }
 
@@ -211,6 +226,7 @@ impl ProvisionSpecVersion {
             ProvisionSpecVersion::V0_2 => CANONICAL_PROVISION_INTEGRATION_0_2_RESULT,
             ProvisionSpecVersion::V0_3 => CANONICAL_PROVISION_INTEGRATION_0_3_RESULT,
             ProvisionSpecVersion::V0_4 => CANONICAL_PROVISION_INTEGRATION_0_4_RESULT,
+            ProvisionSpecVersion::V0_5 => CANONICAL_PROVISION_INTEGRATION_0_5_RESULT,
         }
     }
 
@@ -386,12 +402,14 @@ mod tests {
             ProvisionSpecVersion::V0_2,
             ProvisionSpecVersion::V0_3,
             ProvisionSpecVersion::V0_4,
+            ProvisionSpecVersion::V0_5,
         ] {
             match v {
                 ProvisionSpecVersion::V0_1
                 | ProvisionSpecVersion::V0_2
                 | ProvisionSpecVersion::V0_3
-                | ProvisionSpecVersion::V0_4 => {}
+                | ProvisionSpecVersion::V0_4
+                | ProvisionSpecVersion::V0_5 => {}
             }
             assert!(
                 ProvisionSpecVersion::ALL.contains(&v),

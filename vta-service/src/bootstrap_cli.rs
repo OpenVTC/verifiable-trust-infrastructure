@@ -126,10 +126,15 @@ pub async fn run_seal(
 pub async fn run_request(
     out_path: PathBuf,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     seed_dir: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let seed_dir = resolve_seed_dir(seed_dir)?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&seed_dir, label)?;
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_for(
+        &seed_dir,
+        label,
+        suite.requested(),
+    )?;
 
     let json = serde_json::to_string_pretty(&created.request)?;
     std::fs::write(&out_path, json.as_bytes())
@@ -140,6 +145,7 @@ pub async fn run_request(
     eprintln!("  Bundle-Id:  {}", created.bundle_id_hex);
     eprintln!("  Client DID: {}", created.request.client_did);
     eprintln!("  Seed saved: {}", created.secret_path.display());
+    eprintln!("  Suite:      {}", suite.describe());
     eprintln!();
     eprintln!("Hand the request to the VTA operator. They will return an armored bundle.");
     eprintln!("Verify the SHA-256 digest they print to you out-of-band, then run:");
@@ -166,6 +172,7 @@ pub async fn run_provision_request(
     admin_template: Option<String>,
     validity_hours: f64,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     seed_dir: Option<PathBuf>,
     out_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -180,7 +187,9 @@ pub async fn run_provision_request(
     // Positive and finite (checked above); `as` saturates a value too large.
     let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
-    let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
+    let mut builder = ProvisionRequestBuilder::new(template)
+        .validity(validity)
+        .sealed_transfer_suite(suite.requested());
     for raw in &vars {
         let (k, v) = parse_var(raw)?;
         builder = builder.var(k, v);

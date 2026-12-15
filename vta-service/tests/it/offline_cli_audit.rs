@@ -401,7 +401,7 @@ fn offline_request(
     let request = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
         &consumer_dir,
         None,
-        false,
+        vta_sdk::sealed_transfer::RequestedSuite::V2,
         accepts,
     )
     .expect("bootstrap request");

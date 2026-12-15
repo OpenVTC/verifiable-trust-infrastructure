@@ -550,6 +550,10 @@ enum BootstrapCommands {
         /// Optional human-readable label visible to the operator.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
     },
     /// Open an armored sealed bundle returned by the producer.
     ///
@@ -1266,14 +1270,19 @@ fn community_did_offline(
     })
 }
 
-/// `cnm bootstrap request --out <PATH> [--label <NAME>]`
+/// `cnm bootstrap request --out <PATH> [--label <NAME>] [--suite <v1|v2|v3>]`
 fn bootstrap_request(
     out: std::path::PathBuf,
     label: Option<String>,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_dir =
         config::config_dir().map_err(|e| format!("could not resolve config dir: {e}"))?;
-    let created = vta_cli_common::sealed_consumer::create_bootstrap_request(&config_dir, label)?;
+    let created = vta_cli_common::sealed_consumer::create_bootstrap_request_for(
+        &config_dir,
+        label,
+        suite.requested(),
+    )?;
     let json = serde_json::to_string_pretty(&created.request)?;
     std::fs::write(&out, json.as_bytes())?;
 
@@ -1283,6 +1292,7 @@ fn bootstrap_request(
     println!("  Bundle-Id:  {}", created.bundle_id_hex);
     println!("  Client DID: {client_did}");
     println!("  Seed saved: {}", created.secret_path.display());
+    println!("  Suite:      {}", suite.describe());
     println!();
     println!("Hand the request to the operator. They return an armored sealed bundle.");
     println!("Verify the SHA-256 digest they print to you out-of-band, then run:");
@@ -2027,7 +2037,9 @@ async fn main() {
             }
         }
         Commands::Bootstrap { command } => match command {
-            BootstrapCommands::Request { out, label } => bootstrap_request(out, label),
+            BootstrapCommands::Request { out, label, suite } => {
+                bootstrap_request(out, label, suite)
+            }
             BootstrapCommands::Open {
                 bundle,
                 expect_digest,

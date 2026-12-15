@@ -536,6 +536,10 @@ enum BootstrapCommands {
         /// Optional human-readable label echoed back in the request.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Override the default seed cache directory
         /// (`~/.config/vta/bootstrap-secrets/`). Useful in CI or sealed
         /// images where `$HOME` isn't writable.
@@ -653,6 +657,10 @@ enum BootstrapCommands {
         /// Free-form human label echoed back in audit logs.
         #[arg(long)]
         label: Option<String>,
+        /// The sealed-transfer suite to ask for: v2 (X-Wing, the default),
+        /// v3 (ML-KEM-1024, for a producer that seals it) or v1.
+        #[arg(long, value_enum, default_value_t)]
+        suite: vta_cli_common::sealed_consumer::SuiteArg,
         /// Override the default seed cache directory
         /// (`~/.config/vta/bootstrap-secrets/`). Must match the
         /// `--seed-dir` passed to `vta bootstrap open` on the same host.
@@ -2510,8 +2518,9 @@ async fn main() {
                 BootstrapCommands::Request {
                     out,
                     label,
+                    suite,
                     seed_dir,
-                } => bootstrap_cli::run_request(out, label, seed_dir).await,
+                } => bootstrap_cli::run_request(out, label, suite, seed_dir).await,
                 BootstrapCommands::Open {
                     bundle,
                     expect_digest,
@@ -2535,6 +2544,7 @@ async fn main() {
                     admin_template,
                     validity_hours,
                     label,
+                    suite,
                     seed_dir,
                     out,
                 } => {
@@ -2545,6 +2555,7 @@ async fn main() {
                         admin_template,
                         validity_hours,
                         label,
+                        suite,
                         seed_dir,
                         out,
                     )

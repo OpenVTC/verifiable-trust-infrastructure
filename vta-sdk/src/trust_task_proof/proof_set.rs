@@ -1171,4 +1171,105 @@ mod tests {
             ProofSetError::NotAnObject
         );
     }
+
+    // ─── Proof sets made by vta-signing (VTI-KEY-103, VTI-KEY-222) ──────
+
+    /// `vta-signing`'s Ed25519 and ML-DSA-44 attestation keys under
+    /// [`ISSUER`], the `vta-key-roles` template's pair, with the resolver
+    /// their DID document would give.
+    fn vta_signing_attestation_keys() -> (
+        vta_signing::SigningSecret,
+        vta_signing::SigningSecret,
+        FixedKeys,
+    ) {
+        use affinidi_secrets_resolver::secrets::KeyType;
+        use vta_signing::Signer as _;
+        let ed = vta_signing::SigningSecret::ed25519([0x51; 32]);
+        let ml = vta_signing::SigningSecret::ml_dsa_from_seed(
+            vta_signing::Algorithm::MlDsa44,
+            &[0x52; 32],
+        )
+        .expect("an ML-DSA-44 seed");
+        let resolver = FixedKeys(vec![
+            (
+                format!("{ISSUER}#attest-ed"),
+                ResolvedKey::new(KeyType::Ed25519, ed.public_key().as_bytes().to_vec()),
+            ),
+            (
+                format!("{ISSUER}#attest-mldsa"),
+                ResolvedKey::new(KeyType::MlDsa44, ml.public_key().as_bytes().to_vec()),
+            ),
+        ]);
+        (ed, ml, resolver)
+    }
+
+    fn vta_signing_set(
+        ed: &vta_signing::SigningSecret,
+        ml: &vta_signing::SigningSecret,
+    ) -> JsonValue {
+        let ed_vm = format!("{ISSUER}#attest-ed");
+        let ml_vm = format!("{ISSUER}#attest-mldsa");
+        vta_signing::di::sign_proof_set(
+            &[(ed, ed_vm.as_str()), (ml, ml_vm.as_str())],
+            &credential(ISSUER),
+            "2026-12-15T00:00:00Z",
+        )
+        .expect("a proof set")
+        .document
+    }
+
+    /// VTI-KEY-103 with VTI-KEY-222: the proof set `vta-signing` makes with an
+    /// Ed25519 and an ML-DSA-44 attestation key verifies here, both suites
+    /// checked, for the issuer that publishes both keys.
+    #[tokio::test]
+    async fn vti_key_103_a_vta_signing_proof_set_verifies_under_vti_key_222() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let signed = vta_signing_set(&ed, &ml);
+
+        let verified = verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("both proofs verify");
+        assert_eq!(verified.signer(), ISSUER);
+        require_suites(
+            verified.proofs(),
+            &[CryptoSuite::EddsaJcs2022, CryptoSuite::MlDsa44Jcs2024],
+        )
+        .expect("both suites were checked");
+    }
+
+    /// VTI-KEY-222: either proof stripped from a `vta-signing` set is refused,
+    /// though the proof that remains verifies.
+    #[tokio::test]
+    async fn vti_key_222_either_proof_stripped_from_a_vta_signing_set_is_refused() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let signed = vta_signing_set(&ed, &ml);
+        for kept in [0, 1] {
+            let mut stripped = signed.clone();
+            stripped["proof"] = json!([signed["proof"][kept].clone()]);
+            let err = verify_proof_set(&stripped, ProofPurpose::AssertionMethod, &resolver)
+                .await
+                .expect_err("a proof was stripped from the hybrid set");
+            assert!(
+                matches!(&err, ProofSetError::NotVerified(d) if d.contains("VTI-KEY-222")),
+                "kept proof {kept}: {err:?}"
+            );
+        }
+    }
+
+    /// The proofs of a set are independent: the set verifies in either order.
+    #[tokio::test]
+    async fn vti_key_103_a_vta_signing_set_verifies_in_either_order() {
+        let _policy = data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+        let (ed, ml, resolver) = vta_signing_attestation_keys();
+        let mut signed = vta_signing_set(&ed, &ml);
+        signed["proof"]
+            .as_array_mut()
+            .expect("a proof array")
+            .reverse();
+        verify_proof_set(&signed, ProofPurpose::AssertionMethod, &resolver)
+            .await
+            .expect("the reversed set verifies");
+    }
 }

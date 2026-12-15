@@ -96,10 +96,26 @@ refusal, or no console key enrolled — the page says so and shows the terminal 
 instead.
 
 The community serves the task at 0.1, 0.2 (which adds `kemKey`, the X-Wing key for the
-post-quantum sealed transfer v2) and 0.3 (0.2 with the verification method bounded at
-8,192 characters rather than 1,200). A community whose verification method is longer
-than 1,200 characters answers only at 0.3 and refuses 0.1 and 0.2, naming 0.3. `cnm`
-asks 0.3 first, then 0.2 from a community that does not serve it.
+post-quantum sealed transfer v2), 0.3 (0.2 with the verification method bounded at
+8,192 characters rather than 1,200) and 0.4 (0.3 plus `mlKem1024Key`, the ML-KEM-1024
+key for the post-quantum sealed transfer v3). Both KEM keys are derived from the
+community's signing seed, so they change only when it does. A community whose
+verification method is longer than 1,200 characters answers only at 0.3 and 0.4 and
+refuses 0.1 and 0.2, naming 0.3. `cnm` asks 0.4 first, then 0.3, then 0.2, and seals to
+the newest key the answer carries: v3, else v2, else v1. The console still seals v1.
+
+### The sealed-transfer floor
+
+`[crypto] min_sealed_transfer_version` (the [security model](../01-concepts/security-model.md)
+describes it) limits what a node **seals**. The community seals nothing here — it opens
+what administrators seal to it, of any version — so its own floor changes nothing on
+this page. The floor that matters for a `vta` config is the **community's VTA's**: it
+seals every short-lived credential it issues to the key-agreement key the community's
+DID publishes. With the VTA's floor at 2, a community whose DID publishes no X-Wing
+key-agreement key (a `did:key`, or a document from before post-quantum templates) is
+refused every credential, so its `vta` configs stop working until its DID gains one. At
+3 the VTA refuses every community, since no DID publishes an ML-KEM-1024 key to seal
+to. Either refusal fails closed: nothing is sealed to a weaker key.
 
 From a terminal holding an administrator's `cnm` profile:
 

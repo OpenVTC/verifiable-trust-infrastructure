@@ -6,7 +6,9 @@
 //! the community opens it here with the X25519 derivation of its Ed25519 key — or,
 //! sealed under the post-quantum v2 to the X-Wing key
 //! `vtc/storage/credentials/recipient/0.2` publishes, with that key, derived from
-//! the same seed and held exactly as the X25519 one is — checks
+//! the same seed and held exactly as the X25519 one is, or under v3 to the
+//! ML-KEM-1024 key `vtc/storage/credentials/recipient/0.4` publishes, held the
+//! same way — checks
 //! the cleartext **as received** against the specification's schema, its `kind`
 //! against the config's and its `configId` against the request's (item 2), and keeps
 //! it in the `storage_credentials` keyspace:
@@ -32,8 +34,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use vta_sdk::sealed_transfer::{
-    PinnedOnlyPolicy, SealedPayloadV1, XWingPublicKey, XWingSecret, armor, multibase_digest_to_hex,
-    open_bundle_by_version,
+    MlKem1024PublicKey, MlKem1024Secret, PinnedOnlyPolicy, SealedPayloadV1, XWingPublicKey,
+    XWingSecret, armor, multibase_digest_to_hex, open_bundle_by_version,
 };
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -100,6 +102,12 @@ pub struct SealedCredentials {
     kem_secret: XWingSecret,
     /// Its public half: `kemKey` (`vtc/storage/credentials/recipient/0.2`).
     kem_key: XWingPublicKey,
+    /// The ML-KEM-1024 decapsulation key a v3 block opens with, derived from
+    /// the signing seed ([`vta_sdk::sealed_transfer::derive_mlkem1024_keypair`],
+    /// domain-separated) and held exactly as `kem_secret` is.
+    ml_kem_secret: MlKem1024Secret,
+    /// Its public half: `mlKem1024Key` (`vtc/storage/credentials/recipient/0.4`).
+    ml_kem_key: MlKem1024PublicKey,
     /// The fingerprint's HMAC key.
     fingerprint_key: Zeroizing<[u8; 32]>,
 }
@@ -120,6 +128,8 @@ impl SealedCredentials {
             .verifying_key()
             .to_bytes();
         let (kem_secret, kem_key) = vta_sdk::sealed_transfer::derive_xwing_keypair(ed25519_seed);
+        let (ml_kem_secret, ml_kem_key) =
+            vta_sdk::sealed_transfer::derive_mlkem1024_keypair(ed25519_seed);
         let mut fingerprint_key = Zeroizing::new([0u8; 32]);
         Hkdf::<Sha256>::new(None, derivation_root)
             .expand(
@@ -133,6 +143,8 @@ impl SealedCredentials {
             recipient,
             kem_secret,
             kem_key,
+            ml_kem_secret,
+            ml_kem_key,
             fingerprint_key,
         }
     }
@@ -147,6 +159,12 @@ impl SealedCredentials {
     /// `vtc/storage/credentials/recipient/0.2` answers as `kemKey`.
     pub fn kem_key(&self) -> &XWingPublicKey {
         &self.kem_key
+    }
+
+    /// The ML-KEM-1024 key a v3 block is sealed to — what
+    /// `vtc/storage/credentials/recipient/0.4` answers as `mlKem1024Key`.
+    pub fn ml_kem_1024_key(&self) -> &MlKem1024PublicKey {
+        &self.ml_kem_key
     }
 
     /// Open `armored` (whose digest is `digest_multibase`) as the credential for
@@ -167,11 +185,12 @@ impl SealedCredentials {
             .map_err(|_| cannot("digestMultibase is not a sha2-256 digest"))?;
         // The request's own proof covers the block and its digest: the digest is the
         // integrity anchor a `PinnedOnly` producer relies on.
-        // Either version, by the armor's: the community published both keys, and
+        // Any version, by the armor's: the community published every key, and
         // the producer chose — a v1 block is not a downgrade of anything asked.
         let opened = open_bundle_by_version(
             &self.open_key,
             Some(&self.kem_secret),
+            Some(&self.ml_kem_secret),
             bundle,
             Some(&digest),
             PinnedOnlyPolicy::RequireOobDigest,
@@ -400,6 +419,43 @@ mod tests {
         creds
             .open("c2", "s3", &v1, &digest)
             .expect("a v1 block still opens");
+    }
+
+    /// `vtc/storage/credentials/recipient/0.4`: a block sealed v3 to the published
+    /// `mlKem1024Key` opens too, and the key is the signing seed's.
+    #[tokio::test]
+    async fn a_block_sealed_v3_to_the_ml_kem_key_opens() {
+        use vta_sdk::sealed_transfer::{Recipient, VERSION_V3, seal_payload_to};
+
+        let dir = tempfile::tempdir().unwrap();
+        let creds = store(dir.path()).await;
+        assert_eq!(
+            creds.ml_kem_1024_key(),
+            &vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&SEED).1,
+            "derived from the signing seed"
+        );
+        let bundle = seal_payload_to(
+            &Recipient::MlKem1024(creds.ml_kem_1024_key().clone()),
+            [2u8; 16],
+            ProducerAssertion {
+                producer_did: "did:key:zAdmin".into(),
+                proof: AssertionProof::PinnedOnly,
+            },
+            &SealedPayloadV1::StorageCredential(Box::new(StorageCredentialPayload(s3("c3")))),
+            &InMemoryNonceStore::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bundle.version, VERSION_V3);
+        let opened = creds
+            .open(
+                "c3",
+                "s3",
+                &armor::encode(&bundle),
+                &bundle_digest_multibase(&bundle),
+            )
+            .expect("the v3 block opens");
+        assert_eq!(opened.cleartext, s3("c3"));
     }
 
     /// What the console seals in the browser (`admin-ui/src/lib/sealed-transfer.ts`)

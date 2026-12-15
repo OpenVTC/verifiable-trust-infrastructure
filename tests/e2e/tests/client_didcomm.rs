@@ -1210,18 +1210,20 @@ async fn get_wrapping_key_dispatches_the_trust_task_via_didcomm() {
         if is_tt(
             msg_type,
             body,
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
         ) {
-            // 0.2 also carries the wrapping key's X-Wing encapsulation key,
-            // which a producer sealing v2 seals to.
+            // 0.3 also carries the wrapping key's X-Wing and ML-KEM-1024
+            // encapsulation keys, which a producer sealing v2 / v3 seals to.
             let (_, kem) = vta_sdk::sealed_transfer::derive_xwing_keypair(&[7u8; 32]);
+            let (_, ml_kem) = vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[7u8; 32]);
             tt_ok(
-                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
                 json!({
                     "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
                     "keyId": "k1",
                     "expiresAt": "2026-09-27T09:11:00Z",
                     "kemKey": kem.to_wire(),
+                    "mlKem1024Key": ml_kem.to_wire(),
                 }),
             )
         } else {
@@ -1233,6 +1235,10 @@ async fn get_wrapping_key_dispatches_the_trust_task_via_didcomm() {
     let key = client.get_wrapping_key().await.expect("a wrapping key");
     assert_eq!(key.key_id.as_str(), "k1");
     assert!(key.wrapping_key.starts_with("did:key:z6Mk"));
+    assert!(
+        key.ml_kem1024_key.is_some(),
+        "0.3 answers the ML-KEM-1024 key"
+    );
 
     shutdown_all(client, responder, mediator).await;
 }

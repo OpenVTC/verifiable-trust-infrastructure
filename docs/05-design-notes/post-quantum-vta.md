@@ -474,9 +474,16 @@ version names the suite — a key is never placed by its length — and
 `open_bundle_v3` refuses every other version. A producer can refuse older
 suites outright: `[crypto] min_sealed_transfer_version = 2` makes
 `seal_payload_to` refuse a v1 recipient instead of sealing to it, on the
-daemon and in the offline `vta bootstrap` commands alike. `3` is refused at
-boot until a Trust Task carries a v3 key: until then it would refuse every
-recipient.
+daemon and in the offline `vta bootstrap` commands alike. `3` is accepted
+with a boot warning listing what it refuses
+([security model](../01-concepts/security-model.md)). The Trust Tasks that carry a v3 key are `provision/integration/0.5`
+and `vta/attestation/mnemonic-export/1.3` (the consumer's `mlKem1024Key`),
+`keys/import-wrapping-key/0.3` and `vtc/storage/credentials/recipient/0.4`
+(the custodian's or community's). Requests stay v2 by default; v3 is opt-in
+(`--suite v3`, `ProvisionRequestBuilder::sealed_transfer_v3`), while a
+producer given both keys seals v3. No DID publishes an ML-KEM-1024
+key-agreement key for sealing yet, so `external/credentials/issue` stays
+X-Wing at best.
 
 ### 5.4 Key import
 

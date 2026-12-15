@@ -222,6 +222,7 @@ pub async fn cmd_key_import(
             let sealed = seal_private_key(
                 &wrapping_key.wrapping_key,
                 wrapping_key.kem_key.as_deref().map(String::as_str),
+                wrapping_key.ml_kem1024_key.as_deref().map(String::as_str),
                 &key_type,
                 &private_key_multibase,
             )
@@ -284,14 +285,16 @@ fn import_carrier(surface: vta_sdk::client::SurfaceTransport) -> ImportCarrier {
 }
 
 /// Seal a multibase-encoded private key to the VTA's wrapping key — under the
-/// post-quantum sealed transfer v2 to its `kemKey` when the VTA gave one
-/// (`keys/import-wrapping-key/0.2`), otherwise to the X25519 counterpart of
+/// post-quantum sealed transfer v3 to its `mlKem1024Key` when the VTA gave one
+/// (`keys/import-wrapping-key/0.3`), else under v2 to its `kemKey` (0.2),
+/// otherwise to the X25519 counterpart of
 /// its Ed25519 `did:key` — using HPKE via `vta_sdk::sealed_transfer`. Returns
 /// an armored bundle suitable for the `private_key_sealed` field of
 /// `ImportKeyRequest`.
 async fn seal_private_key(
     wrapping_did_key: &str,
     kem_key: Option<&str>,
+    ml_kem_1024_key: Option<&str>,
     key_type: &KeyType,
     private_key_multibase: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -302,7 +305,7 @@ async fn seal_private_key(
         SealedPayloadV1, armor, generate_ed25519_keypair, seal_payload_to,
     };
 
-    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key)?;
+    let recipient = Recipient::for_published_key(wrapping_did_key, kem_key, ml_kem_1024_key)?;
 
     let (_, key_bytes) = multibase::decode(private_key_multibase)?;
 
