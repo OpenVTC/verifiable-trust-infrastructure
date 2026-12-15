@@ -194,9 +194,11 @@ fn is_true(b: &bool) -> bool {
 /// X-Wing key derived from its `ka` slot's X25519 secret
 /// (`sealed_transfer::derive_xwing_keypair_for_key_agreement`).
 ///
-/// Opt-in, per template, and no built-in declares one: the key rides under
-/// `keyAgreement` beside the X25519 one, and a DID publishes it only when its
-/// template asks. Derived rather than minted at a path of its own, so whoever
+/// Opt-in, per template; of the built-ins only `vtc-host` declares one (a
+/// community is what a VTA seals short-lived storage credentials to). The key
+/// rides under `keyAgreement` after the X25519 one, which must stay first: TDK's
+/// TSP resolver takes the first method that decodes as X25519, and an X-Wing
+/// key has no multicodec prefix to stop its bytes being read as one. Derived rather than minted at a path of its own, so whoever
 /// holds the DID's X25519 key-agreement secret holds the X-Wing one too and
 /// nothing new is delivered or stored. The slot's placeholder is
 /// `{SLOT_KEY_MB}` by the usual rule; it has no JWK form.

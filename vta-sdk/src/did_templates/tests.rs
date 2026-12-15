@@ -854,6 +854,7 @@ fn vtc_host_rest_path_is_overridable_and_can_be_emptied() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert_string("REST_PATH", "/api/v2");
     let out = tpl.render(&vars).unwrap();
@@ -867,6 +868,7 @@ fn vtc_host_rest_path_is_overridable_and_can_be_emptied() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert_string("REST_PATH", "");
     let out = tpl.render(&vars).unwrap();
@@ -882,6 +884,7 @@ fn vtc_host_renders_with_minimal_vars() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
 
     let out = tpl.render(&vars).unwrap();
@@ -963,6 +966,7 @@ fn vtc_host_advertises_a_trust_registry_referral_when_given_one() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert(
         TRUST_REGISTRY_SERVICE_VAR,
@@ -1002,6 +1006,7 @@ fn vtc_host_omits_the_referral_when_no_registry_is_named() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
 
     let out = tpl.render(&vars).unwrap();
@@ -1033,6 +1038,7 @@ fn vtc_host_advertises_both_transports_in_canonical_order() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert(TSP_SERVICE_VAR, tsp_service(MEDIATOR).unwrap());
     vars.insert(DIDCOMM_SERVICE_VAR, didcomm_service(MEDIATOR).unwrap());
@@ -1076,6 +1082,7 @@ fn vtc_host_advertises_didcomm_alone_when_tsp_is_not_selected() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert(DIDCOMM_SERVICE_VAR, didcomm_service(MEDIATOR).unwrap());
 
@@ -1100,6 +1107,7 @@ fn vtc_host_advertises_no_messaging_when_neither_transport_is_selected() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
 
     let out = tpl.render(&vars).unwrap();
@@ -1122,6 +1130,7 @@ fn transport_and_registry_slots_prune_independently() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert(TSP_SERVICE_VAR, tsp_service(MEDIATOR).unwrap());
     vars.insert(
@@ -1155,6 +1164,7 @@ fn vtc_host_status_list_path_override() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     vars.insert_string("URL", "https://vtc.example.com");
     vars.insert_string("STATUS_LIST_PATH", "/custom/status");
 
@@ -1171,6 +1181,7 @@ fn vtc_host_requires_url() {
     let mut vars = ambient_vars();
     vars.insert_string("KA_KEY_MB", "z6LSKeyAgreement");
     vars.insert_string("PQ_SIGNING_KEY_MB", "zPqSigning");
+    vars.insert_string("PQ_KA_KEY_MB", "zXWing");
     // URL deliberately omitted.
 
     let err = tpl.render(&vars).expect_err("URL is required");
@@ -2879,19 +2890,61 @@ fn an_xwing_slot_needs_an_x25519_ka_slot_and_names_xwing_alone() {
     assert!(err.to_string().contains("keyAgreement slot"), "{err}");
 }
 
-/// No built-in template publishes an X-Wing key: it is opt-in, per template.
+/// `vtc-host` is the one built-in that publishes an X-Wing key: a community is
+/// the party a VTA seals short-lived storage credentials to
+/// (`external/credentials/issue/0.4`), and without it a VTA whose
+/// `min_sealed_transfer_version` is 2 refuses every community. It is listed
+/// after the X25519 key under `keyAgreement`, and the document defines its
+/// type in `@context` (CONVENTIONS §7.1). Listing it first could break a TSP
+/// peer: TDK's TSP resolver takes the first `keyAgreement` method whose
+/// multicodec reads as X25519, and the X-Wing key has no multicodec prefix, so
+/// its first bytes are read as one.
 #[test]
-fn no_builtin_template_declares_an_xwing_slot() {
+fn only_vtc_host_declares_an_xwing_slot_after_its_x25519_key() {
     for name in crate::did_templates::BUILTIN_NAMES {
         let tpl = crate::did_templates::load_embedded(name).unwrap();
-        assert!(
-            !tpl.key_slots().values().any(|s| s
-                .algorithms
+        let declares = tpl.key_slots().values().any(|s| {
+            s.algorithms
                 .iter()
-                .any(|a| a == crate::did_templates::XWING_ALGORITHM)),
-            "built-in `{name}` declares an X-Wing slot"
-        );
+                .any(|a| a == crate::did_templates::XWING_ALGORITHM)
+        });
+        assert_eq!(declares, *name == "vtc-host", "built-in `{name}`");
     }
+    let tpl = crate::did_templates::load_embedded("vtc-host").unwrap();
+    let mut vars = TemplateVars::new();
+    for (k, v) in [
+        ("DID", "did:webvh:QmS:vtc.example"),
+        ("SIGNING_KEY_MB", "z6MkSigning"),
+        ("KA_KEY_MB", "z6LSKa"),
+        ("PQ_SIGNING_KEY_MB", "zPq"),
+        ("PQ_KA_KEY_MB", "zXWing"),
+        ("URL", "https://vtc.example"),
+    ] {
+        vars.insert_string(k, v);
+    }
+    let doc = tpl.render(&vars).unwrap();
+    assert_eq!(
+        doc["keyAgreement"],
+        json!([
+            "did:webvh:QmS:vtc.example#key-1",
+            "did:webvh:QmS:vtc.example#key-3"
+        ])
+    );
+    let xwing = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| vm["type"] == "XWingKeyAgreementKey2026")
+        .unwrap();
+    assert_eq!(xwing["publicKeyMultibase"], "zXWing");
+    assert!(
+        doc["@context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e.get("XWingKeyAgreementKey2026").is_some()),
+        "the document defines the method's type"
+    );
 }
 
 // ── ML-KEM-1024 key-agreement slots (`keys/_shared/0.4`) ─────────────────────
