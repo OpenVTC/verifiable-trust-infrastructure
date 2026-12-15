@@ -5180,6 +5180,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
 dependencies = [
  "aead 0.6.1",
+ "aes-gcm 0.11.1",
  "chacha20poly1305 0.11.0",
  "curve25519-dalek 5.1.0",
  "getrandom 0.4.3",
@@ -10978,9 +10979,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-proof"
-version = "0.48.0"
+version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78a5e6f6eaa75a6f8ce2124142be55a3ebb8de0101fd688a747025fdda7a0650"
+checksum = "239d92394586264f04fd72ac6d1b7299bc4a4a4f507dc5cd48ad591c5171b821"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
@@ -10998,9 +10999,9 @@ dependencies = [
 
 [[package]]
 name = "trust-tasks-rs"
-version = "0.46.0"
+version = "0.46.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d91d2c878a2f5c101a8067a740db781643250a5861d813300d0d6e9ed235ec97"
+checksum = "878572fcc81b24c5b25d061e6898e1647da056dd2fd00ca941d4c3bd3615d429"
 dependencies = [
  "affinidi-time",
  "async-trait",

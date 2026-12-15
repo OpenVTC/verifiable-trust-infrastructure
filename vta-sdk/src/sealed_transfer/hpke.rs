@@ -10,13 +10,17 @@
 //!   recorded bundle confidential against a later quantum computer while
 //!   X25519 still stands if ML-KEM falls (post-quantum design note §5.3). It
 //!   is byte-for-byte the TSP Rev 3 PQ suite.
+//! - **v3** — `0x0042, 0x0002, 0x0002`: ML-KEM-1024 (US NIST FIPS 203),
+//!   HKDF-SHA384, AES-256-GCM; info `vta-sealed-transfer/v3`
+//!   (draft-ietf-hpke-pq). It uses the CNSA 2.0 parameter sets throughout.
 //!
 //! Single-shot, base mode (no PSK, no auth-mode KEM). The chunk header is
 //! bound as AEAD AAD by the caller.
 
 use hpke::{
-    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305,
-    kdf::HkdfSha256, kem::X25519HkdfSha256, kem::XWing, single_shot_open, single_shot_seal,
+    Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable, aead::AesGcm256,
+    aead::ChaCha20Poly1305, kdf::HkdfSha256, kdf::HkdfSha384, kem::MlKem1024,
+    kem::X25519HkdfSha256, kem::XWing, single_shot_open, single_shot_seal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,11 +35,26 @@ const HPKE_INFO: &[u8] = b"vta-sealed-transfer/v1";
 /// HPKE `info` string of the v2 (X-Wing) suite.
 const HPKE_INFO_V2: &[u8] = b"vta-sealed-transfer/v2";
 
+/// HPKE `info` string of the v3 (ML-KEM-1024) suite.
+const HPKE_INFO_V3: &[u8] = b"vta-sealed-transfer/v3";
+
 /// Length of an X-Wing encapsulation (public) key.
 pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
 
 /// Length of an X-Wing encapsulated key, the KEM half of every v2 chunk.
 pub const XWING_ENCAP_LEN: usize = 1120;
+
+/// Length of an ML-KEM-1024 encapsulation (public) key.
+pub const MLKEM1024_PUBLIC_KEY_LEN: usize = 1568;
+
+/// Length of an ML-KEM-1024 ciphertext, the KEM half of every v3 chunk.
+pub const MLKEM1024_ENCAP_LEN: usize = 1568;
+
+/// Length of an ML-KEM-1024 decapsulation key in its seed form (`d || z`).
+pub const MLKEM1024_SEED_LEN: usize = 64;
+
+/// Domain separation for [`derive_mlkem1024_keypair`].
+const MLKEM1024_FROM_ED25519_TAG: &[u8] = b"vta-sealed-transfer/v3/kem-from-ed25519\0";
 
 /// Domain separation for [`derive_xwing_keypair`]: the Ed25519 seed is never
 /// fed to the KEM's derivation as it is.
@@ -336,6 +355,175 @@ fn xwing_pair(
     (XWingSecret(sk_bytes), XWingPublicKey(Box::new(pk_bytes)))
 }
 
+/// A v3 recipient's ML-KEM-1024 decapsulation key, in its 64-byte seed form.
+///
+/// Zeroized on drop; `Debug` never prints it.
+#[derive(Clone)]
+pub struct MlKem1024Secret(Zeroizing<[u8; MLKEM1024_SEED_LEN]>);
+
+impl MlKem1024Secret {
+    /// The 64 secret bytes, for a consumer that persists the key itself.
+    pub fn expose_bytes(&self) -> &[u8; MLKEM1024_SEED_LEN] {
+        &self.0
+    }
+
+    /// Rebuild from the 64 bytes [`Self::expose_bytes`] returned.
+    pub fn from_bytes(bytes: [u8; MLKEM1024_SEED_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+impl std::fmt::Debug for MlKem1024Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MlKem1024Secret(<redacted>)")
+    }
+}
+
+/// A v3 recipient's ML-KEM-1024 encapsulation key (1568 bytes), carried beside
+/// the Ed25519 `client_did` and bound to it, as v2's X-Wing key is.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MlKem1024PublicKey(Box<[u8; MLKEM1024_PUBLIC_KEY_LEN]>);
+
+impl MlKem1024PublicKey {
+    /// Parse a key, applying the FIPS 203 §7.2 encapsulation-key check.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealedTransferError> {
+        let arr: [u8; MLKEM1024_PUBLIC_KEY_LEN] = bytes.try_into().map_err(|_| {
+            SealedTransferError::Wire(format!(
+                "ML-KEM-1024 public key must be {MLKEM1024_PUBLIC_KEY_LEN} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        <MlKem1024 as KemTrait>::PublicKey::from_bytes(&arr).map_err(SealedTransferError::hpke)?;
+        Ok(Self(Box::new(arr)))
+    }
+
+    /// The encoded key.
+    pub fn as_bytes(&self) -> &[u8; MLKEM1024_PUBLIC_KEY_LEN] {
+        &self.0
+    }
+
+    /// SHA-256 of the encoded key — what a signature binds rather than the
+    /// whole key.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.0.as_slice()).into()
+    }
+
+    /// Parse the key as a Trust Task carries it (`mlKem1024Key`): base64url
+    /// without padding, 2091 characters. A value that does not decode is an
+    /// error, never a reason to seal under another suite.
+    pub fn from_wire(text: &str) -> Result<Self, SealedTransferError> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(text)
+            .map_err(|e| SealedTransferError::Base64(format!("mlKem1024Key: {e}")))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// The key as a Trust Task carries it: base64url without padding.
+    pub fn to_wire(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
+}
+
+impl std::fmt::Debug for MlKem1024PublicKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MlKem1024PublicKey(sha256:{})",
+            crate::hex::lower(&self.digest())
+        )
+    }
+}
+
+/// Wire layout of one v3 chunk: [`HpkeSealedV2`]'s, carrying a 1568-byte
+/// ML-KEM-1024 ciphertext as `kem_encap`.
+pub type HpkeSealedV3 = HpkeSealedV2;
+
+/// Seal a plaintext to an ML-KEM-1024 recipient under the v3 suite, binding
+/// `aad`.
+pub fn seal_v3(
+    recipient: &MlKem1024PublicKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<HpkeSealedV3, SealedTransferError> {
+    let pk = <MlKem1024 as KemTrait>::PublicKey::from_bytes(recipient.as_bytes())
+        .map_err(SealedTransferError::hpke)?;
+    let (encap, ciphertext) = single_shot_seal::<AesGcm256, HkdfSha384, MlKem1024>(
+        &OpModeS::Base,
+        &pk,
+        HPKE_INFO_V3,
+        plaintext,
+        aad,
+    )
+    .map_err(SealedTransferError::hpke)?;
+    Ok(HpkeSealedV3 {
+        kem_encap: encap.to_bytes().to_vec(),
+        aead_ciphertext: ciphertext,
+    })
+}
+
+/// Open an [`HpkeSealedV3`] with the recipient's ML-KEM-1024 secret.
+pub fn open_v3(
+    recipient: &MlKem1024Secret,
+    sealed: &HpkeSealedV3,
+    aad: &[u8],
+) -> Result<Vec<u8>, SealedTransferError> {
+    if sealed.kem_encap.len() != MLKEM1024_ENCAP_LEN {
+        return Err(SealedTransferError::Hpke(format!(
+            "ML-KEM-1024 encapsulation must be {MLKEM1024_ENCAP_LEN} bytes, got {}",
+            sealed.kem_encap.len()
+        )));
+    }
+    let sk = <MlKem1024 as KemTrait>::PrivateKey::from_bytes(recipient.expose_bytes())
+        .map_err(SealedTransferError::hpke)?;
+    let encap = <MlKem1024 as KemTrait>::EncappedKey::from_bytes(&sealed.kem_encap)
+        .map_err(SealedTransferError::hpke)?;
+    single_shot_open::<AesGcm256, HkdfSha384, MlKem1024>(
+        &OpModeR::Base,
+        &sk,
+        &encap,
+        HPKE_INFO_V3,
+        &sealed.aead_ciphertext,
+        aad,
+    )
+    .map_err(SealedTransferError::hpke)
+}
+
+/// Generate a fresh ML-KEM-1024 keypair.
+pub fn generate_mlkem1024_keypair() -> (MlKem1024Secret, MlKem1024PublicKey) {
+    mlkem1024_pair(<MlKem1024 as KemTrait>::gen_keypair())
+}
+
+/// Derive the ML-KEM-1024 keypair that pairs with a consumer's Ed25519 seed,
+/// as [`derive_xwing_keypair`] does for v2: one persisted secret opens every
+/// suite. Domain-separated by a tag of its own, so it is independent of the
+/// X25519 and X-Wing keys of the same seed.
+pub fn derive_mlkem1024_keypair(ed25519_seed: &[u8; 32]) -> (MlKem1024Secret, MlKem1024PublicKey) {
+    let mut ikm = Zeroizing::new([0u8; 32]);
+    let mut h = Sha256::new();
+    h.update(MLKEM1024_FROM_ED25519_TAG);
+    h.update(ed25519_seed);
+    ikm.copy_from_slice(h.finalize().as_slice());
+    mlkem1024_pair(<MlKem1024 as KemTrait>::derive_keypair(ikm.as_slice()))
+}
+
+fn mlkem1024_pair(
+    (sk, pk): (
+        <MlKem1024 as KemTrait>::PrivateKey,
+        <MlKem1024 as KemTrait>::PublicKey,
+    ),
+) -> (MlKem1024Secret, MlKem1024PublicKey) {
+    let mut sk_bytes = Zeroizing::new([0u8; MLKEM1024_SEED_LEN]);
+    sk_bytes.copy_from_slice(sk.to_bytes().as_slice());
+    let mut pk_bytes = [0u8; MLKEM1024_PUBLIC_KEY_LEN];
+    pk_bytes.copy_from_slice(pk.to_bytes().as_slice());
+    (
+        MlKem1024Secret(sk_bytes),
+        MlKem1024PublicKey(Box::new(pk_bytes)),
+    )
+}
+
 /// `Vec<u8>` as a CBOR byte string (no `serde_bytes` in the tree).
 mod cbor_bytes {
     use serde::{Deserializer, Serializer, de};
@@ -500,6 +688,87 @@ mod tests {
     #[test]
     fn v2_is_domain_separated_from_v1() {
         assert_ne!(HPKE_INFO, HPKE_INFO_V2);
+    }
+
+    #[test]
+    fn v3_seal_open_round_trip() {
+        let (sk, pk) = generate_mlkem1024_keypair();
+        let sealed = seal_v3(&pk, b"payload", b"aad").expect("seal");
+        assert_eq!(sealed.kem_encap.len(), MLKEM1024_ENCAP_LEN);
+        assert_eq!(open_v3(&sk, &sealed, b"aad").expect("open"), b"payload");
+    }
+
+    #[test]
+    fn v3_wrong_secret_wrong_aad_and_tampered_encap_rejected() {
+        let (sk, pk) = generate_mlkem1024_keypair();
+        let (other, _) = generate_mlkem1024_keypair();
+        let sealed = seal_v3(&pk, b"payload", b"aad").expect("seal");
+        assert!(open_v3(&other, &sealed, b"aad").is_err());
+        assert!(open_v3(&sk, &sealed, b"other").is_err());
+        let mut tampered = sealed.clone();
+        tampered.kem_encap[0] ^= 1;
+        assert!(open_v3(&sk, &tampered, b"aad").is_err());
+        let mut short = sealed;
+        short.kem_encap.pop();
+        assert!(open_v3(&sk, &short, b"aad").is_err());
+    }
+
+    /// v3 is its own protocol and its key is independent of the seed's
+    /// X-Wing key and of the raw seed fed to the KEM.
+    #[test]
+    fn v3_is_domain_separated_and_derives_from_the_seed() {
+        assert_ne!(HPKE_INFO_V2, HPKE_INFO_V3);
+        let (_, a1) = derive_mlkem1024_keypair(&[7u8; 32]);
+        let (_, a2) = derive_mlkem1024_keypair(&[7u8; 32]);
+        let (_, b) = derive_mlkem1024_keypair(&[8u8; 32]);
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        let (_, raw) = mlkem1024_pair(<MlKem1024 as KemTrait>::derive_keypair(&[7u8; 32]));
+        assert_ne!(a1, raw);
+        let (_, xwing) = derive_xwing_keypair(&[7u8; 32]);
+        assert_ne!(&a1.as_bytes()[..XWING_PUBLIC_KEY_LEN], xwing.as_bytes());
+    }
+
+    /// The length is checked, and so is FIPS 203 §7.2's modulus check: an
+    /// encoded coefficient of 0xfff is not below q.
+    #[test]
+    fn mlkem1024_public_key_rejects_wrong_length_and_bad_encoding() {
+        assert!(MlKem1024PublicKey::from_bytes(&[0u8; XWING_PUBLIC_KEY_LEN]).is_err());
+        assert!(MlKem1024PublicKey::from_bytes(&[0xffu8; MLKEM1024_PUBLIC_KEY_LEN]).is_err());
+        let (_, pk) = generate_mlkem1024_keypair();
+        assert_eq!(MlKem1024PublicKey::from_wire(&pk.to_wire()).unwrap(), pk);
+        assert_eq!(pk.to_wire().len(), 2091);
+        let (_, xwing) = generate_xwing_keypair();
+        assert!(MlKem1024PublicKey::from_wire(&xwing.to_wire()).is_err());
+    }
+
+    /// Golden vectors (`tests/fixtures/sealed_transfer_v3.json`): the key a fixed
+    /// Ed25519 seed derives, and a chunk sealed to it, which must keep
+    /// opening. Pins the suite (KEM, KDF, AEAD, info) and the derivation; a
+    /// change to any of them fails here rather than in the field.
+    #[test]
+    fn v3_golden_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/sealed_transfer_v3.json"))
+                .unwrap();
+        let hex = |k: &str| {
+            let t = v[k].as_str().unwrap();
+            (0..t.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>()
+        };
+        let seed: [u8; 32] = hex("ed25519Seed").try_into().unwrap();
+        let (sk, pk) = derive_mlkem1024_keypair(&seed);
+        assert_eq!(crate::hex::lower(&pk.digest()), v["publicKeySha256"]);
+        let sealed = HpkeSealedV3 {
+            kem_encap: hex("kemEncap"),
+            aead_ciphertext: hex("aeadCiphertext"),
+        };
+        assert_eq!(
+            open_v3(&sk, &sealed, &hex("aad")).unwrap(),
+            hex("plaintext")
+        );
     }
 
     #[test]

@@ -186,7 +186,7 @@ fn parse_block(lines: &[&str]) -> Result<ParsedBlock, SealedTransferError> {
     }
 
     let version = version.ok_or_else(|| SealedTransferError::Armor("missing Version".into()))?;
-    if version != super::chunk::VERSION && version != super::chunk::VERSION_V2 {
+    if !(super::chunk::VERSION..=super::chunk::VERSION_V3).contains(&version) {
         return Err(SealedTransferError::UnsupportedVersion(version));
     }
     let bundle_id =

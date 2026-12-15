@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use vta_sdk::provision_integration::http::AdminScope;
 use vta_sdk::sealed_transfer::{
     AssertionProof, BootstrapRequest, ProducerAssertion, SealedPayloadV1, armor, bundle_digest,
-    generate_ed25519_keypair, seal_payload_to,
+    generate_ed25519_keypair, minimum_version, seal_payload_to,
 };
 
 use crate::cli_store::CliStore;
@@ -42,6 +42,16 @@ fn resolve_seed_dir(override_dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn st
     }
 }
 
+/// Load the producer's config and apply its `[crypto]` policy, as the daemon
+/// does at boot, so an offline seal honours `min_sealed_transfer_version`.
+fn load_producer_config(
+    config_path: Option<PathBuf>,
+) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    let config = AppConfig::load(config_path)?;
+    config.crypto.apply()?;
+    Ok(config)
+}
+
 /// Seal a payload to a consumer's BootstrapRequest (Mode C, offline).
 pub async fn run_seal(
     config_path: Option<PathBuf>,
@@ -59,6 +69,9 @@ pub async fn run_seal(
         .recipient()
         .map_err(|e| format!("BootstrapRequest version {}: {e}", request.version))?;
     let bundle_id = request.decode_nonce()?;
+    // Refused before the store is unlocked; `seal_payload_to` checks again.
+    let config_store = load_producer_config(config_path)?;
+    recipient.require_at_least(minimum_version())?;
 
     let payload_json = std::fs::read_to_string(&payload_path)
         .map_err(|e| format!("read {}: {e}", payload_path.display()))?;
@@ -77,7 +90,6 @@ pub async fn run_seal(
     // Persistent nonce store — re-running `vta bootstrap seal` against the
     // same BootstrapRequest (e.g. after a network glitch) is rejected and
     // forces the consumer to regenerate their request.
-    let config_store = AppConfig::load(config_path)?;
     let cs_seal = CliStore::open(&config_store).await?;
     let nonce_ks = cs_seal.keyspace(crate::keyspaces::SEALED_NONCES)?;
     let nonce_store = PersistentNonceStore::new(nonce_ks);
@@ -568,7 +580,7 @@ pub async fn run_provision_integration(
     //    does. Storage-encryption key + TEE context are None here —
     //    offline CLI use, no enclave involvement — and the restart
     //    channel is a fresh local pair the CLI never signals on.
-    let app_config = AppConfig::load(config_path)?;
+    let app_config = load_producer_config(config_path)?;
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
@@ -795,7 +807,7 @@ pub async fn run_keys_bundle(
         recipient_nonce.as_deref(),
     )?;
 
-    let app_config = AppConfig::load(config_path)?;
+    let app_config = load_producer_config(config_path)?;
     let cs = CliStore::open(&app_config)
         .await
         .map_err(|e| format!("{e}"))?;
@@ -1752,6 +1764,46 @@ async fn undo_created_entry(
         Err(vti_common::error::AppError::Conflict(format!(
             "the ACL entry for {did} changed after it was written; it was left as it is"
         )))
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::run_seal;
+    use vta_sdk::sealed_transfer::{BootstrapRequest, generate_ed25519_keypair};
+
+    /// An offline seal honours the config's sealed-transfer floor, refusing a
+    /// v1 request before it reads the payload or unlocks the store.
+    #[tokio::test]
+    async fn offline_seal_refuses_a_request_below_the_configured_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[store]\ndata_dir = \"{}\"\n\n[crypto]\nmin_sealed_transfer_version = 2\n",
+                dir.path().join("data").display()
+            ),
+        )
+        .unwrap();
+        let (_seed, public) = generate_ed25519_keypair();
+        let request_path = dir.path().join("request.json");
+        std::fs::write(
+            &request_path,
+            serde_json::to_string(&BootstrapRequest::new(public, [7u8; 16], None)).unwrap(),
+        )
+        .unwrap();
+
+        let err = run_seal(
+            Some(config_path),
+            request_path,
+            dir.path().join("absent-payload.json"),
+            dir.path().join("bundle.armor"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("minimum"), "{err}");
+        assert!(!dir.path().join("bundle.armor").exists());
     }
 }
 
