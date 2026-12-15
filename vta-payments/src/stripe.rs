@@ -12,11 +12,11 @@
 //!   reference as the `Idempotency-Key`, so a repeat is the same token.
 //! - **revoke**, and **lookup** by repeating the mint under its key.
 //!
-//! **Not run against Stripe.** It is written from the published reference
-//! (API version [`API_VERSION`]) and tested against a scripted
-//! [`HttpFetch`]. Before it is used: run `conformance::run` against a Stripe
-//! sandbox (payments-tasks.md, M5) and settle the points the reference leaves
-//! open, each marked `UNVERIFIED` below.
+//! **Run against Stripe's test mode in part** (2026-12-15; payments-tasks.md,
+//! M5): issuing a token, the repeat under its key, lookup, revoke and a
+//! refused payment method, through `vta-service`'s fetch adapter; and, by
+//! hand, opening the hosted enrolment page. Not run: a completed enrolment,
+//! a charged token, live mode. What is still open is marked `UNVERIFIED`.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -39,8 +39,7 @@ use crate::rail::{
 pub const STRIPE_RAIL_ID: &str = "com.stripe.shared-payment-token";
 /// The API version every request is pinned to.
 ///
-/// UNVERIFIED: the API reference shows this version and the agent guide an
-/// earlier preview one.
+/// Accepted by Stripe's test mode for every call this rail makes (2026-12-15).
 pub const API_VERSION: &str = "2026-11-18.endive";
 const API: &str = "https://api.stripe.com";
 
@@ -264,8 +263,8 @@ impl<H: HttpFetch> StripeRail<H> {
                 "usage_limits[currency]",
                 request.amount.currency.as_str().to_ascii_lowercase(),
             ),
-            // UNVERIFIED: taken to be the currency's smallest unit, as every
-            // other Stripe amount is.
+            // The currency's smallest unit, as every other Stripe amount is
+            // (accepted in test mode; no charge has been made to confirm it).
             (
                 "usage_limits[max_amount]",
                 request.amount.amount.to_string(),
@@ -324,7 +323,7 @@ impl<H: HttpFetch> Rail for StripeRail<H> {
         let id = path_id(session["id"].as_str().unwrap_or_default())?;
         // The repeat above answers with the session as it was created, so
         // read it as it is now.
-        // UNVERIFIED: `expand[]=setup_intent` on a session retrieval.
+        // Test mode answers with the setup intent expanded.
         let path = format!("/v1/checkout/sessions/{id}?expand%5B%5D=setup_intent");
         let Answer::Ok(current) = self.call("GET", &path, &[], None).await else {
             return Err(RailError::Unavailable);
@@ -458,9 +457,10 @@ impl<H: HttpFetch> Rail for StripeRail<H> {
     }
 
     async fn events(&self, since: Cursor) -> Result<EventPage, RailError> {
-        // UNVERIFIED: the token's events (`shared_payment.issued_token.used`)
-        // are documented as webhooks; reading them here waits on the sandbox
-        // run. A payment's outcome comes from `lookup` meanwhile.
+        // Not read yet. Test mode lists `shared_payment.issued_token.active`
+        // and `.deactivated` at `GET /v1/events` to a restricted key; the
+        // event of a charge is UNVERIFIED, since no test token has been
+        // charged. A payment's outcome comes from `lookup` meanwhile.
         Ok(EventPage {
             events: Vec::new(),
             next: since,

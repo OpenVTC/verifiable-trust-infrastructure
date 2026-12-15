@@ -233,7 +233,22 @@ growing an allowlist.
 - [ ] **M4 — The Link rail.**
 - [ ] **M5 — The sandbox run.** `conformance::run` on `StripeRail` and an
   MPP payment end to end against a Stripe sandbox; settle every
-  `UNVERIFIED` point. Needs a Stripe test account and restricted key.
+  `UNVERIFIED` point.
+  - Done (2026-12-15, test mode, a restricted key): the rail issues a token,
+    answers a repeat with the same token, finds it again from a new process,
+    revokes it and reads it revoked; a second revoke and an unknown payment
+    method are refused as the rail reads them. Run it with
+    `cargo nextest run -p vta-service --features payments --lib --run-ignored
+    only -E 'test(the_stripe_rail_issues)'` and `STRIPE_RESTRICTED_KEY`,
+    `STRIPE_TEST_PAYMENT_METHOD`, `STRIPE_TEST_SELLER_PROFILE` set.
+  - Seen by hand: the API version is accepted; a setup-mode Checkout Session
+    opens and reads back with its setup intent expanded; the restricted key
+    lists `shared_payment.issued_token.*` events at `/v1/events`.
+  - Open: a completed enrolment (a person finishes the hosted page); a
+    charged token (it needs a seller account whose network profile the token
+    names; the issuing account cannot charge its own token), so the "used"
+    state, the charge event and the amount's unit are unconfirmed;
+    `conformance::run`; MPP end to end; `Rail::events`.
 
 ## P1d: the agent
 

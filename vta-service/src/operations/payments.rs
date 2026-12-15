@@ -411,4 +411,81 @@ mod tests {
             );
         }
     }
+
+    /// The Stripe rail against Stripe's test mode, through `ForeignFetch`.
+    /// Ignored: it needs the network and a test-mode account. Run with
+    /// `STRIPE_RESTRICTED_KEY` (an `rk_test_` key), `STRIPE_TEST_PAYMENT_METHOD`
+    /// (a `pm_` attached to a test customer) and `STRIPE_TEST_SELLER_PROFILE`
+    /// set (payments-tasks.md, M5).
+    #[tokio::test]
+    #[ignore = "contacts Stripe's test mode"]
+    async fn the_stripe_rail_issues_finds_and_revokes_a_token_in_test_mode() {
+        use chrono::{Duration, SubsecRound, Utc};
+        use vta_payments::model::PaymentReference;
+        use vta_payments::money::Money;
+        use vta_payments::rail::{MintOutcome, MintRequest, ProviderState, RevokeOutcome};
+        use vta_payments::stripe::{StripeConfig, StripeRail};
+
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let key = var("STRIPE_RESTRICTED_KEY");
+        assert!(
+            key.starts_with("rk_test_"),
+            "a test-mode restricted key only"
+        );
+        let rail = || {
+            StripeRail::new(
+                ForeignFetch,
+                StripeConfig {
+                    restricted_key: zeroize::Zeroizing::new(key.clone()),
+                    enrol_return_url: "https://wallet.example/enrolled".to_owned(),
+                    currencies: vec![Currency::new("USD").unwrap()],
+                },
+            )
+            .unwrap()
+        };
+        let now = Utc::now().trunc_subsecs(0);
+        let request = || MintRequest {
+            key: PaymentReference::new(&format!("live-{}", now.timestamp())).unwrap(),
+            provider_reference: var("STRIPE_TEST_PAYMENT_METHOD"),
+            amount: Money::new(1250, Currency::new("USD").unwrap()),
+            seller: var("STRIPE_TEST_SELLER_PROFILE"),
+            expires_at: now + Duration::minutes(10),
+        };
+
+        let first = rail();
+        let credential = match first.mint(request()).await.unwrap() {
+            MintOutcome::Minted(credential) => credential,
+            other => panic!("not minted: {other:?}"),
+        };
+        // The same request again is the same token, not a second one.
+        let MintOutcome::Minted(again) = first.mint(request()).await.unwrap() else {
+            panic!("the repeat was not minted");
+        };
+        assert_eq!(again.reference, credential.reference);
+        let found = first.lookup(&request().key).await.unwrap().unwrap();
+        assert_eq!(found.state, ProviderState::Active);
+
+        // A new process knows no token; the request finds it again.
+        let second = rail();
+        assert!(second.lookup(&request().key).await.is_err());
+        let found = second.lookup_request(&request()).await.unwrap().unwrap();
+        assert_eq!(found.state, ProviderState::Active);
+
+        assert_eq!(
+            second.revoke(&credential.reference).await.unwrap(),
+            RevokeOutcome::Revoked
+        );
+        assert_eq!(
+            second.revoke(&credential.reference).await.unwrap(),
+            RevokeOutcome::AlreadyGone
+        );
+        let found = first.lookup(&request().key).await.unwrap().unwrap();
+        assert_eq!(found.state, ProviderState::Revoked);
+
+        // A payment method Stripe does not know is refused, not unknown.
+        let mut unknown = request();
+        unknown.key = PaymentReference::new(&format!("live-x-{}", now.timestamp())).unwrap();
+        unknown.provider_reference = "pm_doesnotexist".to_owned();
+        assert!(first.mint(unknown).await.is_err());
+    }
 }
