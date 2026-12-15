@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/transactions/export/0.1",
+  "title": "Payments — Export Payments — payload",
+  "description": "The request payload of payments/transactions/export. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "from": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instant",
+      "description": "Only payments asked for at or after this instant. OPTIONAL."
+    },
+    "to": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instant",
+      "description": "Only payments asked for before this instant. OPTIONAL."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "description": "The most payments to return. OPTIONAL; 50 where absent."
+    },
+    "cursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "The `nextCursor` of an earlier response, to continue from it. Opaque."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Export Payments — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "payments"
+      ],
+      "properties": {
+        "payments": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ExportedPayment"
+          },
+          "description": "The payments, in reference order."
+        },
+        "nextCursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Present while payments remain."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+[
+  {
+    "note": "Missing `reference`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "reference": "order-1",
+      "format": "pdf"
+    }
+  }
+]

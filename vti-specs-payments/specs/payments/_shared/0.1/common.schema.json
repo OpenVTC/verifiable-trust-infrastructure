@@ -535,6 +535,74 @@
           "description": "More about `reason`, for display."
         }
       }
+    },
+    "Receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verified",
+        "document"
+      ],
+      "description": "A seller's acknowledgement of a payment, as the Wallet kept it. It is the seller's own text: untrusted.",
+      "properties": {
+        "charge": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The seller's or the rail's reference for the charge."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the receipt was signed and the signature held against the seller's verified identity."
+        },
+        "document": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "The receipt as the seller sent it. It carries no card number: a Wallet removes what reads as one before keeping it."
+        }
+      }
+    },
+    "PaymentStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "state"
+      ],
+      "description": "One state a payment entered, and when.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Instant"
+        },
+        "state": {
+          "$ref": "#/$defs/PaymentState"
+        }
+      }
+    },
+    "ExportedPayment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "payment",
+        "history"
+      ],
+      "description": "One payment as an export carries it: the payment, every state it entered, and its receipt when it has one.",
+      "properties": {
+        "payment": {
+          "$ref": "#/$defs/Payment"
+        },
+        "history": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/PaymentStep"
+          },
+          "description": "The states it entered, oldest first."
+        },
+        "receipt": {
+          "$ref": "#/$defs/Receipt"
+        }
+      }
     }
   }
 }

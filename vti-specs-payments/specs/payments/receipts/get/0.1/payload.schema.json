@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/receipts/get/0.1",
+  "title": "Payments — Get Receipt — payload",
+  "description": "The request payload of payments/receipts/get. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "reference"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The payment."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Get Receipt — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "reference",
+        "state"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+          "description": "The payment."
+        },
+        "state": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentState",
+          "description": "Where the payment stands."
+        },
+        "receipt": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Receipt",
+          "description": "The seller's receipt. Absent while the payment has none."
+        }
+      }
+    }
+  }
+}

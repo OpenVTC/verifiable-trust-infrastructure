@@ -92,7 +92,7 @@ any of them, an administrator's included.
 | `payment-pay` | give and revoke mandates on an instrument it owns, and deny a waiting payment |
 | `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own |
 | `payment-history-read` | read every payment on an instrument it may see |
-| `payment-history-export` | reserved for the export task |
+| `payment-history-export` | take a copy of the payments, histories and receipts of a card it owns, or of one it may see and holds `payment-history-read` for |
 
 Only the party that enrolled an instrument changes it. A capability alone is
 never enough, whatever the holder's role.
@@ -163,6 +163,21 @@ re-authentication there, add a rule with `pnm approvals require`
 The owner can also decide without a device prompt, with
 `payments/mandates/create` (a mandate for that one payment) or
 `payments/cancel`.
+
+## Moving a card, receipts and export
+
+- **Moving a card** (`payments/scope/set`): the owner changes where a card
+  may be used. The new place must be a context that exists; mandates are
+  kept, and an agent can then pay only where the card now is. This is also
+  how an owner takes a context that was deleted and made again.
+- **A receipt** (`payments/receipts/get`): the seller's receipt for one
+  payment, as the VTA kept it, for anyone who may see that payment. It is the
+  seller's own text.
+- **Export** (`payments/transactions/export`): a copy of a card's payments
+  with their histories and receipts, optionally for a period. It needs
+  `payment-history-export`, which reading history does not give, and each
+  export is written to the audit trail before it is answered. Through
+  `vta-mcp` it asks for approval on every call.
 
 ## For an assistant
 

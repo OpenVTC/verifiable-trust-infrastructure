@@ -98,10 +98,31 @@ digest = "sha256:742175bc708c36f40eb8cb51bb5d30937b8344199562d53a7d9058ddc459b4b
 
 [[task]]
 source = "affinidi"
+slug = "payments/receipts/get"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/receipts/get/0.1"
+digest = "sha256:f2d8ac27fd38611f6536532bb9733ba5c3594a05f92e485afa9134a8a79dfa3a"
+
+[[task]]
+source = "affinidi"
+slug = "payments/scope/set"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/scope/set/0.1"
+digest = "sha256:68787dd5828c2d859c803a2bacb70298bf8929a857dbe78eee1d4047d6e38eb4"
+
+[[task]]
+source = "affinidi"
 slug = "payments/status"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/status/0.1"
 digest = "sha256:1ae924c9eb8a9933402c4c1c1b9f4f66a5752139047b04505b3ea532b12d282d"
+
+[[task]]
+source = "affinidi"
+slug = "payments/transactions/export"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/export/0.1"
+digest = "sha256:bbba358fa06627e2647694184001c26f614cbb690400cbbcfcc07ed44bcc67ed"
 
 [[task]]
 source = "affinidi"

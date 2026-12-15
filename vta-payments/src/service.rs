@@ -70,6 +70,8 @@ pub struct Capabilities {
     pub request: bool,
     /// `PaymentHistoryRead`.
     pub history_read: bool,
+    /// `PaymentHistoryExport`.
+    pub history_export: bool,
 }
 
 /// The authenticated party a task came from.
@@ -213,6 +215,10 @@ pub mod actions {
     pub const PAYMENT_STEP: &str = "payments.payment.step";
     /// A payment was stopped by its owner or its agent.
     pub const PAYMENT_CANCEL: &str = "payments.payment.cancel";
+    /// An instrument's scope was replaced.
+    pub const SCOPE_SET: &str = "payments.scope.set";
+    /// A copy of an instrument's payments was taken out.
+    pub const HISTORY_EXPORT: &str = "payments.history.export";
 
     /// Every action, for the census.
     pub const ALL: &[&str] = &[
@@ -226,6 +232,8 @@ pub mod actions {
         MANDATE_REVOKE,
         PAYMENT_STEP,
         PAYMENT_CANCEL,
+        SCOPE_SET,
+        HISTORY_EXPORT,
     ];
 }
 
@@ -516,6 +524,19 @@ fn denial_to_wire(denial: &Denial) -> (&'static str, Option<&str>) {
         Denial::SellerDeclined { reason } => ("sellerDeclined", Some(reason)),
         Denial::NeverCharged => ("neverCharged", None),
     }
+}
+
+/// A receipt as kept. The engine removed what read as card data before it
+/// was stored; the document is bounded to what the schema carries.
+fn receipt_to_wire(receipt: &crate::checkout::Receipt) -> Value {
+    let mut wire = json!({
+        "verified": receipt.verified,
+        "document": bounded(&receipt.document, 65_536),
+    });
+    if !receipt.charge.is_empty() {
+        wire["charge"] = json!(bounded(&receipt.charge, 256));
+    }
+    wire
 }
 
 fn payment_to_wire(record: &PaymentRecord) -> Value {
@@ -1090,6 +1111,49 @@ impl Payments {
         }))
     }
 
+    /// `payments/scope/set`: the owner replaces where the instrument may be
+    /// used. The scope names the context as it exists now.
+    pub async fn set_scope(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::scope::set::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::scope::set::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::SCOPE_SET;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .await?;
+        if record.instrument.status == InstrumentStatus::Deleted {
+            return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+        }
+        let scope: Scope = serde_json::from_value(payload["scope"].clone())
+            .map_err(|_| ServiceError::Malformed("the path does not fit the kind of scope"))?;
+        // The same scope, still standing, is left as it is. One that no
+        // longer stands (its context was deleted and made again) is set
+        // afresh: that is how its owner takes the new context.
+        if scope == record.instrument.scope && self.stands(&record).await? {
+            return to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }));
+        }
+        let before = record.instrument.scope.clone();
+        record.instrument.scope = scope;
+        record.scope_since = now;
+        if !self.stands(&record).await? {
+            return Err(ServiceError::Malformed("the scope names no context"));
+        }
+        self.audit(
+            caller,
+            action,
+            id,
+            "success",
+            json!({"before": before, "after": record.instrument.scope}),
+        )
+        .await?;
+        self.stores.put_instrument(&record).await?;
+        to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+    }
+
     /// `payments/mandates/create`. A closed mandate is how an owner approves
     /// a payment that is waiting for them.
     pub async fn create_mandate(
@@ -1389,6 +1453,122 @@ impl Payments {
             .visible_payment(caller, text(&payload, "instrumentId")?, &reference)
             .await?;
         to_wire(json!({ "payment": payment_to_wire(&payment) }))
+    }
+
+    /// `payments/receipts/get`: the seller's receipt for one payment, as kept.
+    pub async fn receipt(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::receipts::get::v0_1::Payload,
+    ) -> Result<wire::receipts::get::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let reference = PaymentReference::new(text(&payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        let (_, payment) = self
+            .visible_payment(caller, text(&payload, "instrumentId")?, &reference)
+            .await?;
+        let mut response = json!({
+            "reference": payment.reference,
+            "state": state_to_wire(payment.state),
+        });
+        if let Some(receipt) = &payment.receipt {
+            response["receipt"] = receipt_to_wire(receipt);
+        }
+        to_wire(response)
+    }
+
+    /// `payments/transactions/export`: a copy of an instrument's payments,
+    /// with their histories and receipts. Recorded before it is answered.
+    pub async fn export_payments(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::transactions::export::v0_1::Payload,
+    ) -> Result<wire::transactions::export::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::HISTORY_EXPORT;
+        let record = self.visible(caller, id, None).await?;
+        let may = caller.capabilities.history_export
+            && (record.instrument.owner == caller.did || caller.capabilities.history_read);
+        if !may {
+            return Err(self.refused(caller, action, id).await);
+        }
+        let instant = |name: &str| -> Result<Option<DateTime<Utc>>, ServiceError> {
+            match payload.get(name).and_then(Value::as_str) {
+                None => Ok(None),
+                Some(text) => DateTime::parse_from_rfc3339(text)
+                    .map(|at| Some(at.with_timezone(&Utc)))
+                    .map_err(|_| ServiceError::Malformed("not an instant")),
+            }
+        };
+        let (from, to) = (instant("from")?, instant("to")?);
+        if let (Some(from), Some(to)) = (from, to)
+            && to <= from
+        {
+            return Err(ServiceError::Malformed("the period ends before it starts"));
+        }
+        let limit = payload
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(DEFAULT_PAGE, |limit| limit.min(200) as usize);
+        // A cursor is the period it was issued for and the last reference.
+        let period = format!(
+            "{}~{}",
+            from.map(|at| at.timestamp()).unwrap_or(i64::MIN),
+            to.map(|at| at.timestamp()).unwrap_or(i64::MAX)
+        );
+        let after = match payload.get("cursor").and_then(Value::as_str) {
+            None => None,
+            Some(cursor) => Some(
+                cursor
+                    .strip_prefix(period.as_str())
+                    .and_then(|rest| rest.strip_prefix('|'))
+                    .ok_or(ServiceError::Malformed("the cursor is for another export"))?,
+            ),
+        };
+        self.audit(
+            caller,
+            action,
+            id,
+            "success",
+            json!({"from": from, "to": to, "continued": after.is_some()}),
+        )
+        .await?;
+        let mut matching = self
+            .stores
+            .payments(id)
+            .await?
+            .into_iter()
+            .filter(|payment| {
+                payment.history.first().is_some_and(|(asked, _)| {
+                    from.is_none_or(|from| *asked >= from) && to.is_none_or(|to| *asked < to)
+                })
+            })
+            .filter(|payment| after.is_none_or(|after| payment.reference.as_str() > after));
+        let page: Vec<PaymentRecord> = matching.by_ref().take(limit).collect();
+        let exported: Vec<Value> = page
+            .iter()
+            .map(|payment| {
+                let history: Vec<Value> = payment
+                    .history
+                    .iter()
+                    .rev()
+                    .take(64)
+                    .rev()
+                    .map(|(at, state)| json!({"at": at, "state": state_to_wire(*state)}))
+                    .collect();
+                let mut entry = json!({"payment": payment_to_wire(payment), "history": history});
+                if let Some(receipt) = &payment.receipt {
+                    entry["receipt"] = receipt_to_wire(receipt);
+                }
+                entry
+            })
+            .collect();
+        let mut response = json!({ "payments": exported });
+        if let (Some(last), Some(_)) = (page.last(), matching.next()) {
+            response["nextCursor"] = json!(format!("{period}|{}", last.reference.as_str()));
+        }
+        to_wire(response)
     }
 
     /// `payments/cancel`: the owner denies, or the agent withdraws, a payment

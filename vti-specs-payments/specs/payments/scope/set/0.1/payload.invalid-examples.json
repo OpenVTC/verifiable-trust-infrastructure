@@ -1,0 +1,27 @@
+[
+  {
+    "note": "Missing `scope`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  },
+  {
+    "note": "A context scope with no path.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "scope": {
+        "kind": "context"
+      }
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "scope": {
+        "kind": "vta"
+      },
+      "reason": "moved"
+    }
+  }
+]

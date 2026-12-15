@@ -1,0 +1,22 @@
+[
+  {
+    "note": "Missing `instrumentId`.",
+    "payload": {
+      "from": "2026-12-01T00:00:00Z"
+    }
+  },
+  {
+    "note": "A limit over the maximum.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "limit": 1000
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "format": "csv"
+    }
+  }
+]

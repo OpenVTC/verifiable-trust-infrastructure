@@ -50,6 +50,7 @@ fn owner() -> Caller<'static> {
             pay: true,
             request: false,
             history_read: true,
+            history_export: true,
         },
         acts_in: &everywhere,
         channel: "test",

@@ -34,10 +34,17 @@ growing an allowlist.
   (`https://trust-tasks.affinidi.com` is provisional), publish its registry
   and change the source from `path` to `url`.
   - Deps: the repository is named.
-- [ ] **S1c — The rest of the family.** `scope/{set,get}`,
-  `credentials/{request,list,revoke}`, `transactions/{annotate,flag,export}`,
-  `receipts/get`, `retention/{set,get}`, `freeze`, `unfreeze`,
-  `providers/{configure,status}`.
+- [ ] **S1c — The rest of the family.**
+  - Done: `scope/set` (an owner moves an instrument; `scope/get` is
+    `instruments/get`), `receipts/get`, `transactions/export` (its own
+    capability, `PaymentHistoryExport`, recorded before it is answered).
+    Specified, pinned, served, in the SDK catalogue and the MCP guard.
+    Verify: `cargo nextest run -p vta-service --features payments --lib -E
+    'test(payments::tests) | test(conformance)'`.
+  - Open: `credentials/{request,list,revoke}`, `transactions/{annotate,flag}`,
+    `retention/{set,get}`, `freeze`, `unfreeze`,
+    `providers/{configure,status}`. `freeze` needs a decision first: who,
+    other than the owner, may stop an instrument.
 
 - [x] **S2 — The `payment.authorize` consent effect.** In the family's
   conventions (`_shared/0.1/CONVENTIONS.md` §5): who is asked (the

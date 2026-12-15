@@ -1529,6 +1529,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_PAYMENTS_CANCEL_0_1, RetrySafe),
     (trust_tasks::TASK_PAYMENTS_BUDGET_USAGE_0_1, ReadOnly),
     (trust_tasks::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1, ReadOnly),
+    // The scope given replaces the scope held.
+    (trust_tasks::TASK_PAYMENTS_SCOPE_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_PAYMENTS_RECEIPTS_GET_0_1, ReadOnly),
+    // A second execution returns the same copy and adds one audit row.
+    (
+        trust_tasks::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
+        RetrySafe,
+    ),
     // Replaces the setting whole. A blind re-run could put back a setting the
     // person has since replaced, so a retry is absorbed by the document id.
     (trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, Keyed),

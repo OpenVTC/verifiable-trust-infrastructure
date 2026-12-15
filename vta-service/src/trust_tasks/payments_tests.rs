@@ -670,3 +670,141 @@ async fn the_devices_passkey_proves_the_owner_approved() {
     assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
     assert_eq!(pay(&state, &id).await["payment"]["state"], "captured");
 }
+
+// ── Scope, receipts and export ─────────────────────────────────────────────
+
+/// A world with one payment captured under an open mandate.
+async fn paid_world() -> (AppState, tempfile::TempDir, String) {
+    let (state, dir) = world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let id = enrolled(&state).await;
+    let mandate = json!({"instrumentId": id, "agent": AGENT, "terms": {
+        "kind": "open", "notAfter": "2099-01-01T00:00:00Z",
+        "policy": limits(), "sellers": {"kind": "anyVerified"},
+    }});
+    ok(&handle_mandates_create(&state, &owner, doc(uris::MANDATES_CREATE, mandate)).await);
+    let pay =
+        json!({"reference": "order-1", "instrumentId": id, "context": "home", "target": TARGET});
+    let agent = claims(AGENT, Role::Application);
+    let paid = ok(&handle_pay(&state, &agent, doc(uris::PAY, pay)).await);
+    assert_eq!(paid["payment"]["state"], "captured");
+    (state, dir, id)
+}
+
+#[tokio::test]
+async fn only_the_owner_moves_an_instrument_and_only_to_a_context_that_exists() {
+    let (state, _dir) = world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let id = enrolled(&state).await;
+    vta_support::contexts::create_context(&state.contexts_ks, "work", "Work")
+        .await
+        .unwrap();
+
+    let to = |path: &str| json!({"instrumentId": id, "scope": {"kind": "context", "path": path}});
+    let moved = ok(&handle_scope_set(&state, &owner, doc(uris::SCOPE_SET, to("work"))).await);
+    assert_eq!(moved["instrument"]["scope"]["path"], "work");
+    // No longer usable where it was.
+    let pay =
+        json!({"reference": "order-1", "instrumentId": id, "context": "home", "target": TARGET});
+    let agent = claims(AGENT, Role::Application);
+    assert_eq!(
+        code(&handle_pay(&state, &agent, doc(uris::PAY, pay)).await),
+        "payments:instrumentNotFound"
+    );
+
+    // A context that does not exist; and a party that is not the owner.
+    let nowhere = handle_scope_set(&state, &owner, doc(uris::SCOPE_SET, to("nowhere"))).await;
+    assert!(!nowhere.status.is_success(), "{:#}", body(&nowhere));
+    let other = "did:key:z6MkAnotherAdminExample";
+    grant(
+        &state,
+        other,
+        Role::Admin,
+        &[Capability::PaymentInstrumentManage],
+    )
+    .await;
+    let out = handle_scope_set(
+        &state,
+        &AuthClaims {
+            allowed_contexts: vec!["home".into(), "work".into()],
+            ..claims(other, Role::Admin)
+        },
+        doc(uris::SCOPE_SET, to("home")),
+    )
+    .await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+}
+
+#[tokio::test]
+async fn a_receipt_is_read_by_those_who_may_see_the_payment() {
+    let (state, _dir, id) = paid_world().await;
+    let ask = || {
+        doc(
+            uris::RECEIPTS_GET,
+            json!({"instrumentId": id, "reference": "order-1"}),
+        )
+    };
+    for caller in [claims(OWNER, Role::Admin), claims(AGENT, Role::Application)] {
+        let got = ok(&handle_receipts_get(&state, &caller, ask()).await);
+        assert_eq!(got["state"], "captured");
+        assert!(got["receipt"]["document"].is_string(), "{got:#}");
+        assert!(vta_payments::guard::check_json(&got).is_ok());
+    }
+    // Another agent is told the payment does not exist.
+    let other = "did:key:z6MkAnotherAgentExample";
+    grant(
+        &state,
+        other,
+        Role::Application,
+        &[
+            Capability::PaymentInstrumentRead,
+            Capability::PaymentRequest,
+        ],
+    )
+    .await;
+    let out = handle_receipts_get(&state, &claims(other, Role::Application), ask()).await;
+    assert_eq!(code(&out), "payments:paymentNotFound", "{:#}", body(&out));
+}
+
+#[tokio::test]
+async fn an_export_needs_its_own_capability_and_is_bounded_by_its_period() {
+    let (state, _dir, id) = paid_world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let ask = |extra: Value| {
+        let mut payload = json!({"instrumentId": id});
+        for (name, value) in extra.as_object().unwrap() {
+            payload[name] = value.clone();
+        }
+        doc(uris::TRANSACTIONS_EXPORT, payload)
+    };
+
+    // The owner reads history, and still may not take it out.
+    let out = handle_transactions_export(&state, &owner, ask(json!({}))).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    let mut entry = crate::acl::get_acl_entry(&state.acl_ks, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.capabilities.push(Capability::PaymentHistoryExport);
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+
+    let all = ok(&handle_transactions_export(&state, &owner, ask(json!({}))).await);
+    let payments = all["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 1, "{all:#}");
+    assert_eq!(payments[0]["payment"]["reference"], "order-1");
+    assert_eq!(
+        payments[0]["history"].as_array().unwrap().last().unwrap()["state"],
+        "captured"
+    );
+    assert!(payments[0]["receipt"]["document"].is_string());
+    assert!(vta_payments::guard::check_json(&all).is_ok());
+
+    // A period before the payment holds nothing; one that ends first is refused.
+    let before = ask(json!({"to": "2000-01-01T00:00:00Z"}));
+    let none = ok(&handle_transactions_export(&state, &owner, before).await);
+    assert!(none["payments"].as_array().unwrap().is_empty());
+    let backwards = ask(json!({"from": "2026-01-02T00:00:00Z", "to": "2026-01-01T00:00:00Z"}));
+    let out = handle_transactions_export(&state, &owner, backwards).await;
+    assert!(!out.status.is_success(), "{:#}", body(&out));
+}

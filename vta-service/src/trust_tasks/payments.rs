@@ -38,6 +38,9 @@ pub(super) mod uris {
     pub(crate) const CANCEL: &str = t::TASK_PAYMENTS_CANCEL_0_1;
     pub(crate) const BUDGET_USAGE: &str = t::TASK_PAYMENTS_BUDGET_USAGE_0_1;
     pub(crate) const TRANSACTIONS_LIST: &str = t::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1;
+    pub(crate) const SCOPE_SET: &str = t::TASK_PAYMENTS_SCOPE_SET_0_1;
+    pub(crate) const RECEIPTS_GET: &str = t::TASK_PAYMENTS_RECEIPTS_GET_0_1;
+    pub(crate) const TRANSACTIONS_EXPORT: &str = t::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1;
 }
 
 /// The payment capabilities `auth` holds. Each is additive, so each is read
@@ -51,6 +54,7 @@ async fn capabilities(state: &AppState, auth: &AuthClaims) -> Capabilities {
         pay: holds(Capability::PaymentPay).await,
         request: holds(Capability::PaymentRequest).await,
         history_read: holds(Capability::PaymentHistoryRead).await,
+        history_export: holds(Capability::PaymentHistoryExport).await,
     }
 }
 
@@ -141,6 +145,13 @@ handler!(
     chrono::Utc::now()
 );
 handler!(handle_mandates_list, mandates::list, list_mandates);
+handler!(handle_scope_set, scope::set, set_scope, chrono::Utc::now());
+handler!(handle_receipts_get, receipts::get, receipt);
+handler!(
+    handle_transactions_export,
+    transactions::export,
+    export_payments
+);
 handler!(handle_mandates_revoke, mandates::revoke, revoke_mandate);
 
 /// `payments/pay/0.1`. A payment left waiting for its owner is put to them

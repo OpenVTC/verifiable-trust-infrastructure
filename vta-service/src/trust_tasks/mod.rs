@@ -435,6 +435,9 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_CANCEL_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_BUDGET_USAGE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_SCOPE_SET_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_RECEIPTS_GET_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
@@ -4736,6 +4739,16 @@ dispatch_table! {
     #[cfg(feature = "payments")]
     payments::uris::TRANSACTIONS_LIST => payments::handle_transactions_list
         [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::SCOPE_SET => payments::handle_scope_set
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::RECEIPTS_GET => payments::handle_receipts_get
+        [ None Metadata false ],
+    // Takes payment records out of the VTA: recorded before it is answered.
+    #[cfg(feature = "payments")]
+    payments::uris::TRANSACTIONS_EXPORT => payments::handle_transactions_export
+        [ Mutating Metadata false ],
     // Standing rules (HCP 6.3): governance, the Management Client's only.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1 => hcp::handle_rules_set

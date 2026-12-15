@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/scope/set/0.1",
+  "title": "Payments — Set Scope — payload",
+  "description": "The request payload of payments/scope/set. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "scope"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "scope": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Scope",
+      "description": "Where the instrument may be used from now on, replacing its scope."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Set Scope — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "instrument"
+      ],
+      "properties": {
+        "instrument": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instrument",
+          "description": "The instrument, with the scope now in force."
+        }
+      }
+    }
+  }
+}

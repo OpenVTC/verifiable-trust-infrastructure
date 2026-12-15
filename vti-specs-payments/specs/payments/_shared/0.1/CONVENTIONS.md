@@ -45,12 +45,12 @@ official Trust Tasks registry, while the family is specific to agent payments.
 | Capability | Lets its holder |
 |---|---|
 | `PaymentInstrumentRead` | see instruments it owns or may use, their limits, usage and its own mandates |
-| `PaymentInstrumentManage` | enrol an instrument, and suspend, resume or delete one it owns |
+| `PaymentInstrumentManage` | enrol an instrument, and suspend, resume, delete or change the scope of one it owns |
 | `PaymentPolicyManage` | set the limits of an instrument it owns |
 | `PaymentPay` | give and revoke mandates on an instrument it owns, and deny a waiting payment |
 | `PaymentRequest` | ask for a payment in a context it may act in, and read or withdraw its own |
 | `PaymentHistoryRead` | read every payment on an instrument it may see |
-| `PaymentHistoryExport` | reserved for the export task |
+| `PaymentHistoryExport` | take a copy of the payments, histories and receipts of an instrument it owns, or of one it may see and holds `PaymentHistoryRead` for |
 
 A capability lets a party ask. Ownership decides: every task that changes an
 instrument also requires its issuer to be the instrument's owner.
