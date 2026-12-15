@@ -260,13 +260,17 @@ enum Conformance {
     ///
     /// **There are currently none, and that is the goal state rather than
     /// evidence the variant is surplus.** It is constructed only while a defect
-    /// is outstanding — the last entry was `persona/attribute/list`, whose
-    /// schema contradiction is fixed in trust-tasks-rs 0.17.10 — and the point
+    /// is outstanding — the last entry was `provision/integration/0.5`, whose
+    /// `not.required` pair trust-tasks-build 0.4.1 no longer drops — and the point
     /// of keeping it is that recording drift stays as easy as papering over it.
     /// A table with nowhere to say "this one does not round-trip, here is why"
     /// invites a fixture edited until it passes, which reports a
     /// non-conformant route as conformant and is the exact failure this whole
     /// module exists to catch.
+    #[expect(
+        dead_code,
+        reason = "no drift outstanding; kept so the next one can be recorded rather than hidden"
+    )]
     KnownDrift(&'static str),
 }
 
@@ -8840,14 +8844,11 @@ fn table() -> Vec<(&'static str, Conformance)> {
             .expect("a 0.5 request satisfies its schema");
         t.push((
             uris::TASK_PROVISION_INTEGRATION_0_5,
-            Conformance::KnownDrift(
-                "the generated v0_5 BootstrapRequest has neither kemKey nor mlKem1024Key: \
-                 trust-tasks-build drops both properties named in the schema's \
-                 `not: {required: [kemKey, mlKem1024Key]}`, so the generated type refuses \
-                 every 0.4/0.5 request that carries a key. Nothing here parses 0.5 into \
-                 the generated type (the spine validates against the schema, the handler \
-                 reads vta_sdk's BootstrapRequest); fix in trust-tasks-build, then restore \
-                 checked!",
+            checked!(
+                specs::provision::integration::v0_5::Payload,
+                specs::provision::integration::v0_5::Response,
+                request_0_5,
+                response.clone()
             ),
         ));
         t.push((
