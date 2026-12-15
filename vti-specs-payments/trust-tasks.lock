@@ -31,14 +31,14 @@ source = "affinidi"
 slug = "payments/instruments/enrol"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1"
-digest = "sha256:11b634175f89dd08d3a76d5a462d98cd077bdb7beadf80e011d512db60b5f872"
+digest = "sha256:6aaf7fe3e9ef0f3f0f73d5ef12b72cb52b15f785555f90936a666fa91ea8a8b3"
 
 [[task]]
 source = "affinidi"
 slug = "payments/instruments/get"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"
-digest = "sha256:5307fb9f43b06a5cd9c3086d7f2b59073bb531f314def6ca603f09a7b2530951"
+digest = "sha256:6404af8d2447931c835fe1bb1f3e9bee3eb7b4f4e373f8e0c632c59a570e69cd"
 
 [[task]]
 source = "affinidi"
@@ -94,7 +94,7 @@ source = "affinidi"
 slug = "payments/policy/set"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/policy/set/0.1"
-digest = "sha256:9c68fc55cd6e21ce9b64e75e801ec8647fd5dd32831d045746553d3dc37a1dca"
+digest = "sha256:742175bc708c36f40eb8cb51bb5d30937b8344199562d53a7d9058ddc459b4ba"
 
 [[task]]
 source = "affinidi"

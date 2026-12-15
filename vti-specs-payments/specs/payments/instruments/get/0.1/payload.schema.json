@@ -23,7 +23,8 @@
       "description": "The success response. Failures use trust-task-error, not this shape.",
       "required": [
         "instrument",
-        "policy"
+        "policy",
+        "approval"
       ],
       "properties": {
         "instrument": {
@@ -33,6 +34,10 @@
         "policy": {
           "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
           "description": "Its limits."
+        },
+        "approval": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ApprovalPolicy",
+          "description": "When the owner's approval needs a proof of user verification."
         }
       }
     }

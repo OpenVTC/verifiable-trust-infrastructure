@@ -74,7 +74,8 @@ instrument's owner. A Wallet that can reach the owner asks them through
    whether the seller's identity was verified, and the instrument by its
    label and last four digits. Its `detail` carries `instrumentId`,
    `reference`, `agent`, `seller`, `sellerName`, `sellerVerified`, `amount`
-   (in the currency's smallest unit), `currency` and `expiresAt`. Every value
+   (in the currency's smallest unit), `currency`, `expiresAt` and
+   `userVerification` (item 7). Every value
    is what the Wallet fetched from the seller and checked; none is the
    agent's text. The seller's name is the seller's own words: a consumer
    shows it as such. No card number, credential or token is carried.
@@ -94,6 +95,32 @@ instrument's owner. A Wallet that can reach the owner asks them through
 6. **Nothing is paid by the decision.** The payment is carried on when the
    agent next sends [`payments/pay`](../../pay/0.1/spec.md) with the same
    reference.
+
+7. **Proof that the owner was there.** An instrument's approval rules
+   (`ApprovalPolicy`, set with
+   [`payments/policy/set`](../../policy/set/0.1/spec.md)) say, by currency,
+   when an approval must carry a proof of user verification beyond the
+   device's signature: `always`, `never`, or `above` an amount. A currency
+   with no rule, and an instrument with none, always need it. The effect's
+   `detail` carries `userVerification`: `required` or `notRequired`, as the
+   rules stand when the owner is asked. The rules are read again when the
+   decision arrives, and that reading decides. A Wallet accepts as proof:
+   - the decision's `evidence` of kind `webauthn`: an assertion with user
+     verification over the decision's `challenge`, by a passkey enrolled to
+     the owner;
+   - where the owner's device has a user-verification key enrolled with the
+     Wallet: a second `task-consent/decision` by that key, approving the same
+     `challenge` and `payloadDigest`, carried in the decision's
+     `ext["org.openvtc.uv-consent"].decision`; or, for a PIN the Wallet
+     checks, its proof over the `payloadDigest` in
+     `ext["org.openvtc.uv-consent"].pinProof`.
+   An approval that needs a proof and carries none, or carries one that does
+   not verify, is refused and changes nothing: the payment still waits and
+   the owner can decide again. A decline never needs one. Evidence that is
+   present is always verified, needed or not.
+
+The owner's own `payments/mandates/create` is not an approval on a device and
+these rules do not apply to it; a Wallet's policy for that task does.
 
 The request lapses when the seller's request does. A Wallet that cannot reach
 the owner leaves the payment waiting; the owner can still decide with the two

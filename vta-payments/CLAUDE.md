@@ -72,6 +72,9 @@ Rules to keep:
   `scope_since`. Never authorise a new payment without it, never read a
   missing context or an unreadable directory as "stands", and set
   `scope_since` whenever a scope is set.
+- **No approval rule means a proof is needed.** `ApprovalPolicy::needs_proof`
+  answers yes for a currency with no rule; `policy/set` replaces the rules
+  whole. Never default a missing rule to "never".
 - **Audit first.** `Payments::audit` before a change, and stop if it fails.
   A new action is added to `service::actions` and its `ALL`.
 - **Responses are built as JSON and parsed into the generated type**

@@ -36,7 +36,7 @@ use crate::engine::{
 };
 use crate::guard;
 use crate::ledger::EntryState;
-use crate::limits::{Limits, Policy, Window, WindowLimit};
+use crate::limits::{ApprovalPolicy, Limits, Policy, ProofRule, Window, WindowLimit};
 use crate::mandate::{Mandate, MandateTerms};
 use crate::model::{
     DeploymentMode, Instrument, InstrumentKind, InstrumentStatus, PaymentReference, PaymentState,
@@ -111,6 +111,9 @@ pub struct Waiting {
     pub amount: crate::money::Money,
     /// When the seller's request lapses.
     pub expires_at: DateTime<Utc>,
+    /// Whether the instrument's rules, as they stand, ask for a proof that
+    /// the owner was verified on their device before this is approved.
+    pub needs_proof: bool,
 }
 
 /// What the host knows about the contexts and parties instruments name.
@@ -301,6 +304,55 @@ fn policy_from_wire(value: &Value) -> Result<Policy, ServiceError> {
         }
     }
     Ok(policy)
+}
+
+/// The approval rules in `value`'s `approval`. Absent is no rules: every
+/// approval then needs the proof.
+fn approval_from_wire(value: &Value) -> Result<ApprovalPolicy, ServiceError> {
+    let Some(approval) = value.get("approval") else {
+        return Ok(ApprovalPolicy::default());
+    };
+    let lines = approval
+        .get("lines")
+        .and_then(Value::as_array)
+        .ok_or(ServiceError::Malformed("approval rules have lines"))?;
+    let mut rules = ApprovalPolicy::default();
+    for line in lines {
+        let currency = Currency::new(text(line, "currency")?)
+            .map_err(|_| ServiceError::Malformed("not a currency"))?;
+        let amount = line.get("amount").and_then(Value::as_u64);
+        let rule = match (text(line, "proof")?, amount) {
+            ("always", None) => ProofRule::Always,
+            ("never", None) => ProofRule::Never,
+            ("above", Some(amount)) => ProofRule::Above(amount),
+            ("above", None) => {
+                return Err(ServiceError::Malformed("an above rule has an amount"));
+            }
+            ("always" | "never", Some(_)) => {
+                return Err(ServiceError::Malformed("only an above rule has an amount"));
+            }
+            _ => return Err(ServiceError::Malformed("not an approval rule")),
+        };
+        if rules.lines.insert(currency, rule).is_some() {
+            return Err(ServiceError::Malformed("a currency appears twice"));
+        }
+    }
+    Ok(rules)
+}
+
+fn approval_to_wire(rules: &ApprovalPolicy) -> Value {
+    let lines: Vec<Value> = rules
+        .lines
+        .iter()
+        .map(|(currency, rule)| match rule {
+            ProofRule::Always => json!({"currency": currency.as_str(), "proof": "always"}),
+            ProofRule::Never => json!({"currency": currency.as_str(), "proof": "never"}),
+            ProofRule::Above(amount) => {
+                json!({"currency": currency.as_str(), "proof": "above", "amount": amount})
+            }
+        })
+        .collect();
+    json!({ "lines": lines })
 }
 
 fn policy_to_wire(policy: &Policy) -> Value {
@@ -550,7 +602,8 @@ impl Payments {
         }
     }
 
-    fn waiting_from(instrument: &Instrument, payment: &PaymentRecord) -> Option<Waiting> {
+    fn waiting_from(record: &InstrumentRecord, payment: &PaymentRecord) -> Option<Waiting> {
+        let instrument = &record.instrument;
         if payment.state != PaymentState::AwaitingApproval {
             return None;
         }
@@ -568,6 +621,7 @@ impl Payments {
             seller_id: quote.seller.id.clone(),
             seller_name: quote.seller.display_name.clone(),
             seller_verified: matches!(quote.seller.identity, SellerIdentity::Verified { .. }),
+            needs_proof: record.approval.needs_proof(&quote.amount),
             amount: quote.amount.clone(),
             expires_at: quote.expires_at,
         })
@@ -586,7 +640,7 @@ impl Payments {
         ) else {
             return Ok(None);
         };
-        Ok(Self::waiting_from(&record.instrument, &payment))
+        Ok(Self::waiting_from(&record, &payment))
     }
 
     /// Every payment waiting for `owner`, on the instruments they own.
@@ -597,7 +651,7 @@ impl Payments {
                 continue;
             }
             for payment in self.stores.payments(&record.instrument.id).await? {
-                waiting.extend(Self::waiting_from(&record.instrument, &payment));
+                waiting.extend(Self::waiting_from(&record, &payment));
             }
         }
         Ok(waiting)
@@ -823,6 +877,7 @@ impl Payments {
                 rails: Vec::new(),
             },
             policy: policy_from_wire(&payload["policy"])?,
+            approval: approval_from_wire(&payload)?,
             pending_rail: Some(rail_id.clone()),
             scope_since: now,
         };
@@ -892,6 +947,7 @@ impl Payments {
         to_wire(json!({
             "instrument": instrument_to_wire(&record.instrument),
             "policy": policy_to_wire(&record.policy),
+            "approval": approval_to_wire(&record.approval),
         }))
     }
 
@@ -1009,19 +1065,29 @@ impl Payments {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
         }
         let policy = policy_from_wire(&payload["policy"])?;
-        if policy != record.policy {
+        let approval = approval_from_wire(&payload)?;
+        if policy != record.policy || approval != record.approval {
             self.audit(
                 caller,
                 action,
                 id,
                 "success",
-                json!({"before": policy_to_wire(&record.policy), "after": policy_to_wire(&policy)}),
+                json!({
+                    "before": policy_to_wire(&record.policy),
+                    "after": policy_to_wire(&policy),
+                    "approvalBefore": approval_to_wire(&record.approval),
+                    "approvalAfter": approval_to_wire(&approval),
+                }),
             )
             .await?;
             record.policy = policy;
+            record.approval = approval;
             self.stores.put_instrument(&record).await?;
         }
-        to_wire(json!({ "policy": policy_to_wire(&record.policy) }))
+        to_wire(json!({
+            "policy": policy_to_wire(&record.policy),
+            "approval": approval_to_wire(&record.approval),
+        }))
     }
 
     /// `payments/mandates/create`. A closed mandate is how an owner approves

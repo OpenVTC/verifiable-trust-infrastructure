@@ -53,6 +53,10 @@ pub struct InstrumentRecord {
     pub instrument: Instrument,
     /// Its limits, before any context or mandate narrows them.
     pub policy: Policy,
+    /// When its owner's approval needs a proof of user verification. A record
+    /// written before this existed reads as "always".
+    #[serde(default)]
+    pub approval: crate::limits::ApprovalPolicy,
     /// The rail an enrolment was started on and has not finished at. Present
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +293,7 @@ mod tests {
                 rails: Vec::new(),
             },
             policy: policy(),
+            approval: Default::default(),
             pending_rail: None,
             scope_since: now(),
         }

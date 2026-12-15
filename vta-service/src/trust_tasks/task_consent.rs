@@ -342,7 +342,56 @@ pub(super) async fn handle_decision(
     // verifies no evidence kind, so a decision carrying one is refused rather
     // than accepted with the factor unchecked: recording it would let the
     // decision document claim an assurance nobody established.
-    if payload.evidence.is_some() {
+    //
+    // A waiting payment's decision is the exception: its instrument's rules
+    // may ask for a proof that the owner was verified on their device, and
+    // the payments spine verifies the kinds it accepts
+    // (`payments::approval::check_proof`).
+    #[cfg(feature = "payments")]
+    let payment_proof = if pending.approver_set == super::payments::approval::APPROVER_SET {
+        use super::payments::approval::{ProofRefusal, check_proof};
+        let approving = payload.decision != decision::Decision::Deny;
+        match check_proof(state, &pending, &approver, &doc, approving).await {
+            Ok(proof) => Some(proof),
+            Err(refusal) => {
+                let (outcome, why, code, details) = match refusal {
+                    ProofRefusal::Required => (
+                        "denied:evidence_required",
+                        "the instrument asks for a proof of user verification",
+                        decision::error_codes::EVIDENCE_REQUIRED.code,
+                        Some(json!({ "acceptedKinds": ["webauthn"] })),
+                    ),
+                    ProofRefusal::Invalid(why) => (
+                        "denied:evidence_invalid",
+                        why,
+                        decision::error_codes::EVIDENCE_INVALID.code,
+                        None,
+                    ),
+                };
+                crate::audit::record_consent(
+                    &state.audit_sink,
+                    "consent.decision",
+                    &approver,
+                    &pending.type_uri,
+                    outcome,
+                    Some(why),
+                )
+                .await;
+                return reject_with(
+                    &doc,
+                    RejectReason::TaskFailed {
+                        reason: code.into(),
+                        details,
+                    },
+                );
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "payments"))]
+    let payment_proof: Option<()> = None;
+    if payment_proof.is_none() && payload.evidence.is_some() {
         crate::audit::record_consent(
             &state.audit_sink,
             "consent.decision",
@@ -392,7 +441,7 @@ pub(super) async fn handle_decision(
         super::hcp::consent_decided(state, &pending, &approver, false).await;
         // A waiting payment is denied by its owner's decline.
         #[cfg(feature = "payments")]
-        super::payments::approval::consent_decided(state, &pending, &approver, false).await;
+        super::payments::approval::consent_decided(state, &pending, &approver, false, None).await;
         return success_response(
             &doc,
             json!({ "status": "denied", "payloadDigest": payload.payload_digest }),
@@ -517,7 +566,14 @@ pub(super) async fn handle_decision(
         // A waiting payment: the owner's approval becomes a mandate for
         // exactly that payment (payments.md §8).
         #[cfg(feature = "payments")]
-        super::payments::approval::consent_decided(state, &updated, &approver, true).await;
+        super::payments::approval::consent_decided(
+            state,
+            &updated,
+            &approver,
+            true,
+            payment_proof.flatten(),
+        )
+        .await;
         // Nudge the requester that a grant is ready, so it re-submits at once
         // instead of polling. Best-effort — the grant is already durable; a lost
         // notice only costs the requester a poll cycle.

@@ -30,6 +30,10 @@
       "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
       "description": "The instrument's limits. A currency with no line cannot be spent."
     },
+    "approval": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ApprovalPolicy",
+      "description": "When the owner's approval of a waiting payment needs a proof of user verification. Absent: every approval needs it."
+    },
     "returnUrl": {
       "type": "string",
       "minLength": 9,

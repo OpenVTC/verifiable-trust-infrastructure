@@ -85,6 +85,14 @@ fn effect(waiting: &Waiting) -> Effect {
         ("amount", json!(waiting.amount.amount)),
         ("currency", json!(waiting.amount.currency.as_str())),
         ("expiresAt", json!(rfc3339(waiting.expires_at))),
+        (
+            "userVerification",
+            json!(if waiting.needs_proof {
+                "required"
+            } else {
+                "notRequired"
+            }),
+        ),
     ] {
         detail.insert(name.to_owned(), value);
     }
@@ -196,6 +204,254 @@ async fn raise(
     }
 }
 
+/// How the owner was verified on their device for an approval, beyond the
+/// device's signature (conventions §5 item 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proof {
+    /// A passkey of the owner's own DID.
+    Passkey,
+    /// The passkey the owner's device enrolled as its user-verification key.
+    DevicePasskey,
+    /// The device's hardware user-verification key.
+    HardwareKey,
+    /// The device's passkey-sealed user-verification key.
+    PrfSealedKey,
+    /// The device's PIN, checked here.
+    Pin,
+}
+
+impl Proof {
+    /// The audit channel of an approval made with this proof.
+    fn channel(self) -> &'static str {
+        match self {
+            Self::Passkey => "task-consent+passkey",
+            Self::DevicePasskey => "task-consent+device-passkey",
+            Self::HardwareKey => "task-consent+hardware-key",
+            Self::PrfSealedKey => "task-consent+prf-sealed-key",
+            Self::Pin => "task-consent+pin",
+        }
+    }
+}
+
+/// Why a decision's proof of user verification does not stand.
+#[derive(Debug)]
+pub(crate) enum ProofRefusal {
+    /// The instrument's rules ask for one and the decision carries none.
+    Required,
+    /// One was carried and does not verify. The text names no secret.
+    Invalid(&'static str),
+}
+
+/// How far a nested decision's `issuedAt` may be from now, either way.
+const NESTED_SKEW_SECS: i64 = 300;
+
+/// The waiting payment `pending` was raised for, as it waits now.
+async fn waiting_for(
+    state: &AppState,
+    pending: &PendingTaskConsent,
+    owner: &str,
+) -> Result<Option<Waiting>, vta_payments::service::ServiceError> {
+    Ok(state
+        .payments
+        .service
+        .waiting_of(owner)
+        .await?
+        .into_iter()
+        .find(|waiting| {
+            waiting.agent == pending.requester_did
+                && digest(waiting).as_deref() == Some(pending.digest.as_str())
+        }))
+}
+
+/// Check what an owner's decision on a waiting payment carries as proof that
+/// the owner was verified on their device, and whether the instrument's
+/// rules ask for one. Called by the `task-consent/decision` handler before it
+/// records the decision, once the signer is known to be the owner.
+///
+/// A proof that is carried is always verified. One is required only of an
+/// approval, and only where the rules, read now, say so.
+pub(crate) async fn check_proof(
+    state: &AppState,
+    pending: &PendingTaskConsent,
+    owner: &str,
+    doc: &trust_tasks_rs::TrustTask<Value>,
+    approving: bool,
+) -> Result<Option<Proof>, ProofRefusal> {
+    use vta_sdk::protocols::device_management::{
+        EXT_UV_CONSENT, UvKeyMaterial, uv_pin_grant_message,
+    };
+    let decision = &doc.payload;
+    let (Some(challenge), Some(payload_digest)) = (
+        decision["challenge"].as_str(),
+        decision["payloadDigest"].as_str(),
+    ) else {
+        return Err(ProofRefusal::Invalid("the decision names no challenge"));
+    };
+    let evidence = decision.get("evidence");
+    let device = decision.get("ext").and_then(|ext| ext.get(EXT_UV_CONSENT));
+    let uv_key = super::super::helpers::device_uv_key(state, owner).await;
+
+    let proof = match (evidence, device) {
+        (Some(_), Some(_)) => {
+            return Err(ProofRefusal::Invalid("a decision carries one proof"));
+        }
+        (Some(evidence), None) => {
+            if evidence["kind"] != "webauthn" {
+                return Err(ProofRefusal::Invalid(
+                    "only webauthn evidence is verified here",
+                ));
+            }
+            let assertion = evidence["assertion"].clone();
+            match uv_key.as_ref().map(|key| &key.enrolment.key) {
+                // The passkey this device enrolled.
+                Some(UvKeyMaterial::Webauthn {
+                    credential_id,
+                    public_key_multibase,
+                    rp_id,
+                    origin,
+                }) => {
+                    let assertion = serde_json::from_value(assertion)
+                        .map_err(|_| ProofRefusal::Invalid("not a WebAuthn assertion"))?;
+                    crate::operations::vault::oob_sign_in::verify_passkey(
+                        &assertion,
+                        challenge,
+                        credential_id,
+                        public_key_multibase,
+                        rp_id,
+                        origin,
+                        owner,
+                    )
+                    .await
+                    .map_err(|_| ProofRefusal::Invalid("the passkey assertion does not verify"))?;
+                    Some(Proof::DevicePasskey)
+                }
+                // A passkey of the owner's own DID.
+                _ => {
+                    let assertion = serde_json::from_value(assertion)
+                        .map_err(|_| ProofRefusal::Invalid("not a WebAuthn assertion"))?;
+                    super::super::step_up::verify_webauthn_gate(
+                        state, owner, owner, challenge, &assertion,
+                    )
+                    .await
+                    .map_err(|_| ProofRefusal::Invalid("the passkey assertion does not verify"))?;
+                    Some(Proof::Passkey)
+                }
+            }
+        }
+        (None, Some(device)) => {
+            let Some(uv_key) = &uv_key else {
+                return Err(ProofRefusal::Invalid(
+                    "no user-verification key is enrolled for this device",
+                ));
+            };
+            match &uv_key.enrolment.key {
+                UvKeyMaterial::HardwareKey { did } => {
+                    nested_decision(state, device, did, challenge, payload_digest).await?;
+                    Some(Proof::HardwareKey)
+                }
+                UvKeyMaterial::PrfSealedKey { did } => {
+                    nested_decision(state, device, did, challenge, payload_digest).await?;
+                    Some(Proof::PrfSealedKey)
+                }
+                UvKeyMaterial::VtaPin { .. } => {
+                    let proof = device["pinProof"]
+                        .as_str()
+                        .ok_or(ProofRefusal::Invalid("a PIN approval carries pinProof"))?;
+                    super::super::helpers::check_device_pin(
+                        state,
+                        owner,
+                        uv_key,
+                        &uv_pin_grant_message(payload_digest),
+                        proof,
+                        "payment-approval",
+                    )
+                    .await
+                    .map_err(|_| ProofRefusal::Invalid("the PIN proof was refused"))?;
+                    Some(Proof::Pin)
+                }
+                _ => {
+                    return Err(ProofRefusal::Invalid(
+                        "this device's user-verification key proves nothing here",
+                    ));
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    if proof.is_some() || !approving {
+        return Ok(proof);
+    }
+    // No proof on an approval: the rules, as they stand, decide. A payment
+    // no longer waiting needs none, since nothing will be approved; rules
+    // that cannot be read are taken to ask for it.
+    match waiting_for(state, pending, owner).await {
+        Ok(Some(waiting)) if !waiting.needs_proof => Ok(None),
+        Ok(None) => Ok(None),
+        Ok(Some(_)) | Err(_) => Err(ProofRefusal::Required),
+    }
+}
+
+/// Verify the second `task-consent/decision` a device's own user-verification
+/// key made: for this VTA, fresh, approving, over the same challenge and
+/// digest as the owner's decision, and signed by exactly `uv_did`.
+async fn nested_decision(
+    state: &AppState,
+    device: &Value,
+    uv_did: &str,
+    challenge: &str,
+    payload_digest: &str,
+) -> Result<(), ProofRefusal> {
+    let bad = ProofRefusal::Invalid;
+    let nested = device
+        .get("decision")
+        .filter(|nested| nested.is_object())
+        .ok_or(bad("this device's approval carries its key's decision"))?;
+    if nested["type"] != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2 {
+        return Err(bad("the device key's decision is not a decision"));
+    }
+    let vta_did = state.config.read().await.vta_did.clone();
+    if vta_did.is_none() || nested["recipient"].as_str() != vta_did.as_deref() {
+        return Err(bad("the device key's decision is not addressed here"));
+    }
+    let now = chrono::Utc::now();
+    let fresh = nested["issuedAt"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| {
+            (now - at.with_timezone(&chrono::Utc)).num_seconds().abs() <= NESTED_SKEW_SECS
+        });
+    if !fresh {
+        return Err(bad("the device key's decision is stale"));
+    }
+    if let Some(expires) = nested.get("expiresAt") {
+        let live = expires
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at > now);
+        if !live {
+            return Err(bad("the device key's decision has expired"));
+        }
+    }
+    let inner = &nested["payload"];
+    if inner["decision"] != "approve"
+        || inner["challenge"].as_str() != Some(challenge)
+        || inner["payloadDigest"].as_str() != Some(payload_digest)
+        || inner.get("evidence").is_some()
+    {
+        return Err(bad("the device key's decision approves something else"));
+    }
+    let signer = vta_sdk::trust_task_proof::verify_approval_proof_value(
+        nested,
+        &vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only(),
+    )
+    .await
+    .map_err(|_| bad("the device key's decision does not verify"))?;
+    if signer != uv_did || nested["issuer"].as_str() != Some(uv_did) {
+        return Err(bad("not signed by this device's user-verification key"));
+    }
+    Ok(())
+}
+
 /// The owner's decision on a waiting payment, from the `task-consent/decision`
 /// handler once it has verified and recorded it. Approved: a mandate for
 /// exactly that payment, given as the owner. Declined: the payment is denied.
@@ -210,6 +466,7 @@ pub(crate) async fn consent_decided(
     pending: &PendingTaskConsent,
     approver: &str,
     approved: bool,
+    proof: Option<Proof>,
 ) {
     if pending.approver_set != APPROVER_SET || pending.type_uri != uris::PAY {
         return;
@@ -235,11 +492,8 @@ pub(crate) async fn consent_decided(
             return;
         }
     }
-    let waiting = match service.waiting_of(approver).await {
-        Ok(waiting) => waiting.into_iter().find(|waiting| {
-            waiting.agent == pending.requester_did
-                && digest(waiting).as_deref() == Some(pending.digest.as_str())
-        }),
+    let waiting = match waiting_for(state, pending, approver).await {
+        Ok(waiting) => waiting,
         Err(error) => {
             tracing::warn!(%error, "waiting payments not read; the owner's decision was not applied");
             return;
@@ -250,6 +504,12 @@ pub(crate) async fn consent_decided(
         tracing::info!("payment consent decided for a payment no longer waiting on those terms");
         return;
     };
+    // Checked by the decision handler before it recorded the approval; held
+    // here too, so no other caller can approve past the instrument's rules.
+    if approved && waiting.needs_proof && proof.is_none() {
+        tracing::warn!("payment approval without the proof its instrument asks for; ignored");
+        return;
+    }
     let nowhere = |_: &str| false;
     let pay =
         super::super::helpers::did_holds_capability(state, approver, Capability::PaymentPay).await;
@@ -260,7 +520,7 @@ pub(crate) async fn consent_decided(
             ..Capabilities::default()
         },
         acts_in: &nowhere,
-        channel: CHANNEL,
+        channel: proof.map_or(CHANNEL, Proof::channel),
     };
     let applied = if approved {
         let payload = serde_json::from_value(json!({

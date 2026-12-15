@@ -255,6 +255,18 @@ const DECISION: &str = vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2;
 /// with an instrument enrolled and a payment by the agent left waiting.
 /// Returns the state, the instrument and the consent request the owner got.
 async fn waiting_world() -> (AppState, tempfile::TempDir, String, Value) {
+    // The device's signature is enough: the ceremony itself is under test.
+    waiting_world_with(Some(
+        json!({"lines": [{"currency": "USD", "proof": "never"}]}),
+    ))
+    .await
+}
+
+/// As [`waiting_world`], on a card with these approval rules (`None`: none
+/// were given, so every approval needs a proof).
+async fn waiting_world_with(
+    approval: Option<Value>,
+) -> (AppState, tempfile::TempDir, String, Value) {
     let (state, dir) = world().await;
     // A mediator route, so the consent request is pushed to the owner.
     state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
@@ -279,10 +291,14 @@ async fn waiting_world() -> (AppState, tempfile::TempDir, String, Value) {
         )
         .await;
     }
+    let mut enrol = enrol_payload();
+    if let Some(approval) = approval {
+        enrol["approval"] = approval;
+    }
     let enrolled = ok(&handle_instruments_enrol(
         &state,
         &claims(&owner, Role::Admin),
-        doc(uris::INSTRUMENTS_ENROL, enrol_payload()),
+        doc(uris::INSTRUMENTS_ENROL, enrol),
     )
     .await);
     let id = enrolled["instrument"]["instrumentId"]
@@ -320,14 +336,26 @@ fn consent_requests(state: &AppState) -> Vec<(String, Value)> {
 
 /// `seed`'s signed decision on `request`, over DIDComm.
 async fn decide(state: &AppState, seed: u8, request: &Value, decision: &str) -> Value {
-    let mut doc = doc(
-        DECISION,
-        json!({
-            "challenge": request["payload"]["challenge"],
-            "payloadDigest": request["payload"]["payloadDigest"],
-            "decision": decision,
-        }),
-    );
+    decide_with(state, seed, request, decision, json!({})).await
+}
+
+/// As [`decide`], with `extra` members (a proof) in the decision's payload.
+async fn decide_with(
+    state: &AppState,
+    seed: u8,
+    request: &Value,
+    decision: &str,
+    extra: Value,
+) -> Value {
+    let mut payload = json!({
+        "challenge": request["payload"]["challenge"],
+        "payloadDigest": request["payload"]["payloadDigest"],
+        "decision": decision,
+    });
+    for (name, value) in extra.as_object().unwrap() {
+        payload[name] = value.clone();
+    }
+    let mut doc = doc(DECISION, payload);
     doc.issuer = Some(did_for_seed(seed).0);
     doc.recipient = state.config.read().await.vta_did.clone();
     doc.issued_at = Some(trust_tasks_rs::issued_at_now());
@@ -359,6 +387,7 @@ async fn a_waiting_payment_is_put_to_its_owner_and_paid_on_their_approval() {
     assert_eq!(effects[0]["detail"]["amount"], 1_250);
     assert_eq!(effects[0]["detail"]["reference"], "order-1");
     assert_eq!(effects[0]["detail"]["agent"], AGENT);
+    assert_eq!(effects[0]["detail"]["userVerification"], "notRequired");
     // No card number, token or credential is shown or sent.
     assert!(vta_payments::guard::check_json(&request).is_ok());
 
@@ -399,4 +428,245 @@ async fn nobody_but_the_instruments_owner_approves_its_payment() {
         pay(&state, &id).await["payment"]["state"],
         "awaitingApproval"
     );
+}
+
+// ── Proof that the owner was verified on their device (conventions §5.7) ───
+
+const UV_SEED: u8 = 0xC7;
+const UV_CONSENT: &str = vta_sdk::protocols::device_management::EXT_UV_CONSENT;
+
+/// Enrol `key` as the user-verification key of the owner's device.
+async fn enrol_uv_key(state: &AppState, key: Value) {
+    let owner = did_for_seed(OWNER_SEED).0;
+    let mut entry = crate::acl::get_acl_entry(&state.acl_ks, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut enrolment = json!({"hardwareBacked": true, "biometricGated": true});
+    for (name, value) in key.as_object().unwrap() {
+        enrolment[name] = value.clone();
+    }
+    entry.device = Some(vti_common::acl::DeviceBinding {
+        device_id: "d1".into(),
+        display_name: "phone".into(),
+        platform: None,
+        registered_at: "2026-12-15T00:00:00Z".into(),
+        last_seen_at: None,
+        disabled_at: None,
+        wiped_at: None,
+        hpke_public_key: None,
+        wake: None,
+        uv_key: Some(vti_common::acl::UvKey {
+            enrolment: serde_json::from_value(enrolment).expect("a uv-key enrolment"),
+            enrolled_at: "2026-12-15T00:00:00Z".into(),
+        }),
+    });
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+}
+
+/// The decision a device's own user-verification key (`seed`) makes over
+/// `challenge` and `digest`, as the owner's decision carries it.
+async fn device_key_decision(
+    state: &AppState,
+    seed: u8,
+    challenge: &Value,
+    digest: &Value,
+) -> Value {
+    let mut nested = doc(
+        DECISION,
+        json!({"challenge": challenge, "payloadDigest": digest, "decision": "approve"}),
+    );
+    nested.issuer = Some(did_for_seed(seed).0);
+    nested.recipient = state.config.read().await.vta_did.clone();
+    nested.issued_at = Some(trust_tasks_rs::issued_at_now());
+    sign_as_for(seed, "assertionMethod", &mut nested);
+    json!({ "ext": { UV_CONSENT: { "decision": nested } } })
+}
+
+fn refused_as(reply: &Value, code: &str) -> bool {
+    reply.to_string().contains(code)
+}
+
+#[tokio::test]
+async fn an_approval_without_proof_is_refused_where_the_card_asks_for_one() {
+    // No rules were given, so every approval needs a proof.
+    let (state, _dir, id, request) = waiting_world_with(None).await;
+    let detail = &request["payload"]["effects"][0]["detail"];
+    assert_eq!(detail["userVerification"], "required");
+
+    let refused = decide(&state, OWNER_SEED, &request, "approve").await;
+    assert!(refused_as(&refused, "evidenceRequired"), "{refused:#}");
+    // Nothing changed: it still waits, and the owner can decide again.
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+
+    // A decline never needs one.
+    let declined = decide(&state, OWNER_SEED, &request, "deny").await;
+    assert_eq!(declined["payload"]["status"], "denied", "{declined:#}");
+    assert_eq!(pay(&state, &id).await["payment"]["state"], "denied");
+}
+
+#[tokio::test]
+async fn the_cards_rule_is_by_amount() {
+    // The seller asks for 12.50 USD.
+    for (above, needs_proof) in [(1_250, false), (1_249, true)] {
+        let rules = json!({"lines": [{"currency": "USD", "proof": "above", "amount": above}]});
+        let (state, _dir, id, request) = waiting_world_with(Some(rules)).await;
+        let detail = &request["payload"]["effects"][0]["detail"];
+        let shown = if needs_proof {
+            "required"
+        } else {
+            "notRequired"
+        };
+        assert_eq!(detail["userVerification"], shown, "above {above}");
+
+        let decided = decide(&state, OWNER_SEED, &request, "approve").await;
+        let after = pay(&state, &id).await;
+        if needs_proof {
+            assert!(refused_as(&decided, "evidenceRequired"), "{decided:#}");
+            assert_eq!(after["payment"]["state"], "awaitingApproval");
+        } else {
+            assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+            assert_eq!(after["payment"]["state"], "captured");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_owner_sets_the_approval_rules_and_reads_them_back() {
+    let (state, _dir, id, _request) = waiting_world_with(None).await;
+    let owner = claims(&did_for_seed(OWNER_SEED).0, Role::Admin);
+    let rules = json!({"lines": [{"currency": "USD", "proof": "above", "amount": 10_000}]});
+    let set = json!({"instrumentId": id, "policy": limits(), "approval": rules});
+    let set = ok(&handle_policy_set(&state, &owner, doc(uris::POLICY_SET, set)).await);
+    assert_eq!(set["approval"], rules);
+    let got = json!({"instrumentId": id});
+    let got = ok(&handle_instruments_get(&state, &owner, doc(uris::INSTRUMENTS_GET, got)).await);
+    assert_eq!(got["approval"], rules);
+
+    // The rules are replaced whole: setting limits alone asks for a proof again.
+    let set = json!({"instrumentId": id, "policy": limits()});
+    let set = ok(&handle_policy_set(&state, &owner, doc(uris::POLICY_SET, set)).await);
+    assert_eq!(set["approval"], json!({"lines": []}));
+
+    // An amount belongs to `above` and to nothing else.
+    for bad in [
+        json!({"currency": "USD", "proof": "above"}),
+        json!({"currency": "USD", "proof": "never", "amount": 1}),
+    ] {
+        let set = json!({"instrumentId": id, "policy": limits(), "approval": {"lines": [bad]}});
+        let out = handle_policy_set(&state, &owner, doc(uris::POLICY_SET, set)).await;
+        assert!(!out.status.is_success(), "{:#}", body(&out));
+    }
+}
+
+#[tokio::test]
+async fn the_devices_hardware_key_proves_the_owner_approved() {
+    let (state, _dir, id, request) = waiting_world_with(None).await;
+    enrol_uv_key(
+        &state,
+        json!({"kind": "hardwareKey", "did": did_for_seed(UV_SEED).0}),
+    )
+    .await;
+    let (challenge, digest) = (
+        &request["payload"]["challenge"],
+        &request["payload"]["payloadDigest"],
+    );
+
+    // Another key; and this key approving something else.
+    let other = device_key_decision(&state, OTHER_OWNER_SEED, challenge, digest).await;
+    let refused = decide_with(&state, OWNER_SEED, &request, "approve", other).await;
+    assert!(refused_as(&refused, "evidenceInvalid"), "{refused:#}");
+    let elsewhere =
+        device_key_decision(&state, UV_SEED, challenge, &json!("zQmSomethingElse")).await;
+    let refused = decide_with(&state, OWNER_SEED, &request, "approve", elsewhere).await;
+    assert!(refused_as(&refused, "evidenceInvalid"), "{refused:#}");
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+
+    let proof = device_key_decision(&state, UV_SEED, challenge, digest).await;
+    let decided = decide_with(&state, OWNER_SEED, &request, "approve", proof).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    assert_eq!(pay(&state, &id).await["payment"]["state"], "captured");
+}
+
+#[tokio::test]
+async fn the_devices_pin_proves_the_owner_approved() {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (state, _dir, id, request) = waiting_world_with(None).await;
+    let pin = crate::operations::uv_pin::pin_signing_key(&[3u8; 32]);
+    enrol_uv_key(
+        &state,
+        json!({
+            "kind": "vtaPin", "salt": b64.encode([7u8; 16]), "iterations": 600_000,
+            "verifier": b64.encode(pin.verifying_key().to_bytes()),
+            "hardwareBacked": false, "biometricGated": false,
+        }),
+    )
+    .await;
+    let digest = request["payload"]["payloadDigest"].as_str().unwrap();
+    let message = vta_sdk::protocols::device_management::uv_pin_grant_message(digest);
+    let proof_of = |key: &ed25519_dalek::SigningKey| json!({ "ext": { UV_CONSENT: { "pinProof": b64.encode(key.sign(message.as_bytes()).to_bytes()) } } });
+
+    let wrong = crate::operations::uv_pin::pin_signing_key(&[4u8; 32]);
+    let refused = decide_with(&state, OWNER_SEED, &request, "approve", proof_of(&wrong)).await;
+    assert!(refused_as(&refused, "evidenceInvalid"), "{refused:#}");
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+
+    let decided = decide_with(&state, OWNER_SEED, &request, "approve", proof_of(&pin)).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    assert_eq!(pay(&state, &id).await["payment"]["state"], "captured");
+}
+
+#[tokio::test]
+async fn the_devices_passkey_proves_the_owner_approved() {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let (rp, origin) = ("wallet.test", "https://wallet.test");
+    let (state, _dir, id, request) = waiting_world_with(None).await;
+    let authenticator = crate::test_support::SoftAuthenticator::new(0x71);
+    let registered = authenticator.register(rp, origin, &b64.encode(b"enrolment"));
+    enrol_uv_key(
+        &state,
+        json!({
+            "kind": "webauthn", "credentialId": registered.credential_id,
+            "publicKeyMultibase": registered.public_key_multibase,
+            "rpId": rp, "origin": origin,
+        }),
+    )
+    .await;
+    let evidence = |over: &str| {
+        let a = authenticator.assert(rp, origin, &b64.encode(over.as_bytes()), true);
+        json!({ "evidence": { "kind": "webauthn", "assertion": {
+            "id": a.credential_id, "rawId": a.credential_id, "type": "public-key",
+            "response": {
+                "authenticatorData": a.authenticator_data,
+                "clientDataJSON": a.client_data_json,
+                "signature": a.signature,
+            },
+        }}})
+    };
+
+    // An assertion over anything but this decision's challenge proves nothing.
+    let stale = evidence("another-challenge-entirely");
+    let refused = decide_with(&state, OWNER_SEED, &request, "approve", stale).await;
+    assert!(refused_as(&refused, "evidenceInvalid"), "{refused:#}");
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+
+    let challenge = request["payload"]["challenge"].as_str().unwrap();
+    let decided = decide_with(&state, OWNER_SEED, &request, "approve", evidence(challenge)).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    assert_eq!(pay(&state, &id).await["payment"]["state"], "captured");
 }

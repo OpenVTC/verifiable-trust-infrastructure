@@ -164,6 +164,52 @@
         }
       }
     },
+    "ApprovalRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "proof"
+      ],
+      "description": "When the owner's approval of a payment in one currency must carry a proof that the owner was verified on their device (a biometric, a passkey or a PIN), beyond the device's signature.",
+      "properties": {
+        "currency": {
+          "$ref": "#/$defs/Currency"
+        },
+        "proof": {
+          "type": "string",
+          "enum": [
+            "always",
+            "above",
+            "never"
+          ],
+          "description": "`always`: every approval needs the proof. `above`: an approval of a payment of more than `amount` needs it. `never`: the device's signature is enough."
+        },
+        "amount": {
+          "$ref": "#/$defs/MinorUnits",
+          "description": "The amount, in minor units, above which the proof is needed. REQUIRED when `proof` is `above`; MUST be absent otherwise."
+        }
+      }
+    },
+    "ApprovalPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lines"
+      ],
+      "description": "When the owner's approval needs a proof of user verification, by currency. A currency with no line always needs it.",
+      "properties": {
+        "lines": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/ApprovalRule"
+          },
+          "description": "One line per currency. A currency MUST NOT appear twice."
+        }
+      }
+    },
     "Instrument": {
       "type": "object",
       "additionalProperties": false,

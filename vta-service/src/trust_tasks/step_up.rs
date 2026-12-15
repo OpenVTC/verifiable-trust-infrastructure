@@ -174,7 +174,7 @@ fn gate_err_to_reject(e: GateError) -> RejectReason {
 /// against the bound challenge (reusing [`verify_passkey_login`], exactly as
 /// `auth/passkey/login/finish` does). Returns the `assertion_invalid` reject on
 /// any verification failure.
-async fn verify_webauthn_gate(
+pub(super) async fn verify_webauthn_gate(
     state: &AppState,
     #[cfg_attr(not(feature = "webvh"), allow(unused))] approver: &str,
     subject: &str,

@@ -17,6 +17,10 @@
     "policy": {
       "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
       "description": "The limits, replacing the ones in force."
+    },
+    "approval": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ApprovalPolicy",
+      "description": "When the owner's approval of a waiting payment needs a proof of user verification, replacing the rules in force. Absent: every approval needs it."
     }
   },
   "$defs": {
@@ -27,12 +31,17 @@
       "additionalProperties": false,
       "description": "The success response. Failures use trust-task-error, not this shape.",
       "required": [
-        "policy"
+        "policy",
+        "approval"
       ],
       "properties": {
         "policy": {
           "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Policy",
           "description": "The limits now in force."
+        },
+        "approval": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ApprovalPolicy",
+          "description": "The approval rules now in force."
         }
       }
     }

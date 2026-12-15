@@ -1911,7 +1911,15 @@ When adding a flow, add it here and a line to the root index.
   `mandates/create` (closed) or `cancel`, so never add a path that approves
   a payment without going through `vta_payments::service` as the owner, never
   let an approver set or a role stand in for the owner, and spend the
-  consent grant before acting on it.
+  consent grant before acting on it. A card's approval rules
+  (`vta_payments::limits::ApprovalPolicy`, absent = always) say when the
+  decision must prove the owner was verified on their device;
+  `approval::check_proof` runs in the decision handler **before** the
+  approval is recorded, verifies whatever proof is carried (a passkey, the
+  device's enrolled UV key, a VTA-checked PIN) and refuses
+  `evidenceRequired` / `evidenceInvalid` leaving the payment waiting. This is
+  the only place the decision handler accepts `evidence`: never widen that to
+  other approver sets, and never treat a carried proof as optional to verify.
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

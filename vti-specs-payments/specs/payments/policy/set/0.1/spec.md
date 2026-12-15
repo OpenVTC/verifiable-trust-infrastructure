@@ -54,6 +54,8 @@ related:
 
 The **Payments — Set Limits** Trust Task. An *Owner* tells a *Wallet* the limits for an instrument: per payment, and per day, week and month, by amount and by number of payments, for each currency. The new limits replace the old ones whole and apply to the next payment.
 
+The same request sets, in `approval`, when the owner's approval of a waiting payment must carry a proof that the owner was verified on their device, by currency: `always`, `never`, or `above` an amount ([conventions §5](../../../_shared/0.1/CONVENTIONS.md)). These rules are replaced whole too: a request without `approval`, and a currency with no line, mean every approval needs the proof.
+
 It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 
 ## Status of this Document
@@ -101,6 +103,15 @@ The payload is the top-level schema in [`payload.schema.json`](payload.schema.js
           }
         }
       ]
+    },
+    "approval": {
+      "lines": [
+        {
+          "currency": "USD",
+          "proof": "above",
+          "amount": 2500
+        }
+      ]
     }
   },
   "proof": {
@@ -144,6 +155,15 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
             "amount": 80000,
             "count": 120
           }
+        }
+      ]
+    },
+    "approval": {
+      "lines": [
+        {
+          "currency": "USD",
+          "proof": "above",
+          "amount": 2500
         }
       ]
     }

@@ -314,6 +314,51 @@ pub(super) async fn did_holds_capability(state: &AppState, did: &str, cap: Capab
     }
 }
 
+/// The user-verification key `did`'s device enrolled, if `did` holds a live
+/// entry for a device that is neither disabled nor wiped. An unreadable
+/// store is "none".
+#[cfg_attr(not(feature = "payments"), allow(dead_code))]
+pub(super) async fn device_uv_key(state: &AppState, did: &str) -> Option<vti_common::acl::UvKey> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let entry = vti_common::acl::get_acl_entry(&state.acl_ks, did)
+        .await
+        .ok()
+        .flatten()
+        .filter(|entry| !entry.is_expired(now))?;
+    let device = entry.device?;
+    if device.disabled_at.is_some() || device.wiped_at.is_some() {
+        return None;
+    }
+    device.uv_key
+}
+
+/// Check a device's PIN proof over `message` against its enrolled verifier,
+/// counted against the guess limit, and audit a refusal under `purpose`.
+#[cfg_attr(not(feature = "payments"), allow(dead_code))]
+pub(super) async fn check_device_pin(
+    state: &AppState,
+    device_did: &str,
+    key: &vti_common::acl::UvKey,
+    message: &str,
+    proof: &str,
+    purpose: &str,
+) -> Result<(), crate::operations::uv_pin::PinRefusal> {
+    let checked = crate::operations::uv_pin::check(
+        &state.acl_ks,
+        device_did,
+        key,
+        message,
+        proof,
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
+    if let Err(refusal) = &checked {
+        crate::operations::uv_pin::audit_refusal(&state.audit_sink, device_did, purpose, refusal)
+            .await;
+    }
+    checked
+}
+
 /// Reject with a code the task's own specification declares
 /// (`<slug>:<local>`, SPEC §8.5), from its generated `error_codes`.
 #[cfg_attr(not(any(feature = "webvh", feature = "tee")), allow(dead_code))]

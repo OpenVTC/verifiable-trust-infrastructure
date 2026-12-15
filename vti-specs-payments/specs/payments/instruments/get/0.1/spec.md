@@ -131,6 +131,15 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
           }
         }
       ]
+    },
+    "approval": {
+      "lines": [
+        {
+          "currency": "USD",
+          "proof": "above",
+          "amount": 2500
+        }
+      ]
     }
   }
 }

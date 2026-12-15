@@ -1610,7 +1610,7 @@ fn rp_id_hashed(rp_id: &str, origin: &str) -> String {
     }
 }
 
-async fn verify_passkey(
+pub(crate) async fn verify_passkey(
     assertion: &decision_spec::AssertionResponse,
     challenge: &str,
     credential_id: &str,

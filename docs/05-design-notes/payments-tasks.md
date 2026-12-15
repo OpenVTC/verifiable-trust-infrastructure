@@ -203,9 +203,25 @@ growing an allowlist.
   - Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments::tests)'` (approval, decline, and another holder of
     `PaymentPay` approving nothing, each with a signed decision).
-  - Not tested: the push reaching a real device; a step-up requirement on the
-    owner's decision (the decision is the owner's signature, no more).
+  - Not tested: the push reaching a real device.
   - Deps: S2.
+- [x] **W6b — Proof that the owner was there.** Per card and currency
+  (`ApprovalPolicy`: `always`, `above` an amount, `never`; absent = always),
+  set with `payments/policy/set` and at enrolment, returned by
+  `instruments/get`. `approval::check_proof` verifies a passkey assertion
+  (the device's enrolled passkey, else a passkey of the owner's DID), a
+  second decision by the device's hardware or passkey-sealed key, or a
+  VTA-checked PIN, before the decision is recorded. Conventions §5 item 7.
+  - Verify: `cargo nextest run -p vta-service --features payments --lib -E
+    'test(payments::tests)'` (the rule by amount; a refused approval leaves
+    the payment waiting; each of device passkey, hardware key and PIN, with
+    a wrong proof refused first).
+  - Not tested: a passkey of the owner's own DID (needs an owner whose
+    `did:webvh` carries a passkey method); the passkey-sealed key (same code
+    path as the hardware key); any real wallet sending a proof.
+  - Open: no wallet sends one yet (`vta-mobile-core`, Keyring, the browser
+    plugin), so a card left at the default cannot be approved on a device
+    until one does; the owner can still give a mandate by task.
 
 ## P1c: MPP and Stripe
 

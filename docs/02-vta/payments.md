@@ -112,6 +112,54 @@ signed approval allows exactly that payment once; a decline denies it. A
 seller that then asks for a different amount is asked about again. The agent
 carries the payment on by asking again with the same reference.
 
+### Proof that the owner was there
+
+Each card has approval rules, set by its owner with `payments/policy/set`
+(`approval`), that say when an approval must carry a proof that the owner was
+verified on their device, beyond the device's signature. They are by
+currency:
+
+| `proof` | An approval needs the proof |
+|---|---|
+| `always` | every time |
+| `above`, with `amount` | when the payment is more than `amount` (in the currency's smallest unit) |
+| `never` | never |
+
+```json
+"approval": { "lines": [ { "currency": "USD", "proof": "above", "amount": 10000 } ] }
+```
+
+So one card can let anything up to 5.00 USD through on a signature
+(`above`, `500`) and another ask for the proof only over 100.00 USD
+(`above`, `10000`). A currency with no rule, and a card with no rules, always
+need the proof. The rules are replaced whole by each `payments/policy/set`:
+one that sends limits and no `approval` puts the card back to "always".
+
+The consent request tells the device which applies (`userVerification`:
+`required` or `notRequired`). The VTA accepts as proof:
+
+- a **passkey**: the decision's `evidence` of kind `webauthn`, an assertion
+  with user verification over the decision's challenge, by the passkey the
+  owner's device enrolled as its user-verification key, or else by a passkey
+  of the owner's own DID;
+- the device's **hardware or passkey-sealed key**: a second decision by that
+  key over the same challenge and digest, in
+  `ext["org.openvtc.uv-consent"].decision`;
+- a **PIN the VTA checks**: its proof in
+  `ext["org.openvtc.uv-consent"].pinProof`, counted against the PIN's guess
+  limit.
+
+The device keys are the ones [wallet sign-in](wallet-sign-in-uv-keys.md)
+enrols. An approval that needs a proof and has none is refused
+`evidenceRequired`, one whose proof does not verify `evidenceInvalid`; the
+payment still waits and the owner can decide again. A decline needs no
+proof. The audit row of the mandate records which proof was used.
+
+These rules cover the approval on a device. The owner giving a mandate by
+task (`payments/mandates/create`) is a different door: to ask for
+re-authentication there, add a rule with `pnm approvals require`
+([approvals](approvals.md)).
+
 The owner can also decide without a device prompt, with
 `payments/mandates/create` (a mandate for that one payment) or
 `payments/cancel`.
@@ -125,5 +173,5 @@ bridge refuses `payments_pay`.
 
 ## Not built yet
 
-A step-up (a passkey or PIN) on the owner's approval, Link, card-network and stablecoin rails, a community's shared
+A wallet that sends the proof (the VTA side is built; no wallet app sends one yet), Link, card-network and stablecoin rails, a community's shared
 instruments in the VTC, receipts and export, and reading a provider's events.

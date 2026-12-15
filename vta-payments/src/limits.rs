@@ -123,9 +123,72 @@ impl Policy {
     }
 }
 
+/// When an owner's approval of a payment must carry a proof that the owner
+/// was verified on their device, beyond the device's signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "proof", content = "amount")]
+#[non_exhaustive]
+pub enum ProofRule {
+    /// Every approval.
+    Always,
+    /// An approval of more than this many minor units.
+    Above(u64),
+    /// None: the signature is enough.
+    Never,
+}
+
+/// An instrument's approval rules, by currency.
+///
+/// A currency with no rule always needs the proof, and so does an instrument
+/// with no rules at all: absence is the strictest reading.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalPolicy {
+    /// The rule for each currency that has one.
+    pub lines: BTreeMap<Currency, ProofRule>,
+}
+
+impl ApprovalPolicy {
+    /// Whether approving a payment of `amount` needs the proof.
+    pub fn needs_proof(&self, amount: &crate::money::Money) -> bool {
+        match self.lines.get(&amount.currency) {
+            Some(ProofRule::Never) => false,
+            Some(ProofRule::Above(limit)) => amount.amount > *limit,
+            Some(ProofRule::Always) | None => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_needs_proof_unless_a_rule_for_its_currency_says_otherwise() {
+        use crate::money::Money;
+        let usd = |amount| Money::new(amount, Currency::new("USD").unwrap());
+        let eur = |amount| Money::new(amount, Currency::new("EUR").unwrap());
+        let none = ApprovalPolicy::default();
+        assert!(none.needs_proof(&usd(1)));
+
+        let mut rules = ApprovalPolicy::default();
+        rules
+            .lines
+            .insert(Currency::new("USD").unwrap(), ProofRule::Above(500));
+        assert!(!rules.needs_proof(&usd(499)));
+        assert!(
+            !rules.needs_proof(&usd(500)),
+            "at the amount is not above it"
+        );
+        assert!(rules.needs_proof(&usd(501)));
+        // A rule for one currency says nothing about another.
+        assert!(rules.needs_proof(&eur(1)));
+
+        rules
+            .lines
+            .insert(Currency::new("EUR").unwrap(), ProofRule::Never);
+        assert!(!rules.needs_proof(&eur(u64::MAX)));
+    }
 
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
