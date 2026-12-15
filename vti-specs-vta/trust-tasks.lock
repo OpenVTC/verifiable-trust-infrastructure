@@ -597,6 +597,12 @@ type_uri = "https://trusttasks.org/spec/vta/did-templates/update/3.4"
 digest = "sha256:194a450a7f21595916dcb71fcba606a13845de824160ba7dec071c7b2ad0d138"
 
 [[task]]
+slug = "vta/dids/attest"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vta/dids/attest/0.1"
+digest = "sha256:5a1383e285b12f525b7f470ea80c22130fa84a1dbc184264f120fee468c68ae8"
+
+[[task]]
 slug = "vta/dids/create"
 version = "1.2"
 type_uri = "https://trusttasks.org/spec/vta/dids/create/1.2"
