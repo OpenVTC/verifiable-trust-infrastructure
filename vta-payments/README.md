@@ -20,7 +20,10 @@ What is here so far is the part that needs no provider, no key and no storage:
   makes a seller's view of it into an external document.
 - `wallet_link`, `identity`: interfaces for an owner's stablecoin wallet and
   for signing outbound requests. No adapters yet.
-- `simulated`: a rail with no provider behind it, for tests and local runs.
+- `engine`: one payment a step at a time, resumable after every step.
+- `simulated`, `simulated_seller`: a rail and a seller with nothing behind
+  them, for tests and local runs.
+- `checkout_conformance`: the checks every checkout protocol passes.
 - `conformance`: the checks every rail passes.
 
 Storage, the Trust Task handlers and the real provider rails follow

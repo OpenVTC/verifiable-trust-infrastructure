@@ -21,6 +21,11 @@
 //! - [`checkout`]: [`checkout::CheckoutProtocol`], how the VTA reads a
 //!   seller's request and completes it, and the [`checkout::Quote`] the owner
 //!   approves.
+//! - [`engine`]: [`engine::advance`], one payment a step at a time: quote,
+//!   authority, hold, rail, credential, seller, record. Resumable after every
+//!   step, and never pays twice.
+//! - [`simulated_seller`] and [`checkout_conformance`]: the reference seller
+//!   and the checks every checkout protocol passes.
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -43,7 +48,9 @@
 //! - An unknown outcome is a state to look up, never a reason to pay again.
 
 pub mod checkout;
+pub mod checkout_conformance;
 pub mod conformance;
+pub mod engine;
 pub mod guard;
 pub mod identity;
 pub mod ledger;
@@ -54,7 +61,11 @@ pub mod money;
 pub mod rail;
 pub mod router;
 pub mod simulated;
+pub mod simulated_seller;
 pub mod wallet_link;
+
+#[cfg(test)]
+mod engine_tests;
 
 pub use ledger::{Authorized, HoldRequest, Ledger, LedgerError};
 pub use limits::{Limits, Policy, Window};

@@ -42,7 +42,8 @@ pub enum Rejection {
 }
 
 /// A rail that can make the payment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
     /// The rail.
     pub rail: RailId,

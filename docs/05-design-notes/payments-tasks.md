@@ -1,7 +1,6 @@
 # Agentic payments in the VTA and VTC: task checklist
 
-**Status:** P1a in progress (K1 to K9 done on the `payments` branch; K10 and
-K11 next). P0 and
+**Status:** P1a in progress (K1 to K11 done on the `payments` branch). P0 and
 P1b onward not started.
 **Companion to:** [payments.md](payments.md) (the design) and
 [payments-plan.md](payments-plan.md) (the plan this follows).
@@ -100,17 +99,24 @@ growing an allowlist.
   the descriptors: enrolment, deployment mode, currency, credential kind, and
   whether the provider prompts. Each unusable rail says why.
 
-- [ ] **K10 — A simulated seller.** A `CheckoutProtocol` with no seller behind
-  it, with scripted outcomes (declined, review, lost answer, already used),
-  and a checkout conformance suite beside the rail one.
+- [x] **K10 — A simulated seller.** `SimulatedSeller`, a `CheckoutProtocol`
+  with no seller behind it and scripted outcomes (declined, review, lost
+  answer, already used, outage), and `checkout_conformance::run` beside the
+  rail suite.
+  - Verify: the suite passes on the simulated seller and fails a seller that
+    forgets a payment it charged.
 
-- [ ] **K11 — The payment engine.** One function per step of payments.md §8
-  over the interfaces: quote, route, authorise and hold, mint, complete,
-  record; an unknown outcome at the rail or the seller is looked up before
-  anything else; a fresh quote is paid only on the same terms.
-  - Verify: an end-to-end payment on the simulated rail and seller; a lost
-    answer at each step recovers without a second credential or a second
-    charge.
+- [x] **K11 — The payment engine.** `engine::advance` moves one
+  `PaymentRecord` a step at a time: quote, authority, hold, rail, credential,
+  seller, record. The record is all a caller stores between steps, and never
+  holds a credential's secret. A hold is released only once no credential can
+  still be charged.
+  - Verify: `engine_tests`: paid end to end inside an open mandate and after
+    an approval; a lost answer at the rail and at the seller each end in one
+    credential and one charge; a decline revokes the credential and returns
+    the budget, and not while the provider is down; a slow approval is paid
+    on a fresh quote with the same terms and goes back to the owner when the
+    price changed.
 
 ## P1b: storage and the spine
 

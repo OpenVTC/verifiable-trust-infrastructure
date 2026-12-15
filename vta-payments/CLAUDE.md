@@ -33,5 +33,14 @@ Rules to keep:
   exists only for a closed mandate. Do not add a way to encode an open
   mandate's budget for a seller.
 - **A bad seller signature is an error,** never an unverified seller.
+- **The engine makes one money-moving call per step** and keeps what it needs
+  in `PaymentRecord`, so a caller stores the record and the ledger after every
+  step. Do not add state the record does not carry.
+- **A hold is released only when no credential can still be charged**: none
+  was minted, or the rail says revoked or expired. A failure with a live
+  credential goes through `resolve`, never straight to `Failed`.
+- **The rail and the credential's expiry are fixed before minting**
+  (`choose_rail`), so every repeat is the same mint request. Never choose
+  another rail for a payment that may already have a credential.
 - **A new rail passes `conformance::run`** before it is offered to the router.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.
