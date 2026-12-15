@@ -62,9 +62,9 @@ recorded here.
 | Check | Passes when | If it fails | Result |
 |---|---|---|---|
 | Third-party access to Stripe Link wallets | We register as a client and receive token credentials, never card numbers | No card rail in personal and community modes | not run |
-| Token issuance from a business Stripe account | Tokens issue in live mode under the preview terms | Network-token partner and issued cards only | not run |
-| A token for a seller's Stripe profile | Each rail mints a token for the seller sandbox's profile and the sandbox charges it | The first joint payment uses whichever rail passes | not run |
-| Which Stripe API version issuance needs | One version is confirmed; Stripe's pages disagree | Pin the preview version | not run |
+| Token issuance from a business Stripe account | Tokens issue in live mode under the preview terms | Network-token partner and issued cards only | **test mode only** (2026-12-15): a restricted test key issues, finds and revokes a token. Live mode not run |
+| A token for a seller's Stripe profile | Each rail mints a token for the seller sandbox's profile and the sandbox charges it | The first joint payment uses whichever rail passes | **half** (2026-12-15): a token is minted for a test seller profile; no seller account was available to charge it, and the issuing account cannot charge its own token |
+| Which Stripe API version issuance needs | One version is confirmed; Stripe's pages disagree | Pin the preview version | **passed in test mode** (2026-12-15): `2026-11-18.endive` is accepted for token issue, read and revoke, a setup-mode Checkout Session, and payment-method and event reads |
 | Network-token partner onboarding | Terms and countries are workable and no card number is returned | Assess another partner | not run |
 | Provider terms | Written confirmation that this use is allowed | Restrict card sharing in community mode | not run |
 
