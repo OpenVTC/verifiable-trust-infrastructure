@@ -3,8 +3,8 @@
 //! Generates ephemeral Ed25519 keypairs (exposed as `did:key` on the wire)
 //! and persists the seed under `<config_dir>/bootstrap-secrets/<bundle_id>.key`
 //! (mode 0600 on Unix) so a subsequent open call can retrieve it. At open
-//! time the X25519 HPKE secret is derived from the seed via
-//! [`vta_sdk::sealed_transfer::ed25519_seed_to_x25519_secret`].
+//! time the secret for the suite the request asked for is derived from the
+//! seed by [`vta_sdk::sealed_transfer::open_requested_bundle`].
 //!
 //! The pnm-cli and cnm-cli bootstrap subcommands both route through this
 //! module — the only per-CLI concern is which `config_dir` to use.
@@ -28,9 +28,9 @@ use vta_sdk::sealed_transfer::verify::{
     verify_producer_assertion_with_pubkey,
 };
 use vta_sdk::sealed_transfer::{
-    AssertionProof, BootstrapRequest, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError,
-    XWingPublicKey, armor, bundle_digest, derive_xwing_keypair, ed25519_seed_to_x25519_secret,
-    generate_ed25519_keypair, open_bundle, open_bundle_v2,
+    AssertionProof, BootstrapRequest, PinnedOnlyPolicy, RequestedSuite, SealedPayloadV1,
+    SealedTransferError, XWingPublicKey, armor, bundle_digest, derive_xwing_keypair,
+    generate_ed25519_keypair, open_requested_bundle,
 };
 
 const SECRETS_SUBDIR: &str = "bootstrap-secrets";
@@ -371,33 +371,35 @@ pub fn open_armored_bundle_keeping_secret(
     };
 
     let digest = bundle_digest(bundle);
-    let (opened, kem_key) = if asked_v2 {
-        let (sk, pk) = derive_xwing_keypair(&ed_seed);
-        let opened = open_bundle_v2(
-            &sk,
-            bundle,
-            expect_digest,
-            PinnedOnlyPolicy::RequireOobDigest,
-        )
-        .map_err(|e| -> Box<dyn std::error::Error> {
-            match e {
-                SealedTransferError::Downgrade { got, .. } => format!(
-                    "this host asked for a post-quantum (version 2) bundle, but {} holds a \
-                         version {got} one; refusing it, since a relay could have stripped the \
-                         request's v2 key. Send the producer the request file itself \
-                         (`--recipient <file>`), not its did:key and nonce, and have them seal \
-                         again",
-                    bundle_path.display()
-                )
-                .into(),
-                other => other.into(),
-            }
-        })?;
-        (opened, Some(pk))
+    let suite = if asked_v2 {
+        RequestedSuite::V2
     } else {
-        let x_secret = ed25519_seed_to_x25519_secret(&ed_seed);
-        (open_bundle(&x_secret, bundle, expect_digest)?, None)
+        RequestedSuite::V1
     };
+    let opened = open_requested_bundle(
+        &ed_seed,
+        suite,
+        bundle,
+        expect_digest,
+        PinnedOnlyPolicy::RequireOobDigest,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> {
+        match e {
+            SealedTransferError::Downgrade { got, .. } => format!(
+                "this host asked for a post-quantum (version 2) bundle, but {} holds a \
+                 version {got} one; refusing it, since a relay could have stripped the \
+                 request's v2 key. Send the producer the request file itself \
+                 (`--recipient <file>`), not its did:key and nonce, and have them seal \
+                 again",
+                bundle_path.display()
+            )
+            .into(),
+            other => other.into(),
+        }
+    })?;
+    // The KEM key the producer's v2 assertion binds, derived while the seed
+    // is still at hand.
+    let kem_key = asked_v2.then(|| derive_xwing_keypair(&ed_seed).1);
 
     Ok((
         OpenedArmored {

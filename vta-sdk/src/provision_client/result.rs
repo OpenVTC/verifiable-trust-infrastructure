@@ -18,8 +18,8 @@ use crate::provision_integration::payload::{
 };
 use crate::sealed_transfer::template_bootstrap::{DidKeyMaterialV2, TemplateBootstrapPayloadV2};
 use crate::sealed_transfer::{
-    OpenedBundle, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError, armor, open_bundle,
-    open_bundle_v2,
+    OpenedBundle, PinnedOnlyPolicy, SealedPayloadV1, SealedTransferError, armor,
+    open_requested_bundle,
 };
 
 use super::error::ProvisionError;
@@ -315,36 +315,31 @@ fn open_provision_armor(
         .transpose()
         .map_err(|e| ProvisionError::Armor(e.to_string()))?;
 
-    let opened = match &vp.kem_key {
-        Some(sent) => {
-            let (sk, pk) = crate::sealed_transfer::derive_xwing_keypair(seed);
-            if pk.to_wire() != *sent {
-                return Err(ProvisionError::Armor(
-                    "the VP's kemKey is not the one this seed derives — the bundle cannot be \
-                     opened with this key"
-                        .into(),
-                ));
-            }
-            open_bundle_v2(
-                &sk,
-                bundle,
-                expected.as_deref(),
-                PinnedOnlyPolicy::RequireOobDigest,
-            )
-            .map_err(|e| match e {
-                SealedTransferError::Downgrade { got, .. } => ProvisionError::Armor(format!(
-                    "the request asked for a post-quantum (version 2) bundle and the VTA's \
-                     reply holds a version {got} one; refused, since a relay could have \
-                     stripped the request's kemKey"
-                )),
-                other => ProvisionError::Open(other),
-            })?
+    if let Some(sent) = &vp.kem_key {
+        let (_, pk) = crate::sealed_transfer::derive_xwing_keypair(seed);
+        if pk.to_wire() != *sent {
+            return Err(ProvisionError::Armor(
+                "the VP's kemKey is not the one this seed derives — the bundle cannot be \
+                 opened with this key"
+                    .into(),
+            ));
         }
-        None => {
-            let x_secret = crate::sealed_transfer::ed25519_seed_to_x25519_secret(seed);
-            open_bundle(&x_secret, bundle, expected.as_deref())?
-        }
-    };
+    }
+    let opened = open_requested_bundle(
+        seed,
+        vp.requested_suite(),
+        bundle,
+        expected.as_deref(),
+        PinnedOnlyPolicy::RequireOobDigest,
+    )
+    .map_err(|e| match e {
+        SealedTransferError::Downgrade { got, .. } => ProvisionError::Armor(format!(
+            "the request asked for a post-quantum (version 2) bundle and the VTA's \
+             reply holds a version {got} one; refused, since a relay could have \
+             stripped the request's kemKey"
+        )),
+        other => ProvisionError::Open(other),
+    })?;
     Ok((expected, opened))
 }
 
