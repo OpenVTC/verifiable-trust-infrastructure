@@ -40,9 +40,10 @@
 //!   directly and `unpack` yields a cryptographically *proven* sender VID,
 //!   which the VTA resolves straight to its ACL grant. There is no
 //!   authcrypt envelope, no challenge, and no bearer token.
-//! - **No mediator-side ACL step.** `DIDCommSession::connect` sets the
-//!   client's mediator ACL and flushes its inbox; the TSP socket does
-//!   neither.
+//! - **The mediator-side ACL step is this module's.** `DIDCommSession::connect`
+//!   sets the client's mediator ACL and flushes its inbox; the TSP socket does
+//!   neither, so [`connect_with_open_inbox`] opens the account before
+//!   anything is asked of the VTA.
 //! - **Correlation is the application's job.** TSP frames carry no
 //!   transport thread-id, so replies are matched on the response
 //!   document's `threadId` (see `tsp_demux`). That is already implemented
@@ -107,6 +108,39 @@ fn tsp_feature_missing(vta_did: &str, tsp_mediator_did: &str) -> String {
     )
 }
 
+/// Connect as the setup DID and open its own mediator account.
+///
+/// Every reply on this path is delivered to that account, and a mediator may
+/// keep a new one closed until asked. Stopping here costs nothing; finding out
+/// after the provisioning call costs the one-time grant.
+#[cfg(feature = "tsp")]
+async fn connect_with_open_inbox(
+    setup_did: &str,
+    setup_privkey_mb: &str,
+    vta_did: &str,
+    tsp_mediator_did: &str,
+    rest_url: Option<String>,
+) -> Result<crate::client::VtaClient, String> {
+    let client = crate::client::VtaClient::connect_tsp(
+        setup_did,
+        setup_privkey_mb,
+        vta_did,
+        tsp_mediator_did,
+        rest_url,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Err(e) = client.open_tsp_inbox().await {
+        client.shutdown().await;
+        return Err(format!(
+            "the mediator inbox of {setup_did} on {tsp_mediator_did} could not be opened, so \
+             the VTA's reply could not be delivered. The provisioning request was not sent. ({e})"
+        ));
+    }
+    Ok(client)
+}
+
 /// Run the TSP leg of the auth check.
 ///
 /// Emits diagnostic rows ([`super::diagnostics::DiagCheck::AuthenticateTSP`],
@@ -156,13 +190,12 @@ pub(crate) async fn run_tsp_attempt(
     tx: &UnboundedSender<VtaEvent>,
 ) -> AttemptOutcome {
     use super::diagnostics::{DiagCheck, DiagStatus};
-    use crate::client::VtaClient;
 
     let _ = tx.send(VtaEvent::CheckStart(DiagCheck::AuthenticateTSP));
 
     // The socket open is this leg's auth proxy — see the module docs for
     // why that is the same proxy the DIDComm leg uses.
-    let client = match VtaClient::connect_tsp(
+    let client = match connect_with_open_inbox(
         &setup_did,
         &setup_privkey_mb,
         &vta_did,
@@ -178,8 +211,7 @@ pub(crate) async fn run_tsp_attempt(
             ));
             c
         }
-        Err(e) => {
-            let msg = e.to_string();
+        Err(msg) => {
             let _ = tx.send(VtaEvent::CheckDone(
                 DiagCheck::AuthenticateTSP,
                 DiagStatus::Failed(msg.clone()),
@@ -553,7 +585,7 @@ pub async fn provision_via_tsp(
 ) -> Result<super::result::ProvisionResultV2, super::error::ProvisionError> {
     use super::error::ProvisionError;
 
-    let client = crate::client::VtaClient::connect_tsp(
+    let client = connect_with_open_inbox(
         setup_did,
         setup_private_key_mb,
         vta_did,
@@ -561,7 +593,7 @@ pub async fn provision_via_tsp(
         None,
     )
     .await
-    .map_err(|e| ProvisionError::SessionOpen(e.to_string()))?;
+    .map_err(ProvisionError::SessionOpen)?;
 
     let result = provision_over(&client, setup_did, setup_private_key_mb, ask).await;
     client.shutdown().await;
@@ -580,7 +612,7 @@ pub async fn provision_admin_rotation_via_tsp(
 ) -> Result<super::intent::AdminCredentialReply, super::error::ProvisionError> {
     use super::error::ProvisionError;
 
-    let client = crate::client::VtaClient::connect_tsp(
+    let client = connect_with_open_inbox(
         setup_did,
         setup_private_key_mb,
         vta_did,
@@ -588,7 +620,7 @@ pub async fn provision_admin_rotation_via_tsp(
         None,
     )
     .await
-    .map_err(|e| ProvisionError::SessionOpen(e.to_string()))?;
+    .map_err(ProvisionError::SessionOpen)?;
 
     let result = provision_admin_rotation_over(&client, setup_did, setup_private_key_mb, ask).await;
     client.shutdown().await;

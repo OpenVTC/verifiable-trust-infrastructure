@@ -1892,6 +1892,67 @@ mod transport_harness_tests {
         acls
     }
 
+    /// A mediator default that keeps a new account's inbox closed to every
+    /// sender; `self_manageable` is whether the account may open it itself.
+    fn inbox_closed_by_default(
+        self_manageable: bool,
+    ) -> affinidi_messaging_test_mediator::MediatorACLSet {
+        let mut acls = affinidi_messaging_test_mediator::acl::allow_all();
+        acls.set_access_list_mode(
+            affinidi_messaging_test_mediator::AccessListModeType::ExplicitAllow,
+            self_manageable,
+            true,
+        )
+        .expect("admin=true may always set the mode");
+        acls
+    }
+
+    /// Provisioning over TSP with a DID the mediator has never seen: the VTA's
+    /// reply reaches it only once its inbox is open, and a run that cannot
+    /// open it stops before the one-shot call rather than spend the grant.
+    #[tokio::test]
+    async fn tsp_provisioning_opens_the_setup_dids_inbox_before_the_one_shot_call() {
+        use vta_sdk::provision_client::{ProvisionAsk, provision_admin_rotation_via_tsp};
+
+        for (self_manageable, seed) in [(true, 0x61), (false, 0x62)] {
+            let mock = MockVta::start_with_transports_using(|b| {
+                b.global_acl_default(inbox_closed_by_default(self_manageable))
+            })
+            .await;
+            let (setup_did, setup_key) = did_key_from_seed(seed);
+            mock.grant_super_admin(&setup_did).await;
+
+            let result = provision_admin_rotation_via_tsp(
+                &setup_did,
+                &setup_key,
+                mock.vta_did(),
+                mock.mediator_did(),
+                &ProvisionAsk::vta_admin_rotated("ctx1"),
+            )
+            .await;
+            let grant = vti_common::acl::get_acl_entry(&mock.ctx.acl_ks, &setup_did)
+                .await
+                .expect("read the VTA's ACL");
+
+            if self_manageable {
+                let reply = result.expect("the reply reaches a setup DID whose inbox was opened");
+                assert_ne!(
+                    reply.admin_did, setup_did,
+                    "rotation mints a fresh admin DID"
+                );
+                assert!(grant.is_none(), "a completed rotation spends the grant");
+            } else {
+                let err = match result {
+                    Err(e) => e.to_string(),
+                    Ok(reply) => panic!("expected a refusal, got {}", reply.admin_did),
+                };
+                assert!(err.contains("mediator inbox"), "{err}");
+                assert!(grant.is_some(), "the grant must not be spent: {err}");
+            }
+            mock.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn live_prover_provisions_acl_and_completes_cross_mediator_trust_ping() {
         let _ = tracing_subscriber::fmt()

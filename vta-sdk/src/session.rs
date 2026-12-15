@@ -3423,6 +3423,27 @@ impl TspSession {
         self.relate(peer_did).await
     }
 
+    /// Open this client's own account on `mediator_did`, over this session's
+    /// profile, so the mediator stores what a peer sends back.
+    ///
+    /// `Err` when the mediator did not take the request — see
+    /// [`crate::acl_setup::try_set_client_acl_over_tsp`]. No-op unless
+    /// `acl-setup` is enabled.
+    pub(crate) async fn open_inbox(&self, mediator_did: &str) -> Result<(), String> {
+        #[cfg(feature = "acl-setup")]
+        crate::acl_setup::try_set_client_acl_over_tsp(
+            self.identity.hub.atm(),
+            &self.identity.profile,
+            &self.client_did,
+            mediator_did,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(feature = "acl-setup"))]
+        let _ = mediator_did;
+        Ok(())
+    }
+
     pub async fn announce(
         &self,
         vta_did: &str,
