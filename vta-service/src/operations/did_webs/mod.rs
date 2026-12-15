@@ -802,6 +802,9 @@ async fn mint<H: WebsHost>(
     // VTA finds it by role (`NodeKeyIds::from_document`).
     let mut attestation_key_id = None;
     let mut operational_key_id = None;
+    // (record id, public key, path, label) of each role key, saved only once
+    // its binding is written (below).
+    let mut role_key_records = Vec::new();
     if let Some(roles) = &role_keys {
         for (cesr, key, slot) in [
             (
@@ -816,14 +819,12 @@ async fn mint<H: WebsHost>(
             ),
         ] {
             let key_id = format!("{did}#{cesr}");
-            save(
+            role_key_records.push((
                 key_id.clone(),
-                key.path.clone(),
-                KeyType::Ed25519,
                 key.public_key.clone(),
+                key.path.clone(),
                 key.label.clone(),
-            )
-            .await?;
+            ));
             *slot = Some(key_id);
         }
     }
@@ -854,19 +855,18 @@ async fn mint<H: WebsHost>(
         created_at: now.clone(),
         updated_at: now,
     };
-    webs_store::put(deps.webs_ks, &record).await?;
-    // Its role keys bound to their roles at once, so no general door signs
-    // with its `attestation` key (VTI-VTA-009). A mint that dies before this
-    // line is bound at the next boot (`bindings::bind_held_role_keys`).
-    if !bindings::bind_role_keys(deps.keys_ks, &record)
-        .await?
-        .is_empty()
-    {
-        return Err(AppError::Internal(format!(
-            "the role keys of {did} do not match the document just derived from them"
-        ))
-        .into());
+    // Each role key is bound to its role before its record exists, so no door
+    // ever holds a record of it unbound (VTI-VTA-009): a failure here leaves
+    // no role key record and no webs record behind.
+    let minted: Vec<(String, String)> = role_key_records
+        .iter()
+        .map(|(id, public, ..)| (id.clone(), public.clone()))
+        .collect();
+    bindings::bind_minted_role_keys(deps.keys_ks, &record, &minted).await?;
+    for (key_id, public, path, label) in role_key_records {
+        save(key_id, path, KeyType::Ed25519, public, label).await?;
     }
+    webs_store::put(deps.webs_ks, &record).await?;
 
     if params.set_primary {
         ctx.did = Some(did.clone());

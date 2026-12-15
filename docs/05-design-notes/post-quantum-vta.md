@@ -1136,11 +1136,16 @@ interleaved because D4 pulls them forward.
    they refuse an `update` key (`key_custody::require_internally_loadable`),
    and `tests/it/attestation_door_census.rs` fails on any other use of the
    VTA's attestation keys. A `did:webs` key-role identity's `attestation` and
-   `operational` keys get custodian bindings as a `did:webvh` one's do — at
-   mint, after a role-key rotation, and at boot for one minted before
-   (`did_webs::bindings`), each only when the key record's public key is the
-   one the identity's own document publishes under that id — so the general
-   doors refuse its attestation key too and the door admits only a bound key.
+   `operational` keys get custodian bindings as a `did:webvh` one's do
+   (`did_webs::bindings`), each only when the key's public key is the one the
+   identity's own document publishes under that id — so the general doors
+   refuse its attestation key too and the door admits only a bound key.
+   Unbound never means usable: at mint and role-key rotation the binding is
+   written before the key's record, and nothing is recorded if it fails; at
+   boot, for one minted before, a key that cannot be bound (or an identity
+   whose document cannot be derived) gets a refusing binding that every gate
+   reads as "used for nothing", and only the VTA's own identity being
+   unbindable stops boot.
    (A setup- or enclave-minted `did:webs` VTA identity is key-role, so before
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not

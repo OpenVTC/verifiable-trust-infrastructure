@@ -2100,7 +2100,7 @@ async fn vti_vta_009_boot_binds_a_did_webs_minted_without_bindings() {
         .await
         .expect("unbound, the attestation key signs: the hole the backfill closes");
 
-    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks)
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, None)
         .await
         .expect("bound at boot");
     assert_eq!(
@@ -2118,18 +2118,41 @@ async fn vti_vta_009_boot_binds_a_did_webs_minted_without_bindings() {
     );
     // Running it again changes nothing.
     let before = binding_of(&f, &attestation).await;
-    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks)
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, None)
         .await
         .unwrap();
     assert_eq!(binding_of(&f, &attestation).await, before);
 }
 
+/// The signing oracle's gate for a general signature with `key_id`.
+async fn general_signing(f: &Fixture, key_id: &str) -> Result<(), AppError> {
+    crate::operations::key_custody::require_key_use(
+        &f.ts.keys_ks,
+        &f.audit,
+        "test",
+        key_id,
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+        "test",
+    )
+    .await
+}
+
+/// The multibase Ed25519 key `did`'s own document publishes as `key_id`.
+async fn published_public(f: &Fixture, did: &str, key_id: &str) -> String {
+    let rec = record(f, did).await;
+    let doc = document(did, std::str::from_utf8(&rec.keri_cesr).unwrap());
+    let raw = vta_sdk::node_keys::ed25519_public_key(did, &doc, key_id).unwrap();
+    let mut bytes = vec![0xed, 0x01];
+    bytes.extend_from_slice(&raw);
+    multibase::encode(multibase::Base::Base58Btc, bytes)
+}
+
 /// VTI-VTA-009: a key record whose public key is not the one the identity's
-/// own document publishes under that id is never bound to the role — and
-/// `vta/dids/attest` refuses an unbound key — so a record cannot borrow the
-/// role by its name.
+/// own document publishes under that id is never bound to the role, and is
+/// given a binding that refuses it for every use instead — unbound never
+/// means usable. Once it matches, the next boot binds it to its role.
 #[tokio::test]
-async fn vti_vta_009_a_record_not_matching_the_document_is_not_bound() {
+async fn vti_vta_009_a_record_not_matching_the_document_is_refused_not_bound() {
     let f = Fixture::new().await;
     let host = RecordingHost::default();
     let created = key_role(&f, &host).await;
@@ -2143,6 +2166,9 @@ async fn vti_vta_009_a_record_not_matching_the_document_is_not_bound() {
         .insert(crate::keys::store_key(&attestation), &held)
         .await
         .unwrap();
+    general_signing(&f, &attestation)
+        .await
+        .expect("unbound, the oracle admits it: what the refusing binding closes");
 
     let unbound = bindings::bind_role_keys(&f.ts.keys_ks, &record(&f, &created.did).await)
         .await
@@ -2151,7 +2177,134 @@ async fn vti_vta_009_a_record_not_matching_the_document_is_not_bound() {
         unbound,
         vec![(attestation.clone(), bindings::Unbound::PublicKeyMismatch)]
     );
+    let refusing = binding_of(&f, &attestation)
+        .await
+        .expect("a refusing binding");
+    assert!(refusing.did.is_empty() && refusing.role.is_empty());
+    assert!(general_signing(&f, &attestation).await.is_err());
+    assert!(
+        crate::operations::key_custody::require_internally_loadable(
+            &f.ts.keys_ks,
+            &f.audit,
+            "test",
+            &attestation,
+            "test",
+        )
+        .await
+        .is_err()
+    );
+
+    held.public_key = published_public(&f, &created.did, &attestation).await;
+    f.ts.keys_ks
+        .insert(crate::keys::store_key(&attestation), &held)
+        .await
+        .unwrap();
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, None)
+        .await
+        .unwrap();
+    let bound = binding_of(&f, &attestation).await.unwrap();
+    assert_eq!(bound.role, "attestation");
+    assert_eq!(bound.did, created.did);
+}
+
+/// VTI-VTA-009 (L-B): role keys are bound before their records are written
+/// (mint and role-key rotation). A key that does not match the document it
+/// is minted under is refused with nothing bound, and the caller then writes
+/// no record of it — so a failed binding never leaves a usable, unbound key.
+#[tokio::test]
+async fn vti_vta_009_a_minted_key_is_bound_before_it_is_recorded_or_not_at_all() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let rec = record(&f, &created.did).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+    unbind(&f, &attestation).await;
+    unbind(&f, &operational).await;
+    let operational_public = key(&f, &operational).await.public_key;
+    let attestation_public = key(&f, &attestation).await.public_key;
+
+    // One mismatch refuses the whole set: neither key is bound.
+    assert!(
+        bindings::bind_minted_role_keys(
+            &f.ts.keys_ks,
+            &rec,
+            &[
+                (operational.clone(), operational_public.clone()),
+                (attestation.clone(), operational_public.clone()),
+            ],
+        )
+        .await
+        .is_err()
+    );
     assert!(binding_of(&f, &attestation).await.is_none());
+    assert!(binding_of(&f, &operational).await.is_none());
+
+    // As minted, both are bound.
+    bindings::bind_minted_role_keys(
+        &f.ts.keys_ks,
+        &rec,
+        &[
+            (attestation.clone(), attestation_public),
+            (operational.clone(), operational_public),
+        ],
+    )
+    .await
+    .expect("bound");
+    assert_eq!(
+        binding_of(&f, &attestation).await.unwrap().role,
+        "attestation"
+    );
+    assert_eq!(
+        binding_of(&f, &operational).await.unwrap().role,
+        "operational"
+    );
+}
+
+/// VTI-VTA-009 (L-A): an identity whose document cannot be derived does not
+/// stop boot unless it is the VTA's own; its role keys are refused for every
+/// use instead.
+#[tokio::test]
+async fn vti_vta_009_an_underivable_identity_is_refused_and_stops_boot_only_if_own() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    unbind(&f, &attestation).await;
+    let mut rec = record(&f, &created.did).await;
+    rec.keri_cesr = b"not a key event stream".to_vec();
+    webs_store::put(&f.ts.webs_ks, &rec).await.unwrap();
+    general_signing(&f, &attestation)
+        .await
+        .expect("unbound, the oracle admits it");
+
+    // The VTA's own identity: boot stops, and nothing is written.
+    assert!(
+        bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, Some(&created.did))
+            .await
+            .is_err()
+    );
+    assert!(binding_of(&f, &attestation).await.is_none());
+
+    // Any other identity: boot goes on, and its keys are refused.
+    bindings::bind_held_role_keys(
+        &f.ts.keys_ks,
+        &f.ts.webs_ks,
+        Some("did:webs:other.example:EOther"),
+    )
+    .await
+    .expect("boot goes on");
+    let refusing = binding_of(&f, &attestation).await.expect("refused");
+    assert!(refusing.did.is_empty());
+    assert!(general_signing(&f, &attestation).await.is_err());
+    // The operational key, already bound to its role, is left as it is.
+    assert_eq!(
+        binding_of(&f, created.operational_key_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .role,
+        "operational"
+    );
 }
 
 /// VTI-VTA-009: a rotated role key's successor is bound as the key it

@@ -1028,6 +1028,25 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             ),
         }
     }
+    // The successors bound to their roles before their records exist, as at
+    // mint (VTI-VTA-009): the record as it will be is checked against the
+    // document its new key event stream derives, and a failure here leaves no
+    // successor record, so none is ever held unbound.
+    {
+        let mut next = record.clone();
+        let mut role_successors = Vec::new();
+        for (role, id, _, _, public, ..) in &minted {
+            match role {
+                KeyRole::Attestation => next.attestation_key_id = Some(id.clone()),
+                KeyRole::Operational => next.operational_key_id = Some(id.clone()),
+                _ => continue,
+            }
+            role_successors.push((id.clone(), public.clone()));
+        }
+        next.keri_cesr = artifacts.keri_cesr.clone();
+        next.state = state.clone();
+        super::bindings::bind_minted_role_keys(deps.keys_ks, &next, &role_successors).await?;
+    }
     let mut rotated = Vec::new();
     for (role, id, path, key_type, public, key_label, seed_id) in minted {
         keys::save_key_record(
@@ -1065,12 +1084,6 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     record.state = state;
     record.updated_at = Utc::now().to_rfc3339();
     webs_store::put(deps.webs_ks, &record).await?;
-    // The successors bound to their roles, as at mint (VTI-VTA-009): an
-    // unbound successor would be signed with by the general doors. A key left
-    // unbound here is logged as a security alert by `bind_role_keys` and
-    // refused by `vta/dids/attest`; a store failure is retried at the next
-    // boot (`bind_held_role_keys`).
-    super::bindings::bind_role_keys(deps.keys_ks, &record).await?;
 
     vta_audit::record_best_effort(
         deps.audit,
