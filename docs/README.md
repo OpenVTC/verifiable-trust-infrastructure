@@ -383,6 +383,19 @@ Others:
   the external recovery key, preview-bound approval, and passkeys as
   `authenticator` keys on a person's identity only. Each step is mapped to the
   VTI-KEY requirements it satisfies and the Appendix F rows it closes.
+- **[Agentic payments in the VTA and VTC — design](05-design-notes/payments.md)** —
+  draft, on the `payments` branch: the VTA as the wallet that pays on an agent's
+  behalf under limits the owner signed, with provider tokens only and no card
+  number in any component; one ledger per payment method above every provider,
+  five kinds of compiled-in adapter, the payment lifecycle, and paying a seller
+  over MPP.
+- **[Agentic payments in the VTA and VTC — implementation plan](05-design-notes/payments-plan.md)** —
+  the `payments` branch, the steps from the provider-neutral core to the agent's
+  MCP tools, the provider checks and what happens if each fails, and the check
+  at each milestone.
+- **[Agentic payments in the VTA and VTC — task checklist](05-design-notes/payments-tasks.md)** —
+  the specification, core, storage, MPP and Stripe, and agent tasks, each with
+  its acceptance and evidence.
 - **[The Human Context Protocol in the VTA — design](05-design-notes/hcp.md)** —
   proposed: the VTA as an HCP 2.0-draft-3 Provider carried by the `hcp/*` Trust Tasks,
   with Keyring as the person's consent surface and an agent client admitted

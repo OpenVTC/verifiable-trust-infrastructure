@@ -1,0 +1,219 @@
+# Agentic payments in the VTA and VTC: design
+
+**Status:** draft design on the `payments` branch. Nothing here is on `main`,
+and no specification text is filed yet ([payments-plan.md](payments-plan.md),
+step 0).
+**Companion to:** [payments-plan.md](payments-plan.md) (steps, milestones,
+risks) and [payments-tasks.md](payments-tasks.md) (the P0 and P1 checklist).
+**Owner:** to be assigned
+**Last updated:** 2026-12-15
+
+An AI agent working for a person, a family or a company needs to pay for
+things. This note says how the VTA becomes the wallet that pays on the agent's
+behalf, under limits the owner signed, without any VTI component ever holding
+a card number.
+
+---
+
+## 1. Rules that do not bend
+
+1. **No card number, anywhere.** No VTA, VTC, MCP bridge, CLI, log, audit row
+   or backup holds, relays or displays a card number, an expiry date or a
+   security code. A card is enrolled on the owner's device straight to the
+   payment provider. The VTA stores the provider's reference, the brand and
+   the last four digits. Credentials are provider tokens that carry their own
+   limits. A provider product that hands back a card number, even a
+   single-use one, is not used.
+2. **The agent never holds a credential.** The VTA completes the payment
+   itself ("proxy-pay"). An agent gets a result, never a token.
+   `payments/credentials/request` exists for non-agent clients and refuses an
+   agent.
+3. **Only the owner manages a payment method.** Enrolment, limits, scope and
+   removal need the owner's device. An agent can lower a limit and can never
+   raise one.
+4. **One ledger per payment method.** Limits, holds and freezes sit on the
+   payment method, above every provider under it, so moving to another
+   provider cannot spend a limit twice.
+5. **Fail closed.** A provider that cannot be reached, an outcome that is not
+   known and a record that cannot be audited all refuse or hold; none pays.
+6. **Tokens only in version 1, in every deployment mode,** including a
+   registered business that declares a PCI-compliant environment.
+
+## 2. The model
+
+| Term | Meaning |
+|---|---|
+| Instrument | A payment method: an owner's card, a card issued to a group, or a stablecoin account. The unit of ownership, limits, freeze and history |
+| Rail | A provider path that can turn an instrument into credentials (Stripe Link, a Stripe account, a network-token partner, x402) |
+| Credential | A provider token for one payment, limited to an amount, a seller and an expiry |
+| Mandate | The owner's signed authority to spend: open (a budget for unattended spending) or closed (one payment) |
+| Payment | One attempt to pay, keyed by the caller's `reference`, moving through the lifecycle in §5 |
+| Hold | Budget reserved for a payment that has not finished |
+
+An instrument is bound to a scope: the whole VTA, a context, or a context and
+everything under it. A child context can only narrow what its parent allows
+(the `ContextPolicy` intersection rule).
+
+## 3. Plug-in architecture
+
+The core knows no provider. It reaches the outside through five kinds of
+adapter, each compiled in behind a cargo feature and selected by
+configuration. There are no plug-ins loaded at run time: an adapter runs with
+payment authority, so it is reviewed code in this repository.
+
+| Adapter | Job | First adapters |
+|---|---|---|
+| Rail | Enrol, mint and revoke credentials, look a payment up, report charges | Simulated, Stripe Link, Stripe account |
+| Checkout protocol | Fetch and verify a seller's request, complete it, read the receipt | MPP (Stripe charge), then UCP, ACP, x402 |
+| Mandate format | Internal mandate to a signed external document and back | AP2 v0.2, Verifiable Intent |
+| Wallet link | A limited, revocable right to spend from an owner's stablecoin wallet | Coinbase, Safe |
+| Agent identity | Sign outbound requests so a seller can recognise the VTA | Web Bot Auth (RFC 9421) |
+
+Every adapter describes itself (`RailDescriptor` and its siblings): a
+reverse-domain id, the credential kinds it produces, the limits the provider
+enforces itself, whether the provider prompts the owner on each payment, how
+charges are reported, the hosts it calls and the deployment modes that may use
+it. The router and the apps read the description. Nothing in the core names a
+provider.
+
+The core wraps every adapter call: the idempotency key, a timeout, an audit
+row, and a check that nothing shaped like a card number came back
+(`vta_payments::guard`). An adapter gets its own secrets and an HTTP client
+that reaches only its declared hosts. It never sees the ledger, the policy
+engine, another adapter's secrets or a VTA key.
+
+The crate is `vta-payments`, a subsystem crate below the spine behind
+`vta-service`'s `payments` feature, off by default
+([vta-service-decomposition.md](vta-service-decomposition.md)). The simulated
+rail ships with the core, as the reference implementation and so every flow
+runs with no provider account. `vta_payments::conformance` is the shared test
+suite every rail passes.
+
+## 4. Limits
+
+A policy holds, per currency: a largest single payment, an amount per day,
+week and month, and a count of payments per day, week and month. Windows are
+calendar periods in UTC (the week starts on Monday). A payment in a currency
+the policy does not name is refused; there is no conversion in version 1.
+
+A payment is authorised against the ledger in one step: every window is
+checked with the held and captured amounts in it, and the hold is written in
+the same step, so two requests cannot both pass on the same remaining budget.
+A hold counts in full until it is captured, released or expires.
+
+## 5. Lifecycle
+
+```text
+requested → awaiting_approval → held → submitted → captured → refunded
+                    │             │         │           └────→ disputed
+                    └→ denied     └→ released└→ failed
+                    └→ expired               └→ unknown → (lookup) → captured | failed
+```
+
+- `reference` is the caller's own value and the idempotency key end to end,
+  the seller included. A repeat with the same reference and the same terms
+  returns the first payment. A repeat with different terms is refused.
+- `unknown` is a state, not an error. The VTA never pays again while an
+  outcome is unknown; it asks the rail and the seller first
+  (`Rail::lookup`, the seller's status lookup).
+- A payment counts in the windows of the moment it was authorised, and a
+  refund returns budget to those windows.
+
+## 6. Approvals
+
+A payment inside an open mandate needs no prompt. Anything else is a task
+consent ([approvals-convergence.md](approvals-convergence.md)): the effect is
+`payment.authorize`, the owner's device shows the seller and the amount the
+VTA fetched and verified itself, and the signed decision is a closed mandate.
+Text an agent wrote is never what the owner approves.
+
+Some rails prompt the owner themselves on every payment (Stripe Link). The
+descriptor says so, and the router does not offer such a rail for unattended
+spending.
+
+## 7. The Trust Task family
+
+`payments/*`, specified in dtgwg-trust-tasks-tf before any handler exists
+here: `instruments/{enrol,list,get,update,suspend,resume,delete}`,
+`scope/{set,get}`, `policy/{set,get}`, `mandates/{create,list,revoke}`,
+`quote`, `pay`, `status`, `credentials/{request,list,revoke}`,
+`budget/usage`, `transactions/{list,get,annotate,flag,export}`,
+`receipts/get`, `retention/{set,get}`, `freeze`, `unfreeze`,
+`providers/{configure,status}`. No schema names a provider.
+
+New capabilities: `PaymentInstrumentRead`, `PaymentInstrumentManage`,
+`PaymentPolicyManage`, `PaymentPay`, `PaymentRequest`, `PaymentHistoryRead`,
+`PaymentHistoryExport`. The requirement identifiers are `VTI-PAY-*`, drafted
+with the family (payments-plan.md, step 0).
+
+## 8. Paying over MPP
+
+MPP (the HTTP 402 "Payment" scheme, `draft-httpauth-payment`) is the first
+checkout protocol, limited to `method="stripe"`, `intent="charge"`, over
+HTTPS. It is how a VTA pays an Agent Pay seller by card.
+
+1. The VTA requests the resource itself and receives 402 with a challenge:
+   amount, currency, expiry and the seller's Stripe profile.
+2. It verifies the seller's signed identity, checks policy and places a hold.
+   Outside a mandate, the owner is asked.
+3. If the approval outlasted the challenge, it fetches a fresh one for the
+   same request. Seller, amount and currency must match what was approved, or
+   the payment goes back to the owner.
+4. The rail mints a Shared Payment Token for that seller profile, amount and
+   expiry.
+5. It retries with the challenge echoed unchanged and the token. The payment
+   `reference` travels as `externalId`.
+6. The seller charges the token and returns a receipt.
+
+Plain MPP has no signed seller identity, no status lookup and unsigned
+receipts. Those come from the seller gateway and are recorded in the interface
+note agreed with it (payments-plan.md, step 0).
+
+## 9. History and privacy
+
+A record holds the payment, its states, the seller as verified, the mandate
+or approval that authorised it and the receipt. It never holds a credential.
+Who sees a record follows the scope the instrument is bound to; in a VTC a
+member sees their own payments and the payment owner sees all of them, and
+members are told so. Retention is set per instrument, and a deleted record
+leaves the audit row that it existed.
+
+## 10. Deployment modes
+
+| Mode | Who runs it | Card rails |
+|---|---|---|
+| Personal | One person | Stripe Link (prompts every time) |
+| Community | A family or group, through a VTC | Stripe Link on the owner's card |
+| Registered business | A business registered with a provider | Its own Stripe account, a network-token partner, issued cards |
+
+A mode is checked at start-up, and a rail declares the modes it serves.
+
+## 11. Decisions
+
+1. Tokens only in version 1, in every mode.
+2. Each operator holds its own provider relationships. There is no shared
+   broker.
+3. Our own small Stripe client. No new third-party dependency.
+4. The owner of a card is linked across personas and sellers, and answers for
+   all spending on it, delegated spending included. Enrolment says so.
+5. The VTA pays on the agent's behalf.
+6. Card recovery is chosen per card: never, a named successor, or a recovery
+   quorum.
+7. Basis Theory is the candidate network-token partner, provisionally.
+8. Community stablecoin accounts ship with personal ones, marked as legally
+   unreviewed, with no liability accepted.
+9. Coinbase and Safe are the first wallet links.
+10. MPP joins the first phase as a checkout protocol. x402 stays in the second.
+11. The payment `reference` is the one idempotency key end to end.
+
+## 12. Open
+
+- Currency: one per policy line; conversion is not designed.
+- Period boundaries are UTC. Whether a policy carries the owner's time zone is
+  undecided.
+- The Keyring screens: add a payment method, connect an agent, approve, and
+  history.
+- Legal review of community stablecoin accounts, and of who answers for an
+  agent's unwanted purchase.
+- The provider checks in payments-plan.md §4. Their results may change the
+  rails above.
