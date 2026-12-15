@@ -76,6 +76,8 @@ pub(super) async fn plan_task(
     #[cfg(feature = "webvh")]
     if type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0
         || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1
+        || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
+        || type_uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3
     {
         return plan_webvh_update(state, auth, payload).await.map(Some);
     }
@@ -97,8 +99,10 @@ async fn plan_webvh_update(
     // one update and execute another.
     let req: super::webvh::UpdateDidWithDid = serde_json::from_value(payload.clone())
         .map_err(|e| AppError::Validation(format!("invalid webvh update payload: {e}")))?;
-    let options = super::webvh::update_body_to_options(req.body)
+    let mut options = super::webvh::update_body_to_options(req.body)
         .map_err(|e| AppError::Validation(format!("invalid webvh update options: {e:?}")))?;
+    // As the handler sets it, so the plan decides the profile as the run will.
+    options.own_pq_hybrid = super::webvh::own_pq_hybrid(state).await;
 
     let did_resolver = state
         .did_resolver

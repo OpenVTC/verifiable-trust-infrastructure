@@ -946,8 +946,21 @@ can open that envelope, so the VTA makes the promise only where it is true
   profile to such a DID; a holder that does have the key asks for it itself
   (`didcomm_service_post_quantum` as the template's `SERVICE_DIDCOMM`, or its
   own `vta/dids/update`), and what a caller supplies is published as given.
+  **One exception, asked for by name:** `vta/webvh/dids/update/1.3` with
+  `pqHybridDidcomm: true` on a level-1 did:webvh that is not the VTA's own.
+  It exists for a mediator whose DID the VTA manages: the mediator receives
+  with keys it fetches from the VTA (`vta/contexts/secrets`, refreshed
+  hourly), so the VTA-minted ML-KEM-1024 key (`mlKem1024KeyAgreement: true`)
+  does reach the receiver. The VTA honours only the explicit flag, needs an
+  ML-KEM-1024 key-agreement key it holds and a `DIDCommMessaging` service, and
+  audits that the caller vouched for the receivers
+  (`did.webvh.pq_hybrid_vouched`). The caller also vouches for every mediator
+  on the route: one before 0.64 refuses `ECDH-1PU+MLKEM1024` forwards.
 - **Managed on the own DID.** On every `vta/dids/keys/add` and
-  `vta/dids/update` entry of the VTA's own key-role identity, the profile is
+  `vta/dids/update` entry of the VTA's own key-role identity — and every
+  `vta/webvh/dids/update` entry of its level-1 did:webvh that changes the
+  document (1.3's explicit `pqHybridDidcomm: true` is refused naming the
+  setting while it is off) — the profile is
   present exactly when `[crypto] pq_hybrid_didcomm` is on, the document lists
   an ML-KEM-1024 key in `keyAgreement`, and the VTA holds every such key's
   secret; otherwise it is taken away. Plain `didcomm/v2` always stays, so a
@@ -959,7 +972,9 @@ can open that envelope, so the VTA makes the promise only where it is true
   — optional, unlike the signing and X25519 keys). A `keys/add` of an ML-KEM
   key to the own identity installs it into every holder when it applies
   (`pq_accept::install_added`), so the entry that publishes the profile is
-  answered at once. A key that fails to load is left out and the profile is
+  answered at once. A key `vta/webvh/dids/update/1.3` mints, or a rotation's
+  successor, is loaded by the own-DID completion once its entry is published
+  (`rotate::try_complete_own_rotation`), through the same loader. A key that fails to load is left out and the profile is
   not advertised for it.
 - **No automatic republication.** Turning the setting on publishes nothing.
   The own identity gains the profile in an entry the operator asked for: the
@@ -967,15 +982,18 @@ can open that envelope, so the VTA makes the promise only where it is true
   (added before this change, or while the setting was off) — the next
   `vta/dids/update`; sending the current document back is enough, since the
   profile moving makes it a change.
-- **Why the setting, off by default.** The VTA's mediator relays the inner
+- **Why the setting (on by default since mediator 0.64).** The VTA's mediator relays the inner
   envelope, but before storing a forward for a *local* recipient a 0.63
   mediator reads its header (`MetaEnvelope::new`, for the anonymous-receive
   check). Its `affinidi-messaging-didcomm` 0.17.2 knows the 768 authcrypt
   `alg` only, so `ECDH-1PU+MLKEM1024+A256KW` reads as an unsupported authcrypt
   and the forward is refused (`message.envelope.read`); an anoncrypt 1024
-  envelope passes. Authcrypt is the VTA's traffic, so turn
-  `pq_hybrid_didcomm` on only once the VTA's mediator is 0.64 or later (0.17.3,
-  which knows the 1024 `alg`s). A remote next hop is relayed without being read.
+  envelope passes. Authcrypt is the VTA's traffic, so `pq_hybrid_didcomm`
+  needs the VTA's mediator to be 0.64 or later (0.17.3, which knows the 1024
+  `alg`s). It was off by default until mediator 0.64 shipped and is on by
+  default now; a VTA still behind an older mediator sets
+  `[crypto] pq_hybrid_didcomm = false`. A remote next hop is relayed without
+  being read.
 
 **Compatibility.** A sender without the `post-quantum` feature, or an older
 SDK, ignores the profile and packs classical DIDComm to the X25519 key, which

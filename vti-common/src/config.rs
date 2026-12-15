@@ -554,7 +554,7 @@ fn default_did_cache_capacity() -> u32 {
 
 /// `[crypto]`: the algorithm policy an operator sets without a software
 /// change (VTI-KEY-013).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct CryptoPolicyConfig {
     /// Data Integrity cryptosuites this node no longer accepts, by name
@@ -576,13 +576,33 @@ pub struct CryptoPolicyConfig {
     /// VTA only: advertise `didcomm/v2;env=pq-hybrid` on the VTA's own DID
     /// when its document lists an ML-KEM-1024 key-agreement key this VTA
     /// holds, so senders that opt in use the hybrid post-quantum envelope
-    /// (`docs/05-design-notes/post-quantum-vta.md` §6.4). Off by default:
-    /// a mediator before 0.64 refuses to forward an authcrypt envelope whose
-    /// `alg` is `ECDH-1PU+MLKEM1024+A256KW` to a local recipient, so turn it on
-    /// only once the VTA's mediator is 0.64 or later. Takes effect on the
-    /// VTA's next own-DID update, never by an automatic republication.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// (`docs/05-design-notes/post-quantum-vta.md` §6.4). On by default. It
+    /// needs the VTA's mediator to be 0.64 or later: an older mediator refuses
+    /// to forward an authcrypt envelope whose `alg` is
+    /// `ECDH-1PU+MLKEM1024+A256KW` to a local recipient, so set it to `false`
+    /// behind one. Takes effect on the VTA's next own-DID update, never by an
+    /// automatic republication. A VTA whose own DID has no ML-KEM-1024 key is
+    /// unaffected.
+    #[serde(default = "pq_hybrid_didcomm_default", skip_serializing_if = "is_true")]
     pub pq_hybrid_didcomm: bool,
+}
+
+fn pq_hybrid_didcomm_default() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+impl Default for CryptoPolicyConfig {
+    fn default() -> Self {
+        Self {
+            retired_cryptosuites: Vec::new(),
+            min_sealed_transfer_version: None,
+            pq_hybrid_didcomm: pq_hybrid_didcomm_default(),
+        }
+    }
 }
 
 impl CryptoPolicyConfig {
@@ -902,6 +922,23 @@ impl Default for LogConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `pq_hybrid_didcomm` is on when `[crypto]` is absent or does not name
+    /// it, and an explicit `false` turns it off (a mediator before 0.64).
+    #[test]
+    fn pq_hybrid_didcomm_defaults_on() {
+        assert!(CryptoPolicyConfig::default().pq_hybrid_didcomm);
+        let parse = |t: &str| toml::from_str::<CryptoPolicyConfig>(t).unwrap();
+        assert!(parse("").pq_hybrid_didcomm);
+        assert!(parse("retired_cryptosuites = []").pq_hybrid_didcomm);
+        assert!(!parse("pq_hybrid_didcomm = false").pq_hybrid_didcomm);
+        let off = CryptoPolicyConfig {
+            pq_hybrid_didcomm: false,
+            ..Default::default()
+        };
+        assert!(!parse(&toml::to_string(&off).unwrap()).pq_hybrid_didcomm);
+        assert!(parse(&toml::to_string(&CryptoPolicyConfig::default()).unwrap()).pq_hybrid_didcomm);
+    }
 
     #[test]
     fn a_sealed_transfer_floor_is_one_to_three() {

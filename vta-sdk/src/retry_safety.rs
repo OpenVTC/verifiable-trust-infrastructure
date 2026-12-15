@@ -491,6 +491,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Each update appends a log entry; two updates append two.
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, Keyed),
     // ── did:webs DIDs ───────────────────────────────────────────────────
     // Every create incepts a new AID: a retried one is a second DID.

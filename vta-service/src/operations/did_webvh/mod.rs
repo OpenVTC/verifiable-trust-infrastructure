@@ -58,13 +58,14 @@ pub use servers::{
     register_webvh_server, remove_webvh_server, retire_orphan_slot,
 };
 pub use update::{
-    AgentNameVerb, Commit, DID_NOT_REACHABLE, RotateDidWebvhKeysOptions, StagedRotationRecovery,
-    UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult, UpdatePlan, agent_name_op,
-    any_own_rotation_pending, check_agent_name, list_agent_names, own_recovery_failed,
-    own_rotation_pending, plan_did_webvh_update, recover_staged_rotations, resolve_webvh_did,
-    rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub, update_did_webvh,
-    update_did_webvh_reporting_commit,
+    AgentNameVerb, Commit, DID_NOT_REACHABLE, OwnPqHybrid, RotateDidWebvhKeysOptions,
+    StagedRotationRecovery, UpdateDidWebvhError, UpdateDidWebvhOptions, UpdateDidWebvhResult,
+    UpdatePlan, agent_name_op, any_own_rotation_pending, check_agent_name, list_agent_names,
+    own_recovery_failed, own_rotation_pending, plan_did_webvh_update, recover_staged_rotations,
+    resolve_webvh_did, rotate_did_webvh_keys, set_own_rotation_pending, state_from_jsonl_pub,
+    update_did_webvh, update_did_webvh_reporting_commit,
 };
+pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 
 use std::sync::Arc;
 
@@ -2669,6 +2670,20 @@ pub async fn delete_did_webvh_with(
             break;
         }
         crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+    }
+    // ML-KEM-1024 key-agreement keys `vta/webvh/dids/update/1.3` minted
+    // (`#mlkem1024-N`, the first N unused when minted). No early break: the
+    // document may have kept a later N while an earlier one was removed.
+    for i in 0..32 {
+        let key_id = format!("{did}#mlkem1024-{i}");
+        if deps
+            .keys_ks
+            .get_raw(keys::store_key(&key_id))
+            .await?
+            .is_some()
+        {
+            crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
+        }
     }
 
     // Remove local DID record and log

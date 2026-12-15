@@ -1396,9 +1396,24 @@ mod tests {
         vc
     }
 
+    /// Complete `did`'s membership edge: the grant and a bound
+    /// acknowledgement. Publishing a VRC requires it (DTG Credentials §Edge
+    /// Verifiability).
+    async fn complete_membership(vtc: &TestVtc, did: &str) {
+        let mut m = get_member(&vtc.state.members_ks, did)
+            .await
+            .unwrap()
+            .expect("member row");
+        m.current_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+        m.member_vmc_id = Some(format!("urn:uuid:{}", Uuid::new_v4()));
+        m.member_vmc_bound = true;
+        store_member(&vtc.state.members_ks, &m).await.unwrap();
+    }
+
     #[tokio::test]
     async fn relationships_publish_lodges_a_members_vrc_on_every_transport() {
         let f = fixture().await;
+        complete_membership(&f.vtc, &f.member.did).await;
         for t in TRANSPORTS {
             let v = vrc(&f.member, &f.peer).await;
             let out = send(

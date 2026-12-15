@@ -348,6 +348,9 @@ pub fn build_options_from_flags(flags: &EditFlags) -> Result<UpdateDidWebvhBody,
         expected_version_id: None,
         // `pnm did-mgmt dids scid-alias` sets this; the edit flow never does.
         scid_also_known_as: None,
+        xwing_key_agreement: None,
+        ml_kem_1024_key_agreement: None,
+        pq_hybrid_didcomm: None,
     })
 }
 

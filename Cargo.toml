@@ -376,7 +376,9 @@ affinidi-messaging-core = "0.1.12"
 # 0.55.1 is the TDK 0.55 generation: trust-tasks-rs 0.46 (chrono-free) and
 # trust-tasks-proof 0.48.
 # 0.55.2: ML-KEM-1024 key agreement in the hybrid DIDComm envelope.
-affinidi-messaging-sdk = { version = "0.55.2", default-features = false }
+# 0.55.3: the monitor/event 0.4 decoder `affinidi-messaging-mediator-admin`
+# 0.65 (pnm's console) calls; its own manifest still asks for 0.55.2.
+affinidi-messaging-sdk = { version = "0.55.3", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.

@@ -1108,6 +1108,7 @@ async fn an_existing_ml_kem_key_gains_the_profile_at_the_next_update() {
         &h.state.keys_ks,
         &h.state.key_engine,
         &h.state.audit_sink,
+        "boot",
     )
     .await;
     assert!(

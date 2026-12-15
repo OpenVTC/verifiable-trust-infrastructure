@@ -3096,6 +3096,29 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_0: &str =
 pub const TASK_WEBVH_DIDS_UPDATE_1_1: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/update/1.1";
 
+/// `spec/vta/webvh/dids/update/1.2` — `update/1.1` plus `xwingKeyAgreement`:
+/// list (`true`) or remove (`false`) the `XWingKeyAgreementKey2026` method
+/// derived from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
+/// CONVENTIONS §7), the VTA deriving the key. The response reports
+/// `xwingKeyAgreement`. 1.2 extends 1.1 and is served by the same handler,
+/// gated alike. Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_2: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
+
+/// `spec/vta/webvh/dids/update/1.3` — `update/1.2` plus
+/// `mlKem1024KeyAgreement` (list an ML-KEM-1024 key-agreement key the VTA
+/// mints and holds, `keys/_shared/0.4` CONVENTIONS §8, or remove every one)
+/// and `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), in a new
+/// entry of the same log. The response reports `mlKem1024KeyAgreement`,
+/// `mlKem1024VerificationMethod` and `pqHybridDidcomm`. 1.3 extends 1.2 and is
+/// served by the same handler, gated alike. Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_3: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
+
 /// `spec/vta/webvh/dids/rotate-keys/1.0` — rotate every
 /// verificationMethod's key bytes on a DID and apply the
 /// resulting document change as a single update. Payload:
@@ -5676,6 +5699,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_DELETE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_1,
+    TASK_WEBVH_DIDS_UPDATE_1_2,
+    TASK_WEBVH_DIDS_UPDATE_1_3,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,

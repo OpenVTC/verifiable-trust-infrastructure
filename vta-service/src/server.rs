@@ -3709,6 +3709,7 @@ async fn init_auth(
             keys_ks,
             engine,
             audit_sink,
+            "boot",
         )
         .await
         {
@@ -4174,15 +4175,18 @@ const OWN_ROTATION_GATE_RECHECK: std::time::Duration = std::time::Duration::from
 /// Who a custody refusal of the VTA's own identity keys is audited against.
 const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 
-/// The VTA loads only active records as its own identity: a revoked record
-/// (retired by a rotation, or revoked outright) or a rotation's inert staging
-/// record must never become the key it signs or decrypts with.
 /// The secrets of this VTA's own ML-KEM-1024 key-agreement keys (`keys`, from
 /// `self_keys::ml_kem_keys`), each derived through key custody's record door
 /// under the ids its other own secrets take (`own_identity::self_secret_ids`).
 /// A key that is missing, inactive, of another type or refused is left out
 /// with a warning: the VTA then does not hold it, and does not advertise the
 /// hybrid profile for it.
+///
+/// The one place an own ML-KEM-1024 secret is loaded: at boot, when a
+/// `keys/add` applies, and when the completion of an own-DID entry promotes
+/// one (`vta/webvh/dids/update/1.3`'s minted key, or a rotation's successor —
+/// `rotate::try_complete_own_rotation`). `channel` names the caller in the
+/// custody audit row.
 pub(crate) async fn load_own_ml_kem_secrets(
     vta_did: &str,
     keys: &[crate::self_keys::SelfKey],
@@ -4190,6 +4194,7 @@ pub(crate) async fn load_own_ml_kem_secrets(
     keys_ks: &KeyspaceHandle,
     engine: &crate::keys::engine::KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
 ) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
     let mut out = Vec::new();
     for key in keys {
@@ -4217,7 +4222,7 @@ pub(crate) async fn load_own_ml_kem_secrets(
             audit_sink,
             VTA_IDENTITY_ACTOR,
             &record,
-            "boot",
+            channel,
         )
         .await
         .and_then(|k| k.ml_kem_1024_secret())
@@ -4253,6 +4258,9 @@ pub(crate) async fn load_own_ml_kem_secrets(
     out
 }
 
+/// The VTA loads only active records as its own identity: a revoked record
+/// (retired by a rotation, or revoked outright) or a rotation's inert staging
+/// record must never become the key it signs or decrypts with.
 fn require_active(record: &KeyRecord) -> Result<(), AppError> {
     if record.status != vta_sdk::keys::KeyStatus::Active {
         return Err(AppError::Forbidden(format!(

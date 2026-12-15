@@ -379,11 +379,16 @@ pub(super) async fn handle_dids_delete(
     }
 }
 
-/// `webvh/dids/update/1.0` and `1.1` — apply a generic DID-doc patch. Admin
-/// role on the DID's context. 1.1 adds `scidAlsoKnownAs` (list or remove the
-/// log's did:scid alias, VTI-KEY-164) and reports `scidAlsoKnownAs` /
-/// `scidDidUrl`; it extends 1.0, so one handler serves both and the two are
-/// gated alike (see `policy_gate`).
+/// `webvh/dids/update/1.0` – `1.3` — apply a generic DID-doc patch.
+/// Admin role on the DID's context. 1.1 adds `scidAlsoKnownAs` (list or remove
+/// the log's did:scid alias, VTI-KEY-164) and reports `scidAlsoKnownAs` /
+/// `scidDidUrl`; 1.2 adds `xwingKeyAgreement` (list or remove the X-Wing
+/// key-agreement key derived from the DID's X25519 key, keys/_shared/0.2
+/// CONVENTIONS §7) and reports it; 1.3 adds `mlKem1024KeyAgreement` (list or
+/// remove an ML-KEM-1024 key-agreement key this VTA mints and holds,
+/// keys/_shared/0.4 CONVENTIONS §8) and `pqHybridDidcomm` (the hybrid
+/// post-quantum DIDComm profile) and reports both. Each extends the one before,
+/// so one handler serves all four and they are gated alike (see `policy_gate`).
 ///
 /// The SDK wire body
 /// (`vta_sdk::protocols::did_management::update::UpdateDidWebvhBody`)
@@ -406,15 +411,37 @@ pub(super) async fn handle_dids_update(
         Err(resp) => return resp,
     };
     let UpdateDidWithDid { did, body } = req;
-    // 1.1 extends 1.0 and one handler serves both. The spine has already read
-    // the payload against the version's closed schema, so a 1.0 request cannot
-    // carry `scidAlsoKnownAs`; this restates it rather than rely on it.
-    let v1_1 = is_update_1_1(&doc);
+    // Each version extends the one before and one handler serves them all. The
+    // spine has already read the payload against the version's closed schema,
+    // so a 1.0 request cannot carry `scidAlsoKnownAs` nor a 1.1 one
+    // `xwingKeyAgreement`; this restates it rather than rely on it.
+    let minor = update_minor(&doc);
+    let v1_1 = minor >= 1;
+    let v1_2 = minor >= 2;
+    let v1_3 = minor >= 3;
+    if !v1_3 && (body.ml_kem_1024_key_agreement.is_some() || body.pq_hybrid_didcomm.is_some()) {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "mlKem1024KeyAgreement and pqHybridDidcomm are vta/webvh/dids/update/1.3 \
+                         members; send 1.3"
+                    .into(),
+            },
+        );
+    }
     if !v1_1 && body.scid_also_known_as.is_some() {
         return reject_with(
             &doc,
             RejectReason::MalformedRequest {
                 reason: "scidAlsoKnownAs is a vta/webvh/dids/update/1.1 member; send 1.1".into(),
+            },
+        );
+    }
+    if !v1_2 && body.xwing_key_agreement.is_some() {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "xwingKeyAgreement is a vta/webvh/dids/update/1.2 member; send 1.2".into(),
             },
         );
     }
@@ -425,10 +452,11 @@ pub(super) async fn handle_dids_update(
     if let Some(reject) = refuse_key_role_identity(state, auth, &doc, &did).await {
         return reject;
     }
-    let options = match update_body_to_options(body) {
+    let mut options = match update_body_to_options(body) {
         Ok(o) => o,
         Err(resp) => return reject_with(&doc, resp),
     };
+    options.own_pq_hybrid = own_pq_hybrid(state).await;
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -450,11 +478,32 @@ pub(super) async fn handle_dids_update(
     )
     .await
     {
-        Ok(body) if v1_1 => match with_scid_alias_report(body) {
+        Ok(body) if v1_1 => match with_scid_alias_report(body, v1_2, v1_3) {
             Ok(body) => success_response(&doc, body),
             Err(e) => app_error_to_reject(&doc, e),
         },
         Ok(body) => success_response(&doc, body),
+        Err(operations::did_webvh::UpdateDidWebvhError::MlKemKeyNotHeld(msg)) if v1_3 => {
+            reject_declared(
+                &doc,
+                vti_specs::vta::webvh::dids::update::v1_3::error_codes::ML_KEM_KEY_NOT_HELD,
+                msg,
+            )
+        }
+        Err(operations::did_webvh::UpdateDidWebvhError::PqHybridKeyUnavailable(msg)) if v1_3 => {
+            reject_declared(
+                &doc,
+                vti_specs::vta::webvh::dids::update::v1_3::error_codes::PQ_HYBRID_KEY_UNAVAILABLE,
+                msg,
+            )
+        }
+        Err(operations::did_webvh::UpdateDidWebvhError::XwingKeyUnavailable(msg)) if v1_2 => {
+            reject_declared(
+                &doc,
+                vti_specs::vta::webvh::dids::update::v1_2::error_codes::XWING_KEY_UNAVAILABLE,
+                msg,
+            )
+        }
         Err(operations::did_webvh::UpdateDidWebvhError::ScidAliasRequired(msg)) if v1_1 => {
             reject_declared(
                 &doc,
@@ -914,20 +963,49 @@ pub(crate) fn update_body_to_options(
         label: body.label,
         expected_version_id: body.expected_version_id,
         scid_also_known_as: body.scid_also_known_as,
+        xwing_key_agreement: body.xwing_key_agreement,
+        ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
+        pq_hybrid_didcomm: body.pq_hybrid_didcomm,
+        own_pq_hybrid: None,
     })
 }
 
-/// Whether `doc` is a `vta/webvh/dids/update/1.1` request (rather than 1.0).
-fn is_update_1_1(doc: &TrustTask<Value>) -> bool {
+/// What `vta/webvh/dids/update` needs to tell this VTA's own DID from any
+/// other, and whether it advertises the hybrid post-quantum DIDComm profile
+/// (`[crypto] pq_hybrid_didcomm`; `did_webvh::pq_accept`). `None` with no DID
+/// configured: then no DID is this VTA's own, and an explicit
+/// `pqHybridDidcomm: true` is refused.
+pub(crate) async fn own_pq_hybrid(state: &AppState) -> Option<operations::did_webvh::OwnPqHybrid> {
+    let config = state.config.read().await;
+    config
+        .vta_did
+        .clone()
+        .map(|vta_did| operations::did_webvh::OwnPqHybrid {
+            vta_did,
+            enabled: config.crypto.pq_hybrid_didcomm,
+        })
+}
+
+/// The minor version of a `vta/webvh/dids/update/1.x` request: 0 – 3.
+fn update_minor(doc: &TrustTask<Value>) -> u8 {
     let uri = doc.type_uri.to_string();
-    uri.split('#').next() == Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1)
+    match uri.split('#').next() {
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3) => 3,
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2) => 2,
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1) => 1,
+        _ => 0,
+    }
 }
 
 /// Add the `update/1.1` response members, read from the entry just published:
 /// `scidAlsoKnownAs` as that document has it, and `scidDidUrl` always (update
-/// 1.1 item 6).
+/// 1.1 item 6); and with `v1_2`, `xwingKeyAgreement` as that document has it
+/// (update 1.2 item 6); and with `v1_3`, `mlKem1024KeyAgreement`,
+/// `mlKem1024VerificationMethod` and `pqHybridDidcomm` (update 1.3 item 6).
 fn with_scid_alias_report(
     mut body: vta_sdk::protocols::did_management::update::UpdateDidWebvhResultBody,
+    v1_2: bool,
+    v1_3: bool,
 ) -> Result<vta_sdk::protocols::did_management::update::UpdateDidWebvhResultBody, AppError> {
     let entry: Value = serde_json::from_str(&body.new_log_entry)
         .map_err(|e| AppError::Internal(format!("read the published entry: {e}")))?;
@@ -940,6 +1018,17 @@ fn with_scid_alias_report(
         document,
     ));
     body.scid_did_url = Some(url);
+    if v1_2 {
+        body.xwing_key_agreement = Some(operations::did_webvh::publishes_xwing_key_agreement(
+            document,
+        ));
+    }
+    if v1_3 {
+        let (listed, method, pq) = operations::did_webvh::ml_kem_1024_report(document, &body.did);
+        body.ml_kem_1024_key_agreement = Some(listed);
+        body.ml_kem_1024_verification_method = method;
+        body.pq_hybrid_didcomm = Some(pq);
+    }
     Ok(body)
 }
 

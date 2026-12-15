@@ -126,6 +126,30 @@ pub(crate) async fn run(
             debug_assert!(list != remove);
             webvh::cmd_webvh_did_scid_alias(client, &did, list, label, no_confirm).await
         }
+        WebvhCommands::XwingKeyDid {
+            did,
+            list,
+            remove,
+            label,
+            no_confirm,
+        } => {
+            // clap's `xwing` group makes exactly one of the two present.
+            debug_assert!(list != remove);
+            webvh::cmd_webvh_did_xwing_key(client, &did, list, label, no_confirm).await
+        }
+        WebvhCommands::MlKemKeyDid {
+            did,
+            list,
+            remove,
+            pq_hybrid,
+            no_pq_hybrid,
+            label,
+            no_confirm,
+        } => {
+            let key = (list || remove).then_some(list);
+            let pq = (pq_hybrid || no_pq_hybrid).then_some(pq_hybrid);
+            webvh::cmd_webvh_did_ml_kem_key(client, &did, key, pq, label, no_confirm).await
+        }
         WebvhCommands::RegisterDid {
             did,
             server,

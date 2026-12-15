@@ -724,12 +724,25 @@ When adding a flow, add it here and a line to the root index.
   with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`).
   The VTA adds that profile itself **only to its own DID**
   (`did_webvh::pq_accept`, on `keys/add` and `update` entries): exactly when
-  `[crypto] pq_hybrid_didcomm` is on (off by default — a mediator before 0.64
-  refuses to forward an `ECDH-1PU+MLKEM1024` envelope to a local recipient),
+  `[crypto] pq_hybrid_didcomm` is on (on by default; set it to `false` behind a
+  mediator before 0.64, which refuses to forward an `ECDH-1PU+MLKEM1024`
+  envelope to a local recipient),
   the document lists an ML-KEM-1024 key-agreement key and the VTA holds every
   such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
-  a `keys/add` applies). Never add it to a DID whose DIDComm someone else
-  receives, and never republish to add it (post-quantum design note §9.1.1).
+  a `keys/add` applies; on a `vta/webvh/dids/update/1.3` entry or a rotation,
+  when the own completion promotes the key — the same loader, never a second
+  one, never a direct TDK insert). Never add it of the VTA's own accord to a
+  DID whose DIDComm someone else receives, and never republish to add it
+  (post-quantum design note §9.1.1). **The one exception**:
+  `vta/webvh/dids/update/1.3` with an explicit `pqHybridDidcomm: true` on a
+  DID that is not the VTA's own — a VTA-managed mediator, which receives with
+  the ML-KEM-1024 key it fetches from the VTA (`vta/contexts/secrets`). Only
+  the explicit flag, only with a held ML-KEM key and a `DIDCommMessaging` service,
+  and audited as the caller vouching for the receivers
+  (`did.webvh.pq_hybrid_vouched`); a mediator before 0.64 refuses
+  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.3 does not override the
+  rule: `true` while the setting is off is refused naming it. A key 1.3 mints
+  is staged inert and promoted only once its entry is published.
   A retirement or revocation that removes its last ML-KEM key drops that
   `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
   CONVENTIONS 0.4 §14 item 8).

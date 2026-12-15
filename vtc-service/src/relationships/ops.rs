@@ -14,7 +14,7 @@
 //!    (see [`verify_publish_authorization`]), or — deprecated —
 //!    an `issuer` equal to the session DID. It then runs
 //!    `relationships.rego` against an enriched input
-//!    (`{ vrc, authenticated_member: { did, is_current },
+//!    (`{ vrc, authenticated_member: { did, is_current, membership_complete },
 //!        identifier_form, issuer: { did, is_current },
 //!        subject: { did, is_current },
 //!        action }`), persists the row + secondary-index
@@ -377,6 +377,34 @@ pub(crate) async fn publish_inner(
     let issuer_current = is_current_member(state, &issuer_did).await?;
     let subject_current = is_current_member(state, &subject_did).await?;
 
+    //    The publishing member's membership must be *complete*, not merely
+    //    current. DTG Credentials §Edge Verifiability: a credential is a DTG
+    //    edge for a verifier only when its issuer's membership in a VTC the
+    //    verifier accepts is complete per §Membership Edge Completion — the
+    //    community's grant and the member's bound acknowledgement, both in
+    //    force. That holds on every route: by disclosure (attributed, the VRC
+    //    names the membership DID) and by linkage to the verifier (pairwise,
+    //    the session and `pop` show the community both identifiers' controllers
+    //    took part). Everything this community stores here is counted as a DTG
+    //    edge — the graph's `complete`, personhood's witnessed edges — and a
+    //    verifier MUST NOT count a verifier-local edge toward such a policy, so
+    //    the check is the host's, before the policy, which cannot widen it.
+    //
+    //    Only the publisher's own half is asked: each half of an edge is
+    //    evaluated independently, so the subject's membership is the
+    //    reciprocal half's question, not this one's.
+    let member_complete = is_complete_member(state, &signer_did).await?;
+    if member_current && !member_complete {
+        return Err(AppError::Forbidden(
+            "MembershipIncomplete: your membership is not complete — this community holds no \
+             bound acknowledgement (member-issued VMC) of the membership it granted you, or one \
+             of the pair is outside its validity window. A VRC you publish would not be a DTG \
+             edge. Send your member VMC (`vtc/members/vmc/0.1`) and publish again"
+                .into(),
+        )
+        .into());
+    }
+
     // The subject membership check only asks an answerable
     // question on the deprecated form, where the subject is named
     // by a membership DID. Under pairwise identifiers it is not
@@ -402,7 +430,11 @@ pub(crate) async fn publish_inner(
 
     let policy_input = json!({
         "vrc": vrc,
-        "authenticated_member": { "did": signer_did, "is_current": member_current },
+        "authenticated_member": {
+            "did": signer_did,
+            "is_current": member_current,
+            "membership_complete": member_complete,
+        },
         "identifier_form": identifier_form.as_str(),
         "issuer_scope": issuer_scope.as_str(),
         // `is_current` on the credential'"'"'s own parties is meaningful only for
@@ -1013,6 +1045,28 @@ async fn is_current_member(state: &AppState, did: &str) -> Result<bool, AppError
     Ok(member.is_some_and(|m| !m.is_removed()))
 }
 
+/// Is `did` a member whose membership edge is complete *now*: both VMCs of the
+/// pair present, the member's half bound to the grant
+/// ([`crate::members::Member::membership_edge_complete`]), and each half inside
+/// its validity window ([`membership_halves`]'s `in_force`). A removed member,
+/// or a DID with no member record, is not.
+async fn is_complete_member(state: &AppState, did: &str) -> Result<bool, AppError> {
+    let Some(member) = get_member(&state.members_ks, did).await? else {
+        return Ok(false);
+    };
+    Ok(member_complete_at(&member, Utc::now()))
+}
+
+/// The pure part of [`is_complete_member`].
+fn member_complete_at(member: &crate::members::Member, now: chrono::DateTime<Utc>) -> bool {
+    // The community DID only labels the halves; completeness does not read it.
+    !member.is_removed()
+        && member.membership_edge_complete()
+        && membership_halves("", member, now)
+            .iter()
+            .all(|h| h.in_force)
+}
+
 /// Evaluate `relationships.rego.allow`. Fail-closed.
 async fn evaluate_relationships_policy(
     state: &AppState,
@@ -1572,6 +1626,27 @@ mod tests {
     }
 
     const COMMUNITY: &str = "did:web:community.example";
+
+    /// Publishing asks for a *complete* membership (DTG Credentials §Edge
+    /// Verifiability): the grant and a bound acknowledgement, both in force.
+    /// Current is not enough, and neither is an acknowledgement whose digest
+    /// was not verified against the grant.
+    #[test]
+    fn only_a_bound_acknowledged_membership_is_complete_for_publishing() {
+        assert!(member_complete_at(&member_row(A, Some(true)), at(1)));
+        assert!(
+            !member_complete_at(&member_row(A, Some(false)), at(1)),
+            "an unbound acknowledgement completes nothing"
+        );
+        assert!(
+            !member_complete_at(&member_row(A, None), at(1)),
+            "a grant the member never answered is a half-edge"
+        );
+        assert!(
+            !member_complete_at(&crate::members::Member::fresh(A), at(1)),
+            "a member never issued a grant has no membership edge at all"
+        );
+    }
 
     /// The membership pair is a DTG edge in exactly the way a VRC pair is —
     /// "in both cases, a bi-directional pair of credentials forms a complete
