@@ -22,6 +22,8 @@ struct RecordingHost {
     lie: Option<String>,
     /// Refuse every publication while set, as an unreachable host would.
     down: std::sync::atomic::AtomicBool,
+    /// Refuse every publication while set, as a host that declines it does.
+    refuse: std::sync::atomic::AtomicBool,
     deleted: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -38,6 +40,11 @@ impl WebsHost for RecordingHost {
     ) -> Result<RequestUriResponse, AppError> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(AppError::Internal("hosting server unreachable".into()));
+        }
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AppError::Conflict(
+                "the hosting server refused the publication".into(),
+            ));
         }
         self.published.lock().unwrap().push((
             mnemonic.to_string(),
@@ -1185,6 +1192,7 @@ async fn a_deletion_deactivates_removes_the_slot_and_keeps_the_record() {
 fn persona_stores(f: &Fixture) -> crate::operations::persona::PersonaStores<'_> {
     crate::operations::persona::PersonaStores {
         keys_ks: &f.ts.keys_ks,
+        #[cfg(feature = "webvh")]
         webvh_ks: &f.ts.webvh_ks,
         webs_ks: &f.ts.webs_ks,
     }
@@ -2335,4 +2343,441 @@ async fn vti_vta_009_a_rotated_did_webs_attestation_key_is_bound() {
         .expect("the successor is bound");
     assert_eq!(bound.role, "attestation");
     assert_eq!(bound.did, created.did);
+}
+
+// ── A role-key rotation cut short (VTI-KEY-125, VTI-VTA-009) ───────────────
+
+/// `vta/dids/attest` of a credential `did` issues, as a super-admin.
+async fn attest_as(
+    f: &Fixture,
+    did: &str,
+) -> Result<crate::operations::did_attest::Attested, crate::operations::did_attest::AttestRefusal> {
+    let deps = crate::operations::did_attest::AttestDeps {
+        keys_ks: &f.ts.keys_ks,
+        imported_ks: &f.ts.imported_ks,
+        internal_ks: &f.ts.internal_ks,
+        contexts_ks: &f.ts.contexts_ks,
+        acl_ks: &f.ts.acl_ks,
+        #[cfg(feature = "webvh")]
+        webvh_ks: &f.ts.webvh_ks,
+        webs_ks: &f.ts.webs_ks,
+        issued_credentials_ks: &f.ts.issued_credentials_ks,
+        engine: &f.key_engine,
+        audit: &f.audit,
+        own_dids: Vec::new(),
+    };
+    let document = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": did,
+        "credentialSubject": { "id": "did:example:subject" },
+    });
+    crate::operations::did_attest::attest(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        did,
+        vti_specs::vta::dids::attest::v0_1::ArtefactKind::Credential,
+        document.as_object().unwrap().clone(),
+        None,
+        "test",
+    )
+    .await
+}
+
+/// The gate every derivation and internal loader goes through.
+async fn in_force(f: &Fixture, key_id: &str) -> bool {
+    crate::operations::key_custody::require_key_in_force(
+        &f.ts.keys_ks,
+        &f.audit,
+        "test",
+        key_id,
+        "test",
+    )
+    .await
+    .is_ok()
+}
+
+async fn marked(f: &Fixture, key_id: &str) -> bool {
+    crate::operations::dids::role_keys::retirement_pending(&f.ts.keys_ks, key_id)
+        .await
+        .unwrap()
+}
+
+/// Every door a replaced role key must be refused at: the attest door (no
+/// active attestation key is left), `keys/sign-document`, the signing
+/// oracle's gate, and the gate the internal loaders and every derivation
+/// read.
+async fn assert_replaced_keys_refused(
+    f: &Fixture,
+    did: &str,
+    attestation: &str,
+    operational: &str,
+) {
+    assert!(
+        matches!(
+            attest_as(f, did).await,
+            Err(crate::operations::did_attest::AttestRefusal::NoAttestationKey)
+        ),
+        "the attest door signed with a replaced attestation key"
+    );
+    assert!(
+        sign_document_with(f, did, operational, "authentication")
+            .await
+            .is_err(),
+        "keys/sign-document signed with a replaced operational key"
+    );
+    assert!(general_signing(f, operational).await.is_err());
+    assert!(!in_force(f, operational).await);
+    assert!(!in_force(f, attestation).await);
+}
+
+/// VTI-KEY-125, VTI-VTA-009 (#3337 review, L-D): a role-key rotation that
+/// fails after its publish — here its commit — leaves the keys it replaced
+/// refused at the attest door, at `keys/sign-document` and at the internal
+/// loaders; a restart's binding pass does not bring them back; and the next
+/// write to the DID commits the staged rotation, revoking them.
+#[tokio::test]
+async fn vti_key_125_a_role_rotation_failing_after_its_publish_leaves_the_replaced_keys_refused() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+    attest_as(&f, &created.did)
+        .await
+        .expect("before the rotation, the attestation key attests");
+    sign_document_with(&f, &created.did, &operational, "authentication")
+        .await
+        .expect("before the rotation, the operational key signs");
+
+    let published = host.publications();
+    crate::operations::key_custody::test_hooks::fail("webs-role-commit", &created.did);
+    rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Attestation, KeyRole::Operational],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the commit fails after the publish");
+    assert_eq!(host.publications(), published + 1, "the host has the event");
+    let held = record(&f, &created.did).await;
+    assert!(held.staged_roles.is_some(), "the rotation stays staged");
+    assert_eq!(
+        held.attestation_key_id.as_deref(),
+        Some(attestation.as_str())
+    );
+    assert!(marked(&f, &attestation).await && marked(&f, &operational).await);
+    assert_replaced_keys_refused(&f, &created.did, &attestation, &operational).await;
+
+    // A restart's binding pass leaves them refused; nothing rebinds or
+    // reloads a key its mark holds out of force.
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, None)
+        .await
+        .unwrap();
+    assert_replaced_keys_refused(&f, &created.did, &attestation, &operational).await;
+
+    // The next write publishes the staged event again and commits it.
+    let rotated = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("the next write completes the staged rotation first");
+    let staged = held.staged_roles.unwrap();
+    let successor = |role: &str| {
+        staged
+            .successors
+            .iter()
+            .find(|k| k.role == role)
+            .unwrap()
+            .key_id
+            .clone()
+    };
+    assert_eq!(rotated.attestation_key_id, successor("attestation"));
+    assert_eq!(rotated.operational_key_id, successor("operational"));
+    for old in [&attestation, &operational] {
+        assert_eq!(key(&f, old).await.status, vta_sdk::keys::KeyStatus::Revoked);
+        assert!(!marked(&f, old).await, "the commit spends its mark");
+    }
+    assert!(record(&f, &created.did).await.staged_roles.is_none());
+    assert_eq!(
+        binding_of(&f, &rotated.attestation_key_id)
+            .await
+            .unwrap()
+            .role,
+        "attestation"
+    );
+    attest_as(&f, &created.did)
+        .await
+        .expect("the successor attests");
+    assert_replaced_keys_refused_by_record(&f, &attestation, &operational).await;
+}
+
+async fn assert_replaced_keys_refused_by_record(f: &Fixture, attestation: &str, operational: &str) {
+    assert!(general_signing(f, operational).await.is_err());
+    assert!(!in_force(f, operational).await);
+    assert!(!in_force(f, attestation).await);
+}
+
+/// VTI-KEY-125 (#3337 review, L-D): for this VTA's own identity, the restart
+/// after a role-key rotation cut short after its publish commits the staged
+/// rotation before it loads its keys — so the keys it loads are the
+/// successors, never the replaced ones the held stream still named — and
+/// publishes the committed stream again at its first-boot publish.
+#[tokio::test]
+async fn vti_key_125_a_restart_completes_an_own_role_rotation_and_never_loads_the_replaced_key() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    f.config.vta_did = Some(created.did.clone());
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+
+    crate::operations::key_custody::test_hooks::fail("webs-role-commit", &created.did);
+    rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Operational],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the commit fails after the publish");
+    assert!(!in_force(&f, &operational).await);
+    // Before the restart commits, the boot would read the held stream's
+    // keys, and the replaced operational key is refused at the gate it loads
+    // through.
+    let before =
+        crate::self_keys::self_keys(&created.did, Some(&f.ts.webvh_ks), Some(&f.ts.webs_ks)).await;
+    assert_eq!(before.authentication.record_id, operational);
+    assert!(!in_force(&f, &before.authentication.record_id).await);
+
+    // The restart: committed before the keys load.
+    assert!(
+        commit_own_staged_role_rotation(&f.ts.keys_ks, &f.ts.webs_ks, Some(&created.did))
+            .await
+            .unwrap()
+    );
+    let after = record(&f, &created.did).await;
+    assert!(after.staged_roles.is_none());
+    assert!(!after.published, "the first boot publishes it again");
+    assert_eq!(
+        key(&f, &operational).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+    assert!(!marked(&f, &operational).await);
+    let loaded =
+        crate::self_keys::self_keys(&created.did, Some(&f.ts.webvh_ks), Some(&f.ts.webs_ks)).await;
+    assert_ne!(loaded.authentication.record_id, operational);
+    assert_eq!(
+        Some(loaded.authentication.record_id.as_str()),
+        after.operational_key_id.as_deref()
+    );
+    assert!(in_force(&f, &loaded.authentication.record_id).await);
+    // The attestation key was not replaced and is untouched.
+    assert_eq!(
+        after.attestation_key_id.as_deref(),
+        Some(attestation.as_str())
+    );
+    assert!(in_force(&f, &attestation).await);
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, Some(&created.did))
+        .await
+        .unwrap();
+    assert!(!in_force(&f, &operational).await);
+
+    // The first boot's publish gives the host the committed stream.
+    assert!(
+        publish_own_identity(&f.ts.webs_ks, &created.did, &host)
+            .await
+            .unwrap()
+    );
+    assert_eq!(host.last_stream().as_bytes(), after.keri_cesr.as_slice());
+    // A second restart has nothing to commit.
+    assert!(
+        !commit_own_staged_role_rotation(&f.ts.keys_ks, &f.ts.webs_ks, Some(&created.did))
+            .await
+            .unwrap()
+    );
+}
+
+/// VTI-KEY-125 (#3337 review, L-D): a host that refuses the event never
+/// served it, so the rotation never happened: its stage goes, its marks lift,
+/// and the keys it would have replaced are in force again — as a did:webvh
+/// plan's marks lift when its host never took the entry.
+#[tokio::test]
+async fn vti_key_125_a_role_rotation_the_host_refuses_lifts_its_marks() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let before = record(&f, &created.did).await;
+    let operational = created.operational_key_id.clone().unwrap();
+    host.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Operational],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the host refused");
+    assert!(matches!(refused, WebsError::Refused(..)), "{refused:?}");
+    let after = record(&f, &created.did).await;
+    assert!(after.staged_roles.is_none());
+    assert_eq!(after.operational_key_id, before.operational_key_id);
+    assert_eq!(after.keri_cesr, before.keri_cesr);
+    assert!(!marked(&f, &operational).await);
+    general_signing(&f, &operational)
+        .await
+        .expect("the rotation never happened: the key is in force");
+}
+
+/// VTI-KEY-125 (#3337 review, L-D): a publish whose fate is unknown (an
+/// unreachable host) keeps the replaced keys out of force and the rotation
+/// staged — availability given up, never the rule — and the next write, once
+/// the host is back, commits it.
+#[tokio::test]
+async fn vti_key_125_a_role_rotation_of_unknown_fate_stays_staged_and_refused() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    host.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Attestation],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect_err("the host is unreachable");
+    assert!(record(&f, &created.did).await.staged_roles.is_some());
+    assert!(marked(&f, &attestation).await);
+    assert!(matches!(
+        attest_as(&f, &created.did).await,
+        Err(crate::operations::did_attest::AttestRefusal::NoAttestationKey)
+    ));
+    assert!(
+        staged_webs_rotations(&f.ts.webs_ks)
+            .await
+            .unwrap()
+            .contains(&created.did)
+    );
+
+    host.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let rotated = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("completed on the next write");
+    assert_ne!(rotated.attestation_key_id, attestation);
+    assert_eq!(
+        key(&f, &attestation).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+    attest_as(&f, &created.did)
+        .await
+        .expect("the successor attests");
+}
+
+/// VTI-KEY-125 (#3337 review, L-E): `keys/revoke` revokes a role key whose
+/// binding names no identity (a refusing binding), so its compromise can be
+/// recorded; and a later boot that could bind it — its record now matching
+/// the document — leaves it refused, never back in a role.
+#[tokio::test]
+async fn vti_key_125_keys_revoke_revokes_a_refused_role_key_and_boot_never_rebinds_it() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    unbind(&f, &attestation).await;
+    let mut held = key(&f, &attestation).await;
+    let published = held.public_key.clone();
+    held.public_key = key(&f, created.operational_key_id.as_deref().unwrap())
+        .await
+        .public_key;
+    f.ts.keys_ks
+        .insert(crate::keys::store_key(&attestation), &held)
+        .await
+        .unwrap();
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks, None)
+        .await
+        .unwrap();
+    assert!(binding_of(&f, &attestation).await.unwrap().did.is_empty());
+
+    crate::operations::keys::revoke_key(
+        &f.ts.keys_ks,
+        &f.ts.imported_ks,
+        &f.audit,
+        &crate::test_support::super_admin_claims(),
+        &attestation,
+        Some("compromised"),
+        "test",
+    )
+    .await
+    .expect("a refused role key is revocable");
+    assert_eq!(
+        key(&f, &attestation).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+
+    // The record matches the document again; the next boot could bind it.
+    let mut held = key(&f, &attestation).await;
+    held.public_key = published;
+    f.ts.keys_ks
+        .insert(crate::keys::store_key(&attestation), &held)
+        .await
+        .unwrap();
+    let unbound = bindings::bind_role_keys(&f.ts.keys_ks, &record(&f, &created.did).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        unbound,
+        vec![(attestation.clone(), bindings::Unbound::OutOfForce)]
+    );
+    assert!(binding_of(&f, &attestation).await.unwrap().did.is_empty());
+    assert!(general_signing(&f, &attestation).await.is_err());
+    assert!(!in_force(&f, &attestation).await);
+
+    // A key bound to a role is still refused by keys/revoke.
+    let operational = created.operational_key_id.clone().unwrap();
+    assert!(
+        crate::operations::keys::revoke_key(
+            &f.ts.keys_ks,
+            &f.ts.imported_ks,
+            &f.audit,
+            &crate::test_support::super_admin_claims(),
+            &operational,
+            None,
+            "test",
+        )
+        .await
+        .is_err()
+    );
 }

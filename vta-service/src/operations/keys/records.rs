@@ -1159,8 +1159,14 @@ pub async fn revoke_key(
     let store_key = keys::store_key(key_id);
 
     // A key published in a role of an identity is withdrawn with the document,
-    // never under it (CONVENTIONS §5.5 item 3).
-    if let Some(b) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? {
+    // never under it (CONVENTIONS §5.5 item 3). A refusing binding — one
+    // naming no identity (a did:webs role key boot could not bind, or a row
+    // this build cannot read) — serves no role, and no document task can
+    // withdraw it: it is revoked here, so a compromise of it is recorded and a
+    // later boot that could bind it finds it revoked (VTI-KEY-125).
+    if let Some(b) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await?
+        && !b.did.is_empty()
+    {
         audit::record_with_detail_best_effort(
             audit,
             "key.revoke",

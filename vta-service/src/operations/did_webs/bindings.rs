@@ -73,6 +73,9 @@ pub enum Unbound {
     NoRecord,
     /// The identity's document cannot be derived from its key event stream.
     NoDocument,
+    /// The key's record is retired or revoked: it is never bound back into a
+    /// role, whatever the document says (VTI-KEY-125).
+    OutOfForce,
 }
 
 /// The document a did:webs record derives, from its own key event stream
@@ -285,12 +288,27 @@ pub async fn bind_role_keys(
             .await?
         {
             None => Some(Unbound::NoRecord),
+            // A revoked or retired key (`keys/revoke` revokes one this
+            // backfill refused) stays refused: bound, it would still be out
+            // of force by its record, but it is never given a role again.
+            Some(held) if held.status != vta_sdk::keys::KeyStatus::Active => {
+                Some(Unbound::OutOfForce)
+            }
             Some(held) => derived.refusal(role, &key_id, &held.public_key),
         };
         match why {
             None => {
                 write(keys_ks, &derived.binding(role, &key_id)).await?;
                 info!(did = %record.did, key_id, role = role_name(role), "bound a did:webs role key");
+            }
+            Some(Unbound::OutOfForce) => {
+                info!(
+                    did = %record.did,
+                    key_id,
+                    "a revoked or retired did:webs role key is left unbound and refused"
+                );
+                write(keys_ks, &refusing(&record.did, &key_id)).await?;
+                unbound.push((key_id, Unbound::OutOfForce));
             }
             Some(why) => {
                 error!(

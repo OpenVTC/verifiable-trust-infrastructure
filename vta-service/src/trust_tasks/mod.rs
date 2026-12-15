@@ -109,10 +109,13 @@ mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
-#[cfg(feature = "webvh")]
+// Every build: the one door an attestation key signs through (VTI-VTA-009),
+// for a did:webs identity in a build without did:webvh too, and the door
+// level-2+ issuance goes through.
 mod dids_attest;
 #[cfg(feature = "webvh")]
 mod dids_create;
+#[cfg(feature = "webvh")]
 mod dids_keys;
 #[cfg(feature = "webvh")]
 mod dids_keys_add;

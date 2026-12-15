@@ -1145,7 +1145,16 @@ interleaved because D4 pulls them forward.
    boot, for one minted before, a key that cannot be bound (or an identity
    whose document cannot be derived) gets a refusing binding that every gate
    reads as "used for nothing", and only the VTA's own identity being
-   unbindable stops boot.
+   unbindable stops boot. A key that is revoked or retired is never bound
+   back into a role, and `keys/revoke` revokes a key whose binding names no
+   identity. A role-key rotation is staged in the record, and the keys it
+   replaces are held out of force by `retire_pending` marks, both before its
+   publish. So a failure from the publish on leaves them refused at every
+   door and at the boot that would reload them from the held stream. The
+   next write commits the staged rotation; for the VTA's own identity, the
+   next boot commits it before loading its keys and publishes it again. A
+   host's outright refusal withdraws the rotation and lifts the marks; a
+   publish whose fate is unknown keeps both.
    (A setup- or enclave-minted `did:webs` VTA identity is key-role, so before
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not

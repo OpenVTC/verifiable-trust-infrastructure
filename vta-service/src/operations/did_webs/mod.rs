@@ -850,6 +850,7 @@ async fn mint<H: WebsHost>(
         template: template_use.clone(),
         published: !params.defer_publish,
         staged: None,
+        staged_roles: None,
         deactivated: false,
         slot_removed: false,
         created_at: now.clone(),
@@ -1178,8 +1179,9 @@ use template::{ambient_vars, check_primary_class, plan_template, render_and_map,
 mod lifecycle;
 pub use lifecycle::{
     DeleteDidWebsResult, RotateDidWebsResult, RotateRoleKeysResult, UpdateDidWebsParams,
-    UpdateDidWebsResult, WebsServices, delete_did_webs, rotate_did_webs_keys,
-    rotate_did_webs_role_keys, staged_webs_rotations, update_did_webs, version_id,
+    UpdateDidWebsResult, WebsServices, commit_own_staged_role_rotation, delete_did_webs,
+    rotate_did_webs_keys, rotate_did_webs_role_keys, staged_webs_rotations, update_did_webs,
+    version_id,
 };
 
 #[cfg(test)]

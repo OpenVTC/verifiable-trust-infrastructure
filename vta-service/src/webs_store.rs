@@ -84,6 +84,13 @@ pub struct WebsDidRecord {
     /// the successor it installs has signed it and cannot sign another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged: Option<StagedRotation>,
+    /// A role-key rotation signed and staged before it is published
+    /// (VTI-VTA-009, VTI-KEY-125). The keys it replaces are held out of force
+    /// from before the publish (`retire_pending` marks owned by its
+    /// `preview_id`), so a failure at any later step leaves them refused; the
+    /// next write, or for this VTA's own identity the next boot, commits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_roles: Option<StagedRoleRotation>,
     /// The last rotation committed to no next keys: the identifier is ended,
     /// and nothing more is signed as it.
     #[serde(default)]
@@ -152,6 +159,50 @@ pub struct StagedRotation {
     pub next_key_id: Option<String>,
     /// The key record the rotation retires.
     pub retired_key_id: String,
+}
+
+/// A signed role-key rotation (an interaction event designating new role
+/// keys), staged before it is published: what its commit needs once the host
+/// has it.
+#[cfg(feature = "webs")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedRoleRotation {
+    /// The owner of the `retire_pending` marks on [`Self::retired`]: a
+    /// `dids::role_keys::WEBS_ROLE_ROTATION_PREFIX` id naming the identity
+    /// and the event.
+    pub preview_id: String,
+    /// The whole stream with the event appended: what is published.
+    #[serde(with = "base64_bytes")]
+    pub keri_cesr: Vec<u8>,
+    /// The controller state after the event.
+    pub state: affinidi_keri::controller::ControllerState,
+    /// The keys the event designates, not yet recorded.
+    pub successors: Vec<StagedRoleKey>,
+    /// The `attestation` and `operational` key records it replaces, held out
+    /// of force until the commit revokes them.
+    pub retired: Vec<String>,
+}
+
+/// One key a [`StagedRoleRotation`] designates.
+#[cfg(feature = "webs")]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedRoleKey {
+    /// `attestation`, `operational` or `messaging`.
+    pub role: String,
+    /// Its key record id (`<did>#<CESR key>`).
+    pub key_id: String,
+    /// Its derivation path.
+    pub derivation_path: String,
+    /// Its key type.
+    pub key_type: vta_sdk::keys::KeyType,
+    /// Multibase.
+    pub public_key: String,
+    /// Its label.
+    pub label: String,
+    /// The seed generation it was derived under.
+    pub seed_id: u32,
 }
 
 #[cfg(feature = "webs")]

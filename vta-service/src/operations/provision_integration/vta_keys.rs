@@ -100,8 +100,11 @@ async fn attest_deps<'a>(
         issued_credentials_ks: &state.issued_credentials_ks,
         engine: &state.key_engine,
         audit: &state.audit,
-        own_dids: crate::operations::did_attest::own_dids_with(Some(vta_did), &state.webvh_ks)
-            .await,
+        own_dids: crate::operations::did_attest::own_dids_with(
+            Some(vta_did),
+            Some(&state.webvh_ks),
+        )
+        .await,
     }
 }
 

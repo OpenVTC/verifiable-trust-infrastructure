@@ -797,6 +797,36 @@ pub async fn build_app_state(
         }
     }
 
+    // A role-key rotation of this VTA's own did:webs left staged by a failure
+    // after its publish: its replaced keys are held out of force, so the keys
+    // loaded below would be the held stream's and refused. Committed here,
+    // before they load, and published again by the first boot's publish —
+    // never the replaced keys brought back (VTI-KEY-125, VTI-VTA-009). A
+    // failure stops boot: the VTA would come up as an identity it cannot act
+    // as.
+    #[cfg(feature = "webs")]
+    match crate::operations::did_webs::commit_own_staged_role_rotation(
+        &keys_ks,
+        &webs_ks,
+        config.vta_did.as_deref(),
+    )
+    .await
+    {
+        Ok(false) => {}
+        Ok(true) => warn!(
+            did = config.vta_did.as_deref().unwrap_or_default(),
+            "committed a role-key rotation of this VTA's own did:webs that a failure left \
+             staged; its replaced keys are revoked, and its key event stream is published again \
+             before messaging starts"
+        ),
+        Err(e) => {
+            return Err(AppError::Internal(format!(
+                "a staged role-key rotation of this VTA's own did:webs could not be committed: \
+                 {e}"
+            )));
+        }
+    }
+
     // A staged did:webs rotation is finished by publishing it again, which
     // needs its host: the next write to the DID does that before anything
     // else (vta/webs/dids, CONVENTIONS §6). Say which are waiting.

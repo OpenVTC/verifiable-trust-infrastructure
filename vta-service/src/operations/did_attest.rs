@@ -71,6 +71,9 @@ pub struct AttestDeps<'a> {
     pub internal_ks: &'a KeyspaceHandle,
     pub contexts_ks: &'a KeyspaceHandle,
     pub acl_ks: &'a KeyspaceHandle,
+    /// The `did:webvh` (and `did:scid`) identities; a build without `webvh`
+    /// holds none, and the door serves its `did:webs` identities alone.
+    #[cfg(feature = "webvh")]
     pub webvh_ks: &'a KeyspaceHandle,
     pub webs_ks: &'a KeyspaceHandle,
     /// Where the attestation record is written.
@@ -92,13 +95,22 @@ impl<'a> AttestDeps<'a> {
             internal_ks: &state.internal_ks,
             contexts_ks: &state.contexts_ks,
             acl_ks: &state.acl_ks,
+            #[cfg(feature = "webvh")]
             webvh_ks: &state.webvh_ks,
             webs_ks: &state.webs_ks,
             issued_credentials_ks: &state.issued_credentials_ks,
             engine: &state.key_engine,
             audit: &state.audit_sink,
-            own_dids: own_dids_with(vta_did.as_deref(), &state.webvh_ks).await,
+            own_dids: own_dids(vta_did.as_deref(), state).await,
         }
+    }
+
+    /// The `did:webvh` records, where this build has them.
+    fn webvh(&self) -> Option<&'a KeyspaceHandle> {
+        #[cfg(feature = "webvh")]
+        return Some(self.webvh_ks);
+        #[cfg(not(feature = "webvh"))]
+        None
     }
 
     fn stores(&self) -> DidStores<'a> {
@@ -119,14 +131,24 @@ impl<'a> AttestDeps<'a> {
 /// This VTA's own DIDs: `vta_did` and, for a `did:scid` VTA, the `did:webvh`
 /// log its records are named for (VTI-KEY-161).
 pub async fn own_dids(vta_did: Option<&str>, state: &crate::server::AppState) -> Vec<String> {
-    own_dids_with(vta_did, &state.webvh_ks).await
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = {
+        let _ = state;
+        None
+    };
+    own_dids_with(vta_did, webvh_ks).await
 }
 
-pub(crate) async fn own_dids_with(vta_did: Option<&str>, webvh_ks: &KeyspaceHandle) -> Vec<String> {
+pub(crate) async fn own_dids_with(
+    vta_did: Option<&str>,
+    webvh_ks: Option<&KeyspaceHandle>,
+) -> Vec<String> {
     let Some(vta_did) = vta_did else {
         return Vec::new();
     };
-    let record_did = crate::self_keys::key_record_did_for(vta_did, Some(webvh_ks)).await;
+    let record_did = crate::self_keys::key_record_did_for(vta_did, webvh_ks).await;
     let mut out = vec![vta_did.to_string()];
     if record_did != vta_did {
         out.push(record_did);
@@ -341,9 +363,9 @@ pub async fn is_key_role_identity(deps: &AttestDeps<'_>, did: &str) -> bool {
 /// `did`'s keys by role, from its own document in this VTA's store. `None`
 /// for an identity whose document binds no key roles.
 async fn identity_keys(deps: &AttestDeps<'_>, did: &str) -> Result<Option<SelfKeys>, ()> {
-    let record_did = crate::self_keys::key_record_did_for(did, Some(deps.webvh_ks)).await;
+    let record_did = crate::self_keys::key_record_did_for(did, deps.webvh()).await;
     let Some(document) =
-        crate::self_keys::own_document(&record_did, Some(deps.webvh_ks), Some(deps.webs_ks)).await
+        crate::self_keys::own_document(&record_did, deps.webvh(), Some(deps.webs_ks)).await
     else {
         return Ok(None);
     };

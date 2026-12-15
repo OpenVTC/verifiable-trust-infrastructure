@@ -455,6 +455,7 @@ pub(crate) mod tests {
             template: None,
             published: true,
             staged: None,
+            staged_roles: None,
             deactivated: false,
             slot_removed: false,
             created_at: now.clone(),
