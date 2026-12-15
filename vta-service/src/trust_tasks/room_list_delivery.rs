@@ -129,7 +129,9 @@ pub(crate) async fn redeliver_due(
     now: Instant,
 ) -> Result<Vec<(OutstandingDelivery, Attempt)>, vti_common::error::AppError> {
     let mut out = Vec::new();
-    for d in room_revocation::outstanding_deliveries(&state.room_groups_ks).await? {
+    for d in
+        room_revocation::outstanding_deliveries(&state.room_groups_ks, &state.audit_sink).await?
+    {
         if !schedule.is_due(&d, now) {
             continue;
         }
