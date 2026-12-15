@@ -1,0 +1,194 @@
+//! A policy's limits, and the calendar windows they are counted over.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Datelike, Days, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::money::Currency;
+
+/// A calendar period a limit is counted over, in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum Window {
+    /// From 00:00 UTC.
+    Day,
+    /// From 00:00 UTC on Monday.
+    Week,
+    /// From 00:00 UTC on the first of the month.
+    Month,
+}
+
+impl Window {
+    /// Every window, shortest first.
+    pub const ALL: [Window; 3] = [Window::Day, Window::Week, Window::Month];
+
+    /// When the window containing `at` began.
+    pub fn start(self, at: DateTime<Utc>) -> DateTime<Utc> {
+        let date = at.date_naive();
+        let first = match self {
+            Window::Day => date,
+            Window::Week => date - Days::new(u64::from(date.weekday().num_days_from_monday())),
+            Window::Month => date.with_day(1).unwrap_or(date),
+        };
+        Utc.from_utc_datetime(&first.and_time(NaiveTime::MIN))
+    }
+}
+
+/// An amount and a number of payments allowed in one window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowLimit {
+    /// The most that may be spent, in minor units.
+    pub amount: u64,
+    /// The most payments that may be made.
+    pub count: u32,
+}
+
+/// The limits for one currency.
+///
+/// Every field is required: absence never means "no limit"
+/// (the workspace rule that a missing scope field reads as the most
+/// restrictive). An owner who wants a wide limit writes a large number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Limits {
+    /// The largest single payment, in minor units.
+    pub per_payment: u64,
+    /// The daily limit.
+    pub day: WindowLimit,
+    /// The weekly limit.
+    pub week: WindowLimit,
+    /// The monthly limit.
+    pub month: WindowLimit,
+}
+
+impl Limits {
+    /// The limit for `window`.
+    pub fn window(&self, window: Window) -> WindowLimit {
+        match window {
+            Window::Day => self.day,
+            Window::Week => self.week,
+            Window::Month => self.month,
+        }
+    }
+
+    /// The tighter of the two in every field: what a child context gets when
+    /// its parent also sets limits. A child can only narrow.
+    pub fn narrowed_by(&self, other: &Limits) -> Limits {
+        let tighter = |a: WindowLimit, b: WindowLimit| WindowLimit {
+            amount: a.amount.min(b.amount),
+            count: a.count.min(b.count),
+        };
+        Limits {
+            per_payment: self.per_payment.min(other.per_payment),
+            day: tighter(self.day, other.day),
+            week: tighter(self.week, other.week),
+            month: tighter(self.month, other.month),
+        }
+    }
+}
+
+/// What an instrument may spend: one line of limits per currency.
+///
+/// A currency with no line is refused. There is no conversion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Policy {
+    /// The limits, by currency.
+    pub lines: BTreeMap<Currency, Limits>,
+}
+
+impl Policy {
+    /// The limits for `currency`, if the policy allows it at all.
+    pub fn limits_for(&self, currency: &Currency) -> Option<&Limits> {
+        self.lines.get(currency)
+    }
+
+    /// This policy narrowed by a parent's: a currency stays only if both
+    /// allow it, at the tighter limit in every field.
+    pub fn narrowed_by(&self, parent: &Policy) -> Policy {
+        let lines = self
+            .lines
+            .iter()
+            .filter_map(|(currency, limits)| {
+                parent
+                    .lines
+                    .get(currency)
+                    .map(|theirs| (currency.clone(), limits.narrowed_by(theirs)))
+            })
+            .collect();
+        Policy { lines }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn limits(per_payment: u64, day: u64, week: u64, month: u64) -> Limits {
+        let window = |amount| WindowLimit { amount, count: 10 };
+        Limits {
+            per_payment,
+            day: window(day),
+            week: window(week),
+            month: window(month),
+        }
+    }
+
+    #[test]
+    fn a_week_starts_on_monday_and_a_month_on_the_first_in_utc() {
+        // 2026-12-16 is a Wednesday.
+        let now = at("2026-12-16T15:30:00Z");
+        assert_eq!(Window::Day.start(now), at("2026-12-16T00:00:00Z"));
+        assert_eq!(Window::Week.start(now), at("2026-12-14T00:00:00Z"));
+        assert_eq!(Window::Month.start(now), at("2026-12-01T00:00:00Z"));
+        // A Monday is its own week's start; a week may begin in the month
+        // before.
+        assert_eq!(
+            Window::Week.start(at("2026-12-14T00:00:00Z")),
+            at("2026-12-14T00:00:00Z")
+        );
+        assert_eq!(
+            Window::Week.start(at("2027-01-01T09:00:00Z")),
+            at("2026-12-28T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_limit_left_out_does_not_deserialize() {
+        let missing_month = serde_json::json!({
+            "perPayment": 100,
+            "day": {"amount": 100, "count": 1},
+            "week": {"amount": 100, "count": 1}
+        });
+        assert!(serde_json::from_value::<Limits>(missing_month).is_err());
+    }
+
+    #[test]
+    fn a_child_policy_can_only_narrow() {
+        let usd = Currency::new("USD").unwrap();
+        let eur = Currency::new("EUR").unwrap();
+        let child = Policy {
+            lines: BTreeMap::from([
+                (usd.clone(), limits(500, 1_000, 9_000, 9_000)),
+                (eur.clone(), limits(500, 1_000, 9_000, 9_000)),
+            ]),
+        };
+        let parent = Policy {
+            lines: BTreeMap::from([(usd.clone(), limits(200, 2_000, 5_000, 20_000))]),
+        };
+        let narrowed = child.narrowed_by(&parent);
+        // The parent does not allow EUR, so the child does not either.
+        assert!(narrowed.limits_for(&eur).is_none());
+        assert_eq!(
+            narrowed.limits_for(&usd),
+            Some(&limits(200, 1_000, 5_000, 9_000))
+        );
+    }
+}

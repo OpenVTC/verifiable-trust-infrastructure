@@ -119,6 +119,7 @@ EXCLUDED=(
   vta-hcp
   vta-keys
   vta-keyspaces
+  vta-payments
   vta-policy
   vta-support
   vta-sweepers

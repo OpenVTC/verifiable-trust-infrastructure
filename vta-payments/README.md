@@ -1,0 +1,21 @@
+# vta-payments
+
+The VTA's payments core. An AI agent asks the VTA to pay; the VTA pays on its
+behalf, under limits the owner signed, through a provider's tokens. No card
+number is ever held (design: `docs/05-design-notes/payments.md`).
+
+What is here so far is the part that needs no provider, no key and no storage:
+
+- `money`: amounts in minor units, never floats, never mixed currencies.
+- `guard`: finds a card number in any text or JSON and refuses it.
+- `model`: payment methods ("instruments"), their scope, and the payment
+  states with their allowed transitions.
+- `limits` and `ledger`: per-currency limits over day, week and month, and the
+  one step that checks every window and places the hold.
+- `rail`: the interface a provider adapter implements, and how it describes
+  itself.
+- `simulated`: a rail with no provider behind it, for tests and local runs.
+- `conformance`: the checks every rail passes.
+
+Storage, the Trust Task handlers and the real provider rails follow
+(`docs/05-design-notes/payments-tasks.md`).
