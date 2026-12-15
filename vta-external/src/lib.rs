@@ -41,4 +41,5 @@ pub mod model;
 pub mod rate;
 pub mod s3_presign;
 pub mod scope;
+pub mod static_secret;
 pub mod store;

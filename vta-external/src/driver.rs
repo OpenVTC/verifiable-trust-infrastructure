@@ -148,14 +148,16 @@ pub trait ExternalAuthDriver: Send + Sync {
 /// The driver for `model`, when this build serves it.
 pub fn driver_for(model: &str) -> Option<&'static dyn ExternalAuthDriver> {
     static S3_PRESIGN: crate::s3_presign::S3StaticPresign = crate::s3_presign::S3StaticPresign;
+    static STATIC_SECRET: crate::static_secret::StaticSecret = crate::static_secret::StaticSecret;
     match model {
         "s3-static-presign" => Some(&S3_PRESIGN),
+        "static-secret" => Some(&STATIC_SECRET),
         _ => None,
     }
 }
 
 /// Every model this build serves, for operator tooling and error messages.
-pub const SUPPORTED_MODELS: &[&str] = &["s3-static-presign"];
+pub const SUPPORTED_MODELS: &[&str] = &["s3-static-presign", "static-secret"];
 
 /// One process-wide client for probes: the SSRF-hardened foreign-fetch
 /// profile (no redirects, no proxy, vetted DNS answers), since a provider

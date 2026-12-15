@@ -4,9 +4,10 @@
 //! the VTA's audit sink and an outbound HTTP client on the foreign-fetch
 //! profile, and chooses its rails from `[payments]`.
 //!
-//! No real rail is configured here yet: the Stripe rail needs a restricted
-//! key, and where the VTA keeps that key is not decided. With
-//! `simulated = false` the tasks are served and nothing can be enrolled.
+//! The Stripe rail runs when `[payments.stripe]` names the external account
+//! holding its restricted key ([`StripeAccountRail`]). The key is read from
+//! that account each time the rail is used and never kept in config. With no
+//! rail configured the tasks are served and nothing can be enrolled.
 
 use std::sync::Arc;
 
@@ -14,13 +15,18 @@ use async_trait::async_trait;
 use vta_payments::checkout::CheckoutProtocol;
 use vta_payments::engine::EngineConfig;
 use vta_payments::http::{HttpError, HttpFetch, HttpRequest, HttpResponse};
-use vta_payments::model::DeploymentMode;
+use vta_payments::model::{DeploymentMode, PaymentReference};
+use vta_payments::money::Currency;
 use vta_payments::mpp_checkout::MppCheckout;
-use vta_payments::rail::Rail;
+use vta_payments::rail::{
+    CredentialRef, Cursor, EnrolOutcome, EnrolRequest, EventPage, MintOutcome, MintRequest,
+    ProviderRecord, Rail, RailDescriptor, RailError, RevokeOutcome,
+};
 use vta_payments::service::Payments;
 use vta_payments::simulated::SimulatedRail;
 use vta_payments::simulated_seller::SimulatedSeller;
 use vta_payments::store::PaymentStores;
+use vta_payments::stripe::{StripeConfig, StripeRail};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -44,6 +50,7 @@ impl PaymentsState {
         open: F,
         audit: vta_audit::SharedAuditSink,
         config: &crate::config::PaymentsConfig,
+        keys: StripeKeySource,
     ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
@@ -63,9 +70,14 @@ impl PaymentsState {
             simulated_seller = Some(seller.clone());
             (vec![rail as Arc<dyn Rail>], seller)
         } else {
-            // Plain MPP over HTTPS; livemode, since no test rail exists.
+            let mut rails: Vec<Arc<dyn Rail>> = Vec::new();
+            if let Some(stripe) = &config.stripe {
+                rails.push(Arc::new(StripeAccountRail::new(stripe, keys)?));
+            }
+            // Plain MPP over HTTPS, in live mode: a seller's test-mode
+            // challenge is refused.
             (
-                Vec::new(),
+                rails,
                 Arc::new(MppCheckout::new(ForeignFetch, chrono::Utc::now, true)),
             )
         };
@@ -85,6 +97,161 @@ impl PaymentsState {
                 engine,
             ),
         })
+    }
+}
+
+/// Where the Stripe rail reads its restricted key: the external-accounts
+/// keyspaces and the key engine that unwraps an account's secret.
+#[derive(Clone)]
+pub struct StripeKeySource {
+    /// `external_accounts`.
+    pub accounts: KeyspaceHandle,
+    /// `external_secrets`.
+    pub secrets: KeyspaceHandle,
+    /// `keys`.
+    pub keys: KeyspaceHandle,
+    /// The node's key engine.
+    pub engine: Arc<crate::keys::engine::KeyEngine>,
+}
+
+/// The Stripe rail, with its key held as an external account's secret.
+///
+/// Each use reads the account: it must be active, of the `static-secret`
+/// model with the Stripe driver, and hold a secret. Anything else is the
+/// rail being unavailable, which the engine treats as "try later", never as
+/// a refusal. The built rail is kept for as long as the same secret is set,
+/// so it remembers the tokens it issued.
+pub struct StripeAccountRail {
+    source: StripeKeySource,
+    context: String,
+    account: String,
+    enrol_return_url: String,
+    currencies: Vec<Currency>,
+    built: tokio::sync::Mutex<Option<(String, Arc<StripeRail<ForeignFetch>>)>>,
+}
+
+impl StripeAccountRail {
+    fn new(
+        config: &crate::config::StripePaymentsConfig,
+        source: StripeKeySource,
+    ) -> Result<Self, AppError> {
+        let invalid = |what: &str| AppError::Config(format!("[payments.stripe] {what}"));
+        if !config.enrol_return_url.starts_with("https://") {
+            return Err(invalid("enrol_return_url must be an https URL"));
+        }
+        let currencies = config
+            .currencies
+            .iter()
+            .map(|code| Currency::new(code))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid("currencies must be ISO 4217 codes"))?;
+        if currencies.is_empty() {
+            return Err(invalid("currencies must name at least one"));
+        }
+        Ok(Self {
+            source,
+            context: config.context.clone(),
+            account: config.account.clone(),
+            enrol_return_url: config.enrol_return_url.clone(),
+            currencies,
+            built: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// The rail under the key the account holds now.
+    async fn rail(&self) -> Result<Arc<StripeRail<ForeignFetch>>, RailError> {
+        use vta_external::model::AccountState;
+        use vta_external::static_secret::{STRIPE_DRIVER, driver_of};
+
+        let unavailable = |why: &str| {
+            tracing::warn!(
+                context = %self.context, account = %self.account, why,
+                "the Stripe rail is unavailable"
+            );
+            RailError::Unavailable
+        };
+        let record = vta_external::store::get(&self.source.accounts, &self.context, &self.account)
+            .await
+            .map_err(|_| unavailable("the external account could not be read"))?
+            .ok_or_else(|| unavailable("no such external account"))?;
+        if record.state != AccountState::Active {
+            return Err(unavailable("the external account is not active"));
+        }
+        if record.model() != "static-secret" || driver_of(&record.settings) != STRIPE_DRIVER {
+            return Err(unavailable(
+                "the external account is not a Stripe key account",
+            ));
+        }
+        let info = record
+            .secret
+            .as_ref()
+            .ok_or_else(|| unavailable("the external account's secret has not been set"))?;
+
+        // Held across the unwrap so two first uses build one rail.
+        let mut built = self.built.lock().await;
+        if let Some((fingerprint, rail)) = built.as_ref()
+            && *fingerprint == info.fingerprint
+        {
+            return Ok(rail.clone());
+        }
+        let key = vta_external::store::load_secret(
+            &self.source.secrets,
+            &self.source.keys,
+            &self.source.engine,
+            &record.context,
+            &record.id,
+            info.seed_id,
+        )
+        .await
+        .map_err(|_| unavailable("the secret could not be unwrapped"))?
+        .ok_or_else(|| unavailable("the external account's secret has not been set"))?;
+        let rail = StripeRail::new(
+            ForeignFetch,
+            StripeConfig {
+                restricted_key: key,
+                enrol_return_url: self.enrol_return_url.clone(),
+                currencies: self.currencies.clone(),
+            },
+        )
+        // Not a restricted key. The reason never names the key.
+        .map_err(|_| unavailable("the secret is not a Stripe restricted key"))?;
+        let rail = Arc::new(rail);
+        *built = Some((info.fingerprint.clone(), rail.clone()));
+        Ok(rail)
+    }
+}
+
+#[async_trait]
+impl Rail for StripeAccountRail {
+    fn describe(&self) -> RailDescriptor {
+        vta_payments::stripe::descriptor(&self.currencies)
+    }
+
+    async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
+        self.rail().await?.enrol(request).await
+    }
+
+    async fn mint(&self, request: MintRequest) -> Result<MintOutcome, RailError> {
+        self.rail().await?.mint(request).await
+    }
+
+    async fn revoke(&self, credential: &CredentialRef) -> Result<RevokeOutcome, RailError> {
+        self.rail().await?.revoke(credential).await
+    }
+
+    async fn lookup(&self, key: &PaymentReference) -> Result<Option<ProviderRecord>, RailError> {
+        self.rail().await?.lookup(key).await
+    }
+
+    async fn lookup_request(
+        &self,
+        request: &MintRequest,
+    ) -> Result<Option<ProviderRecord>, RailError> {
+        self.rail().await?.lookup_request(request).await
+    }
+
+    async fn events(&self, since: Cursor) -> Result<EventPage, RailError> {
+        self.rail().await?.events(since).await
     }
 }
 
@@ -128,5 +295,120 @@ impl HttpFetch for ForeignFetch {
             headers,
             body,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::build_signing_test_app_state;
+    use serde_json::json;
+    use vta_external::model::{AccountRecord, SecretInfo};
+    use vta_external::static_secret::{STRIPE_BASE_URL, STRIPE_DRIVER};
+
+    fn rail(state: &crate::server::AppState) -> StripeAccountRail {
+        let config: crate::config::StripePaymentsConfig = serde_json::from_value(json!({
+            "context": "home", "account": "stripe",
+            "enrol_return_url": "https://wallet.example/enrolled",
+        }))
+        .unwrap();
+        StripeAccountRail::new(
+            &config,
+            StripeKeySource {
+                accounts: state.external_accounts_ks.clone(),
+                secrets: state.external_secrets_ks.clone(),
+                keys: state.keys_ks.clone(),
+                engine: state.key_engine.clone(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// Stores the account, with `secret` as its key when given.
+    async fn account(state: &crate::server::AppState, status: &str, secret: Option<&str>) {
+        let mut record: AccountRecord = serde_json::from_value(json!({
+            "id": "stripe", "label": "Stripe", "context": "home",
+            "settings": {"model": "static-secret", "driver": STRIPE_DRIVER, "baseUrl": STRIPE_BASE_URL},
+            "state": status, "providerSetupRequired": true,
+            "createdAt": "2026-12-15T00:00:00Z", "updatedAt": "2026-12-15T00:00:00Z",
+        }))
+        .unwrap();
+        if let Some(secret) = secret {
+            let seed_id = vta_external::store::store_secret(
+                &state.external_secrets_ks,
+                &state.keys_ks,
+                &state.key_engine,
+                "home",
+                "stripe",
+                secret.as_bytes(),
+            )
+            .await
+            .unwrap();
+            record.secret = Some(SecretInfo {
+                // Stands for the real fingerprint: it changes with the secret.
+                fingerprint: format!("test:{}", secret.len()),
+                set_at: chrono::Utc::now(),
+                seed_id,
+            });
+        }
+        vta_external::store::put(&state.external_accounts_ks, &record)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_stripe_rail_is_unavailable_until_its_account_holds_a_restricted_key() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let rail = rail(&state);
+        // Described without a key, so the router can place it.
+        assert_eq!(
+            rail.describe().id.as_str(),
+            vta_payments::stripe::STRIPE_RAIL_ID
+        );
+
+        // No account; no secret; a secret key; a suspended account.
+        assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        account(&state, "active", None).await;
+        assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        account(&state, "active", Some("sk_live_not_a_restricted_key")).await;
+        assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        account(&state, "suspended", Some("rk_test_abc")).await;
+        assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+
+        // Active with a restricted key: built once, and kept while the same
+        // secret is set.
+        account(&state, "active", Some("rk_test_abc")).await;
+        let first = rail.rail().await.expect("a restricted key builds the rail");
+        let again = rail.rail().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        // A new secret is a new rail.
+        account(&state, "active", Some("rk_test_abcdef")).await;
+        assert!(!Arc::ptr_eq(&first, &rail.rail().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_stripe_section_with_a_plain_return_address_or_no_currency_is_refused() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let source = || StripeKeySource {
+            accounts: state.external_accounts_ks.clone(),
+            secrets: state.external_secrets_ks.clone(),
+            keys: state.keys_ks.clone(),
+            engine: state.key_engine.clone(),
+        };
+        for (return_url, currencies) in [
+            ("http://wallet.example/", json!(["USD"])),
+            ("https://wallet.example/", json!([])),
+            ("https://wallet.example/", json!(["dollars"])),
+        ] {
+            let config: crate::config::StripePaymentsConfig = serde_json::from_value(json!({
+                "context": "home", "account": "stripe",
+                "enrol_return_url": return_url, "currencies": currencies,
+            }))
+            .unwrap();
+            assert!(
+                StripeAccountRail::new(&config, source()).is_err(),
+                "{return_url} {currencies}"
+            );
+        }
     }
 }

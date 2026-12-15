@@ -90,6 +90,36 @@ pub struct PaymentsConfig {
     /// waits for its owner whatever mandate the agent holds.
     #[serde(default)]
     pub allow_unverified_sellers: bool,
+    /// The Stripe rail (`[payments.stripe]`). Absent, no Stripe rail runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stripe: Option<StripePaymentsConfig>,
+}
+
+/// The Stripe rail (`[payments.stripe]`): Shared Payment Tokens from cards
+/// enrolled on Stripe's hosted page.
+///
+/// The restricted API key is **not** here. It is the secret of an external
+/// account (`external/accounts/*`, model `static-secret`, driver
+/// `stripe-shared-payment-token`), named below, and is read from there each
+/// time the rail is used: until it is set, and again after a restore (which
+/// does not carry secrets), the rail answers "unavailable".
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct StripePaymentsConfig {
+    /// The trust context of the external account holding the key.
+    pub context: String,
+    /// That account's id.
+    pub account: String,
+    /// Where Stripe sends the owner's device when enrolment ends. HTTPS.
+    pub enrol_return_url: String,
+    /// The ISO 4217 currencies tokens are issued in. Default `["USD"]`.
+    #[serde(default = "default_stripe_currencies")]
+    pub currencies: Vec<String>,
+}
+
+fn default_stripe_currencies() -> Vec<String> {
+    vec!["USD".to_string()]
 }
 
 impl PaymentsConfig {
@@ -100,6 +130,7 @@ impl PaymentsConfig {
         Self {
             simulated: true,
             allow_unverified_sellers: false,
+            stripe: None,
         }
     }
 }

@@ -54,6 +54,33 @@ pub struct StripeConfig {
     pub currencies: Vec<Currency>,
 }
 
+/// What the rail is, for the currencies an account issues tokens in. Needs no
+/// key, so a host can describe the rail before one is set.
+#[must_use]
+pub fn descriptor(currencies: &[Currency]) -> RailDescriptor {
+    RailDescriptor {
+        // Cannot be reached: the literal is a valid identifier.
+        id: RailId::new(STRIPE_RAIL_ID).unwrap_or_else(|_| unreachable!()),
+        api_version: API_VERSION.to_owned(),
+        enrolment: EnrolmentKind::HostedPage,
+        credential_kinds: vec![CredentialKind::SharedPaymentToken],
+        enforces: ProviderEnforcement {
+            amount: true,
+            seller: true,
+            expiry: true,
+        },
+        prompts_owner_each_payment: false,
+        reporting: Reporting::Polling,
+        currencies: currencies.to_vec(),
+        // Issuing a token for someone else's card is a business's act.
+        modes: vec![DeploymentMode::Personal, DeploymentMode::RegisteredBusiness],
+        hosts: vec![
+            "api.stripe.com".to_owned(),
+            "checkout.stripe.com".to_owned(),
+        ],
+    }
+}
+
 /// The Stripe account rail.
 pub struct StripeRail<H> {
     http: H,
@@ -266,27 +293,7 @@ impl<H: HttpFetch> StripeRail<H> {
 #[async_trait]
 impl<H: HttpFetch> Rail for StripeRail<H> {
     fn describe(&self) -> RailDescriptor {
-        RailDescriptor {
-            // Cannot be reached: the literal is a valid identifier.
-            id: RailId::new(STRIPE_RAIL_ID).unwrap_or_else(|_| unreachable!()),
-            api_version: API_VERSION.to_owned(),
-            enrolment: EnrolmentKind::HostedPage,
-            credential_kinds: vec![CredentialKind::SharedPaymentToken],
-            enforces: ProviderEnforcement {
-                amount: true,
-                seller: true,
-                expiry: true,
-            },
-            prompts_owner_each_payment: false,
-            reporting: Reporting::Polling,
-            currencies: self.config.currencies.clone(),
-            // Issuing a token for someone else's card is a business's act.
-            modes: vec![DeploymentMode::Personal, DeploymentMode::RegisteredBusiness],
-            hosts: vec![
-                "api.stripe.com".to_owned(),
-                "checkout.stripe.com".to_owned(),
-            ],
-        }
+        descriptor(&self.config.currencies)
     }
 
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {

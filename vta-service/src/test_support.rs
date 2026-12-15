@@ -1553,6 +1553,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     // VTA that writes a flat, keyless trail cannot show what a real one
     // records — the chain, or the commitments that stand in for personal
     // data (VTI-AUD-004/005).
+    let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
     let audit_sink = vta_audit::shared_chained_sink(
         store.keyspace(crate::keyspaces::AUDIT).unwrap(),
         store.keyspace(crate::keyspaces::AUDIT_KEY).unwrap(),
@@ -1564,6 +1565,12 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
             |name| store.keyspace(name),
             audit_sink.clone(),
             &vta_config::PaymentsConfig::simulated_for_tests(),
+            crate::operations::payments::StripeKeySource {
+                accounts: store.keyspace(crate::keyspaces::EXTERNAL_ACCOUNTS).unwrap(),
+                secrets: store.keyspace(crate::keyspaces::EXTERNAL_SECRETS).unwrap(),
+                keys: keys_ks.clone(),
+                engine: key_engine.clone(),
+            },
         )
         .unwrap(),
         audit_sink,
@@ -1667,7 +1674,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         telemetry,
         wrapping_cache: crate::keys::wrapping::WrappingKeyCache::new(),
         config: config.clone(),
-        key_engine: Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone())),
+        key_engine,
         store: store.clone(),
         did_resolver,
         status_list_resolver: None,

@@ -801,8 +801,10 @@ When adding a flow, add it here and a line to the root index.
 ### External accounts (`external/*`)
 - **What**: The VTA holds identities at clouds and third-party services; a
   bound integration (a VTC storing room files) gets only a short-lived,
-  downscoped credential, sealed to it. Served model: `s3-static-presign`
-  (presigned URLs; the secret never leaves the VTA).
+  downscoped credential, sealed to it. Served models: `s3-static-presign`
+  (presigned URLs; the secret never leaves the VTA) and `static-secret` with
+  the `stripe-shared-payment-token` driver (a Stripe restricted key the
+  payments subsystem uses itself; never brokered, nothing is issued).
 - **Invariants to preserve**: management needs `external-accounts-manage` in the
   account's context (act scope); issuance checks, in the spec's order, the
   binding first (the authenticated caller, never a payload DID — an unbound
@@ -1893,7 +1895,12 @@ When adding a flow, add it here and a line to the root index.
   `vta-payments` refuses what reads as one. Every outbound fetch is
   `operations::payments::ForeignFetch` (the foreign-fetch profile) — never
   `reqwest::Client::new()`. `[payments] simulated` is development only and
-  says so at boot. No real rail is constructed yet.
+  says so at boot. The Stripe rail's restricted key is the secret of an
+  external account (`static-secret`, driver `stripe-shared-payment-token`)
+  named by `[payments.stripe]`, read at each use by
+  `operations::payments::StripeAccountRail` — never put the key in config,
+  never cache it past a change of the account's secret, and answer
+  "unavailable" (never a refusal) while the account cannot supply one.
 - **Code**: `vta-service/src/operations/payments.rs`,
   `vta-service/src/trust_tasks/{payments,payments_tests}.rs`, `vta-payments/`,
   `vti-specs-payments/`.

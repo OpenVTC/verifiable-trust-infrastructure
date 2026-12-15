@@ -201,9 +201,18 @@ growing an allowlist.
   `operations::payments::ForeignFetch`, on the foreign-fetch profile (public
   addresses only, no redirects, bounded time, a 1 MiB body). Not exercised
   by a test: it needs a public HTTPS seller.
-- [ ] **M1d — Configure the Stripe rail.** `StripeRail` is not constructed by
-  `PaymentsState::build`: where the VTA keeps the restricted key is not
-  decided (an external account under `vta-external` is the likely home).
+- [x] **M1d — Configure the Stripe rail.** The restricted key is the secret
+  of an external account: `vta-external` serves the specification's
+  `static-secret` model with one driver, `stripe-shared-payment-token`
+  (`static_secret.rs`; never brokered, so nothing is issued to a consumer).
+  `[payments.stripe]` names the account, and
+  `operations::payments::StripeAccountRail` reads the key from it at each use:
+  unavailable until an active account holds a restricted key, and again after
+  a restore, which does not carry secrets.
+  - Verify: `cargo nextest run -p vta-service --features payments --lib -E
+    'test(operations::payments)'`; `cargo test -p vta-external static_secret`.
+  - Not tested: `external/accounts/create` and `secret/set` for the new model
+    through their handlers.
 - [x] **M2 — The Stripe client.** `stripe::StripeRail::call`: our own, over
   `HttpFetch`; restricted keys only (a secret key is refused at
   construction); the API version pinned; the guard on every response.

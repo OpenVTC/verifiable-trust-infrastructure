@@ -821,15 +821,21 @@ pub async fn build_app_state(
         .audit_sink
         .unwrap_or_else(|| vta_audit::shared_chained_sink(audit_ks.clone(), audit_key_ks.clone()));
 
+    // The node's key engine: the one holder of the seed store past this point.
+    let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
+
     #[cfg(feature = "payments")]
     let payments = crate::operations::payments::PaymentsState::build(
         |name| store.keyspace(name),
         audit_sink.clone(),
         &config.payments,
+        crate::operations::payments::StripeKeySource {
+            accounts: external_accounts_ks.clone(),
+            secrets: external_secrets_ks.clone(),
+            keys: keys_ks.clone(),
+            engine: key_engine.clone(),
+        },
     )?;
-
-    // The node's key engine: the one holder of the seed store past this point.
-    let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
 
     let auth = init_auth(
         &config,
