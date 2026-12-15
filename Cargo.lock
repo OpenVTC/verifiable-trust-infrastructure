@@ -519,10 +519,11 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-admin"
-version = "0.62.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bffcc295c624aefdc1892262cf3a6b5388a3a72effe338bfe57c3de3f691b6f"
+checksum = "4c5d4f88ab2e0df3e613f72b36aa2466332ce1172e9a68c7bb1155617ace774d"
 dependencies = [
+ "affinidi-crypto",
  "affinidi-did-common",
  "affinidi-messaging-core",
  "affinidi-messaging-didcomm",
@@ -531,7 +532,7 @@ dependencies = [
  "affinidi-tdk-common",
  "affinidi-time",
  "async-trait",
- "chrono",
+ "futures-util",
  "serde",
  "serde_json",
  "sha256",
@@ -598,16 +599,16 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-tui"
-version = "0.62.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e578183170369bfcd8140b61b456f7f746e3a89f0ca270c69c6f9679eee779a8"
+checksum = "372db48ebd1c5a1db6417765d6d12a07c51145367884347be570ed1023914631"
 dependencies = [
  "affinidi-messaging-mediator-admin",
  "affinidi-time",
- "chrono",
  "clap",
  "crossterm",
  "futures-util",
+ "jiff 0.2.35",
  "ratatui",
  "serde",
  "serde_json",
@@ -632,9 +633,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-sdk"
-version = "0.55.2"
+version = "0.55.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "967a069c8e65a7171611ad4da49a801b2007f3dcbf1e35c7c918691238df7399"
+checksum = "d68273876fa18f937ba4027f8ca4ae48a59b39d6b9514d1fe7b1286ed24e67f5"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-authentication",
@@ -3456,7 +3457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
