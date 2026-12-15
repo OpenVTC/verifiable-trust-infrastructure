@@ -471,6 +471,28 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // same. A client's report that it shared entries onward records an event:
     // a write, whatever `report` reads as elsewhere.
     ("hcp/shares/report", Risk::Mutating),
+    // Agent payments (`payments/*`). Every task is classified here, not by its
+    // last word: `pay` moves money and `get` may settle an enrolment, and
+    // neither should be decided by what another family means by the verb.
+    ("payments/instruments/list", Risk::ReadOnly),
+    ("payments/instruments/get", Risk::ReadOnly),
+    ("payments/mandates/list", Risk::ReadOnly),
+    ("payments/status", Risk::ReadOnly),
+    ("payments/budget/usage", Risk::ReadOnly),
+    ("payments/transactions/list", Risk::ReadOnly),
+    ("payments/instruments/enrol", Risk::Mutating),
+    ("payments/instruments/suspend", Risk::Mutating),
+    ("payments/instruments/resume", Risk::Mutating),
+    ("payments/policy/set", Risk::Mutating),
+    ("payments/mandates/create", Risk::Mutating),
+    // Spends, within what the owner's limits and mandate allow: the VTA holds
+    // those, and refuses or waits for the owner beyond them. Mutating, so a
+    // read-only bridge refuses it and an operator can deny `payments/pay`.
+    ("payments/pay", Risk::Mutating),
+    ("payments/cancel", Risk::Mutating),
+    // An instrument and its mandates are gone; a mandate is withdrawn for good.
+    ("payments/instruments/delete", Risk::Destructive),
+    ("payments/mandates/revoke", Risk::Destructive),
     // A client's own grant, read.
     ("hcp/grants/read-own", Risk::ReadOnly),
     // A client gives up its grant for good (HCP 5.2.7).
@@ -1068,6 +1090,19 @@ pub fn assert_every_verb_is_known<'a>(uris: impl IntoIterator<Item = &'a str>) {
     );
 }
 
+/// The one family published outside [`SPEC_PREFIX`]: the draft agent-payments
+/// tasks, under a provisional authority. Named whole, family included, so no
+/// other task of that authority is taken for a known one.
+pub const PAYMENTS_SPEC_PREFIX: &str = "https://trust-tasks.affinidi.com/spec/payments/";
+
+/// What follows `/spec/` in a Trust Task URI of an authority this guard knows.
+fn spec_path(uri: &str) -> Option<&str> {
+    uri.strip_prefix(SPEC_PREFIX).or_else(|| {
+        uri.starts_with(PAYMENTS_SPEC_PREFIX)
+            .then(|| &uri[PAYMENTS_SPEC_PREFIX.len() - "payments/".len()..])
+    })
+}
+
 /// The slug of a Trust Task URI — the part after [`SPEC_PREFIX`], with the
 /// trailing version segment removed. `…/spec/acl/grant/0.1` → `acl/grant`.
 ///
@@ -1075,7 +1110,7 @@ pub fn assert_every_verb_is_known<'a>(uris: impl IntoIterator<Item = &'a str>) {
 /// bare family-namespace constants (`…/spec/acl/`), so callers can refuse
 /// rather than guess.
 pub fn slug_of(uri: &str) -> Option<&str> {
-    let rest = uri.strip_prefix(SPEC_PREFIX)?;
+    let rest = spec_path(uri)?;
     let (slug, version) = rest.rsplit_once('/')?;
     // A version segment is digits and dots; a trailing `/` leaves it empty.
     if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
@@ -1289,7 +1324,7 @@ const NEVER_BRIDGED: &[(&str, &str)] = &[(
 
 /// Why `uri` is never bridged, or `None` when the risk rules decide it.
 pub fn never_bridged(uri: &str) -> Option<&'static str> {
-    let slug = slug_of(uri).or_else(|| uri.strip_prefix(SPEC_PREFIX))?;
+    let slug = slug_of(uri).or_else(|| spec_path(uri))?;
     NEVER_BRIDGED
         .iter()
         .find(|(family, _)| slug.starts_with(family))
@@ -1623,6 +1658,47 @@ mod tests {
     /// override or a known verb. A new verb landing in a pinned specification
     /// fails here rather than quietly defaulting to `Mutating` forever. Each
     /// bridge runs the same census over what it can dispatch.
+    #[test]
+    fn a_payments_task_is_classified_by_its_own_slug() {
+        let uri = |slug: &str| format!("{PAYMENTS_SPEC_PREFIX}{slug}/0.1");
+        assert_eq!(slug_of(&uri("pay")), Some("payments/pay"));
+        assert_eq!(classify(&uri("pay")), Risk::Mutating);
+        assert_eq!(classify(&uri("status")), Risk::ReadOnly);
+        assert_eq!(classify(&uri("instruments/get")), Risk::ReadOnly);
+        assert_eq!(classify(&uri("instruments/delete")), Risk::Destructive);
+        assert_eq!(classify(&uri("mandates/revoke")), Risk::Destructive);
+        // Every payments task has a row of its own.
+        for task in [
+            "instruments/enrol",
+            "instruments/list",
+            "instruments/get",
+            "instruments/suspend",
+            "instruments/resume",
+            "instruments/delete",
+            "policy/set",
+            "mandates/create",
+            "mandates/list",
+            "mandates/revoke",
+            "pay",
+            "status",
+            "cancel",
+            "budget/usage",
+            "transactions/list",
+        ] {
+            let slug = format!("payments/{task}");
+            assert!(
+                SLUG_OVERRIDES.iter().any(|(known, _)| *known == slug),
+                "{slug} has no row in SLUG_OVERRIDES"
+            );
+        }
+        // Another family of that authority, or another authority, is unknown.
+        assert_eq!(
+            slug_of("https://trust-tasks.affinidi.com/spec/other/list/0.1"),
+            None
+        );
+        assert_eq!(slug_of("https://example.com/spec/payments/pay/0.1"), None);
+    }
+
     #[test]
     fn every_pinned_request_uri_has_a_known_verb() {
         let request_uris = vti_specs::schema_index::type_uris().filter(|uri| !uri.contains('#'));

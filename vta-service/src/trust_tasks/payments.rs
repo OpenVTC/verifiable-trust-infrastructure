@@ -19,35 +19,25 @@ use super::helpers::{
 };
 use crate::server::AppState;
 
-/// The Type URIs served, from the generated payload types.
+/// The Type URIs served: the SDK's constants, each held to its generated
+/// type's `TYPE_URI` at compile time (`vta-sdk`'s `specs-payments`).
 pub(super) mod uris {
-    use super::wire;
-    use trust_tasks_rs::Payload;
-    pub(crate) const INSTRUMENTS_ENROL: &str =
-        <wire::instruments::enrol::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const INSTRUMENTS_LIST: &str =
-        <wire::instruments::list::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const INSTRUMENTS_GET: &str =
-        <wire::instruments::get::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const INSTRUMENTS_SUSPEND: &str =
-        <wire::instruments::suspend::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const INSTRUMENTS_RESUME: &str =
-        <wire::instruments::resume::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const INSTRUMENTS_DELETE: &str =
-        <wire::instruments::delete::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const POLICY_SET: &str = <wire::policy::set::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const MANDATES_CREATE: &str =
-        <wire::mandates::create::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const MANDATES_LIST: &str =
-        <wire::mandates::list::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const MANDATES_REVOKE: &str =
-        <wire::mandates::revoke::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const PAY: &str = <wire::pay::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const STATUS: &str = <wire::status::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const CANCEL: &str = <wire::cancel::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const BUDGET_USAGE: &str = <wire::budget::usage::v0_1::Payload as Payload>::TYPE_URI;
-    pub(crate) const TRANSACTIONS_LIST: &str =
-        <wire::transactions::list::v0_1::Payload as Payload>::TYPE_URI;
+    use vta_sdk::trust_tasks as t;
+    pub(crate) const INSTRUMENTS_ENROL: &str = t::TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1;
+    pub(crate) const INSTRUMENTS_LIST: &str = t::TASK_PAYMENTS_INSTRUMENTS_LIST_0_1;
+    pub(crate) const INSTRUMENTS_GET: &str = t::TASK_PAYMENTS_INSTRUMENTS_GET_0_1;
+    pub(crate) const INSTRUMENTS_SUSPEND: &str = t::TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1;
+    pub(crate) const INSTRUMENTS_RESUME: &str = t::TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1;
+    pub(crate) const INSTRUMENTS_DELETE: &str = t::TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1;
+    pub(crate) const POLICY_SET: &str = t::TASK_PAYMENTS_POLICY_SET_0_1;
+    pub(crate) const MANDATES_CREATE: &str = t::TASK_PAYMENTS_MANDATES_CREATE_0_1;
+    pub(crate) const MANDATES_LIST: &str = t::TASK_PAYMENTS_MANDATES_LIST_0_1;
+    pub(crate) const MANDATES_REVOKE: &str = t::TASK_PAYMENTS_MANDATES_REVOKE_0_1;
+    pub(crate) const PAY: &str = t::TASK_PAYMENTS_PAY_0_1;
+    pub(crate) const STATUS: &str = t::TASK_PAYMENTS_STATUS_0_1;
+    pub(crate) const CANCEL: &str = t::TASK_PAYMENTS_CANCEL_0_1;
+    pub(crate) const BUDGET_USAGE: &str = t::TASK_PAYMENTS_BUDGET_USAGE_0_1;
+    pub(crate) const TRANSACTIONS_LIST: &str = t::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1;
 }
 
 /// The payment capabilities `auth` holds. Each is additive, so each is read

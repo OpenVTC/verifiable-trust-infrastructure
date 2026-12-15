@@ -174,9 +174,14 @@ growing an allowlist.
   witnesses for all fifteen.
   - Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments) | test(census) | test(every_)'`.
-  - Not done: `vta_sdk` Type URI constants and `retry_safety` rows (wait for
-    the family's home, S1b); the MCP guard's census refuses a Type URI
-    outside `trusttasks.org`, which A1 has to settle.
+- [x] **W5c — The catalogue and the guard.** The family is pinned by default
+  in `vti-specs` (served only behind the feature, as `hcp/*` is).
+  `vta_sdk::trust_tasks` has a constant per task, `PAYMENTS_URIS`, and the
+  family in `ALL_URIS`; `retry_safety` classifies each (`pay` is retry safe:
+  its `reference` is its key). The MCP guard knows the one family outside
+  `trusttasks.org` by its whole prefix and classifies every task by its own
+  slug (`pay` mutating; `instruments/delete` and `mandates/revoke`
+  destructive), so `vta_call` reaches a VTA that serves them.
 - [ ] **W6 — The consent effect.** `payment.authorize` through task consent.
   - Deps: S2.
 

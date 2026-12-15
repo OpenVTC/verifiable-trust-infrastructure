@@ -27,8 +27,8 @@
 //! `trust-tasks/` (the workspace CLAUDE.md has the details).
 //!
 //! The draft `payments/*` family (`vti-specs-payments`, re-exported as
-//! [`affinidi`]) is behind the `payments` feature, **off** by default: its
-//! Type URIs are under a provisional authority, not `trusttasks.org`.
+//! [`affinidi`]) is behind the `payments` feature. Its Type URIs are under a
+//! provisional authority, not `trusttasks.org`.
 //!
 //! Each generated crate is behind a feature of the same family name (`core`,
 //! `vta`, `vtc`, `vtn`, `hcp`, `rooms`), all on by default. A family that is
@@ -49,7 +49,7 @@ pub use vti_specs_core::{
 #[cfg(feature = "hcp")]
 pub use vti_specs_hcp::hcp;
 /// The draft `payments/*` family, under its source's name: the tasks are at
-/// `affinidi::payments::…`. Feature `payments`, off by default.
+/// `affinidi::payments::…`. Feature `payments`.
 #[cfg(feature = "payments")]
 pub use vti_specs_payments::affinidi;
 #[cfg(feature = "rooms")]

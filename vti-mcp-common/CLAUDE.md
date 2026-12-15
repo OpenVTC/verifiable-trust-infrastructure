@@ -58,3 +58,11 @@ and a policy fix made here reaches all of them. `publish = false`.
   `ServerHandler::supported_protocol_versions`: `2026-07-28` forbids the
   request a confirmation is. Lift the cap here, for every bridge, and only
   once confirmation works on the newer protocol in the hosts in use.
+
+## One family outside `trusttasks.org`
+
+`guard::slug_of` knows `SPEC_PREFIX` and exactly one other prefix,
+`PAYMENTS_SPEC_PREFIX` (the draft agent-payments family, whole family named).
+Every `payments/*` task has its own row in `SLUG_OVERRIDES`; never let one be
+classified by its last word (`pay` spends). Do not widen `spec_path` to an
+authority: a task of another family there must stay unknown.

@@ -36,7 +36,7 @@ pub struct Fixture {
     /// An expiry in the future.
     pub expires_at: DateTime<Utc>,
     /// A prefix that makes this run's keys its own.
-    pub key_prefix: String,
+    pub reference_prefix: String,
 }
 
 /// One check that did not hold.
@@ -64,7 +64,7 @@ impl Run<'_> {
     }
 
     fn key(&mut self, check: &'static str, name: &str) -> Option<PaymentReference> {
-        let key = format!("{}-{name}", self.fixture.key_prefix);
+        let key = format!("{}-{name}", self.fixture.reference_prefix);
         match PaymentReference::new(&key) {
             Ok(key) => Some(key),
             Err(_) => {
@@ -288,7 +288,7 @@ impl Run<'_> {
 
 /// Runs every check against `rail`, and returns the ones that did not hold.
 ///
-/// Each run needs a `key_prefix` of its own: the checks mint under fixed
+/// Each run needs a `reference_prefix` of its own: the checks mint under fixed
 /// names below it.
 pub async fn run(
     rail: &dyn Rail,
@@ -332,7 +332,7 @@ mod tests {
             seller: "seller-1".to_owned(),
             amount: Money::new(1_250, Currency::new("USD").unwrap()),
             expires_at: "2026-12-16T12:05:00Z".parse().unwrap(),
-            key_prefix: "conf".to_owned(),
+            reference_prefix: "conf".to_owned(),
         }
     }
 

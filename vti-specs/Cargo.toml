@@ -18,16 +18,18 @@ repository.workspace = true
 # what this crate always was. `schema_index` covers exactly the families that
 # are on: a Type URI from a family that is off is not pinned by that build.
 [features]
-default = ["core", "vta", "vtc", "vtn", "hcp", "rooms"]
+default = ["core", "vta", "vtc", "vtn", "hcp", "rooms", "payments"]
 core = ["dep:vti-specs-core"]
 vta = ["dep:vti-specs-vta"]
 vtc = ["dep:vti-specs-vtc"]
 vtn = ["dep:vti-specs-vtn"]
 hcp = ["dep:vti-specs-hcp"]
 rooms = ["dep:vti-specs-rooms"]
-# The draft `payments/*` family (agent payments). Off by default: its Type URIs
-# are under a provisional authority of their own, not `trusttasks.org`, and
-# only a VTA built with `vta-service`'s `payments` feature speaks them.
+# The draft `payments/*` family (agent payments). Its Type URIs are under a
+# provisional authority of their own, not `trusttasks.org`. Pinned by default,
+# as every family is, so the catalogues and censuses that hold a Type URI to a
+# pinned version cover it; only a VTA built with `vta-service`'s `payments`
+# feature serves it.
 payments = ["dep:vti-specs-payments"]
 
 [dependencies]

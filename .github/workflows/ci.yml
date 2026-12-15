@@ -1363,7 +1363,7 @@ jobs:
 
       - name: vta-sdk one spec family at a time
         run: |
-          for family in core vta vtc vtn hcp rooms; do
+          for family in core vta vtc vtn hcp rooms payments; do
             cargo check -p vta-sdk --no-default-features --features "specs-$family"
           done
 

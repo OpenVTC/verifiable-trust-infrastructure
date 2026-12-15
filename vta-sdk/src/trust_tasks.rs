@@ -95,6 +95,11 @@ macro_rules! spec_uri {
         const _: () = assert_type_uri::<$ty>($uri);
         $uri
     }};
+    (payments, $ty:path, $uri:literal) => {{
+        #[cfg(feature = "specs-payments")]
+        const _: () = assert_type_uri::<$ty>($uri);
+        $uri
+    }};
 }
 
 /// Fails const evaluation unless `uri` is `P::TYPE_URI`, byte for byte.
@@ -103,7 +108,8 @@ macro_rules! spec_uri {
     feature = "specs-core",
     feature = "specs-vta",
     feature = "specs-hcp",
-    feature = "specs-rooms"
+    feature = "specs-rooms",
+    feature = "specs-payments"
 ))]
 const fn assert_type_uri<P: trust_tasks_rs::Payload>(uri: &str) {
     assert!(
@@ -120,7 +126,8 @@ const fn assert_type_uri<P: trust_tasks_rs::Payload>(uri: &str) {
     feature = "specs-vta",
     feature = "specs-vtc",
     feature = "specs-hcp",
-    feature = "specs-rooms"
+    feature = "specs-rooms",
+    feature = "specs-payments"
 ))]
 pub(crate) const fn same_str(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -5396,6 +5403,126 @@ pub fn is_hcp_type(type_uri: &str) -> bool {
         && matches!(fragment, None | Some("request"))
 }
 
+// ─── Agent payments (`payments/*`) ──────────────────────────────────────────
+//
+// A draft family pinned in `vti-specs-payments`, under a provisional authority
+// of its own rather than `trusttasks.org`. Served by a VTA built with
+// `vta-service`'s `payments` feature; the generated types are behind
+// `specs-payments`.
+
+/// The authority and path every `payments/*` Type URI starts with.
+pub const PAYMENTS_SPEC_PREFIX: &str = "https://trust-tasks.affinidi.com/spec/payments/";
+
+/// `payments/instruments/enrol/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::enrol::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1"
+);
+/// `payments/instruments/list/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_LIST_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::list::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/list/0.1"
+);
+/// `payments/instruments/get/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_GET_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::get::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"
+);
+/// `payments/instruments/suspend/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::suspend::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/suspend/0.1"
+);
+/// `payments/instruments/resume/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::resume::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/resume/0.1"
+);
+/// `payments/instruments/delete/0.1`.
+pub const TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::delete::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"
+);
+/// `payments/policy/set/0.1`.
+pub const TASK_PAYMENTS_POLICY_SET_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::policy::set::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/policy/set/0.1"
+);
+/// `payments/mandates/create/0.1`.
+pub const TASK_PAYMENTS_MANDATES_CREATE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::mandates::create::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/mandates/create/0.1"
+);
+/// `payments/mandates/list/0.1`.
+pub const TASK_PAYMENTS_MANDATES_LIST_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::mandates::list::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/mandates/list/0.1"
+);
+/// `payments/mandates/revoke/0.1`.
+pub const TASK_PAYMENTS_MANDATES_REVOKE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::mandates::revoke::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/mandates/revoke/0.1"
+);
+/// `payments/pay/0.1`.
+pub const TASK_PAYMENTS_PAY_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::pay::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/pay/0.1"
+);
+/// `payments/status/0.1`.
+pub const TASK_PAYMENTS_STATUS_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::status::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/status/0.1"
+);
+/// `payments/cancel/0.1`.
+pub const TASK_PAYMENTS_CANCEL_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::cancel::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/cancel/0.1"
+);
+/// `payments/budget/usage/0.1`.
+pub const TASK_PAYMENTS_BUDGET_USAGE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::budget::usage::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/budget/usage/0.1"
+);
+/// `payments/transactions/list/0.1`.
+pub const TASK_PAYMENTS_TRANSACTIONS_LIST_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::transactions::list::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/transactions/list/0.1"
+);
+
+/// Every `payments/*` URI in this module.
+pub const PAYMENTS_URIS: &[&str] = &[
+    TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_LIST_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_GET_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1,
+    TASK_PAYMENTS_POLICY_SET_0_1,
+    TASK_PAYMENTS_MANDATES_CREATE_0_1,
+    TASK_PAYMENTS_MANDATES_LIST_0_1,
+    TASK_PAYMENTS_MANDATES_REVOKE_0_1,
+    TASK_PAYMENTS_PAY_0_1,
+    TASK_PAYMENTS_STATUS_0_1,
+    TASK_PAYMENTS_CANCEL_0_1,
+    TASK_PAYMENTS_BUDGET_USAGE_0_1,
+    TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
+];
+
 /// Every URI registered in this module — handy for the dispatcher's
 /// parity harness and for operator tooling that wants to enumerate
 /// the VTA's wire surface programmatically.
@@ -6027,6 +6154,22 @@ pub const ALL_URIS: &[&str] = &[
     TASK_HCP_TRANSFER_END_0_1,
     TASK_HCP_CONTEXT_SOURCES_SET_0_1,
     TASK_HCP_CONTEXT_SOURCES_GET_0_1,
+    // Agent payments (draft family, its own authority)
+    TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_LIST_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_GET_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1,
+    TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1,
+    TASK_PAYMENTS_POLICY_SET_0_1,
+    TASK_PAYMENTS_MANDATES_CREATE_0_1,
+    TASK_PAYMENTS_MANDATES_LIST_0_1,
+    TASK_PAYMENTS_MANDATES_REVOKE_0_1,
+    TASK_PAYMENTS_PAY_0_1,
+    TASK_PAYMENTS_STATUS_0_1,
+    TASK_PAYMENTS_CANCEL_0_1,
+    TASK_PAYMENTS_BUDGET_USAGE_0_1,
+    TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -6117,6 +6260,26 @@ mod tests {
             HCP_URIS.len(),
             "an hcp task is missing from HCP_URIS"
         );
+    }
+
+    #[test]
+    fn payments_uris_are_catalogued_payments_tasks() {
+        assert_eq!(PAYMENTS_URIS.len(), 15);
+        for uri in PAYMENTS_URIS {
+            assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
+            assert!(uri.starts_with(PAYMENTS_SPEC_PREFIX), "{uri}");
+            // Pinned where the family's types are compiled.
+            #[cfg(feature = "specs-payments")]
+            assert!(
+                vti_specs::schema_index::is_pinned(uri),
+                "{uri} is not pinned"
+            );
+        }
+        let in_family = ALL_URIS
+            .iter()
+            .filter(|u| u.starts_with(PAYMENTS_SPEC_PREFIX))
+            .count();
+        assert_eq!(in_family, PAYMENTS_URIS.len());
     }
 
     #[test]
@@ -6258,6 +6421,11 @@ mod tests {
             // provider and its clients that any provider could serve; the VTA
             // serves it behind its `hcp` feature (docs/05-design-notes/hcp.md).
             "https://trusttasks.org/spec/hcp/",
+            // Agent payments (`payments/*`): a draft family written in
+            // `vti-specs-payments` and published, for now, under an authority
+            // of its own. The one family outside `trusttasks.org`; it moves
+            // when the family finds its home (docs/05-design-notes/payments.md).
+            PAYMENTS_SPEC_PREFIX,
         ];
         for uri in ALL_URIS {
             assert!(

@@ -1504,6 +1504,31 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_HCP_IMPORT_FINALIZE_0_1, Keyed),
     // Ending an ended transfer succeeds while it is remembered.
     (trust_tasks::TASK_HCP_TRANSFER_END_0_1, RetrySafe),
+    // Agent payments (`payments/*`).
+    // A second execution enrols a second instrument.
+    (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1, Keyed),
+    (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_LIST_0_1, ReadOnly),
+    // A read that may settle a pending enrolment; a repeat converges.
+    (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_GET_0_1, RetrySafe),
+    (
+        trust_tasks::TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1,
+        RetrySafe,
+    ),
+    (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1, RetrySafe),
+    (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1, RetrySafe),
+    // The limits given replace the limits held.
+    (trust_tasks::TASK_PAYMENTS_POLICY_SET_0_1, RetrySafe),
+    // A second execution gives a second mandate.
+    (trust_tasks::TASK_PAYMENTS_MANDATES_CREATE_0_1, Keyed),
+    (trust_tasks::TASK_PAYMENTS_MANDATES_LIST_0_1, ReadOnly),
+    (trust_tasks::TASK_PAYMENTS_MANDATES_REVOKE_0_1, RetrySafe),
+    // A payment is keyed by its own `reference`: asking again is asking about
+    // the same payment, and the ledger never holds or pays twice for one.
+    (trust_tasks::TASK_PAYMENTS_PAY_0_1, RetrySafe),
+    (trust_tasks::TASK_PAYMENTS_STATUS_0_1, ReadOnly),
+    (trust_tasks::TASK_PAYMENTS_CANCEL_0_1, RetrySafe),
+    (trust_tasks::TASK_PAYMENTS_BUDGET_USAGE_0_1, ReadOnly),
+    (trust_tasks::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1, ReadOnly),
     // Replaces the setting whole. A blind re-run could put back a setting the
     // person has since replaced, so a retry is absorbed by the document id.
     (trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, Keyed),

@@ -98,7 +98,12 @@ hcp = ["dep:vta-hcp"]
 # payment instruments, their limits and mandates, paying a seller on an
 # agent's behalf, in the `vta-payments` subsystem crate. Off by default. Serves
 # the draft `payments/*` tasks of `vti-specs-payments`.
-payments = ["dep:vta-payments", "dep:vti-specs-payments", "vti-specs/payments"]
+payments = [
+  "dep:vta-payments",
+  "dep:vti-specs-payments",
+  "vti-specs/payments",
+  "vta-sdk/specs-payments",
+]
 # BBS+ (`bbs-2023`) credential support in the vault — pulls in the BLS12-381
 # curve (`affinidi-bbs`) + the `bbs-2023` Data-Integrity cryptosuite. Off by
 # default; the holder/verifier paths (receive, present, verify) build behind

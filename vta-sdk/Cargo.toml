@@ -26,6 +26,7 @@ specs-all = [
   "specs-vtc",
   "specs-vtn",
   "specs-hcp",
+  "specs-payments",
   "specs-rooms",
 ]
 # Every family `vti-specs-core` generates: auth, keys, acl, persona, external,
@@ -39,6 +40,8 @@ specs-vtc = ["vti-specs/vtc"]
 specs-vtn = ["vti-specs/vtn"]
 # `hcp/*` — the Human Context Protocol.
 specs-hcp = ["vti-specs/hcp"]
+# The draft `payments/*` family (its own authority; see `vti-specs`).
+specs-payments = ["vti-specs/payments"]
 # `rooms/*`.
 specs-rooms = ["vti-specs/rooms"]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test

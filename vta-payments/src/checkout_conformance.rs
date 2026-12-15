@@ -32,7 +32,7 @@ pub struct CheckoutFixture {
     /// An expiry in the future, for the credentials.
     pub credential_expires_at: DateTime<Utc>,
     /// A prefix that makes this run's references its own.
-    pub key_prefix: String,
+    pub reference_prefix: String,
 }
 
 struct Run<'a> {
@@ -63,7 +63,7 @@ impl Run<'_> {
     }
 
     fn reference(&mut self, check: &'static str, name: &str) -> Option<PaymentReference> {
-        let text = format!("{}-{name}", self.fixture.key_prefix);
+        let text = format!("{}-{name}", self.fixture.reference_prefix);
         let reference = PaymentReference::new(&text).ok();
         if reference.is_none() {
             self.fail(
@@ -283,7 +283,7 @@ mod tests {
             target: "https://seller.example/forecast".to_owned(),
             provider_reference: "sim_pm_1".to_owned(),
             credential_expires_at: "2026-12-16T12:10:00Z".parse().unwrap(),
-            key_prefix: "conf".to_owned(),
+            reference_prefix: "conf".to_owned(),
         }
     }
 
