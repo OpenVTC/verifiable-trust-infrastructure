@@ -1554,8 +1554,11 @@ fn is_auto_retire(_: &Plan, _: &KeyRotationRecord, _: &str) -> bool {
 ///   is read from the history and the clock, as before records were kept.
 /// - A predecessor the change does not name counts as out once its key record
 ///   is absent or not `active`, or is retired in this batch (`retired`). A key
-///   record that cannot be read is an error, never "out" (#3323 review, L2;
-///   VTI-KEY-074): the batch fails and the activation is retried.
+///   record that cannot be read is read as still in force, never "out"
+///   (#3323 review, L2; VTI-KEY-074), alerted: the rotation's record stays
+///   open and the history decides. Failing the batch instead would stall the
+///   activation for as long as the row stays unreadable, while enforcement
+///   (which refuses the key at every door) holds either way.
 /// - A predecessor revoked after `overlapUntil` that does not end the
 ///   rotation is noted on the record (`revoked_predecessors`), so the
 ///   retirement that later ends it records the revocation as the cause
@@ -1611,16 +1614,21 @@ async fn end_rotation_records(
                 out_of_force.insert(p.clone());
                 continue;
             }
-            let active = keys_ks
-                .get::<KeyRecord>(crate::keys::store_key(p))
-                .await
-                .map_err(|e| {
-                    ActivateError::Store(AppError::Internal(format!(
-                        "the key record of {p}, a predecessor of rotation {}, cannot be read: {e}",
-                        record.rotation_id
-                    )))
-                })?
-                .is_some_and(|r| r.status == KeyStatus::Active);
+            let active = match keys_ks.get::<KeyRecord>(crate::keys::store_key(p)).await {
+                Ok(r) => r.is_some_and(|r| r.status == KeyStatus::Active),
+                Err(e) => {
+                    tracing::warn!(
+                        security_alert = true,
+                        did,
+                        key_id = %p,
+                        rotation_id = %record.rotation_id,
+                        error = %e,
+                        "a rotation predecessor's key record cannot be read; it is read as still \
+                         in force and the rotation's record is left open"
+                    );
+                    true
+                }
+            };
             if !active {
                 out_of_force.insert(p.clone());
             }

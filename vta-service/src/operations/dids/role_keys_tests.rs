@@ -1054,11 +1054,12 @@ async fn step_10f_no_readable_version_time_closes_nothing() {
     );
 }
 
-/// #3323 review L2: a predecessor whose key record cannot be read is an error,
-/// never "out of force": the batch fails and is retried, and a rotation of two
-/// predecessors is not closed while one may still be in use.
+/// #3323 review L2: a predecessor whose key record cannot be read is read as
+/// still in force, never "out": the activation goes on (it never stalls on the
+/// row), and a rotation of two predecessors is not closed while one may still
+/// be in use — its record stays open, for the history to read.
 #[tokio::test]
-async fn step_10f_an_unreadable_predecessor_record_is_an_error() {
+async fn step_10f_an_unreadable_predecessor_record_is_read_as_in_force() {
     let h = H::new().await;
     stored_rotation(&h).await;
     h.keys_ks
@@ -1069,8 +1070,10 @@ async fn step_10f_an_unreadable_predecessor_record_is_an_error() {
         .await
         .unwrap();
     let plan = ending_plan("retireKey", ROT_OLD, Some(&rfc3339(NOW + 10)));
-    assert!(end_with(&h, &plan).await.is_err());
-    assert!(stored(&h).await.ended.is_none());
+    end_with(&h, &plan)
+        .await
+        .expect("the activation is not stalled");
+    assert!(stored(&h).await.ended.is_none(), "left open");
 }
 
 /// #3323 review L3: a predecessor revoked past the overlap by a change that

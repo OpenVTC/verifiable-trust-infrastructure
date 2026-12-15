@@ -2618,7 +2618,8 @@ addition and the retirement), and with the start missing from the log
   aborts; one out at or after it ends nothing of this rotation (S1); otherwise
   the rotation ends once every predecessor is out (named by the change, or its
   key record absent or no longer `active`; a key record that cannot be read
-  fails the batch, never counts as out: #3323 review, L2, VTI-KEY-074). A
+  is read as still in force, alerted, never as out, so the record stays open
+  and the activation never stalls on it: #3323 review, L2, VTI-KEY-074). A
   predecessor revoked at or after `overlapUntil` by a change that ends nothing
   (another predecessor still in force) is noted on the record
   (`revokedPredecessors`), and the change that later ends the rotation records
@@ -2683,7 +2684,7 @@ addition and the retirement), and with the start missing from the log
   `step_10f_the_rotation_record_is_in_the_backup` (a real export, decrypted),
   `revoke::step_10f_a_revocation_closes_the_rotations_record`;
   `operations::dids::role_keys::tests::step_10f_no_readable_version_time_closes_nothing`,
-  `step_10f_an_unreadable_predecessor_record_is_an_error` and
+  `step_10f_an_unreadable_predecessor_record_is_read_as_in_force` and
   `step_10f_a_revocation_past_the_overlap_is_the_later_ends_cause`; and
   `vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only`
   (`startedAt` from the record; the L4 fallback with the record removed).
