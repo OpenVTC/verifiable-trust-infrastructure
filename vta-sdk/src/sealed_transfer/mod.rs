@@ -433,8 +433,10 @@ pub fn open_bundle_with_policy(
     expect_digest: Option<&str>,
     pinned_policy: PinnedOnlyPolicy,
 ) -> Result<OpenedBundle, SealedTransferError> {
-    if bundle.version != VERSION {
-        return Err(SealedTransferError::UnsupportedVersion(bundle.version));
+    match bundle.version {
+        VERSION => {}
+        VERSION_V2 => return Err(SealedTransferError::PostQuantumBundle),
+        other => return Err(SealedTransferError::UnsupportedVersion(other)),
     }
     open_inner(
         Opener::X25519(recipient_secret),
@@ -493,6 +495,78 @@ pub fn open_bundle_by_version(
         }
         (VERSION_V2, Some(sk)) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
         (other, _) => Err(SealedTransferError::UnsupportedVersion(other)),
+    }
+}
+
+/// The suite a consumer's own request asked the producer to seal under.
+///
+/// A consumer keeps only the 32-byte Ed25519 seed between writing a request
+/// and opening the bundle that answers it; persist this beside the seed (it
+/// serialises as `"v1"` / `"v2"`) and hand both to [`open_requested_bundle`],
+/// so the open cannot pick the wrong suite. The request itself also says:
+/// [`BootstrapRequest::requested_suite`],
+/// [`crate::provision_integration::BootstrapRequest::requested_suite`],
+/// [`crate::provision_integration::SignedEphemeralRequest::requested_suite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum RequestedSuite {
+    /// v1: X25519, the key derived from the seed's `did:key`
+    /// ([`ed25519_seed_to_x25519_secret`]). The request carried no KEM key.
+    V1,
+    /// v2: X-Wing (ML-KEM-768 + X25519), the key derived from the seed
+    /// ([`derive_xwing_keypair`]). The request carried it as its KEM key.
+    V2,
+}
+
+impl RequestedSuite {
+    /// The wire version a bundle answering this request must carry.
+    pub fn version(self) -> u8 {
+        match self {
+            Self::V1 => VERSION,
+            Self::V2 => VERSION_V2,
+        }
+    }
+
+    /// The suite for a wire version; any other version is refused.
+    pub fn from_version(version: u8) -> Result<Self, SealedTransferError> {
+        match version {
+            VERSION => Ok(Self::V1),
+            VERSION_V2 => Ok(Self::V2),
+            other => Err(SealedTransferError::UnsupportedVersion(other)),
+        }
+    }
+}
+
+/// Open the bundle that answers a consumer's own request, with the suite that
+/// request asked for, from the seed the consumer kept.
+///
+/// Derives the opening secret from `ed25519_seed` for `suite` — the X25519
+/// secret for [`RequestedSuite::V1`], the X-Wing secret for
+/// [`RequestedSuite::V2`] — and opens as [`open_bundle_with_policy`] /
+/// [`open_bundle_v2`] do. A v2 request **refuses a v1 bundle**
+/// ([`SealedTransferError::Downgrade`]): a relay could have stripped the
+/// request's KEM key. A v1 request refuses a v2 bundle
+/// ([`SealedTransferError::PostQuantumBundle`]).
+///
+/// This is the open for a consumer that **asked**. A recipient that published
+/// both keys and takes either uses [`open_bundle_by_version`].
+pub fn open_requested_bundle(
+    ed25519_seed: &[u8; 32],
+    suite: RequestedSuite,
+    bundle: &SealedBundle,
+    expect_digest: Option<&str>,
+    pinned_policy: PinnedOnlyPolicy,
+) -> Result<OpenedBundle, SealedTransferError> {
+    match suite {
+        RequestedSuite::V1 => {
+            let secret = ed25519_seed_to_x25519_secret(ed25519_seed);
+            open_bundle_with_policy(&secret, bundle, expect_digest, pinned_policy)
+        }
+        RequestedSuite::V2 => {
+            let (secret, _) = derive_xwing_keypair(ed25519_seed);
+            open_bundle_v2(&secret, bundle, expect_digest, pinned_policy)
+        }
     }
 }
 
@@ -1183,7 +1257,7 @@ mod tests {
                 &decoded,
                 Some(&digest)
             ),
-            Err(SealedTransferError::UnsupportedVersion(2))
+            Err(SealedTransferError::PostQuantumBundle)
         ));
     }
 
@@ -1308,5 +1382,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Seal `sample_payload` to what `req` asks for, as a producer does.
+    async fn seal_for(req: &BootstrapRequest) -> SealedBundle {
+        let store = InMemoryNonceStore::new();
+        seal_payload_to(
+            &req.recipient().unwrap(),
+            req.decode_nonce().unwrap(),
+            sample_assertion("did:key:zP".into()),
+            &sample_payload(),
+            &store,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A v1 request's bundle opens from the seed and the persisted suite.
+    #[tokio::test]
+    async fn a_v1_request_opens_its_v1_bundle_by_suite() {
+        let (seed, ed_pub) = generate_ed25519_keypair();
+        let req = BootstrapRequest::new(ed_pub, [6u8; 16], None);
+        let suite = req.requested_suite().unwrap();
+        assert_eq!(suite, RequestedSuite::V1);
+        let bundle = seal_for(&req).await;
+        let digest = bundle_digest(&bundle);
+        let opened = open_requested_bundle(
+            &seed,
+            suite,
+            &bundle,
+            Some(&digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .unwrap();
+        assert_eq!(opened.version, VERSION);
+        assert_eq!(opened.bundle_id, [6u8; 16]);
+    }
+
+    /// A v2 request's bundle opens from the seed and the persisted suite: the
+    /// X-Wing secret is derived from the seed, not supplied by the caller.
+    #[tokio::test]
+    async fn a_v2_request_opens_its_v2_bundle_by_suite() {
+        let (seed, _) = generate_ed25519_keypair();
+        let req = BootstrapRequest::new_v2(&seed, [7u8; 16], None);
+        let suite = req.requested_suite().unwrap();
+        assert_eq!(suite, RequestedSuite::V2);
+        let bundle = seal_for(&req).await;
+        let digest = bundle_digest(&bundle);
+        let opened = open_requested_bundle(
+            &seed,
+            suite,
+            &bundle,
+            Some(&digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .unwrap();
+        assert_eq!(opened.version, VERSION_V2);
+        assert_eq!(opened.bundle_id, [7u8; 16]);
+    }
+
+    /// A v2 request refuses a v1 bundle sealed to the same seed's X25519 key,
+    /// which it could open: a relay that stripped the KEM key must not
+    /// downgrade the transfer (post-quantum design note §5.3).
+    #[tokio::test]
+    async fn a_v2_request_refuses_a_v1_bundle_by_suite() {
+        let (seed, ed_pub) = generate_ed25519_keypair();
+        let stripped = BootstrapRequest::new(ed_pub, [8u8; 16], None);
+        let bundle = seal_for(&stripped).await;
+        let digest = bundle_digest(&bundle);
+        assert!(matches!(
+            open_requested_bundle(
+                &seed,
+                RequestedSuite::V2,
+                &bundle,
+                Some(&digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            ),
+            Err(SealedTransferError::Downgrade { asked: 2, got: 1 })
+        ));
+    }
+
+    /// The v1 open of a v2 bundle names the suite and the way to open it.
+    #[tokio::test]
+    async fn a_v1_open_of_a_v2_bundle_says_how_to_open_it() {
+        let (seed, _) = generate_ed25519_keypair();
+        let bundle = seal_for(&BootstrapRequest::new_v2(&seed, [9u8; 16], None)).await;
+        let digest = bundle_digest(&bundle);
+        let err = open_bundle(
+            &ed25519_seed_to_x25519_secret(&seed),
+            &bundle,
+            Some(&digest),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SealedTransferError::PostQuantumBundle));
+        let text = err.to_string();
+        for want in [
+            "version 2",
+            "post-quantum",
+            "the request it answers asked for post-quantum sealing",
+            "open_bundle_v2",
+            "open_requested_bundle",
+            "SignedEphemeralRequest::open_bundle",
+        ] {
+            assert!(text.contains(want), "{want:?} missing from: {text}");
+        }
+        assert!(matches!(
+            open_requested_bundle(
+                &seed,
+                RequestedSuite::V1,
+                &bundle,
+                Some(&digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            ),
+            Err(SealedTransferError::PostQuantumBundle)
+        ));
+    }
+
+    /// The suite persists beside the seed as `"v1"` / `"v2"`, and maps to and
+    /// from the wire version.
+    #[test]
+    fn the_requested_suite_persists_as_its_version_name() {
+        for (suite, name, version) in [
+            (RequestedSuite::V1, r#""v1""#, VERSION),
+            (RequestedSuite::V2, r#""v2""#, VERSION_V2),
+        ] {
+            assert_eq!(serde_json::to_string(&suite).unwrap(), name);
+            assert_eq!(serde_json::from_str::<RequestedSuite>(name).unwrap(), suite);
+            assert_eq!(suite.version(), version);
+            assert_eq!(RequestedSuite::from_version(version).unwrap(), suite);
+        }
+        assert!(matches!(
+            RequestedSuite::from_version(3),
+            Err(SealedTransferError::UnsupportedVersion(3))
+        ));
     }
 }

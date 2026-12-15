@@ -37,6 +37,19 @@ pub enum SealedTransferError {
     )]
     Downgrade { asked: u8, got: u8 },
 
+    /// The v1 (X25519) opener was handed a v2 (X-Wing) bundle: the request it
+    /// answers asked for post-quantum sealing, and only the X-Wing secret
+    /// derived from that request's seed opens it.
+    #[error(
+        "this is a version 2 (post-quantum, X-Wing) sealed bundle: the request it answers \
+         asked for post-quantum sealing, so the version 1 opener (open_bundle) has no key for \
+         it. Open it with open_requested_bundle(seed, RequestedSuite::V2, ..) or \
+         SignedEphemeralRequest::open_bundle, which use the suite the request asked for, or \
+         with open_bundle_v2 and the X-Wing secret derived from the request's seed \
+         (derive_xwing_keypair)"
+    )]
+    PostQuantumBundle,
+
     #[error("missing chunk(s) for bundle: have {have}, expected {expected}")]
     MissingChunks { have: usize, expected: usize },
 
