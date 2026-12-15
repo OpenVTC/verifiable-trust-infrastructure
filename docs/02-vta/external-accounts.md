@@ -13,7 +13,8 @@ Wire surface: the `external/*/0.1` Trust Tasks.
 | Model | Served | What a consumer gets |
 |---|---|---|
 | `s3-static-presign` (R2, B2, MinIO, any S3-compatible store) | yes | one presigned URL per issuance: one method, one object, minutes |
-| `gcp-wif-pinned`, `aws-roles-anywhere`, `azure-cert`, `oauth2-private-key-jwt`, `sui-signer`, `static-secret` | not yet | — `create` refuses them with `external:invalidSettings` (`details.member: "model"`) |
+| `static-secret`, driver `stripe-shared-payment-token` (on the `payments` branch) | yes | nothing: the VTA's own payments subsystem uses the key ([agent payments](payments.md)); `issue` serves no consumer |
+| `gcp-wif-pinned`, `aws-roles-anywhere`, `azure-cert`, `oauth2-private-key-jwt`, `sui-signer`, `static-secret` with any other driver | not yet | — `create` refuses them with `external:invalidSettings` (`details.member: "model"`) |
 
 ## Walkthrough: an R2 bucket for a VTC's data rooms
 

@@ -168,6 +168,10 @@ How to operate, deploy, and integrate against a VTA.
 - **[External accounts](02-vta/external-accounts.md)** — identities a VTA
   holds at clouds and third-party services (an S3-compatible bucket), used by
   bound integrations only through short-lived, sealed credentials.
+- **[Agent payments](02-vta/payments.md)** — draft, on the `payments` branch:
+  building and configuring a VTA that pays for an agent, holding the Stripe
+  key as an external account's secret, the seven capabilities, and the
+  assistant's tools.
 - **[Claim-type registry](02-vta/claim-type-registry.md)** — the types a
   holder's attributes carry, and the sensitivity and disclosure each implies.
 - **[Contacts](02-vta/contacts.md)** — what peers disclosed, filed per
