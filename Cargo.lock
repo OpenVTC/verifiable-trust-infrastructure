@@ -224,9 +224,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-did-resolver-cache-sdk"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7657f7cc58009f2481a18314c125ec5d3ed6c903a21124128762d73a316292ee"
+checksum = "ab61155491e8dc56609a86e7cd5977512ebcd46e6a8b4d4e8c6171ceb2e208bf"
 dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-traits",
@@ -237,7 +237,7 @@ dependencies = [
  "ahash",
  "base64 0.23.1",
  "did-scid",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "highway",
  "moka",
  "rand 0.10.2",
@@ -482,7 +482,7 @@ dependencies = [
  "chrono",
  "clap",
  "dashmap",
- "didwebvh-rs",
+ "didwebvh-rs 0.10.2",
  "futures-util",
  "governor",
  "hostname",
@@ -3456,7 +3456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3696,12 +3696,12 @@ dependencies = [
 
 [[package]]
 name = "did-scid"
-version = "0.8.0"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2981c2c397d79e8f5a0eba05e7af27cc76f3437c289e5eb57201478482eaab5"
+checksum = "727893ab1f7399b394bdfc942fda09e961dac3b863190ea80d92c3bbe7c4617e"
 dependencies = [
  "affinidi-did-common",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -3729,6 +3729,35 @@ name = "didwebvh-rs"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ace3497b73dbef8b91bf8b10b0069d1cf10fe9c9b71bad0847f79ff709aa936d"
+dependencies = [
+ "affinidi-data-integrity",
+ "affinidi-did-common",
+ "affinidi-encoding",
+ "affinidi-secrets-resolver",
+ "affinidi-time",
+ "ahash",
+ "async-trait",
+ "base58",
+ "futures-util",
+ "getrandom 0.4.3",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "serde_with",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "didwebvh-rs"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "540e4160bb811b53c46f47a4dde91f4a071223e265aecd6ce469146a9703329f"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
@@ -12070,7 +12099,7 @@ dependencies = [
  "coset 0.4.2",
  "curve25519-dalek 5.1.0",
  "dbus-secret-service-keyring-store",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "dirs",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
@@ -12149,7 +12178,7 @@ dependencies = [
  "clap",
  "coset 0.4.2",
  "dialoguer",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "dirs",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
@@ -12305,7 +12334,7 @@ dependencies = [
  "cbc 0.2.1",
  "chrono",
  "ciborium",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "hex",
  "hmac 0.13.0",
  "libc",
@@ -12512,7 +12541,7 @@ dependencies = [
  "ciborium",
  "clap",
  "dialoguer",
- "didwebvh-rs",
+ "didwebvh-rs 0.11.0",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
  "fjall",
