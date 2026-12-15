@@ -78,8 +78,7 @@ use crate::server::AppState;
 use crate::store::KeyspaceHandle;
 use vta_sdk::provision_integration::{
     AdminOfClaim, OperatorOfClaim, VerifiedBootstrapRequest, VtaAuthorizationClaim,
-    credential::{VtaAuthorizationParams, issue_vta_authorization_credential_with_signer},
-    http::AdminScope,
+    credential::VtaAuthorizationParams, http::AdminScope,
 };
 use vta_sdk::sealed_transfer::{
     SealedPayloadV1,
@@ -127,6 +126,12 @@ pub struct ProvisionIntegrationDeps {
     pub webs_ks: KeyspaceHandle,
     /// Sealed-bundle nonce store, for replay protection.
     pub sealed_nonces_ks: KeyspaceHandle,
+    /// VTA-minted key material, signed with in place: the attestation door
+    /// (`operations::did_attest`) signs the authorization credential through
+    /// the oracle at level 2 or 3.
+    pub internal_ks: KeyspaceHandle,
+    /// Where the attestation door records what it signed (VTI-VTA-006).
+    pub issued_credentials_ks: KeyspaceHandle,
     /// Derivation through the custody doors (`AppState::key_engine`).
     pub key_engine: Arc<crate::keys::engine::KeyEngine>,
     pub config: Arc<RwLock<AppConfig>>,
@@ -146,6 +151,8 @@ impl From<&AppState> for ProvisionIntegrationDeps {
             webvh_ks: state.webvh_ks.clone(),
             webs_ks: state.webs_ks.clone(),
             sealed_nonces_ks: state.sealed_nonces_ks.clone(),
+            internal_ks: state.internal_ks.clone(),
+            issued_credentials_ks: state.issued_credentials_ks.clone(),
             key_engine: state.key_engine.clone(),
             config: state.config.clone(),
             did_resolver: state.did_resolver.clone(),
@@ -178,6 +185,13 @@ pub struct ProvisionIntegrationParams {
     /// Override for the VC's `validUntil` window. Defaults to 1 hour
     /// per [`vta_sdk::provision_integration::credential::DEFAULT_VALIDITY`].
     pub vc_validity: Option<Duration>,
+    /// The `id` of the `provision/integration` document this provisioning
+    /// answers, recorded with the authorization credential when the VTA's own
+    /// identity signs it through its attestation door (`vta/dids/attest/0.1`,
+    /// *Recording*). `None` offline.
+    pub origin_id: Option<String>,
+    /// The Type URI of that document; `None` offline.
+    pub origin_task: Option<String>,
 }
 
 /// Output of [`provision_integration`] — the armored bundle plus the
@@ -273,6 +287,8 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     webs_hosts: &W,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     let ProvisionIntegrationParams {
+        origin_id,
+        origin_task,
         request,
         context,
         admin_scope,
@@ -296,6 +312,18 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
 
     // ── 1. Preconditions ────────────────────────────────────────────
     preconditions::preconditions(state, auth, &context, admin_scope, &request).await?;
+    // At level 2 or 3 the authorization credential is an attestation artefact
+    // of this VTA's own identity, and the caller must hold `sign-attestation`
+    // for it itself (vta/dids/attest/0.1, *The VTA's own identity*;
+    // VTI-VTA-009): refused here, before anything is minted (R2.1).
+    let origin = vta_keys::ProvisionOrigin {
+        task: origin_task.as_deref(),
+        id: origin_id.as_deref(),
+    };
+    let own_did = state.config.read().await.vta_did.clone();
+    if let Some(own_did) = own_did.as_deref() {
+        vta_keys::require_attestation_authority(state, auth, own_did, origin).await?;
+    }
 
     // ── 2. Dispatch on the bootstrap intent ─────────────────────────
     //
@@ -322,6 +350,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             &client_did,
             &client_x25519_pub,
             &recipient,
+            origin,
         )
         .await;
     }
@@ -935,12 +964,8 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     // `#sealed-transfer-0` signs the sealed-transfer producer assertion
     // below. Keeping them disjoint means a leak of one doesn't void the
     // other and each can rotate independently.
-    let vc_issuer = vta_keys::load_vta_vc_issuance_signer(state, &vta_did).await?;
-    let vc = issue_vta_authorization_credential_with_signer(&vc_issuer, vc_params)
-        .await
-        .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
     let vc_value =
-        serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
+        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     // ── 7. Build VtaTrustBundle — VTA DID doc + log ──────────────────
     let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
@@ -1208,6 +1233,7 @@ async fn register_admin(
         &state.contexts_ks,
         auth,
         super::acl::CreateAclParams {
+            attestation_grants: Vec::new(),
             did: admin_did.to_string(),
             role: Role::Admin,
             label,
@@ -1489,6 +1515,7 @@ async fn provision_admin_rotation(
     client_did: &str,
     client_x25519_pub: &[u8; 32],
     recipient: &vta_sdk::sealed_transfer::Recipient,
+    origin: vta_keys::ProvisionOrigin<'_>,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     // Extract the admin template ref (mandatory in this variant).
     let admin_template_ref =
@@ -1556,12 +1583,8 @@ async fn provision_admin_rotation(
         vc_params = vc_params.with_validity(validity);
     }
 
-    let vc_issuer = vta_keys::load_vta_vc_issuance_signer(state, &vta_did).await?;
-    let vc = issue_vta_authorization_credential_with_signer(&vc_issuer, vc_params)
-        .await
-        .map_err(|e| AppError::Internal(format!("issue VTA authorization VC: {e}")))?;
     let vc_value =
-        serde_json::to_value(&vc).map_err(|e| AppError::Internal(format!("serialize VC: {e}")))?;
+        vta_keys::issue_authorization_credential(state, auth, &vta_did, vc_params, origin).await?;
 
     // ── 5. VTA trust bundle for offline VC verification at first boot
     let vta_trust = vta_keys::load_vta_trust_bundle(state, &vta_did).await?;
@@ -2268,6 +2291,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "prod-mediator".into(),
                 admin_scope: AdminScope::Context,
@@ -2319,6 +2344,8 @@ mod tests {
             &deps,
             &super_admin_claims(),
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "verifier".into(),
                 admin_scope: AdminScope::Context,
@@ -2401,6 +2428,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "prod-mediator".into(),
                 admin_scope: AdminScope::Context,
@@ -2446,6 +2475,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "prod-mediator".into(),
                 admin_scope: AdminScope::Context,
@@ -2545,6 +2576,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "signer-ctx".into(),
                 admin_scope: AdminScope::Context,
@@ -2652,6 +2685,8 @@ mod tests {
                 &deps,
                 &super_admin_claims(),
                 ProvisionIntegrationParams {
+                    origin_id: None,
+                    origin_task: None,
                     request,
                     context: "signer-ctx".into(),
                     admin_scope: AdminScope::Context,
@@ -2707,6 +2742,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "agents".into(),
                 admin_scope: AdminScope::Context,
@@ -2823,6 +2860,8 @@ mod tests {
             &deps,
             &super_admin_claims(),
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "agents".into(),
                 admin_scope: AdminScope::Context,
@@ -2880,6 +2919,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "agents".into(),
                 admin_scope: AdminScope::Context,
@@ -2974,6 +3015,8 @@ mod tests {
             &deps,
             &super_admin_claims(),
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "hybrid".into(),
                 admin_scope: AdminScope::Context,
@@ -3067,6 +3110,8 @@ mod tests {
             &deps,
             &super_admin_claims(),
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "classic".into(),
                 admin_scope: AdminScope::Context,
@@ -3123,6 +3168,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "prod-mediator".into(),
                 admin_scope: AdminScope::Context,
@@ -3215,6 +3262,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request: signed_admin_rotation_request("vta-admin", "ctx-1").await,
                 context: "ctx-1".into(),
                 admin_scope: AdminScope::Context,
@@ -3255,6 +3304,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-1".into(),
                 admin_scope: AdminScope::Context,
@@ -3380,6 +3431,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-swap".into(),
                 admin_scope: AdminScope::Context,
@@ -3477,6 +3530,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-eph".into(),
                 admin_scope: AdminScope::Context,
@@ -3552,6 +3607,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-eph".into(),
                 admin_scope: AdminScope::Context,
@@ -3594,6 +3651,7 @@ mod tests {
             &deps.contexts_ks,
             &super_admin_claims(),
             crate::operations::acl::CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: client_did.clone(),
                 role: crate::acl::Role::Admin,
                 allowed_contexts: vec!["ctx-eph".into()],
@@ -3612,6 +3670,8 @@ mod tests {
             ..super_admin_claims()
         };
         let params = || ProvisionIntegrationParams {
+            origin_id: None,
+            origin_task: None,
             request: request.clone(),
             context: "ctx-eph".into(),
             admin_scope: AdminScope::Context,
@@ -3660,6 +3720,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "webvh".into(),
                 admin_scope: AdminScope::Context,
@@ -3702,6 +3764,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-relayer".into(),
                 admin_scope: AdminScope::Context,
@@ -3758,6 +3822,8 @@ mod tests {
             &deps,
             &auth,
             ProvisionIntegrationParams {
+                origin_id: None,
+                origin_task: None,
                 request,
                 context: "ctx-2".into(),
                 admin_scope: AdminScope::Context,

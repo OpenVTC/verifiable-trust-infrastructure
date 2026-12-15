@@ -204,8 +204,10 @@ generated keys, `ProtectionClass`).
 **The use gates on a bound key** landed before step 7
 (`vta_key_roles::key_use`, applied by `key_custody::require_key_use`): an
 `attestation` key signs only an attestation artefact of its own identity
-(VTI-VTA-009) — and since no operation yet parses one (Appendix F, the
-VTI-VTA-009 row), it signs nothing; an `update` key signs only its own
+(VTI-VTA-009), and only through `vta/dids/attest/0.1`
+(`operations::did_attest`), which parses one (the Appendix F row for
+VTI-VTA-009 / VTI-KEY-111 is narrowed accordingly, dtgwg-vti-spec#189); an
+`update` key signs only its own
 identity's history (VTI-KEY-113); an `operational` key signs through the
 general doors and its identity's messaging, never a history entry; a
 `messaging` key serves only its identity's messaging. The signing oracle's
@@ -213,13 +215,15 @@ chokepoint (every `keys/sign*` task and a room's credentials), the holder-key
 doors, the vault entry signer, the collection loader and the `did:webs` signer
 call it; a `keys/sign*` refusal is each task's `failedPrecondition`. Building a
 new `did:webvh` from caller-named keys refuses a bound key outright
-(`require_unbound`). Not gated, because no caller chooses the key: the VTA's own
-keys (`self_keys` — its issuer and provisioning signers, its boot-time
-DIDComm/TSP secrets) and `derive-and-sign*`, confined to `m/26'/9'`. The
-`did:webvh` key-role update of step 8 must call the gate with
-`KeyUse::HistoryEntry`, and a VTA raising its own identity must route its
-credential issuance through the attestation operation rather than the
-self-key signer.
+(`require_unbound`). Not gated by role, because no caller chooses the key:
+the VTA's own keys (`self_keys` — its boot-time DIDComm/TSP secrets) and
+`derive-and-sign*`, confined to `m/26'/9'`; but the internal loaders refuse an
+`update` and an `attestation` key (`require_internally_loadable`). The
+`did:webvh` key-role update of step 8 calls the gate with
+`KeyUse::HistoryEntry`, and a VTA whose own identity is at level 2 or 3 issues
+its credentials and provisioning's authorization credential through the
+attestation door, from their caller, rather than the self-key signer
+(post-quantum design note, step 9 slice 4).
 
 **Step 7, as built (level 2, creation).** The pinned versions are
 `vta/dids/create/1.2` and `vta/did-templates/*/3.2` (template `schemaVersion`

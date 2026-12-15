@@ -34,6 +34,7 @@ pub mod contexts;
 pub mod credential_exchange;
 pub mod credentials;
 pub mod device;
+pub mod did_attest;
 pub mod did_peer;
 pub mod did_templates;
 /// `did:webs` persona, relationship and integration DIDs

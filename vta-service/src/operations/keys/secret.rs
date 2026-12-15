@@ -612,10 +612,11 @@ pub async fn get_key_secret_internal(
         channel,
     )
     .await?;
-    // Nor an `update` key: it signs only entries in its identity's history,
-    // through the history signer, and a process that loaded it here could
-    // write that history (VTI-KEY-113).
-    crate::operations::key_custody::require_not_update_key(
+    // Nor an `update` key, which signs only entries in its identity's history
+    // through the history signer (VTI-KEY-113), nor an `attestation` key,
+    // which signs only attestation artefacts through `vta/dids/attest`
+    // (VTI-VTA-009): a process that loaded either here could sign as it.
+    crate::operations::key_custody::require_internally_loadable(
         keys_ks,
         audit,
         &authority.audit_actor(),
@@ -821,9 +822,9 @@ pub async fn get_key_signer_internal<'a>(
         channel,
     )
     .await?;
-    // Nor an `update` key, which signs only its identity's history, through
-    // the history signer (VTI-KEY-113).
-    crate::operations::key_custody::require_not_update_key(
+    // Nor an `update` key (VTI-KEY-113) or an `attestation` key
+    // (VTI-VTA-009): each signs only through its own door.
+    crate::operations::key_custody::require_internally_loadable(
         keys_ks,
         audit,
         &authority.audit_actor(),

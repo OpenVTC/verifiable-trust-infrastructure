@@ -99,6 +99,18 @@ true at the VTA:
    Mint it with `pnm did-mgmt dids create --template swiyu-verifier` and hand
    it to the VTC with `pnm keys bundle` → `vtc oid4vp install`, or keep its key
    in the VTA with `vtc oid4vp attach` (`docs/03-vtc/oid4vp-verifier.md`).
+5. **At key assurance level 2 or 3, the caller holds `sign-attestation`
+   for the VTA's own identity.** When the VTA's own DID has an `attestation`
+   role, the authorization credential is an attestation artefact of that
+   identity, signed through `vta/dids/attest/0.1` from the caller of the
+   provisioning (VTI-VTA-009, Appendix C.2). For the VTA's own identity only an
+   administrator with unrestricted act scope holds the capability by its role,
+   so in practice provisioning then runs from a super-admin's session. A
+   context administrator is refused (403) before anything is minted, the
+   refusal is audited as `did.attest`, and the error names the fix. A
+   super-admin whose own entry was narrowed past `sign-attestation` is refused
+   the same way; another super-admin restores it with
+   `pnm acl update <did> --capabilities-all`. At level 1 nothing changes.
 
 Integrations do not rotate keys on their own. The VTA mints the
 integration's signing and key-agreement keys once, at provisioning
@@ -935,6 +947,15 @@ pub struct VtaTrustBundle {
 
 `credentialStatus` is deliberately absent — this VC is not revocable
 via a status list. Lifecycle is entirely expiry-based.
+
+At key assurance level 2 or 3 the VTA signs this credential with every
+active key of its own identity's `attestation` role, so `proof` is an array
+(a proof set: `eddsa-jcs-2022` and `mldsa44-jcs-2024` with the built-in
+templates), or an object when the role holds one key. Each signing is
+recorded (`did.attest`, and a record naming the provisioning task, the
+caller and the credential's digest — never the credential). A verifier holds
+the set to the VTA's DID document (`verify_vta_authorization_credential_against`,
+VTI-KEY-100 – 102, VTI-KEY-222).
 
 `credentialSubject.id` is **the long-term admin DID** — equal to
 `client_did` when no rollover was requested, or to the VTA-minted

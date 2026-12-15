@@ -458,6 +458,16 @@ pub async fn resolve_orphaned_marks(
         // claim at a time: the first whose plan is gone; the others stand.
         let mut orphan = None;
         for owner in mark.owners() {
+            // A did:webs role-key rotation's claim is resolved by its staged
+            // rotation (committed or discarded), never here: this reconciler
+            // reads only did:webvh heads, and would retire a key whose
+            // rotation the host refused (VTI-KEY-125).
+            if owner
+                .preview_id
+                .starts_with(crate::operations::dids::role_keys::WEBS_ROLE_ROTATION_PREFIX)
+            {
+                continue;
+            }
             if !plan_exists(&plans, &owner.preview_id).await? {
                 orphan = Some(owner);
                 break;

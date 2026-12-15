@@ -200,13 +200,14 @@ fn every_allowed_entry_states_a_reason() {
     }
 }
 
-/// VTI-KEY-113: both internal-authority loaders refuse an `update` key
-/// (`key_custody::require_not_update_key`), and that gate refuses the role.
-/// An `update` key signs only its identity's history, through the history
-/// signer; a loader that handed it out would let the VTA write that history
-/// by any path.
+/// VTI-KEY-113, VTI-VTA-009: both internal-authority loaders pass
+/// `key_custody::require_internally_loadable`, and that gate refuses an
+/// `update` and an `attestation` key. An `update` key signs only its
+/// identity's history, through the history signer; an `attestation` key only
+/// attestation artefacts, through `vta/dids/attest`. A loader that handed
+/// either out would let the VTA sign as that role by any path.
 #[test]
-fn vti_key_113_the_internal_loaders_refuse_an_update_key() {
+fn vti_key_113_vti_vta_009_the_internal_loaders_refuse_update_and_attestation_keys() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace root");
@@ -216,16 +217,20 @@ fn vti_key_113_the_internal_loaders_refuse_an_update_key() {
         let body = function_body(&secret, &format!("pub async fn {loader}"))
             .unwrap_or_else(|| panic!("{loader} is not in keys/secret.rs"));
         assert!(
-            count_calls(body, "require_not_update_key(") == 1,
-            "{loader} must pass key_custody::require_not_update_key (VTI-KEY-113)"
+            count_calls(body, "require_internally_loadable(") == 1,
+            "{loader} must pass key_custody::require_internally_loadable (VTI-KEY-113)"
         );
     }
     let custody = read("vta-service/src/operations/key_custody.rs");
-    let gate = function_body(&custody, "pub async fn require_not_update_key")
-        .expect("key_custody::require_not_update_key");
+    let gate = function_body(&custody, "pub async fn require_internally_loadable")
+        .expect("key_custody::require_internally_loadable");
     assert!(
         gate.contains("IdentityKeyRole::Update"),
-        "require_not_update_key must refuse the update role"
+        "require_internally_loadable must refuse the update role"
+    );
+    assert!(
+        gate.contains("IdentityKeyRole::Attestation"),
+        "require_internally_loadable must refuse the attestation role (VTI-VTA-009)"
     );
 }
 

@@ -298,14 +298,15 @@ async fn vti_vta_009_messaging_never_loads_attestation_or_update_keys() {
 
 /// VTI-KEY-113, VTI-VTA-009: the VTA's internal-authority loaders
 /// (`get_key_secret_internal`, `get_key_signer_internal`) refuse a key bound
-/// to `update`, each refusal audited: an `update` key signs only its own
-/// identity's history, through the history signer. No other role is refused
-/// by this gate: an `attestation` key still loads for the VTA's own credential
-/// issuance until the attestation-artefact door (VTI-VTA-009) exists, and
-/// whatever else a loader refuses (an algorithm the signer does not sign
-/// with) is not a key-role refusal.
+/// to `update` or `attestation`, each refusal audited: an `update` key signs
+/// only its own identity's history, through the history signer, and an
+/// `attestation` key only its identity's attestation artefacts, through
+/// `vta/dids/attest`. Every other role loads (whatever else a loader refuses,
+/// an algorithm the signer does not sign with, is not a key-role refusal).
+/// Inverts #3330's tripwire, which pinned an attestation key as still loading
+/// until the attestation door existed.
 #[tokio::test]
-async fn vti_key_113_the_internal_loaders_refuse_an_update_key() {
+async fn vti_key_113_vti_vta_009_the_internal_loaders_refuse_update_and_attestation_keys() {
     use crate::operations::internal_authority::InternalAuthority;
     let h = H::new().await;
     let (pending, ids) = published(&h).await;
@@ -340,19 +341,13 @@ async fn vti_key_113_the_internal_loaders_refuse_an_update_key() {
             let refused = outcome.as_ref().is_err_and(is_key_role_refusal);
             assert_eq!(
                 refused,
-                key.role == "update",
+                key.role == "update" || key.role == "attestation",
                 "{door} loader, {} key: {outcome:?}",
                 key.role
             );
         }
-        if key.role == "update" {
+        if key.role == "update" || key.role == "attestation" {
             assert_eq!(refusals(&h), before + 2, "both refusals are audited");
-        }
-        if key.role == "attestation" && key.key_type == KeyType::Ed25519 {
-            assert!(
-                signer.is_ok(),
-                "VC issuance still loads an Ed25519 attestation key: {signer:?}"
-            );
         }
     }
 }

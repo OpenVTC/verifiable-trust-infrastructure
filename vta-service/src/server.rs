@@ -797,6 +797,36 @@ pub async fn build_app_state(
         }
     }
 
+    // A role-key rotation of this VTA's own did:webs left staged by a failure
+    // after its publish: its replaced keys are held out of force, so the keys
+    // loaded below would be the held stream's and refused. Committed here,
+    // before they load, and published again by the first boot's publish —
+    // never the replaced keys brought back (VTI-KEY-125, VTI-VTA-009). A
+    // failure stops boot: the VTA would come up as an identity it cannot act
+    // as.
+    #[cfg(feature = "webs")]
+    match crate::operations::did_webs::commit_own_staged_role_rotation(
+        &keys_ks,
+        &webs_ks,
+        config.vta_did.as_deref(),
+    )
+    .await
+    {
+        Ok(false) => {}
+        Ok(true) => warn!(
+            did = config.vta_did.as_deref().unwrap_or_default(),
+            "committed a role-key rotation of this VTA's own did:webs that a failure left \
+             staged; its replaced keys are revoked, and its key event stream is published again \
+             before messaging starts"
+        ),
+        Err(e) => {
+            return Err(AppError::Internal(format!(
+                "a staged role-key rotation of this VTA's own did:webs could not be committed: \
+                 {e}"
+            )));
+        }
+    }
+
     // A staged did:webs rotation is finished by publishing it again, which
     // needs its host: the next write to the DID does that before anything
     // else (vta/webs/dids, CONVENTIONS §6). Say which are waiting.
@@ -1557,6 +1587,24 @@ pub async fn run_with(
             )
             .await?
         };
+
+        // Every held did:webs key-role identity's role keys bound to their
+        // roles before anything is served, so its `attestation` key signs only
+        // through `vta/dids/attest` (VTI-VTA-009). Mint binds them; this binds
+        // those minted before it did, and one whose mint died between the
+        // record and the bindings (R2.1). A key it cannot bind is refused
+        // for every use; the VTA's own identity unbindable, or a store
+        // failure, stops boot.
+        #[cfg(feature = "webs")]
+        {
+            let own_did = app_state.config.read().await.vta_did.clone();
+            crate::operations::did_webs::bindings::bind_held_role_keys(
+                &app_state.keys_ks,
+                &app_state.webs_ks,
+                own_did.as_deref(),
+            )
+            .await?;
+        }
 
         // A did:webs VTA minted by setup is published here, at its first boot:
         // registered at its host on its own authority, before messaging starts
@@ -3968,6 +4016,18 @@ async fn publish_own_webs_identity(state: &AppState) {
     match crate::operations::did_webs::publish_own_identity(&state.webs_ks, &vta_did, &host).await {
         Ok(true) => info!(did = %vta_did, "published this VTA's did:webs at its host"),
         Ok(false) => {}
+        // After this boot committed a staged role-key rotation
+        // (`commit_own_staged_role_rotation`), the identity is registered
+        // already: what failed is the republish, not a self-registration.
+        Err(e) if crate::operations::did_webs::own_rotation_republish() => error!(
+            security_alert = true,
+            did = %vta_did,
+            server = %server.did,
+            error = %e,
+            "could not publish this VTA's committed did:webs key event stream again; the host \
+             is unreachable or refused it, so it may still serve the stream before the rotation, \
+             whose replaced keys this VTA no longer uses. Retried at the next boot"
+        ),
         Err(e) => error!(
             did = %vta_did,
             server = %server.did,

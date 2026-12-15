@@ -1007,29 +1007,31 @@ pub async fn require_unbound(
     Err(refuse_key_use(audit_sink, actor, key_id, &binding, &reason, channel).await)
 }
 
-/// Require that `key_id` is not an `update` key: for the internal-authority
-/// loaders (`keys::get_key_secret_internal`, `keys::get_key_signer_internal`),
-/// which hand the VTA a key to sign or decrypt with as it chooses.
+/// Require that `key_id` is neither an `update` nor an `attestation` key: for
+/// the internal-authority loaders (`keys::get_key_secret_internal`,
+/// `keys::get_key_signer_internal`), which hand the VTA a key to sign or
+/// decrypt with as it chooses.
 ///
 /// An `update` key signs only entries in its own identity's verifiable
 /// history, through the history signers' own door
 /// (`keys::sign_history_entry`, [`require_bound_key_use`] with
 /// [`vta_key_roles::key_use::KeyUse::HistoryEntry`]). A process holding it
-/// through a general loader could write that history (VTI-KEY-113), so the
-/// loaders refuse it. A custodian record this VTA cannot read, or whose role
-/// it does not register, is refused too (VTI-KEY-074). An unbound key passes.
+/// through a general loader could write that history (VTI-KEY-113).
 ///
-/// An `attestation` key is deliberately **not** refused here yet. The VTA
-/// issues its own credentials (`vta/credentials/issue`, the provisioning
-/// `VtaAuthorizationCredential`) by loading its signing key through these
-/// loaders, and the attestation-artefact operation that is to take that over
-/// (VTI-VTA-009) waits on its upstream Trust Task. Refusing it now would stop
-/// issuance on a key-role VTA. Its other uses are already held to the role at
-/// their own doors ([`require_key_use`], [`require_own_operational_key`]).
+/// An `attestation` key signs only attestation artefacts, through their one
+/// door (`vta/dids/attest/0.1`, `operations::did_attest`), which parses the
+/// artefact, checks the caller's `sign-attestation`, signs with every active
+/// attestation key and records the signing (VTI-VTA-009). A loader handing
+/// one out would be the unconstrained signer that door exists to rule out;
+/// the VTA's own credential issuance and provisioning's authorization
+/// credential go through the door at level 2 or 3 instead.
+///
+/// A custodian record this VTA cannot read, or whose role it does not
+/// register, is refused too (VTI-KEY-074). An unbound key passes.
 ///
 /// A refusal is audited as [`KEY_ROLE_USE_REFUSED_ACTION`] and logged with
 /// `security_alert = true`.
-pub async fn require_not_update_key(
+pub async fn require_internally_loadable(
     keys_ks: &KeyspaceHandle,
     audit_sink: &vta_audit::SharedAuditSink,
     actor: &str,
@@ -1051,6 +1053,12 @@ pub async fn require_not_update_key(
             "the key is the `update` key of {} and signs only entries in that identity's \
              history, through the history signer; the VTA's internal loaders never load it \
              (VTI-KEY-113)",
+            binding.did
+        ),
+        Some(IdentityKeyRole::Attestation) => format!(
+            "the key is an `attestation` key of {} and signs only that identity's attestation \
+             artefacts, through vta/dids/attest; the VTA's internal loaders never load it \
+             (VTI-VTA-009)",
             binding.did
         ),
         Some(_) => return Ok(()),

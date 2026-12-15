@@ -37,7 +37,7 @@ use crate::error::AppError;
 use crate::keys::{self, KeyType, store_key};
 use crate::operations::protocol::document::{TSP_SERVICE_FRAGMENT, TSP_SERVICE_TYPE};
 use crate::store::KeyspaceHandle;
-use crate::webs_store::{self, StagedRotation, WebsDidRecord};
+use crate::webs_store::{self, StagedRoleKey, StagedRoleRotation, StagedRotation, WebsDidRecord};
 use vta_sdk::protocol::matching::DIDCOMM_SERVICE_TYPE;
 
 /// The version a write is based on: `<sn>:<said>` of the latest committed
@@ -355,6 +355,17 @@ async fn complete_staged<H: WebsHost>(
     host: &H,
     record: WebsDidRecord,
 ) -> Result<(WebsDidRecord, Option<String>), WebsError> {
+    // A role-key rotation left staged (its replaced keys held out of force)
+    // is published again and committed first (VTI-KEY-125). A refusal now
+    // withdraws nothing: the event may have been taken by the publish that
+    // failed, so its keys stay refused and the write is refused with it.
+    let record = match record.staged_roles.as_ref() {
+        Some(staged) => {
+            publish(host, &record, &staged.keri_cesr).await?;
+            commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await?
+        }
+        None => record,
+    };
     let Some(staged) = record.staged.as_ref() else {
         return Ok((record, None));
     };
@@ -369,7 +380,7 @@ pub async fn staged_webs_rotations(webs_ks: &KeyspaceHandle) -> Result<Vec<Strin
     Ok(webs_store::list(webs_ks)
         .await?
         .into_iter()
-        .filter(|r| r.staged.is_some())
+        .filter(|r| r.staged.is_some() || r.staged_roles.is_some())
         .map(|r| r.did)
         .collect())
 }
@@ -815,8 +826,12 @@ pub struct RotateRoleKeysResult {
 /// of the log (VTI-KEY-071), and the messaging key is the X25519 image of an
 /// Ed25519 key on its own path that is published nowhere (VTI-KEY-184).
 ///
-/// Published before it is recorded (R2.1); the host's refusal leaves the
-/// record as it was.
+/// Staged and its replaced keys taken out of force before it is published,
+/// published before it is recorded (R2.1, VTI-KEY-125): the host's refusal,
+/// with the host serving a stream without the event, withdraws it and leaves
+/// the keys as they were; any other failure from the
+/// publish on leaves the replaced keys refused and the event staged, for the
+/// next write (or, for this VTA's own identity, the next boot) to commit.
 ///
 /// # Errors
 /// `NotFound`; `Conflict` (`deactivated`, `versionConflict`); `Validation`
@@ -951,23 +966,37 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     drop(signer);
     let (artifacts, state) = updated.into_parts();
 
-    // ── Publish, then commit (R2.1) ────────────────────────────────────
-    publish(host, &record, &artifacts.keri_cesr).await?;
-    // This VTA's own identity (`record.did`, the canonical form `held`
-    // returned). Its signers hold the keys boot loaded: the shared resolver
-    // (reply proofs, the bridge's document signer, the audit checkpoint) and
-    // the live messaging session's own copy (DIDComm authcrypt, TSP sealing
-    // and signing). A retired key is used for nothing (VTI-KEY-125), and a
-    // retiring messaging key encrypts nothing (VTI-KEY-122), so every replaced
-    // key leaves every holder now — straight after the publish that removed
-    // it, before any record is written, so no failed write returns with it
-    // still live. Until the restart loads the new keys under their new ids,
-    // the VTA signs, encrypts and decrypts nothing as itself with them — a
-    // reply it cannot sign names itself as such, a checkpoint is skipped, a
-    // DIDComm or TSP send fails — rather than use a retired key. The replaced
-    // messaging key so also decrypts nothing more sent to it: availability
-    // given up, not a rule.
+    // ── Stage, take the replaced keys out of force, publish, commit ───────
+    // (R2.1, VTI-KEY-125, VTI-VTA-009.) The event is staged in the record
+    // with everything its commit needs, and the `attestation` and
+    // `operational` keys it replaces are held out of force by `retire_pending`
+    // marks it owns — both before the publish. From the publish on, a failure
+    // at any step (the bindings, a key record, a revocation, the record) leaves
+    // the replaced keys refused at every door: the attest door, the signing
+    // oracle and the internal loaders all read the mark
+    // (`key_custody::key_out_of_force`), and so does the boot that would load
+    // them from the held stream. The next write to the DID publishes the
+    // staged event again and commits it (`complete_staged`); for this VTA's
+    // own identity the next boot commits it before loading its keys
+    // (`commit_own_staged_role_rotation`).
     let own_identity = deps.config.vta_did.as_deref() == Some(record.did.as_str());
+    let rotated: Vec<String> = minted.iter().map(|m| m.0.name().to_string()).collect();
+    let preview_id = format!(
+        "{}{}#{}",
+        crate::operations::dids::role_keys::WEBS_ROLE_ROTATION_PREFIX,
+        record.did,
+        version_id(&state)
+    );
+    let retired: Vec<String> = minted
+        .iter()
+        .filter_map(|(role, ..)| match role {
+            KeyRole::Attestation => record.attestation_key_id.clone(),
+            KeyRole::Operational => record.operational_key_id.clone(),
+            _ => None,
+        })
+        .collect();
+    // Every replaced key, the messaging key included: what this VTA's own
+    // live secrets drop once the event may be out.
     let out_of_use: Vec<String> = minted
         .iter()
         .filter_map(|(role, ..)| match role {
@@ -976,95 +1005,107 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             _ => Some(record.key_agreement_key_id.clone()),
         })
         .collect();
-    if own_identity && !out_of_use.is_empty() {
-        // A messaging session authenticates and decrypts with the operational
-        // and key-agreement keys; an attestation key's rotation alone ends
-        // none (#3284 review, N1).
-        let session_keys = minted
-            .iter()
-            .any(|(role, ..)| !matches!(role, KeyRole::Attestation));
-        let swapped = match deps.identity_secrets {
-            // Under the lock a connect holds from its copy of the secrets to
-            // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect in
-            // progress is waited for, and its session is then among the
-            // holders. Read twice regardless, and `connect_once` drops after
-            // installing any key the shared resolver lost: belts.
-            Some(holders) => Some(
-                crate::operations::own_identity::replace_own_secrets(
-                    holders,
-                    &out_of_use,
-                    &[],
-                    session_keys,
-                )
-                .await,
-            ),
-            None => None,
-        };
-        match swapped {
-            Some(true) => tracing::error!(
-                security_alert = true,
-                did = %record.did,
-                retired = ?out_of_use,
-                "restart required: this VTA's own role keys were rotated; the replaced keys were \
-                 taken out of its live secrets, and its messaging session, which a replaced key \
-                 authenticated, was ended: it signs, encrypts and connects as itself with nothing \
-                 until the restart loads the new keys"
-            ),
-            Some(false) => tracing::error!(
-                security_alert = true,
-                did = %record.did,
-                retired = ?out_of_use,
-                "restart required: this VTA's own role keys were rotated; the replaced keys were \
-                 taken out of its live secrets, and it signs as itself with nothing in their \
-                 roles until the restart loads the new keys"
-            ),
-            None => tracing::error!(
-                security_alert = true,
-                did = %record.did,
-                retired = ?out_of_use,
-                "restart required: this VTA's own role keys were rotated on a path that holds no \
-                 live secrets; restart the VTA now, so the replaced keys leave its live secrets \
-                 and its messaging session"
-            ),
-        }
-    }
-    let mut rotated = Vec::new();
-    for (role, id, path, key_type, public, key_label, seed_id) in minted {
-        keys::save_key_record(
-            deps.keys_ks,
-            &id,
-            &path,
-            key_type,
-            &public,
-            &key_label,
-            Some(&record.context_id),
-            Some(seed_id),
-            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+    // A messaging session authenticates and decrypts with the operational
+    // and key-agreement keys; an attestation key's rotation alone ends none
+    // (#3284 review, N1).
+    let session_keys = minted
+        .iter()
+        .any(|(role, ..)| !matches!(role, KeyRole::Attestation));
+    let successors = minted
+        .into_iter()
+        .map(
+            |(role, key_id, derivation_path, key_type, public_key, label, seed_id)| StagedRoleKey {
+                role: role.name().to_string(),
+                key_id,
+                derivation_path,
+                key_type,
+                public_key,
+                label,
+                seed_id,
+            },
         )
-        .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
-        let retired = match role {
-            KeyRole::Attestation => Some(record.attestation_key_id.replace(id)),
-            KeyRole::Operational => Some(record.operational_key_id.replace(id)),
-            _ => {
-                // The replaced messaging key stays held, for what was sent to
-                // it — except by this VTA's own live session (above).
-                record.key_agreement_key_id = id;
-                None
-            }
-        };
-        if let Some(Some(old)) = retired
-            && let Some(mut old_record) = deps.keys_ks.get::<KeyRecord>(store_key(&old)).await?
-        {
-            old_record.status = KeyStatus::Revoked;
-            deps.keys_ks.insert(store_key(&old), &old_record).await?;
-        }
-        rotated.push(role.name().to_string());
-    }
-    record.keri_cesr = artifacts.keri_cesr;
-    record.state = state;
-    record.updated_at = Utc::now().to_rfc3339();
+        .collect();
+    // The staged event's SAID: how a served stream is read for it.
+    let staged_said = state.last_said.clone();
+    record.staged_roles = Some(StagedRoleRotation {
+        preview_id: preview_id.clone(),
+        keri_cesr: artifacts.keri_cesr.clone(),
+        state,
+        successors,
+        retired: retired.clone(),
+    });
     webs_store::put(deps.webs_ks, &record).await?;
+    let retired_ids: Vec<&str> = retired.iter().map(String::as_str).collect();
+    if let Err(e) = crate::operations::dids::role_keys::mark_keys_pending_retirement(
+        deps.keys_ks,
+        &preview_id,
+        &record.did,
+        &retired_ids,
+        Utc::now().timestamp(),
+    )
+    .await
+    {
+        // Nothing published and nothing marked (the marks are one write):
+        // the rotation is withdrawn.
+        discard_staged_roles(deps, record).await;
+        return Err(e.into());
+    }
+
+    match publish(host, &record, &artifacts.keri_cesr).await {
+        Ok(()) => {}
+        // The host refused the event. A refusal alone does not prove it never
+        // took it: a publish that landed and lost its reply, answered again
+        // by a redelivery, is refused too. So what the host serves decides
+        // (VTI-KEY-125). Serving a stream without the event, the rotation
+        // never happened: its stage goes and its marks lift — the replaced
+        // keys are the identity's, in force again — as a did:webvh plan's do
+        // when its host never took the entry (`dids::role_keys`,
+        // *Conformance*). Serving the event, nothing served, or a read that
+        // fails: unknown, so the stage and the marks stay (below).
+        Err(e @ (WebsError::Refused(..) | WebsError::RefusedWith(..))) => {
+            let served = host
+                .served_stream(&record.mnemonic, record.domain.as_deref())
+                .await;
+            match served {
+                Ok(Some(stream)) if !stream.contains(staged_said.as_str()) => {
+                    discard_staged_roles(deps, record).await;
+                }
+                other => {
+                    tracing::error!(
+                        security_alert = true,
+                        did = %record.did,
+                        preview_id = %preview_id,
+                        served = match &other {
+                            Ok(Some(_)) => "the staged event",
+                            Ok(None) => "nothing",
+                            Err(_) => "unknown (the read failed)",
+                        },
+                        "the host refused a role-key rotation it may have taken; the rotation \
+                         stays staged and its replaced keys stay refused until the next write \
+                         commits it"
+                    );
+                    if own_identity {
+                        drop_own_live_keys(deps, &record.did, &out_of_use, session_keys).await;
+                    }
+                }
+            }
+            return Err(e);
+        }
+        // Unreachable, timed out, an answer naming another identifier: the
+        // host may serve the event. The replaced keys stay out of force and
+        // the event staged; this VTA's own live secrets drop them as if it
+        // had been taken. Availability is given up, never the rule.
+        Err(e) => {
+            if own_identity {
+                drop_own_live_keys(deps, &record.did, &out_of_use, session_keys).await;
+            }
+            return Err(e);
+        }
+    }
+    if own_identity && !out_of_use.is_empty() {
+        drop_own_live_keys(deps, &record.did, &out_of_use, session_keys).await;
+    }
+    let record = commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await?;
 
     vta_audit::record_best_effort(
         deps.audit,
@@ -1087,6 +1128,252 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
         version_id: version_id(&record.state),
         own_identity,
     })
+}
+
+/// Take the keys a rotation of this VTA's own identity replaced out of every
+/// holder of its live secrets. Its signers hold the keys boot loaded: the
+/// shared resolver (reply proofs, the bridge's document signer, the audit
+/// checkpoint) and the live messaging session's own copy (DIDComm authcrypt,
+/// TSP sealing and signing). A retired key is used for nothing (VTI-KEY-125),
+/// and a retiring messaging key encrypts nothing (VTI-KEY-122), so every
+/// replaced key leaves every holder once the event may be out, before any
+/// record is written, so no failed write returns with it still live. Until
+/// the restart loads the new keys under their new ids, the VTA signs,
+/// encrypts and decrypts nothing as itself with them — a reply it cannot sign
+/// names itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
+/// — rather than use a retired key. The replaced messaging key so also
+/// decrypts nothing more sent to it: availability given up, not a rule.
+async fn drop_own_live_keys(
+    deps: &WebsDeps<'_>,
+    did: &str,
+    out_of_use: &[String],
+    session_keys: bool,
+) {
+    let swapped = match deps.identity_secrets {
+        // Under the lock a connect holds from its copy of the secrets to
+        // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect
+        // in progress is waited for, and its session is then among the
+        // holders. Read twice regardless, and `connect_once` drops after
+        // installing any key the shared resolver lost: belts.
+        Some(holders) => Some(
+            crate::operations::own_identity::replace_own_secrets(
+                holders,
+                out_of_use,
+                &[],
+                session_keys,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    match swapped {
+        Some(true) => tracing::error!(
+            security_alert = true,
+            did = %did,
+            retired = ?out_of_use,
+            "restart required: this VTA's own role keys were rotated; the replaced keys were \
+             taken out of its live secrets, and its messaging session, which a replaced key \
+             authenticated, was ended: it signs, encrypts and connects as itself with nothing \
+             until the restart loads the new keys"
+        ),
+        Some(false) => tracing::error!(
+            security_alert = true,
+            did = %did,
+            retired = ?out_of_use,
+            "restart required: this VTA's own role keys were rotated; the replaced keys were \
+             taken out of its live secrets, and it signs as itself with nothing in their \
+             roles until the restart loads the new keys"
+        ),
+        None => tracing::error!(
+            security_alert = true,
+            did = %did,
+            retired = ?out_of_use,
+            "restart required: this VTA's own role keys were rotated on a path that holds no \
+             live secrets; restart the VTA now, so the replaced keys leave its live secrets \
+             and its messaging session"
+        ),
+    }
+}
+
+/// Withdraw a staged role-key rotation the host never took: the stage goes
+/// first, then its marks, so a failure part way leaves the replaced keys
+/// refused (a stage without marks would only be published again by the next
+/// write). Logged, never answered: the caller is already answering the
+/// failure that withdrew it.
+async fn discard_staged_roles(deps: &WebsDeps<'_>, mut record: WebsDidRecord) {
+    let Some(staged) = record.staged_roles.take() else {
+        return;
+    };
+    if let Err(e) = webs_store::put(deps.webs_ks, &record).await {
+        tracing::error!(
+            security_alert = true,
+            did = %record.did,
+            error = %e,
+            "a role-key rotation the host did not take could not be withdrawn; it stays staged, \
+             its replaced keys stay refused, and the next write to the DID publishes it again"
+        );
+        return;
+    }
+    if let Err(e) = crate::operations::dids::role_keys::clear_pending_retirements(
+        deps.keys_ks,
+        &staged.preview_id,
+    )
+    .await
+    {
+        tracing::error!(
+            security_alert = true,
+            did = %record.did,
+            preview_id = %staged.preview_id,
+            error = %e,
+            "a role-key rotation the host did not take was withdrawn, but the marks holding \
+             its replaced keys out of force could not be lifted; those keys stay refused until \
+             an operator lifts them (vta key-roles marks lift)"
+        );
+    }
+}
+
+/// Commit a staged role-key rotation whose event the host has (or, at the own
+/// identity's boot, is about to be given): bind the successors to their roles
+/// before their records exist (VTI-VTA-009), record them, revoke the replaced
+/// keys with their marks in one write each, then write the record without
+/// the stage.
+///
+/// Each step is idempotent, so a commit cut short is finished by running it
+/// again, and the stage, which says the rotation is not committed, goes last.
+/// A replaced key stays out of force throughout: its mark until it is
+/// revoked.
+async fn commit_staged_roles(
+    keys_ks: &KeyspaceHandle,
+    webs_ks: &KeyspaceHandle,
+    record: WebsDidRecord,
+) -> Result<WebsDidRecord, WebsError> {
+    let Some(staged) = record.staged_roles.clone() else {
+        return Ok(record);
+    };
+    #[cfg(test)]
+    if crate::operations::key_custody::test_hooks::should_fail("webs-role-commit", &record.did) {
+        return Err(
+            AppError::Internal("injected: the commit fails after the publish".into()).into(),
+        );
+    }
+    let mut next = record;
+    next.keri_cesr = staged.keri_cesr.clone();
+    next.state = staged.state.clone();
+    let mut role_successors = Vec::new();
+    for key in &staged.successors {
+        match key.role.as_str() {
+            "attestation" => next.attestation_key_id = Some(key.key_id.clone()),
+            "operational" => next.operational_key_id = Some(key.key_id.clone()),
+            "messaging" => {
+                // The replaced messaging key stays held, for what was sent
+                // to it — except by this VTA's own live session.
+                next.key_agreement_key_id = key.key_id.clone();
+                continue;
+            }
+            other => {
+                return Err(AppError::Internal(format!(
+                    "a staged role-key rotation of {} names the role `{other}`",
+                    next.did
+                ))
+                .into());
+            }
+        }
+        role_successors.push((key.key_id.clone(), key.public_key.clone()));
+    }
+    // The successors bound before their records exist, as at mint: checked
+    // against the document the new stream derives, so a failure here leaves
+    // no successor record and none is ever held unbound.
+    super::bindings::bind_minted_role_keys(keys_ks, &next, &role_successors).await?;
+    for key in &staged.successors {
+        // Recorded once: a record already there (a commit cut short) is kept
+        // as it stands, a revocation of it included (VTI-KEY-125).
+        if keys_ks.get_raw(store_key(&key.key_id)).await?.is_some() {
+            continue;
+        }
+        keys::save_key_record(
+            keys_ks,
+            &key.key_id,
+            &key.derivation_path,
+            key.key_type.clone(),
+            &key.public_key,
+            &key.label,
+            Some(&next.context_id),
+            Some(key.seed_id),
+            vta_sdk::keys::KeyPurpose::DidVerificationMethod,
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("{e}")))?;
+    }
+    for old in &staged.retired {
+        // The mark released and the record revoked in one write.
+        if crate::operations::dids::role_keys::resolve_mark(keys_ks, old, &staged.preview_id, true)
+            .await?
+        {
+            continue;
+        }
+        // The mark is gone (an operator lifted it) or another claim changed
+        // it: the event replaced the key all the same, so it is revoked.
+        if let Some(mut old_record) = keys_ks.get::<KeyRecord>(store_key(old)).await?
+            && old_record.status == KeyStatus::Active
+        {
+            old_record.status = KeyStatus::Revoked;
+            old_record.updated_at = std::time::SystemTime::from(Utc::now());
+            keys_ks.insert(store_key(old), &old_record).await?;
+        }
+    }
+    next.staged_roles = None;
+    next.updated_at = Utc::now().to_rfc3339();
+    webs_store::put(webs_ks, &next).await?;
+    Ok(next)
+}
+
+/// At boot, before this VTA loads its own keys: commit a role-key rotation of
+/// its own did:webs left staged (VTI-KEY-125). Its replaced keys are out of
+/// force already (their marks), so the boot would otherwise load the held
+/// stream's keys and find them refused. The host is not reachable this early,
+/// so the commit is local and the identity is marked unpublished: the first
+/// boot's publish (`publish_own_identity`, before messaging starts) gives the
+/// host the committed stream, which a host that already took the event
+/// serves already. A replaced key is never brought back either way.
+///
+/// `true` when a rotation was committed.
+///
+/// # Errors
+/// A store failure, or a staged rotation whose successors cannot be bound.
+pub async fn commit_own_staged_role_rotation(
+    keys_ks: &KeyspaceHandle,
+    webs_ks: &KeyspaceHandle,
+    own_did: Option<&str>,
+) -> Result<bool, WebsError> {
+    let Some(did) = own_did.filter(|d| d.starts_with("did:webs:")) else {
+        return Ok(false);
+    };
+    let Some(mut record) = webs_store::get(webs_ks, did)
+        .await?
+        .filter(|r| r.staged_roles.is_some())
+    else {
+        return Ok(false);
+    };
+    // Unpublished in the same write that commits (the stage's removal), so a
+    // boot cut short between the two never leaves a committed stream the
+    // host is not asked to take.
+    record.published = false;
+    commit_staged_roles(keys_ks, webs_ks, record).await?;
+    OWN_ROTATION_REPUBLISH.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(true)
+}
+
+/// Set when this process committed its own identity's staged role-key
+/// rotation at boot ([`commit_own_staged_role_rotation`]): its first-boot
+/// publish is then a republish of a registered identity, not a
+/// self-registration, and a failure is reported as such.
+static OWN_ROTATION_REPUBLISH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this boot's publish of the VTA's own did:webs republishes a role-key
+/// rotation it committed ([`commit_own_staged_role_rotation`]).
+pub fn own_rotation_republish() -> bool {
+    OWN_ROTATION_REPUBLISH.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// End `did`: a rotation committing to no next keys, then the slot removed

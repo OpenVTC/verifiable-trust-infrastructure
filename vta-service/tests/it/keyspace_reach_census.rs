@@ -41,6 +41,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/calendar_connectors/mod.rs",
             "vta-service/src/operations/collection.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
@@ -48,6 +49,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/passkey_requirement.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
+            "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/room_member.rs",
@@ -148,6 +150,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/credential_exchange.rs",
             "vta-service/src/operations/credentials.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
@@ -235,6 +238,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/credentials.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/protocol/mod.rs",
@@ -252,7 +256,10 @@ const REACH: &[(&str, &[&str])] = &[
         "internal_ks",
         &[
             "vta-service/src/messaging/router.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/trust_tasks/keys.rs",
@@ -263,22 +270,23 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/credentials.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/vta_keys.rs",
         ],
     ),
     (
         "keys_ks",
         &[
             "vta-service/src/bootstrap_cli.rs",
-            // Key-roles step 9: a collection session is keyed on its keys'
-            // rotation phase and record status, read from `keys`, so it is
-            // rebuilt at a switch or a retirement (VTI-KEY-122, VTI-KEY-125).
             "vta-service/src/messaging/collector.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/calendar_connectors/mod.rs",
             "vta-service/src/operations/collection.rs",
             "vta-service/src/operations/credential_exchange.rs",
             "vta-service/src/operations/credentials.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
@@ -296,15 +304,12 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
-            // VTI-B084: an owner's key namespace moves with its ACL entry
-            // (acl/swap-key, a hand-off rollover).
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/cred_vault.rs",
             "vta-service/src/trust_tasks/credential_exchange.rs",
             "vta-service/src/trust_tasks/external.rs",
             "vta-service/src/trust_tasks/health.rs",
-            // VTI-B084: the keys/* boundary's owner-namespace resolution.
             "vta-service/src/trust_tasks/key_names.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/room_group.rs",
@@ -475,6 +480,7 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/router.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/dids/mod.rs",
@@ -497,6 +503,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/hosting_account.rs",
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/collection.rs",
+            "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",

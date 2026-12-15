@@ -189,6 +189,8 @@ pub(super) async fn handle_request(
         &deps,
         auth,
         ProvisionIntegrationParams {
+            origin_id: Some(doc.id.to_string()),
+            origin_task: Some(doc.type_uri.to_string()),
             request: verified,
             context,
             admin_scope: req.admin_scope,

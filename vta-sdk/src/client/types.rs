@@ -903,6 +903,11 @@ pub(crate) fn act_for(
 /// is the whole role). A list naming only additive capabilities means "the
 /// whole role plus these", which 0.2 spells as the role's ceiling enumerated
 /// plus the additive grants ([`crate::acl::role_capability_ceiling`]).
+///
+/// A name `<capability>@<resource>` is a grant qualified by that resource
+/// (VTI-ACL-035): `sign-attestation@<DID>` grants an `application` entry the
+/// capability for that one identity (Appendix C.2). Like an additive grant it
+/// narrows nothing, so a list naming no plain capability keeps the whole role.
 pub(crate) fn capability_scope_for(
     role: &str,
     names: &[String],
@@ -912,9 +917,12 @@ pub(crate) fn capability_scope_for(
         return CapabilityScope::Ceiling;
     }
     let additive = |n: &str| crate::acl::ADDITIVE_CAPABILITIES.contains(&n);
+    fn qualified(n: &str) -> Option<(&str, &str)> {
+        n.split_once('@')
+    }
     let mut grants: Vec<CapabilityGrant> = names
         .iter()
-        .filter(|n| !additive(n))
+        .filter(|n| !additive(n) && qualified(n).is_none())
         .map(|n| CapabilityGrant::new(n.clone(), false))
         .collect();
     if grants.is_empty() {
@@ -929,6 +937,12 @@ pub(crate) fn capability_scope_for(
             .iter()
             .filter(|n| additive(n))
             .map(|n| CapabilityGrant::new(n.clone(), true)),
+    );
+    grants.extend(
+        names
+            .iter()
+            .filter_map(|n| qualified(n))
+            .map(|(capability, resource)| CapabilityGrant::qualified(capability, resource)),
     );
     CapabilityScope::Listed { grants }
 }

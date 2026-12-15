@@ -134,6 +134,23 @@ pub trait WebsHost {
         mnemonic: &str,
         domain: Option<&str>,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
+
+    /// The key event stream the host serves publicly for `mnemonic`, read
+    /// where resolvers read it; `None` when nothing is served there. A host
+    /// that cannot say answers an error, which a caller deciding on it reads
+    /// as "unknown" and fails closed on (VTI-KEY-125).
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        let _ = (mnemonic, domain);
+        async {
+            Err(AppError::Internal(
+                "this hosting client cannot read what the host serves".into(),
+            ))
+        }
+    }
 }
 
 /// A borrowed host is a host: the handler lends one it owns.
@@ -161,9 +178,27 @@ impl<T: WebsHost + Sync> WebsHost for &T {
     ) -> impl Future<Output = Result<(), AppError>> + Send {
         (**self).delete(mnemonic, domain)
     }
+
+    fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send {
+        (**self).served_stream(mnemonic, domain)
+    }
 }
 
 impl WebsHost for crate::webvh_host::WebvhHostClient<'_> {
+    /// The log at the URL the host's record names, fetched as resolvers fetch
+    /// it ([`crate::webvh_host::WebvhHostClient::served_log`]).
+    async fn served_stream(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        self.served_log(mnemonic, domain).await
+    }
+
     async fn resolve_domain(&self, requested: Option<&str>) -> Result<String, AppError> {
         let domains = self.my_domains().await?.domains;
         let mut active = domains
@@ -802,6 +837,9 @@ async fn mint<H: WebsHost>(
     // VTA finds it by role (`NodeKeyIds::from_document`).
     let mut attestation_key_id = None;
     let mut operational_key_id = None;
+    // (record id, public key, path, label) of each role key, saved only once
+    // its binding is written (below).
+    let mut role_key_records = Vec::new();
     if let Some(roles) = &role_keys {
         for (cesr, key, slot) in [
             (
@@ -816,48 +854,55 @@ async fn mint<H: WebsHost>(
             ),
         ] {
             let key_id = format!("{did}#{cesr}");
-            save(
+            role_key_records.push((
                 key_id.clone(),
-                key.path.clone(),
-                KeyType::Ed25519,
                 key.public_key.clone(),
+                key.path.clone(),
                 key.label.clone(),
-            )
-            .await?;
+            ));
             *slot = Some(key_id);
         }
     }
 
     let now = chrono::Utc::now().to_rfc3339();
     let sn = state.sn;
-    webs_store::put(
-        deps.webs_ks,
-        &WebsDidRecord {
-            did: did.clone(),
-            aid: aid.clone(),
-            context_id: params.context_id.clone(),
-            server_id: params.server_id.clone(),
-            mnemonic: mnemonic.clone(),
-            domain: Some(domain.clone()),
-            label: params.label.clone(),
-            keri_cesr: artifacts.keri_cesr,
-            state,
-            signing_key_id: signing_key_id.clone(),
-            next_key_id: next_key_id.clone(),
-            key_agreement_key_id: key_agreement_key_id.clone(),
-            attestation_key_id: attestation_key_id.clone(),
-            operational_key_id: operational_key_id.clone(),
-            did_class: params.did_class,
-            template: template_use.clone(),
-            published: !params.defer_publish,
-            staged: None,
-            deactivated: false,
-            slot_removed: false,
-            created_at: now.clone(),
-            updated_at: now,
-        },
-    )
-    .await?;
+    let record = WebsDidRecord {
+        did: did.clone(),
+        aid: aid.clone(),
+        context_id: params.context_id.clone(),
+        server_id: params.server_id.clone(),
+        mnemonic: mnemonic.clone(),
+        domain: Some(domain.clone()),
+        label: params.label.clone(),
+        keri_cesr: artifacts.keri_cesr,
+        state,
+        signing_key_id: signing_key_id.clone(),
+        next_key_id: next_key_id.clone(),
+        key_agreement_key_id: key_agreement_key_id.clone(),
+        attestation_key_id: attestation_key_id.clone(),
+        operational_key_id: operational_key_id.clone(),
+        did_class: params.did_class,
+        template: template_use.clone(),
+        published: !params.defer_publish,
+        staged: None,
+        staged_roles: None,
+        deactivated: false,
+        slot_removed: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    // Each role key is bound to its role before its record exists, so no door
+    // ever holds a record of it unbound (VTI-VTA-009): a failure here leaves
+    // no role key record and no webs record behind.
+    let minted: Vec<(String, String)> = role_key_records
+        .iter()
+        .map(|(id, public, ..)| (id.clone(), public.clone()))
+        .collect();
+    bindings::bind_minted_role_keys(deps.keys_ks, &record, &minted).await?;
+    for (key_id, public, path, label) in role_key_records {
+        save(key_id, path, KeyType::Ed25519, public, label).await?;
+    }
+    webs_store::put(deps.webs_ks, &record).await?;
 
     if params.set_primary {
         ctx.did = Some(did.clone());
@@ -1155,6 +1200,8 @@ pub(super) fn refuse_service_context(
 mod error;
 pub use error::{WebsError, WebsRefusal};
 
+pub mod bindings;
+
 mod own_identity;
 pub use own_identity::{
     DEFAULT_OWN_IDENTITY_SERVER_ID, OWN_IDENTITY_CONTEXT, OwnWebsIdentity, create_own_identity,
@@ -1167,8 +1214,9 @@ use template::{ambient_vars, check_primary_class, plan_template, render_and_map,
 mod lifecycle;
 pub use lifecycle::{
     DeleteDidWebsResult, RotateDidWebsResult, RotateRoleKeysResult, UpdateDidWebsParams,
-    UpdateDidWebsResult, WebsServices, delete_did_webs, rotate_did_webs_keys,
-    rotate_did_webs_role_keys, staged_webs_rotations, update_did_webs, version_id,
+    UpdateDidWebsResult, WebsServices, commit_own_staged_role_rotation, delete_did_webs,
+    own_rotation_republish, rotate_did_webs_keys, rotate_did_webs_role_keys, staged_webs_rotations,
+    update_did_webs, version_id,
 };
 
 #[cfg(test)]

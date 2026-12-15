@@ -66,14 +66,17 @@ pub(super) async fn handle_issue(
     };
 
     // 4. Mint + store the credential.
+    let origin_id = doc.id.to_string();
     let record = match credentials::issue_credential(
         state,
+        auth,
         IssueParams {
             holder: &req.holder,
             claims: &req.claims,
             credential_type: req.credential_type.as_deref(),
             validity_seconds: req.validity_seconds,
         },
+        Some(&origin_id),
     )
     .await
     {

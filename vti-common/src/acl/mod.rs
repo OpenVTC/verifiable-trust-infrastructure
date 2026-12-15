@@ -415,6 +415,71 @@ pub enum Capability {
     /// inserted before another shifts its implicit discriminant, which is a
     /// breaking change to a published enum.
     ContextCreate,
+    /// Signing an **attestation artefact** as an identity this VTA holds, with
+    /// that identity's `attestation` keys — `vta/dids/attest/0.1`, and every
+    /// artefact the VTA issues as an identity as the effect of another task
+    /// (`vta/credentials/issue`, the provisioning authorization credential).
+    ///
+    /// Registered as `sign-attestation` in the specification's capability
+    /// registry (Appendix C.2). A constrained signing capability (VTI-VTA-007):
+    /// no other signing capability satisfies it and it satisfies none, and the
+    /// operation it gates is the only path by which an `attestation` key signs
+    /// (VTI-VTA-009).
+    ///
+    /// Two role ceilings contain it (VTI-ACL-030):
+    ///
+    /// - [`Role::Admin`] **implies** it, for the identities within the entry's
+    ///   act scope — and for the VTA's own identity only with unrestricted act
+    ///   scope. So it is in the admin role's derived set.
+    /// - [`Role::Application`] holds it **only** by an explicit grant qualified
+    ///   by the DID of one identity (VTI-ACL-035), stored as an
+    ///   [`AttestationGrant`] on [`AclEntry::attestation_grants`], never in
+    ///   [`AclEntry::capabilities`]. It is therefore **not** in the application
+    ///   role's derived set: an unqualified grant to an application entry is
+    ///   outside its ceiling and refused when written (VTI-ACL-031), and an
+    ///   application entry holding the role's whole ceiling holds it for no
+    ///   identity.
+    ///
+    /// Appended last for the reason [`Capability::PcsTrustee`] gives.
+    SignAttestation,
+}
+
+/// An explicit grant of [`Capability::SignAttestation`] to an
+/// [`Role::Application`] entry, qualified by the DID of the one identity it
+/// covers (VTI-ACL-035; Appendix C.2; `vta/dids/attest/0.1` *Authorization*).
+///
+/// A grant does not make its identity reachable: the grantee's act scope must
+/// still reach the context the identity belongs to. For the VTA's own
+/// identity a grant counts only when its writer had unrestricted act authority
+/// when it was written **and still has it at each use** — so the writer is
+/// recorded here, and the gate reads the writer's live entry every time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AttestationGrant {
+    /// The identity the grant covers, exactly as written (a DID, never a DID
+    /// URL).
+    pub did: String,
+    /// The DID of the entry that wrote the grant.
+    pub granted_by: String,
+    /// Unix-epoch seconds at which it was written.
+    pub granted_at: u64,
+}
+
+impl AttestationGrant {
+    /// A grant covering `did`, written now by `granted_by`.
+    pub fn new(did: impl Into<String>, granted_by: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            granted_by: granted_by.into(),
+            granted_at: crate::auth::session::now_epoch(),
+        }
+    }
+
+    /// Override `granted_at` (tests, replay).
+    pub fn with_granted_at(mut self, granted_at: u64) -> Self {
+        self.granted_at = granted_at;
+        self
+    }
 }
 
 /// Capabilities that no role derives, and that an entry therefore holds only
@@ -528,13 +593,16 @@ pub fn capabilities_beyond_role(role: &Role, requested: &[Capability]) -> Vec<Ca
 /// every narrow signing grant. An agent provisioned for a person is granted none
 /// of them ([`without_persona_signing`]): its keys are its own, and a delegate
 /// must not sign as the person whose personas its scope reaches.
-pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 6] = [
+pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 7] = [
     Capability::Sign,
     Capability::SignSshsig,
     Capability::SignJws,
     Capability::SignCsr,
     Capability::SignDocument,
     Capability::SignTrustTask,
+    // An agent's administrator entry signs no identity's attestation artefacts
+    // either: the seal of an identity in its scope is not its to use.
+    Capability::SignAttestation,
 ];
 
 /// `explicit`, a stored capability narrowing for `role`, with every
@@ -594,6 +662,12 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::PcsTrustee,
             Capability::WitnessRequest,
             Capability::CredentialPresent,
+            // Implied by the administrator role within its act scope (Appendix
+            // C.2): issuing a node's credentials is part of administering it.
+            // For the VTA's own identity only unrestricted act scope implies
+            // it; the gate (`vta-service`'s `operations::attestation`) holds
+            // that, never this list.
+            Capability::SignAttestation,
         ],
         Role::Initiator => vec![
             Capability::VaultRead,
@@ -1062,6 +1136,13 @@ pub struct AclEntry {
     /// the wire as `ext["org.openvtc.presentation-lifetime-secs"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_lifetime_secs: Option<u64>,
+    /// The explicit, DID-qualified grants of [`Capability::SignAttestation`]
+    /// this entry holds — an [`Role::Application`] entry's only way to hold it
+    /// (Appendix C.2, VTI-ACL-035). Empty on every other role. Carried on the
+    /// wire as `{ "capability": "sign-attestation", "resource": "<did>" }`
+    /// grants. Rows written before this field existed hold none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attestation_grants: Vec<AttestationGrant>,
 }
 
 /// A granter's one-time hand-off decision, recorded on the entry it marks
@@ -1129,7 +1210,16 @@ impl AclEntry {
             presentation_rooms: None,
             presentation_room_until: BTreeMap::new(),
             presentation_lifetime_secs: None,
+            attestation_grants: Vec::new(),
         }
+    }
+
+    /// The explicit grant of [`Capability::SignAttestation`] this entry holds
+    /// for `did`, if any. A grant read here is not yet authority: the gate also
+    /// checks the entry's role, its act scope's reach, and — for the VTA's own
+    /// identity — its writer's live, unrestricted authority.
+    pub fn attestation_grant_for(&self, did: &str) -> Option<&AttestationGrant> {
+        self.attestation_grants.iter().find(|g| g.did == did)
     }
 
     /// Whether this entry may present or act in `room_id` as the person, now.
@@ -2395,6 +2485,10 @@ mod tests {
                     "pcs-trustee",
                     "witness-request",
                     "credential-present",
+                    // Appendix C.2: implied by the administrator role within
+                    // its act scope. A deliberate, release-noted widening (the
+                    // user's decision on vti-spec#189), not a migration.
+                    "sign-attestation",
                 ],
             ),
             (

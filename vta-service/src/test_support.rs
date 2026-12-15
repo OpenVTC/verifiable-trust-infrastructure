@@ -74,6 +74,9 @@ pub struct TestStore {
     /// `did:webs` records ([`crate::webs_store`]).
     pub webs_ks: KeyspaceHandle,
     pub sealed_nonces_ks: KeyspaceHandle,
+    /// Issued credentials and attestation records
+    /// (`operations::did_attest`).
+    pub issued_credentials_ks: KeyspaceHandle,
     /// Persisted drain set for the runtime service-management
     /// surface. Required by `disable_didcomm` / `update_didcomm` /
     /// rollback ops.
@@ -127,6 +130,9 @@ pub async fn open_test_store() -> TestStore {
         sealed_nonces_ks: store
             .keyspace(crate::keyspaces::SEALED_NONCES)
             .expect("nonces ks"),
+        issued_credentials_ks: store
+            .keyspace(crate::keyspaces::ISSUED_CREDENTIALS)
+            .expect("issued credentials ks"),
         drains_ks: store.keyspace(crate::keyspaces::DRAINS).expect("drains ks"),
         snapshot_ks: store
             .keyspace(crate::operations::protocol::snapshot::KEYSPACE_NAME)
@@ -197,6 +203,8 @@ pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
+        internal_ks: ts.internal_ks.clone(),
+        issued_credentials_ks: ts.issued_credentials_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -633,6 +641,8 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
+        internal_ks: ts.internal_ks.clone(),
+        issued_credentials_ks: ts.issued_credentials_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),

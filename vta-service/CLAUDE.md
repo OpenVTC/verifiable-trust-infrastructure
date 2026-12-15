@@ -518,6 +518,12 @@ When adding a flow, add it here and a line to the root index.
   opener is refused it by name. Never add a provision wire member for the
   method; a spec change goes to dtgwg-trust-tasks-tf first. Tests inject the
   host through `WebsHostSource` (`provision_integration_with`).
+- **At level 2/3 the caller signs the credential**: when the VTA's own DID has
+  an `attestation` role, the `VtaAuthorizationCredential` is signed through
+  `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
+  VTA's own identity (a super-admin, in practice); refused before minting,
+  with `pnm acl update <did> --capabilities-all` in the error. Level 1 is
+  unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
   `ai-agent-peer`) gets its administrator entry written with the admin role less
   every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,
@@ -743,6 +749,24 @@ When adding a flow, add it here and a line to the root index.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
+- **Attestation artefacts** (`vta/dids/attest/0.1`, VTI-VTA-009, Appendix C.2):
+  an `attestation` key signs only through `operations::did_attest` — resolve
+  among the identities the caller reaches, authorize by `sign-attestation`,
+  parse in the spec's order, sign with **every** active attestation key
+  (`keys::sign_attestation_bytes`, `KeyUse::AttestationArtefact`) into one proof
+  set, record (`issued_credentials` ▸ `attest:`, never the document) and audit
+  `did.attest` before answering. `sign-attestation` comes from `administrator`
+  within its act scope (the VTA's own identity: unrestricted only), or from a
+  DID-qualified grant on an `application` entry (`AclEntry::attestation_grants`);
+  an own-identity grant is written only from, and counts only while, a stored
+  unrestricted admin entry that itself holds `sign-attestation` (`did_attest::may_confer_own_identity`),
+  re-checked at every use. At level 2/3, `credentials/issue` and provisioning's
+  authorization credential go through it from their caller
+  (`vta_keys::require_attestation_authority` refuses before anything is
+  minted). The internal loaders refuse an `attestation` key
+  (`key_custody::require_internally_loadable`), and
+  `tests/it/attestation_door_census.rs` pins every other use of the VTA's
+  attestation keys — never add a signer that loads one.
 - **No row, no signature** (VTI-VTA-006): the success row of every signing
   door — `sign_payload_recorded` and `record_delegated_signature` — is written
   with `audit::record_with_detail_or_withhold` before the signature is

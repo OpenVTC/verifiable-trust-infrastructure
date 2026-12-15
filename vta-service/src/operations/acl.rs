@@ -98,6 +98,12 @@ pub struct UpdateAclParams {
     /// and binds at the subject's next purpose-bound read, which reads the
     /// stored entry.
     pub purposes: Option<PurposeScope>,
+    /// `Some` replaces the entry's DID-qualified `sign-attestation` grants
+    /// ([`AclEntry::attestation_grants`]) with exactly these; `None` leaves
+    /// them. Each must already have been judged against its writer
+    /// (`acl_v0_3::attestation_grants_to_write`, Appendix C.2): this layer
+    /// only holds them to an `application` entry.
+    pub attestation_grants: Option<Vec<vti_common::acl::AttestationGrant>>,
 }
 
 impl UpdateAclParams {
@@ -119,6 +125,7 @@ impl UpdateAclParams {
             presentation_room_until: Default::default(),
             presentation_lifetime_secs: None,
             purposes: None,
+            attestation_grants: None,
         }
     }
 }
@@ -1088,6 +1095,10 @@ pub struct CreateAclParams {
     /// What the subject may use what it reads for (VTI-ACL-100), within the
     /// caller's own purposes (VTI-ACL-107).
     pub purposes: PurposeScope,
+    /// DID-qualified `sign-attestation` grants ([`AclEntry::attestation_grants`]),
+    /// already judged against their writer (Appendix C.2). Refused on any role
+    /// but `application`.
+    pub attestation_grants: Vec<vti_common::acl::AttestationGrant>,
 }
 
 pub async fn create_acl(
@@ -1100,6 +1111,7 @@ pub async fn create_acl(
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
     let CreateAclParams {
+        attestation_grants,
         did,
         role,
         label,
@@ -1127,6 +1139,7 @@ pub async fn create_acl(
     validate_allowed_keys(allowed_keys.as_ref())?;
     validate_room_until(presentation_rooms.as_ref(), &presentation_room_until)?;
     validate_presentation_lifetime(presentation_lifetime_secs)?;
+    require_attestation_grants_on_application(&role, &attestation_grants)?;
     // Same rule the update path applies, for the same reason: a narrowing that
     // named something the role never had would be silently dropped, and the
     // operator would believe the entry held less than it does.
@@ -1172,6 +1185,7 @@ pub async fn create_acl(
         presentation_rooms,
         presentation_room_until,
         presentation_lifetime_secs,
+        attestation_grants,
         ..entry
     };
 
@@ -1427,6 +1441,14 @@ async fn update_acl(
             validate_additive_capability_grant(auth, &capabilities)?;
             entry.capabilities = capabilities;
         }
+        if let Some(grants) = params.attestation_grants {
+            entry.attestation_grants = grants;
+        }
+        // Against the post-patch role: a `sign-attestation` grant is held by an
+        // `application` entry alone (Appendix C.2, VTI-ACL-031), so a role
+        // change that would strand one is refused rather than leaving an
+        // inert grant on the row.
+        require_attestation_grants_on_application(&entry.role, &entry.attestation_grants)?;
         if let Some(approver) = params.step_up_approver {
             // Empty clears (`acl/update/0.3` `stepUp.approver: null`).
             entry.step_up_approver = (!approver.is_empty()).then_some(approver);
@@ -1691,6 +1713,18 @@ async fn change_role(
 
         validate_role_assignment(auth, &to)?;
         validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
+        // A DID-qualified `sign-attestation` grant is an `application` entry's
+        // alone (Appendix C.2): a move off that role with one held is refused,
+        // never left on the row.
+        require_attestation_grants_on_application(&to, &entry.attestation_grants).map_err(
+            |_| {
+                AppError::Validation(format!(
+                    "{subject} holds sign-attestation grants qualified by identity DIDs, which \
+                     only an application entry may hold (Appendix C.2); remove them with \
+                     acl/update/0.3 before changing its role to {to}"
+                ))
+            },
+        )?;
 
         entry.role = to.clone();
         entry.version = entry.version.saturating_add(1);
@@ -2091,6 +2125,23 @@ pub async fn change_role_by_subject(
     Ok(CreateAclResponseBody {
         entry: WireAclEntry::from_result(&stored),
     })
+}
+
+/// A DID-qualified `sign-attestation` grant is within the `application` role's
+/// ceiling and no other's (Appendix C.2, VTI-ACL-030, VTI-ACL-031): refused,
+/// when written, on any other role.
+fn require_attestation_grants_on_application(
+    role: &Role,
+    grants: &[vti_common::acl::AttestationGrant],
+) -> Result<(), AppError> {
+    if grants.is_empty() || *role == Role::Application {
+        return Ok(());
+    }
+    Err(AppError::Validation(format!(
+        "a {role} entry cannot hold a sign-attestation grant qualified by an identity's DID: \
+         only an application entry holds one (Appendix C.2, VTI-ACL-031). An administrator \
+         holds sign-attestation by its role, within its act scope"
+    )))
 }
 
 /// [`update_acl`], answered as the realized entry under `entry`.
@@ -2722,6 +2773,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
             Default::default(),
+            None,
             "test",
         )
         .await
@@ -2776,6 +2828,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
             Default::default(),
+            None,
             "test",
         )
         .await
@@ -2825,6 +2878,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             wire,
             Default::default(),
+            None,
             "test",
         )
         .await
@@ -2847,6 +2901,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |caps: Option<Vec<Capability>>| UpdateAclParams {
+            attestation_grants: None,
             allowed_keys: None,
             role: None,
             label: None,
@@ -2937,6 +2992,7 @@ mod tests {
             &seeded(&acl_ks, super_admin("did:key:zRoot")).await,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -2979,6 +3035,7 @@ mod tests {
         let admin = super_admin("did:key:zRoot");
         seed_caller(&acl_ks, &admin).await;
         let set = |scope| UpdateAclParams {
+            attestation_grants: None,
             allowed_keys: None,
             role: None,
             label: None,
@@ -3075,6 +3132,7 @@ mod tests {
         seed_caller(&acl_ks, &admin).await;
 
         let set = |replacement| UpdateAclParams {
+            attestation_grants: None,
             role: None,
             label: None,
             allowed_contexts: None,
@@ -3125,6 +3183,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 label: Some("relabelled".into()),
                 ..set(None)
             },
@@ -3201,6 +3260,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3230,6 +3290,7 @@ mod tests {
             &admin,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: Some("renamed".into()),
@@ -3278,6 +3339,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3310,6 +3372,7 @@ mod tests {
             &ctx_admin_a,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3352,6 +3415,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3398,6 +3462,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3441,6 +3506,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3494,6 +3560,7 @@ mod tests {
             &contexts_ks,
             &caller,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zNewAdmin".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-typo".into()],
@@ -3528,6 +3595,7 @@ mod tests {
             &contexts_ks,
             &seeded(&acl_ks, ctx_admin("did:key:zScoped", &["ctx-work"])).await,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zPuppet".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-work".into()],
@@ -3559,6 +3627,7 @@ mod tests {
             &contexts_ks,
             &seeded(&acl_ks, super_admin("did:key:zSuper")).await,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zClient".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-work".into()],
@@ -3600,6 +3669,7 @@ mod tests {
             &seeded(&acl_ks, ctx_admin("did:key:zScoped", &["ctx-work"])).await,
             "did:key:zPuppet",
             UpdateAclParams {
+                attestation_grants: None,
                 capabilities: Some(vec![Capability::PersonaHolder]),
                 allowed_keys: None,
                 role: None,
@@ -3651,6 +3721,7 @@ mod tests {
             &contexts_ks,
             &caller,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zNewAdmin".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-real".into()],
@@ -3682,6 +3753,7 @@ mod tests {
             &contexts_ks,
             &caller,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zApprover".into(),
                 role: Role::Reader,
                 allowed_contexts: Vec::new(), // acts nowhere
@@ -3715,6 +3787,7 @@ mod tests {
             &contexts_ks,
             &caller,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zApprover".into(),
                 role: Role::Reader,
                 allowed_contexts: Vec::new(),
@@ -3744,6 +3817,7 @@ mod tests {
             &contexts_ks,
             &caller,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zWouldBeSuper".into(),
                 role: Role::Admin,
                 allowed_contexts: Vec::new(), // admin + empty = super-admin
@@ -3848,6 +3922,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 allowed_keys: None,
                 role: None,
                 label: None,
@@ -3896,6 +3971,7 @@ mod tests {
 
     fn no_change() -> UpdateAclParams {
         UpdateAclParams {
+            attestation_grants: None,
             role: None,
             label: None,
             allowed_contexts: None,
@@ -3954,6 +4030,7 @@ mod tests {
             (
                 "clear the capability narrowing",
                 UpdateAclParams {
+                    attestation_grants: None,
                     capabilities: Some(Vec::new()),
                     ..no_change()
                 },
@@ -3961,6 +4038,7 @@ mod tests {
             (
                 "drop the key filter",
                 UpdateAclParams {
+                    attestation_grants: None,
                     allowed_keys: Some(None),
                     ..no_change()
                 },
@@ -3968,6 +4046,7 @@ mod tests {
             (
                 "extend the expiry",
                 UpdateAclParams {
+                    attestation_grants: None,
                     expires_at: Some(expires + 365 * 24 * 3600),
                     ..no_change()
                 },
@@ -3975,6 +4054,7 @@ mod tests {
             (
                 "add a foreign context",
                 UpdateAclParams {
+                    attestation_grants: None,
                     allowed_contexts: Some(vec!["vgi-bridge".into(), "other".into()]),
                     ..no_change()
                 },
@@ -3982,6 +4062,7 @@ mod tests {
             (
                 "add a sub-context",
                 UpdateAclParams {
+                    attestation_grants: None,
                     allowed_contexts: Some(vec!["vgi-bridge".into(), "vgi-bridge/sub".into()]),
                     ..no_change()
                 },
@@ -3989,6 +4070,7 @@ mod tests {
             (
                 "grant itself approve authority",
                 UpdateAclParams {
+                    attestation_grants: None,
                     approve_scope: Some(ApproveScope::Contexts(vec!["vgi-bridge".into()])),
                     ..no_change()
                 },
@@ -3996,6 +4078,7 @@ mod tests {
             (
                 "relabel",
                 UpdateAclParams {
+                    attestation_grants: None,
                     label: Some("mine".into()),
                     ..no_change()
                 },
@@ -4061,6 +4144,7 @@ mod tests {
 
         let sibling = |n: u8| format!("did:key:zSibling{n}");
         let params = |n: u8| CreateAclParams {
+            attestation_grants: Vec::new(),
             did: sibling(n),
             role: Role::Admin,
             allowed_contexts: vec!["vgi-bridge".into()],
@@ -4072,6 +4156,7 @@ mod tests {
             (
                 "caps within, no key filter",
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     capabilities: vec![Capability::Sign],
                     ..params(2)
                 },
@@ -4079,6 +4164,7 @@ mod tests {
             (
                 "keys outside the caller's",
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     capabilities: vec![Capability::Sign],
                     allowed_keys: Some(keys(&["k-bridge", "k-other"])),
                     expires_at: Some(expires),
@@ -4088,6 +4174,7 @@ mod tests {
             (
                 "permanent",
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     capabilities: vec![Capability::Sign],
                     allowed_keys: Some(keys(&["k-bridge"])),
                     ..params(4)
@@ -4096,6 +4183,7 @@ mod tests {
             (
                 "outlives the caller",
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     capabilities: vec![Capability::Sign],
                     allowed_keys: Some(keys(&["k-bridge"])),
                     expires_at: Some(expires + 1),
@@ -4130,6 +4218,7 @@ mod tests {
             &contexts_ks,
             &bridge,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 capabilities: vec![Capability::Sign],
                 allowed_keys: Some(keys(&["k-bridge"])),
                 expires_at: Some(expires),
@@ -4164,6 +4253,7 @@ mod tests {
             (
                 "clear capabilities",
                 UpdateAclParams {
+                    attestation_grants: None,
                     capabilities: Some(Vec::new()),
                     ..no_change()
                 },
@@ -4171,6 +4261,7 @@ mod tests {
             (
                 "clear key filter",
                 UpdateAclParams {
+                    attestation_grants: None,
                     allowed_keys: Some(None),
                     ..no_change()
                 },
@@ -4178,6 +4269,7 @@ mod tests {
             (
                 "extend past the caller",
                 UpdateAclParams {
+                    attestation_grants: None,
                     expires_at: Some(now_epoch() + 10 * 3600),
                     ..no_change()
                 },
@@ -4222,6 +4314,7 @@ mod tests {
             &caller,
             target,
             UpdateAclParams {
+                attestation_grants: None,
                 expires_at: Some(now_epoch() + 60),
                 ..no_change()
             },
@@ -4265,6 +4358,7 @@ mod tests {
         };
         seed_caller(&acl_ks, &initiator).await;
         let approver = |did: &str| CreateAclParams {
+            attestation_grants: Vec::new(),
             did: did.into(),
             role: Role::Reader,
             approve_scope: ApproveScope::Contexts(vec!["ctx-a".into()]),
@@ -4320,6 +4414,7 @@ mod tests {
             &contexts_ks,
             &ghost,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zAnyone".into(),
                 role: Role::Reader,
                 allowed_contexts: vec!["ctx-a".into()],
@@ -4347,6 +4442,7 @@ mod tests {
             &contexts_ks,
             &cli,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zNewAdmin".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-a".into()],
@@ -4380,6 +4476,7 @@ mod tests {
             &contexts_ks,
             &impostor,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zAnyone".into(),
                 role: Role::Reader,
                 allowed_contexts: vec!["ctx-a".into()],
@@ -4486,6 +4583,7 @@ mod tests {
                         &contexts_ks,
                         &granter,
                         CreateAclParams {
+                            attestation_grants: Vec::new(),
                             did: "did:key:zCreatedOnce".into(),
                             role: Role::Reader,
                             label: Some(format!("racer {i}")),
@@ -4688,6 +4786,7 @@ mod tests {
             contexts_ks,
             &granter,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: EPHEMERAL.into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -4842,6 +4941,7 @@ mod tests {
                 &contexts_ks,
                 &admin,
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     did: "did:key:zStray".into(),
                     role: Role::Application,
                     allowed_contexts: vec!["ctx-r".into()],
@@ -4869,6 +4969,7 @@ mod tests {
             &contexts_ks,
             &admin,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zStray".into(),
                 role: Role::Application,
                 allowed_contexts: vec!["ctx-r".into()],
@@ -4886,6 +4987,7 @@ mod tests {
             &admin,
             "did:key:zStray",
             UpdateAclParams {
+                attestation_grants: None,
                 presentation_rooms: Some(Some(["did:key:zRoomA".to_string()].into())),
                 presentation_room_until: stray,
                 ..UpdateAclParams::unchanged()
@@ -4959,6 +5061,7 @@ mod tests {
             &contexts_ks,
             &granter,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: EPHEMERAL.into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -5055,6 +5158,7 @@ mod tests {
             &contexts_ks,
             &eph,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zSecondBootstrap".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -5077,6 +5181,7 @@ mod tests {
             &contexts_ks,
             &granter,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: "did:key:zPermanentBootstrap".into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -5099,6 +5204,7 @@ mod tests {
             &granter,
             EPHEMERAL,
             UpdateAclParams {
+                attestation_grants: None,
                 label: Some("relabelled".into()),
                 ..no_change()
             },
@@ -5456,6 +5562,7 @@ mod tests {
                 &contexts_ks,
                 &granter,
                 CreateAclParams {
+                    attestation_grants: Vec::new(),
                     did: subject.clone(),
                     role,
                     allowed_contexts: vec!["ctx-h".into()],
@@ -5500,6 +5607,7 @@ mod tests {
             &contexts_ks,
             &granter,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: admin_did.clone(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -5565,6 +5673,7 @@ mod tests {
             contexts_ks,
             &granter,
             CreateAclParams {
+                attestation_grants: Vec::new(),
                 did: REVOKED_ADMIN.into(),
                 role: Role::Admin,
                 allowed_contexts: vec!["ctx-h".into()],
@@ -5708,6 +5817,7 @@ mod tests {
         let granter = enrol_then_revoke(&acl_ks, &audit, &keys_ks, &contexts_ks).await;
 
         let grant = |ctx: &str| CreateAclParams {
+            attestation_grants: Vec::new(),
             did: REVOKED_ADMIN.into(),
             role: Role::Admin,
             allowed_contexts: vec![ctx.into()],

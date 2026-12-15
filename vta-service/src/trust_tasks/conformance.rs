@@ -7774,6 +7774,46 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ));
         t.push((
+            uris::TASK_VTA_DIDS_ATTEST_0_1,
+            checked!(
+                specs::vta::dids::attest::v0_1::Payload,
+                specs::vta::dids::attest::v0_1::Response,
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                    },
+                }),
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "proofPurpose": "assertionMethod",
+                            "verificationMethod": format!("{DID}#attest-0"),
+                            "created": "2026-12-15T09:00:00Z",
+                            "proofValue": "z3xyz",
+                        },
+                    },
+                    "proofs": [{
+                        "verificationMethod": format!("{DID}#attest-0"),
+                        "cryptosuite": "eddsa-jcs-2022",
+                    }],
+                    "created": "2026-12-15T09:00:00Z",
+                })
+            ),
+        ));
+        t.push((
             uris::TASK_VTA_DIDS_KEYS_LIST_1_2,
             checked!(
                 specs::vta::dids::keys::list::v1_2::Payload,

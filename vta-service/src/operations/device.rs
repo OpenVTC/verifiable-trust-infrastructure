@@ -1812,7 +1812,14 @@ mod tests {
                 "{cap} must be published: {p:?}"
             );
         }
-        assert!(l.is_empty(), "only unregistered ones go in ext: {l:?}");
+        // `signAttestation` (Appendix C.2, VTI-VTA-009) is implied by the
+        // administrator role but not yet registered by `device/_shared`, so it
+        // is carried under `ext` rather than dropped.
+        assert_eq!(
+            l,
+            vec!["signAttestation".to_string()],
+            "only unregistered ones go in ext"
+        );
     }
 
     /// An entry whose stored list is only an additive grant holds its whole role
