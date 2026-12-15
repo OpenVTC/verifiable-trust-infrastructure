@@ -1065,6 +1065,12 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     record.state = state;
     record.updated_at = Utc::now().to_rfc3339();
     webs_store::put(deps.webs_ks, &record).await?;
+    // The successors bound to their roles, as at mint (VTI-VTA-009): an
+    // unbound successor would be signed with by the general doors. A key left
+    // unbound here is logged as a security alert by `bind_role_keys` and
+    // refused by `vta/dids/attest`; a store failure is retried at the next
+    // boot (`bind_held_role_keys`).
+    super::bindings::bind_role_keys(deps.keys_ks, &record).await?;
 
     vta_audit::record_best_effort(
         deps.audit,

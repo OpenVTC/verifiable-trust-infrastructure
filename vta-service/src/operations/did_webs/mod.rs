@@ -830,34 +830,43 @@ async fn mint<H: WebsHost>(
 
     let now = chrono::Utc::now().to_rfc3339();
     let sn = state.sn;
-    webs_store::put(
-        deps.webs_ks,
-        &WebsDidRecord {
-            did: did.clone(),
-            aid: aid.clone(),
-            context_id: params.context_id.clone(),
-            server_id: params.server_id.clone(),
-            mnemonic: mnemonic.clone(),
-            domain: Some(domain.clone()),
-            label: params.label.clone(),
-            keri_cesr: artifacts.keri_cesr,
-            state,
-            signing_key_id: signing_key_id.clone(),
-            next_key_id: next_key_id.clone(),
-            key_agreement_key_id: key_agreement_key_id.clone(),
-            attestation_key_id: attestation_key_id.clone(),
-            operational_key_id: operational_key_id.clone(),
-            did_class: params.did_class,
-            template: template_use.clone(),
-            published: !params.defer_publish,
-            staged: None,
-            deactivated: false,
-            slot_removed: false,
-            created_at: now.clone(),
-            updated_at: now,
-        },
-    )
-    .await?;
+    let record = WebsDidRecord {
+        did: did.clone(),
+        aid: aid.clone(),
+        context_id: params.context_id.clone(),
+        server_id: params.server_id.clone(),
+        mnemonic: mnemonic.clone(),
+        domain: Some(domain.clone()),
+        label: params.label.clone(),
+        keri_cesr: artifacts.keri_cesr,
+        state,
+        signing_key_id: signing_key_id.clone(),
+        next_key_id: next_key_id.clone(),
+        key_agreement_key_id: key_agreement_key_id.clone(),
+        attestation_key_id: attestation_key_id.clone(),
+        operational_key_id: operational_key_id.clone(),
+        did_class: params.did_class,
+        template: template_use.clone(),
+        published: !params.defer_publish,
+        staged: None,
+        deactivated: false,
+        slot_removed: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    webs_store::put(deps.webs_ks, &record).await?;
+    // Its role keys bound to their roles at once, so no general door signs
+    // with its `attestation` key (VTI-VTA-009). A mint that dies before this
+    // line is bound at the next boot (`bindings::bind_held_role_keys`).
+    if !bindings::bind_role_keys(deps.keys_ks, &record)
+        .await?
+        .is_empty()
+    {
+        return Err(AppError::Internal(format!(
+            "the role keys of {did} do not match the document just derived from them"
+        ))
+        .into());
+    }
 
     if params.set_primary {
         ctx.did = Some(did.clone());
@@ -1154,6 +1163,8 @@ pub(super) fn refuse_service_context(
 
 mod error;
 pub use error::{WebsError, WebsRefusal};
+
+pub mod bindings;
 
 mod own_identity;
 pub use own_identity::{

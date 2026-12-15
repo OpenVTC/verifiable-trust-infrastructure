@@ -525,10 +525,14 @@ impl<'a> AttestationGrantWriter<'a> {
 /// its writer: stating it again writes nothing new. Each new one is judged
 /// against its writer, `auth`:
 ///
-/// - **The VTA's own identity**: only a writer with unrestricted act authority
-///   writes it. A context administrator, whose role implies the capability only
-///   within its scope, cannot hand the VTA's seal to an `application` entry of
-///   its own making, which VTI-ACL-037 alone would not stop.
+/// - **The VTA's own identity**: only a writer whose stored entry is an
+///   unrestricted administrator holding `sign-attestation` itself writes it
+///   (`did_attest::may_confer_own_identity`, the rule each use re-applies). A
+///   context administrator, whose role implies the capability only within its
+///   scope, cannot hand the VTA's seal to an `application` entry of its own
+///   making, which VTI-ACL-037 alone would not stop; a super-admin narrowed past
+///   the capability cannot confer it; and a writer with no stored entry is
+///   refused, since its grant could never be honoured.
 /// - **Any other identity**: it must be one this VTA holds and the writer
 ///   reaches, and the writer must itself hold `sign-attestation` for it (an
 ///   administrator whose act scope reaches the identity's context), so the
@@ -554,10 +558,16 @@ pub async fn attestation_grants_to_write(
         ));
     };
     let me = get_acl_entry(acl_ks, &auth.did).await?;
-    let unrestricted = match &me {
-        Some(me) => me.role == Role::Admin && me.act_scope().is_unrestricted(),
-        None => auth.is_super_admin(),
-    };
+    // The rule every use re-applies to the grant's writer, read from the same
+    // stored entry: a grant this accepts is one the door honours (L1 of the
+    // #3337 review). A writer with no stored entry (a configured super-admin)
+    // is refused here rather than handed a grant that would never count.
+    let may_confer_own = me.as_ref().is_some_and(|me| {
+        crate::operations::did_attest::may_confer_own_identity(
+            me,
+            crate::auth::session::now_epoch(),
+        )
+    });
     let mut out = Vec::with_capacity(dids.len());
     for did in dids {
         if let Some(kept) = existing.and_then(|e| e.attestation_grant_for(did)) {
@@ -565,11 +575,12 @@ pub async fn attestation_grants_to_write(
             continue;
         }
         if writer.own_dids.iter().any(|o| o == did) {
-            if !unrestricted {
+            if !may_confer_own {
                 return Err(V03Error::App(AppError::Forbidden(format!(
                     "a sign-attestation grant for this VTA's own identity ({did}) is written only \
-                     by an entry with unrestricted act authority (Appendix C.2); ask a \
-                     super-admin to write it"
+                     by a stored administrator entry with unrestricted act authority that itself \
+                     holds sign-attestation (Appendix C.2, VTI-ACL-037); ask such a super-admin \
+                     to write it"
                 ))));
             }
         } else {
@@ -1725,6 +1736,49 @@ mod tests {
         assert!(matches!(
             attestation_grants_to_write(None, &state.acl_ks, &root, &dids, None).await,
             Err(V03Error::Unsupported(_))
+        ));
+    }
+
+    /// Appendix C.2, VTI-ACL-037: the write applies the rule every use
+    /// re-applies (`did_attest::may_confer_own_identity`). A super-admin
+    /// narrowed past `sign-attestation` cannot confer it, and a configured
+    /// super-admin with no stored entry is refused rather than handed a grant
+    /// the door would never honour.
+    #[tokio::test]
+    async fn c2_an_own_identity_grant_writer_must_hold_sign_attestation_in_a_stored_entry() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let dids = vec![own.clone()];
+
+        // Unrestricted, but narrowed past sign-attestation.
+        let narrowed = AuthClaims {
+            did: "did:key:z6MkNarrowedRoot".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        let entry = AclEntry::new(&narrowed.did, Role::Admin, "did:key:zRoot")
+            .with_capabilities(vec![Capability::Sign]);
+        crate::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+        assert!(matches!(
+            attestation_grants_to_write(Some(&writer), &state.acl_ks, &narrowed, &dids, None).await,
+            Err(V03Error::App(AppError::Forbidden(_)))
+        ));
+
+        // A super-admin by its claims, with no stored entry.
+        let configured = AuthClaims {
+            did: "did:key:z6MkConfiguredRoot".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        assert!(configured.is_super_admin());
+        assert!(matches!(
+            attestation_grants_to_write(Some(&writer), &state.acl_ks, &configured, &dids, None)
+                .await,
+            Err(V03Error::App(AppError::Forbidden(_)))
         ));
     }
 

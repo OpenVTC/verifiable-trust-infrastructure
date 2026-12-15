@@ -1982,3 +1982,204 @@ async fn a_rotation_waits_for_a_connect_in_progress_and_reaches_its_session() {
         "the session installed during the rotation is reached"
     );
 }
+
+// ── Custodian bindings (VTI-VTA-009) ───────────────────────────────────────
+
+/// `keys/sign-document` as a super-admin, with `key_id`, for a credential
+/// `did` issues, under `purpose`.
+async fn sign_document_with(
+    f: &Fixture,
+    did: &str,
+    key_id: &str,
+    purpose: &str,
+) -> Result<crate::operations::keys::SignedDocument, crate::operations::keys::ProtocolSignRefusal> {
+    let document = json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "type": ["VerifiableCredential"],
+        "issuer": did,
+        "credentialSubject": { "id": "did:example:subject" },
+    });
+    crate::operations::keys::sign_document(
+        &f.ts.keys_ks,
+        &f.ts.imported_ks,
+        &f.ts.internal_ks,
+        &f.ts.contexts_ks,
+        &f.ts.acl_ks,
+        &f.key_engine,
+        &f.audit,
+        persona_stores(f),
+        Some(&f.resolver),
+        &crate::test_support::super_admin_claims(),
+        key_id,
+        &document,
+        Some(purpose),
+        None,
+        None,
+        None,
+        crate::operations::keys::KeysVocabulary::Shared0_4,
+        vta_signing::di::DocumentSuites::From0_4,
+        crate::operations::keys::SIGNER_DID_MAX_CHARS,
+        "test",
+    )
+    .await
+}
+
+async fn binding_of(f: &Fixture, key_id: &str) -> Option<vta_key_roles::role_keys::RoleBinding> {
+    crate::operations::dids::role_keys::binding(&f.ts.keys_ks, key_id)
+        .await
+        .unwrap()
+}
+
+async fn unbind(f: &Fixture, key_id: &str) {
+    f.ts.keys_ks
+        .remove(format!(
+            "{}{key_id}",
+            crate::operations::dids::role_keys::BINDING_PREFIX
+        ))
+        .await
+        .unwrap();
+}
+
+/// VTI-VTA-009: a key-role did:webs binds its `attestation` and `operational`
+/// keys to their roles when minted, so `keys/sign-document` and the internal
+/// loaders refuse its attestation key — `vta/dids/attest` is the only door
+/// that signs with it — while its operational key still signs.
+#[tokio::test]
+async fn vti_vta_009_a_did_webs_attestation_key_is_bound_and_refused_by_the_general_doors() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+
+    let bound = binding_of(&f, &attestation).await.expect("bound");
+    assert_eq!(bound.did, created.did);
+    assert_eq!(bound.role, "attestation");
+    assert!(bound.export.never_exportable);
+    let bound = binding_of(&f, &operational).await.expect("bound");
+    assert_eq!(bound.did, created.did);
+    assert_eq!(bound.role, "operational");
+
+    // keys/sign-document refuses the attestation key, though the document
+    // lists it under assertionMethod.
+    let refused = sign_document_with(&f, &created.did, &attestation, "assertionMethod").await;
+    assert!(refused.is_err(), "the attestation key signed a document");
+    // The operational key, bound to `operational`, still signs.
+    sign_document_with(&f, &created.did, &operational, "authentication")
+        .await
+        .expect("the operational key signs");
+
+    // The internal loaders refuse it.
+    assert!(
+        crate::operations::key_custody::require_internally_loadable(
+            &f.ts.keys_ks,
+            &f.audit,
+            "test",
+            &attestation,
+            "test",
+        )
+        .await
+        .is_err()
+    );
+}
+
+/// VTI-VTA-009, R2.1: an identity minted before mint bound its keys (or
+/// whose mint died between the record and the bindings) is bound at boot,
+/// and from then on `keys/sign-document` refuses its attestation key.
+#[tokio::test]
+async fn vti_vta_009_boot_binds_a_did_webs_minted_without_bindings() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    let operational = created.operational_key_id.clone().unwrap();
+    unbind(&f, &attestation).await;
+    unbind(&f, &operational).await;
+    // As it stood before: unbound, the general door signs with it.
+    sign_document_with(&f, &created.did, &attestation, "assertionMethod")
+        .await
+        .expect("unbound, the attestation key signs: the hole the backfill closes");
+
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks)
+        .await
+        .expect("bound at boot");
+    assert_eq!(
+        binding_of(&f, &attestation).await.expect("bound").role,
+        "attestation"
+    );
+    assert_eq!(
+        binding_of(&f, &operational).await.expect("bound").role,
+        "operational"
+    );
+    assert!(
+        sign_document_with(&f, &created.did, &attestation, "assertionMethod")
+            .await
+            .is_err()
+    );
+    // Running it again changes nothing.
+    let before = binding_of(&f, &attestation).await;
+    bindings::bind_held_role_keys(&f.ts.keys_ks, &f.ts.webs_ks)
+        .await
+        .unwrap();
+    assert_eq!(binding_of(&f, &attestation).await, before);
+}
+
+/// VTI-VTA-009: a key record whose public key is not the one the identity's
+/// own document publishes under that id is never bound to the role — and
+/// `vta/dids/attest` refuses an unbound key — so a record cannot borrow the
+/// role by its name.
+#[tokio::test]
+async fn vti_vta_009_a_record_not_matching_the_document_is_not_bound() {
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let attestation = created.attestation_key_id.clone().unwrap();
+    unbind(&f, &attestation).await;
+    let mut held = key(&f, &attestation).await;
+    held.public_key = key(&f, created.operational_key_id.as_deref().unwrap())
+        .await
+        .public_key;
+    f.ts.keys_ks
+        .insert(crate::keys::store_key(&attestation), &held)
+        .await
+        .unwrap();
+
+    let unbound = bindings::bind_role_keys(&f.ts.keys_ks, &record(&f, &created.did).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        unbound,
+        vec![(attestation.clone(), bindings::Unbound::PublicKeyMismatch)]
+    );
+    assert!(binding_of(&f, &attestation).await.is_none());
+}
+
+/// VTI-VTA-009: a rotated role key's successor is bound as the key it
+/// replaces was.
+#[tokio::test]
+async fn vti_vta_009_a_rotated_did_webs_attestation_key_is_bound() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    let rotated = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Attestation],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("rotated");
+    assert_ne!(
+        Some(rotated.attestation_key_id.clone()),
+        created.attestation_key_id
+    );
+    let bound = binding_of(&f, &rotated.attestation_key_id)
+        .await
+        .expect("the successor is bound");
+    assert_eq!(bound.role, "attestation");
+    assert_eq!(bound.did, created.did);
+}

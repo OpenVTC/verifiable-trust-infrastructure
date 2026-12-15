@@ -11,6 +11,14 @@
 //! not apply to, VTI-KEY-195, and whose loader refuses an `attestation` key
 //! anyway), or a check that **refuses** an attestation key for operational
 //! material. A new use is a reviewer's decision, recorded by adding a row.
+//!
+//! This is not the enforcement. It reads `vta-service/src` for two textual
+//! patterns, so it notices new by-role reach and nothing else: not a key
+//! reached by its record id, nor another crate. What holds an attestation key
+//! to the door is its custodian binding — `key_custody::require_key_use` in
+//! the oracle and `require_internally_loadable` in the loaders refuse a key
+//! bound to `attestation`, and every key-role identity's attestation keys are
+//! bound (`did:webvh` by its plan, `did:webs` by `did_webs::bindings`).
 
 use std::path::Path;
 
@@ -20,8 +28,9 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "vta-service/src/operations/did_attest.rs",
         "keys.attestation",
-        3,
-        "the door itself: the identity's active attestation keys sign the proof set",
+        4,
+        "the door itself: the identity's active attestation keys sign the proof set, and \
+         `preflight` selects them before a caller's side effects (R2.1)",
     ),
     (
         "vta-service/src/operations/credentials.rs",

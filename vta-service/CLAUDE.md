@@ -745,7 +745,8 @@ When adding a flow, add it here and a line to the root index.
   `did.attest` before answering. `sign-attestation` comes from `administrator`
   within its act scope (the VTA's own identity: unrestricted only), or from a
   DID-qualified grant on an `application` entry (`AclEntry::attestation_grants`);
-  an own-identity grant counts only while its writer is an unrestricted admin,
+  an own-identity grant is written only from, and counts only while, a stored
+  unrestricted admin entry that itself holds `sign-attestation` (`did_attest::may_confer_own_identity`),
   re-checked at every use. At level 2/3, `credentials/issue` and provisioning's
   authorization credential go through it from their caller
   (`vta_keys::require_attestation_authority` refuses before anything is

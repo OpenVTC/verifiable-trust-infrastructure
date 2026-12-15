@@ -278,6 +278,13 @@ pub struct ProofEntry {
 /// as long as the artefact can be in force — it is what a revocation of an
 /// attestation key counts to report what to re-sign and re-issue
 /// (VTI-KEY-133).
+///
+/// It records a signature made, not an artefact delivered: it is written
+/// before the `did.attest` row, as the specification has it written before
+/// the answer, and is removed if that row is withheld and nothing is
+/// returned. One left behind by a removal that also failed over-counts what
+/// a revocation reports, which is the safe direction; never read a record as
+/// proof that the artefact reached anyone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttestationRecord {
@@ -387,6 +394,21 @@ pub async fn attest(
             )
             .await
             {
+                // Nothing leaves, so the record of it goes too. Should that
+                // removal fail as well, the record left behind is harmless: it
+                // holds no document and records a signature made, never an
+                // artefact delivered (see `AttestationRecord`).
+                if let Err(removal) = deps
+                    .issued_credentials_ks
+                    .remove(format!("{RECORD_PREFIX}{}", a.record_id))
+                    .await
+                {
+                    tracing::warn!(
+                        record = %a.record_id,
+                        error = %removal,
+                        "an attestation that was not returned left its record behind"
+                    );
+                }
                 return Err(AttestRefusal::TaskFailed(format!(
                     "the attestation could not be audited, so nothing is returned: {e}"
                 )));
@@ -571,12 +593,14 @@ async fn resolve_and_authorize(
     Ok((keys, held_by))
 }
 
-/// Whether [`attest`] would admit `auth` to sign as `did` — items 1 and 2
-/// alone, nothing parsed or signed — for an operation that issues an artefact
-/// as `did` only after side effects of its own, so that it refuses before any
-/// of them (R2.1): provisioning an integration, whose authorization credential
-/// is an attestation artefact of the VTA's own identity at level 2 or 3. A
-/// refusal is audited as `did.attest`, as [`attest`]'s are.
+/// Whether [`attest`] would admit `auth` to sign as `did` and has a key to
+/// sign with — items 1, 2 and 4's key selection (`noAttestationKey`,
+/// `keyUnavailable`), nothing parsed or signed — for an operation that issues
+/// an artefact as `did` only after side effects of its own, so that it refuses
+/// before any of them (R2.1): provisioning an integration, whose authorization
+/// credential is an attestation artefact of the VTA's own identity at level 2
+/// or 3. [`attest`] selects the keys again when it signs. A refusal is audited
+/// as `did.attest`, as [`attest`]'s are.
 pub async fn preflight(
     deps: &AttestDeps<'_>,
     auth: &AuthClaims,
@@ -584,7 +608,13 @@ pub async fn preflight(
     origin: Originating<'_>,
     channel: &str,
 ) -> Result<(), AttestRefusal> {
-    let Err(refusal) = resolve_and_authorize(deps, auth, did).await else {
+    let checked = match resolve_and_authorize(deps, auth, did).await {
+        Ok((keys, _)) => active_keys(deps, auth, did, &keys.attestation, channel)
+            .await
+            .map(|_| ()),
+        Err(refusal) => Err(refusal),
+    };
+    let Err(refusal) = checked else {
         return Ok(());
     };
     let detail = format!(
@@ -676,7 +706,7 @@ fn denial(own: bool) -> String {
     }
 }
 
-/// Whether `writer` still holds a live entry with unrestricted act authority:
+/// Whether `writer`'s stored entry still meets [`may_confer_own_identity`]:
 /// what a grant for the VTA's own identity is honoured on, at each use.
 async fn writer_is_unrestricted(
     acl_ks: &KeyspaceHandle,
@@ -685,10 +715,22 @@ async fn writer_is_unrestricted(
     let entry: Option<AclEntry> = get_acl_entry(acl_ks, writer)
         .await
         .map_err(|e| AttestRefusal::TaskFailed(e.to_string()))?;
-    let now = crate::auth::session::now_epoch();
-    Ok(entry.is_some_and(|e| {
-        !e.is_expired(now) && e.role == Role::Admin && e.act_scope().is_unrestricted()
-    }))
+    Ok(entry.is_some_and(|e| may_confer_own_identity(&e, crate::auth::session::now_epoch())))
+}
+
+/// Whether the stored entry `writer` may confer `sign-attestation` for the
+/// VTA's own identity: live, `administrator`, unrestricted act authority, and
+/// itself holding `sign-attestation` (a super-admin narrowed past it confers
+/// nothing, VTI-ACL-037). The one rule the write (`acl_v0_3`) and every use
+/// ([`writer_is_unrestricted`]) apply, so a grant accepted at write is
+/// honoured at use and stops counting as soon as its writer no longer meets
+/// it. Only a stored entry can be re-read at use, so a writer without one
+/// confers nothing.
+pub(crate) fn may_confer_own_identity(writer: &AclEntry, now: u64) -> bool {
+    !writer.is_expired(now)
+        && writer.role == Role::Admin
+        && writer.act_scope().is_unrestricted()
+        && crate::acl::entry_has_capability(writer, Capability::SignAttestation)
 }
 
 /// The specification's *Parsing*, in its order, repairing nothing; answers
@@ -699,7 +741,11 @@ pub(crate) fn parse(
     kind: ArtefactKind,
 ) -> Result<String, AttestRefusal> {
     let not = |r| Err(AttestRefusal::NotAttestationArtefact(r));
-    // 1. A VC Data Model 2.0 credential.
+    // 1. A VC Data Model 2.0 credential. The specification's Parsing item 1
+    // requires `type` to be an array including `VerifiableCredential`, so a
+    // single string (which the data model alone would admit) is refused
+    // `notCredential` here: nothing is repaired, and the array is what the
+    // pinned version states.
     let context_ok = document
         .get("@context")
         .and_then(Value::as_array)
@@ -846,20 +892,13 @@ async fn active_keys<'k>(
         return Err(AttestRefusal::NoAttestationKey);
     }
     // Every member held to its role before anything is signed: a custodian
-    // record binding it to `attestation` of this identity. A `did:webs`
-    // identity's role keys have no custodian binding — its document, derived
-    // from the key event stream in this VTA's own store, is the binding — so
-    // there the document alone admits them.
+    // record binding it to `attestation` of this identity (`check_use` holds
+    // the binding's DID to `identity`). An unbound key is refused, whatever
+    // the document says: a `did:webs` identity's role keys are bound when
+    // minted and, for one minted before, at boot
+    // (`did_webs::bindings::bind_held_role_keys`), so the general doors refuse
+    // them too and this door is the only one that signs with them.
     for member in &out {
-        let bound =
-            crate::operations::dids::role_keys::binding(deps.keys_ks, &member.key.record_id)
-                .await
-                .map_err(|_| AttestRefusal::KeyUnavailable {
-                    verification_method: member.key.vm_id.clone(),
-                })?;
-        if bound.is_none() && member.identity.starts_with("did:webs:") {
-            continue;
-        }
         crate::operations::key_custody::require_bound_key_use(
             deps.keys_ks,
             deps.audit,

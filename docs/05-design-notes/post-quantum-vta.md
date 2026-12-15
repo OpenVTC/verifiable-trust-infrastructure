@@ -1120,9 +1120,12 @@ interleaved because D4 pulls them forward.
    an `application` entry only by a grant qualified by one identity's DID
    (`AclEntry::attestation_grants`, `acl/grant|update/0.3`, `pnm acl ...
    --capabilities sign-attestation@<did>`), refused unqualified or on any other
-   role; a grant for the VTA's own identity counts only while its writer is an
-   unrestricted administrator, checked when written and again at each use, and
-   no grant makes an identity reachable. `vta/credentials/issue` and
+   role; a grant for the VTA's own identity counts only while its writer's
+   stored entry is an unrestricted administrator that itself holds
+   `sign-attestation` (`did_attest::may_confer_own_identity`), checked when
+   written and again at each use — a writer with no stored entry is refused at
+   write, since its grant could never be honoured — and no grant makes an
+   identity reachable. `vta/credentials/issue` and
    provisioning's `VtaAuthorizationCredential` sign through the same door
    when the VTA's own identity has an `attestation` role (level 2 or 3), from
    their caller: provisioning is refused before anything is minted unless the
@@ -1132,7 +1135,16 @@ interleaved because D4 pulls them forward.
    changes (VTI-KEY-195). The internal loaders refuse an `attestation` key as
    they refuse an `update` key (`key_custody::require_internally_loadable`),
    and `tests/it/attestation_door_census.rs` fails on any other use of the
-   VTA's attestation keys.
+   VTA's attestation keys. A `did:webs` key-role identity's `attestation` and
+   `operational` keys get custodian bindings as a `did:webvh` one's do — at
+   mint, after a role-key rotation, and at boot for one minted before
+   (`did_webs::bindings`), each only when the key record's public key is the
+   one the identity's own document publishes under that id — so the general
+   doors refuse its attestation key too and the door admits only a bound key.
+   (A setup- or enclave-minted `did:webs` VTA identity is key-role, so before
+   the bindings its attestation key was signable through
+   `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
+   bound yet.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).
 
 ## 11. Open questions

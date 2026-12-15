@@ -1558,6 +1558,19 @@ pub async fn run_with(
             .await?
         };
 
+        // Every held did:webs key-role identity's role keys bound to their
+        // roles before anything is served, so its `attestation` key signs only
+        // through `vta/dids/attest` (VTI-VTA-009). Mint binds them; this binds
+        // those minted before it did, and one whose mint died between the
+        // record and the bindings (R2.1). A failure stops boot rather than
+        // serve with an unbound attestation key.
+        #[cfg(feature = "webs")]
+        crate::operations::did_webs::bindings::bind_held_role_keys(
+            &app_state.keys_ks,
+            &app_state.webs_ks,
+        )
+        .await?;
+
         // A did:webs VTA minted by setup is published here, at its first boot:
         // registered at its host on its own authority, before messaging starts
         // and its readiness gate waits for the DID to resolve.

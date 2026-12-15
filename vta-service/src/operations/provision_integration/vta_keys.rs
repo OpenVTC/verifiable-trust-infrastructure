@@ -801,6 +801,65 @@ mod tests {
         );
     }
 
+    /// VTI-VTA-009, R2.1: provisioning's preflight selects the attestation
+    /// keys too, so a VTA with none it can sign with (`noAttestationKey`) or
+    /// one it lists but cannot use (`keyUnavailable`) refuses before the
+    /// integration's keys and DID are minted, not after.
+    #[tokio::test]
+    async fn vti_vta_009_provisioning_preflight_refuses_without_a_usable_attestation_key() {
+        let (ts, deps, did, document) = own_key_role_webs_vta().await;
+        let auth = crate::test_support::super_admin_claims();
+        require_attestation_authority(&deps, &auth, &did, NO_ORIGIN)
+            .await
+            .expect("a super-admin with a usable key passes");
+        let ids = vta_sdk::node_keys::NodeKeyIds::from_document(&did, &document).unwrap();
+        let attestation = ids.attestation[0].clone();
+
+        // Retired: no active attestation key left (`noAttestationKey`).
+        let mut record: crate::keys::KeyRecord = deps
+            .keys_ks
+            .get(crate::keys::store_key(&attestation))
+            .await
+            .unwrap()
+            .unwrap();
+        let held = record.clone();
+        record.status = crate::keys::KeyStatus::Revoked;
+        deps.keys_ks
+            .insert(crate::keys::store_key(&attestation), &record)
+            .await
+            .unwrap();
+        assert!(
+            require_attestation_authority(&deps, &auth, &did, NO_ORIGIN)
+                .await
+                .is_err(),
+            "no active attestation key"
+        );
+
+        // Listed but its record gone (`keyUnavailable`).
+        deps.keys_ks
+            .remove(crate::keys::store_key(&attestation))
+            .await
+            .unwrap();
+        assert!(
+            require_attestation_authority(&deps, &auth, &did, NO_ORIGIN)
+                .await
+                .is_err(),
+            "an attestation key without its record"
+        );
+        let rows = audit_rows(&ts, "did.attest").await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r.0 == "denied"), "{rows:?}");
+
+        // Restored, it passes again.
+        deps.keys_ks
+            .insert(crate::keys::store_key(&attestation), &held)
+            .await
+            .unwrap();
+        require_attestation_authority(&deps, &auth, &did, NO_ORIGIN)
+            .await
+            .expect("usable again");
+    }
+
     /// VTI-VTA-009: an administrator whose own entry narrows its capabilities
     /// to leave out `sign-attestation` is refused, even with unrestricted act
     /// scope.
@@ -926,6 +985,28 @@ mod tests {
             attest(
                 &attest_deps,
                 &narrowed,
+                &did,
+                kind,
+                document(&did),
+                None,
+                "test"
+            )
+            .await,
+            Err(AttestRefusal::PermissionDenied(_))
+        ));
+        // VTI-ACL-037 at use: unrestricted again, but narrowed past
+        // sign-attestation, the writer confers nothing, so its grant does not
+        // count.
+        let narrowed_past =
+            crate::acl::AclEntry::new(writer, crate::acl::Role::Admin, "did:key:zRoot")
+                .with_capabilities(vec![crate::acl::Capability::Sign]);
+        crate::acl::store_acl_entry(&deps.acl_ks, &narrowed_past)
+            .await
+            .unwrap();
+        assert!(matches!(
+            attest(
+                &attest_deps,
+                &auth,
                 &did,
                 kind,
                 document(&did),
