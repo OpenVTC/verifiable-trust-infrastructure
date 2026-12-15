@@ -919,6 +919,12 @@ impl SignedEphemeralRequest {
     /// The suite this request asked for: v2 when it carries `kemKey`.
     /// Persist it beside [`seed`](Self::seed) (it serialises as `"v1"` /
     /// `"v2"`) when the bundle is opened in a later phase.
+    ///
+    /// If a later phase finds no persisted suite, it must not default to v1.
+    /// Recover it from the signed request only after the request's proof
+    /// verifies, its holder is the seed's `did:key`, and any `kemKey` equals
+    /// the seed's X-Wing key; otherwise refuse the open
+    /// ([`RequestedSuite`](crate::sealed_transfer::RequestedSuite)).
     pub fn requested_suite(&self) -> crate::sealed_transfer::RequestedSuite {
         self.request.requested_suite()
     }

@@ -481,7 +481,8 @@ pub fn open_bundle_v2(
 /// the suite. A consumer that **asked** for v2 must use [`open_bundle_v2`]
 /// instead, which refuses v1: here a v1 bundle is not a downgrade, because the
 /// recipient never asked for anything. A v2 bundle with no `xwing_secret` is
-/// refused as [`SealedTransferError::UnsupportedVersion`].
+/// refused as [`SealedTransferError::PostQuantumBundle`], as the v1 opener
+/// refuses it; any other version as [`SealedTransferError::UnsupportedVersion`].
 pub fn open_bundle_by_version(
     x25519_secret: &[u8; 32],
     xwing_secret: Option<&XWingSecret>,
@@ -494,6 +495,7 @@ pub fn open_bundle_by_version(
             open_bundle_with_policy(x25519_secret, bundle, expect_digest, pinned_policy)
         }
         (VERSION_V2, Some(sk)) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
+        (VERSION_V2, None) => Err(SealedTransferError::PostQuantumBundle),
         (other, _) => Err(SealedTransferError::UnsupportedVersion(other)),
     }
 }
@@ -507,6 +509,17 @@ pub fn open_bundle_by_version(
 /// [`BootstrapRequest::requested_suite`],
 /// [`crate::provision_integration::BootstrapRequest::requested_suite`],
 /// [`crate::provision_integration::SignedEphemeralRequest::requested_suite`].
+///
+/// **When no suite was persisted** (a seed stored before the suite was, or a
+/// lost record), never default to [`RequestedSuite::V1`]: that reopens the
+/// downgrade a v2 request exists to refuse. Recover the suite only from the
+/// signed request itself, and only after its proof verifies, its holder is the
+/// seed's own `did:key`, and any `kemKey` it carries equals the seed's X-Wing
+/// key ([`derive_xwing_keypair`]); a request that fails any of these, or is
+/// missing, refuses the open. Never read `kemKey` from an unverified copy.
+///
+/// Deserialising refuses any name but `"v1"` / `"v2"` — a `"v3"` persisted by
+/// a newer build fails closed here. Never add a `#[serde(other)]` fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -551,6 +564,10 @@ impl RequestedSuite {
 ///
 /// This is the open for a consumer that **asked**. A recipient that published
 /// both keys and takes either uses [`open_bundle_by_version`].
+///
+/// `suite` must be the one persisted beside the seed. If none was, do not
+/// default it to [`RequestedSuite::V1`]; see [`RequestedSuite`] for the only
+/// way to recover it (from the verified signed request).
 pub fn open_requested_bundle(
     ed25519_seed: &[u8; 32],
     suite: RequestedSuite,
@@ -1479,7 +1496,7 @@ mod tests {
         for want in [
             "version 2",
             "post-quantum",
-            "the request it answers asked for post-quantum sealing",
+            "sealed with the post-quantum suite (version 2, X-Wing)",
             "open_bundle_v2",
             "open_requested_bundle",
             "SignedEphemeralRequest::open_bundle",
@@ -1496,6 +1513,46 @@ mod tests {
             ),
             Err(SealedTransferError::PostQuantumBundle)
         ));
+    }
+
+    /// The message says what the bundle is, not what a request asked for: a
+    /// published-key recipient made no request.
+    #[test]
+    fn the_post_quantum_message_claims_nothing_about_a_request() {
+        let text = SealedTransferError::PostQuantumBundle.to_string();
+        assert!(!text.contains("asked for post-quantum"), "{text}");
+        assert!(!text.contains("the request it answers"), "{text}");
+    }
+
+    /// A recipient opening by version without an X-Wing secret gets the same
+    /// refusal for a v2 bundle as the v1 opener does.
+    #[tokio::test]
+    async fn open_by_version_without_an_xwing_secret_names_the_suite() {
+        let (seed, _) = generate_ed25519_keypair();
+        let bundle = seal_for(&BootstrapRequest::new_v2(&seed, [10u8; 16], None)).await;
+        let digest = bundle_digest(&bundle);
+        assert!(matches!(
+            open_bundle_by_version(
+                &ed25519_seed_to_x25519_secret(&seed),
+                None,
+                &bundle,
+                Some(&digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            ),
+            Err(SealedTransferError::PostQuantumBundle)
+        ));
+    }
+
+    /// A suite name this build does not know — a `"v3"` persisted by a newer
+    /// build — fails to deserialise: it never falls back to V1.
+    #[test]
+    fn an_unknown_persisted_suite_fails_closed() {
+        for name in [r#""v3""#, r#""V1""#, r#""""#, "1", "null"] {
+            assert!(
+                serde_json::from_str::<RequestedSuite>(name).is_err(),
+                "{name} deserialised"
+            );
+        }
     }
 
     /// The suite persists beside the seed as `"v1"` / `"v2"`, and maps to and

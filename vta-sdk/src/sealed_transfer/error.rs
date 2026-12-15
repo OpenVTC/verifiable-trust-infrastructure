@@ -37,16 +37,17 @@ pub enum SealedTransferError {
     )]
     Downgrade { asked: u8, got: u8 },
 
-    /// The v1 (X25519) opener was handed a v2 (X-Wing) bundle: the request it
-    /// answers asked for post-quantum sealing, and only the X-Wing secret
-    /// derived from that request's seed opens it.
+    /// A v1 (X25519) open was handed a v2 (X-Wing) bundle: only an X-Wing
+    /// secret opens it. Says only what the bundle is, never what a request
+    /// asked for — a published-key recipient made no request, and a consumer
+    /// that asked for v1 and got v2 was sealed to some other key.
     #[error(
-        "this is a version 2 (post-quantum, X-Wing) sealed bundle: the request it answers \
-         asked for post-quantum sealing, so the version 1 opener (open_bundle) has no key for \
-         it. Open it with open_requested_bundle(seed, RequestedSuite::V2, ..) or \
-         SignedEphemeralRequest::open_bundle, which use the suite the request asked for, or \
-         with open_bundle_v2 and the X-Wing secret derived from the request's seed \
-         (derive_xwing_keypair)"
+        "this bundle is sealed with the post-quantum suite (version 2, X-Wing), and an X25519 \
+         (version 1) secret does not open it. Open it with an X-Wing secret: open_bundle_v2, \
+         or open_bundle_by_version with the X-Wing secret; for the answer to your own request, \
+         open_requested_bundle(seed, RequestedSuite::V2, ..) or \
+         SignedEphemeralRequest::open_bundle. If your request asked for version 1, this \
+         bundle was not sealed to it"
     )]
     PostQuantumBundle,
 
