@@ -829,6 +829,24 @@ pub async fn session_secrets<R: affinidi_tdk::secrets_resolver::SecretsResolver 
     Ok(secrets)
 }
 
+/// The secrets of `ids` the shared resolver `sr` holds, for keys a session
+/// uses where held and does without otherwise — this VTA's ML-KEM-1024
+/// key-agreement keys, which only open the hybrid post-quantum envelope. An id
+/// not held is left out, never an error; a refused key still refuses the
+/// session, as [`session_secrets`] does.
+pub async fn held_session_secrets<R: affinidi_tdk::secrets_resolver::SecretsResolver + ?Sized>(
+    sr: &R,
+    ids: &[String],
+) -> Result<Vec<Secret>, String> {
+    let mut secrets = Vec::new();
+    for id in ids {
+        if let Some(s) = own_secret(sr, id).await? {
+            secrets.push(s);
+        }
+    }
+    Ok(secrets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

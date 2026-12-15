@@ -57,6 +57,10 @@ async fn mint_did_key_from_template(
     // an administrator's credential, or the integration's own identity.
     purpose: vta_sdk::keys::KeyPurpose,
 ) -> Result<MintedDidKey, AppError> {
+    crate::operations::did_templates::refuse_reserved_caller_vars(
+        template,
+        template_ref.vars.keys().map(String::as_str),
+    )?;
     let ctx = crate::contexts::get_context(&state.contexts_ks, context)
         .await?
         .ok_or_else(|| {
@@ -88,12 +92,14 @@ async fn mint_did_key_from_template(
     // Render the template — validates required vars + the rendered
     // document shape. For did:key the doc isn't published (the DID is
     // self-resolving), but the render still validates the template.
+    // The DID and its key are the ones just minted: the caller's variables go
+    // first, and a request naming either was refused before the mint.
     let mut tpl_vars = TemplateVars::new();
-    tpl_vars.insert_string("DID", &minted_did);
-    tpl_vars.insert_string("SIGNING_KEY_MB", &signing_pub_mb);
     for (k, v) in &template_ref.vars {
         tpl_vars.insert(k.clone(), v.clone());
     }
+    tpl_vars.insert_string("DID", &minted_did);
+    tpl_vars.insert_string("SIGNING_KEY_MB", &signing_pub_mb);
     let rendered_document = template.render(&tpl_vars).map_err(|e| {
         AppError::Validation(format!(
             "template '{}' render failed: {e}",

@@ -838,3 +838,438 @@ async fn a_level_3_identity_is_assurance_level_mismatch_on_1_3_only() {
             .contains("code=vta/dids:assuranceLevelMismatch")
     );
 }
+
+const ADD_1_4: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.4";
+const UPDATE_1_3: &str = "https://trusttasks.org/spec/vta/dids/update/1.3";
+const MEDIATOR: &str = "did:webvh:QmMediator:mediator.example";
+
+/// `doc` with a `LinkedDomains` service appended, the others kept.
+fn plus_site(mut doc: Value) -> Value {
+    let did = doc["id"].as_str().unwrap().to_string();
+    doc["service"].as_array_mut().unwrap().push(json!({
+        "id": format!("{did}#site"),
+        "type": "LinkedDomains",
+        "serviceEndpoint": "https://vtc.example/",
+    }));
+    doc
+}
+
+/// The `accept` lists of `doc`'s `DIDCommMessaging` endpoints, flattened.
+fn didcomm_accepts(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for svc in doc["service"].as_array().into_iter().flatten() {
+        let types = &svc["type"];
+        if types != "DIDCommMessaging"
+            && !types
+                .as_array()
+                .is_some_and(|t| t.contains(&json!("DIDCommMessaging")))
+        {
+            continue;
+        }
+        let ep = &svc["serviceEndpoint"];
+        for entry in ep.as_array().cloned().unwrap_or_else(|| vec![ep.clone()]) {
+            for a in entry["accept"].as_array().into_iter().flatten() {
+                out.push(a.as_str().unwrap_or_default().to_string());
+            }
+        }
+    }
+    out
+}
+
+impl H {
+    /// [`Self::create`] with a `DIDCommMessaging` service at [`MEDIATOR`].
+    async fn create_with_didcomm(&self, caller: &Caller) -> String {
+        let call = |payload: Value| async {
+            body(
+                &super::super::dids_create::handle_create(
+                    &self.state,
+                    &caller.auth,
+                    doc_with(&caller.auth.did, CREATE, payload),
+                )
+                .await,
+            )
+        };
+        let payload = json!({
+            "contextId": CONTEXT,
+            "method": "webvh",
+            "template": "vtc-key-roles",
+            "templateVars": {
+                "URL": "https://vtc.example",
+                "SERVICE_DIDCOMM": vta_sdk::did_templates::didcomm_service(MEDIATOR).unwrap(),
+            },
+            "assuranceLevel": 2,
+            "methodParameters": { "url": "https://vtc.example/" },
+        });
+        let mut dry = payload.clone();
+        dry["dryRun"] = json!(true);
+        let b = call(dry).await;
+        let mut apply = payload;
+        apply["previewId"] = b["payload"]["preview"]["previewId"].clone();
+        let held = call(apply.clone()).await;
+        self.approve(caller, &held).await;
+        let b = call(apply).await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        b["payload"]["did"].as_str().unwrap().to_string()
+    }
+
+    /// Make `did` this VTA's own identity, with `[crypto] pq_hybrid_didcomm`
+    /// as given, and stand in a shared resolver of its own secrets (what boot
+    /// installs as the bridge's document signer).
+    async fn make_own(
+        &self,
+        did: &str,
+        pq_hybrid: bool,
+    ) -> affinidi_tdk::secrets_resolver::ThreadedSecretsResolver {
+        let mut config = self.state.config.write().await;
+        config.vta_did = Some(did.to_string());
+        config.crypto.pq_hybrid_didcomm = pq_hybrid;
+        drop(config);
+        let (resolver, _) =
+            affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+        self.state.didcomm_bridge.set_document_signer(
+            std::sync::Arc::new(resolver.clone()),
+            format!("{did}#unused"),
+        );
+        resolver
+    }
+
+    /// Preview, hold, approve and apply a `vta/dids/update/1.3` publishing
+    /// `document`; the applied payload, or the refusal.
+    async fn update(&self, caller: &Caller, did: &str, document: Value) -> Value {
+        let call = |payload: Value| async {
+            body(
+                &super::super::dids_update::handle_update(
+                    &self.state,
+                    &caller.auth,
+                    doc_with(&caller.auth.did, UPDATE_1_3, payload),
+                )
+                .await,
+            )
+        };
+        let payload = json!({ "did": did, "document": document });
+        let b = call(payload.clone()).await;
+        let Some(preview_id) = b
+            .pointer("/payload/expects/0/hint/preview/previewId")
+            .or_else(|| b.pointer("/payload/preview/previewId"))
+            .cloned()
+        else {
+            return b["payload"].clone();
+        };
+        let mut apply = payload;
+        apply["previewId"] = preview_id;
+        let held = call(apply.clone()).await;
+        if held["payload"]["expects"][0]["hint"]["challenge"].is_string() {
+            self.approve(caller, &held).await;
+        }
+        let b = call(apply).await;
+        b["payload"].clone()
+    }
+}
+
+/// Post-quantum design note §6.4: the VTA's own identity gains an
+/// ML-KEM-1024 `messaging` key and, in the same entry, advertises
+/// `didcomm/v2;env=pq-hybrid` beside `didcomm/v2`; the key's secret is held at
+/// once, so a later update keeps the profile.
+#[tokio::test]
+async fn an_ml_kem_key_on_the_vtas_own_identity_advertises_the_hybrid_profile() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        Vec::<String>::new()
+    );
+    let own = h.make_own(&did, true).await;
+
+    let applied = h
+        .add(
+            &sa,
+            ADD_1_4,
+            json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+        )
+        .await;
+    let doc = h.document(&did).await;
+    assert_eq!(
+        didcomm_accepts(&doc),
+        ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT],
+        "{doc:#}"
+    );
+    assert_eq!(
+        vta_sdk::did_templates::ml_kem_key_agreement_ids(&doc).len(),
+        1,
+        "{doc:#}"
+    );
+    // The added key is held under the method id the document publishes.
+    let vm = applied["keys"][0]["verificationMethod"].as_str().unwrap();
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let secret = own.get_secret(vm).await.expect("the added key is held");
+    assert_eq!(
+        secret.get_key_type(),
+        affinidi_tdk::secrets_resolver::secrets::KeyType::MlKem1024
+    );
+
+    // An update that leaves the services alone keeps the profile.
+    let updated = h.update(&sa, &did, plus_site(doc.clone())).await;
+    assert_eq!(updated["outcome"], "applied", "{updated}");
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT]
+    );
+}
+
+/// The profile is the VTA's own promise: a DID whose DIDComm someone else
+/// receives never gets it from the VTA, nor the VTA's own with the setting
+/// off, nor one with no ML-KEM key.
+#[tokio::test]
+async fn the_hybrid_profile_is_not_added_where_the_vta_cannot_open_it() {
+    // Not the VTA's own identity.
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+    )
+    .await;
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        Vec::<String>::new()
+    );
+
+    // Its own, with `[crypto] pq_hybrid_didcomm` off (mediator before 0.64).
+    let h = H::new().await;
+    let did = h.create_with_didcomm(&sa).await;
+    h.make_own(&did, false).await;
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+    )
+    .await;
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        Vec::<String>::new()
+    );
+
+    // Its own, setting on, but the key added is classical.
+    let h = H::new().await;
+    let did = h.create_with_didcomm(&sa).await;
+    h.make_own(&did, true).await;
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+    )
+    .await;
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        Vec::<String>::new()
+    );
+}
+
+/// No automatic republication: an own identity that already carries an
+/// ML-KEM key gains the profile at its next update, and only once the VTA
+/// holds the key; an update while it does not hold it takes the profile away.
+#[tokio::test]
+async fn an_existing_ml_kem_key_gains_the_profile_at_the_next_update() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    // Added before the VTA was this identity (as before this change).
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+    )
+    .await;
+    let doc = h.document(&did).await;
+    assert_eq!(didcomm_accepts(&doc), Vec::<String>::new());
+
+    // Not held: an update publishes no profile, and a sent profile is removed.
+    let own = h.make_own(&did, true).await;
+    let mut claimed = doc.clone();
+    vta_sdk::did_templates::set_pq_hybrid_accept(&mut claimed, true);
+    let updated = h.update(&sa, &did, plus_site(claimed)).await;
+    assert_eq!(updated["outcome"], "applied", "{updated}");
+    assert_eq!(didcomm_accepts(&h.document(&did).await), ["didcomm/v2"]);
+
+    // Held (as boot loads it): the current document sent back is a change.
+    let vm = vta_sdk::did_templates::ml_kem_key_agreement_ids(&doc)[0].clone();
+    let fragment = vta_sdk::node_keys::fragment(&vm).unwrap().to_string();
+    let key = crate::self_keys::SelfKey {
+        record_id: format!("{did}#{fragment}"),
+        vm_id: format!("{did}#{fragment}"),
+    };
+    let secrets = crate::server::load_own_ml_kem_secrets(
+        &did,
+        &[key],
+        &h.state.contexts_ks,
+        &h.state.keys_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+    )
+    .await;
+    assert!(
+        !secrets.is_empty(),
+        "the published ML-KEM key derives from its record"
+    );
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    for s in secrets {
+        own.insert(s).await;
+    }
+    let current = h.document(&did).await;
+    let updated = h.update(&sa, &did, current).await;
+    assert_eq!(updated["outcome"], "applied", "{updated}");
+    assert_eq!(
+        didcomm_accepts(&h.document(&did).await),
+        ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT]
+    );
+}
+
+/// End to end through the messaging SDK: a sender that opts in itself packs
+/// authcrypt to the VTA's own identity once it advertises the profile, the
+/// SDK picks the hybrid ML-KEM-1024 envelope (`ECDH-1PU+MLKEM1024+A256KW`),
+/// and the VTA, holding what `pq_accept` installed and boot loads, opens it.
+#[cfg(feature = "didcomm")]
+#[tokio::test]
+async fn the_vta_opens_a_hybrid_ml_kem_1024_envelope_addressed_to_its_own_did() {
+    use affinidi_tdk::common::TDKSharedState;
+    use affinidi_tdk::common::config::TDKConfig;
+    use affinidi_tdk::messaging::ATM;
+    use affinidi_tdk::messaging::config::ATMConfig;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.create_with_didcomm(&sa).await;
+    let own = h.make_own(&did, true).await;
+    h.add(
+        &sa,
+        ADD_1_4,
+        json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+    )
+    .await;
+    let vta_doc = h.document(&did).await;
+
+    // The VTA's X25519 messaging secret, as boot loads it from its record.
+    let mut vta_secrets = Vec::new();
+    for (_, record) in crate::operations::dids::role_keys::bindings_for(&h.state.keys_ks, &did)
+        .await
+        .unwrap()
+    {
+        let Some(record) = record else { continue };
+        if record.key_type != vta_sdk::keys::KeyType::X25519 {
+            continue;
+        }
+        let key = crate::operations::key_custody::derive_record_key(
+            &h.state.contexts_ks,
+            &h.state.keys_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            "test",
+            &record,
+            "test",
+        )
+        .await
+        .unwrap();
+        let mut s = key.x25519_secret().unwrap();
+        s.id = record.key_id.clone();
+        vta_secrets.push(s);
+    }
+    assert!(!vta_secrets.is_empty());
+    let ml_kem_vm = vta_sdk::did_templates::ml_kem_key_agreement_ids(&vta_doc)[0].clone();
+    let ml_kem_vm = if ml_kem_vm.starts_with('#') {
+        format!("{did}{ml_kem_vm}")
+    } else {
+        ml_kem_vm
+    };
+    vta_secrets.push(
+        own.get_secret(&ml_kem_vm)
+            .await
+            .expect("installed by the add"),
+    );
+
+    // A sender that opts in too: X25519 + ML-KEM-1024 and the profile.
+    let sender = "did:example:pq-sender";
+    let sender_x = Secret::generate_x25519(Some(&format!("{sender}#key-1")), None).unwrap();
+    let sender_pq = Secret::generate_ml_kem_1024(Some(&format!("{sender}#key-pq")), None);
+    let mut sender_doc = json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": sender,
+        "verificationMethod": [
+            { "id": format!("{sender}#key-1"), "type": "Multikey", "controller": sender,
+              "publicKeyMultibase": sender_x.get_public_keymultibase().unwrap() },
+            { "id": format!("{sender}#key-pq"), "type": "Multikey", "controller": sender,
+              "publicKeyMultibase": sender_pq.get_public_keymultibase().unwrap() },
+        ],
+        "keyAgreement": [format!("{sender}#key-1"), format!("{sender}#key-pq")],
+        "service": [{ "id": format!("{sender}#didcomm"), "type": "DIDCommMessaging",
+                      "serviceEndpoint": MEDIATOR }],
+    });
+    vta_sdk::did_templates::set_pq_hybrid_accept(&mut sender_doc, true);
+
+    let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    resolver
+        .add_did_document(&did, serde_json::from_value(vta_doc).unwrap())
+        .await;
+    resolver
+        .add_did_document(sender, serde_json::from_value(sender_doc).unwrap())
+        .await;
+    let atm_with = |secrets: Vec<Secret>| {
+        let resolver = resolver.clone();
+        async move {
+            let tdk = TDKSharedState::new(
+                TDKConfig::builder()
+                    .with_load_environment(false)
+                    .with_did_resolver(resolver)
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            for s in secrets {
+                tdk.secrets_resolver().insert(s).await;
+            }
+            ATM::new(
+                ATMConfig::builder().build().unwrap(),
+                std::sync::Arc::new(tdk),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let sender_atm = atm_with(vec![sender_x]).await;
+    let vta_atm = atm_with(vta_secrets).await;
+
+    let msg = affinidi_messaging_didcomm::Message::build(
+        uuid::Uuid::new_v4().to_string(),
+        "https://didcomm.org/trust-ping/2.0/ping",
+        json!({ "response_requested": false }),
+    )
+    .from(sender.to_string())
+    .to(did.clone())
+    .created_time(chrono::Utc::now().timestamp() as u64)
+    .finalize();
+    let (packed, _) = sender_atm
+        .pack_encrypted(&msg, &did, Some(sender), None)
+        .await
+        .unwrap();
+    let envelope: Value = serde_json::from_str(&packed).unwrap();
+    let protected = envelope["protected"].as_str().unwrap();
+    let header: Value = serde_json::from_slice(
+        &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, protected)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["alg"], "ECDH-1PU+MLKEM1024+A256KW", "{header}");
+
+    let (opened, meta) = vta_atm.unpack(&packed).await.expect("the VTA opens it");
+    assert_eq!(opened.id, msg.id);
+    assert!(meta.encrypted && meta.authenticated, "{meta:?}");
+    sender_atm.graceful_shutdown().await;
+    vta_atm.graceful_shutdown().await;
+}

@@ -243,19 +243,35 @@ pub async fn authentication_key(
     auth: &AuthClaims,
     did: &str,
 ) -> Result<PersonaKey, AppError> {
+    held_authentication_key(state, auth, did)
+        .await?
+        .ok_or_else(|| AppError::Forbidden(no_authentication_key(did)))
+}
+
+/// [`authentication_key`] with its absence kept apart from a failed read: `None` when
+/// `did`'s document lists no key this agent holds, and the caller may use, under
+/// `authentication`. Only a change to that document ends the absence, so a caller that
+/// would retry on a timer needs to tell the two apart.
+pub async fn held_authentication_key(
+    state: &AppState,
+    auth: &AuthClaims,
+    did: &str,
+) -> Result<Option<PersonaKey>, AppError> {
     persona_key_for(
         PersonaStores::from_state(state),
         auth,
         did,
         Relationship::Authentication,
     )
-    .await?
-    .ok_or_else(|| {
-        AppError::Forbidden(format!(
-            "this agent holds no key that `{did}` lists for `authentication` and that you may \
-             use, so it cannot send a room request as that member"
-        ))
-    })
+    .await
+}
+
+/// Why [`authentication_key`] refuses `did`.
+pub fn no_authentication_key(did: &str) -> String {
+    format!(
+        "this agent holds no key that `{did}` lists for `authentication` and that you may \
+         use, so it cannot send a room request as that member"
+    )
 }
 
 /// Sign `document` as `did` for `authentication`, through the gated oracle, and set its

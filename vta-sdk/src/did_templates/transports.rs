@@ -109,6 +109,138 @@ pub fn didcomm_service_post_quantum(mediator_did: &str) -> Result<Value, Templat
     Ok(entry)
 }
 
+/// The `keyAgreement` methods of `document` whose key is ML-KEM-1024, by the id
+/// the document gives them (an embedded method's `id`, or the reference).
+///
+/// A method is read from `keyAgreement` itself or, for a reference, from
+/// `verificationMethod`; a relative reference (`#key-3`) matches a method id
+/// ending in it. The key type comes from the Multikey's multicodec, so a key
+/// this build cannot classify is not counted.
+pub fn ml_kem_key_agreement_ids(document: &Value) -> Vec<String> {
+    let methods = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let is_ml_kem = |method: &Value| {
+        method
+            .get("publicKeyMultibase")
+            .and_then(Value::as_str)
+            .and_then(crate::keys::KeyType::from_public_multibase)
+            == Some(crate::keys::KeyType::MlKem1024)
+    };
+    document
+        .get("keyAgreement")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::String(reference) => methods
+                .iter()
+                .find(|m| {
+                    m.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        id == reference || (reference.starts_with('#') && id.ends_with(reference))
+                    })
+                })
+                .filter(|m| is_ml_kem(m))
+                .map(|_| reference.clone()),
+            Value::Object(_) if is_ml_kem(entry) => {
+                entry.get("id").and_then(Value::as_str).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Add [`PQ_HYBRID_ACCEPT`] to (`on`), or take it from (`!on`), every
+/// `DIDCommMessaging` service of `document`; `true` when the document changed.
+///
+/// Adding keeps plain `didcomm/v2` beside it, so a classical sender still can:
+/// a string endpoint becomes `[{ uri, accept: ["didcomm/v2", PQ_HYBRID_ACCEPT] }]`,
+/// an endpoint object without `accept` gains that list, and one with an
+/// `accept` list gains whichever of the two it lacks. An `accept` on the service
+/// itself (the DIDComm v2.0 placement) is treated the same way. Taking it away
+/// removes only the hybrid entry; the endpoint keeps the shape it has.
+///
+/// This says nothing about whether the document *should* advertise the
+/// profile: a sender uses the hybrid envelope only when the document also
+/// lists an ML-KEM key in `keyAgreement` ([`ml_kem_key_agreement_ids`]), and
+/// whoever receives for the DID must hold that key's private half. The
+/// caller decides; see `docs/05-design-notes/post-quantum-vta.md` §6.4.
+pub fn set_pq_hybrid_accept(document: &mut Value, on: bool) -> bool {
+    let Some(services) = document.get_mut("service").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for service in services.iter_mut().filter(|s| is_didcomm_service(s)) {
+        if let Some(accept) = service.get_mut("accept").and_then(Value::as_array_mut) {
+            changed |= set_in_accept(accept, on);
+        }
+        let Some(endpoint) = service.get_mut("serviceEndpoint") else {
+            continue;
+        };
+        match endpoint {
+            Value::String(uri) if on => {
+                let uri = std::mem::take(uri);
+                *endpoint = json!([{ "uri": uri, "accept": ["didcomm/v2", PQ_HYBRID_ACCEPT] }]);
+                changed = true;
+            }
+            Value::Object(_) => changed |= set_in_endpoint(endpoint, on),
+            Value::Array(entries) => {
+                for entry in entries.iter_mut() {
+                    match entry {
+                        Value::String(uri) if on => {
+                            let uri = std::mem::take(uri);
+                            *entry =
+                                json!({ "uri": uri, "accept": ["didcomm/v2", PQ_HYBRID_ACCEPT] });
+                            changed = true;
+                        }
+                        Value::Object(_) => changed |= set_in_endpoint(entry, on),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn is_didcomm_service(service: &Value) -> bool {
+    match service.get("type") {
+        Some(Value::String(t)) => t == DIDCOMM_SERVICE_TYPE,
+        Some(Value::Array(types)) => types.iter().any(|t| t == DIDCOMM_SERVICE_TYPE),
+        _ => false,
+    }
+}
+
+/// One endpoint object (`{ uri, accept? }`).
+fn set_in_endpoint(endpoint: &mut Value, on: bool) -> bool {
+    match endpoint.get_mut("accept").and_then(Value::as_array_mut) {
+        Some(accept) => set_in_accept(accept, on),
+        None if on => {
+            endpoint["accept"] = json!(["didcomm/v2", PQ_HYBRID_ACCEPT]);
+            true
+        }
+        None => false,
+    }
+}
+
+fn set_in_accept(accept: &mut Vec<Value>, on: bool) -> bool {
+    let before = accept.len();
+    if on {
+        for profile in ["didcomm/v2", PQ_HYBRID_ACCEPT] {
+            if !accept.iter().any(|a| a == profile) {
+                accept.push(json!(profile));
+            }
+        }
+    } else {
+        accept.retain(|a| a != PQ_HYBRID_ACCEPT);
+    }
+    accept.len() != before
+}
+
 /// Build the `TSPTransport` entry routing through `mediator_did`.
 ///
 /// Same shape and the same mediator as [`didcomm_service`] — see the module
@@ -202,6 +334,100 @@ mod tests {
             json!(["didcomm/v2", PQ_HYBRID_ACCEPT])
         );
         assert!(didcomm_service_post_quantum("https://m.example").is_err());
+    }
+
+    const X25519: &str = "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc";
+
+    fn ml_kem_1024_multibase() -> String {
+        let mut bytes = crate::keys::KeyType::MlKem1024.multicodec_public().to_vec();
+        bytes.extend([7u8; 1568]);
+        multibase::encode(multibase::Base::Base58Btc, bytes)
+    }
+
+    fn document(with_ml_kem: bool, endpoint: Value) -> Value {
+        let mut methods = vec![json!({
+            "id": "did:example:a#key-1", "type": "Multikey",
+            "controller": "did:example:a", "publicKeyMultibase": X25519,
+        })];
+        let mut agreement = vec![json!("did:example:a#key-1")];
+        if with_ml_kem {
+            methods.push(json!({
+                "id": "did:example:a#key-pq", "type": "Multikey",
+                "controller": "did:example:a", "publicKeyMultibase": ml_kem_1024_multibase(),
+            }));
+            agreement.push(json!("#key-pq"));
+        }
+        json!({
+            "id": "did:example:a",
+            "verificationMethod": methods,
+            "keyAgreement": agreement,
+            "service": [
+                { "id": "did:example:a#didcomm", "type": "DIDCommMessaging",
+                  "serviceEndpoint": endpoint },
+                { "id": "did:example:a#rest", "type": "VTARest",
+                  "serviceEndpoint": "https://vta.example" },
+            ],
+        })
+    }
+
+    #[test]
+    fn the_ml_kem_key_agreement_keys_are_found_by_their_codec() {
+        assert!(ml_kem_key_agreement_ids(&document(false, json!(MEDIATOR))).is_empty());
+        assert_eq!(
+            ml_kem_key_agreement_ids(&document(true, json!(MEDIATOR))),
+            ["#key-pq"]
+        );
+        // Embedded in `keyAgreement` itself.
+        let embedded = json!({ "keyAgreement": [{
+            "id": "did:example:a#e", "type": "Multikey",
+            "publicKeyMultibase": ml_kem_1024_multibase(),
+        }]});
+        assert_eq!(ml_kem_key_agreement_ids(&embedded), ["did:example:a#e"]);
+        // An ML-KEM key outside `keyAgreement` agrees nothing.
+        let mut elsewhere = document(true, json!(MEDIATOR));
+        elsewhere["keyAgreement"] = json!(["did:example:a#key-1"]);
+        assert!(ml_kem_key_agreement_ids(&elsewhere).is_empty());
+    }
+
+    /// The SDK reads the profile from the endpoint's `accept`; `didcomm/v2`
+    /// stays so a classical sender still can.
+    #[test]
+    fn the_hybrid_profile_joins_didcomm_v2_in_every_endpoint_shape() {
+        let expected = json!(["didcomm/v2", PQ_HYBRID_ACCEPT]);
+        for endpoint in [
+            json!(MEDIATOR),
+            json!({ "uri": MEDIATOR }),
+            json!([{ "uri": MEDIATOR, "accept": ["didcomm/v2"] }]),
+            json!([MEDIATOR]),
+        ] {
+            let mut doc = document(true, endpoint.clone());
+            assert!(set_pq_hybrid_accept(&mut doc, true), "{endpoint}");
+            let svc = &doc["service"][0]["serviceEndpoint"];
+            let accept = svc.get("accept").unwrap_or_else(|| &svc[0]["accept"]);
+            assert_eq!(accept, &expected, "{endpoint}");
+            let uri = svc.get("uri").unwrap_or_else(|| &svc[0]["uri"]);
+            assert_eq!(uri, MEDIATOR);
+            // Idempotent, and nothing else is touched.
+            assert!(!set_pq_hybrid_accept(&mut doc, true));
+            assert_eq!(doc["service"][1]["serviceEndpoint"], "https://vta.example");
+        }
+    }
+
+    #[test]
+    fn taking_the_profile_away_leaves_the_classical_one() {
+        let mut doc = document(true, json!(MEDIATOR));
+        set_pq_hybrid_accept(&mut doc, true);
+        assert!(set_pq_hybrid_accept(&mut doc, false));
+        assert_eq!(
+            doc["service"][0]["serviceEndpoint"][0]["accept"],
+            json!(["didcomm/v2"])
+        );
+        assert!(!set_pq_hybrid_accept(&mut doc, false));
+        // A document advertising nothing hybrid is left as it is.
+        let mut classical = document(false, json!(MEDIATOR));
+        let before = classical.clone();
+        assert!(!set_pq_hybrid_accept(&mut classical, false));
+        assert_eq!(classical, before);
     }
 
     #[test]

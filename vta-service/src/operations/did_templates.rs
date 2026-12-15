@@ -512,6 +512,66 @@ pub async fn render_context(
         .map_err(|e| AppError::Validation(e.to_string()))
 }
 
+/// The caller-supplied variable names that a DID-creating render fills in
+/// itself, sorted: every name in [`RESERVED_VARS`], the JWK forms of the
+/// signing and key-agreement keys, and both placeholders of each of the
+/// template's key slots.
+///
+/// A template cannot declare any of these (`validate` refuses it), so no
+/// template needs a caller to supply one. A flow that mints the DID's keys
+/// refuses a request naming one rather than choosing between the two values:
+/// the document must publish the keys the VTA minted and holds, under the DID
+/// it computed.
+///
+/// The read-only render endpoints (`render_global` / `render_context`) are
+/// not such a flow — they mint nothing, so a caller there supplies `DID` and
+/// the key placeholders itself.
+///
+/// [`RESERVED_VARS`]: vta_sdk::did_templates::RESERVED_VARS
+pub(crate) fn reserved_caller_vars<'a>(
+    template: &DidTemplate,
+    supplied: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let slot_vars = template.slot_vars();
+    let mut reserved: Vec<String> = supplied
+        .into_iter()
+        .filter(|k| {
+            vta_sdk::did_templates::RESERVED_VARS.contains(k)
+                || *k == DidTemplate::slot_var_jwk(vta_sdk::did_templates::SLOT_SIGNING)
+                || *k == DidTemplate::slot_var_jwk(vta_sdk::did_templates::SLOT_KA)
+                || slot_vars.contains(*k)
+        })
+        .map(str::to_string)
+        .collect();
+    reserved.sort();
+    reserved.dedup();
+    reserved
+}
+
+/// Refuse a DID-creating render whose caller variables name one the VTA
+/// supplies itself (see [`reserved_caller_vars`]).
+pub(crate) fn refuse_reserved_caller_vars<'a>(
+    template: &DidTemplate,
+    supplied: impl IntoIterator<Item = &'a str>,
+) -> Result<(), AppError> {
+    let reserved = reserved_caller_vars(template, supplied);
+    if reserved.is_empty() {
+        return Ok(());
+    }
+    Err(AppError::Validation(format!(
+        "template variables name {} that the VTA supplies itself when it creates a DID from \
+         template '{}': {}. Remove {} from the request",
+        if reserved.len() == 1 {
+            "a variable"
+        } else {
+            "variables"
+        },
+        template.name,
+        reserved.join(", "),
+        if reserved.len() == 1 { "it" } else { "them" },
+    )))
+}
+
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
