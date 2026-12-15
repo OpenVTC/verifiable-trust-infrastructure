@@ -22,6 +22,13 @@
 //! gates) and a service that holds its key build the same bytes:
 //! [`prepare_document`], the signature, then [`finish_document`]; and
 //! [`sign_document`] is the three in one call.
+//!
+//! A **proof set** (VTI-KEY-103) is how a node signs an attestation artefact
+//! with each of its `attestation` keys, an Ed25519 key and its ML-DSA-44
+//! sibling alike: [`prepare_proof_set`], one signature per key, then
+//! [`finish_proof_set`]; [`sign_proof_set`] in one call. Every proof is
+//! `assertionMethod`, made over the document without `proof`, with one
+//! `created`, so each is the proof its key would make alone.
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -427,6 +434,180 @@ pub fn verify_document(secured: &Value, key: &PublicKey) -> Result<(), VerifyErr
     let hash_data = hash_data(suite, &unsecured, &Value::Object(options))
         .map_err(|_| malformed("the document cannot be canonicalised"))?;
     key.verify(&hash_data, &signature)
+}
+
+/// The purpose every proof of a proof set this crate makes is made for: a
+/// proof set is how a node signs an attestation artefact with each of its
+/// `attestation` keys (VTI-KEY-103), and an attestation is relied on through
+/// `assertionMethod` (VTI-KEY-022).
+pub const PROOF_SET_PURPOSE: &str = "assertionMethod";
+
+/// One proof of a proof set: the suite it is made under — the suite of the key
+/// that will sign it ([`Cryptosuite::for_algorithm`]) — and that key's
+/// verification method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProofSetMember {
+    /// The cryptosuite the proof is made under.
+    pub suite: Cryptosuite,
+    /// The verification method of the key that signs it.
+    pub verification_method: String,
+}
+
+impl ProofSetMember {
+    /// A proof under `suite` by the key at `verification_method`.
+    pub fn new(suite: Cryptosuite, verification_method: impl Into<String>) -> Self {
+        Self {
+            suite,
+            verification_method: verification_method.into(),
+        }
+    }
+}
+
+/// A document and, for each proof of the set that will secure it, its
+/// configuration and the bytes to sign: what is signed, before it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProofSetSigningInput {
+    document: Value,
+    members: Vec<DocumentSigningInput>,
+}
+
+impl ProofSetSigningInput {
+    /// One input per proof, in the order the members were given: sign each
+    /// one's [`DocumentSigningInput::bytes`] with the key of its
+    /// `verificationMethod`, and pass the signatures to [`finish_proof_set`]
+    /// in the same order.
+    pub fn members(&self) -> &[DocumentSigningInput] {
+        &self.members
+    }
+}
+
+/// A document and the proof set that secures it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecuredSet {
+    /// The document with `proof` added, as an array of every proof.
+    pub document: Value,
+    /// The proofs alone, in the order the members were given.
+    pub proofs: Vec<Value>,
+}
+
+/// Build, for a Data Integrity **proof set** over `document` (VTI-KEY-103),
+/// each proof's configuration and the bytes it signs: one proof per member,
+/// every one for [`PROOF_SET_PURPOSE`] and with the same `created`.
+///
+/// The proofs of a set are independent (W3C Data Integrity, *Proof Sets*):
+/// each is computed over the document without any `proof`, so each is exactly
+/// the proof [`prepare_document`] would build for its member alone, and none
+/// carries a `previousProof`. A verifier may therefore check them in any order,
+/// and each keeps its own suite's `proofValue` base.
+///
+/// Refused, so that nothing is ever signed: a document that already carries a
+/// proof ([`FormatRefusal::ProofPresent`]: a set is made whole, never added
+/// to), an empty set, two members naming the same verification method, and a
+/// document RFC 8785 cannot canonicalise.
+pub fn prepare_proof_set(
+    document: &Value,
+    members: &[ProofSetMember],
+    created: &str,
+) -> Result<ProofSetSigningInput, FormatRefusal> {
+    if document.get("proof").is_some() {
+        return Err(FormatRefusal::ProofPresent);
+    }
+    if members.is_empty() {
+        return Err(FormatRefusal::InvalidArgument(
+            "a proof set needs at least one proof".to_string(),
+        ));
+    }
+    for (i, member) in members.iter().enumerate() {
+        if members[..i]
+            .iter()
+            .any(|m| m.verification_method == member.verification_method)
+        {
+            return Err(FormatRefusal::InvalidArgument(format!(
+                "a proof set names the verification method {} twice",
+                member.verification_method
+            )));
+        }
+    }
+    let members = members
+        .iter()
+        .map(|m| {
+            prepare_document(
+                m.suite,
+                document,
+                &m.verification_method,
+                PROOF_SET_PURPOSE,
+                created,
+                None,
+                None,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ProofSetSigningInput {
+        document: document.clone(),
+        members,
+    })
+}
+
+/// The secured document: `input`'s document with `proof` set to the array of
+/// proofs `signatures` make, the signature of member `i` at `signatures[i]`.
+///
+/// # Errors
+/// [`FormatRefusal::InvalidArgument`] when there is not exactly one signature
+/// per member; nothing is finished.
+pub fn finish_proof_set<S: AsRef<[u8]>>(
+    input: ProofSetSigningInput,
+    signatures: &[S],
+) -> Result<SecuredSet, FormatRefusal> {
+    let ProofSetSigningInput {
+        mut document,
+        members,
+    } = input;
+    if signatures.len() != members.len() {
+        return Err(FormatRefusal::InvalidArgument(format!(
+            "a proof set of {} proofs needs {} signatures, got {}",
+            members.len(),
+            members.len(),
+            signatures.len()
+        )));
+    }
+    let proofs: Vec<Value> = members
+        .into_iter()
+        .zip(signatures)
+        .map(|(member, signature)| finish_proof_in(member.suite, member.config, signature.as_ref()))
+        .collect();
+    document["proof"] = Value::Array(proofs.clone());
+    Ok(SecuredSet { document, proofs })
+}
+
+/// A proof set over `document` (VTI-KEY-103): one [`PROOF_SET_PURPOSE`] proof
+/// per signer, each under the suite its key decides
+/// ([`Cryptosuite::for_algorithm`]) and by the verification method paired with
+/// it, all with the same `created`. [`prepare_proof_set`], the signatures,
+/// then [`finish_proof_set`].
+///
+/// A signer whose key no suite signs with is [`SignError::NoCryptosuite`].
+pub fn sign_proof_set(
+    signers: &[(&dyn Signer, &str)],
+    document: &Value,
+    created: &str,
+) -> Result<SecuredSet, SignError> {
+    let members = signers
+        .iter()
+        .map(|(signer, vm)| {
+            Cryptosuite::for_algorithm(signer.algorithm())
+                .map(|suite| ProofSetMember::new(suite, *vm))
+                .ok_or(SignError::NoCryptosuite(signer.algorithm()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let input = prepare_proof_set(document, &members, created)?;
+    let signatures = input
+        .members()
+        .iter()
+        .zip(signers)
+        .map(|(member, (signer, _))| signer.sign(member.bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(finish_proof_set(input, &signatures)?)
 }
 
 /// Check that `proof`'s `proofValue` is in the base its `cryptosuite` fixes
@@ -1034,6 +1215,200 @@ mod tests {
                 Err(VerifyError::Malformed(_))
             ));
         }
+    }
+
+    // ─── Proof sets (VTI-KEY-103) ───────────────────────────────────────
+
+    const ED_VM: &str = "did:webvh:QmScid:vta.example#attest-ed";
+    const ML_VM: &str = "did:webvh:QmScid:vta.example#attest-mldsa";
+    const CREATED: &str = "2026-12-15T00:00:00Z";
+
+    /// The `vta-key-roles` template's two attestation keys.
+    fn attestation_keys() -> (SigningSecret, SigningSecret) {
+        (SigningSecret::ed25519([4; 32]), ml_dsa(Algorithm::MlDsa44))
+    }
+
+    fn sign_set(ed: &SigningSecret, ml: &SigningSecret) -> SecuredSet {
+        sign_proof_set(&[(ed, ED_VM), (ml, ML_VM)], &document(), CREATED).unwrap()
+    }
+
+    /// The document carrying `proof` alone, for [`verify_document`].
+    fn with_single(proof: &Value) -> Value {
+        let mut doc = document();
+        doc["proof"] = proof.clone();
+        doc
+    }
+
+    /// VTI-KEY-103: an Ed25519 and an ML-DSA-44 attestation key sign one
+    /// document as a set. Each proof is `assertionMethod`, carries the same
+    /// `created`, names its own key and suite, and verifies alone over the
+    /// document without `proof`; neither chains to the other.
+    #[test]
+    fn vti_key_103_a_proof_set_holds_one_assertion_proof_per_key() {
+        let (ed, ml) = attestation_keys();
+        let set = sign_set(&ed, &ml);
+
+        assert_eq!(set.document["proof"], Value::Array(set.proofs.clone()));
+        assert_eq!(set.proofs.len(), 2);
+        for (proof, (suite, vm, key)) in set.proofs.iter().zip([
+            (Cryptosuite::EddsaJcs2022, ED_VM, ed.public_key()),
+            (Cryptosuite::MlDsa44Jcs2024, ML_VM, ml.public_key()),
+        ]) {
+            assert_eq!(proof["proofPurpose"], PROOF_SET_PURPOSE);
+            assert_eq!(proof["created"], CREATED);
+            assert_eq!(proof["cryptosuite"], suite.name());
+            assert_eq!(proof["verificationMethod"], vm);
+            assert!(proof.get("previousProof").is_none());
+            assert_eq!(verify_document(&with_single(proof), &key), Ok(()));
+        }
+    }
+
+    /// Each proof of a set is the proof the single-proof path makes for its
+    /// key: the set changes no proof's bytes.
+    #[test]
+    fn each_proof_of_a_set_is_the_proof_its_key_makes_alone() {
+        let (ed, ml) = attestation_keys();
+        let set = sign_set(&ed, &ml);
+        for (proof, (secret, vm)) in set.proofs.iter().zip([(&ed, ED_VM), (&ml, ML_VM)]) {
+            let alone = sign_document(
+                DocumentSuites::From0_4,
+                secret,
+                &document(),
+                vm,
+                PROOF_SET_PURPOSE,
+                CREATED,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(proof, &alone.proof);
+        }
+    }
+
+    /// Each suite keeps its own `proofValue` base in a set: base58btc for
+    /// `eddsa-jcs-2022`, base64url for `mldsa44-jcs-2024`.
+    #[test]
+    fn vti_key_103_each_proof_keeps_its_suites_proof_value_base() {
+        let (ed, ml) = attestation_keys();
+        let set = sign_set(&ed, &ml);
+        assert!(
+            set.proofs[0]["proofValue"]
+                .as_str()
+                .unwrap()
+                .starts_with('z')
+        );
+        assert!(
+            set.proofs[1]["proofValue"]
+                .as_str()
+                .unwrap()
+                .starts_with('u')
+        );
+        for proof in &set.proofs {
+            assert_eq!(check_proof_value_base(proof), Ok(()));
+        }
+    }
+
+    /// The phases give the set the one call gives, and the same inputs the
+    /// same set.
+    #[test]
+    fn a_proof_set_made_in_phases_is_the_one_signed_in_one_call() {
+        let (ed, ml) = attestation_keys();
+        let input = prepare_proof_set(
+            &document(),
+            &[
+                ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, ML_VM),
+            ],
+            CREATED,
+        )
+        .unwrap();
+        let signatures: Vec<Vec<u8>> = input
+            .members()
+            .iter()
+            .zip([&ed, &ml])
+            .map(|(member, key)| key.sign_message(member.bytes()))
+            .collect();
+        let in_phases = finish_proof_set(input, &signatures).unwrap();
+
+        assert_eq!(in_phases, sign_set(&ed, &ml));
+        assert_eq!(sign_set(&ed, &ml), sign_set(&ed, &ml));
+    }
+
+    /// VTI-KEY-103: a set is made whole over an unsigned document, never added
+    /// to one that already carries a proof.
+    #[test]
+    fn vti_key_103_a_document_that_already_carries_a_proof_gets_no_set() {
+        let (ed, ml) = attestation_keys();
+        let mut signed = document();
+        signed["proof"] = json!({});
+        assert_eq!(
+            prepare_proof_set(
+                &signed,
+                &[ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM)],
+                CREATED
+            ),
+            Err(FormatRefusal::ProofPresent)
+        );
+        let set = sign_set(&ed, &ml);
+        assert_eq!(
+            sign_proof_set(&[(&ed, ED_VM)], &set.document, CREATED),
+            Err(SignError::Format(FormatRefusal::ProofPresent))
+        );
+    }
+
+    #[test]
+    fn an_empty_set_a_repeated_method_and_a_short_signature_list_are_refused() {
+        assert!(matches!(
+            prepare_proof_set(&document(), &[], CREATED),
+            Err(FormatRefusal::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            prepare_proof_set(
+                &document(),
+                &[
+                    ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                    ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, ED_VM),
+                ],
+                CREATED
+            ),
+            Err(FormatRefusal::InvalidArgument(_))
+        ));
+        // Two keys of one suite (an overlap during rotation) are two proofs.
+        assert!(
+            prepare_proof_set(
+                &document(),
+                &[
+                    ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                    ProofSetMember::new(Cryptosuite::EddsaJcs2022, ML_VM),
+                ],
+                CREATED
+            )
+            .is_ok()
+        );
+        let input = prepare_proof_set(
+            &document(),
+            &[
+                ProofSetMember::new(Cryptosuite::EddsaJcs2022, ED_VM),
+                ProofSetMember::new(Cryptosuite::MlDsa44Jcs2024, ML_VM),
+            ],
+            CREATED,
+        )
+        .unwrap();
+        assert!(matches!(
+            finish_proof_set(input, &[vec![0u8; 64]]),
+            Err(FormatRefusal::InvalidArgument(_))
+        ));
+    }
+
+    /// A key no suite signs with makes no set, and nothing is signed.
+    #[test]
+    fn a_set_with_a_key_no_suite_signs_with_is_refused() {
+        let ed = SigningSecret::ed25519([4; 32]);
+        let p256 = SigningSecret::p256_from_slice(&[5; 32]).unwrap();
+        assert_eq!(
+            sign_proof_set(&[(&ed, ED_VM), (&p256, ML_VM)], &document(), CREATED),
+            Err(SignError::NoCryptosuite(Algorithm::Es256))
+        );
     }
 
     /// The `mldsa44-jcs-2024` reference vector (affinidi-data-integrity's
