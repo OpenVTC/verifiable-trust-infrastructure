@@ -498,8 +498,9 @@ mod tests {
                 .expect("ML-DSA-87 key")
                 .public_key()
                 .to_did_key();
-        assert!(did.len() > 3_500, "an ML-DSA-87 did:key: {}", did.len());
-        let vm = format!("{did}#{}", &did["did:key:".len()..]);
+        assert!(did.len() > 3_400, "an ML-DSA-87 did:key: {}", did.len());
+        let vm = vta_signing::did_key_vm(&did).expect("a did:key");
+        assert!(vm.ends_with("#vm"), "{vm}");
         assert!(vm.len() <= MAX_RESOLVABLE_DID_BYTES);
 
         let resolver = DIDCacheClient::new(build_did_cache_config(None))

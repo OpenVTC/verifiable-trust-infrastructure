@@ -212,7 +212,15 @@ impl JwsKey {
             .ok_or_else(|| JwsError::Key(format!("{id} is not a did:key")))?;
         let (base, bytes) = multibase::decode(mb)
             .map_err(|e| JwsError::Key(format!("{id} is not valid multibase: {e}")))?;
-        if base != multibase::Base::Base58Btc {
+        // did:key writes an ML-DSA key in base64url (w3c-ccg/did-key-spec#78).
+        // The base58btc form is still read for ML-DSA: it is how this VTA
+        // stores the public key of every ML-DSA key it has minted. Every
+        // other key is base58btc only.
+        let ml_dsa = matches!(
+            bytes.get(..2),
+            Some(p) if p == MLDSA44_PUB || p == MLDSA65_PUB || p == MLDSA87_PUB
+        );
+        if base != multibase::Base::Base58Btc && !(ml_dsa && base == multibase::Base::Base64Url) {
             return Err(JwsError::Key(format!("{id} is not base58btc")));
         }
         match bytes.split_at_checked(2) {
@@ -309,7 +317,13 @@ impl JwsKey {
             Self::MlDsa65(k) => (&MLDSA65_PUB, k),
             Self::MlDsa87(k) => (&MLDSA87_PUB, k),
         };
-        let mb = multibase::encode(multibase::Base::Base58Btc, [prefix, bytes].concat());
+        // did:key fixes the header per key type (w3c-ccg/did-key-spec#78):
+        // base64url for ML-DSA, base58btc for the rest.
+        let base = match self {
+            Self::MlDsa44(_) | Self::MlDsa65(_) | Self::MlDsa87(_) => multibase::Base::Base64Url,
+            _ => multibase::Base::Base58Btc,
+        };
+        let mb = multibase::encode(base, [prefix, bytes].concat());
         format!("did:key:{mb}")
     }
 
@@ -762,10 +776,11 @@ mod tests {
             ),
             other => panic!("{other}"),
         };
+        // An ML-DSA did:key is base64url (w3c-ccg/did-key-spec#78).
         let did = format!(
             "did:key:{}",
             multibase::encode(
-                multibase::Base::Base58Btc,
+                multibase::Base::Base64Url,
                 [&codec[..], &pair.public_bytes].concat()
             )
         );
@@ -789,6 +804,15 @@ mod tests {
             let key = JwsKey::from_did_key(&did).unwrap();
             assert_eq!(key.alg(), alg);
             assert_eq!(key.did_key(), did, "{alg}: the did:key reads back");
+            assert!(did.starts_with("did:key:u"), "{alg}: base64url");
+            // The same key in base58btc, as the VTA stores it, reads to the
+            // same key.
+            let (_, raw) = multibase::decode(&did["did:key:".len()..]).unwrap();
+            let z = format!(
+                "did:key:{}",
+                multibase::encode(multibase::Base::Base58Btc, raw)
+            );
+            assert_eq!(JwsKey::from_did_key(&z).unwrap(), key, "{alg}: stored form");
             let (JwsKey::MlDsa44(bytes) | JwsKey::MlDsa65(bytes) | JwsKey::MlDsa87(bytes)) = &key
             else {
                 panic!("{alg} is not an ML-DSA key");

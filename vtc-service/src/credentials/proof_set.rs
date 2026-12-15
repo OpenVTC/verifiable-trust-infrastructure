@@ -239,7 +239,10 @@ mod tests {
             .resolve_ed25519(&format!("{did}#key-0"), ProofPurpose::AssertionMethod)
             .await
             .expect_err("#key-0 is not a did:key method");
-        assert!(err.to_string().contains("fragment must repeat"), "{err}");
+        assert!(
+            err.to_string().contains("not the did:key's own key"),
+            "{err}"
+        );
     }
 
     /// **The proof-set rule end to end.** A valid proof beside a tampered one
