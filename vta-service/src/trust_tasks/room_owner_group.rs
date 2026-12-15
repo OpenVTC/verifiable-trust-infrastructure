@@ -742,21 +742,21 @@ impl<'a> HostCall<'a> {
             Ok(m) => m,
             Err(e) => return Err(app_error_to_reject(doc, e)),
         };
-        // An owner persona this agent cannot sign a request as cannot speak to a host as the
-        // room's `admin` either: answered with the task's declared `noAuthority`, as a
-        // missing grant is, never a bare `permissionDenied` — but saying what is missing.
+        // No declared code fits an owner persona this agent cannot sign a request as.
+        // `noAuthority` means no `admin` credential is held — here it is, and a client
+        // switching on that code would send its user for a grant they already have. So this
+        // stays the generic refusal, saying what is missing, until the specification
+        // declares a code for it (a dtgwg-trust-tasks-tf change to the four owner tasks).
         let request_key = match request_key(state, auth, &owner.did).await {
             Ok(k) => k,
             Err(HostCallError::NoRequestKey(e)) => {
-                return Err(reject_with_code(
+                return Err(app_error_to_reject(
                     doc,
-                    declared(no_authority_code),
-                    format!(
+                    AppError::Forbidden(format!(
                         "this agent cannot speak to a host as room `{room_id}`'s owner: {e}. \
                          List a key it holds for the persona under `authentication` in the \
                          persona's DID document"
-                    ),
-                    None,
+                    )),
                 ));
             }
             Err(HostCallError::Other(e)) => return Err(app_error_to_reject(doc, e)),
@@ -4006,42 +4006,17 @@ mod tests {
         );
     }
 
-    /// The task-declared code an owner persona that can sign no request is refused with
-    /// (review of #3316, nit): `noAuthority`, which every task and version that speaks to a
-    /// host as the owner declares — checked against the specification's own table.
-    #[test]
-    fn the_owner_that_cannot_sign_is_refused_with_a_declared_code() {
-        for uri in [
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_3,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_ADD_0_4,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_4,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1,
-            vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
-        ] {
-            let codes = vti_specs::schema_index::error_codes_for(uri)
-                .unwrap_or_else(|| panic!("{uri} is pinned"));
-            assert!(
-                codes.iter().any(|c| c.local() == "noAuthority"),
-                "{uri} declares noAuthority"
-            );
-        }
-    }
-
-    /// VTI-KEY-081 (review of #3316, nit and item 3): an owner persona listing no key this
-    /// agent holds under `authentication` is refused with the task's declared `noAuthority`,
-    /// saying why, before anything is signed or reaches a host.
+    /// VTI-KEY-081 (review of #3316 item 3, review of #3318): an owner persona listing no
+    /// key this agent holds under `authentication` is refused before anything is signed or
+    /// reaches a host, saying what is missing. Not with `noAuthority`: that code means no
+    /// `admin` credential is held, and here one is. No declared code fits, so it is the
+    /// generic refusal until the specification declares one.
     #[cfg(feature = "webvh")]
     #[tokio::test]
-    async fn an_owner_that_can_sign_no_request_is_no_authority_before_anything_is_built() {
+    async fn an_owner_that_can_sign_no_request_is_refused_before_anything_is_built() {
         let o = owner_as(OwnerPersona::AssertionOnly).await;
         let out = revoke(&o, serde_json::json!([{ "kind": "room" }])).await;
-        assert_eq!(
-            out["payload"]["code"], "rooms/owner/revoke:noAuthority",
-            "{out}"
-        );
+        assert_eq!(out["payload"]["code"], "permissionDenied", "{out}");
         assert!(
             out["payload"]["message"]
                 .as_str()
@@ -5174,18 +5149,10 @@ mod tests {
         }
     }
 
-    /// Review of #3316, low 2: a delivery whose persona lists no key this agent holds under
-    /// `authentication` is not a transient failure. The sweeper sends nothing, reports it
-    /// as what it is ([`Attempt::Unsignable`], not "no `admin` grant"), keeps the record —
-    /// the host still lacks the list — and parks it at the backoff's cap rather than
-    /// retrying it on the climb.
-    #[cfg(feature = "webvh")]
-    #[tokio::test]
-    async fn the_sweeper_parks_a_delivery_whose_persona_can_sign_no_request() {
-        use super::super::room_list_delivery::Attempt;
+    /// The room's list kept, as `revoke` would have kept it, and a delivery of it to the
+    /// owner's host retained as `persona`'s.
+    async fn retain_list_for(o: &Owner, persona: &str) {
         use crate::operations::room_revocation as revocation;
-        let o = owner_as(OwnerPersona::AssertionOnly).await;
-        // The list as `revoke` would have kept it; `revoke` itself refuses this owner.
         let auth = crate::test_support::super_admin_claims();
         let list = revocation::sign_next(
             super::super::room_group::signing_context(&o.state, &auth),
@@ -5209,11 +5176,38 @@ mod tests {
                 room_id: o.room.did.clone(),
                 host: o.host.did.clone(),
                 sequence: list.sequence(),
-                persona: o.member.clone(),
+                persona: persona.to_string(),
             },
         )
         .await
         .unwrap();
+    }
+
+    /// How many audit rows the VTA wrote for `action`.
+    async fn audited(o: &Owner, action: &str) -> usize {
+        o.state
+            .audit_ks
+            .prefix_iter_raw("log:")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, v)| String::from_utf8_lossy(v).contains(action))
+            .count()
+    }
+
+    /// Review of #3316, low 2, and of #3318, low 1: a delivery whose persona lists no key
+    /// this agent holds under `authentication` is not a transient failure. The sweeper sends
+    /// nothing, reports it as what it is ([`Attempt::Unsignable`], not "no `admin` grant"),
+    /// keeps the record — the host still lacks the list — parks it at the backoff's cap
+    /// rather than retrying it on the climb, and audits the park once, when it begins.
+    #[cfg(feature = "webvh")]
+    #[tokio::test]
+    async fn the_sweeper_parks_a_delivery_whose_persona_can_sign_no_request() {
+        use super::super::room_list_delivery::Attempt;
+        const PARKED: &str = "rooms.owner.register.redelivery-parked";
+        let o = owner_as(OwnerPersona::AssertionOnly).await;
+        // `revoke` itself refuses this owner.
+        retain_list_for(&o, &o.member).await;
 
         let mut schedule = Default::default();
         let now = tokio::time::Instant::now();
@@ -5228,6 +5222,7 @@ mod tests {
             "kept: the host lacks the list"
         );
         assert_eq!(puts(&o), 0, "nothing was sent");
+        assert_eq!(audited(&o, PARKED).await, 1, "the park is audited");
 
         // A transient failure's first retry is due within the backoff's base; this one waits
         // the cap.
@@ -5239,6 +5234,40 @@ mod tests {
             [Attempt::Unsignable { .. }]
         ));
         assert_eq!(puts(&o), 0);
+        assert_eq!(
+            audited(&o, PARKED).await,
+            1,
+            "once, when it begins, not at every hourly attempt"
+        );
+    }
+
+    /// Review of #3318, low 2: a delivery whose persona this agent no longer holds at all
+    /// can never be made. The sweeper sends nothing, drops the record and audits the drop,
+    /// rather than parking and warning about it hourly for ever.
+    #[tokio::test]
+    async fn the_sweeper_drops_a_delivery_whose_persona_is_no_longer_held() {
+        use super::super::room_list_delivery::Attempt;
+        let o = owner().await;
+        let gone = Party::new().did;
+        retain_list_for(&o, &gone).await;
+
+        let attempts = sweep(&o, &mut Default::default(), tokio::time::Instant::now()).await;
+        assert!(
+            matches!(&attempts[..], [Attempt::Abandoned { why }] if why.contains(&gone)),
+            "{attempts:?}"
+        );
+        assert!(outstanding(&o).await.is_empty(), "the record is dropped");
+        assert_eq!(puts(&o), 0, "nothing was sent");
+        assert_eq!(
+            audited(&o, "rooms.owner.register.redelivery-abandoned").await,
+            1,
+            "the drop is audited"
+        );
+        assert!(
+            sweep(&o, &mut Default::default(), tokio::time::Instant::now())
+                .await
+                .is_empty()
+        );
     }
 
     /// `rooms/owner/revoke` delivering the room's list to that host settles the outstanding

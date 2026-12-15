@@ -19,7 +19,12 @@
 //!   sign no request (VTI-KEY-081), and no number of retries changes that: the delivery is
 //!   kept — the host still lacks the list, and an amended document makes it deliverable —
 //!   but is reported as such at `warn` and parked at the backoff's cap at once
-//!   ([`Attempt::Unsignable`]), not retried on the climb a transient failure gets.
+//!   ([`Attempt::Unsignable`]), not retried on the climb a transient failure gets; the
+//!   first park of a delivery is audited (`rooms.owner.register.redelivery-parked`);
+//! - a persona this agent no longer holds at all (deleted, or a deactivated did:webs) can
+//!   never deliver again: the record is dropped and the drop audited
+//!   (`rooms.owner.register.redelivery-abandoned`, [`Attempt::Abandoned`]). The owner
+//!   delivers the list again with `rooms/owner/revoke` as a persona it does hold.
 //!
 //! Remote first and crash-safe: the record is written before the first delivery and removed
 //! only after the host's answer, so a process that dies mid-delivery leaves it for the next
@@ -31,7 +36,7 @@
 //! the first delivery presented — under authority confined to that persona's own context: the
 //! sweeper re-sends a list the room already signed, and signs nothing as the room.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rand::RngExt as _;
@@ -67,6 +72,9 @@ pub(crate) enum Attempt {
     /// so nothing can be signed as it. Nothing was sent. The record stays, and the next
     /// attempt waits [`BACKOFF_CAP`]: only a change to the persona's document ends this.
     Unsignable { why: String },
+    /// This agent no longer holds the persona the record names, so no delivery can ever be
+    /// made as it. Nothing was sent. The record is gone, and the drop audited.
+    Abandoned { why: String },
     /// Nothing left to deliver — the room's list is no longer held here. The record is gone.
     Nothing,
 }
@@ -75,6 +83,9 @@ pub(crate) enum Attempt {
 #[derive(Default)]
 pub(crate) struct Schedule {
     due: HashMap<(String, String), (u32, Instant)>,
+    /// The deliveries parked at the cap ([`Attempt::Unsignable`]), so a park is audited
+    /// once, when it begins, rather than at every hourly attempt.
+    parked: HashSet<(String, String)>,
 }
 
 impl Schedule {
@@ -91,21 +102,23 @@ impl Schedule {
             .or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now + jittered(ceiling(entry.0));
+        self.parked.remove(&(d.room_id.clone(), d.host.clone()));
     }
 
     /// Due again only after [`BACKOFF_CAP`], without jitter: a refusal no retry ends is
-    /// not retried on the climb a transient one gets.
-    fn park(&mut self, d: &OutstandingDelivery, now: Instant) {
-        let entry = self
-            .due
-            .entry((d.room_id.clone(), d.host.clone()))
-            .or_insert((0, now));
+    /// not retried on the climb a transient one gets. True when the park begins here.
+    fn park(&mut self, d: &OutstandingDelivery, now: Instant) -> bool {
+        let key = (d.room_id.clone(), d.host.clone());
+        let entry = self.due.entry(key.clone()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now + BACKOFF_CAP;
+        self.parked.insert(key)
     }
 
     fn forget(&mut self, d: &OutstandingDelivery) {
-        self.due.remove(&(d.room_id.clone(), d.host.clone()));
+        let key = (d.room_id.clone(), d.host.clone());
+        self.due.remove(&key);
+        self.parked.remove(&key);
     }
 }
 
@@ -161,7 +174,15 @@ pub(crate) async fn redeliver_due(
                     "a room's revocation list is still pending at its host; retrying later");
             }
             Attempt::Unsignable { why } => {
-                schedule.park(&d, now);
+                if schedule.park(&d, now) {
+                    super::room_group::record(
+                        state,
+                        "rooms.owner.register.redelivery-parked",
+                        &own_claims(),
+                        &d.room_id,
+                    )
+                    .await;
+                }
                 tracing::warn!(room = %d.room_id, host = %d.host, persona = %d.persona,
                     reason = %why,
                     "a room's revocation list cannot be redelivered: the persona it is \
@@ -199,7 +220,27 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
     };
     let auth = match acting_as(state, &d.persona).await {
         Ok(a) => a,
-        Err(why) => return pending(why),
+        Err(Acting::Failed(why)) => return pending(why),
+        Err(Acting::Gone(why)) => {
+            if let Err(e) = room_revocation::drop_delivery(groups, room_id, host).await {
+                return pending(format!(
+                    "the persona is no longer held, and the delivery could not be dropped: {e}"
+                ));
+            }
+            tracing::warn!(room = %room_id, %host, persona = %d.persona, reason = %why,
+                "a room's revocation list can no longer be redelivered: this agent no longer \
+                 holds the persona it was to be delivered as. It is dropped; the host serves \
+                 the room without its withdrawals until the owner delivers the list again \
+                 with rooms/owner/revoke as a persona this agent holds");
+            super::room_group::record(
+                state,
+                "rooms.owner.register.redelivery-abandoned",
+                &own_claims(),
+                room_id,
+            )
+            .await;
+            return Attempt::Abandoned { why };
+        }
     };
     let host_call =
         match HostCall::for_persona(state, &auth, &resolver, room_id, Some(&d.persona)).await {
@@ -249,35 +290,56 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
     }
 }
 
-/// The authority a redelivery acts under: an administrator of exactly the context the
-/// persona's key lives in — the persona's own scope and no wider. A key in no context is one
-/// only an unrestricted administrator reaches, which is what this agent's own authority is.
-async fn acting_as(state: &AppState, persona: &str) -> Result<AuthClaims, String> {
-    let own = AuthClaims {
+/// This agent's own authority: an unrestricted administrator, as [`ACTOR`].
+fn own_claims() -> AuthClaims {
+    AuthClaims {
         did: ACTOR.to_string(),
         role: Role::Admin,
         allowed_contexts: Vec::new(),
         session_id: ACTOR.to_string(),
         ..Default::default()
+    }
+}
+
+/// Why a redelivery cannot act as the persona a record names.
+enum Acting {
+    /// This agent no longer holds the persona: no key its document lists under either
+    /// relationship, or a key with no record. Permanent.
+    Gone(String),
+    /// A read that failed. Retried.
+    Failed(String),
+}
+
+/// The authority a redelivery acts under: an administrator of exactly the context the
+/// persona's key lives in — the persona's own scope and no wider. A key in no context is one
+/// only an unrestricted administrator reaches, which is what this agent's own authority is.
+async fn acting_as(state: &AppState, persona: &str) -> Result<AuthClaims, Acting> {
+    use crate::operations::persona::{PersonaStores, Relationship, persona_key_for};
+    let own = own_claims();
+    let stores = PersonaStores::from_state(state);
+    let failed = |e: vti_common::error::AppError| Acting::Failed(e.to_string());
+    // Held is held under either relationship: a persona whose document lists its key under
+    // `authentication` alone is still this agent's, and is the one that can deliver.
+    let key = match persona_key_for(stores, &own, persona, Relationship::AssertionMethod)
+        .await
+        .map_err(failed)?
+    {
+        Some(k) => k,
+        None => persona_key_for(stores, &own, persona, Relationship::Authentication)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| Acting::Gone(format!("this agent holds no key for `{persona}`")))?,
     };
-    let key = crate::operations::persona::persona_signing_key(
-        crate::operations::persona::PersonaStores::from_state(state),
-        &own,
-        persona,
-    )
-    .await
-    .map_err(|e| e.to_string())?
-    .ok_or_else(|| format!("this agent holds no key for `{persona}`"))?;
     let record = state
         .keys_ks
         .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(&key.key_id))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Acting::Failed(e.to_string()))?;
     let context = match record {
         Some(r) => r.context_id,
         // A `did:webvh` persona's key is named for its verification method, and its record
         // carries its context too; a key with no record here is not one to act as.
-        None => return Err(format!("no key record for `{persona}`")),
+        None => return Err(Acting::Gone(format!("no key record for `{persona}`"))),
     };
     Ok(AuthClaims {
         allowed_contexts: context.into_iter().collect(),
