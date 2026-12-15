@@ -597,6 +597,152 @@ pub async fn cmd_webvh_did_xwing_key(
     Ok(())
 }
 
+/// List or remove the ML-KEM-1024 key-agreement key of an existing did:webvh
+/// DID, and add or remove the hybrid post-quantum DIDComm profile
+/// (`vta/webvh/dids/update/1.3`, `mlKem1024KeyAgreement`, `pqHybridDidcomm`).
+///
+/// The VTA mints the key from its seed under the DID's context and keeps it
+/// (keys/_shared/0.4 CONVENTIONS §8): the operator never sends a key. Whoever
+/// operates the DID fetches it from the VTA — a mediator whose DID the VTA
+/// manages picks it up at its next secrets refresh (at most an hour) or
+/// restart. Pinned to the version read here (`expectedVersionId`). Like any
+/// document change it publishes an entry and **rotates the DID's update key**;
+/// the confirmation says so before anything is sent.
+pub async fn cmd_webvh_did_ml_kem_key(
+    client: &VtaClient,
+    did: &str,
+    key: Option<bool>,
+    pq_hybrid: Option<bool>,
+    label: Option<String>,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if key.is_none() && pq_hybrid.is_none() {
+        return Err(
+            "nothing to change: pass --list, --remove, --pq-hybrid or --no-pq-hybrid".into(),
+        );
+    }
+    let log = client.get_did_webvh_log(did).await?;
+    let log_str = log.log.ok_or_else(|| -> Box<dyn std::error::Error> {
+        "DID has no published log on the VTA — nothing to update".into()
+    })?;
+    let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
+
+    match key {
+        Some(true) => eprintln!(
+            "List an ML-KEM-1024 key-agreement key on {did} (the VTA mints and keeps it, unless \
+             the document already lists one it holds)."
+        ),
+        Some(false) => eprintln!(
+            "Remove every ML-KEM-1024 key-agreement key of {did}, and with the last one the \
+             hybrid post-quantum DIDComm profile."
+        ),
+        None => {}
+    }
+    match pq_hybrid {
+        Some(true) => {
+            eprintln!(
+                "Advertise the hybrid post-quantum DIDComm profile (didcomm/v2;env=pq-hybrid) on \
+                 {did}'s DIDComm services."
+            );
+            eprintln!(
+                "  Senders then pack the hybrid envelope for it. Whoever receives its DIDComm \
+                 must hold the ML-KEM-1024 key and accept the envelope — for a mediator, 0.64 or \
+                 later; earlier mediators refuse to forward it. For a DID that is not this VTA's \
+                 own, you vouch for that, and the VTA records it in its audit trail."
+            );
+        }
+        Some(false) => eprintln!(
+            "Withdraw the hybrid post-quantum DIDComm profile from {did}; senders fall back to \
+             classical DIDComm."
+        ),
+        None => {}
+    }
+    eprintln!(
+        "  This publishes a new log entry and ROTATES the DID's update key: the current \
+         update key stops being able to authorize further changes."
+    );
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+
+    let default_label = match (key, pq_hybrid) {
+        (Some(true), _) => "list an ML-KEM-1024 key-agreement key",
+        (Some(false), _) => "remove the ML-KEM-1024 key-agreement key",
+        (None, Some(true)) => "advertise the hybrid post-quantum DIDComm profile",
+        (None, _) => "withdraw the hybrid post-quantum DIDComm profile",
+    };
+    let body = vta_sdk::protocols::did_management::update::UpdateDidWebvhBody {
+        ml_kem_1024_key_agreement: key,
+        pq_hybrid_didcomm: pq_hybrid,
+        expected_version_id,
+        label: Some(label.unwrap_or_else(|| default_label.into())),
+        ..Default::default()
+    };
+    // The same payload on every attempt, so a consent grant (bound to its
+    // digest) is consumed rather than re-asked.
+    let result = match crate::consent::with_consent(|| {
+        let body = body.clone();
+        async move { client.update_did_webvh_by_did(did, body).await }
+    })
+    .await?
+    {
+        Ok(result) => result,
+        Err(crate::consent::ConsentOutcome::Resolved) => {
+            eprintln!("Not approved — the request was denied or expired. Nothing was published.");
+            return Ok(());
+        }
+        Err(crate::consent::ConsentOutcome::TimedOut) => {
+            eprintln!(
+                "Gave up waiting. The request is still pending, so approving on your device and \
+                 re-running this command will publish it."
+            );
+            return Ok(());
+        }
+    };
+    match (
+        result.ml_kem_1024_key_agreement,
+        &result.ml_kem_1024_verification_method,
+    ) {
+        (Some(true), Some(vm)) => println!("ML-KEM-1024 key-agreement key listed: {vm}"),
+        (Some(true), None) => println!("ML-KEM-1024 key-agreement key listed."),
+        (Some(false), _) => println!("No ML-KEM-1024 key-agreement key is listed."),
+        (None, _) => println!("Updated."),
+    }
+    if let Some(pq) = result.pq_hybrid_didcomm {
+        println!(
+            "  Hybrid PQ DIDComm: {}",
+            if pq { "advertised" } else { "not advertised" }
+        );
+    }
+    println!("  DID:             {}", result.did);
+    println!("  New version ID:  {}", result.new_version_id);
+    println!(
+        "  Update keys:     {} (rotated — the previous update key no longer authorizes changes)",
+        result.update_keys_count
+    );
+    println!("  Pre-rotation:    {}", result.pre_rotation_key_count);
+    if client.vta_did() == Some(result.did.as_str()) {
+        crate::commands::services::print_serverless_hint(result.serverless, &result.did);
+    } else {
+        crate::commands::services::print_redeploy_hint(result.serverless, &result.did);
+        if result.ml_kem_1024_key_agreement == Some(true) {
+            eprintln!(
+                "  A mediator operating this DID loads the key from the VTA at its next secrets \
+                 refresh (at most an hour) or restart; resolver caches may serve the previous \
+                 document for a while."
+            );
+        }
+    }
+    Ok(())
+}
+
 // ── DID commands ────────────────────────────────────────────────────
 
 pub async fn cmd_webvh_did_create(
