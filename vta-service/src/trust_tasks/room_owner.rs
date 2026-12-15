@@ -895,6 +895,14 @@ async fn deliver_after_registration(
 
     let host_call = match host_call {
         Ok(h) => h,
+        Err(e @ super::room_owner_group::HostCallError::NoRequestKey(_)) => {
+            tracing::warn!(room = %room_id, %host, error = %e,
+                "the room is registered, but its revocation list cannot be delivered: the \
+                 owner persona lists no key this agent holds under `authentication`, so no \
+                 request can be signed as it. It is pending until the persona's DID document \
+                 lists one");
+            return Ok(Some(pending()));
+        }
         Err(e) => {
             tracing::warn!(room = %room_id, %host, error = %e,
                 "the room is registered, but this agent holds no `admin` grant to deliver its \

@@ -186,7 +186,12 @@ statement — is signed for `assertionMethod` with that key. What it *sends* —
 the key against the purpose the proof declares (VTI-KEY-022). A key-role persona
 lists its operational key under `authentication` alone; a persona listing no key
 your VTA holds there cannot send a room request and is refused, never signed for
-under another purpose.
+under another purpose. An owner task (`rooms/owner/group/{add,remove,renew}`,
+`rooms/owner/revoke`) answers that refusal with its declared `noAuthority`, naming
+`authentication` as what is missing. A revocation list still owed to a host on such
+a persona's behalf is kept, reported at `warn`, and retried only hourly until the
+persona's DID document lists a key there: add the key to `authentication` to
+deliver it.
 
 A persona held in a context you cannot act in is refused in exactly the words
 used for a DID your VTA does not hold at all, so a refusal never tells you whose

@@ -767,6 +767,51 @@ pub(crate) mod test_fixture {
         }
     }
 
+    /// A `did:webvh` persona in `context` whose one key, `#key-1`, is listed under
+    /// `assertionMethod` alone — as an operator-uploaded template may shape one. It can
+    /// attest, and it can sign no request (VTI-KEY-081).
+    #[cfg(feature = "webvh")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn assertion_only_webvh_persona(
+        keys_ks: &KeyspaceHandle,
+        internal_ks: &KeyspaceHandle,
+        contexts_ks: &KeyspaceHandle,
+        acl_ks: &KeyspaceHandle,
+        webvh_ks: &KeyspaceHandle,
+        engine: &crate::keys::engine::KeyEngine,
+        audit: &vta_audit::SharedAuditSink,
+        context: &str,
+        key_id: &str,
+    ) -> Persona {
+        let key = mint_key(
+            keys_ks,
+            internal_ks,
+            contexts_ks,
+            acl_ks,
+            engine,
+            audit,
+            context,
+            key_id,
+        )
+        .await;
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": "{DID}",
+            "verificationMethod": [
+                { "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                  "publicKeyMultibase": vta_sdk::did_key::ed25519_multibase_pubkey(&key) },
+            ],
+            "assertionMethod": ["{DID}#key-1"],
+        });
+        let (did, document) = publish_webvh(webvh_ks, context, key_id, document).await;
+        Persona {
+            did,
+            key_id: key_id.into(),
+            public_key: key,
+            document,
+        }
+    }
+
     /// Publish `document` (with `{DID}` placeholders) as a `did:webvh` log this agent holds
     /// in `context`, and return the DID and its current document.
     #[cfg(feature = "webvh")]

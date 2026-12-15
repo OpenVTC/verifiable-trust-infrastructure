@@ -14,7 +14,12 @@
 //!   agent's own, is surfaced as the room's key possibly in more than one party's hands, at
 //!   `warn` with `security_alert`;
 //! - anything else (no answer, another head, no `admin` grant to present yet) keeps it, and
-//!   the next attempt waits a capped exponential backoff with full jitter.
+//!   the next attempt waits a capped exponential backoff with full jitter;
+//! - a persona whose DID document lists no key this agent holds under `authentication` can
+//!   sign no request (VTI-KEY-081), and no number of retries changes that: the delivery is
+//!   kept — the host still lacks the list, and an amended document makes it deliverable —
+//!   but is reported as such at `warn` and parked at the backoff's cap at once
+//!   ([`Attempt::Unsignable`]), not retried on the climb a transient failure gets.
 //!
 //! Remote first and crash-safe: the record is written before the first delivery and removed
 //! only after the host's answer, so a process that dies mid-delivery leaves it for the next
@@ -37,7 +42,7 @@ use crate::auth::AuthClaims;
 use crate::operations::room_revocation::{self, OutstandingDelivery};
 use crate::server::AppState;
 
-use super::room_owner_group::{Delivery, HostCall};
+use super::room_owner_group::{Delivery, HostCall, HostCallError};
 
 /// How often the sweeper looks for a delivery that is due.
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -58,6 +63,10 @@ pub(crate) enum Attempt {
     Refused { code: String },
     /// No usable answer. The record stays.
     Pending { why: String },
+    /// The persona the record names lists no key this agent holds under `authentication`,
+    /// so nothing can be signed as it. Nothing was sent. The record stays, and the next
+    /// attempt waits [`BACKOFF_CAP`]: only a change to the persona's document ends this.
+    Unsignable { why: String },
     /// Nothing left to deliver — the room's list is no longer held here. The record is gone.
     Nothing,
 }
@@ -82,6 +91,17 @@ impl Schedule {
             .or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now + jittered(ceiling(entry.0));
+    }
+
+    /// Due again only after [`BACKOFF_CAP`], without jitter: a refusal no retry ends is
+    /// not retried on the climb a transient one gets.
+    fn park(&mut self, d: &OutstandingDelivery, now: Instant) {
+        let entry = self
+            .due
+            .entry((d.room_id.clone(), d.host.clone()))
+            .or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + BACKOFF_CAP;
     }
 
     fn forget(&mut self, d: &OutstandingDelivery) {
@@ -140,6 +160,15 @@ pub(crate) async fn redeliver_due(
                 tracing::info!(room = %d.room_id, host = %d.host, reason = %why,
                     "a room's revocation list is still pending at its host; retrying later");
             }
+            Attempt::Unsignable { why } => {
+                schedule.park(&d, now);
+                tracing::warn!(room = %d.room_id, host = %d.host, persona = %d.persona,
+                    reason = %why,
+                    "a room's revocation list cannot be redelivered: the persona it is \
+                     delivered as lists no key this agent holds under `authentication`, so no \
+                     request can be signed as it. The host serves the room without its \
+                     withdrawals until the persona's DID document lists one; retrying hourly");
+            }
             _ => schedule.forget(&d),
         }
         out.push((d, attempt));
@@ -175,7 +204,10 @@ pub(crate) async fn redeliver(state: &AppState, d: &OutstandingDelivery) -> Atte
     let host_call =
         match HostCall::for_persona(state, &auth, &resolver, room_id, Some(&d.persona)).await {
             Ok(h) => h,
-            Err(e) => return pending(format!("no `admin` grant to deliver with: {e}")),
+            Err(HostCallError::NoRequestKey(why)) => return Attempt::Unsignable { why },
+            Err(HostCallError::Other(e)) => {
+                return pending(format!("no `admin` grant to deliver with: {e}"));
+            }
         };
     let presentation = match host_call.presentation_as_admin().await {
         Ok(p) => p,
