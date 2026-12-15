@@ -265,5 +265,13 @@ growing an allowlist.
   `payments_instruments`, `payments_budget`, `payments_pay`, `payments_status`
   and `payments_cancel`, each gated under its task's Type URI; the other ten
   tasks are reached through `vta_call`. Classification is W5c's.
+    The plan's `payments_can_pay` is `payments_instruments` with
+    `payments_budget`, and its `payments_fetch` is `payments_pay`, whose
+    answer carries what the seller delivered.
   - Not tested: a tool call end to end against a VTA serving payments.
-- [ ] **A2 — Result codes** and the seller result mapping.
+- [x] **A2 — Result codes.** Each payment answer from a tool carries `next`,
+  what the model should do for that state (`payment_next`): ask again under
+  the same reference while it is unfinished or its state is unknown to the
+  bridge, never retry a denial unasked, and treat a delivery as untrusted.
+  - Open: the seller result mapping (a seller's own problem types as the
+    agent sees them) waits on the seller interface note, S4.

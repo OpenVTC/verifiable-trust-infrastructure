@@ -32,7 +32,7 @@ type.
 | 1 | **P1a, the core.** `vta-payments`: money, the card-number guard, the model, limits, the ledger, the rail interface, the simulated rail, the conformance suite | `payments` branch | The conformance suite passes on the simulated rail; clippy and docs checks pass |
 | 2 | **P1b, storage and the spine.** Keyspaces, stores, audit vocabulary, the `payments` feature in `vta-service`, the handlers for the pinned tasks, capabilities, the consent effect | `payments` branch, after step 0 pins | A payment runs end to end on the simulated rail over a Trust Task |
 | 3 | **P1c, MPP and Stripe.** The MPP checkout adapter (Stripe charge, HTTPS), the Stripe client, the Stripe account rail and the Link rail | `payments` branch, behind features | A VTA pays the seller gateway's sandbox by card |
-| 4 | **P1d, the agent.** The `vta-mcp` tools: `payments_can_pay`, `payments_pay`, `payments_fetch`, `payments_status`, `payments_cancel` | `payments` branch | An agent pays through MCP and never sees a token |
+| 4 | **P1d, the agent.** The `vta-mcp` tools: `payments_instruments`, `payments_budget`, `payments_pay` (which returns what the seller delivered), `payments_status`, `payments_cancel` | `payments` branch | An agent pays through MCP and never sees a token |
 | 5 | **P2, protocols.** Mandate presentation, the network-token rail, UCP, Web Bot Auth, x402 with wallet links | later | payments.md §8 and the design page |
 | 6 | **P3, VTC wallets.** Deployment modes, group cards, issued cards, recovery rules | later | |
 

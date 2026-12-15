@@ -95,6 +95,8 @@ each gated under its own Type URI and refused `notServed` on a VTA without the
 additive `payment-*` capabilities. Rules: no tool takes an amount, a seller or
 a card detail (the VTA reads the seller's request from `target`); none returns
 a credential; `payments_pay` requires the caller's `reference` and never
-invents one, since a new reference is a new payment. The owner's tasks
+invents one, since a new reference is a new payment; an answer with a
+payment carries `next` (`payment_next`), where an unknown state must read as
+"ask again under the same reference", never as ended. The owner's tasks
 (enrol, policy, mandates, suspend, delete) have no tool; they are reachable
 through `vta_call`, under the guard's own row for each.
