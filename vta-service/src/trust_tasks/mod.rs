@@ -291,10 +291,12 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // Provision-integration — requires `webvh`.
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5,
     // The attestation slice — requires `tee`: the mnemonic export and the
     // three public reads.
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
@@ -3213,6 +3215,8 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2 => keys::handle_import_wrapping_key
         [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3 => keys::handle_import_wrapping_key
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1 => keys::handle_get
         [ None Metadata false ],
     // The same task under owner namespaces (VTI-B084).
@@ -3279,6 +3283,9 @@ dispatch_table! {
         [ Mutating Secret false ],
     #[cfg(feature = "tee")]
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2 => attestation::handle_mnemonic_export
+        [ Mutating Secret false ],
+    #[cfg(feature = "tee")]
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3 => attestation::handle_mnemonic_export
         [ Mutating Secret false ],
     #[cfg(feature = "tee")]
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1 => attestation::handle_status
@@ -4341,6 +4348,12 @@ dispatch_table! {
     // 0.3's, so both are served from one handler.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
+        => provision_integration::handle_request
+        [ Mutating Secret false ],
+    // 0.5: 0.4 plus the holder's `mlKem1024Key` (sealed transfer v3). The
+    // response is 0.3's, so it is served from the same handler.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5
         => provision_integration::handle_request
         [ Mutating Secret false ],
     // ─── WebVH-DID-lifecycle slice (feature-gated: webvh) ────────

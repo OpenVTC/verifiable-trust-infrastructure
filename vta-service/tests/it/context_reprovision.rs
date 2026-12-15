@@ -215,7 +215,10 @@ fn request_recipient_declaring(
         &[]
     };
     let created = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
-        dir, None, false, accepts,
+        dir,
+        None,
+        vta_sdk::sealed_transfer::RequestedSuite::V2,
+        accepts,
     )
     .expect("bootstrap request");
     let json = serde_json::to_string(&created.request).expect("request json");

@@ -162,15 +162,22 @@ pub enum Recipient {
 }
 
 impl Recipient {
-    /// Whom to seal to for a published wrapping key: its `kemKey` under v2
-    /// when the publisher gave one (`keys/import-wrapping-key/0.2`,
-    /// `vtc/storage/credentials/recipient/0.2`), otherwise the X25519
-    /// counterpart of its Ed25519 `did:key` under v1. A producer that can seal
-    /// v2 seals to the post-quantum key whenever it is offered.
+    /// Whom to seal to for a published wrapping key: its `mlKem1024Key` under
+    /// v3 when the publisher gave one (`keys/import-wrapping-key/0.3`,
+    /// `vtc/storage/credentials/recipient/0.4`), else its `kemKey` under v2
+    /// (`…/0.2`), otherwise the X25519 counterpart of its Ed25519 `did:key`
+    /// under v1. The specifications say a producer that implements v3 SHOULD
+    /// seal to `mlKem1024Key` rather than `kemKey`; the publisher chose to
+    /// offer it, so this is no downgrade question. A key that does not decode
+    /// is an error, never a reason to fall back to another suite.
     pub fn for_published_key(
         did_key: &str,
         kem_key: Option<&str>,
+        mlkem1024_key: Option<&str>,
     ) -> Result<Self, SealedTransferError> {
+        if let Some(key) = mlkem1024_key {
+            return Ok(Self::MlKem1024(MlKem1024PublicKey::from_wire(key)?));
+        }
         match kem_key {
             Some(kem) => Ok(Self::XWing(XWingPublicKey::from_wire(kem)?)),
             None => affinidi_crypto::did_key::did_key_to_ed25519_pub(did_key)
@@ -479,6 +486,7 @@ pub fn open_bundle_with_policy(
     match bundle.version {
         VERSION => {}
         VERSION_V2 => return Err(SealedTransferError::PostQuantumBundle),
+        VERSION_V3 => return Err(SealedTransferError::MlKem1024Bundle),
         other => return Err(SealedTransferError::UnsupportedVersion(other)),
     }
     open_inner(
@@ -540,8 +548,8 @@ pub fn open_bundle_v3(
     )
 }
 
-/// Open a bundle of either version, by the version its armor names: v1 with
-/// `x25519_secret`, v2 with `xwing_secret`.
+/// Open a bundle of any version, by the version its armor names: v1 with
+/// `x25519_secret`, v2 with `xwing_secret`, v3 with `mlkem1024_secret`.
 ///
 /// For a recipient that **published** both keys and takes either — a VTA's
 /// import wrapping key (`keys/import-wrapping-key/0.2`), a community's storage
@@ -550,21 +558,28 @@ pub fn open_bundle_v3(
 /// instead, which refuses v1: here a v1 bundle is not a downgrade, because the
 /// recipient never asked for anything. A v2 bundle with no `xwing_secret` is
 /// refused as [`SealedTransferError::PostQuantumBundle`], as the v1 opener
-/// refuses it; any other version as [`SealedTransferError::UnsupportedVersion`].
+/// refuses it, and a v3 bundle with no `mlkem1024_secret` as
+/// [`SealedTransferError::MlKem1024Bundle`]; any other version as
+/// [`SealedTransferError::UnsupportedVersion`].
 pub fn open_bundle_by_version(
     x25519_secret: &[u8; 32],
     xwing_secret: Option<&XWingSecret>,
+    mlkem1024_secret: Option<&MlKem1024Secret>,
     bundle: &SealedBundle,
     expect_digest: Option<&str>,
     pinned_policy: PinnedOnlyPolicy,
 ) -> Result<OpenedBundle, SealedTransferError> {
-    match (bundle.version, xwing_secret) {
-        (VERSION, _) => {
-            open_bundle_with_policy(x25519_secret, bundle, expect_digest, pinned_policy)
-        }
-        (VERSION_V2, Some(sk)) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
-        (VERSION_V2, None) => Err(SealedTransferError::PostQuantumBundle),
-        (other, _) => Err(SealedTransferError::UnsupportedVersion(other)),
+    match bundle.version {
+        VERSION => open_bundle_with_policy(x25519_secret, bundle, expect_digest, pinned_policy),
+        VERSION_V2 => match xwing_secret {
+            Some(sk) => open_bundle_v2(sk, bundle, expect_digest, pinned_policy),
+            None => Err(SealedTransferError::PostQuantumBundle),
+        },
+        VERSION_V3 => match mlkem1024_secret {
+            Some(sk) => open_bundle_v3(sk, bundle, expect_digest, pinned_policy),
+            None => Err(SealedTransferError::MlKem1024Bundle),
+        },
+        other => Err(SealedTransferError::UnsupportedVersion(other)),
     }
 }
 
@@ -572,7 +587,7 @@ pub fn open_bundle_by_version(
 ///
 /// A consumer keeps only the 32-byte Ed25519 seed between writing a request
 /// and opening the bundle that answers it; persist this beside the seed (it
-/// serialises as `"v1"` / `"v2"`) and hand both to [`open_requested_bundle`],
+/// serialises as `"v1"` / `"v2"` / `"v3"`) and hand both to [`open_requested_bundle`],
 /// so the open cannot pick the wrong suite. The request itself also says:
 /// [`BootstrapRequest::requested_suite`],
 /// [`crate::provision_integration::BootstrapRequest::requested_suite`],
@@ -582,12 +597,14 @@ pub fn open_bundle_by_version(
 /// lost record), never default to [`RequestedSuite::V1`]: that reopens the
 /// downgrade a v2 request exists to refuse. Recover the suite only from the
 /// signed request itself, and only after its proof verifies, its holder is the
-/// seed's own `did:key`, and any `kemKey` it carries equals the seed's X-Wing
-/// key ([`derive_xwing_keypair`]); a request that fails any of these, or is
-/// missing, refuses the open. Never read `kemKey` from an unverified copy.
+/// seed's own `did:key`, and any `kemKey` / `mlKem1024Key` it carries equals
+/// the seed's X-Wing / ML-KEM-1024 key ([`derive_xwing_keypair`],
+/// [`derive_mlkem1024_keypair`]); a request that fails any of these, or is
+/// missing, refuses the open. Never read a KEM key from an unverified copy.
 ///
-/// Deserialising refuses any name but `"v1"` / `"v2"` — a `"v3"` persisted by
-/// a newer build fails closed here. Never add a `#[serde(other)]` fallback.
+/// Deserialising refuses any name but `"v1"` / `"v2"` / `"v3"` — a name
+/// persisted by a newer build fails closed here. Never add a
+/// `#[serde(other)]` fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
@@ -598,6 +615,10 @@ pub enum RequestedSuite {
     /// v2: X-Wing (ML-KEM-768 + X25519), the key derived from the seed
     /// ([`derive_xwing_keypair`]). The request carried it as its KEM key.
     V2,
+    /// v3: ML-KEM-1024, the key derived from the seed
+    /// ([`derive_mlkem1024_keypair`]). The request carried it as its
+    /// ML-KEM-1024 key.
+    V3,
 }
 
 impl RequestedSuite {
@@ -606,6 +627,7 @@ impl RequestedSuite {
         match self {
             Self::V1 => VERSION,
             Self::V2 => VERSION_V2,
+            Self::V3 => VERSION_V3,
         }
     }
 
@@ -614,6 +636,7 @@ impl RequestedSuite {
         match version {
             VERSION => Ok(Self::V1),
             VERSION_V2 => Ok(Self::V2),
+            VERSION_V3 => Ok(Self::V3),
             other => Err(SealedTransferError::UnsupportedVersion(other)),
         }
     }
@@ -624,11 +647,13 @@ impl RequestedSuite {
 ///
 /// Derives the opening secret from `ed25519_seed` for `suite` — the X25519
 /// secret for [`RequestedSuite::V1`], the X-Wing secret for
-/// [`RequestedSuite::V2`] — and opens as [`open_bundle_with_policy`] /
-/// [`open_bundle_v2`] do. A v2 request **refuses a v1 bundle**
-/// ([`SealedTransferError::Downgrade`]): a relay could have stripped the
-/// request's KEM key. A v1 request refuses a v2 bundle
-/// ([`SealedTransferError::PostQuantumBundle`]).
+/// [`RequestedSuite::V2`], the ML-KEM-1024 secret for [`RequestedSuite::V3`]
+/// — and opens as [`open_bundle_with_policy`] / [`open_bundle_v2`] /
+/// [`open_bundle_v3`] do. A v2 or v3 request **refuses every other version**
+/// ([`SealedTransferError::Downgrade`]): a relay could have stripped or
+/// swapped the request's KEM key. A v1 request refuses a v2 or v3 bundle
+/// ([`SealedTransferError::PostQuantumBundle`],
+/// [`SealedTransferError::MlKem1024Bundle`]).
 ///
 /// This is the open for a consumer that **asked**. A recipient that published
 /// both keys and takes either uses [`open_bundle_by_version`].
@@ -651,6 +676,10 @@ pub fn open_requested_bundle(
         RequestedSuite::V2 => {
             let (secret, _) = derive_xwing_keypair(ed25519_seed);
             open_bundle_v2(&secret, bundle, expect_digest, pinned_policy)
+        }
+        RequestedSuite::V3 => {
+            let (secret, _) = derive_mlkem1024_keypair(ed25519_seed);
+            open_bundle_v3(&secret, bundle, expect_digest, pinned_policy)
         }
     }
 }
@@ -1672,6 +1701,7 @@ mod tests {
             open_bundle_by_version(
                 &ed25519_seed_to_x25519_secret(&seed),
                 None,
+                None,
                 &bundle,
                 Some(&digest),
                 PinnedOnlyPolicy::RequireOobDigest,
@@ -1680,11 +1710,99 @@ mod tests {
         ));
     }
 
-    /// A suite name this build does not know — a `"v3"` persisted by a newer
+    /// A v3 request's bundle opens from the seed and the persisted suite, and
+    /// that suite refuses a v2 bundle the same seed could open: a relay that
+    /// swapped the request's ML-KEM-1024 key for an X-Wing one must not
+    /// downgrade the transfer.
+    #[tokio::test]
+    async fn a_v3_request_opens_its_bundle_and_refuses_v2_by_suite() {
+        let (seed, _) = generate_ed25519_keypair();
+        let req = BootstrapRequest::new_v3(&seed, [11u8; 16], None);
+        let suite = req.requested_suite().unwrap();
+        assert_eq!(suite, RequestedSuite::V3);
+        let bundle = seal_for(&req).await;
+        let digest = bundle_digest(&bundle);
+        let opened = open_requested_bundle(
+            &seed,
+            suite,
+            &bundle,
+            Some(&digest),
+            PinnedOnlyPolicy::RequireOobDigest,
+        )
+        .unwrap();
+        assert_eq!(opened.version, VERSION_V3);
+
+        let v2 = seal_for(&BootstrapRequest::new_v2(&seed, [12u8; 16], None)).await;
+        let digest = bundle_digest(&v2);
+        assert!(matches!(
+            open_requested_bundle(
+                &seed,
+                RequestedSuite::V3,
+                &v2,
+                Some(&digest),
+                PinnedOnlyPolicy::RequireOobDigest,
+            ),
+            Err(SealedTransferError::Downgrade { asked: 3, got: 2 })
+        ));
+    }
+
+    /// The v1 open of a v3 bundle names the suite and the way to open it; so
+    /// does opening by version without an ML-KEM-1024 secret, which opens it
+    /// with one.
+    #[tokio::test]
+    async fn a_v3_bundle_opens_by_version_only_with_its_secret() {
+        let (seed, _) = generate_ed25519_keypair();
+        let bundle = seal_for(&BootstrapRequest::new_v3(&seed, [13u8; 16], None)).await;
+        let digest = bundle_digest(&bundle);
+        let x = ed25519_seed_to_x25519_secret(&seed);
+        let err = open_bundle(&x, &bundle, Some(&digest)).unwrap_err();
+        assert!(matches!(err, SealedTransferError::MlKem1024Bundle));
+        let text = err.to_string();
+        for want in [
+            "version 3",
+            "ML-KEM-1024",
+            "open_bundle_v3",
+            "RequestedSuite::V3",
+        ] {
+            assert!(text.contains(want), "{want:?} missing from: {text}");
+        }
+        let (xw, _) = derive_xwing_keypair(&seed);
+        let pinned = PinnedOnlyPolicy::RequireOobDigest;
+        assert!(matches!(
+            open_bundle_by_version(&x, Some(&xw), None, &bundle, Some(&digest), pinned),
+            Err(SealedTransferError::MlKem1024Bundle)
+        ));
+        let (ml, _) = derive_mlkem1024_keypair(&seed);
+        let opened =
+            open_bundle_by_version(&x, None, Some(&ml), &bundle, Some(&digest), pinned).unwrap();
+        assert_eq!(opened.version, VERSION_V3);
+    }
+
+    /// A published ML-KEM-1024 key is sealed to before an X-Wing one, which
+    /// is sealed to before the did:key's X25519 key; a key that does not
+    /// decode is an error, never a fallback.
+    #[test]
+    fn a_published_mlkem1024_key_is_preferred_and_never_fallen_back_from() {
+        let (seed, ed_pub) = generate_ed25519_keypair();
+        let did = affinidi_crypto::did_key::ed25519_pub_to_did_key(&ed_pub);
+        let xw = derive_xwing_keypair(&seed).1.to_wire();
+        let ml = derive_mlkem1024_keypair(&seed).1.to_wire();
+        let version = |kem: Option<&str>, mlkem: Option<&str>| {
+            Recipient::for_published_key(&did, kem, mlkem).map(|r| r.version())
+        };
+        assert_eq!(version(Some(&xw), Some(&ml)).unwrap(), VERSION_V3);
+        assert_eq!(version(None, Some(&ml)).unwrap(), VERSION_V3);
+        assert_eq!(version(Some(&xw), None).unwrap(), VERSION_V2);
+        assert_eq!(version(None, None).unwrap(), VERSION);
+        assert!(version(Some(&xw), Some(&xw)).is_err());
+        assert!(version(Some(&xw), Some("not-base64!")).is_err());
+    }
+
+    /// A suite name this build does not know — a `"v4"` persisted by a newer
     /// build — fails to deserialise: it never falls back to V1.
     #[test]
     fn an_unknown_persisted_suite_fails_closed() {
-        for name in [r#""v3""#, r#""V1""#, r#""""#, "1", "null"] {
+        for name in [r#""v4""#, r#""V1""#, r#""V3""#, r#""""#, "3", "null"] {
             assert!(
                 serde_json::from_str::<RequestedSuite>(name).is_err(),
                 "{name} deserialised"
@@ -1692,13 +1810,14 @@ mod tests {
         }
     }
 
-    /// The suite persists beside the seed as `"v1"` / `"v2"`, and maps to and
+    /// The suite persists beside the seed as `"v1"` / `"v2"` / `"v3"`, and maps to and
     /// from the wire version.
     #[test]
     fn the_requested_suite_persists_as_its_version_name() {
         for (suite, name, version) in [
             (RequestedSuite::V1, r#""v1""#, VERSION),
             (RequestedSuite::V2, r#""v2""#, VERSION_V2),
+            (RequestedSuite::V3, r#""v3""#, VERSION_V3),
         ] {
             assert_eq!(serde_json::to_string(&suite).unwrap(), name);
             assert_eq!(serde_json::from_str::<RequestedSuite>(name).unwrap(), suite);
@@ -1706,8 +1825,8 @@ mod tests {
             assert_eq!(RequestedSuite::from_version(version).unwrap(), suite);
         }
         assert!(matches!(
-            RequestedSuite::from_version(3),
-            Err(SealedTransferError::UnsupportedVersion(3))
+            RequestedSuite::from_version(4),
+            Err(SealedTransferError::UnsupportedVersion(4))
         ));
     }
 }

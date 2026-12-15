@@ -819,6 +819,19 @@ Enforcements at `.verify()` time:
 - `@context` is present but not processed (JCS canonicalizes the JSON
   structure directly, no JSON-LD expansion).
 - `proofPurpose == "authentication"`.
+- At most one of `kemKey` and `mlKem1024Key` (below), each decoding to a
+  key of its suite; a key that does not decode is refused, never sealed
+  with another suite.
+
+**The sealed-transfer suite.** The VP names the suite its bundle comes
+back under, covered by the proof. `kemKey` (an X-Wing key) asks for the
+post-quantum v2 and is what every request carries by default;
+`mlKem1024Key` (an ML-KEM-1024 key) asks for v3; neither asks for v1. The
+holder refuses a bundle of any other version, so a relay cannot downgrade
+it. Pick the suite with `--suite v1|v2|v3` on `vta` / `pnm bootstrap
+provision-request` (`ProvisionRequestBuilder::sealed_transfer_v3` in the
+SDK). v3 is opt-in: a VTA that serves no `provision/integration/0.5`
+refuses the request.
 
 ### Payload: `SealedPayloadV1::TemplateBootstrap`
 
@@ -1268,7 +1281,9 @@ the VTA with the operator's session.
 ### Trust Task
 
 ```
-type:     https://trusttasks.org/spec/provision/integration/0.3
+type:     https://trusttasks.org/spec/provision/integration/0.3   (v1 request)
+          https://trusttasks.org/spec/provision/integration/0.4   (VP carries kemKey)
+          https://trusttasks.org/spec/provision/integration/0.5   (VP carries mlKem1024Key)
 payload:  { request: <VP JSON>, context: <id>, assertion: <variant>, ... }
 response: { bundle: <armor string>, digestMultibase: <digest>, summary: {...} }
 ```

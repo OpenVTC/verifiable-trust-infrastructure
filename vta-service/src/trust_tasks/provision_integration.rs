@@ -93,16 +93,25 @@ pub(super) async fn handle_request(
         }
     };
 
-    // `kemKey` is a 0.4 member. The 0.3 schema already refuses it; refused
-    // here too, so a 0.3 request can never ask for v2 by a member its own
-    // version does not define.
-    if verified.as_wire().kem_key.is_some()
-        && doc.type_uri.to_string() != vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
-    {
+    // `kemKey` is a 0.4 member (and 0.5's), `mlKem1024Key` a 0.5 one. Older
+    // schemas already refuse them; refused here too, so a request can never
+    // ask for a suite by a member its own version does not define.
+    let type_uri = doc.type_uri.to_string();
+    let is_0_5 = type_uri == vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5;
+    let is_0_4 = type_uri == vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4;
+    if verified.as_wire().kem_key.is_some() && !(is_0_4 || is_0_5) {
         return reject_with(
             &doc,
             trust_tasks_rs::RejectReason::MalformedRequest {
                 reason: "kemKey is a provision/integration/0.4 member".into(),
+            },
+        );
+    }
+    if verified.as_wire().ml_kem_1024_key.is_some() && !is_0_5 {
+        return reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::MalformedRequest {
+                reason: "mlKem1024Key is a provision/integration/0.5 member".into(),
             },
         );
     }

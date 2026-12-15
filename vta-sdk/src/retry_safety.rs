@@ -204,6 +204,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // 0.2 adds an X-Wing key pair beside the wrapping key: as inert, and as
     // short-lived.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2, RetrySafe),
+    // 0.3 adds an ML-KEM-1024 key pair the same way.
+    (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_3, ReadOnly),
@@ -393,6 +395,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // secret bundle. Remediation-plan F3.
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_3, KeyedSecret),
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_4, KeyedSecret),
+    (trust_tasks::TASK_PROVISION_INTEGRATION_0_5, KeyedSecret),
     // ── WebVH servers ───────────────────────────────────────────────────
     (trust_tasks::TASK_WEBVH_SERVERS_LIST_1_0, ReadOnly),
     (trust_tasks::TASK_WEBVH_SERVERS_REGISTER_1_0, Keyed),
@@ -577,6 +580,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     ),
     (
         trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+        KeyedSecret,
+    ),
+    (
+        trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
         KeyedSecret,
     ),
     // A status read over the export window: no durable effect, no secret in
