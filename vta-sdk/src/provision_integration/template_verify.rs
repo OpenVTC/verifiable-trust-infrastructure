@@ -5,7 +5,7 @@
 //!
 //! - **VC verification at open time.** `TemplateBootstrapPayload::authorization`
 //!   was previously stored as an opaque `serde_json::Value` with no
-//!   caller invoking [`crate::provision_integration::credential::verify_vta_authorization_credential`]
+//!   caller verifying it ([`crate::provision_integration::credential::verify_vta_authorization_credential_against`] now)
 //!   on install. The payload's own comment said "verified at bundle
 //!   open; never re-verified after that" — but nothing actually
 //!   verified it.
@@ -24,9 +24,7 @@
 //! [`VtaAuthorizationClaim`]. Downstream install code only takes the
 //! verified form — a call site that forgets to verify doesn't compile.
 
-use affinidi_data_integrity::DataIntegrityProof;
 use affinidi_vc::VerifiableCredential;
-use serde_json::Value;
 use std::time::Duration;
 
 use crate::sealed_transfer::template_bootstrap::{
@@ -34,7 +32,7 @@ use crate::sealed_transfer::template_bootstrap::{
 };
 
 use super::ProvisionIntegrationError;
-use super::credential::{VtaAuthorizationClaim, verify_vta_authorization_credential};
+use super::credential::{VtaAuthorizationClaim, verify_vta_authorization_credential_against};
 
 /// Verified form of [`TemplateBootstrapPayload`]. Only constructable
 /// via [`verify_template_bootstrap`].
@@ -99,11 +97,15 @@ impl VerifiedTemplateBootstrap {
 ///    bundles from attacker-controlled VTAs).
 /// 2. `authorization` parses as a `VerifiableCredential` with type
 ///    `VtaAuthorizationCredential`.
-/// 3. VC's `proof.verificationMethod` names a verification method
-///    whose publicKey is present in `vta_trust.vta_did_document` (the
-///    trust anchor we just pinned). Extract the Ed25519 pubkey bytes.
-/// 4. VC proof verifies against that pubkey; `validFrom`/`validUntil`
-///    fresh within `clock_skew`.
+/// 3. The VC is judged by `vta_trust.vta_did_document`, the document of the
+///    DID just pinned ([`verify_vta_authorization_credential_against`]):
+///    `issuer` is the pinned DID, and every evaluated proof — one, or a
+///    proof set (VTI-KEY-103) — names a method that document lists under
+///    `assertionMethod` (VTI-KEY-100), bound to `attestation` where the VTA
+///    binds key roles (VTI-KEY-101), and verifies; none may fail
+///    (VTI-KEY-102), and none may be stripped from a hybrid set
+///    (VTI-KEY-222).
+/// 4. `validFrom`/`validUntil` fresh within `clock_skew`.
 /// 5. `credentialSubject` parses as [`VtaAuthorizationClaim`].
 /// 6. `claim.admin_of.vta == expected_vta_did` (defence-in-depth: the
 ///    claim must agree with both the pinned DID and the issuer DID —
@@ -130,23 +132,17 @@ pub fn verify_template_bootstrap(
     let vc: VerifiableCredential = serde_json::from_value(payload.authorization.clone())
         .map_err(|e| ProvisionIntegrationError::Parse(format!("parse authorization VC: {e}")))?;
 
-    // (3) Extract issuer pubkey from the trust-bundled DID document,
-    //     matching the VM id named in the VC's proof.
-    let proof_value = vc
-        .proof
-        .as_ref()
-        .ok_or_else(|| ProvisionIntegrationError::BadProof("VC has no proof".into()))?;
-    let proof: DataIntegrityProof = serde_json::from_value(proof_value.clone())
-        .map_err(|e| ProvisionIntegrationError::BadProof(format!("parse VC proof: {e}")))?;
-    let issuer_pubkey = extract_ed25519_pubkey_from_did_doc(
-        &payload.config.vta_trust.vta_did_document,
-        &proof.verification_method,
-    )?;
-
-    // (4) VC proof + validity window — typestate guarantees the claim
+    // (3)-(5) Judge the VC by the pinned VTA's own document: issuer, every
+    //     proof of a single proof or a set, the role of each key, the
+    //     validity window, and the claim — typestate guarantees the claim
     //     was parsed too, so step (5) is the verified accessor, not a
     //     second-chance parse.
-    let verified_vc = verify_vta_authorization_credential(&vc, &issuer_pubkey, clock_skew)?;
+    let verified_vc = verify_vta_authorization_credential_against(
+        &vc,
+        expected_vta_did,
+        &payload.config.vta_trust.vta_did_document,
+        clock_skew,
+    )?;
     let parsed_claim = verified_vc.claim().clone();
 
     // (6) Defence-in-depth: claim's own `admin_of.vta` must match the
@@ -165,57 +161,6 @@ pub fn verify_template_bootstrap(
         parsed_claim,
         parsed_vc: vc,
     })
-}
-
-/// Walk a DID document's `verificationMethod` array looking for an entry
-/// whose `id` matches `target_vm_id`. Returns the 32-byte Ed25519
-/// public key extracted from `publicKeyMultibase`.
-///
-/// The VM id can be fully-qualified (`did:webvh:...#key-0`) or a
-/// fragment-only suffix (`#key-0`) — both shapes appear in
-/// verificationMethod entries produced by `didwebvh-rs` and the admin
-/// rollover path.
-fn extract_ed25519_pubkey_from_did_doc(
-    doc: &Value,
-    target_vm_id: &str,
-) -> Result<[u8; 32], ProvisionIntegrationError> {
-    let vms = doc
-        .get("verificationMethod")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            ProvisionIntegrationError::InvalidClaim(
-                "vta_did_document has no verificationMethod array".into(),
-            )
-        })?;
-
-    let target_fragment = target_vm_id.split_once('#').map(|(_, f)| f);
-
-    for vm in vms {
-        let id = vm.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let id_fragment = id.split_once('#').map(|(_, f)| f);
-        let matches =
-            id == target_vm_id || (target_fragment.is_some() && target_fragment == id_fragment);
-        if !matches {
-            continue;
-        }
-        let mb = vm
-            .get("publicKeyMultibase")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ProvisionIntegrationError::InvalidClaim(format!(
-                    "verificationMethod '{id}' has no publicKeyMultibase"
-                ))
-            })?;
-        return crate::did_key::decode_ed25519_public_key_multibase(mb).map_err(|e| {
-            ProvisionIntegrationError::InvalidClaim(format!(
-                "decode publicKeyMultibase for '{id}': {e}"
-            ))
-        });
-    }
-
-    Err(ProvisionIntegrationError::InvalidClaim(format!(
-        "verificationMethod '{target_vm_id}' not found in vta_did_document"
-    )))
 }
 
 #[cfg(test)]
@@ -366,19 +311,39 @@ mod tests {
         // the VC's proof references is missing.
         let vta_did = "did:key:zVtaMissingVm";
         let (mut payload, _) = make_fixture(vta_did, "did:key:zSubject", vta_did).await;
-        // Empty verificationMethod array.
+        // Listed under assertionMethod, but no such verification method.
         payload.config.vta_trust.vta_did_document = json!({
             "id": vta_did,
             "verificationMethod": [],
+            "assertionMethod": [format!("{vta_did}#key-0")],
         });
         let result =
             verify_template_bootstrap(payload, vta_did, std::time::Duration::from_secs(60 * 5));
         match result {
-            Err(ProvisionIntegrationError::InvalidClaim(msg)) => {
+            Err(ProvisionIntegrationError::BadProof(msg)) => {
                 assert!(msg.contains("not found"), "got: {msg}")
             }
-            Err(other) => panic!("expected InvalidClaim (VM lookup), got {other:?}"),
+            Err(other) => panic!("expected BadProof (VM lookup), got {other:?}"),
             Ok(_) => panic!("verify must reject missing VM"),
+        }
+    }
+
+    /// VTI-KEY-100: a method the pinned VTA's document does not list under
+    /// `assertionMethod` makes no proof the bundle's VC is accepted on, even
+    /// with its key published.
+    #[tokio::test]
+    async fn vti_key_100_a_method_not_listed_under_assertion_method_is_refused() {
+        let vta_did = "did:key:zVtaNoAssertion";
+        let (mut payload, _) = make_fixture(vta_did, "did:key:zSubject", vta_did).await;
+        payload.config.vta_trust.vta_did_document["assertionMethod"] = json!([]);
+        payload.config.vta_trust.vta_did_document["authentication"] =
+            json!([format!("{vta_did}#key-0")]);
+        match verify_template_bootstrap(payload, vta_did, std::time::Duration::from_secs(60 * 5)) {
+            Err(ProvisionIntegrationError::BadProof(msg)) => {
+                assert!(msg.contains("VTI-KEY-100"), "got: {msg}")
+            }
+            Err(other) => panic!("expected BadProof, got {other:?}"),
+            Ok(_) => panic!("a method outside assertionMethod must not verify the VC"),
         }
     }
 }
