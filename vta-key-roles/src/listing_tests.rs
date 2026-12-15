@@ -737,3 +737,172 @@ fn an_out_of_range_time_or_misaligned_times_are_refused() {
         }
     ));
 }
+
+/// Step 10f: an ended rotation the VTA recorded is one change record, its
+/// sides paired and its times exact, even with no schedule row left — and
+/// the retirement that ended it is not stated beside it. A revocation for
+/// compromise stays its own record (VTI-KEY-120).
+#[test]
+fn an_ended_rotation_is_read_from_its_record_as_one_change() {
+    use crate::rotation_record::{EndCause, KeyRotationRecord, RotationEnd};
+    let (created, staged, retired) = operational_rotation_docs();
+    let (old, new) = (vm(KeyType::Ed25519, 3), vm(KeyType::Ed25519, 5));
+    let h = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+        version("3-Qc", &retired, &ed_mb(11), &["n3"]),
+    ];
+    let times = [0, 500, SWITCH + 50];
+    let asked = roles_asked(None);
+    let rows = rotation_rows(
+        "prv-1",
+        IdentityKeyRole::Operational,
+        &old,
+        &new,
+        "2-Qb",
+        SWITCH,
+    );
+    let mut record = KeyRotationRecord::from_rows(&rows, 500).unwrap();
+    record.close(RotationEnd::new(
+        SWITCH + 50,
+        Some("3-Qc".into()),
+        "prv-retire".into(),
+        EndCause::PredecessorsRetired,
+    ));
+
+    // No row left: read from the record alone.
+    let read = planned_rotations_recorded(
+        &h,
+        &times,
+        &asked,
+        &[],
+        std::slice::from_ref(&record),
+        5_000,
+    )
+    .unwrap();
+    assert_eq!(read.len(), 1);
+    let r = &read[0];
+    assert_eq!(r.state, ChangeState::Completed);
+    assert_eq!(r.predecessors, vec![old.clone()]);
+    assert_eq!(r.successors, vec![new.clone()]);
+    assert_eq!(r.started_at.as_deref(), Some("1970-01-01T00:08:20Z"));
+    assert_eq!(r.ended_in_version_id.as_deref(), Some("3-Qc"));
+    assert_eq!(r.ended_at.as_deref(), Some("1970-01-01T00:17:30Z"));
+    let json = serde_json::to_value(r).unwrap();
+    assert_eq!(json["startedAt"], "1970-01-01T00:08:20Z");
+    assert!(json.get("recordedEnd").is_none(), "{json}");
+
+    // The phase-1 addition and the retirement are both its own.
+    let history = rotations(&h, &asked);
+    let ops: Vec<&RotationRecord> = history
+        .iter()
+        .filter(|x| x.role == IdentityKeyRole::Operational)
+        .collect();
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().any(|x| r.supersedes(x)));
+    assert!(ops.iter().any(|x| r.absorbs(x)));
+    // The update role's movement in the same entries is not.
+    assert!(
+        history
+            .iter()
+            .filter(|x| x.role == IdentityKeyRole::Update)
+            .all(|x| !r.absorbs(x) && !r.supersedes(x))
+    );
+
+    // A record wins over rows still standing (here, a row left past the
+    // end): its exact end, never the history's reading of the rows.
+    let with_rows = planned_rotations_recorded(
+        &h,
+        &times,
+        &asked,
+        &rows,
+        std::slice::from_ref(&record),
+        5_000,
+    )
+    .unwrap();
+    assert_eq!(with_rows, read);
+
+    // The same end read from the rows alone (an existing VTA, no record):
+    // the history's reading, no `startedAt`, and the retirement is not
+    // absorbed — its ending version may not be the first to show it.
+    let fallback = planned_rotations(&h, &times, &asked, &rows, 5_000).unwrap();
+    let f = &fallback[0];
+    assert_eq!(f.state, ChangeState::Completed);
+    assert_eq!(f.ended_in_version_id.as_deref(), Some("3-Qc"));
+    assert_eq!(f.started_at, None);
+    assert!(ops.iter().all(|x| !f.absorbs(x)));
+
+    // A compromise end stays beside it.
+    let mut keys = layout(1);
+    keys.remove(1);
+    keys.push(key(IdentityKeyRole::Operational, KeyType::Ed25519, 5));
+    let revoked = render(
+        &base(),
+        &keys,
+        &[RevokedKey {
+            key_type: KeyType::Ed25519,
+            public_key: vec![3; 32],
+            compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        }],
+        &Assurance::RoleSeparated,
+    )
+    .unwrap();
+    let h = [
+        version("1-Qa", &created, &ed_mb(9), &["n1"]),
+        version("2-Qb", &staged, &ed_mb(10), &["n2"]),
+        version("3-Qc", &revoked, &ed_mb(11), &["n3"]),
+    ];
+    let mut aborted = KeyRotationRecord::from_rows(&rows, 500).unwrap();
+    aborted.close(RotationEnd::new(
+        SWITCH - 100,
+        Some("3-Qc".into()),
+        "prv-revoke".into(),
+        EndCause::PredecessorRevoked,
+    ));
+    let r = &planned_rotations_recorded(&h, &times, &asked, &[], &[aborted], 5_000).unwrap()[0];
+    assert_eq!(r.state, ChangeState::Aborted);
+    assert_eq!(r.ended_at.as_deref(), Some("1970-01-01T00:15:00Z"));
+    let compromise: Vec<RotationRecord> = rotations(&h, &asked)
+        .into_iter()
+        .filter(|x| x.kind == ChangeKind::Compromise)
+        .collect();
+    assert_eq!(compromise.len(), 1);
+    assert!(!r.absorbs(&compromise[0]));
+}
+
+/// Step 10f, #3290 review L5: a rotation whose start the log does not hold
+/// is stated from its record with its exact start and end, where the rows
+/// could give only an upper bound read from the latest version.
+#[test]
+fn a_record_states_exact_times_when_the_start_is_not_in_the_history() {
+    use crate::rotation_record::{EndCause, KeyRotationRecord, RotationEnd};
+    let (old, new) = (vm(KeyType::Ed25519, 3), vm(KeyType::Ed25519, 5));
+    let rows = rotation_rows(
+        "prv-1",
+        IdentityKeyRole::Operational,
+        &old,
+        &new,
+        "9-Qgone",
+        SWITCH,
+    );
+    let mut record = KeyRotationRecord::from_rows(&rows, 400).unwrap();
+    record.close(RotationEnd::new(
+        SWITCH + 20,
+        Some("10-Qgone".into()),
+        "prv-retire".into(),
+        EndCause::PredecessorsRetired,
+    ));
+    let done = operational(&[5]);
+    let h = [version("1-Qa", &done, &ed_mb(9), &["n1"])];
+    let asked = roles_asked(None);
+    let r =
+        &planned_rotations_recorded(&h, &[SWITCH + 90], &asked, &[], &[record], 9_000).unwrap()[0];
+    assert_eq!(r.state, ChangeState::Completed);
+    assert_eq!(r.started_at.as_deref(), Some("1970-01-01T00:06:40Z"));
+    assert_eq!(r.ended_at.as_deref(), Some("1970-01-01T00:17:00Z"));
+    assert_eq!(r.ended_in_version_id.as_deref(), Some("10-Qgone"));
+    // From the rows the end is the latest version's time, an upper bound.
+    let f = &planned_rotations(&h, &[SWITCH + 90], &asked, &rows, 9_000).unwrap()[0];
+    assert_eq!(f.ended_at.as_deref(), Some("1970-01-01T00:18:10Z"));
+    assert_eq!(f.ended_in_version_id, None);
+}

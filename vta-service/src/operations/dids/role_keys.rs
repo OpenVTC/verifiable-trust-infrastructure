@@ -39,6 +39,7 @@ use vta_key_roles::role_keys::{
     RoleKeyRequest, plan_mint,
 };
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide};
+use vta_key_roles::rotation_record::KeyRotationRecord;
 use vta_key_roles::sdk_key_type;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyPurpose;
@@ -110,6 +111,58 @@ pub async fn schedules_for(
         }
     }
     Ok(out)
+}
+
+/// The prefix of a planned rotation's durable record in the `keys` keyspace:
+/// `rotation_record:<did>|<rotationId>` ([`KeyRotationRecord`], key-roles
+/// plan, step 10f). Written when the rotation's phase-1 entry is activated and
+/// closed when the entry ending it is, both after the entry is durable where
+/// it is published (R2.1). History, not a gate: no key's use reads it. In the
+/// `keys` keyspace, so it is in the VTA's own backup with the keys and
+/// schedules it describes (`vta_keyspaces::BACKED_UP`). `|` never occurs in a
+/// DID, so one identity's prefix is never another's.
+pub const ROTATION_RECORD_PREFIX: &str = "rotation_record:";
+
+fn rotation_record_prefix(did: &str) -> String {
+    format!("{ROTATION_RECORD_PREFIX}{did}|")
+}
+
+/// The row of `did`'s rotation `rotation_id`.
+pub fn rotation_record_key(did: &str, rotation_id: &str) -> String {
+    format!("{}{rotation_id}", rotation_record_prefix(did))
+}
+
+/// Every rotation record of `did`, each with its raw row (for a
+/// compare-and-set). A row this build cannot read, or one naming another
+/// identity, is skipped and logged: a record is history, and a rotation it
+/// would have described is then read as before records were kept.
+async fn rotation_records_raw(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Vec<(Vec<u8>, Vec<u8>, KeyRotationRecord)>, AppError> {
+    let mut out = Vec::new();
+    for (key, raw) in keys_ks.prefix_iter_raw(rotation_record_prefix(did)).await? {
+        match serde_json::from_slice::<KeyRotationRecord>(&raw) {
+            Ok(r) if r.did == did => out.push((key.to_vec(), raw.to_vec(), r)),
+            _ => tracing::warn!(
+                did,
+                "a rotation record cannot be read or names another identity; it is skipped"
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// Every rotation record of `did` (see [`rotation_records_raw`]).
+pub async fn rotation_records_for(
+    keys_ks: &KeyspaceHandle,
+    did: &str,
+) -> Result<Vec<KeyRotationRecord>, AppError> {
+    Ok(rotation_records_raw(keys_ks, did)
+        .await?
+        .into_iter()
+        .map(|(_, _, r)| r)
+        .collect())
 }
 
 /// The prefix of a pending retirement in the `keys` keyspace:
@@ -1074,6 +1127,7 @@ async fn activation_batch(
     let now = Utc::now();
     let mut batch = Batch::new();
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
+    let mut scheduled = Vec::new();
     for key in &plan.pending_keys {
         let (record, bound) = records_for(&plan, key, did, level, now)?;
         let record_key = crate::keys::store_key(&record.key_id);
@@ -1088,7 +1142,7 @@ async fn activation_batch(
                 batch.insert(record_key, &record)?;
                 batch.insert(binding_row, &bound)?;
                 if let Some(switch) = &key.switch {
-                    schedule_switch(
+                    let rows = schedule_switch(
                         keys_ks,
                         &plan,
                         key,
@@ -1099,6 +1153,7 @@ async fn activation_batch(
                         &mut batch,
                     )
                     .await?;
+                    scheduled.extend(rows);
                 }
             }
             // This plan's own, from an attempt that wrote them and then failed
@@ -1110,6 +1165,11 @@ async fn activation_batch(
             _ => return Err(ActivateError::AlreadyRecorded(record.key_id)),
         }
         key_ids.push(record.key_id);
+    }
+    // The rotation this activation starts gets its durable record (step
+    // 10f), in the batch that writes its schedules.
+    if !scheduled.is_empty() {
+        record_rotation_start(&plan, did, &scheduled, now.timestamp(), &mut batch)?;
     }
     // Every record of the material the change took out, or binds, goes with
     // it. A foreign holder was refused before the entry was published; one
@@ -1182,6 +1242,16 @@ async fn activation_batch(
         &mut batch,
     )
     .await?;
+    // And closes the record of each rotation it ends (step 10f).
+    end_rotation_records(
+        keys_ks,
+        &plan,
+        did,
+        &retired_ids,
+        now.timestamp(),
+        &mut batch,
+    )
+    .await?;
     // The plan's claims on its pending retirements are spent with it: the
     // records they held are retired in this batch (or were, by an earlier
     // attempt). Another plan's claim on the same row stays.
@@ -1211,7 +1281,7 @@ async fn schedule_switch(
     did: &str,
     now: chrono::DateTime<Utc>,
     batch: &mut Batch,
-) -> Result<(), ActivateError> {
+) -> Result<[KeySchedule; 2], ActivateError> {
     let role = key.role.clone();
     match binding(keys_ks, &switch.replaces).await? {
         Some(b) if b.did == did && b.role == role => {}
@@ -1249,21 +1319,17 @@ async fn schedule_switch(
         initiated_by: Some(plan.caller.clone()),
     };
     let successor_row = schedule_key(successor_id);
+    let successor = side(successor_id, ScheduleSide::Successor, &switch.replaces);
     batch.require_absent(successor_row.clone());
-    batch.insert(
-        successor_row,
-        &side(successor_id, ScheduleSide::Successor, &switch.replaces),
-    )?;
+    batch.insert(successor_row, &successor)?;
     let predecessor_row = schedule_key(&switch.replaces);
     match keys_ks.get_raw(predecessor_row.clone()).await? {
         Some(raw) => batch.require_unchanged(predecessor_row.clone(), raw),
         None => batch.require_absent(predecessor_row.clone()),
     };
-    batch.insert(
-        predecessor_row,
-        &side(&switch.replaces, ScheduleSide::Predecessor, successor_id),
-    )?;
-    Ok(())
+    let predecessor = side(&switch.replaces, ScheduleSide::Predecessor, successor_id);
+    batch.insert(predecessor_row, &predecessor)?;
+    Ok([successor, predecessor])
 }
 
 /// End, in `batch`, the planned rotation each key `plan` takes out of `did`
@@ -1397,6 +1463,156 @@ async fn marked_at(
         .ok()
         .and_then(|m| m.owner(preview_id))
         .and_then(|o| o.marked_at))
+}
+
+/// The `versionTime` of the entry `plan` publishes (Unix seconds), read from
+/// the signed entry it holds; `None` if it holds none this can read.
+fn prepared_version_time(plan: &Plan) -> Option<i64> {
+    let line = plan.prepared.as_ref()?.get("logEntry")?.as_str()?;
+    let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+    let time = entry.get("versionTime")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|t| t.timestamp())
+}
+
+/// The `versionId` of the entry `plan` publishes.
+fn prepared_version_id(plan: &Plan) -> Option<String> {
+    plan.prepared
+        .as_ref()?
+        .get("versionId")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Write, in `batch`, the durable record of the rotation `plan` starts
+/// (step 10f) from the schedule rows the same batch writes for it: its
+/// pairing, times and initiator, started at the phase-1 entry's `versionTime`
+/// (the activation time where the entry cannot be read). Compare-and-set: a
+/// record already there fails the batch, which is never this plan's own — an
+/// attempt that applied its batch wrote its schedules too, and the activation
+/// writes neither again.
+///
+/// `keys/rotate` rotates one role, so one activation writes one rotation's
+/// rows; rows of more than one role are recorded as nothing, logged, and
+/// that rotation is read from its schedules and history as before records
+/// were kept.
+fn record_rotation_start(
+    plan: &Plan,
+    did: &str,
+    rows: &[KeySchedule],
+    now: i64,
+    batch: &mut Batch,
+) -> Result<(), ActivateError> {
+    let started_at = prepared_version_time(plan).unwrap_or(now);
+    let Some(record) = KeyRotationRecord::from_rows(rows, started_at) else {
+        tracing::warn!(
+            preview_id = %plan.preview_id,
+            did,
+            "a rotation's schedules span more than one role; no rotation record is kept for it"
+        );
+        return Ok(());
+    };
+    let row = rotation_record_key(did, &record.rotation_id);
+    batch.require_absent(row.clone());
+    batch.insert(row, &record)?;
+    Ok(())
+}
+
+/// Whether `plan` is the VTA's own retirement of `key_id` at `overlapUntil`
+/// for `record` (`key_roles_auto_retire`): its request is fixed by the
+/// schedule row alone, so its digest says so.
+#[cfg(feature = "webvh")]
+fn is_auto_retire(plan: &Plan, record: &KeyRotationRecord, key_id: &str) -> bool {
+    let request = crate::operations::did_webvh::key_roles_auto_retire::request_for_parts(
+        &record.did,
+        key_id,
+        &record.role,
+        &record.rotation_id,
+    );
+    vta_key_roles::plan::request_digest(&plan.type_uri, &request)
+        .is_ok_and(|d| d == plan.request_digest)
+}
+
+#[cfg(not(feature = "webvh"))]
+fn is_auto_retire(_: &Plan, _: &KeyRotationRecord, _: &str) -> bool {
+    false
+}
+
+/// Close, in `batch`, the record of each rotation of `did` that `plan`'s
+/// published change ends (step 10f), with the entry's `versionTime`
+/// (the activation time where it cannot be read), its `versionId`, the plan
+/// and the cause ([`KeyRotationRecord::ending`]). Called at activation, after
+/// the change is durable where it is published (R2.1), so nothing is
+/// recorded ended that is not.
+///
+/// A predecessor the change does not name counts as out once its record is
+/// not `active`, or is retired in this batch (`retired`). Each row is
+/// rewritten compare-and-set against what was read. A record already closed
+/// — by an earlier attempt of this activation whose batch applied — is left.
+async fn end_rotation_records(
+    keys_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+    retired: &std::collections::HashSet<String>,
+    now: i64,
+    batch: &mut Batch,
+) -> Result<(), ActivateError> {
+    let removed: Vec<String> = plan_removals(plan)
+        .into_iter()
+        .map(|(key_id, _)| key_id)
+        .filter(|k| !k.is_empty())
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let revoked: Vec<String> = plan.preview["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["op"] == "revokeKey")
+        .filter_map(|c| c["verificationMethod"].as_str().map(str::to_string))
+        .collect();
+    let at = prepared_version_time(plan).unwrap_or(now);
+    let version = prepared_version_id(plan);
+    for (row, raw, mut record) in rotation_records_raw(keys_ks, did).await? {
+        if record.ended.is_some()
+            || !record
+                .predecessors
+                .iter()
+                .chain(&record.successors)
+                .any(|k| removed.contains(k))
+        {
+            continue;
+        }
+        let mut out_of_force = std::collections::HashSet::new();
+        for p in &record.predecessors {
+            let active = matches!(
+                keys_ks.get::<KeyRecord>(crate::keys::store_key(p)).await,
+                Ok(Some(ref r)) if r.status == KeyStatus::Active
+            );
+            if retired.contains(p) || !active {
+                out_of_force.insert(p.clone());
+            }
+        }
+        let auto = removed
+            .iter()
+            .filter(|k| record.predecessors.contains(k))
+            .any(|k| is_auto_retire(plan, &record, k));
+        let Some(cause) = record.ending(&removed, &revoked, |k| out_of_force.contains(k), at, auto)
+        else {
+            continue;
+        };
+        record.close(vta_key_roles::rotation_record::RotationEnd::new(
+            at,
+            version.clone(),
+            plan.preview_id.clone(),
+            cause,
+        ));
+        batch.require_unchanged(row.clone(), raw);
+        batch.insert(row, &record)?;
+    }
+    Ok(())
 }
 
 /// The context the plan mints its keys in: the identity's own.

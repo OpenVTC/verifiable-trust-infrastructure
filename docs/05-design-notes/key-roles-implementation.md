@@ -1407,7 +1407,8 @@ a revoked key never activates (VTI-KEY-182, §6.4 `aborted`) (built: *Step
 the live mediator session to reconnect after an own-identity key swap (the
 follow-up of #3268 below) (built: *Step 10d, as built*). A fifth, **10e**,
 states a planned rotation in `keys/list`'s history (built: *Step 10e, as
-built*).
+built*), and a sixth, **10f**, keeps a durable record of every rotation so an
+ended one is stated as one change (built: *Step 10f, as built*).
 
 **Step 10a, as built (`keys/retire` at level 2).** `vta/dids/keys/retire/1.1`
 and `1.2` are served by one handler (`trust_tasks::dids_keys_retire`) over
@@ -2547,14 +2548,11 @@ entries that carry one.
   super-admin. An administrator of another context reaches no such identity
   (`notFound`); a caller acting in the context without the admin role gets
   the public projection.
-- **Not done — the data is missing, not the code.** A completed or aborted
-  rotation with no row left is again read from the history alone (its
-  phase-1 addition and its retirement). Stating every ended rotation as one
-  planned record needs a durable change record written at activation and
-  closed at the end (`endedAt`, `endedInVersionId`, the ending purpose:
-  retirement by request, auto-retire, abort, compromise revocation), beside
-  the schedules in the backed-up `keys` keyspace. That is a new stored record
-  and a decision for the maintainers; nothing was inferred in its place.
+- **Not done in 10e — the data was missing, not the code.** A completed or
+  aborted rotation with no row left was read from the history alone (its
+  phase-1 addition and its retirement). The maintainers decided the VTA keeps
+  a durable per-rotation record (the did:webvh history keeps what was
+  published, the VTA keeps which change was which): built in *Step 10f*.
 - **Not changed (#3290 review, N2).** `bindings_for` skips an unreadable
   `role_binding:` row, so that key's schedule is not read and its rotation
   falls back to the history's records. A read, with the use gate elsewhere;
@@ -2580,6 +2578,102 @@ entries that carry one.
   administrator `notFound`, an `initiator` of the context public; a row
   naming another DID dropped; the successor's private half, derived, in no
   encoding in either projection).
+
+**Step 10f, as built (a durable record per rotation).** The open item of
+#3290's review: once a rotation had ended, its schedule rows were mostly gone,
+the plan was deleted at activation, and nothing tied the retired key to its
+successor, so `keys/list` showed the two as separate records (the phase-1
+addition and the retirement), and with the start missing from the log
+`endedAt` was only the latest version's time, an upper bound (L5).
+
+- **The record.** `vta_key_roles::rotation_record::KeyRotationRecord`, one
+  per rotation, keyed `rotation_record:<did>|<rotationId>` in the `keys`
+  keyspace (`role_keys::ROTATION_RECORD_PREFIX`; `|` never occurs in a DID):
+  role, predecessors and successors (verification methods), the starting
+  version and its `versionTime` (`startedAt`), cache horizon, switch,
+  `overlapUntil`, `autoRetire`, initiator, and, once ended, `ended`: the ending
+  entry's `versionTime` and `versionId`, the plan that ended it and the
+  cause (`EndCause`: predecessors retired, auto-retired, predecessor revoked,
+  successor retired, successor revoked). Public data and times only.
+- **Written and closed in the activation batch** (`role_keys::activation_batch`),
+  the one chokepoint every key-role change passes once its entry is durable
+  where it is published (R2.1): `keys/rotate` by request, the reconciler's
+  resume, `keys/retire`, auto-retire and `keys/revoke` all activate through
+  `activate_and_complete_reporting`. The start is written beside the schedule
+  rows it is built from (`KeyRotationRecord::from_rows`), `require_absent`;
+  the end (`end_rotation_records`, beside `end_schedules`) rewrites the record
+  `require_unchanged` against what was read, so a concurrent change fails the
+  batch, which the activation rebuilds. Nothing is recorded ended before the
+  entry ending it is durable. A record already closed (an earlier attempt of
+  the same activation applied its batch) is left. Times come from the
+  prepared entry's `versionTime`, the activation time only where it cannot be
+  read.
+- **The cause, by `KeyChangeState`'s definitions** (`KeyRotationRecord::ending`,
+  the same rules 10e reads the history with): a predecessor revoked before
+  `overlapUntil` aborts (and is the cause even though `keys/revoke` retires the
+  staged successor in the same change); a successor out before `overlapUntil`
+  aborts; one out at or after it ends nothing of this rotation (S1); otherwise
+  the rotation ends once every predecessor is out (named by the change, or no
+  longer `active`). The VTA's own retirement is recognised by its plan's
+  request digest, which `key_roles_auto_retire::request_for_parts` fixes from
+  the schedule row alone.
+- **Own identity.** `keys/rotate`, `keys/retire` and `keys/revoke` refuse the
+  VTA's own identity, so no planned rotation of it exists to record; the
+  own-identity rotations (`did:webs`, the legacy `webvh/dids/rotate-keys`) are
+  not planned rotations and have no schedule, so they are read from the
+  history as before.
+- **keys/list** (custody projection only, as 10e):
+  `listing::planned_rotations_recorded` reads a rotation from its record where
+  there is one (its rows ignored), else from its rows as 10e did. A closed
+  record states `state`, `endedAt` (`RotationEnd::ended_at`: an abort at its
+  entry, a completion at its entry or `overlapUntil`, whichever is first) and
+  `endedInVersionId` exactly, and `startedAt` from the record. The
+  retirement the closed record names as its end is not stated beside it
+  (`PlannedRotation::absorbs`): an ended rotation is one record. A revocation
+  for compromise stays its own record (VTI-KEY-120), and an end read from the
+  history (no record) absorbs nothing, since its ending version may not be the
+  first to show it. The public projection is unchanged.
+- **What the schema allowed.** The pinned `vta/dids/keys/list/1.2`
+  `KeyChangeRecord` already defines `startedAt`, `endedAt`,
+  `endedInVersionId`, the `predecessors` / `successors` pairing and the state,
+  so only those are filled. It has no member for why a rotation ended beyond
+  `completed` / `aborted`, so `EndCause` and the ending plan stay internal;
+  stating them needs a specification change in dtgwg-trust-tasks-tf first.
+  `reason` (the operator's stated reason) is not filled: the plan does not
+  keep it, and adding it is a change to the stored plan, not to this record.
+- **Existing VTAs.** A rotation activated before this build has no record and
+  is read exactly as 10e reads it: from its rows, and with none left from the
+  history alone. Nothing is backfilled: nothing the VTA kept says which
+  retirement ended which rotation, and nothing is inferred.
+- **Backup.** History, so it is in backups: a row of `keys`, which
+  `vta_keyspaces::BACKED_UP` exports whole, and not an
+  `ENVIRONMENT_BOUND_ROWS` prefix. No new keyspace, so no registry or
+  backup-partition change; the key family is declared in
+  `vta_keyspaces::layouts::KEYS_LAYOUT` (`rotation_record`: the DID hidden up
+  to `|`, the rotation id hidden), which the store's key census requires.
+- **API** (`vta-key-roles`, additive): `rotation_record` (`KeyRotationRecord`,
+  `RotationEnd`, `EndCause`, all `#[non_exhaustive]`),
+  `listing::planned_rotations_recorded`, `PlannedRotation::absorbs` and its
+  `started_at` (`PlannedRotation` is `#[non_exhaustive]`);
+  `planned_rotations` keeps its signature.
+- **Tests.** `vta_key_roles::rotation_record`'s
+  `a_record_pairs_the_rows_of_one_activation`,
+  `each_end_is_classified_by_key_change_state`,
+  `a_rotation_with_two_predecessors_ends_once_both_are_out`;
+  `vta_key_roles::listing`'s
+  `an_ended_rotation_is_read_from_its_record_as_one_change` (pairing, exact
+  times, the retirement absorbed and the update role's movement not, a record
+  winning over rows, the rows' fallback, a compromise kept beside it) and
+  `a_record_states_exact_times_when_the_start_is_not_in_the_history` (L5);
+  `trust_tasks::dids_keys_rotate::tests::retire::step_10f_retiring_the_predecessor_closes_the_rotations_record`
+  (written at the start, closed by the retirement, one custody record, the
+  public projection unchanged, the fallback with the record removed),
+  `step_10f_an_abort_closes_the_rotations_record`,
+  `step_10f_auto_retire_closes_the_rotations_record`,
+  `step_10f_the_rotation_record_is_in_the_backup` (a real export, decrypted),
+  `revoke::step_10f_a_revocation_closes_the_rotations_record`; and
+  `vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only`
+  (`startedAt` from the record; the L4 fallback with the record removed).
 
 Order rationale: 1–3 are foundations with no wire surface beyond the refusal;
 level determination (2) comes first among them because every verifier can use

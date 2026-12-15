@@ -225,11 +225,18 @@ pub async fn auto_retire_due(
 /// schedule row alone, so a pass resuming an interrupted retirement finds its
 /// plan by the request's digest.
 pub fn request_for(s: &KeySchedule) -> Value {
+    request_for_parts(&s.did, &s.key_id, &s.role, &s.rotation_id)
+}
+
+/// [`request_for`] from the members of the row it reads, so the rotation
+/// record (`role_keys`, step 10f) recognises the VTA's own retirement of a
+/// predecessor by the plan's request digest.
+pub fn request_for_parts(did: &str, key_id: &str, role: &str, rotation_id: &str) -> Value {
     json!({
-        "did": s.did,
-        "verificationMethod": s.key_id,
-        "role": s.role,
-        "rotationId": s.rotation_id,
+        "did": did,
+        "verificationMethod": key_id,
+        "role": role,
+        "rotationId": rotation_id,
         "reason": AUTO_RETIRE_REASON,
     })
 }

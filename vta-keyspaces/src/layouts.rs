@@ -80,6 +80,16 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retire_pending:",
             segments: &[Segment::hidden_rest()],
         },
+        // `rotation_record:<did>|<rotation id>`: a planned rotation's durable
+        // record (key-roles plan, step 10f), written at its activation and
+        // closed by the entry that ends it — history, beside the schedules, so
+        // it is in the VTA's own backup. Scanned per identity (`<did>|`, a
+        // separator no DID holds).
+        Family {
+            name: "rotation_record",
+            head: b"rotation_record:",
+            segments: &[Segment::hidden(b'|'), Segment::hidden_rest()],
+        },
         // `retired_path:<canonical derivation path>` → the key id whose
         // record was deleted with its identity or context: the path stays
         // refused to `keys/create` (VTI-KEY-125). Read by exact key.
