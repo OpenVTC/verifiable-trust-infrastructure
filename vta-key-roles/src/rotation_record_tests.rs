@@ -32,7 +32,7 @@ fn record() -> KeyRotationRecord {
             row(NEW, ScheduleSide::Successor, OLD),
             row(OLD, ScheduleSide::Predecessor, NEW),
         ],
-        500,
+        Some(500),
     )
     .unwrap()
 }
@@ -48,7 +48,7 @@ fn a_record_pairs_the_rows_of_one_activation() {
     assert_eq!(r.rotation_id, "prv-1");
     assert_eq!(r.predecessors, s(&[OLD]));
     assert_eq!(r.successors, s(&[NEW]));
-    assert_eq!(r.started_at, 500);
+    assert_eq!(r.started_at, Some(500));
     assert_eq!(r.started_in_version_id, "2-Qb");
     assert_eq!(r.overlap_until, OVERLAP_END);
     assert!(r.ended.is_none());
@@ -57,10 +57,10 @@ fn a_record_pairs_the_rows_of_one_activation() {
     let mut other = row(OLD, ScheduleSide::Predecessor, NEW);
     other.rotation_id = "prv-2".into();
     assert!(
-        KeyRotationRecord::from_rows(&[row(NEW, ScheduleSide::Successor, OLD), other], 500)
+        KeyRotationRecord::from_rows(&[row(NEW, ScheduleSide::Successor, OLD), other], Some(500))
             .is_none()
     );
-    assert!(KeyRotationRecord::from_rows(&[], 500).is_none());
+    assert!(KeyRotationRecord::from_rows(&[], Some(500)).is_none());
 
     // It round-trips, and an unknown member is refused.
     let json = serde_json::to_value(&r).unwrap();
@@ -155,7 +155,7 @@ fn a_rotation_with_two_predecessors_ends_once_both_are_out() {
             row(OLD, ScheduleSide::Predecessor, NEW),
             row(other, ScheduleSide::Predecessor, NEW),
         ],
-        500,
+        Some(500),
     )
     .unwrap();
     assert_eq!(r.predecessors.len(), 2);
@@ -166,5 +166,48 @@ fn a_rotation_with_two_predecessors_ends_once_both_are_out() {
     assert_eq!(
         r.ending(&s(&[OLD]), &[], |k| k == other, SWITCH + 1, false),
         Some(EndCause::PredecessorsRetired)
+    );
+}
+
+/// #3323 review L3: a predecessor revoked past the overlap by a change that
+/// ends nothing (another predecessor still in force) is noted, and the
+/// retirement that later ends the rotation records the revocation as its
+/// cause.
+#[test]
+fn a_revocation_past_the_overlap_is_the_cause_of_the_later_end() {
+    let other = "did:webvh:QmScid:vtc.example#old2";
+    let mut r = KeyRotationRecord::from_rows(
+        &[
+            row(NEW, ScheduleSide::Successor, OLD),
+            row(OLD, ScheduleSide::Predecessor, NEW),
+            row(other, ScheduleSide::Predecessor, NEW),
+        ],
+        Some(500),
+    )
+    .unwrap();
+    // Past the overlap, `old` revoked, `other` still in force: nothing ends.
+    assert_eq!(
+        r.ending(&s(&[OLD]), &s(&[OLD]), |_| false, OVERLAP_END + 1, false),
+        None
+    );
+    assert!(r.note_revocations(&s(&[OLD])));
+    assert!(!r.note_revocations(&s(&[OLD])), "noted once");
+    assert!(!r.note_revocations(&s(&["#not-a-predecessor"])));
+    // The later retirement of `other` ends it, with the revocation the cause.
+    let c = r
+        .ending(&s(&[other]), &[], |k| k == OLD, OVERLAP_END + 50, false)
+        .unwrap();
+    assert_eq!(c, EndCause::PredecessorRevoked);
+    let end = RotationEnd::new(OVERLAP_END + 50, None, "p".into(), c);
+    assert_eq!(end.state(OVERLAP_END), ChangeState::Completed);
+    assert_eq!(end.ended_at(OVERLAP_END), OVERLAP_END);
+    // A record with an unknown start round-trips without one.
+    let unknown =
+        KeyRotationRecord::from_rows(&[row(NEW, ScheduleSide::Successor, OLD)], None).unwrap();
+    let json = serde_json::to_value(&unknown).unwrap();
+    assert!(json.get("startedAt").is_none(), "{json}");
+    assert_eq!(
+        serde_json::from_value::<KeyRotationRecord>(json).unwrap(),
+        unknown
     );
 }

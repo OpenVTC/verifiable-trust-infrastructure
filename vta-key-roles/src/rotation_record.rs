@@ -114,8 +114,10 @@ pub struct KeyRotationRecord {
     pub successors: Vec<String>,
     /// The version that published the successors.
     pub started_in_version_id: String,
-    /// Unix seconds: that version's `versionTime`.
-    pub started_at: i64,
+    /// Unix seconds: that version's `versionTime`; absent where the entry's
+    /// time could not be read, never guessed (#3323 review, L1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
     /// Unix seconds: the phase-1 entry's cache horizon.
     pub cache_horizon_at: i64,
     /// Unix seconds: the switch.
@@ -127,6 +129,12 @@ pub struct KeyRotationRecord {
     /// The administrator whose request started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiated_by: Option<String>,
+    /// Predecessors revoked for compromise at or after `overlap_until`, by a
+    /// change that did not end the rotation (another predecessor was still
+    /// in force): the change that ends it records the revocation as the cause
+    /// (#3323 review, L3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_predecessors: Vec<String>,
     /// Where and when it ended; absent while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<RotationEnd>,
@@ -136,8 +144,9 @@ impl KeyRotationRecord {
     /// The record of the rotation `rows` — the schedule rows one activation
     /// wrote for it — started at `started_at`. The rows must all be of one
     /// identity, role and rotation, as one activation writes them; `None`
-    /// otherwise, or with no rows.
-    pub fn from_rows(rows: &[KeySchedule], started_at: i64) -> Option<Self> {
+    /// otherwise, or with no rows. `started_at` is `None` where the phase-1
+    /// entry's `versionTime` could not be read.
+    pub fn from_rows(rows: &[KeySchedule], started_at: Option<i64>) -> Option<Self> {
         let mut sorted: Vec<&KeySchedule> = rows.iter().collect();
         sorted.sort_by(|a, b| a.key_id.cmp(&b.key_id));
         let first = *sorted.first()?;
@@ -172,6 +181,7 @@ impl KeyRotationRecord {
             overlap_until: first.overlap_until,
             auto_retire: first.auto_retire,
             initiated_by: first.initiated_by.clone(),
+            revoked_predecessors: Vec::new(),
             ended: None,
         })
     }
@@ -207,12 +217,14 @@ impl KeyRotationRecord {
             .iter()
             .filter(|p| removed.contains(p))
             .collect();
-        let any_revoked = predecessors_out.iter().any(|p| revoked.contains(p));
+        let revoked_now = predecessors_out.iter().any(|p| revoked.contains(p));
         // A revoked predecessor is the cause even where the same change
         // retires a staged successor with it (`keys/revoke`, VTI-KEY-182).
-        if any_revoked && before_overlap_end {
+        if revoked_now && before_overlap_end {
             return Some(EndCause::PredecessorRevoked);
         }
+        // One revoked by an earlier change past the overlap is too.
+        let any_revoked = revoked_now || !self.revoked_predecessors.is_empty();
         let successors_out: Vec<&String> = self
             .successors
             .iter()
@@ -242,6 +254,24 @@ impl KeyRotationRecord {
         } else {
             EndCause::PredecessorsRetired
         })
+    }
+
+    /// Note the predecessors a change that ends nothing of the rotation
+    /// revokes (`revoked`), so the change that later ends it records the
+    /// revocation as its cause. Whether anything was noted, for the caller to
+    /// write the record back.
+    pub fn note_revocations(&mut self, revoked: &[String]) -> bool {
+        if self.ended.is_some() {
+            return false;
+        }
+        let mut noted = false;
+        for p in &self.predecessors {
+            if revoked.contains(p) && !self.revoked_predecessors.contains(p) {
+                self.revoked_predecessors.push(p.clone());
+                noted = true;
+            }
+        }
+        noted
     }
 
     /// Close it with `end`.

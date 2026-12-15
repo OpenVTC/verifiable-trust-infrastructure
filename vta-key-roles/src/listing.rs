@@ -933,7 +933,7 @@ pub fn planned_rotations_recorded(
             rotation_id: &r.rotation_id,
             role: &r.role,
             started_in_version_id: &r.started_in_version_id,
-            started_at: Some(r.started_at),
+            started_at: r.started_at,
             cache_horizon_at: r.cache_horizon_at,
             switch_at: r.switch_at,
             overlap_until: r.overlap_until,

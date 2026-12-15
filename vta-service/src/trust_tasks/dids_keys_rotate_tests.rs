@@ -1415,7 +1415,7 @@ async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only
     // rotation's record.
     let rec = h.rotation_record(&did, &rotation_id).await.unwrap();
     assert_eq!(
-        rfc3339_secs(&find(&custody).unwrap()["startedAt"]),
+        Some(rfc3339_secs(&find(&custody).unwrap()["startedAt"])),
         rec.started_at
     );
 

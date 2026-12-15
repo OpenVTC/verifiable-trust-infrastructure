@@ -2606,17 +2606,26 @@ addition and the retirement), and with the start missing from the log
   batch, which the activation rebuilds. Nothing is recorded ended before the
   entry ending it is durable. A record already closed (an earlier attempt of
   the same activation applied its batch) is left. Times come from the
-  prepared entry's `versionTime`, the activation time only where it cannot be
-  read.
+  prepared entry's `versionTime` and are never guessed (#3323 review, L1):
+  where it cannot be read, the start is recorded without a time and the end
+  closes nothing, leaving the record open for the history and the clock to
+  read. The activation time is always later and would read a revocation
+  inside the overlap as one after it.
 - **The cause, by `KeyChangeState`'s definitions** (`KeyRotationRecord::ending`,
   the same rules 10e reads the history with): a predecessor revoked before
   `overlapUntil` aborts (and is the cause even though `keys/revoke` retires the
   staged successor in the same change); a successor out before `overlapUntil`
   aborts; one out at or after it ends nothing of this rotation (S1); otherwise
-  the rotation ends once every predecessor is out (named by the change, or no
-  longer `active`). The VTA's own retirement is recognised by its plan's
-  request digest, which `key_roles_auto_retire::request_for_parts` fixes from
-  the schedule row alone.
+  the rotation ends once every predecessor is out (named by the change, or its
+  key record absent or no longer `active`; a key record that cannot be read
+  fails the batch, never counts as out: #3323 review, L2, VTI-KEY-074). A
+  predecessor revoked at or after `overlapUntil` by a change that ends nothing
+  (another predecessor still in force) is noted on the record
+  (`revokedPredecessors`), and the change that later ends the rotation records
+  the revocation as its cause (L3). The VTA's own retirement is recognised by
+  its plan's request digest, which `key_roles_auto_retire::request_for_parts`
+  fixes from the schedule row alone; that operation is did:webvh's, so a build
+  without `webvh` has no auto-retire to recognise.
 - **Own identity.** `keys/rotate`, `keys/retire` and `keys/revoke` refuse the
   VTA's own identity, so no planned rotation of it exists to record; the
   own-identity rotations (`did:webs`, the legacy `webvh/dids/rotate-keys`) are
@@ -2659,7 +2668,8 @@ addition and the retirement), and with the start missing from the log
 - **Tests.** `vta_key_roles::rotation_record`'s
   `a_record_pairs_the_rows_of_one_activation`,
   `each_end_is_classified_by_key_change_state`,
-  `a_rotation_with_two_predecessors_ends_once_both_are_out`;
+  `a_rotation_with_two_predecessors_ends_once_both_are_out`,
+  `a_revocation_past_the_overlap_is_the_cause_of_the_later_end`;
   `vta_key_roles::listing`'s
   `an_ended_rotation_is_read_from_its_record_as_one_change` (pairing, exact
   times, the retirement absorbed and the update role's movement not, a record
@@ -2671,7 +2681,10 @@ addition and the retirement), and with the start missing from the log
   `step_10f_an_abort_closes_the_rotations_record`,
   `step_10f_auto_retire_closes_the_rotations_record`,
   `step_10f_the_rotation_record_is_in_the_backup` (a real export, decrypted),
-  `revoke::step_10f_a_revocation_closes_the_rotations_record`; and
+  `revoke::step_10f_a_revocation_closes_the_rotations_record`;
+  `operations::dids::role_keys::tests::step_10f_no_readable_version_time_closes_nothing`,
+  `step_10f_an_unreadable_predecessor_record_is_an_error` and
+  `step_10f_a_revocation_past_the_overlap_is_the_later_ends_cause`; and
   `vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only`
   (`startedAt` from the record; the L4 fallback with the record removed).
 

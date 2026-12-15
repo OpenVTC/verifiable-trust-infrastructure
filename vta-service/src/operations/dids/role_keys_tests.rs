@@ -936,3 +936,197 @@ async fn an_unreadable_custodian_record_still_seals_its_key() {
 
 #[path = "role_keys_use_tests.rs"]
 mod use_tests;
+
+// ── Step 10f: closing a rotation's record (#3323 review) ─────────────────
+
+const ROT_OLD: &str = "did:webvh:QmVtc:vtc.example#old";
+const ROT_OLD2: &str = "did:webvh:QmVtc:vtc.example#old2";
+const ROT_NEW: &str = "did:webvh:QmVtc:vtc.example#new";
+const ROT_OVERLAP_END: i64 = NOW + 100;
+
+/// A rotation of two predecessors to one successor, stored open.
+async fn stored_rotation(h: &H) -> KeyRotationRecord {
+    let row = |key_id: &str, side: ScheduleSide, counterpart: &str| KeySchedule {
+        key_id: key_id.into(),
+        did: VTC.into(),
+        role: "operational".into(),
+        rotation_id: "prv-rot".into(),
+        side,
+        counterpart: counterpart.into(),
+        started_in_version_id: "2-Qb".into(),
+        cache_horizon_at: NOW - 20,
+        switch_at: NOW - 10,
+        overlap_until: ROT_OVERLAP_END,
+        auto_retire: true,
+        initiated_by: Some(ALICE.into()),
+    };
+    let record = KeyRotationRecord::from_rows(
+        &[
+            row(ROT_NEW, ScheduleSide::Successor, ROT_OLD),
+            row(ROT_OLD, ScheduleSide::Predecessor, ROT_NEW),
+            row(ROT_OLD2, ScheduleSide::Predecessor, ROT_NEW),
+        ],
+        Some(NOW - 30),
+    )
+    .unwrap();
+    h.keys_ks
+        .insert(rotation_record_key(VTC, "prv-rot"), &record)
+        .await
+        .unwrap();
+    record
+}
+
+/// A plan whose published change takes `key` out (`op`), its entry at
+/// `version_time` (none: an entry whose time cannot be read).
+fn ending_plan(op: &str, key: &str, version_time: Option<&str>) -> Plan {
+    let mut plan = Plan::new(
+        draft(ALICE, &format!("end-{op}-{key}"), Vec::new()),
+        format!("prv-end-{op}-{key}"),
+        NOW,
+        600,
+    );
+    plan.preview = json!({ "changes": [{ "op": op, "verificationMethod": key }] });
+    let mut prepared = json!({ "versionId": "3-Qc" });
+    if let Some(t) = version_time {
+        prepared["logEntry"] = json!(json!({ "versionTime": t }).to_string());
+    }
+    plan.prepared = Some(prepared);
+    plan
+}
+
+async fn end_with(h: &H, plan: &Plan) -> Result<(), ActivateError> {
+    let mut batch = Batch::new();
+    end_rotation_records(
+        &h.keys_ks,
+        plan,
+        VTC,
+        &std::collections::HashSet::new(),
+        &mut batch,
+    )
+    .await?;
+    if !batch.is_empty() {
+        assert!(h.keys_ks.apply_batch(batch).await.unwrap().is_applied());
+    }
+    Ok(())
+}
+
+async fn stored(h: &H) -> KeyRotationRecord {
+    rotation_records_for(&h.keys_ks, VTC)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.rotation_id == "prv-rot")
+        .unwrap()
+}
+
+fn rfc3339(secs: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
+        .unwrap()
+        .to_rfc3339()
+}
+
+/// #3323 review L1: a change whose entry's `versionTime` cannot be read
+/// closes nothing — the activation time, always later, is never put in its
+/// place (it would read a revocation inside the overlap as one after it). The
+/// record stays open, for the history and the clock to read; with the time,
+/// the same change closes it at exactly that time.
+#[tokio::test]
+async fn step_10f_no_readable_version_time_closes_nothing() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    stored_rotation(&h).await;
+    // Both predecessors' key records are gone (out); the successor's revoked.
+    end_with(&h, &ending_plan("revokeKey", ROT_OLD, None))
+        .await
+        .unwrap();
+    assert!(stored(&h).await.ended.is_none(), "left open, never guessed");
+
+    let at = ROT_OVERLAP_END - 1;
+    end_with(&h, &ending_plan("revokeKey", ROT_OLD, Some(&rfc3339(at))))
+        .await
+        .unwrap();
+    let end = stored(&h).await.ended.expect("closed with its time");
+    assert_eq!(end.at, at);
+    assert_eq!(end.cause, EndCause::PredecessorRevoked);
+    assert_eq!(
+        end.state(ROT_OVERLAP_END),
+        vta_key_roles::listing::ChangeState::Aborted
+    );
+}
+
+/// #3323 review L2: a predecessor whose key record cannot be read is an error,
+/// never "out of force": the batch fails and is retried, and a rotation of two
+/// predecessors is not closed while one may still be in use.
+#[tokio::test]
+async fn step_10f_an_unreadable_predecessor_record_is_an_error() {
+    let h = H::new().await;
+    stored_rotation(&h).await;
+    h.keys_ks
+        .insert_raw(
+            crate::keys::store_key(ROT_OLD2),
+            b"not a key record".to_vec(),
+        )
+        .await
+        .unwrap();
+    let plan = ending_plan("retireKey", ROT_OLD, Some(&rfc3339(NOW + 10)));
+    assert!(end_with(&h, &plan).await.is_err());
+    assert!(stored(&h).await.ended.is_none());
+}
+
+/// #3323 review L3: a predecessor revoked past the overlap by a change that
+/// ends nothing is noted on the record, and the retirement that later ends
+/// the rotation records the revocation as its cause.
+#[tokio::test]
+async fn step_10f_a_revocation_past_the_overlap_is_the_later_ends_cause() {
+    use vta_key_roles::rotation_record::EndCause;
+    let h = H::new().await;
+    stored_rotation(&h).await;
+    // `old2` is still in force while `old` is revoked past the overlap.
+    let mut live = KeyRecord {
+        owner: None,
+        owner_handle: None,
+        key_id: ROT_OLD2.into(),
+        derivation_path: "m/26'/2'/0'/9'".into(),
+        key_type: vta_sdk::keys::KeyType::Ed25519,
+        status: KeyStatus::Active,
+        public_key: "z6MkOld2".into(),
+        label: None,
+        context_id: None,
+        seed_id: None,
+        exportable: None,
+        origin: KeyOrigin::Derived,
+        purpose: None,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        updated_at: std::time::SystemTime::UNIX_EPOCH,
+    };
+    h.keys_ks
+        .insert(crate::keys::store_key(ROT_OLD2), &live)
+        .await
+        .unwrap();
+    let past = ROT_OVERLAP_END + 5;
+    end_with(&h, &ending_plan("revokeKey", ROT_OLD, Some(&rfc3339(past))))
+        .await
+        .unwrap();
+    let rec = stored(&h).await;
+    assert!(rec.ended.is_none(), "another predecessor is in force");
+    assert_eq!(rec.revoked_predecessors, vec![ROT_OLD.to_string()]);
+
+    // Then `old2` is retired: the rotation ends, the revocation its cause.
+    live.status = KeyStatus::Revoked;
+    h.keys_ks
+        .insert(crate::keys::store_key(ROT_OLD2), &live)
+        .await
+        .unwrap();
+    end_with(
+        &h,
+        &ending_plan("retireKey", ROT_OLD2, Some(&rfc3339(past + 50))),
+    )
+    .await
+    .unwrap();
+    let end = stored(&h).await.ended.expect("closed");
+    assert_eq!(end.cause, EndCause::PredecessorRevoked);
+    assert_eq!(
+        end.state(ROT_OVERLAP_END),
+        vta_key_roles::listing::ChangeState::Completed
+    );
+}

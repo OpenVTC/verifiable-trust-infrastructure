@@ -1169,7 +1169,7 @@ async fn activation_batch(
     // The rotation this activation starts gets its durable record (step
     // 10f), in the batch that writes its schedules.
     if !scheduled.is_empty() {
-        record_rotation_start(&plan, did, &scheduled, now.timestamp(), &mut batch)?;
+        record_rotation_start(&plan, did, &scheduled, &mut batch)?;
     }
     // Every record of the material the change took out, or binds, goes with
     // it. A foreign holder was refused before the entry was published; one
@@ -1243,15 +1243,7 @@ async fn activation_batch(
     )
     .await?;
     // And closes the record of each rotation it ends (step 10f).
-    end_rotation_records(
-        keys_ks,
-        &plan,
-        did,
-        &retired_ids,
-        now.timestamp(),
-        &mut batch,
-    )
-    .await?;
+    end_rotation_records(keys_ks, &plan, did, &retired_ids, &mut batch).await?;
     // The plan's claims on its pending retirements are spent with it: the
     // records they held are retired in this batch (or were, by an earlier
     // attempt). Another plan's claim on the same row stays.
@@ -1487,8 +1479,9 @@ fn prepared_version_id(plan: &Plan) -> Option<String> {
 
 /// Write, in `batch`, the durable record of the rotation `plan` starts
 /// (step 10f) from the schedule rows the same batch writes for it: its
-/// pairing, times and initiator, started at the phase-1 entry's `versionTime`
-/// (the activation time where the entry cannot be read). Compare-and-set: a
+/// pairing, times and initiator, started at the phase-1 entry's `versionTime`.
+/// Where that cannot be read the start is recorded unknown, never guessed
+/// (#3323 review, L1): the activation time is always later. Compare-and-set: a
 /// record already there fails the batch, which is never this plan's own — an
 /// attempt that applied its batch wrote its schedules too, and the activation
 /// writes neither again.
@@ -1501,10 +1494,16 @@ fn record_rotation_start(
     plan: &Plan,
     did: &str,
     rows: &[KeySchedule],
-    now: i64,
     batch: &mut Batch,
 ) -> Result<(), ActivateError> {
-    let started_at = prepared_version_time(plan).unwrap_or(now);
+    let started_at = prepared_version_time(plan);
+    if started_at.is_none() {
+        tracing::warn!(
+            preview_id = %plan.preview_id,
+            did,
+            "a rotation's phase-1 entry has no readable versionTime; its start is recorded unknown"
+        );
+    }
     let Some(record) = KeyRotationRecord::from_rows(rows, started_at) else {
         tracing::warn!(
             preview_id = %plan.preview_id,
@@ -1534,28 +1533,42 @@ fn is_auto_retire(plan: &Plan, record: &KeyRotationRecord, key_id: &str) -> bool
         .is_ok_and(|d| d == plan.request_digest)
 }
 
+/// Without `webvh` no auto-retire runs (`key_roles_auto_retire` is a
+/// did:webvh operation, and so is every planned rotation this VTA makes), so
+/// no plan is one.
 #[cfg(not(feature = "webvh"))]
 fn is_auto_retire(_: &Plan, _: &KeyRotationRecord, _: &str) -> bool {
     false
 }
 
 /// Close, in `batch`, the record of each rotation of `did` that `plan`'s
-/// published change ends (step 10f), with the entry's `versionTime`
-/// (the activation time where it cannot be read), its `versionId`, the plan
-/// and the cause ([`KeyRotationRecord::ending`]). Called at activation, after
-/// the change is durable where it is published (R2.1), so nothing is
-/// recorded ended that is not.
+/// published change ends (step 10f), with the entry's `versionTime`, its
+/// `versionId`, the plan and the cause ([`KeyRotationRecord::ending`]).
+/// Called at activation, after the change is durable where it is published
+/// (R2.1), so nothing is recorded ended that is not.
 ///
-/// A predecessor the change does not name counts as out once its record is
-/// not `active`, or is retired in this batch (`retired`). Each row is
-/// rewritten compare-and-set against what was read. A record already closed
-/// — by an earlier attempt of this activation whose batch applied — is left.
+/// - **No time, no end** (#3323 review, L1): an entry whose `versionTime`
+///   cannot be read closes nothing. The activation time is always later, and
+///   would read a revocation published inside the overlap as one after it
+///   (`completed`, not `aborted`). The record stays open, and an open record
+///   is read from the history and the clock, as before records were kept.
+/// - A predecessor the change does not name counts as out once its key record
+///   is absent or not `active`, or is retired in this batch (`retired`). A key
+///   record that cannot be read is an error, never "out" (#3323 review, L2;
+///   VTI-KEY-074): the batch fails and the activation is retried.
+/// - A predecessor revoked after `overlapUntil` that does not end the
+///   rotation is noted on the record (`revoked_predecessors`), so the
+///   retirement that later ends it records the revocation as the cause
+///   (#3323 review, L3).
+///
+/// Each row is rewritten compare-and-set against what was read. A record
+/// already closed — by an earlier attempt of this activation whose batch
+/// applied — is left.
 async fn end_rotation_records(
     keys_ks: &KeyspaceHandle,
     plan: &Plan,
     did: &str,
     retired: &std::collections::HashSet<String>,
-    now: i64,
     batch: &mut Batch,
 ) -> Result<(), ActivateError> {
     let removed: Vec<String> = plan_removals(plan)
@@ -1573,7 +1586,14 @@ async fn end_rotation_records(
         .filter(|c| c["op"] == "revokeKey")
         .filter_map(|c| c["verificationMethod"].as_str().map(str::to_string))
         .collect();
-    let at = prepared_version_time(plan).unwrap_or(now);
+    let Some(at) = prepared_version_time(plan) else {
+        tracing::warn!(
+            preview_id = %plan.preview_id,
+            did,
+            "a published change has no readable versionTime; no rotation record is closed by it"
+        );
+        return Ok(());
+    };
     let version = prepared_version_id(plan);
     for (row, raw, mut record) in rotation_records_raw(keys_ks, did).await? {
         if record.ended.is_some()
@@ -1587,11 +1607,21 @@ async fn end_rotation_records(
         }
         let mut out_of_force = std::collections::HashSet::new();
         for p in &record.predecessors {
-            let active = matches!(
-                keys_ks.get::<KeyRecord>(crate::keys::store_key(p)).await,
-                Ok(Some(ref r)) if r.status == KeyStatus::Active
-            );
-            if retired.contains(p) || !active {
+            if retired.contains(p) || removed.contains(p) {
+                out_of_force.insert(p.clone());
+                continue;
+            }
+            let active = keys_ks
+                .get::<KeyRecord>(crate::keys::store_key(p))
+                .await
+                .map_err(|e| {
+                    ActivateError::Store(AppError::Internal(format!(
+                        "the key record of {p}, a predecessor of rotation {}, cannot be read: {e}",
+                        record.rotation_id
+                    )))
+                })?
+                .is_some_and(|r| r.status == KeyStatus::Active);
+            if !active {
                 out_of_force.insert(p.clone());
             }
         }
@@ -1601,6 +1631,10 @@ async fn end_rotation_records(
             .any(|k| is_auto_retire(plan, &record, k));
         let Some(cause) = record.ending(&removed, &revoked, |k| out_of_force.contains(k), at, auto)
         else {
+            if record.note_revocations(&revoked) {
+                batch.require_unchanged(row.clone(), raw);
+                batch.insert(row, &record)?;
+            }
             continue;
         };
         record.close(vta_key_roles::rotation_record::RotationEnd::new(

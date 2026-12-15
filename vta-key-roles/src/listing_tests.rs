@@ -762,7 +762,7 @@ fn an_ended_rotation_is_read_from_its_record_as_one_change() {
         "2-Qb",
         SWITCH,
     );
-    let mut record = KeyRotationRecord::from_rows(&rows, 500).unwrap();
+    let mut record = KeyRotationRecord::from_rows(&rows, Some(500)).unwrap();
     record.close(RotationEnd::new(
         SWITCH + 50,
         Some("3-Qc".into()),
@@ -852,7 +852,7 @@ fn an_ended_rotation_is_read_from_its_record_as_one_change() {
         version("2-Qb", &staged, &ed_mb(10), &["n2"]),
         version("3-Qc", &revoked, &ed_mb(11), &["n3"]),
     ];
-    let mut aborted = KeyRotationRecord::from_rows(&rows, 500).unwrap();
+    let mut aborted = KeyRotationRecord::from_rows(&rows, Some(500)).unwrap();
     aborted.close(RotationEnd::new(
         SWITCH - 100,
         Some("3-Qc".into()),
@@ -885,7 +885,7 @@ fn a_record_states_exact_times_when_the_start_is_not_in_the_history() {
         "9-Qgone",
         SWITCH,
     );
-    let mut record = KeyRotationRecord::from_rows(&rows, 400).unwrap();
+    let mut record = KeyRotationRecord::from_rows(&rows, Some(400)).unwrap();
     record.close(RotationEnd::new(
         SWITCH + 20,
         Some("10-Qgone".into()),

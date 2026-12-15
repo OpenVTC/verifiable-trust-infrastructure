@@ -1940,7 +1940,10 @@ async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
         rec.started_in_version_id,
         rotation["startedInVersionId"].as_str().unwrap()
     );
-    assert!(rec.started_at >= before - 1 && rec.started_at <= chrono::Utc::now().timestamp());
+    assert!(
+        rec.started_at.unwrap() >= before - 1
+            && rec.started_at.unwrap() <= chrono::Utc::now().timestamp()
+    );
     assert_eq!(rec.switch_at, rfc3339_secs(&rotation["activatesAt"]));
     assert_eq!(rec.initiated_by.as_deref(), Some(sa.auth.did.as_str()));
     assert!(rec.ended.is_none(), "open while it runs");
@@ -1965,7 +1968,7 @@ async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
     assert_eq!(end.cause, EndCause::PredecessorsRetired);
     assert_eq!(end.in_version_id.as_deref(), Some(ended_in.as_str()));
     assert_ne!(end.by, rotation_id, "closed by the retirement's plan");
-    assert!(end.at >= rec.started_at);
+    assert!(end.at >= rec.started_at.unwrap());
 
     // Custody: one record for the ended rotation, exact, paired.
     let custody = listed_history(&h, &sa, &did).await;
@@ -1978,7 +1981,7 @@ async fn step_10f_retiring_the_predecessor_closes_the_rotations_record() {
     assert_eq!(r["predecessors"], json!([old]));
     assert_eq!(r["successors"], json!([new]));
     assert_eq!(r["endedInVersionId"], ended_in.as_str());
-    assert_eq!(rfc3339_secs(&r["startedAt"]), rec.started_at);
+    assert_eq!(Some(rfc3339_secs(&r["startedAt"])), rec.started_at);
     assert_eq!(rfc3339_secs(&r["endedAt"]), end.at);
 
     // Public: the history alone, unchanged — an addition and a retirement.
