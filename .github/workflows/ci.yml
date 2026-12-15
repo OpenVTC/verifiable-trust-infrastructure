@@ -451,7 +451,10 @@ jobs:
     # Prose-only and other non-build changes compile nothing (ci-affects.sh --any).
     if: needs.affects.outputs.rust != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # `--workspace --all-targets` takes 12-15 min with a warm cache, and more
+    # when a dependency bump misses it: 20 cancelled main (2026-12-14) and
+    # #3312. Same headroom as the feature-combo builds.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
