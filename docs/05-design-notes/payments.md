@@ -133,8 +133,12 @@ spending.
 
 ## 7. The Trust Task family
 
-`payments/*`, specified in dtgwg-trust-tasks-tf before any handler exists
-here: `instruments/{enrol,list,get,update,suspend,resume,delete}`,
+`payments/*`, specified before any handler exists here. The family is
+specific to agent payments, so for now it lives in an Affinidi Trust Task
+repository and not in dtgwg-trust-tasks-tf; it is pinned from that
+repository's registry by a generated crate of its own, `vti-specs-payments`
+(each generated crate names its registry in `trust-tasks.toml`). Which
+repository is open (§12). The tasks: `instruments/{enrol,list,get,update,suspend,resume,delete}`,
 `scope/{set,get}`, `policy/{set,get}`, `mandates/{create,list,revoke}`,
 `quote`, `pay`, `status`, `credentials/{request,list,revoke}`,
 `budget/usage`, `transactions/{list,get,annotate,flag,export}`,
@@ -208,6 +212,8 @@ A mode is checked at start-up, and a rail declares the modes it serves.
 
 ## 12. Open
 
+- Which Affinidi repository and registry hold the `payments/*`
+  specifications, and whether the family later moves to dtgwg-trust-tasks-tf.
 - Currency: one per policy line; conversion is not designed.
 - Period boundaries are UTC. Whether a policy carries the owner's time zone is
   undecided.

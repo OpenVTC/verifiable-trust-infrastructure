@@ -17,6 +17,16 @@
 //!   every window and places the hold, idempotent on the payment reference.
 //! - [`rail`]: [`Rail`], the interface a provider adapter implements, and
 //!   [`RailDescriptor`], how it describes itself.
+//! - [`router`]: chooses a rail for a payment from the descriptors alone.
+//! - [`checkout`]: [`checkout::CheckoutProtocol`], how the VTA reads a
+//!   seller's request and completes it, and the [`checkout::Quote`] the owner
+//!   approves.
+//! - [`mandate`]: the owner's signed authority to spend, and
+//!   [`mandate::MandateFormat`], which makes a seller's view of it into an
+//!   external document.
+//! - [`wallet_link`] and [`identity`]: the interfaces for an owner's
+//!   stablecoin wallet and for signing outbound requests. Interfaces only;
+//!   their first adapters belong to the second phase.
 //! - [`simulated`]: [`SimulatedRail`], the reference rail with no provider
 //!   behind it.
 //! - [`conformance`]: the checks every rail passes before the router may
@@ -32,14 +42,19 @@
 //! - Check-and-hold is one step on an exclusively held [`Ledger`].
 //! - An unknown outcome is a state to look up, never a reason to pay again.
 
+pub mod checkout;
 pub mod conformance;
 pub mod guard;
+pub mod identity;
 pub mod ledger;
 pub mod limits;
+pub mod mandate;
 pub mod model;
 pub mod money;
 pub mod rail;
+pub mod router;
 pub mod simulated;
+pub mod wallet_link;
 
 pub use ledger::{Authorized, HoldRequest, Ledger, LedgerError};
 pub use limits::{Limits, Policy, Window};

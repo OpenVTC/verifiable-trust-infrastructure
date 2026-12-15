@@ -25,5 +25,13 @@ Rules to keep:
 - **Unknown is a state.** A rail that cannot say whether it minted answers
   `MintOutcome::Unknown`; the caller looks the key up before doing anything
   else and never mints under a new key.
+- **The owner approves a `Quote`, never an agent's text.** What is held and
+  what is shown come from the seller's request as the VTA fetched and checked
+  it. A quote fetched again is paid without asking only if
+  `Quote::same_terms` holds.
+- **A seller sees one payment.** `MandateFormat` encodes a `SellerView`, which
+  exists only for a closed mandate. Do not add a way to encode an open
+  mandate's budget for a seller.
+- **A bad seller signature is an error,** never an unverified seller.
 - **A new rail passes `conformance::run`** before it is offered to the router.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.

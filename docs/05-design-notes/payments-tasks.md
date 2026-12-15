@@ -1,6 +1,7 @@
 # Agentic payments in the VTA and VTC: task checklist
 
-**Status:** P1a in progress (K1 to K7 done on the `payments` branch). P0 and
+**Status:** P1a in progress (K1 to K9 done on the `payments` branch; K10 and
+K11 next). P0 and
 P1b onward not started.
 **Companion to:** [payments.md](payments.md) (the design) and
 [payments-plan.md](payments-plan.md) (the plan this follows).
@@ -18,10 +19,12 @@ growing an allowlist.
 
 - [ ] **S1 — The `payments/*` family.**
   - Acceptance: every task in payments.md §7 has `spec.md` and
-    `payload.schema.json` in dtgwg-trust-tasks-tf, with declared error codes;
+    `payload.schema.json` in the Affinidi Trust Task repository (not
+    dtgwg-trust-tasks-tf for now), with declared error codes;
     no schema names a provider or has a field that could carry a card number.
   - Verify: the family is published as `draft`; every fixture validates.
-  - Deps: none.
+  - Deps: the repository and its registry are named and reachable by the
+    `trust-tasks` CLI.
 
 - [ ] **S2 — The `payment.authorize` consent effect.**
   - Acceptance: the effect kind, what the owner's device shows and what the
@@ -83,14 +86,31 @@ growing an allowlist.
   - Verify: it passes on `SimulatedRail`, and fails on a deliberately broken
     rail in the crate's own tests.
 
-- [ ] **K8 — The other four adapter interfaces.** Checkout protocol, mandate
-  format, wallet link and agent identity, each with a descriptor and a
-  simulated implementation.
-  - Deps: S4 for the checkout interface.
+- [x] **K8 — The other four adapter interfaces.** `checkout`
+  (`CheckoutProtocol`, `Quote`, and `Quote::same_terms` for a quote fetched
+  again after a slow approval), `mandate` (the internal model, `covers`, and
+  `MandateFormat` over a seller's view only), `wallet_link` and `identity`.
+  The checkout interface is provisional until S4 is agreed.
+  - Verify: tests that a fresh quote differing in seller, provider account,
+    identity or amount does not have the same terms, that a closed mandate
+    covers exactly one payment, and that a seller is never shown an open
+    mandate.
 
-- [ ] **K9 — The router.** Chooses a rail for a payment from the descriptors:
-  credential kind, deployment mode, currency, and whether the provider
-  prompts.
+- [x] **K9 — The router.** `router::route` chooses rails for a payment from
+  the descriptors: enrolment, deployment mode, currency, credential kind, and
+  whether the provider prompts. Each unusable rail says why.
+
+- [ ] **K10 — A simulated seller.** A `CheckoutProtocol` with no seller behind
+  it, with scripted outcomes (declined, review, lost answer, already used),
+  and a checkout conformance suite beside the rail one.
+
+- [ ] **K11 — The payment engine.** One function per step of payments.md §8
+  over the interfaces: quote, route, authorise and hold, mint, complete,
+  record; an unknown outcome at the rail or the seller is looked up before
+  anything else; a fresh quote is paid only on the same terms.
+  - Verify: an end-to-end payment on the simulated rail and seller; a lost
+    answer at each step recovers without a second credential or a second
+    charge.
 
 ## P1b: storage and the spine
 

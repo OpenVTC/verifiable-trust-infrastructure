@@ -17,15 +17,18 @@ All VTA and VTC payments work lands on the long-lived `payments` branch, not
 until the maintainers decide it should, and then as single-unit PRs in the
 order of §2.
 
-The `payments/*` Trust Task specifications land in dtgwg-trust-tasks-tf first
-and reach this workspace as a pin. No handler is written against an unpinned
+The `payments/*` Trust Task specifications are specific to agent payments.
+For now they land in an Affinidi Trust Task repository, not
+dtgwg-trust-tasks-tf, and reach this workspace as a pin in a new generated
+crate, `vti-specs-payments`, whose `trust-tasks.toml` names that repository's
+registry. No handler is written against an unpinned
 type.
 
 ## 2. Steps
 
 | # | Step | Lands as | Exit check |
 |---|---|---|---|
-| 0 | Specifications and provider checks: the `payments/*` family, the `payment.authorize` consent effect, the `VTI-PAY-*` chapter, the interface note with the seller gateway, and the checks in §4 | dtgwg-trust-tasks-tf and dtgwg-vti-spec PRs; a results table in this note | Family published as `draft`; each check has a recorded result |
+| 0 | Specifications and provider checks: the `payments/*` family, the `payment.authorize` consent effect, the `VTI-PAY-*` chapter, the interface note with the seller gateway, and the checks in §4 | PRs to the Affinidi Trust Task repository (to be named) and to dtgwg-vti-spec; a results table in this note | Family published as `draft`; each check has a recorded result |
 | 1 | **P1a, the core.** `vta-payments`: money, the card-number guard, the model, limits, the ledger, the rail interface, the simulated rail, the conformance suite | `payments` branch | The conformance suite passes on the simulated rail; clippy and docs checks pass |
 | 2 | **P1b, storage and the spine.** Keyspaces, stores, audit vocabulary, the `payments` feature in `vta-service`, the handlers for the pinned tasks, capabilities, the consent effect | `payments` branch, after step 0 pins | A payment runs end to end on the simulated rail over a Trust Task |
 | 3 | **P1c, MPP and Stripe.** The MPP checkout adapter (Stripe charge, HTTPS), the Stripe client, the Stripe account rail and the Link rail | `payments` branch, behind features | A VTA pays the seller gateway's sandbox by card |
@@ -46,6 +49,7 @@ which Stripe rail exists.
 |---|---|---|
 | A third party cannot register as a Stripe Link client | Personal and community modes have no card rail | Card spending through a registered business VTC; x402 for the rest |
 | Token issuance from a business Stripe account is not open in live mode | No Stripe rail at all | The network-token partner |
+| The Affinidi Trust Task repository and its registry are not set up | No pin, so no handler | The core, the adapters and the router need no pin and go first |
 | The `payments/*` family changes while `draft` | Re-pin and rework handlers | Handlers land after the family is published; pins are by digest |
 | The seller gateway's identity and status lookup arrive late | No verified seller, no crash recovery against it | The first joint payment runs against its sandbox only |
 | A card number reaches a log through a provider error body | Breaks rule 1 | The guard runs on every adapter result and every error string before it is stored or logged |

@@ -14,6 +14,12 @@ What is here so far is the part that needs no provider, no key and no storage:
   one step that checks every window and places the hold.
 - `rail`: the interface a provider adapter implements, and how it describes
   itself.
+- `router`: chooses a rail for a payment from the descriptions alone.
+- `checkout`: the interface for reading a seller's request and completing it.
+- `mandate`: the owner's signed authority to spend, and the interface that
+  makes a seller's view of it into an external document.
+- `wallet_link`, `identity`: interfaces for an owner's stablecoin wallet and
+  for signing outbound requests. No adapters yet.
 - `simulated`: a rail with no provider behind it, for tests and local runs.
 - `conformance`: the checks every rail passes.
 
