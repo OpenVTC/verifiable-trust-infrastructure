@@ -341,12 +341,21 @@ pub fn verify_vta_authorization_credential_against(
             vc.issuer.id()
         )));
     }
-    if let Some(id) = vta_document.get("id").and_then(Value::as_str)
-        && id != vta_did
-    {
-        return Err(ProvisionIntegrationError::InvalidClaim(format!(
-            "the DID document is of '{id}', not of the expected VTA '{vta_did}'"
-        )));
+    // A DID document always names its subject: one that names none, or names
+    // another DID, is not the pinned VTA's document.
+    match vta_document.get("id").and_then(Value::as_str) {
+        Some(id) if id == vta_did => {}
+        Some(id) => {
+            return Err(ProvisionIntegrationError::InvalidClaim(format!(
+                "the DID document is of '{id}', not of the expected VTA '{vta_did}'"
+            )));
+        }
+        None => {
+            return Err(ProvisionIntegrationError::InvalidClaim(format!(
+                "the DID document given for the expected VTA '{vta_did}' names no subject \
+                 (`id`)"
+            )));
+        }
     }
 
     let proof_value = vc
@@ -453,20 +462,38 @@ struct IssuerDocument<'a> {
 
 impl<'a> IssuerDocument<'a> {
     fn read(did: &'a str, document: &'a Value) -> Result<Self, ProvisionIntegrationError> {
-        let ids = |list: Option<&Value>| -> Vec<String> {
-            list.and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| match entry {
-                    Value::String(s) => Some(s.as_str()),
-                    Value::Object(o) => o.get("id").and_then(Value::as_str),
-                    _ => None,
+        // A member that is present is read as what it must be or refused:
+        // never read as absent, which would judge a document by less than it
+        // binds (VTI-KEY-101).
+        let malformed = |member: &str| {
+            ProvisionIntegrationError::InvalidClaim(format!(
+                "the VTA's DID document has a malformed `{member}`"
+            ))
+        };
+        let ids = |member: &str, list: Option<&Value>| -> Result<Vec<String>, _> {
+            let Some(list) = list else {
+                return Ok(Vec::new());
+            };
+            let list = list.as_array().ok_or_else(|| malformed(member))?;
+            list.iter()
+                .map(|entry| match entry {
+                    Value::String(s) => Ok(absolute_id(did, s)),
+                    Value::Object(o) => o
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| absolute_id(did, id))
+                        .ok_or_else(|| malformed(member)),
+                    _ => Err(malformed(member)),
                 })
-                .map(|id| absolute_id(did, id))
                 .collect()
         };
-        let roles = document.get("keyRoles").filter(|r| r.is_object());
-        let attestation = roles.map(|r| ids(r.get("attestation")));
+        let attestation = match document.get("keyRoles") {
+            None => None,
+            Some(Value::Object(roles)) => {
+                Some(ids("keyRoles.attestation", roles.get("attestation"))?)
+            }
+            Some(_) => return Err(malformed("keyRoles")),
+        };
         let declared = crate::key_assurance::read_declaration(document).map_err(|e| {
             ProvisionIntegrationError::InvalidClaim(format!(
                 "the VTA's DID document has an unreadable keyAssurance declaration: {e}"
@@ -486,7 +513,7 @@ impl<'a> IssuerDocument<'a> {
         Ok(Self {
             did,
             document,
-            assertion: ids(document.get("assertionMethod")),
+            assertion: ids("assertionMethod", document.get("assertionMethod"))?,
             attestation,
         })
     }
@@ -1163,6 +1190,74 @@ mod tests {
                     Err(ProvisionIntegrationError::InvalidClaim(_))
                 ),
                 "{expected} {doc}"
+            );
+        }
+    }
+
+    /// A DID document names its subject: one with no `id` is not the pinned
+    /// VTA's document, and is refused rather than judged.
+    #[tokio::test]
+    async fn a_document_that_names_no_subject_is_refused() {
+        let keys = level_two();
+        let vc = signed_by(&[&keys.ed, &keys.ml]).await;
+        let mut document = level_two_document(&keys);
+        document.as_object_mut().unwrap().remove("id");
+        let err =
+            verify_vta_authorization_credential_against(&vc, VTA, &document, SKEW).unwrap_err();
+        assert!(
+            matches!(&err, ProvisionIntegrationError::InvalidClaim(m) if m.contains("`id`")),
+            "{err:?}"
+        );
+    }
+
+    /// VTI-KEY-101: a `keyRoles` that is present but not an object, or an
+    /// `attestation` binding or `assertionMethod` that is not a list of
+    /// methods, is refused, never read as absent: read as absent, a document
+    /// with no `keyAssurance` would be judged as level 1, and a proof under its
+    /// operational key would verify.
+    #[tokio::test]
+    async fn vti_key_101_a_malformed_role_binding_is_refused_not_ignored() {
+        let keys = level_two();
+        let vc = signed_by(&[&keys.ed, &keys.ml]).await;
+        let mut base = level_two_document(&keys);
+        base.as_object_mut().unwrap().remove("keyAssurance");
+        let cases: Vec<(&str, Value)> = vec![
+            ("keyRoles", serde_json::json!(["#attest-ed"])),
+            ("keyRoles", serde_json::json!("attestation")),
+            ("keyRoles", serde_json::json!(true)),
+            (
+                "keyRoles.attestation",
+                serde_json::json!({"keyRoles": {"attestation": "#attest-ed"}}),
+            ),
+            (
+                "keyRoles.attestation",
+                serde_json::json!({"keyRoles": {"attestation": [7]}}),
+            ),
+            (
+                "keyRoles.attestation",
+                serde_json::json!({"keyRoles": {"attestation": [{}]}}),
+            ),
+            (
+                "assertionMethod",
+                serde_json::json!({"assertionMethod": "#attest-ed"}),
+            ),
+        ];
+        for (member, value) in cases {
+            let mut doc = base.clone();
+            match member {
+                "keyRoles" => doc["keyRoles"] = value,
+                _ => {
+                    for (k, v) in value.as_object().unwrap() {
+                        doc[k] = v.clone();
+                    }
+                }
+            }
+            let err =
+                verify_vta_authorization_credential_against(&vc, VTA, &doc, SKEW).unwrap_err();
+            assert!(
+                matches!(&err, ProvisionIntegrationError::InvalidClaim(m)
+                    if m.contains(&format!("`{member}`"))),
+                "{member}: {err:?}"
             );
         }
     }
