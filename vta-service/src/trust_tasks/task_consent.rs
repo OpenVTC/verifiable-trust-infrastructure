@@ -291,6 +291,12 @@ pub(super) async fn handle_decision(
             }
         }
         Some(bound) => vec![bound.clone()],
+        // A change to a community instrument: the administrators of its
+        // context as they stand now, never a configured set.
+        #[cfg(feature = "payments")]
+        None if pending.approver_set == super::payments::approval::ADMINISTRATORS_SET => {
+            super::payments::approval::administrators_now(state, &pending).await
+        }
         None => {
             match super::policy_gate::approver_set_members(state, &pending.approver_set).await {
                 Ok(m) => m,

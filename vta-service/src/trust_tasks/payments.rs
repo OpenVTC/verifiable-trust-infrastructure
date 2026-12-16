@@ -106,19 +106,59 @@ fn refuse(doc: &TrustTask<Value>, error: ServiceError) -> TrustTaskOutcome {
             tracing::error!(type_uri = %doc.type_uri, cause, "payments task failed");
             internal("internal error".to_owned())
         }
-        // A community instrument with several administrators. Collecting
-        // their approvals (payments-tasks.md C3) is not built, so the change
-        // is refused, never made on one administrator's word.
+        // A community instrument's change that could not be put to its other
+        // administrators (`held_or_refused` answers the ones that could).
         ServiceError::NeedsApprovals { still_needed, .. } => reject_with(
             doc,
             RejectReason::PermissionDenied {
                 reason: format!(
                     "{still_needed} more administrator(s) of this instrument's context must \
-                     approve this change, and this VTA cannot collect their approvals yet"
+                     approve this change, and they could not be asked"
                 ),
             },
         ),
         _ => internal("internal error".to_owned()),
+    }
+}
+
+/// A change to a community instrument that needs more of its administrators
+/// is put to them and answered as held (`trust-task-next-step`, resubmit);
+/// anything else is refused.
+async fn held_or_refused(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: &TrustTask<Value>,
+    error: ServiceError,
+) -> TrustTaskOutcome {
+    let ServiceError::NeedsApprovals {
+        instrument,
+        still_needed,
+    } = &error
+    else {
+        return refuse(doc, error);
+    };
+    if let Err(asking) =
+        approval::ask_administrators(state, &auth.did, doc, instrument, *still_needed).await
+    {
+        tracing::warn!(error = %asking, "a change was not put to the instrument's administrators");
+        return refuse(doc, error);
+    }
+    let bare = doc.type_uri.for_routing().to_string();
+    let payload = serde_json::json!({
+        "expects": [{
+            "typeUri": format!("{bare}#request"),
+            "reason": format!(
+                "{still_needed} more administrator(s) of this instrument's context must approve. \
+                 They have been asked; send the same request again once they have."
+            ),
+            "hint": { "retryAfter": 60 },
+        }],
+        "continuation": "resubmit",
+        "inResponseTo": { "typeUri": doc.type_uri.to_string(), "id": doc.id },
+    });
+    match serde_json::from_value(payload) {
+        Ok(next) => super::helpers::next_step_response(doc, &next),
+        Err(_) => refuse(doc, error),
     }
 }
 
@@ -135,16 +175,22 @@ macro_rules! handler {
                 Err(refusal) => return refusal,
             };
             let acts_in = |context: &str| auth.has_context_access(context);
+            // Approvals other administrators gave exactly this request,
+            // counted only on a community instrument.
+            let quorum = approval::Quorum::take(state, &auth.did, &doc).await;
             let caller = Caller {
                 did: &auth.did,
                 capabilities: capabilities(state, auth).await,
                 acts_in: &acts_in,
                 channel: TRANSPORT_TRUST_TASK,
-                co_approvals: 0,
+                co_approvals: quorum.count,
             };
             match state.payments.service.$method(&caller, &payload $(, $now)?).await {
                 Ok(response) => success_response(&doc, response),
-                Err(error) => refuse(&doc, error),
+                Err(error) => {
+                    quorum.put_back(state).await;
+                    held_or_refused(state, auth, &doc, error).await
+                }
             }
         }
     };
@@ -221,12 +267,13 @@ pub(super) async fn handle_unfreeze(
         Err(refusal) => return refusal,
     };
     let acts_in = |context: &str| auth.has_context_access(context);
+    let quorum = approval::Quorum::take(state, &auth.did, &doc).await;
     let caller = Caller {
         did: &auth.did,
         capabilities: capabilities(state, auth).await,
         acts_in: &acts_in,
         channel: TRANSPORT_TRUST_TASK,
-        co_approvals: 0,
+        co_approvals: quorum.count,
     };
     match state
         .payments
@@ -244,7 +291,10 @@ pub(super) async fn handle_unfreeze(
             }
             success_response(&doc, response)
         }
-        Err(error) => refuse(&doc, error),
+        Err(error) => {
+            quorum.put_back(state).await;
+            held_or_refused(state, auth, &doc, error).await
+        }
     }
 }
 handler!(

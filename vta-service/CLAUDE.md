@@ -2029,6 +2029,14 @@ When adding a flow, add it here and a line to the root index.
   the owner and to that freeze): `check_proof` refuses its approval without
   a proof, and `unfreeze_decided` is the only caller that passes
   `proven = true`.
+  A change to a community instrument that needs more administrators
+  (`ServiceError::NeedsApprovals`) is held and put to the others
+  (`approval::ask_administrators`, set `ADMINISTRATORS_SET`): the decision
+  handler takes that set's members from `approval::administrators_now`, the
+  context's administrators at that moment, never from config. Only
+  `approval::Quorum` sets `Caller::co_approvals`, from a consent grant it
+  took for exactly this request and counted against who governs now; a
+  change not made hands the grant back. Never count the requester.
   `freeze` is the one change to an instrument that is not its owner's: whoever
   may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
   it, and only the owner unfreezes. Keep it that way round: a freeze may only

@@ -374,11 +374,18 @@ Design: payments.md §10, *Who governs a community instrument*.
   quorum (`ServiceError::NeedsApprovals`). Stops by any one administrator.
 - [ ] **C2 — The wire.** Done: `governance` on `instruments/enrol` and on
   `Instrument`; the host's `VtaDirectory::administrators_of` (live admin
-  entries whose act scope covers the context). Until C3 a change that needs
-  more administrators is refused `permissionDenied`, saying so. Open: a task
+  entries whose act scope covers the context). Open: a task
   to change `governance` on an instrument that exists.
-- [ ] **C3 — Collecting approvals.** A consent request to the context's other
-  administrators, bound to the request's digest; the resubmission spends it.
+- [x] **C3 — Collecting approvals.** `approval::{Quorum, ask_administrators}`:
+  a change that needs more administrators is answered held
+  (`trust-task-next-step`, resubmit) and put once to the context's other
+  administrators as a consent request bound to the request's digest
+  (approver set `…instrument-administrators`, whose members are the
+  context's administrators when each decision arrives; effect
+  `payment.instrument.change`). The same request sent again spends the
+  approvals, counted against who governs then; a change not made hands them
+  back. Open: unfreezing a card that also needs proof asks only the recorded
+  owner for it (C5).
 - [ ] **C4 — A waiting payment** put to every administrator.
 - [ ] **C5 — What every governor sees**: the freeze record, history, the
   frozen notice.

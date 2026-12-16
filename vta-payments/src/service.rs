@@ -169,6 +169,17 @@ enum Change {
 #[error("the directory could not be read")]
 pub struct DirectoryError;
 
+/// A community instrument, for the host to put a change to its governors.
+#[derive(Debug, Clone)]
+pub struct Governed {
+    /// The instrument's label.
+    pub label: String,
+    /// The context its scope names; `None` for the whole VTA.
+    pub context: Option<String>,
+    /// Who governs it now.
+    pub governors: Vec<String>,
+}
+
 /// A freeze that stands on an instrument, for the host to put its lifting
 /// to the owner.
 #[derive(Debug, Clone)]
@@ -1016,6 +1027,40 @@ impl Payments {
             instrument: id.to_owned(),
             still_needed: governance.approvals - have,
         })
+    }
+
+    /// The administrators of `context` now (`None`: of the whole VTA), as
+    /// the host names them. Empty when it cannot say.
+    pub async fn administrators(&self, context: Option<&str>) -> Vec<String> {
+        let mut administrators = self
+            .directory
+            .administrators_of(context)
+            .await
+            .unwrap_or_default();
+        administrators.sort();
+        administrators.dedup();
+        administrators
+    }
+
+    /// A community instrument as the host puts a change to its governors:
+    /// its label, the context its scope names and who governs it now. `None`
+    /// for an instrument that is not one, or is not there.
+    pub async fn governed(&self, instrument: &str) -> Result<Option<Governed>, ServiceError> {
+        let Some(record) = self.stores.instrument(instrument).await? else {
+            return Ok(None);
+        };
+        if record.governance.is_none() {
+            return Ok(None);
+        }
+        let context = match &record.instrument.scope {
+            Scope::Vta => None,
+            Scope::Context { path } | Scope::ContextTree { path } => Some(path.clone()),
+        };
+        Ok(Some(Governed {
+            label: record.instrument.label.clone(),
+            governors: self.governors(&record).await,
+            context,
+        }))
     }
 
     /// The administrators who govern a community instrument now. Empty when

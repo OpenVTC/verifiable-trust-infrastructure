@@ -204,6 +204,199 @@ async fn raise(
     }
 }
 
+/// The approver set of a change to a community instrument. Its members are
+/// not configured: they are the administrators of the instrument's context
+/// when each decision arrives (`administrators_now`).
+pub(crate) const ADMINISTRATORS_SET: &str = "com.affinidi.payments.instrument-administrators";
+
+/// The effect of a change to a community instrument, as each administrator's
+/// device shows it.
+pub(crate) const EFFECT_CHANGE: &str = "payment.instrument.change";
+
+/// How long the other administrators have to approve a change.
+const QUORUM_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// Who may decide a pending change to a community instrument: the
+/// administrators of the context it was raised for, read now.
+pub(crate) async fn administrators_now(
+    state: &AppState,
+    pending: &PendingTaskConsent,
+) -> Vec<String> {
+    state
+        .payments
+        .service
+        .administrators(pending.subject_context.as_deref())
+        .await
+}
+
+/// The other administrators' approvals of exactly this request, taken (they
+/// are spent by one use) for the handler to act on or hand back.
+pub(super) struct Quorum {
+    /// How many administrators other than the requester approved and still
+    /// govern the instrument.
+    pub(super) count: u32,
+    grant: Option<consent::TaskConsentGrant>,
+}
+
+impl Quorum {
+    /// Takes the approvals collected for `doc` as sent by `requester`.
+    pub(super) async fn take(
+        state: &AppState,
+        requester: &str,
+        doc: &trust_tasks_rs::TrustTask<Value>,
+    ) -> Self {
+        let none = Self {
+            count: 0,
+            grant: None,
+        };
+        let Some(instrument) = doc.payload.get("instrumentId").and_then(Value::as_str) else {
+            return none;
+        };
+        let type_uri = doc.type_uri.for_routing().to_string();
+        let Ok(digest) = consent::payload_digest(&type_uri, &doc.payload) else {
+            return none;
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let Ok(Some(grant)) =
+            consent::consume_grant(&state.task_consent_ks, requester, &type_uri, &digest, now)
+                .await
+        else {
+            return none;
+        };
+        // Counted against who governs now, never who did when they approved.
+        let governors = match state.payments.service.governed(instrument).await {
+            Ok(Some(governed)) => governed.governors,
+            _ => Vec::new(),
+        };
+        let count = grant
+            .approvers
+            .iter()
+            .filter(|did| did.as_str() != requester && governors.contains(did))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        Self {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            grant: Some(grant),
+        }
+    }
+
+    /// Hands the approvals back: the change was not made, so they are not spent.
+    pub(super) async fn put_back(self, state: &AppState) {
+        if let Some(grant) = self.grant
+            && let Err(error) = consent::store_grant(&state.task_consent_ks, &grant).await
+        {
+            tracing::warn!(%error, "approvals of a change not made could not be kept");
+        }
+    }
+}
+
+/// Put a change to a community instrument to its other administrators, and
+/// answer the requester that it is held. Raised once per request while it is
+/// pending; the requester sends the same request again once enough approve.
+pub(super) async fn ask_administrators(
+    state: &AppState,
+    requester: &str,
+    doc: &trust_tasks_rs::TrustTask<Value>,
+    instrument: &str,
+    still_needed: u32,
+) -> Result<(), crate::error::AppError> {
+    let internal = |why: &str| crate::error::AppError::Internal(why.to_owned());
+    let governed = state
+        .payments
+        .service
+        .governed(instrument)
+        .await
+        .map_err(|error| internal(&error.to_string()))?
+        .ok_or_else(|| internal("not a community instrument"))?;
+    let others: Vec<String> = governed
+        .governors
+        .iter()
+        .filter(|did| did.as_str() != requester)
+        .cloned()
+        .collect();
+    if u32::try_from(others.len()).unwrap_or(u32::MAX) < still_needed {
+        return Err(crate::error::AppError::Forbidden(
+            "too few administrators govern this instrument to approve the change".into(),
+        ));
+    }
+    let type_uri = doc.type_uri.for_routing().to_string();
+    let digest = consent::payload_digest(&type_uri, &doc.payload)?;
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    if consent::get_pending(&state.task_consent_ks, &digest, now)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let challenge = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let pending = PendingTaskConsent {
+        wire_digest: consent::wire_digest(&type_uri, &doc.payload, &challenge)?,
+        digest,
+        correlator: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        type_uri: type_uri.clone(),
+        requester_did: requester.to_owned(),
+        approver_set: ADMINISTRATORS_SET.to_owned(),
+        min_approvals: still_needed.max(1),
+        exclude_requester: true,
+        challenge,
+        approvals: Vec::new(),
+        state_pin: None,
+        guards: Default::default(),
+        subject_context: governed.context.clone(),
+        requester_authorized: true,
+        bound_approver: None,
+        created_at: now,
+        expires_at: now + QUORUM_WINDOW_SECS,
+    };
+    consent::store_pending(&state.task_consent_ks, &pending).await?;
+    let task = type_uri
+        .rsplit("/spec/")
+        .next()
+        .unwrap_or(&type_uri)
+        .to_owned();
+    let mut effect = Effect::new(
+        EFFECT_CHANGE,
+        format!(
+            "Change the community card \"{}\" ({task}), asked by {requester}",
+            governed.label
+        ),
+    );
+    let mut detail = serde_json::Map::new();
+    for (name, value) in [
+        ("instrumentId", json!(instrument)),
+        ("task", json!(task)),
+        ("requestedBy", json!(requester)),
+        // What is asked, as it was sent: the approval is bound to its digest.
+        ("request", doc.payload.clone()),
+    ] {
+        detail.insert(name.to_owned(), value);
+    }
+    effect.detail = Some(detail);
+    let class = super::super::class_for(&type_uri)
+        .ok_or_else(|| internal("a payments task is unclassified"))?;
+    let requests = super::super::consent_request::mint_signed_requests(
+        state,
+        &pending,
+        &others,
+        class,
+        &[effect],
+        None,
+        None,
+        doc.thread_id.as_deref(),
+        None,
+    )
+    .await?;
+    super::super::boxed_task(|| {
+        super::super::consent_request::push_signed_requests(state, &requests)
+    })
+    .await;
+    Ok(())
+}
+
 /// Tell an instrument's owner it was frozen (`payments/instruments/frozen`).
 /// Only for the freeze this request placed: the one standing was made by
 /// `by` at `at`. A freeze sent again while one stands tells nobody. Best

@@ -1311,6 +1311,14 @@ async fn the_owner_is_told_once_when_their_card_is_frozen() {
 #[tokio::test]
 async fn a_community_card_follows_the_contexts_administrators() {
     let (state, _dir) = world().await;
+    // A mediator route, so a change is pushed to the other administrator.
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
     // The fixture's own administrators would govern `home` too: an
     // unrestricted administrator administers every context.
     for entry in vti_common::acl::list_acl_entries(&state.acl_ks)
@@ -1345,10 +1353,10 @@ async fn a_community_card_follows_the_contexts_administrators() {
 
     // A second administrator of `home` is granted; an agent's entry and an
     // administrator of another context change nothing.
-    let second = "did:key:z6MkSecondAdmin";
+    let second = did_for_seed(OTHER_OWNER_SEED).0;
     grant(
         &state,
-        second,
+        &second,
         Role::Admin,
         &[
             Capability::PaymentInstrumentRead,
@@ -1360,19 +1368,46 @@ async fn a_community_card_follows_the_contexts_administrators() {
     let mut elsewhere = AclEntry::new("did:key:z6MkElsewhere", Role::Admin, "did:key:z6MkOperator");
     elsewhere.allowed_contexts = vec!["work".to_string()];
     store_acl_entry(&state.acl_ks, &elsewhere).await.unwrap();
+    consent_requests(&state);
 
-    // Now neither widens alone...
-    for one in [&owner, &claims(second, Role::Admin)] {
-        let out = handle_policy_set(&state, one, set()).await;
-        assert_eq!(code(&out), "permissionDenied", "{:?}", body(&out));
-        assert!(
-            body(&out).to_string().contains("1 more administrator"),
-            "{}",
-            body(&out)
-        );
-    }
-    // ...and either stops it.
+    // Now the one who enrolled it does not widen alone: the change is held
+    // and put to the other administrator, and to nobody else.
+    let request = set();
+    let held = handle_policy_set(&state, &owner, request.clone()).await;
+    assert_eq!(
+        held.status,
+        axum::http::StatusCode::ACCEPTED,
+        "{}",
+        body(&held)
+    );
+    assert_eq!(
+        body(&held)["payload"]["continuation"],
+        "resubmit",
+        "{}",
+        body(&held)
+    );
+    let asked = consent_requests(&state);
+    assert_eq!(asked.len(), 1, "one request, to the other administrator");
+    assert_eq!(asked[0].0, second);
+    let effect = &asked[0].1["payload"]["effects"][0];
+    assert_eq!(effect["kind"], approval::EFFECT_CHANGE, "{effect:#}");
+    // Sent again before anyone approved: still held, and nobody asked twice.
+    let again = handle_policy_set(&state, &owner, request.clone()).await;
+    assert_eq!(again.status, axum::http::StatusCode::ACCEPTED);
+    assert!(consent_requests(&state).is_empty());
+
+    // The other administrator approves on their device; the same request,
+    // sent again, is made. A different request is held afresh.
+    let decided = decide(&state, OTHER_OWNER_SEED, &asked[0].1, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    ok(&handle_policy_set(&state, &owner, request.clone()).await);
+    // One approval, one change.
+    let spent = handle_policy_set(&state, &owner, request).await;
+    assert_eq!(spent.status, axum::http::StatusCode::ACCEPTED);
+
+    // Either stops it alone.
     let pause = doc(uris::INSTRUMENTS_SUSPEND, json!({"instrumentId": id}));
-    let paused = ok(&handle_instruments_suspend(&state, &claims(second, Role::Admin), pause).await);
+    let paused =
+        ok(&handle_instruments_suspend(&state, &claims(&second, Role::Admin), pause).await);
     assert_eq!(paused["instrument"]["status"], "suspended");
 }

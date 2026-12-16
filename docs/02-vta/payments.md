@@ -347,9 +347,15 @@ the administrators of the context its scope names, not to one person. While
 that context has one administrator, they manage the card alone. Once it has
 two or more, any one of them can stop it (freeze, pause, revoke), but a
 change that starts or widens spending needs two of them (`approvals`, per
-card). **Collecting the second administrator's approval is not built yet**,
-so on a card with several administrators those changes are refused for now.
-Only an administrator of that context can enrol such a card.
+card). Such a change is answered as held, the other administrators are
+asked on their devices, and the administrator who asked sends the same
+request again once enough have approved. An approval is for that exact
+request and is used once. Only an administrator of that context can enrol
+such a card.
+
+Not built yet for community cards: a waiting payment and the freeze notice
+still go to the administrator who enrolled the card, not to all of them, and
+no wallet app shows these requests yet.
 
 ## Not built yet
 
