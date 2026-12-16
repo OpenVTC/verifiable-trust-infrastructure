@@ -621,7 +621,7 @@ fn external_record() -> vta_external::model::AccountRecord {
         public_material: None,
         secret: Some(SecretInfo {
             fingerprint: vta_external::fingerprint::of(&[7; 32], b"secret"),
-            set_at: dt(),
+            set_at: dt().into(),
             seed_id: 0,
         }),
         bindings: vec![Binding {
@@ -634,12 +634,12 @@ fn external_record() -> vta_external::model::AccountRecord {
             max_ttl_seconds: 900,
             rate_per_minute: 60,
             source_cidrs: vec![],
-            granted_at: Some(dt()),
+            granted_at: Some(dt().into()),
         }],
         provider_setup_required: false,
         last_probe: None,
-        created_at: dt(),
-        updated_at: dt(),
+        created_at: dt().into(),
+        updated_at: dt().into(),
     }
 }
 

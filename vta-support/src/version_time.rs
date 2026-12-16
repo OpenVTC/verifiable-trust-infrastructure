@@ -55,9 +55,9 @@
 //! [`next_version_time`].
 
 use std::future::Future;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
+use vta_sdk::tt_time::truncate_to_seconds;
 
 /// Ceiling on how long [`next_version_time`] will wait for the wall clock to
 /// reach a valid timestamp.
@@ -67,6 +67,9 @@ use chrono::{DateTime, Duration, FixedOffset, Timelike, Utc};
 /// Anything longer means the previous entry sits ahead of our clock for a
 /// reason waiting cannot fix. See the module docs for what happens past it.
 pub const MAX_WAIT_SECONDS: i64 = 5;
+
+/// [`MAX_WAIT_SECONDS`] as a span.
+const MAX_WAIT: Duration = Duration::from_secs(MAX_WAIT_SECONDS.unsigned_abs());
 
 /// The `versionTime` to stamp on the next did:webvh log entry of a chain, and
 /// how long you must wait before it is safe to use.
@@ -89,30 +92,29 @@ pub const MAX_WAIT_SECONDS: i64 = 5;
 /// without a real sleep: tests drive `now`/`previous` directly and assert on
 /// `(target, wait)`, while [`next_version_time`] is the thin async wrapper
 /// that actually waits.
-fn plan_version_time(
-    previous: Option<DateTime<FixedOffset>>,
-    now: DateTime<FixedOffset>,
-) -> (DateTime<FixedOffset>, Duration) {
+fn plan_version_time(previous: Option<SystemTime>, now: SystemTime) -> (SystemTime, Duration) {
     // Work in whole seconds throughout, because that is the only precision
     // that survives serialisation. Comparing sub-second values would let two
     // entries a few microseconds apart look strictly increasing here and
     // serialise to the identical timestamp on the wire — which is the exact
     // collision this helper exists to prevent.
-    let now = truncate_to_second(now);
+    let now = truncate_to_seconds(now);
 
-    match previous.map(truncate_to_second) {
+    match previous.map(truncate_to_seconds) {
         // The natural next second is already in the past: nothing to wait
         // for.
-        Some(prev) if prev < now => (now, Duration::zero()),
+        Some(prev) if prev < now => (now, Duration::ZERO),
         // `prev >= now`: the only strictly-later second is `prev + 1`, which
-        // is at or after `now` and so must be waited for.
+        // is at or after `now` and so must be waited for. A `prev` at the
+        // very end of what the platform can hold has no later second; it is
+        // returned as is rather than panicking on another log's timestamp.
         Some(prev) => {
-            let target = prev + Duration::seconds(1);
-            (target, target - now)
+            let target = prev.checked_add(Duration::from_secs(1)).unwrap_or(prev);
+            (target, target.duration_since(now).unwrap_or_default())
         }
         // Genesis: no previous entry to be later than, so `now` is valid
         // immediately.
-        None => (now, Duration::zero()),
+        None => (now, Duration::ZERO),
     }
 }
 
@@ -140,28 +142,18 @@ fn plan_version_time(
 /// anyway and warn rather than park the caller (see the module docs).
 ///
 /// Takes and returns the instant as `didwebvh-rs` 0.10 does (`SystemTime`:
-/// `LogEntry::get_version_time`, the builders' `version_time`); the policy
-/// itself works in `chrono`, converted here as the same instant.
+/// `LogEntry::get_version_time`, the builders' `version_time`).
 pub async fn next_version_time(previous: Option<SystemTime>) -> SystemTime {
-    let previous = previous.map(|t| DateTime::<Utc>::from(t).fixed_offset());
-    SystemTime::from(next_version_time_at(previous).await)
-}
-
-async fn next_version_time_at(previous: Option<DateTime<FixedOffset>>) -> DateTime<FixedOffset> {
-    let now = Utc::now().fixed_offset();
+    let now = affinidi_time::now();
     let (target, wait) = plan_version_time(previous, now);
-    if wait > Duration::zero()
-        && let Err(outstanding) = wait_until_not_future(
-            target,
-            Duration::seconds(MAX_WAIT_SECONDS),
-            || Utc::now().fixed_offset(),
-            tokio::time::sleep,
-        )
-        .await
+    if !wait.is_zero()
+        && let Err(outstanding) =
+            wait_until_not_future(target, MAX_WAIT, affinidi_time::now, tokio::time::sleep).await
     {
         tracing::warn!(
-            version_time = %target,
-            outstanding_seconds = outstanding.num_seconds(),
+            version_time = %affinidi_time::format_rfc3339(target)
+                .unwrap_or_else(|_| format!("{target:?}")),
+            outstanding_seconds = outstanding.as_secs(),
             "the next valid versionTime is more than {MAX_WAIT_SECONDS}s ahead of this \
              host's clock; stamping it rather than parking the request. The entry \
              resolves once clocks agree. Check NTP on this host and on whatever minted \
@@ -191,73 +183,68 @@ async fn next_version_time_at(previous: Option<DateTime<FixedOffset>>) -> DateTi
 ///
 /// `Err(remaining)` means it gave up, carrying the wait still outstanding.
 async fn wait_until_not_future<Now, Sleep, SleepFuture>(
-    target: DateTime<FixedOffset>,
+    target: SystemTime,
     max_wait: Duration,
     mut now: Now,
     mut sleep: Sleep,
 ) -> Result<(), Duration>
 where
-    Now: FnMut() -> DateTime<FixedOffset>,
-    Sleep: FnMut(std::time::Duration) -> SleepFuture,
+    Now: FnMut() -> SystemTime,
+    Sleep: FnMut(Duration) -> SleepFuture,
     SleepFuture: Future<Output = ()>,
 {
-    let mut slept = Duration::zero();
+    let mut slept = Duration::ZERO;
     loop {
-        let remaining = target - now();
-        if remaining <= Duration::zero() {
-            return Ok(());
-        }
+        // `Err` is `target` at or before the clock: nothing left to wait.
+        let remaining = match target.duration_since(now()) {
+            Ok(remaining) if !remaining.is_zero() => remaining,
+            _ => return Ok(()),
+        };
         // Tokio's timer sleeps in whole milliseconds, so a sleep of 40µs takes 1ms.
         // Budget what is actually slept: counting the 40µs instead let the
         // accumulated wait run past `max_wait` once the clock sat a few
         // microseconds short of `target` for many passes.
         let step = round_up_to_millis(remaining);
-        if slept + step > max_wait {
+        if slept.saturating_add(step) > max_wait {
             return Err(remaining);
         }
-        // `step` is positive, so conversion to std duration cannot fail.
-        if let Ok(std_step) = step.to_std() {
-            sleep(std_step).await;
-        }
+        sleep(step).await;
         slept += step;
     }
 }
 
-/// `d` rounded up to a whole millisecond (`d` positive).
+/// `d` rounded up to a whole millisecond.
 fn round_up_to_millis(d: Duration) -> Duration {
-    let whole = Duration::milliseconds(d.num_milliseconds());
-    if whole < d {
-        whole + Duration::milliseconds(1)
-    } else {
-        whole
+    match d.subsec_nanos() % 1_000_000 {
+        0 => d,
+        part => d.saturating_add(Duration::from_nanos(u64::from(1_000_000 - part))),
     }
-}
-
-/// Drop sub-second precision, matching what `did:webvh` serialises.
-fn truncate_to_second(t: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
-    t.with_nanosecond(0)
-        .expect("zero is always a valid nanosecond")
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_WAIT_SECONDS, next_version_time, plan_version_time, truncate_to_second,
-        wait_until_not_future,
+        MAX_WAIT, MAX_WAIT_SECONDS, next_version_time, plan_version_time, wait_until_not_future,
     };
-    use chrono::{DateTime, Duration, FixedOffset, Utc};
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::time::{Duration, SystemTime};
+    use vta_sdk::tt_time::truncate_to_seconds;
 
-    /// [`next_version_time`] in this module's `chrono` terms, through the
-    /// `SystemTime` it takes and returns.
-    async fn stamp_after(previous: Option<DateTime<FixedOffset>>) -> DateTime<FixedOffset> {
-        DateTime::<Utc>::from(next_version_time(previous.map(Into::into)).await).fixed_offset()
+    async fn stamp_after(previous: Option<SystemTime>) -> SystemTime {
+        next_version_time(previous).await
     }
 
-    fn now() -> DateTime<FixedOffset> {
-        Utc::now().fixed_offset()
+    fn now() -> SystemTime {
+        affinidi_time::now()
     }
+
+    /// Whole seconds since the epoch, as `versionTime` carries them.
+    fn secs(t: SystemTime) -> i64 {
+        affinidi_time::unix_seconds(t)
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     /// Genesis (`previous = None`) is always immediately usable: no
     /// backdating, no waiting.
@@ -266,8 +253,8 @@ mod tests {
         let n = now();
         let (target, wait) = plan_version_time(None, n);
 
-        assert_eq!(target.timestamp(), n.timestamp());
-        assert_eq!(wait, Duration::zero());
+        assert_eq!(secs(target), secs(n));
+        assert_eq!(wait, Duration::ZERO);
     }
 
     /// A previous entry safely in the past needs no wait — the overwhelmingly
@@ -275,12 +262,12 @@ mod tests {
     #[test]
     fn previous_in_the_past_needs_no_wait() {
         let n = now();
-        let prev = n - Duration::hours(1);
+        let prev = n - HOUR;
 
         let (target, wait) = plan_version_time(Some(prev), n);
 
-        assert_eq!(target.timestamp(), n.timestamp());
-        assert_eq!(wait, Duration::zero());
+        assert_eq!(secs(target), secs(n));
+        assert_eq!(wait, Duration::ZERO);
     }
 
     /// Two entries landing in the same wall-clock second — the rapid /
@@ -295,11 +282,11 @@ mod tests {
 
         assert!(target > prev, "target must be strictly after previous");
         assert_eq!(
-            target.timestamp(),
-            prev.timestamp() + 1,
+            secs(target),
+            secs(prev) + 1,
             "target must be exactly the next second"
         );
-        assert_eq!(wait, Duration::seconds(1));
+        assert_eq!(wait, Duration::from_secs(1));
     }
 
     /// A previous entry stamped slightly *ahead* of `now` (clock skew, or a
@@ -309,13 +296,26 @@ mod tests {
     #[test]
     fn previous_ahead_of_now_waits_past_it() {
         let n = now();
-        let prev = n + Duration::seconds(3);
+        let prev = n + Duration::from_secs(3);
 
         let (target, wait) = plan_version_time(Some(prev), n);
 
         assert!(target > prev);
-        assert_eq!(target.timestamp(), prev.timestamp() + 1);
-        assert_eq!(wait, Duration::seconds(4));
+        assert_eq!(secs(target), secs(prev) + 1);
+        assert_eq!(wait, Duration::from_secs(4));
+    }
+
+    /// A previous entry before the epoch (another implementation's log, or a
+    /// clock reset) is still clamped against, never panicked on.
+    #[test]
+    fn previous_before_the_epoch_is_in_the_past() {
+        let n = now();
+        let prev = SystemTime::UNIX_EPOCH - Duration::from_millis(1_500);
+
+        let (target, wait) = plan_version_time(Some(prev), n);
+
+        assert_eq!(secs(target), secs(n));
+        assert_eq!(wait, Duration::ZERO);
     }
 
     /// The async wrapper actually waits: called twice back-to-back against
@@ -332,7 +332,7 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(update > genesis, "update must be strictly after genesis");
-        assert_eq!(update.timestamp(), genesis.timestamp() + 1);
+        assert_eq!(secs(update), secs(genesis) + 1);
         // Paused tokio time only advances via `sleep`, so any elapsed time
         // means the second call awaited rather than returning at once with a
         // future-dated timestamp. How much is not a fixed second: the wait
@@ -341,11 +341,11 @@ mod tests {
         // clock past the target during the first, instant, virtual sleep —
         // which is the wait working, not a short one.
         assert!(
-            elapsed > std::time::Duration::ZERO,
+            elapsed > Duration::ZERO,
             "must have waited out the collision, elapsed={elapsed:?}"
         );
         assert!(
-            elapsed <= std::time::Duration::from_secs(MAX_WAIT_SECONDS as u64),
+            elapsed <= MAX_WAIT,
             "the wait never exceeds its budget, elapsed={elapsed:?}"
         );
     }
@@ -360,8 +360,8 @@ mod tests {
 
         assert!(update > genesis, "update must be strictly after genesis");
         assert!(
-            update <= Utc::now().fixed_offset(),
-            "update must not be future-dated when returned: update={update}"
+            update <= now(),
+            "update must not be future-dated when returned: update={update:?}"
         );
     }
 
@@ -375,8 +375,8 @@ mod tests {
     /// very test and took the CI job down with it.
     #[tokio::test]
     async fn waits_again_after_a_backward_clock_adjustment() {
-        let start = truncate_to_second(now());
-        let target = start + Duration::seconds(1);
+        let start = truncate_to_seconds(now());
+        let target = start + Duration::from_secs(1);
         let current = Rc::new(Cell::new(start));
         let sleeps = Rc::new(std::cell::RefCell::new(Vec::new()));
         let current_for_clock = Rc::clone(&current);
@@ -385,12 +385,12 @@ mod tests {
 
         let outcome = wait_until_not_future(
             target,
-            Duration::seconds(10),
+            Duration::from_secs(10),
             move || current_for_clock.get(),
             move |duration| {
                 sleeps_for_sleep.borrow_mut().push(duration);
                 let next = if sleeps_for_sleep.borrow().len() == 1 {
-                    start - Duration::seconds(2)
+                    start - Duration::from_secs(2)
                 } else {
                     target
                 };
@@ -403,10 +403,7 @@ mod tests {
         assert_eq!(outcome, Ok(()), "the wait must complete within its budget");
         assert_eq!(
             sleeps.borrow().as_slice(),
-            [
-                std::time::Duration::from_secs(1),
-                std::time::Duration::from_secs(3)
-            ],
+            [Duration::from_secs(1), Duration::from_secs(3)],
             "a backward clock adjustment must trigger another wait"
         );
     }
@@ -418,8 +415,8 @@ mod tests {
     /// budget under paused time).
     #[tokio::test]
     async fn the_budget_counts_whole_millisecond_sleeps() {
-        let start = truncate_to_second(now());
-        let target = start + Duration::seconds(1);
+        let start = truncate_to_seconds(now());
+        let target = start + Duration::from_secs(1);
         // The clock stops 40µs short of the target and then barely moves.
         let current = Rc::new(Cell::new(start));
         let sleeps = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -429,7 +426,7 @@ mod tests {
         // Reaching the target takes 1s plus 40 one-microsecond passes, each a
         // 1ms sleep: 1.04s, over this budget. Charged by the microsecond it
         // looked like 1.00004s, so the old loop slept on past the budget.
-        let budget = Duration::seconds(1) + Duration::milliseconds(20);
+        let budget = Duration::from_secs(1) + Duration::from_millis(20);
 
         let outcome = wait_until_not_future(
             target,
@@ -438,9 +435,9 @@ mod tests {
             move |duration| {
                 sleeps_for_sleep.borrow_mut().push(duration);
                 let next = if sleeps_for_sleep.borrow().len() == 1 {
-                    target - Duration::microseconds(40)
+                    target - Duration::from_micros(40)
                 } else {
-                    current_for_sleep.get() + Duration::microseconds(1)
+                    current_for_sleep.get() + Duration::from_micros(1)
                 };
                 current_for_sleep.set(next);
                 std::future::ready(())
@@ -449,9 +446,9 @@ mod tests {
         .await;
 
         assert!(outcome.is_err(), "the creeping clock exhausts the budget");
-        let slept: std::time::Duration = sleeps.borrow().iter().sum();
+        let slept: Duration = sleeps.borrow().iter().sum();
         assert!(
-            slept <= budget.to_std().unwrap(),
+            slept <= budget,
             "never sleeps past the budget, slept {slept:?}"
         );
         assert!(
@@ -469,14 +466,14 @@ mod tests {
     /// Past the budget the wait is abandoned, with nothing slept at all.
     #[tokio::test]
     async fn gives_up_rather_than_parking_on_a_far_future_target() {
-        let start = truncate_to_second(now());
-        let target = start + Duration::hours(1);
+        let start = truncate_to_seconds(now());
+        let target = start + HOUR;
         let sleeps = Rc::new(std::cell::RefCell::new(Vec::new()));
         let sleeps_for_sleep = Rc::clone(&sleeps);
 
         let outcome = wait_until_not_future(
             target,
-            Duration::seconds(MAX_WAIT_SECONDS),
+            MAX_WAIT,
             move || start,
             move |duration| {
                 sleeps_for_sleep.borrow_mut().push(duration);
@@ -485,7 +482,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(outcome, Err(Duration::hours(1)));
+        assert_eq!(outcome, Err(HOUR));
         assert!(
             sleeps.borrow().is_empty(),
             "an over-budget wait must not sleep at all, slept {:?}",
@@ -499,16 +496,16 @@ mod tests {
     /// transient and self-heals once clocks agree.
     #[tokio::test]
     async fn next_version_time_returns_promptly_despite_a_far_future_previous() {
-        let previous = Utc::now().fixed_offset() + Duration::hours(1);
+        let previous = now() + HOUR;
 
         let started = std::time::Instant::now();
         let next = stamp_after(Some(previous)).await;
         let elapsed = started.elapsed();
 
         assert!(next > previous, "strict increase holds regardless");
-        assert_eq!(next.timestamp(), previous.timestamp() + 1);
+        assert_eq!(secs(next), secs(previous) + 1);
         assert!(
-            elapsed < std::time::Duration::from_secs(MAX_WAIT_SECONDS as u64),
+            elapsed < Duration::from_secs(MAX_WAIT_SECONDS.unsigned_abs()),
             "must not have waited out the skew, elapsed={elapsed:?}"
         );
     }
@@ -519,19 +516,19 @@ mod tests {
     /// must still get a strictly later entry.
     #[tokio::test(start_paused = true)]
     async fn clamps_against_a_legacy_previous_entry() {
-        let legacy_genesis = Utc::now().fixed_offset() - Duration::seconds(30);
+        let legacy_genesis = now() - Duration::from_secs(30);
 
         let next = stamp_after(Some(legacy_genesis)).await;
 
         assert!(next > legacy_genesis);
-        assert_ne!(next.timestamp(), legacy_genesis.timestamp());
+        assert_ne!(secs(next), secs(legacy_genesis));
     }
 
     /// The clamp must survive a run of several entries, not just the first
     /// one after a legacy genesis.
     #[tokio::test(start_paused = true)]
     async fn stays_increasing_across_a_run() {
-        let mut prev = Utc::now().fixed_offset() - Duration::seconds(5);
+        let mut prev = now() - Duration::from_secs(5);
 
         for index in 1..=5 {
             let next = stamp_after(Some(prev)).await;
@@ -539,7 +536,7 @@ mod tests {
                 next > prev,
                 "entry {index} must be strictly after its predecessor"
             );
-            assert_ne!(next.timestamp(), prev.timestamp());
+            assert_ne!(secs(next), secs(prev));
             prev = next;
         }
     }
@@ -557,7 +554,7 @@ mod tests {
 
         let (a, b) = tokio::join!(stamp_after(Some(genesis)), stamp_after(Some(genesis)),);
 
-        assert_eq!(a.timestamp(), b.timestamp());
+        assert_eq!(secs(a), secs(b));
         assert!(a > genesis);
     }
 }

@@ -3142,8 +3142,7 @@ async fn run_bootstrap_admin(
         eprintln!(
             "VTA is already sealed (by {} on {}).",
             existing.sealed_by,
-            existing
-                .sealed_at
+            chrono::DateTime::<chrono::Utc>::from(existing.sealed_at)
                 .with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M:%S %:z")
         );
@@ -3205,8 +3204,7 @@ async fn run_bootstrap_admin(
     eprintln!("  Admin DID: {}", did);
     eprintln!(
         "  Sealed at: {}",
-        seal_record
-            .sealed_at
+        chrono::DateTime::<chrono::Utc>::from(seal_record.sealed_at)
             .with_timezone(&chrono::Local)
             .format("%Y-%m-%d %H:%M:%S %:z")
     );

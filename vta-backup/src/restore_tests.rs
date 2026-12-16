@@ -382,12 +382,13 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     let hcp = HcpStores::open_with(|n| source_target.keyspace(n)).unwrap();
     let grant = GrantId::mint();
     let token = AccessToken::mint();
-    let now = chrono::Utc::now();
+    // `.into()`: the instant in whatever time type `vta-hcp`'s records use.
+    let now = affinidi_time::now();
     hcp.insert_token(
         &token.hash(),
         &TokenRecord {
             grant_id: grant.clone(),
-            minted_at: now,
+            minted_at: now.into(),
         },
     )
     .await
@@ -395,7 +396,7 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     assert!(
         hcp.insert_tombstone(&Tombstone {
             grant_id: grant.clone(),
-            revoked_at: now,
+            revoked_at: now.into(),
             revoked_by: Vid::new("did:key:z6MkAdmin"),
         })
         .await
@@ -927,7 +928,7 @@ async fn a_v1_backup_restores_with_its_fidelity() {
 #[tokio::test]
 async fn replacing_an_identity_detaches_hosted_dids() {
     let source = open_test_store().await;
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: "did:webvh:scid:host.example".into(),
         server_id: "prod".into(),
@@ -938,8 +939,8 @@ async fn replacing_an_identity_detaches_hosted_dids() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)
@@ -1005,7 +1006,7 @@ async fn replacing_an_identity_detaches_hosted_dids() {
 #[tokio::test]
 async fn a_move_keeps_hosted_dids_attached() {
     let source = open_test_store().await;
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: "did:webvh:scid:host.example".into(),
         server_id: "prod".into(),
@@ -1016,8 +1017,8 @@ async fn a_move_keeps_hosted_dids_attached() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)

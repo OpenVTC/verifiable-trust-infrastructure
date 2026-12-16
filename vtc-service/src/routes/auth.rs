@@ -1311,8 +1311,12 @@ async fn step_up_finish(
                     session_id: binding.session_id.clone(),
                     credential_id: hex::encode(<_ as AsRef<[u8]>>::as_ref(auth_result.cred_id())),
                     acr: session.acr.clone(),
-                    expires_at: chrono::DateTime::from_timestamp(expires_at as i64, 0)
-                        .unwrap_or_default(),
+                    expires_at: chrono::DateTime::<chrono::Utc>::from_timestamp(
+                        expires_at as i64,
+                        0,
+                    )
+                    .unwrap_or_default()
+                    .into(),
                 }),
             )
             .await?;

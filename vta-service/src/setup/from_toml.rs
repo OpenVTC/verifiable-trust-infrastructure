@@ -1259,7 +1259,7 @@ pub async fn apply_inputs(
         id: 0,
         seed_hex: None,
         seed_enc: None,
-        created_at: Utc::now(),
+        created_at: Utc::now().into(),
         retired_at: None,
     };
     save_seed_record(&keys_ks, &initial_seed_record).await?;
@@ -3083,7 +3083,8 @@ async fn seed_initial_admin(
     if let Some(existing) = seal::get_seal(&acl_ks).await? {
         return Err(format!(
             "VTA is already sealed (by {} on {}); cannot seed admin during setup",
-            existing.sealed_by, existing.sealed_at
+            existing.sealed_by,
+            vta_sdk::tt_time::display_utc(existing.sealed_at)
         )
         .into());
     }
@@ -3521,6 +3522,7 @@ mod tests {
             .expect("read seed record")
             .expect("generation 0 must exist after setup")
             .created_at
+            .into()
     }
 
     /// S6: setup makes a did:webs VTA — a key-role identity in the `vta`

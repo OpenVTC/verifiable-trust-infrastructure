@@ -1054,7 +1054,6 @@ pub fn is_fully_hardened(path: &DerivationPath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vta_sdk::keys::KeyStatus;
 
     fn p(s: &str) -> DerivationPath {
@@ -1083,8 +1082,8 @@ mod tests {
             seed_id: Some(0),
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: affinidi_time::now(),
+            updated_at: affinidi_time::now(),
         }
     }
 

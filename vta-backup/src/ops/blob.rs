@@ -270,7 +270,7 @@ fn enforce_not_expired(record: &BundleRecord) -> Result<(), AppError> {
         return Err(gone(format!(
             "bundle {} expired at {}",
             record.bundle_id,
-            chrono::DateTime::<chrono::Utc>::from(record.expires_at)
+            vta_sdk::tt_time::display_utc(record.expires_at)
         )));
     }
     Ok(())

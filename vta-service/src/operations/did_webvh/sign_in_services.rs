@@ -832,7 +832,7 @@ mod tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: chrono::Utc::now().into(),
                     retired_at: None,
                 },
             )

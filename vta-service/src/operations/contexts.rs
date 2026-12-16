@@ -2961,8 +2961,8 @@ mod tests {
             bindings: vec![],
             provider_setup_required: false,
             last_probe: None,
-            created_at: now,
-            updated_at: now,
+            created_at: now.into(),
+            updated_at: now.into(),
         };
         assert!(
             vta_external::store::insert_new(&ks.external_accounts, &account)

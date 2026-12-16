@@ -529,7 +529,7 @@ pub async fn issue_invite(
         StepUpApproverData {
             enrolled_via: Some(EnrolledVia::Invite.as_str().into()),
             anchor: Some(admin_did.into()),
-            expires_at: Some(epoch_to_utc(minted.expires_at)),
+            expires_at: Some(epoch_to_utc(minted.expires_at).into()),
             ..stage("invited", &subject)
         },
     )
@@ -581,7 +581,7 @@ pub(crate) async fn invite_new_administrator(
         StepUpApproverData {
             enrolled_via: Some(EnrolledVia::Invite.as_str().into()),
             anchor: Some(creator.into()),
-            expires_at: Some(epoch_to_utc(minted.expires_at)),
+            expires_at: Some(epoch_to_utc(minted.expires_at).into()),
             ..stage("invited", subject)
         },
     )
@@ -1468,7 +1468,7 @@ pub async fn claim_finish_v0_3(
             approver_did: Some(approver_did.clone()),
             enrolled_via: Some(EnrolledVia::Install.as_str().into()),
             anchor: Some(claim.jti.to_string()),
-            expires_at: Some(epoch_to_utc(session_expires)),
+            expires_at: Some(epoch_to_utc(session_expires).into()),
             ..stage("claimed", &claim.admin_did)
         },
     )
