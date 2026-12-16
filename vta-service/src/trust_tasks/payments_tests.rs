@@ -1005,3 +1005,22 @@ async fn a_receipt_document_is_removed_once_past_the_owners_retention() {
     // A second pass finds nothing left to remove.
     assert_eq!(service.sweep_retention(later).await.unwrap(), 0);
 }
+
+// ── Provider status ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_rails_and_whether_each_is_ready_are_read_by_a_party_that_may_use_payments() {
+    let (state, _dir) = world().await;
+    let ask = || doc(uris::PROVIDERS_STATUS, json!({}));
+    let got = ok(&handle_providers_status(&state, &claims(OWNER, Role::Admin), ask()).await);
+    let rails = got["rails"].as_array().unwrap();
+    assert!(!rails.is_empty(), "{got:#}");
+    assert_eq!(rails[0]["ready"], true, "{got:#}");
+    assert!(rails[0]["rail"].is_string() && rails[0]["currencies"].is_array());
+
+    // An administrator with no payment capability learns nothing.
+    let other = "did:key:z6MkAnotherAdminExample";
+    grant(&state, other, Role::Admin, &[]).await;
+    let out = handle_providers_status(&state, &claims(other, Role::Admin), ask()).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+}

@@ -318,6 +318,29 @@ pub struct EventPage {
     pub next: Cursor,
 }
 
+/// Whether a rail can be used now, for `payments/providers/status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailStatus {
+    /// Whether the rail can enrol and pay now.
+    pub ready: bool,
+    /// Why not, for whoever runs the VTA. Never a secret.
+    pub detail: Option<&'static str>,
+    /// Whether the rail is set to its provider's test mode; `None` for a
+    /// rail that has no such mode.
+    pub test_mode: Option<bool>,
+}
+
+impl RailStatus {
+    /// A rail that is ready and has no test mode.
+    pub fn ready() -> Self {
+        Self {
+            ready: true,
+            detail: None,
+            test_mode: None,
+        }
+    }
+}
+
 /// A provider path that turns an enrolled instrument into credentials.
 ///
 /// The core wraps every call with the idempotency key, a timeout, an audit
@@ -328,6 +351,12 @@ pub struct EventPage {
 pub trait Rail: Send + Sync {
     /// What this rail is and can do.
     fn describe(&self) -> RailDescriptor;
+
+    /// Whether the rail can be used now. A rail that needs nothing it might
+    /// lack is always ready.
+    async fn status(&self) -> RailStatus {
+        RailStatus::ready()
+    }
 
     /// Starts enrolling a payment method. The card goes from the owner's
     /// device to the provider; this call never carries one.

@@ -44,11 +44,20 @@ growing an allowlist.
     own note and flag on a payment, kept beside it and exported with it;
     neither changes the payment), `retention/{set,get}` (how long a receipt's
     document is kept; a pass every six hours removes those past it, never a
-    payment and never a flagged payment's receipt). Specified, pinned, served, in the SDK catalogue and the MCP
+    payment and never a flagged payment's receipt), `providers/status` (the
+    rails set up and whether each is ready, with the reason when not).
+    Specified, pinned, served, in the SDK catalogue and the MCP
     guard.
     Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments::tests) | test(conformance)'`.
-  - Open: `credentials/{request,list,revoke}`, `providers/{configure,status}`.
+  - Open: `credentials/{list,revoke}`: the owner's way to see and stop a
+    credential that is live, which matters for a payment whose outcome is
+    unknown (`cancel` refuses those).
+  - Not planned as tasks: `providers/configure` (a rail is set up in
+    `[payments]` and an external account, which a task cannot change in a way
+    that survives a restart in an enclave) and `credentials/request` (it
+    would hand a credential to a client, which the design allows only for a
+    client that is not an agent; nothing needs it yet).
 
 - [x] **S2 — The `payment.authorize` consent effect.** In the family's
   conventions (`_shared/0.1/CONVENTIONS.md` §5): who is asked (the

@@ -188,6 +188,13 @@ The owner can also decide without a device prompt, with
   an agent. A flag is not a dispute; a dispute is raised with the card's
   issuer or the provider, and the export is what the owner takes there. The
   audit trail records that a note was set, not what it says.
+- **Provider status** (`payments/providers/status`): which payment rails
+  this VTA is set up with and whether each is ready now, for anyone holding
+  `payment-instrument-read`. For a rail that is not ready it says why (for
+  example "the external account's secret has not been set", or that the key's
+  mode and `test_mode` disagree) and never a key or an account name. For the
+  Stripe rail it also says whether the VTA is in test mode. The first thing
+  to check when enrolment or a payment answers "unavailable".
 - **Retention** (`payments/retention/set`, `payments/retention/get`): the
   owner sets how many days a seller's receipt is kept after its payment last
   changed (`{"receiptDays": 90}`; 1 to 3650; nothing set keeps everything).

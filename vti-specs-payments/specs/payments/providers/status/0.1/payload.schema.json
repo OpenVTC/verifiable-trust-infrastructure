@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/providers/status/0.1",
+  "title": "Payments — Provider Status — payload",
+  "description": "The request payload of payments/providers/status. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [],
+  "properties": {},
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Provider Status — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "rails"
+      ],
+      "properties": {
+        "rails": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "../../../_shared/0.1/common.schema.json#/$defs/RailStatus"
+          },
+          "description": "The rails the Wallet is set up with. Empty when it has none."
+        }
+      }
+    }
+  }
+}

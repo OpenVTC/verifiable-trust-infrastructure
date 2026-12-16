@@ -636,6 +636,74 @@
           "description": "Days a seller's receipt document is kept after its payment last changed state."
         }
       }
+    },
+    "RailStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rail",
+        "ready",
+        "enrolment",
+        "credentialKinds",
+        "currencies",
+        "promptsOwnerEachPayment"
+      ],
+      "description": "One rail a Wallet is set up with, and whether it can be used now.",
+      "properties": {
+        "rail": {
+          "$ref": "#/$defs/RailId"
+        },
+        "ready": {
+          "type": "boolean",
+          "description": "Whether the rail can enrol and pay now."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Why the rail is not ready, in the Wallet's words, for whoever runs it. Never a secret. Absent when it is ready."
+        },
+        "testMode": {
+          "type": "boolean",
+          "description": "Whether the rail is set to its provider's test mode, where no money moves. Absent for a rail that has no such mode."
+        },
+        "enrolment": {
+          "type": "string",
+          "enum": [
+            "hostedPage",
+            "accountLink",
+            "onChainGrant"
+          ],
+          "description": "How an owner enrols a payment method on it."
+        },
+        "credentialKinds": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "sharedPaymentToken",
+              "networkToken",
+              "stablecoinAuthorization"
+            ]
+          },
+          "description": "The kinds of credential it issues."
+        },
+        "currencies": {
+          "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/Currency"
+          },
+          "description": "The currencies it pays in."
+        },
+        "promptsOwnerEachPayment": {
+          "type": "boolean",
+          "description": "Whether its provider asks the owner to confirm each payment itself."
+        }
+      }
     }
   }
 }

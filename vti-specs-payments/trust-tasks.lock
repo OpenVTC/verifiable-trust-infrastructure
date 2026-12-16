@@ -105,6 +105,13 @@ digest = "sha256:742175bc708c36f40eb8cb51bb5d30937b8344199562d53a7d9058ddc459b4b
 
 [[task]]
 source = "affinidi"
+slug = "payments/providers/status"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/providers/status/0.1"
+digest = "sha256:e9ae97d84aba12aad1d3a5c526cd93131df4b219d9e333288ce1b20e7f8e2609"
+
+[[task]]
+source = "affinidi"
 slug = "payments/receipts/get"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/receipts/get/0.1"

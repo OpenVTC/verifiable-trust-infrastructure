@@ -207,16 +207,22 @@ impl StripeAccountRail {
 
     /// The rail under the key the account holds now.
     async fn rail(&self) -> Result<Arc<StripeRail<ForeignFetch>>, RailError> {
-        use vta_external::model::AccountState;
-        use vta_external::static_secret::{STRIPE_DRIVER, driver_of};
-
-        let unavailable = |why: &str| {
+        self.rail_or_why().await.map_err(|why| {
             tracing::warn!(
                 context = %self.context, account = %self.account, why,
                 "the Stripe rail is unavailable"
             );
             RailError::Unavailable
-        };
+        })
+    }
+
+    /// [`rail`](Self::rail), or why there is none. The reason never names
+    /// the key or the account.
+    async fn rail_or_why(&self) -> Result<Arc<StripeRail<ForeignFetch>>, &'static str> {
+        use vta_external::model::AccountState;
+        use vta_external::static_secret::{STRIPE_DRIVER, driver_of};
+
+        let unavailable = |why: &'static str| why;
         let record = vta_external::store::get(&self.source.accounts, &self.context, &self.account)
             .await
             .map_err(|_| unavailable("the external account could not be read"))?
@@ -281,6 +287,15 @@ impl StripeAccountRail {
 impl Rail for StripeAccountRail {
     fn describe(&self) -> RailDescriptor {
         vta_payments::stripe::descriptor(&self.currencies)
+    }
+
+    async fn status(&self) -> vta_payments::rail::RailStatus {
+        let why = self.rail_or_why().await.err();
+        vta_payments::rail::RailStatus {
+            ready: why.is_none(),
+            detail: why,
+            test_mode: Some(self.test_mode),
+        }
     }
 
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
@@ -455,8 +470,18 @@ mod tests {
 
         // No account; no secret; a secret key; a suspended account.
         assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        let status = rail.status().await;
+        assert!(!status.ready);
+        assert_eq!(status.detail, Some("no such external account"));
         account(&state, "active", None).await;
         assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        // Status says why, and never names the key or the account.
+        let status = rail.status().await;
+        assert!(!status.ready && status.test_mode.is_some());
+        assert_eq!(
+            status.detail,
+            Some("the external account's secret has not been set")
+        );
         account(&state, "active", Some("sk_live_not_a_restricted_key")).await;
         assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
         account(&state, "suspended", Some("rk_test_abc")).await;
@@ -468,6 +493,8 @@ mod tests {
         let first = rail.rail().await.expect("a restricted key builds the rail");
         let again = rail.rail().await.unwrap();
         assert!(Arc::ptr_eq(&first, &again));
+        let status = rail.status().await;
+        assert!(status.ready && status.detail.is_none());
         // A new secret is a new rail.
         account(&state, "active", Some("rk_test_abcdef")).await;
         assert!(!Arc::ptr_eq(&first, &rail.rail().await.unwrap()));

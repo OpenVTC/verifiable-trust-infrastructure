@@ -9645,6 +9645,18 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<w::retention::get::v0_1::Response>,
             ),
         ),
+        (
+            p::PROVIDERS_STATUS,
+            (
+                json!({}),
+                parses::<w::providers::status::v0_1::Payload>,
+                validates::<w::providers::status::v0_1::Payload>,
+            ),
+            (
+                json!({"rails": [{"rail": "org.openvtc.payments.simulated", "ready": false, "detail": "the external account's secret has not been set", "testMode": true, "enrolment": "hostedPage", "credentialKinds": ["sharedPaymentToken"], "currencies": ["USD"], "promptsOwnerEachPayment": false}]}),
+                parses::<w::providers::status::v0_1::Response>,
+            ),
+        ),
     ]
 }
 

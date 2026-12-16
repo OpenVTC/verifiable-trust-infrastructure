@@ -1598,6 +1598,39 @@ impl Payments {
         to_wire(json!({ "retention": record.retention }))
     }
 
+    /// `payments/providers/status`: the rails this VTA is set up with and
+    /// whether each can be used now. Says nothing of any instrument.
+    pub async fn provider_status(
+        &self,
+        caller: &Caller<'_>,
+        _payload: &wire::providers::status::v0_1::Payload,
+    ) -> Result<wire::providers::status::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let mut rails = Vec::with_capacity(self.rails.len());
+        for rail in &self.rails {
+            let descriptor = rail.describe();
+            let status = rail.status().await;
+            let mut wire = json!({
+                "rail": descriptor.id.as_str(),
+                "ready": status.ready,
+                "enrolment": descriptor.enrolment,
+                "credentialKinds": descriptor.credential_kinds,
+                "currencies": descriptor.currencies,
+                "promptsOwnerEachPayment": descriptor.prompts_owner_each_payment,
+            });
+            if let Some(detail) = status.detail.filter(|_| !status.ready) {
+                wire["detail"] = json!(bounded(detail, 200));
+            }
+            if let Some(test_mode) = status.test_mode {
+                wire["testMode"] = json!(test_mode);
+            }
+            rails.push(wire);
+        }
+        to_wire(json!({ "rails": rails }))
+    }
+
     /// `payments/retention/get`.
     pub async fn get_retention(
         &self,
