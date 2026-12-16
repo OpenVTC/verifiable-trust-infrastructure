@@ -934,8 +934,21 @@ fn create_vta_did(p: &dyn Prompter) -> Result<VtaDidInput, DynErr> {
                 (None, None, None, None)
             };
 
-            // Portability / pre-rotation are meaningless for a pre-signed log.
-            let (portable, pre_rotation_count) = if did_log_file.is_none() {
+            // Key assurance level (VTI-KEY-196): level 1 stays the default
+            // until the SDK that verifies a level-2 VTA's proof sets ships in
+            // a named release. The advanced modes are level 1 only.
+            let key_assurance_level = if advanced {
+                1
+            } else {
+                prompt_key_assurance_level(p)?
+            };
+
+            // Portability / pre-rotation are meaningless for a pre-signed log,
+            // and fixed for a level-2 identity (not portable, one committed
+            // update key: the `vta-key-roles` template).
+            let (portable, pre_rotation_count) = if key_assurance_level == 2 {
+                (false, 1)
+            } else if did_log_file.is_none() {
                 let portable = p.confirm(
                     "Make this DID portable (can move to a different domain later)?",
                     true,
@@ -974,6 +987,7 @@ fn create_vta_did(p: &dyn Prompter) -> Result<VtaDidInput, DynErr> {
                 // Self-registration with a third-party host is driven by an
                 // application (`vta_service::setup`), not this wizard.
                 hosting: None,
+                key_assurance_level,
             })
         }
         1 => Ok(VtaDidInput::CreateDidKey),
@@ -1004,6 +1018,28 @@ fn create_vta_did(p: &dyn Prompter) -> Result<VtaDidInput, DynErr> {
         }
         _ => Ok(VtaDidInput::Skip),
     }
+}
+
+/// Ask the key assurance level of the VTA's own did:webvh (VTI-KEY-196):
+/// level 1 (the default) or level 2, with what level 2 asks of everything
+/// around the VTA.
+fn prompt_key_assurance_level(p: &dyn Prompter) -> Result<u8, DynErr> {
+    eprintln!();
+    eprintln!(
+        "  \x1b[2mLevel 2 gives the VTA separate attestation (Ed25519 + ML-DSA-44),\n  \
+         operational, messaging and update keys, with pre-rotation on. Its credentials\n  \
+         and provisioning bundles carry a proof set, which only a vta-sdk with the\n  \
+         level-2 verifier accepts: choose it only when every consumer has that SDK.\n  \
+         Provisioning an integration from a level-2 VTA also needs a super-admin.\x1b[0m"
+    );
+    let options = [
+        "Level 1 — one key signs and updates (default; every SDK verifies it)",
+        "Level 2 — role-separated keys (consumers need the proof-set SDK)",
+    ];
+    Ok(match p.select("Key assurance level", &options, 0)? {
+        1 => 2,
+        _ => 1,
+    })
 }
 
 /// How this VTA presents the DIDs it creates, its own included (VTI-VTA-034,
@@ -2076,8 +2112,11 @@ mod tests {
                 ref signing_key_id,
                 ref ka_key_id,
                 ref hosting,
+                key_assurance_level,
             } => {
                 assert!(hosting.is_none());
+                // The advanced modes are level 1 only: not asked.
+                assert_eq!(key_assurance_level, 1);
                 assert_eq!(url, "https://t.example.com/dids/vta");
                 assert!(portable);
                 assert_eq!(pre_rotation_count, 2);
@@ -2088,6 +2127,116 @@ mod tests {
             }
             other => panic!("expected CreateWebvh, got {other:?}"),
         }
+    }
+
+    /// The scripted answers up to the VTA DID menu for a REST-only VTA with a
+    /// keyring seed and no messaging.
+    fn rest_only_answers_to_vta_did(dir: &str) -> Vec<Answer> {
+        vec![
+            text(&format!("{dir}/config.toml")),
+            text(""),                        // vta name (skip)
+            Answer::Labels(vec![REST_ITEM]), // services: REST only
+            text("0.0.0.0"),                 // host
+            text("8100"),                    // port
+            text("https://t.example.com"),   // REST URL
+            text("info"),                    // log level
+            Answer::Index(0),                // log format
+            #[cfg(feature = "tee")]
+            text(""), // TEE-only: remote DID resolver URL (skip)
+            text("28"),                      // audit retention
+            text(&format!("{dir}/data")),    // data dir
+            Answer::Bool(false),             // advanced server opts? no
+            Answer::Label("OS keyring"),
+            text("vta"), // keyring service
+        ]
+    }
+
+    /// VTI-KEY-196, decision B: level 2 is a choice in simple mode, and the
+    /// default stays level 1 (decision D). Choosing level 2 asks neither
+    /// portability nor pre-rotation (the `vta-key-roles` template fixes
+    /// both) and gives exactly what `key_assurance_level = 2` in a setup file
+    /// gives.
+    #[tokio::test]
+    async fn simple_mode_offers_level_two_and_defaults_to_level_one() {
+        // Level 2.
+        let mut answers = rest_only_answers_to_vta_did("/tmp/vta-golden-l2");
+        answers.extend([
+            Answer::Index(0),                       // VTA DID = create_webvh
+            text("https://t.example.com/dids/vta"), // webvh url
+            Answer::Index(0),                       // simple mode
+            Answer::Label("Level 2 — role-separated keys (consumers need the proof-set SDK)"),
+            Answer::Index(0),   // present the VTA's DIDs as did:webvh
+            Answer::Bool(true), // ...listing the did:scid alias
+        ]);
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
+            .await
+            .expect("gather should succeed")
+            .expect("gather should not cancel");
+        let VtaDidInput::CreateWebvh {
+            key_assurance_level,
+            portable,
+            pre_rotation_count,
+            ..
+        } = gathered.vta_did
+        else {
+            panic!("expected CreateWebvh, got {:?}", gathered.vta_did);
+        };
+        assert_eq!(key_assurance_level, 2);
+        assert!(!portable);
+        assert_eq!(pre_rotation_count, 1);
+        let from_file: VtaDidInput = toml::from_str(
+            r#"
+            kind = "create_webvh"
+            url = "https://t.example.com/dids/vta"
+            portable = false
+            key_assurance_level = 2
+            "#,
+        )
+        .expect("the setup file parses");
+        assert_eq!(
+            serde_json::to_value(&gathered.vta_did).unwrap(),
+            serde_json::to_value(&from_file).unwrap()
+        );
+
+        // The default answer is level 1, and a setup file that says nothing
+        // is level 1.
+        let mut answers = rest_only_answers_to_vta_did("/tmp/vta-golden-l1");
+        answers.extend([
+            Answer::Index(0),                       // VTA DID = create_webvh
+            text("https://t.example.com/dids/vta"), // webvh url
+            Answer::Index(0),                       // simple mode
+            Answer::Index(0),                       // key assurance: the default
+            Answer::Bool(true),                     // portable
+            text("1"),                              // pre-rotation count
+            Answer::Index(0),                       // present as did:webvh
+            Answer::Bool(true),                     // ...listing the alias
+        ]);
+        let gathered = gather_inputs(&ScriptedPrompter::new(answers), None, &test_host())
+            .await
+            .expect("gather should succeed")
+            .expect("gather should not cancel");
+        let VtaDidInput::CreateWebvh {
+            key_assurance_level,
+            ..
+        } = gathered.vta_did
+        else {
+            panic!("expected CreateWebvh, got {:?}", gathered.vta_did);
+        };
+        assert_eq!(key_assurance_level, 1);
+        let from_file: VtaDidInput = toml::from_str(
+            r#"
+            kind = "create_webvh"
+            url = "https://t.example.com/dids/vta"
+            "#,
+        )
+        .expect("the setup file parses");
+        assert!(matches!(
+            from_file,
+            VtaDidInput::CreateWebvh {
+                key_assurance_level: 1,
+                ..
+            }
+        ));
     }
 
     // -----------------------------------------------------------------

@@ -239,6 +239,9 @@ const NOT_SECRET_EXACT: &[&str] = &[
     // The VTC's record of the DID that owns the VTA key its OpenID4VP
     // verifier signs with (VTI-B084). A DID, not key material.
     "vta_key_owner",
+    // The key assurance level setup mints the VTA's own identity at
+    // (VTI-KEY-196): a number, 1 or 2, not key material.
+    "key_assurance_level",
 ];
 
 /// Words that, anywhere in a name, make it public material.

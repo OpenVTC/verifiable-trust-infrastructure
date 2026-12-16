@@ -157,6 +157,10 @@ mod policy;
 mod policy_gate;
 #[cfg(test)]
 mod produced_census;
+// The VTA's own identity minted at level 2 at first-boot setup, booted
+// (PQC step 9, slice 6).
+#[cfg(all(test, feature = "setup"))]
+mod own_level2_tests;
 // Every Type URI this workspace serves, sends or names is a pinned version
 // (`vti-specs`), or the gates that read the index fail open for it.
 #[cfg(feature = "webvh")]

@@ -5498,6 +5498,83 @@ mod tests {
         );
     }
 
+    /// VTI-KEY-196, VTI-KEY-150: the first boot of a VTA whose own did:webvh
+    /// setup minted at level 2 loads its keys by role from a document with no
+    /// level-1 convention in it — `operational` as the authentication key,
+    /// the first `messaging` key as the key-agreement key — and holds no
+    /// attestation key resident.
+    #[cfg(feature = "setup")]
+    #[tokio::test]
+    async fn boot_loads_a_fresh_level_two_identity_by_role() {
+        use crate::operations::did_webvh::key_roles::{OwnKeyRoleIdentity, create_own_identity};
+        let (mut state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            DIDCacheClient::new(
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+            )
+            .await
+            .unwrap(),
+        );
+        state.config.write().await.vta_did = None;
+        let did = {
+            let config = state.config.read().await;
+            let deps = crate::operations::did_webvh::CreateDidWebvhDeps::from_app_state(
+                &state,
+                &config,
+                state.did_resolver.as_ref().unwrap(),
+            );
+            create_own_identity(
+                &deps,
+                &state.dids_plans_ks,
+                &crate::setup::FirstBootAuthority::for_tests(),
+                OwnKeyRoleIdentity::new("https://vta.example/", Vec::new(), false),
+            )
+            .await
+            .expect("minted at level 2")
+            .did
+        };
+        let log = crate::webvh_store::get_did_log(&state.webvh_ks, &did)
+            .await
+            .unwrap()
+            .unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        let doc = &entry["state"];
+
+        let mut config = state.config.read().await.clone();
+        config.vta_did = Some(did.clone());
+        let auth = init_auth(
+            &config,
+            &state.key_engine,
+            &state.keys_ks,
+            &state.contexts_ks,
+            &state.audit_sink,
+            Some(&state.webvh_ks),
+            None,
+        )
+        .await;
+        assert_eq!(
+            auth.signing_vm_id.as_deref(),
+            doc["authentication"][0].as_str(),
+            "the operational key authenticates"
+        );
+        assert_eq!(
+            auth.ka_vm_id.as_deref(),
+            doc["keyAgreement"][0].as_str(),
+            "the messaging key agrees keys"
+        );
+        for id in doc["assertionMethod"].as_array().unwrap() {
+            assert!(
+                !auth.held_ids.iter().any(|h| id == h),
+                "an attestation key is never resident: {id}"
+            );
+        }
+        assert!(
+            auth.held_ids.iter().all(|h| !h.ends_with("#key-0")),
+            "{:?}",
+            auth.held_ids
+        );
+    }
+
     /// The VTA's own identity keys load through key custody's record door
     /// (rule 6): a signing record in the `vta` context whose path lies in
     /// another context's subtree is refused at boot and audited, rather than

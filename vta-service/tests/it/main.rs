@@ -30,6 +30,7 @@ mod context_reprovision;
 mod delegated_consent_e2e;
 mod did_resolve_trust_task;
 mod embedded_vta;
+mod first_boot_minter_census;
 mod hcp_demo;
 mod hosting_account_get;
 mod idempotency_trust_task;

@@ -779,6 +779,28 @@ pub enum VtaDidInput {
         /// Without it the DID is serverless: this VTA serves its own log.
         #[serde(default)]
         hosting: Option<HostingRegistrationInput>,
+        /// The key assurance level of the VTA's own identity: `1` (the
+        /// default) or `2` (VTI-KEY-196).
+        ///
+        /// Level 1 is one key: `#key-0` signs and updates the log, `#key-1`
+        /// agrees keys. Level 2 mints a key-role identity from the built-in
+        /// `vta-key-roles` template: separate `attestation` (Ed25519 +
+        /// ML-DSA-44), `operational`, `messaging` (X25519, plus ML-KEM-1024
+        /// when DIDComm is advertised and `[crypto] pq_hybrid_didcomm` is on)
+        /// and `update` keys, pre-rotation on, and `keyAssurance: {level: 2}`
+        /// in the document (VTI-KEY-197, VTI-KEY-223, VTI-KEY-224). Level 2
+        /// fixes `portable = false` and one committed update key, and refuses
+        /// the advanced modes (`did_document_file`, `did_log_file`,
+        /// `signing_key_id`, `ka_key_id`).
+        ///
+        /// Opt in only when every consumer of this VTA verifies proof sets
+        /// (vta-sdk with the level-2 verifier): a level-2 VTA signs its
+        /// credentials and provisioning bundles with every attestation key,
+        /// and an older SDK refuses them. Provisioning an integration from a
+        /// level-2 VTA also needs a super-admin, who alone holds
+        /// `sign-attestation` for the VTA's own identity.
+        #[serde(default = "default_key_assurance_level")]
+        key_assurance_level: u8,
     },
     /// Mint a new `did:webs` for the VTA (alpha; VTI-KEY-001): a key-role
     /// identity — distinct attestation, operational and messaging keys
@@ -825,6 +847,12 @@ struct AdvancedWebvhOptions {
 
 fn default_true() -> bool {
     true
+}
+
+/// Level 1 until the SDK that verifies a level-2 VTA's proof sets ships in a
+/// named release (decision D); then this becomes 2.
+fn default_key_assurance_level() -> u8 {
+    1
 }
 
 fn default_pre_rotation_count() -> u32 {
@@ -1290,6 +1318,7 @@ pub async fn apply_inputs(
             signing_key_id,
             ka_key_id,
             hosting,
+            key_assurance_level,
         } => {
             // Before minting anything: the path is part of what the SCID
             // commits to, so a host that would refuse it must be found out
@@ -1297,74 +1326,104 @@ pub async fn apply_inputs(
             if let Some(h) = hosting {
                 check_host_admits(url, h).await?;
             }
-            // Resolve the advanced-mode inputs (validated mutually exclusive in
-            // `validate_inputs`): a DID-document template file is parsed as
-            // JSON, a pre-signed log file is read verbatim.
-            let did_document = match did_document_file {
-                Some(path) => {
-                    let raw = std::fs::read_to_string(path).map_err(|e| {
-                        format!("read vta_did.did_document_file {}: {e}", path.display())
-                    })?;
-                    Some(
-                        serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
-                            format!("parse vta_did.did_document_file {}: {e}", path.display())
-                        })?,
-                    )
-                }
-                None => None,
-            };
-            let did_log =
-                match did_log_file {
+            let did = if *key_assurance_level == 2 {
+                // VTI-KEY-196: a key-role identity, minted through the
+                // creation path on first-boot authority. The advanced modes
+                // were refused in `validate_inputs`.
+                let didcomm = messaging.is_some() && inputs.services.didcomm;
+                let services = own_level2_services(
+                    &inputs.services,
+                    inputs.public_url.as_deref(),
+                    messaging.as_ref().map(|m| m.mediator_did.as_str()),
+                    didcomm,
+                    didcomm && wizard_config.crypto.pq_hybrid_didcomm,
+                );
+                let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
+                create_vta_did_webvh_level2(
+                    url,
+                    services,
+                    didcomm,
+                    &keys_ks,
+                    &imported_ks,
+                    &contexts_ks,
+                    &webvh_ks,
+                    &plans_ks,
+                    &did_templates_ks,
+                    &audit,
+                    &wizard_engine,
+                    &wizard_config,
+                    ui,
+                )
+                .await?
+            } else {
+                // Resolve the advanced-mode inputs (validated mutually exclusive in
+                // `validate_inputs`): a DID-document template file is parsed as
+                // JSON, a pre-signed log file is read verbatim.
+                let did_document = match did_document_file {
+                    Some(path) => {
+                        let raw = std::fs::read_to_string(path).map_err(|e| {
+                            format!("read vta_did.did_document_file {}: {e}", path.display())
+                        })?;
+                        Some(
+                            serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                                format!("parse vta_did.did_document_file {}: {e}", path.display())
+                            })?,
+                        )
+                    }
+                    None => None,
+                };
+                let did_log = match did_log_file {
                     Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
                         format!("read vta_did.did_log_file {}: {e}", path.display())
                     })?),
                     None => None,
                 };
-            let advanced = AdvancedWebvhOptions {
-                did_document,
-                did_log,
-                signing_key_id: signing_key_id.clone(),
-                ka_key_id: ka_key_id.clone(),
+                let advanced = AdvancedWebvhOptions {
+                    did_document,
+                    did_log,
+                    signing_key_id: signing_key_id.clone(),
+                    ka_key_id: ka_key_id.clone(),
+                };
+                let services = super::build_vta_additional_services(
+                    &inputs.services,
+                    inputs.public_url.as_deref(),
+                    // `#tsp` points at the DIDComm mediator resolved above.
+                    // `None` when messaging was skipped — then there is no
+                    // endpoint to advertise and the entry is dropped rather
+                    // than published empty.
+                    messaging.as_ref().map(|m| m.mediator_did.as_str()),
+                );
+                create_simple_webvh_did(
+                    "VTA",
+                    "vta",
+                    url,
+                    *portable,
+                    *pre_rotation_count,
+                    services,
+                    // `#vta-didcomm` is published only when this VTA actually
+                    // speaks DIDComm. A mediator alone is no longer sufficient
+                    // grounds: a TSP-only VTA configures one too (for `#tsp`),
+                    // and advertising DIDComm off the back of it would publish a
+                    // transport with no dispatcher behind it.
+                    /* add_mediator_service */
+                    messaging.is_some() && inputs.services.didcomm,
+                    /* template */ None,
+                    HashMap::new(),
+                    /* is_vta_identity */ true,
+                    /* did_method: `[dids]` */ None,
+                    advanced,
+                    ui,
+                    &keys_ks,
+                    &imported_ks,
+                    &contexts_ks,
+                    &webvh_ks,
+                    &audit,
+                    &did_templates_ks,
+                    &wizard_engine,
+                    &wizard_config,
+                )
+                .await?
             };
-            let services = super::build_vta_additional_services(
-                &inputs.services,
-                inputs.public_url.as_deref(),
-                // `#tsp` points at the DIDComm mediator resolved above.
-                // `None` when messaging was skipped — then there is no
-                // endpoint to advertise and the entry is dropped rather
-                // than published empty.
-                messaging.as_ref().map(|m| m.mediator_did.as_str()),
-            );
-            let did = create_simple_webvh_did(
-                "VTA",
-                "vta",
-                url,
-                *portable,
-                *pre_rotation_count,
-                services,
-                // `#vta-didcomm` is published only when this VTA actually
-                // speaks DIDComm. A mediator alone is no longer sufficient
-                // grounds: a TSP-only VTA configures one too (for `#tsp`),
-                // and advertising DIDComm off the back of it would publish a
-                // transport with no dispatcher behind it.
-                /* add_mediator_service */
-                messaging.is_some() && inputs.services.didcomm,
-                /* template */ None,
-                HashMap::new(),
-                /* is_vta_identity */ true,
-                /* did_method: `[dids]` */ None,
-                advanced,
-                ui,
-                &keys_ks,
-                &imported_ks,
-                &contexts_ks,
-                &webvh_ks,
-                &audit,
-                &did_templates_ks,
-                &wizard_engine,
-                &wizard_config,
-            )
-            .await?;
             if let Some(h) = hosting {
                 let service_state_ks = store.keyspace(crate::keyspaces::SERVICE_STATE)?;
                 let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
@@ -1387,7 +1446,6 @@ pub async fn apply_inputs(
             Some(did)
         }
     };
-
     if let Some(ref did) = vta_did {
         vta_ctx.did = Some(did.clone());
         vta_ctx.updated_at = std::time::SystemTime::from(Utc::now());
@@ -1749,9 +1807,37 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
         did_log_file,
         signing_key_id,
         ka_key_id,
+        key_assurance_level,
         ..
     } = &inputs.vta_did
     {
+        match key_assurance_level {
+            1 => {}
+            2 => {
+                // VTI-KEY-196: a level-2 identity is minted whole from the
+                // `vta-key-roles` template; nothing the advanced modes supply
+                // (a document shape, a pre-signed log, an existing key) has a
+                // place in it.
+                for (set, name) in [
+                    (did_document_file.is_some(), "did_document_file"),
+                    (did_log_file.is_some(), "did_log_file"),
+                    (signing_key_id.is_some(), "signing_key_id"),
+                    (ka_key_id.is_some(), "ka_key_id"),
+                ] {
+                    if set {
+                        errors.push(format!(
+                            "vta_did.{name} cannot be used with key_assurance_level = 2: a \
+                             level-2 VTA's keys and document come from the `vta-key-roles` \
+                             template; remove {name}, or set key_assurance_level = 1"
+                        ));
+                    }
+                }
+            }
+            n => errors.push(format!(
+                "vta_did.key_assurance_level = {n}: a VTA's own did:webvh is created at level 1 \
+                 or 2"
+            )),
+        }
         if *pre_rotation_count > crate::operations::did_webvh::MAX_PRE_ROTATION_COUNT {
             errors.push(format!(
                 "vta_did.pre_rotation_count = {pre_rotation_count} is unreasonably large (max {})",
@@ -2587,6 +2673,120 @@ async fn create_simple_webvh_did(
     Ok(final_did)
 }
 
+/// The services a level-2 VTA's own document advertises: exactly a level-1
+/// VTA's (`#tsp` and `#vta-rest` from [`super::build_vta_additional_services`],
+/// `#vta-didcomm` at the mediator when this VTA speaks DIDComm), in the
+/// canonical order (TSP > DIDComm > REST), with the hybrid post-quantum
+/// DIDComm profile accepted when `pq_hybrid` (the VTA holds the ML-KEM-1024
+/// key it is minted with, loaded at boot; `did_webvh::pq_accept`).
+pub(crate) fn own_level2_services(
+    services: &crate::config::ServicesConfig,
+    public_url: Option<&str>,
+    mediator_did: Option<&str>,
+    didcomm: bool,
+    pq_hybrid: bool,
+) -> Vec<serde_json::Value> {
+    let mut list = super::build_vta_additional_services(services, public_url, mediator_did)
+        .unwrap_or_default();
+    if didcomm && let Some(mediator) = mediator_did {
+        list.push(json!({
+            "id": "{DID}#vta-didcomm",
+            "type": "DIDCommMessaging",
+            "serviceEndpoint": [{
+                "accept": ["didcomm/v2"],
+                "uri": mediator,
+            }],
+        }));
+    }
+    let mut doc = json!({ "service": list });
+    crate::operations::protocol::document::sort_services_canonical(&mut doc);
+    if pq_hybrid {
+        vta_sdk::did_templates::set_pq_hybrid_accept(&mut doc, true);
+    }
+    match doc["service"].take() {
+        serde_json::Value::Array(list) => list,
+        _ => Vec::new(),
+    }
+}
+
+/// Mint this VTA's own did:webvh at key assurance level 2 (VTI-KEY-196)
+/// through `did_webvh::key_roles::create_own_identity`, on the first-boot
+/// authority only setup holds (VTI-VTA-008), and keep its log as level 1's
+/// is kept.
+#[allow(clippy::too_many_arguments)]
+async fn create_vta_did_webvh_level2(
+    url: &str,
+    services: Vec<serde_json::Value>,
+    ml_kem: bool,
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    plans_ks: &KeyspaceHandle,
+    did_templates_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    key_engine: &crate::keys::engine::KeyEngine,
+    config: &AppConfig,
+    ui: &dyn SetupUi,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use crate::operations::did_webvh::key_roles::{OwnKeyRoleIdentity, create_own_identity};
+
+    say!(
+        ui,
+        "\n  Creating the VTA's own did:webvh at key assurance level 2..."
+    );
+    let did_resolver = vta_sdk::resolver::shared_did_resolver_from_env().await?;
+    let no_bridge: Arc<crate::didcomm_bridge::DIDCommBridge> =
+        Arc::new(crate::didcomm_bridge::DIDCommBridge::placeholder());
+    let deps = operations::did_webvh::CreateDidWebvhDeps {
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        webvh_ks,
+        did_templates_ks,
+        audit,
+        key_engine,
+        config,
+        did_resolver: &did_resolver,
+        didcomm_bridge: &no_bridge,
+        acl_ks: None,
+        #[cfg(feature = "tsp")]
+        tsp: None,
+    };
+    let authority = super::FirstBootAuthority::setup();
+    let created = create_own_identity(
+        &deps,
+        plans_ks,
+        &authority,
+        OwnKeyRoleIdentity::new(url, services, ml_kem),
+    )
+    .await
+    .map_err(|e| format!("create the VTA's level-2 did:webvh: {e}"))?;
+
+    say!(ui, "  Created DID: {}", created.did);
+    if created.webvh_did != created.did {
+        say!(ui, "  Log:         {}", created.webvh_did);
+    }
+    say!(
+        ui,
+        "  Key assurance level 2: separate attestation, operational, messaging and update keys."
+    );
+    say!(
+        ui,
+        "  Consumers of this VTA need a vta-sdk that verifies proof sets, and provisioning an \
+         integration needs a super-admin."
+    );
+    let canonical = config.store.data_dir.join("did-logs").join("VTA-did.jsonl");
+    if let Some(log_path) = ui.did_log_path("VTA", &canonical) {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&log_path, &created.log_entry)?;
+        say!(ui, "  DID log:     {}", log_path.display());
+    }
+    Ok(created.did)
+}
+
 /// The id setup registers a did:webs VTA's hosting server under.
 #[cfg(feature = "webs")]
 use crate::operations::did_webs::DEFAULT_OWN_IDENTITY_SERVER_ID as DEFAULT_WEBS_SERVER_ID;
@@ -3192,6 +3392,250 @@ mod tests {
             Some(keys.authentication.record_id.as_str()),
             record.operational_key_id.as_deref()
         );
+    }
+
+    /// A setup that names a mediator this VTA speaks DIDComm through and a
+    /// REST URL, with the VTA's own did:webvh at `level` (None: the setting
+    /// left out).
+    #[cfg(feature = "keyring")]
+    fn own_webvh_inputs(root: &Path, keyring: &str, level: Option<u8>) -> WizardInputs {
+        let mut inputs = offline_inputs(root, keyring);
+        inputs.public_url = Some("https://vta.example.com".into());
+        inputs.services.rest = true;
+        inputs.services.didcomm = true;
+        inputs.messaging = MessagingInput::Existing {
+            did: "did:webvh:QmMediator:mediator.example.com".into(),
+            mediator_host: None,
+            setup_acl: false,
+        };
+        let mut vta_did = json!({
+            "kind": "create_webvh",
+            "url": "https://vta.example.com/dids/vta",
+        });
+        if let Some(level) = level {
+            vta_did["key_assurance_level"] = json!(level);
+        }
+        inputs.vta_did = serde_json::from_value(vta_did).expect("vta_did input");
+        inputs
+    }
+
+    /// The stored first log entry's document and parameters of `did`.
+    #[cfg(feature = "keyring")]
+    async fn own_log_entry(webvh_ks: &KeyspaceHandle, did: &str) -> serde_json::Value {
+        let log_did = crate::webvh_store::log_did_for(webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| did.to_string());
+        let log = crate::webvh_store::get_did_log(webvh_ks, &log_did)
+            .await
+            .unwrap()
+            .expect("the log is stored");
+        let first = log.lines().next().expect("one entry");
+        serde_json::from_str(first).expect("a JSON log entry")
+    }
+
+    /// VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224, VTI-VTA-008:
+    /// `key_assurance_level = 2` mints the VTA's own did:webvh from the
+    /// `vta-key-roles` template through the key-role creation path —
+    /// attestation (Ed25519 + ML-DSA-44), operational, messaging (X25519 +
+    /// ML-KEM-1024, DIDComm being advertised with the hybrid profile) and
+    /// update keys, each bound to its role, pre-rotation on, `keyAssurance`
+    /// level 2 declared — marks it raised so it is read strictly from the
+    /// first boot, and leaves the in-memory own keys the role keys:
+    /// operational authenticates, messaging agrees keys.
+    #[cfg(feature = "keyring")]
+    #[tokio::test]
+    async fn setup_mints_a_level_two_did_webvh_vta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = own_webvh_inputs(dir.path(), "vta-test-level2-webvh", Some(2));
+        validate_inputs(&inputs).expect("validates");
+        apply_inputs(inputs, &SilentUi).await.expect("setup");
+
+        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+        let vta_did = config.vta_did.clone().expect("vta_did");
+        assert!(vta_did.starts_with("did:webvh:"), "{vta_did}");
+
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        let keys_ks = store
+            .keyspace(crate::keyspaces::KEYS)
+            .unwrap()
+            .with_encryption(key);
+        let contexts_ks = store
+            .keyspace(crate::keyspaces::CONTEXTS)
+            .unwrap()
+            .with_encryption(key);
+
+        let entry = own_log_entry(&webvh_ks, &vta_did).await;
+        let doc = &entry["state"];
+        assert_eq!(doc["keyAssurance"]["level"], 2, "{doc:#}");
+        assert!(
+            entry["parameters"]["nextKeyHashes"]
+                .as_array()
+                .is_some_and(|h| h.len() == 1),
+            "pre-rotation is on: {entry:#}"
+        );
+        assert_eq!(entry["parameters"]["portable"], false);
+        assert!(
+            !doc.to_string().contains("#key-0"),
+            "no level-1 convention in a level-2 document: {doc:#}"
+        );
+        // Linked to its did:scid as `[dids]` says by default (VTI-KEY-166).
+        assert!(
+            doc["alsoKnownAs"].as_array().is_some_and(|a| a
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.starts_with("did:scid:")))),
+            "{doc:#}"
+        );
+
+        // Every key is bound to its role.
+        let role_of = |vm: &str| {
+            let keys_ks = keys_ks.clone();
+            let vm = vm.to_string();
+            async move {
+                crate::operations::dids::role_keys::binding(&keys_ks, &vm)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{vm} is bound"))
+                    .role
+            }
+        };
+        let ids = |rel: &str| -> Vec<String> {
+            doc[rel]
+                .as_array()
+                .unwrap_or_else(|| panic!("{rel}: {doc:#}"))
+                .iter()
+                .map(|v| v.as_str().expect("a reference").to_string())
+                .collect()
+        };
+        let auth = ids("authentication");
+        assert_eq!(auth.len(), 1, "{doc:#}");
+        assert_eq!(role_of(&auth[0]).await, "operational");
+        let assertion = ids("assertionMethod");
+        assert_eq!(assertion.len(), 2, "Ed25519 + ML-DSA-44: {doc:#}");
+        for vm in &assertion {
+            assert_eq!(role_of(vm).await, "attestation");
+        }
+        let agreement = ids("keyAgreement");
+        assert_eq!(agreement.len(), 2, "X25519 + ML-KEM-1024: {doc:#}");
+        for vm in &agreement {
+            assert_eq!(role_of(vm).await, "messaging");
+        }
+
+        // DIDComm with the hybrid profile, then REST, in canonical order.
+        let services: Vec<&str> = doc["service"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(services, ["DIDCommMessaging", "VTARest"], "{doc:#}");
+        let accept = doc["service"][0]["serviceEndpoint"][0]["accept"].to_string();
+        assert!(accept.contains("didcomm/v2;env=pq-hybrid"), "{accept}");
+
+        // Read strictly from the first boot (#3342), and the context holds
+        // the identity.
+        assert!(
+            crate::webvh_store::own_raised(&webvh_ks, &vta_did)
+                .await
+                .unwrap()
+        );
+        let ctx = crate::contexts::get_context(&contexts_ks, "vta")
+            .await
+            .unwrap()
+            .expect("vta context");
+        assert_eq!(ctx.did.as_deref(), Some(vta_did.as_str()));
+
+        // The own keys the VTA loads: operational authenticates and seals,
+        // messaging agrees keys, attestation signs.
+        let keys = crate::self_keys::self_keys(&vta_did, Some(&webvh_ks), None).await;
+        assert_eq!(keys.authentication.vm_id, auth[0]);
+        assert_eq!(keys.key_agreement.expect("messaging").vm_id, agreement[0]);
+        assert_eq!(keys.signing.vm_id, assertion[0]);
+        let (strict, _) = crate::self_keys::self_keys_strict(&vta_did, Some(&webvh_ks), None)
+            .await
+            .expect("a strict read of the stored document");
+        assert_eq!(strict.authentication.vm_id, auth[0]);
+    }
+
+    /// Decision D: the setting left out is level 1 — the single-key document
+    /// every released SDK verifies, no `keyAssurance`, no raise marker.
+    #[cfg(feature = "keyring")]
+    #[tokio::test]
+    async fn the_default_setup_is_still_level_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = own_webvh_inputs(dir.path(), "vta-test-level1-default", None);
+        apply_inputs(inputs, &SilentUi).await.expect("setup");
+
+        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+        let vta_did = config.vta_did.clone().expect("vta_did");
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        let entry = own_log_entry(&webvh_ks, &vta_did).await;
+        let doc = &entry["state"];
+        assert!(doc.get("keyAssurance").is_none(), "{doc:#}");
+        assert!(doc.to_string().contains("#key-0"), "{doc:#}");
+        assert!(
+            !crate::webvh_store::own_raised(&webvh_ks, &vta_did)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// A did:key dev VTA stays level 1: the level is a setting of
+    /// `create_webvh` only, and a did:key VTA's own keys are its one key,
+    /// with no raise marker and nothing read from a log.
+    #[cfg(feature = "keyring")]
+    #[tokio::test]
+    async fn a_did_key_vta_stays_level_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut inputs = own_webvh_inputs(dir.path(), "vta-test-didkey-level1", Some(2));
+        inputs.vta_did = VtaDidInput::CreateDidKey;
+        apply_inputs(inputs, &SilentUi).await.expect("setup");
+
+        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+        let vta_did = config.vta_did.clone().expect("vta_did");
+        assert!(vta_did.starts_with("did:key:z6Mk"), "{vta_did}");
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        assert!(
+            !crate::webvh_store::own_raised(&webvh_ks, &vta_did)
+                .await
+                .unwrap()
+        );
+        let keys = crate::self_keys::self_keys(&vta_did, Some(&webvh_ks), None).await;
+        assert_eq!(keys.signing.vm_id, keys.authentication.vm_id, "one key");
+    }
+
+    /// Level 2 takes nothing from the advanced modes, and there is no level 3
+    /// or 0 for a VTA's own identity.
+    #[cfg(feature = "keyring")]
+    #[test]
+    fn level_two_refuses_the_advanced_modes_and_other_levels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut inputs = own_webvh_inputs(dir.path(), "vta-test-level2-advanced", Some(2));
+        if let VtaDidInput::CreateWebvh { did_log_file, .. } = &mut inputs.vta_did {
+            *did_log_file = Some("did.jsonl".into());
+        }
+        let err = validate_inputs(&inputs).expect_err("refused").to_string();
+        assert!(
+            err.contains("did_log_file") && err.contains("key_assurance_level = 2"),
+            "{err}"
+        );
+        for level in [0u8, 3] {
+            let inputs = own_webvh_inputs(dir.path(), "vta-test-level-n", Some(level));
+            let err = validate_inputs(&inputs).expect_err("refused").to_string();
+            assert!(err.contains("key_assurance_level"), "{err}");
+        }
     }
 
     /// did:webs is alpha and off by default: setup names the switch.
