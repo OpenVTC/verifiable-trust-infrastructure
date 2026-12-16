@@ -20,7 +20,8 @@
 //! ([`vtc_target::connect_for_tasks`]). The VTC authorizes each from the
 //! signer's own ACL entry at the moment it runs.
 
-use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime};
+
 use clap::Subcommand;
 use serde_json::Value;
 use vta_cli_common::render::{DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json};
@@ -278,7 +279,7 @@ pub async fn run(
             expires.as_deref(),
             replaces.as_deref(),
             &valid_for,
-            chrono::Utc::now(),
+            affinidi_time::now(),
         )
         .await?;
         let text = serde_json::to_string_pretty(&doc)?;
@@ -308,10 +309,20 @@ const AUTHORIZE_TYPE: &str = "https://trusttasks.org/spec/auth/signing-key/autho
 
 /// A duration flag, through the one parser both CLIs use
 /// (`vta_cli_common::duration`, #2589): `N[s|m|h|d|w]`, or seconds.
-fn parse_duration(s: &str) -> CliResult<chrono::TimeDelta> {
+fn parse_duration(s: &str) -> CliResult<Duration> {
     let secs = vta_cli_common::duration::parse_duration_secs(s)?;
-    let secs = i64::try_from(secs).map_err(|_| format!("`{s}` is too long"))?;
-    Ok(chrono::TimeDelta::seconds(secs))
+    // chrono's `TimeDelta` held at most `i64::MAX` milliseconds.
+    if secs > i64::MAX as u64 / 1000 {
+        return Err(format!("`{s}` is too long").into());
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// `now + duration` for the flag `s`, refused rather than overflowing.
+fn after(now: SystemTime, s: &str) -> CliResult<SystemTime> {
+    now.checked_add(parse_duration(s)?)
+        .filter(|at| vta_sdk::tt_time::rfc3339_secs(*at).is_ok())
+        .ok_or_else(|| format!("`{s}` is too long").into())
 }
 
 /// The identity's signed terms of one signing-key enrolment: exactly the
@@ -328,7 +339,7 @@ async fn authorize_key_document(
     expires: Option<&str>,
     replaces: Option<&str>,
     valid_for: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> CliResult<serde_json::Value> {
     if !signing_key_did.starts_with("did:key:") {
         return Err(format!(
@@ -348,9 +359,8 @@ async fn authorize_key_document(
         terms["deviceLabel"] = serde_json::json!(label);
     }
     if let Some(expires) = expires {
-        let at = now + parse_duration(expires)?;
-        terms["expiresAt"] =
-            serde_json::json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        let at = after(now, expires)?;
+        terms["expiresAt"] = serde_json::json!(vta_sdk::tt_time::stamp_secs(at));
     }
     if let Some(replaces) = replaces {
         terms["replaces"] = serde_json::json!(replaces);
@@ -359,7 +369,7 @@ async fn authorize_key_document(
         vta_sdk::trust_task_sign::build_unsigned(AUTHORIZE_TYPE, terms, key.holder_did(), vtc_did)
             .map_err(|e| format!("could not build the authorization: {e}"))?;
     doc.issued_at = Some(vta_sdk::tt_time::stamp(now));
-    doc.expires_at = Some(vta_sdk::tt_time::stamp(now + parse_duration(valid_for)?));
+    doc.expires_at = Some(vta_sdk::tt_time::stamp(after(now, valid_for)?));
     vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, key)
         .await
         .map_err(|e| format!("could not sign the authorization: {e}"))?;
@@ -553,10 +563,13 @@ async fn run_command(command: AccessCommands, vtc: &Connected, keyring_key: &str
 }
 
 /// `now + duration` for an `--expires` value.
-fn expiry_from_now(s: &str) -> CliResult<DateTime<Utc>> {
+fn expiry_from_now(s: &str) -> CliResult<SystemTime> {
+    let too_far = || format!("--expires {s} is too far away");
     let secs = vta_cli_common::duration::parse_duration_secs(s)?;
-    let secs = i64::try_from(secs).map_err(|_| format!("--expires {s} is too far away"))?;
-    Ok(Utc::now() + chrono::TimeDelta::seconds(secs))
+    affinidi_time::now()
+        .checked_add(Duration::from_secs(secs))
+        .filter(|at| vta_sdk::tt_time::rfc3339_offset(*at).is_ok())
+        .ok_or_else(|| too_far().into())
 }
 
 /// Print a `{entry: …}` reply, or its JSON.
@@ -679,9 +692,7 @@ mod tests {
     async fn an_authorization_is_the_identitys_signed_terms() {
         let identity = profile_key(1);
         let bridge = profile_key(2);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-07T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = affinidi_time::parse_rfc3339("2026-11-07T00:00:00Z").unwrap();
         let doc = authorize_key_document(
             &identity,
             "did:web:vtc.example.com",
@@ -715,7 +726,7 @@ mod tests {
     #[tokio::test]
     async fn an_authorization_refuses_what_could_never_enrol() {
         let identity = profile_key(1);
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         for (did, why) in [
             ("did:webvh:abc:example.com:x", "not a did:key"),
             (identity.holder_did(), "act as itself"),
@@ -728,7 +739,14 @@ mod tests {
             assert!(err.contains(why), "{err}");
         }
         assert!(parse_duration("30x").is_err());
-        assert_eq!(parse_duration("2w").unwrap(), chrono::TimeDelta::weeks(2));
+        assert_eq!(
+            parse_duration("2w").unwrap(),
+            Duration::from_secs(14 * 24 * 3600)
+        );
+        assert!(
+            after(now, "999999999999w").is_err(),
+            "refused, never a panic"
+        );
     }
 
     /// `--now` proceeds only on the subject's DID typed back — or, landing an

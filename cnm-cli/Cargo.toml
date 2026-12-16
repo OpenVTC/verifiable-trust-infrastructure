@@ -50,7 +50,7 @@ vti-voting = { path = "../vti-voting", version = "0.42" }
 # `cnm vetting bootstrap-pgp`: parse an OpenPGP keyring, verify third-party
 # certifications and cleartext-signed link statements.
 pgp = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # A fresh identifier for each sealed storage credential (`storage.rs`).
 uuid = { workspace = true }
 # `storage.rs`: a did:webs community publishes its key as a JWK (`x`, base64url).

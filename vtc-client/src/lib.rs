@@ -83,7 +83,6 @@
 //! ([`VtcClient::submit_join`] / [`VtcClient::submit_join_as`], which sign
 //! their own document and need no token).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Re-exported so a caller can name the holder key without also depending on
@@ -482,7 +481,8 @@ pub struct MemberRecord {
     pub role: String,
     #[serde(default)]
     pub label: Option<String>,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: std::time::SystemTime,
     /// Index of the member's revocation slot in the community status list, when
     /// allocated.
     #[serde(default)]
@@ -525,7 +525,8 @@ pub struct JoinRequestSummary {
     pub applicant_did: String,
     /// Wire status: `"pending"`, `"approved"`, `"rejected"`, `"withdrawn"`.
     pub status: String,
-    pub submitted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub submitted_at: std::time::SystemTime,
 }
 
 /// Outcome of approving or rejecting a join request.
@@ -766,7 +767,8 @@ pub struct VettingRevocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the community recorded the notice.
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: std::time::SystemTime,
     /// `needsReview` when a current member was admitted on the statement, else
     /// `noAdmission`.
     pub review_state: String,
@@ -2762,6 +2764,43 @@ mod tests {
             client.remove_member("did:key:x", Some("reason")).await,
             Err(VtcError::NotAuthenticated)
         ));
+    }
+
+    /// The instants in a member row and a withdrawal row re-serialize as
+    /// chrono's serde wrote a `DateTime<Utc>`: `Z`, 0/3/6/9 fractional digits,
+    /// an offset spelling normalised to UTC.
+    #[test]
+    fn wire_instants_keep_the_form_chrono_wrote() {
+        for (sent, written) in [
+            ("2026-06-23T00:00:00Z", "2026-06-23T00:00:00Z"),
+            ("2026-06-23T00:00:00.123456Z", "2026-06-23T00:00:00.123456Z"),
+            ("2026-06-23T00:00:00.5Z", "2026-06-23T00:00:00.500Z"),
+            ("2026-06-23T02:00:00+02:00", "2026-06-23T00:00:00Z"),
+        ] {
+            let m: MemberRecord = serde_json::from_value(serde_json::json!({
+                "did": "did:key:z", "role": "member", "joinedAt": sent
+            }))
+            .unwrap();
+            assert_eq!(serde_json::to_value(&m).unwrap()["joinedAt"], written);
+
+            let row: VettingRevocation = serde_json::from_value(serde_json::json!({
+                "issuer": "did:key:zCarol",
+                "statementId": "urn:uuid:s1",
+                "statementDigestMultibase": "zDigest",
+                "recordedAt": sent,
+                "reviewState": "noAdmission",
+            }))
+            .unwrap();
+            assert_eq!(serde_json::to_value(&row).unwrap()["recordedAt"], written);
+        }
+        let member = serde_json::json!({
+            "did": "did:key:z", "role": "member", "label": null,
+            "joinedAt": "2026-06-23T00:00:00.250Z", "statusListIndex": null,
+            "currentVmcId": null, "personhood": false,
+            "joinedViaInvitation": false, "extensions": null
+        });
+        let m: MemberRecord = serde_json::from_value(member.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&m).unwrap(), member);
     }
 
     #[test]
