@@ -3092,7 +3092,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                 vtc_audit::AuditEvent::EmergencyBootstrapInvoked(
                                     vtc_audit::EmergencyBootstrapData {
                                         operator_hostname: pending.operator_hostname.clone(),
-                                        invoked_at: pending.invoked_at,
+                                        invoked_at: pending.invoked_at.into(),
                                     },
                                 ),
                             )
@@ -3160,7 +3160,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                     role: w.role.clone(),
                                     contexts: w.contexts.clone(),
                                     operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at,
+                                    invoked_at: w.invoked_at.into(),
                                 },
                             ),
                         )

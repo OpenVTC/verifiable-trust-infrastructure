@@ -155,10 +155,13 @@ pub async fn run_keys_seeds_list(
         eprintln!("  Status:      {status}");
         eprintln!(
             "  Created:     {}",
-            format_local_datetime(record.created_at)
+            format_local_datetime(record.created_at.into())
         );
         if let Some(retired_at) = record.retired_at {
-            eprintln!("  Retired:     {}", format_local_datetime(retired_at));
+            eprintln!(
+                "  Retired:     {}",
+                format_local_datetime(retired_at.into())
+            );
         }
         if record.seed_hex.is_some() {
             eprintln!("  Storage:     archived in local store");

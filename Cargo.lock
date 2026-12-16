@@ -11714,7 +11714,6 @@ dependencies = [
  "argon2 0.6.0",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "hex",
  "rand 0.10.2",
  "serde",
@@ -11804,9 +11803,9 @@ dependencies = [
 name = "vta-external"
 version = "0.49.0"
 dependencies = [
+ "affinidi-time",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "hex",
  "hmac 0.13.0",
  "rand 0.10.2",
@@ -11901,9 +11900,9 @@ dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
  "affinidi-tdk",
+ "affinidi-time",
  "base64 0.23.1",
  "bip39",
- "chrono",
  "ed25519-dalek 3.0.0",
  "hex",
  "hkdf 0.13.0",
@@ -11943,7 +11942,6 @@ dependencies = [
  "affinidi-tdk",
  "affinidi-time",
  "anyhow",
- "chrono",
  "clap",
  "ed25519-dalek 3.0.0",
  "multibase",
@@ -12257,8 +12255,8 @@ name = "vta-support"
 version = "0.63.0"
 dependencies = [
  "aes-gcm 0.11.1",
+ "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek 3.0.0",
  "hex",
  "hkdf 0.13.0",
@@ -12281,13 +12279,14 @@ dependencies = [
 name = "vta-sweepers"
 version = "0.61.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "vta-audit",
  "vta-keyspaces",
+ "vta-sdk",
  "vta-vault",
  "vti-common",
 ]
@@ -12298,6 +12297,7 @@ version = "0.65.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
+ "affinidi-time",
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-dynamodb",
@@ -12306,7 +12306,6 @@ dependencies = [
  "base64 0.23.1",
  "bip39",
  "cbc 0.2.1",
- "chrono",
  "ciborium",
  "didwebvh-rs",
  "hex",
@@ -12413,7 +12412,7 @@ dependencies = [
 name = "vtc-audit"
 version = "0.22.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "hex",
  "hmac 0.13.0",
  "serde",
@@ -12697,8 +12696,8 @@ dependencies = [
 name = "vti-mcp-common"
 version = "0.1.0"
 dependencies = [
+ "affinidi-time",
  "axum",
- "chrono",
  "getrandom 0.4.3",
  "reqwest",
  "rmcp",

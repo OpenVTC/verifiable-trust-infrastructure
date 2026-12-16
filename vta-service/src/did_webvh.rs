@@ -532,7 +532,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -636,7 +636,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -719,7 +719,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )

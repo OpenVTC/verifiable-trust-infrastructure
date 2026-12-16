@@ -30,7 +30,6 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -66,8 +65,11 @@ const INTERNAL_KEY_PREFIX: &str = "internal:";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreProvenance {
     pub restore_id: String,
-    pub applied_at: DateTime<Utc>,
-    pub staged_at: DateTime<Utc>,
+    /// Stored as chrono's serde form (RFC 3339, `Z`), as before.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub applied_at: std::time::SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub staged_at: std::time::SystemTime,
     pub staged_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_did: Option<String>,
@@ -244,7 +246,7 @@ impl ReadyRestore {
 
         let provenance = RestoreProvenance {
             restore_id: meta.restore_id.clone(),
-            applied_at: Utc::now(),
+            applied_at: affinidi_time::now(),
             staged_at: meta.staged_at,
             staged_by: meta.staged_by.clone(),
             source_did: payload.config.vta_did.clone(),

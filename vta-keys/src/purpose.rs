@@ -88,7 +88,7 @@ mod tests {
     use vta_sdk::keys::{KeyOrigin, KeyStatus, KeyType};
 
     fn legacy(key_id: &str) -> KeyRecord {
-        let now = chrono::Utc::now();
+        let now = affinidi_time::now();
         KeyRecord {
             owner: None,
             owner_handle: None,
@@ -103,8 +103,8 @@ mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 

@@ -28,11 +28,8 @@ use vti_common::store::KeyspaceHandle;
 /// every record, each of which holds a whole response, and which over vsock
 /// is one frame that stops fitting (#2626).
 pub async fn sweep_expired(idempotency_ks: &KeyspaceHandle) -> Result<(), AppError> {
-    let count = vti_common::idempotency::sweep_expired(
-        idempotency_ks,
-        std::time::SystemTime::from(chrono::Utc::now()),
-    )
-    .await?;
+    let count =
+        vti_common::idempotency::sweep_expired(idempotency_ks, affinidi_time::now()).await?;
     if count.unreadable > 0 {
         debug!(
             unreadable = count.unreadable,
@@ -62,7 +59,7 @@ pub async fn sweep_expired_logged(idempotency_ks: &KeyspaceHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use std::time::{Duration, SystemTime};
     use vti_common::config::StoreConfig;
     use vti_common::idempotency::{CacheEntry, EntryState, IdempotencyClass};
     use vti_common::store::Store;
@@ -81,8 +78,17 @@ mod tests {
         (ks, dir)
     }
 
-    fn entry(key: &str, expires_in: Duration) -> CacheEntry {
-        let now = chrono::Utc::now();
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A record expiring `expires_in` from now, or that long ago when
+    /// `expired`.
+    fn entry(key: &str, expires_in: Duration, expired: bool) -> CacheEntry {
+        let now = affinidi_time::now();
+        let expires_at: SystemTime = if expired {
+            now - expires_in
+        } else {
+            now + expires_in
+        };
         CacheEntry {
             state: EntryState::Completed,
             idempotency_key: key.into(),
@@ -91,8 +97,8 @@ mod tests {
             response_headers: vec![],
             response_body: b"{}".to_vec(),
             class: IdempotencyClass::NonDestructive,
-            created_at: std::time::SystemTime::from(now),
-            expires_at: std::time::SystemTime::from(now + expires_in),
+            created_at: now,
+            expires_at,
         }
     }
 
@@ -101,13 +107,13 @@ mod tests {
         let (ks, _d) = temp_ks();
         ks.insert(
             format!("{RECORD_PREFIX}aa:live").into_bytes(),
-            &entry("live", Duration::hours(1)),
+            &entry("live", HOUR, false),
         )
         .await
         .expect("insert");
         ks.insert(
             format!("{RECORD_PREFIX}aa:dead").into_bytes(),
-            &entry("dead", -Duration::hours(1)),
+            &entry("dead", HOUR, true),
         )
         .await
         .expect("insert");

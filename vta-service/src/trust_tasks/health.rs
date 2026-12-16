@@ -191,8 +191,8 @@ pub(super) async fn handle_restore_status(
                 .unwrap_or(p.staged_by)
         };
         let mut record = serde_json::json!({
-            "appliedAt": rfc3339(p.applied_at),
-            "stagedAt": rfc3339(p.staged_at),
+            "appliedAt": rfc3339(p.applied_at.into()),
+            "stagedAt": rfc3339(p.staged_at.into()),
             "stagedBy": staged_by,
             "targetEnvironment": p.target_environment.to_string(),
         });
@@ -422,8 +422,8 @@ mod tests {
         let (state, _dir) = build_signing_test_app_state().await;
         let provenance = vta_backup::restore::RestoreProvenance {
             restore_id: "restore-1".into(),
-            applied_at: chrono::Utc::now(),
-            staged_at: chrono::Utc::now(),
+            applied_at: chrono::Utc::now().into(),
+            staged_at: chrono::Utc::now().into(),
             staged_by: "did:key:z6MkStager".into(),
             source_did: Some("did:webvh:QmOld:vta-old.example.com".into()),
             source_environment: Some(
@@ -480,8 +480,8 @@ mod tests {
         let (state, _dir) = build_signing_test_app_state().await;
         let provenance = vta_backup::restore::RestoreProvenance {
             restore_id: "restore-cli".into(),
-            applied_at: chrono::Utc::now(),
-            staged_at: chrono::Utc::now(),
+            applied_at: chrono::Utc::now().into(),
+            staged_at: chrono::Utc::now().into(),
             staged_by: "cli:setup".into(),
             source_did: Some("did:webvh:QmOld:vta-old.example.com".into()),
             source_environment: None,

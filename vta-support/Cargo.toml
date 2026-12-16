@@ -33,7 +33,7 @@ vti-common = { path = "../vti-common", version = "0.88", features = ["encryption
 vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["sealed-transfer"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
