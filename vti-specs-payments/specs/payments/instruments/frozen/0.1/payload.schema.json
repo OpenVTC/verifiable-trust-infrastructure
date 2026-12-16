@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/instruments/frozen/0.1",
+  "title": "Payments — Instrument Frozen — payload",
+  "description": "One-way notice from a Wallet to an instrument's owner: the instrument was stopped with payments/freeze. There is no #response form. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "label",
+    "freeze",
+    "credentialsRevoked"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument that was frozen."
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The owner's name for it."
+    },
+    "lastFour": {
+      "type": "string",
+      "pattern": "^[0-9]{4}$",
+      "description": "The last four digits of the card, when known. Exactly four; never more."
+    },
+    "freeze": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/FreezeMark",
+      "description": "Who froze it, when, and the reason they gave."
+    },
+    "credentialsRevoked": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000,
+      "description": "How many payments ended because the freeze revoked their unused credential."
+    }
+  }
+}

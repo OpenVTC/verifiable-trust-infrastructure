@@ -1984,7 +1984,8 @@ When adding a flow, add it here and a line to the root index.
   never holds a credential. The subsystem is `vta-payments`
   (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
   is the spine's half: it authenticates and describes the caller, the
-  subsystem decides. Twenty-seven draft tasks, pinned in `vti-specs-payments`
+  subsystem decides. Twenty-seven draft tasks (and one notice the VTA sends,
+  `instruments/frozen`), pinned in `vti-specs-payments`
   under a provisional authority (`trust-tasks.affinidi.com`), are served
   behind the feature.
 - **Invariants to preserve**: the seven `payment-*` capabilities are
@@ -2034,7 +2035,11 @@ When adding a flow, add it here and a line to the root index.
   ever reduce what can be spent. It is also the one payments task that
   proceeds without its audit row (it fails towards stopped) and it asks the
   rails to revoke unused credentials; never copy that to a task that can
-  start spending. `handle_pay` puts a payment to its owner
+  start spending. A freeze the request placed is told to the owner with
+  one signed `payments/instruments/frozen` (`approval::notify_frozen`),
+  pushed like any document to a device, after the instrument is stopped:
+  never make the freeze wait for it, and never send one for a freeze sent
+  again while one stands. `handle_pay` puts a payment to its owner
   only when the answer's `next` is `awaitingApproval`, never on the payment's
   state: one waiting on a stopped card answers `tryLater` and must not
   prompt.

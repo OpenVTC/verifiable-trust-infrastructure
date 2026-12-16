@@ -213,8 +213,14 @@ The owner can also decide without a device prompt, with
   while paused stays paused, and becomes frozen, not active, when the owner
   resumes it; `unfreeze` lifts the freeze only. The owner sees who froze the
   card, when and why in the card's `freeze` member (`pnm payments cards
-  show`). Nobody else is shown it. The owner is not notified of a freeze
-  yet.
+  show`). Nobody else is shown it.
+
+  **The owner is told.** When a freeze is placed, the VTA sends the owner
+  one signed notice (`payments/instruments/frozen`) naming the card, who
+  froze it, when, the reason and how many tokens were revoked. It goes to
+  the owner's device the way approval requests do, and wakes it. The freeze
+  never waits for the notice, a repeated freeze sends none, and a wallet
+  app that displays it does not exist yet.
 - **A receipt** (`payments/receipts/get`): the seller's receipt for one
   payment, as the VTA kept it, for anyone who may see that payment. It is the
   seller's own text.

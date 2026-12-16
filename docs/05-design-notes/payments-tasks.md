@@ -174,6 +174,22 @@ growing an allowlist.
     real router, `cargo nextest run -p vta-service --features payments --test
     it -E 'test(payments_client)'`. `pnm payments` itself has not been run
     against a live VTA.
+- [x] **W8 — Freeze, after review** (2026-12-16, four decisions).
+  - A freeze asks each rail to revoke the credential of every payment under
+    way; an unused one ends the payment and returns its budget, a charged one
+    runs its course (`credentialsRevoked`).
+  - A freeze fails towards stopped: it proceeds without its audit row or a
+    reachable rail, with a `security_alert`. Design note §5, *Which way a
+    task fails*, classifies every task; `cancel`, `mandates/revoke`,
+    `instruments/suspend` and `credentials/revoke` are candidates for the
+    same rule and are not decided.
+  - Unfreezing follows the instrument's approval rules: without rules that
+    all say `never`, it is put to the owner's device and lifted only on an
+    approval with a verified proof (`payment.instrument.unfreeze`).
+  - The owner is told of a freeze by a one-way signed notice the VTA sends,
+    `payments/instruments/frozen/0.1` (pinned; 28 pins, 27 served).
+  - Open: no wallet app sends proofs or shows the notice yet, so a card with
+    default rules cannot be unfrozen in practice until one does.
 - [ ] **W7 — What deletions do.** Decided at the payment, not at the
   deletion, so a deletion by any path (a task, the offline CLI, a restore)
   binds the next payment with no hook to forget.

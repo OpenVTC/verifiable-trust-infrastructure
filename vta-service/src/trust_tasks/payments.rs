@@ -43,6 +43,8 @@ pub(super) mod uris {
     pub(crate) const TRANSACTIONS_EXPORT: &str = t::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1;
     pub(crate) const FREEZE: &str = t::TASK_PAYMENTS_FREEZE_0_1;
     pub(crate) const UNFREEZE: &str = t::TASK_PAYMENTS_UNFREEZE_0_1;
+    /// Sent to an instrument's owner; never served.
+    pub(crate) const INSTRUMENTS_FROZEN: &str = t::TASK_PAYMENTS_INSTRUMENTS_FROZEN_0_1;
     pub(crate) const TRANSACTIONS_ANNOTATE: &str = t::TASK_PAYMENTS_TRANSACTIONS_ANNOTATE_0_1;
     pub(crate) const TRANSACTIONS_FLAG: &str = t::TASK_PAYMENTS_TRANSACTIONS_FLAG_0_1;
     pub(crate) const RETENTION_SET: &str = t::TASK_PAYMENTS_RETENTION_SET_0_1;
@@ -156,7 +158,39 @@ handler!(
 handler!(handle_mandates_list, mandates::list, list_mandates);
 handler!(handle_scope_set, scope::set, set_scope, chrono::Utc::now());
 handler!(handle_receipts_get, receipts::get, receipt);
-handler!(handle_freeze, freeze, freeze, chrono::Utc::now());
+
+/// `payments/freeze/0.1`. A freeze this request placed is told to the
+/// instrument's owner (`approval::notify_frozen`), after the instrument is
+/// stopped and whatever becomes of the notice.
+pub(super) async fn handle_freeze(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    let payload: vti_specs::affinidi::payments::freeze::v0_1::Payload = match parse_payload(&doc) {
+        Ok(payload) => payload,
+        Err(refusal) => return refusal,
+    };
+    let acts_in = |context: &str| auth.has_context_access(context);
+    let caller = Caller {
+        did: &auth.did,
+        capabilities: capabilities(state, auth).await,
+        acts_in: &acts_in,
+        channel: TRANSPORT_TRUST_TASK,
+    };
+    let now = chrono::Utc::now();
+    match state.payments.service.freeze(&caller, &payload, now).await {
+        Ok(response) => {
+            let answer = serde_json::to_value(&response).unwrap_or(Value::Null);
+            if let Some(instrument) = answer["instrument"]["instrumentId"].as_str() {
+                let revoked = answer["credentialsRevoked"].as_u64().unwrap_or(0);
+                approval::notify_frozen(state, instrument, &auth.did, now, revoked).await;
+            }
+            success_response(&doc, response)
+        }
+        Err(error) => refuse(&doc, error),
+    }
+}
 
 /// `payments/unfreeze/0.1`. Where the instrument's rules ask for a proof
 /// that its owner is present, nothing is lifted here: the unfreeze is put to

@@ -56,6 +56,13 @@ digest = "sha256:42ea8d8516e7d8fbff4401927f3580dda5f7d78643ddbad3d8ebd0329920ce6
 
 [[task]]
 source = "affinidi"
+slug = "payments/instruments/frozen"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/frozen/0.1"
+digest = "sha256:ec70eca3bbe919174ad9a2552a28b8f51af1fdaded9efdc51e5a72ec4d1cf6b3"
+
+[[task]]
+source = "affinidi"
 slug = "payments/instruments/get"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"

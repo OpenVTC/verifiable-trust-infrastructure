@@ -1271,3 +1271,39 @@ async fn a_card_whose_rules_never_ask_for_proof_is_unfrozen_by_its_owners_reques
     assert_eq!(lifted["instrument"]["status"], "active");
     assert!(consent_requests(&state).is_empty());
 }
+
+#[tokio::test]
+async fn the_owner_is_told_once_when_their_card_is_frozen() {
+    let (state, _dir, id, _request) = waiting_world().await;
+    let agent = claims(AGENT, Role::Application);
+    let freeze = || {
+        doc(
+            uris::FREEZE,
+            json!({"instrumentId": id, "reason": "odd requests"}),
+        )
+    };
+    crate::messaging::push::take_pushes(&state);
+    ok(&handle_freeze(&state, &agent, freeze()).await);
+    let notices: Vec<_> = crate::messaging::push::take_pushes(&state)
+        .into_iter()
+        .filter(|push| push.body["type"] == uris::INSTRUMENTS_FROZEN)
+        .collect();
+    assert_eq!(notices.len(), 1, "one notice, to the owner");
+    assert_eq!(notices[0].recipient_did, did_for_seed(OWNER_SEED).0);
+    let notice = &notices[0].body;
+    assert_eq!(notice["payload"]["instrumentId"], id.as_str(), "{notice:#}");
+    assert_eq!(notice["payload"]["freeze"]["by"], AGENT);
+    assert_eq!(notice["payload"]["freeze"]["reason"], "odd requests");
+    assert_eq!(notice["payload"]["credentialsRevoked"], 0);
+    assert!(notice["proof"].is_object(), "signed by the VTA: {notice:#}");
+    // No card number, and nothing about a payment.
+    assert!(notice["payload"].get("reference").is_none());
+
+    // A freeze sent again while one stands tells nobody.
+    ok(&handle_freeze(&state, &agent, freeze()).await);
+    assert!(
+        crate::messaging::push::take_pushes(&state)
+            .iter()
+            .all(|push| push.body["type"] != uris::INSTRUMENTS_FROZEN)
+    );
+}

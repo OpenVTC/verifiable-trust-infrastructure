@@ -204,6 +204,79 @@ async fn raise(
     }
 }
 
+/// Tell an instrument's owner it was frozen (`payments/instruments/frozen`).
+/// Only for the freeze this request placed: the one standing was made by
+/// `by` at `at`. A freeze sent again while one stands tells nobody. Best
+/// effort: the instrument is already stopped, and its `freeze` member is the
+/// record.
+pub(super) async fn notify_frozen(
+    state: &AppState,
+    instrument: &str,
+    by: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    revoked: u64,
+) {
+    let standing = match state.payments.service.standing_freeze(instrument).await {
+        Ok(Some(standing)) if standing.frozen_by == by && standing.frozen_at == at => standing,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, "freeze not read; its owner was not told");
+            return;
+        }
+    };
+    let mut payload = json!({
+        "instrumentId": standing.instrument_id,
+        "label": standing.label,
+        "freeze": { "by": standing.frozen_by, "at": rfc3339(standing.frozen_at) },
+        "credentialsRevoked": revoked,
+    });
+    if let Some(four) = &standing.last_four {
+        payload["lastFour"] = json!(four);
+    }
+    if let Some(reason) = &standing.reason {
+        payload["freeze"]["reason"] = json!(reason);
+    }
+    // Sent only as the specification's own shape.
+    type Notice = vti_specs::affinidi::payments::instruments::frozen::v0_1::Payload;
+    if let Err(error) = serde_json::from_value::<Notice>(payload.clone()) {
+        tracing::error!(%error, "a freeze notice is not its specification's shape; not sent");
+        return;
+    }
+    let vta_did = state.config.read().await.vta_did.clone();
+    let mut doc = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": uris::INSTRUMENTS_FROZEN,
+        "recipient": standing.owner,
+        "issuedAt": rfc3339(chrono::Utc::now()),
+        "payload": payload,
+    });
+    if let Some(did) = vta_did {
+        doc["issuer"] = json!(did);
+    }
+    if !super::super::sign_outbound_request(state, &mut doc).await {
+        tracing::warn!("a freeze notice could not be signed; its owner was not told");
+        return;
+    }
+    #[cfg(any(feature = "didcomm", feature = "tsp"))]
+    match super::super::step_up::push_to_device(
+        state,
+        &standing.owner,
+        &doc,
+        vti_common::trust_task_push::ATTEMPT_WINDOW,
+    )
+    .await
+    {
+        // Queued for the owner; whether it arrived is the delivery layer's.
+        super::super::step_up::DevicePush::Queued { .. } => {
+            tracing::debug!("a freeze notice was queued for the instrument's owner")
+        }
+        super::super::step_up::DevicePush::NoRoute { .. } => {
+            tracing::warn!("no route to an instrument's owner; they were not told of its freeze")
+        }
+        super::super::step_up::DevicePush::Refused => {}
+    }
+}
+
 /// The effect of lifting a freeze, as the owner's device shows it.
 pub(crate) const EFFECT_UNFREEZE: &str = "payment.instrument.unfreeze";
 

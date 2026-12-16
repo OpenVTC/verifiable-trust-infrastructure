@@ -1,0 +1,40 @@
+[
+  {
+    "note": "No `freeze` member: the notice exists to say who stopped the instrument and when.",
+    "payload": {
+      "instrumentId": "ins_7f3k2m",
+      "label": "Everyday card",
+      "lastFour": "4242",
+      "credentialsRevoked": 1
+    }
+  },
+  {
+    "note": "More than four digits of the card.",
+    "payload": {
+      "instrumentId": "ins_7f3k2m",
+      "label": "Everyday card",
+      "lastFour": "424242",
+      "freeze": {
+        "by": "did:web:agent.example",
+        "at": "2026-12-16T12:00:00Z",
+        "reason": "The agent was asked to pay a seller it does not know."
+      },
+      "credentialsRevoked": 1
+    }
+  },
+  {
+    "note": "Unknown member: a notice says nothing about any payment.",
+    "payload": {
+      "instrumentId": "ins_7f3k2m",
+      "label": "Everyday card",
+      "lastFour": "4242",
+      "freeze": {
+        "by": "did:web:agent.example",
+        "at": "2026-12-16T12:00:00Z",
+        "reason": "The agent was asked to pay a seller it does not know."
+      },
+      "credentialsRevoked": 1,
+      "reference": "order-1"
+    }
+  }
+]

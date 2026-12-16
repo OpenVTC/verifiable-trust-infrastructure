@@ -551,6 +551,9 @@ const READ_VERBS: &[&str] = &[
     // `rooms/changed`: a host's one-way signal; `rooms/keys/changed`: the VTA passing one
     // on to the client that watched. Neither changes anything a client could ask for.
     "changed",
+    // `payments/instruments/frozen`: the VTA's one-way notice to an instrument's owner
+    // that it was frozen. Sent by the VTA, never asked of it; it changes nothing.
+    "frozen",
     "list",
     "get",
     "get-many",

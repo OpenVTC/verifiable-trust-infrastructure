@@ -5678,6 +5678,15 @@ pub const TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1: &str = spec_uri!(
     "https://trust-tasks.affinidi.com/spec/payments/credentials/revoke/0.1"
 );
 
+/// `payments/instruments/frozen/0.1`: the VTA tells an instrument's owner it
+/// was frozen. Sent, never served, so it is not in [`PAYMENTS_URIS`] or
+/// `ALL_URIS`.
+pub const TASK_PAYMENTS_INSTRUMENTS_FROZEN_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::instruments::frozen::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/instruments/frozen/0.1"
+);
+
 /// Every `payments/*` URI in this module.
 pub const PAYMENTS_URIS: &[&str] = &[
     TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1,
