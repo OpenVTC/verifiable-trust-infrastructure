@@ -796,6 +796,7 @@ mod tests {
         assert_eq!(key.public_key_bytes, sk.verifying_key().to_bytes().to_vec());
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// A `did:peer` resolves with **no resolver configured**, which is the point.
     ///
     /// Its keys are in its identifier, so this needs no network — and a verifier configured
@@ -938,6 +939,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// VTI-KEY-022, did:peer: a V key is listed under authentication and
     /// assertionMethod only, and an E key under keyAgreement only — so the
     /// E key signs for nothing and the V key cannot invoke a capability.
@@ -984,6 +986,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// End to end: a Trust Task proof declaring a purpose its key is not
     /// listed under is refused, although the signature itself is genuine.
     #[tokio::test]
