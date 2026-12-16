@@ -519,9 +519,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-admin"
-version = "0.65.0"
+version = "0.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c5d4f88ab2e0df3e613f72b36aa2466332ce1172e9a68c7bb1155617ace774d"
+checksum = "e8712abf66a8ffc8e18ff935056bcb2a110ba6f1cbe3e8db603cacdc5b6ee4aa"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-common",
@@ -599,9 +599,9 @@ dependencies = [
 
 [[package]]
 name = "affinidi-messaging-mediator-tui"
-version = "0.65.0"
+version = "0.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "372db48ebd1c5a1db6417765d6d12a07c51145367884347be570ed1023914631"
+checksum = "c9e186738fa0ff51cc6a94b87bb399f558d30294ddffefd1f1f2916288ac661a"
 dependencies = [
  "affinidi-messaging-mediator-admin",
  "affinidi-time",
@@ -3457,7 +3457,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10323,7 +10323,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
