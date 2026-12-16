@@ -193,6 +193,7 @@ impl H {
 
 /// The response is the specification's: every member it declares, none it
 /// does not (the generated type denies unknown members).
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conforms(r: &Value) {
     serde_json::from_value::<vta_sdk::specs::vta::dids::create::v1_4::Response>(r.clone())
         .unwrap_or_else(|e| panic!("not a vta/dids/create/1.4 response: {e}\n{r:#}"));

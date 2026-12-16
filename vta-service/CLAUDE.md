@@ -867,6 +867,47 @@ When adding a flow, add it here and a line to the root index.
   committed change (a revocation), stay best effort: failing those protects
   nobody.
 
+### Cryptographic posture (`vta/dids/posture/set/1.0`, `create/1.5`)
+- **What**: a key-role identity's posture — `classical`, `hybrid` or `pq`
+  (`vta/dids/_shared/0.5` CONVENTIONS §21) — set as one log entry: the suite's
+  keys minted, retired keys retired for good, the DIDComm `accept` lists
+  rendered, pre-rotation on, and `cryptoPosture` declared **only** when the
+  whole suite is published. `create/1.5`'s `posture` (absent: `[crypto]
+  posture`, else classical) starts an identity in one. `pnm did-mgmt dids
+  posture --did <did> classical|hybrid|pq` previews, then applies the
+  previewed plan by its `previewId`.
+- **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
+  the service never trusts a serialised `RoleKeyChange` (the own identity's
+  apply recomputes it). The VTA's own DID is refused
+  (`vta/dids:ownIdentityPostureUnsupported`, naming
+  `own_raise::apply_own_role_change`); did:webs, a TSP service under
+  hybrid/pq (no mlkem768x25519 key type), level 3 and a level-1 raise are
+  `postureUnsupported`; `pq` while the own identity does not reach the hybrid
+  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is refused at
+  config load (and by `apply` at boot) while
+  `vti_common::config::PQ_POSTURE_AVAILABLE` is off — it needs Trust Task
+  proof sets (framework #57); the per-request `pqRequired` is defence in depth,
+  and a compile-time assertion makes turning the switch on replace it with the
+  ML-DSA proof check. Never let a config value boot a VTA that then refuses
+  its own operator. The
+  operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
+  `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
+  publishes the whole suite and declares `cryptoPosture`. Trust Task requests
+  and replies stay single Ed25519: never require or emit an ML-DSA proof on a
+  Trust Task document, and never apply the published-algorithm rule
+  (VTI-KEY-222, attestation only) to authentication proofs, until proof sets
+  land in vta-sdk (`dids_posture_tests` holds this). Never change an existing attestation key's
+  algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
+  `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
+  `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
+  explicit value may only raise.
+- **Code**: `vta-key-roles/src/posture.rs`,
+  `vta-service/src/operations/did_webvh/key_roles_posture.rs`,
+  `vta-service/src/trust_tasks/dids_posture.rs`,
+  `vti-common/src/config.rs` (`CryptoPolicyConfig`),
+  `vta_sdk::client::VtaClient::set_did_posture`,
+  `vta-cli-common/src/commands/webvh.rs` (`cmd_did_posture`).
+
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
   human decision?" One rule list keyed on **Trust Task type URI**, carried

@@ -40,6 +40,7 @@ fn without_unlisted_keys(mut v: Value) -> Value {
 
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conform(doc: &TrustTask<Value>, v: Value) -> Result<Value, serde_json::Error> {
     if is_1_2(doc) {
         serde_json::from_value::<vti_specs::vta::dids::keys::list::v1_2::Response>(v)
@@ -54,6 +55,7 @@ fn conform(doc: &TrustTask<Value>, v: Value) -> Result<Value, serde_json::Error>
 }
 
 /// `vta/dids/keys/list/1.1` and `1.2`.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 pub(super) async fn handle_keys_list(
     state: &AppState,
     auth: &AuthClaims,

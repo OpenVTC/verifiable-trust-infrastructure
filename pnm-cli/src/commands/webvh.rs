@@ -136,6 +136,23 @@ pub(crate) async fn run(
             debug_assert!(remove);
             webvh::cmd_webvh_did_xwing_key_remove(client, &did, label, no_confirm).await
         }
+        WebvhCommands::PostureDid {
+            did,
+            posture,
+            attestation_key_type,
+            reason,
+            no_confirm,
+        } => {
+            webvh::cmd_did_posture(
+                client,
+                &did,
+                &posture,
+                attestation_key_type,
+                reason,
+                no_confirm,
+            )
+            .await
+        }
         WebvhCommands::MlKemKeyDid {
             did,
             list,
@@ -145,6 +162,7 @@ pub(crate) async fn run(
             label,
             no_confirm,
         } => {
+            webvh::print_ml_kem_key_replacement(&did);
             let key = (list || remove).then_some(list);
             let pq = (pq_hybrid || no_pq_hybrid).then_some(pq_hybrid);
             webvh::cmd_webvh_did_ml_kem_key(client, &did, key, pq, label, no_confirm).await

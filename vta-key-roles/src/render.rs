@@ -279,8 +279,11 @@ fn with_terms(context: Option<&Value>) -> Value {
         Some(other) => vec![other.clone()],
     };
     entries.retain(|e| {
-        !e.as_object()
-            .is_some_and(|o| o.contains_key("keyRoles") || o.contains_key("keyAssurance"))
+        !e.as_object().is_some_and(|o| {
+            o.contains_key("keyRoles")
+                || o.contains_key("keyAssurance")
+                || o.contains_key("cryptoPosture")
+        })
     });
     if !entries.iter().any(|e| e.as_str() == Some(MULTIKEY_CONTEXT)) {
         entries.push(json!(MULTIKEY_CONTEXT));
@@ -451,7 +454,21 @@ pub fn render(
     }
 
     let key_assurance = key_assurance_value(assurance)?;
-    let context = with_terms(doc.get("@context"));
+    let mut context = with_terms(doc.get("@context"));
+    // A declared posture's term sits beside the key-role terms (CONVENTIONS
+    // §21.1); only a document declaring one carries it, so every other
+    // document renders as it did.
+    if doc.contains_key("cryptoPosture")
+        && let Some(terms) = context
+            .as_array_mut()
+            .and_then(|a| a.last_mut())
+            .and_then(Value::as_object_mut)
+    {
+        terms.insert(
+            "cryptoPosture".into(),
+            crate::posture::crypto_posture_term(),
+        );
+    }
     doc.insert("@context".into(), context);
     doc.insert("verificationMethod".into(), Value::Array(methods));
     for rel in RELATIONSHIPS {

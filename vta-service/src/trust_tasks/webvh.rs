@@ -980,7 +980,7 @@ pub(crate) async fn own_pq_hybrid(state: &AppState) -> Option<operations::did_we
         .clone()
         .map(|vta_did| operations::did_webvh::OwnPqHybrid {
             vta_did,
-            enabled: config.crypto.pq_hybrid_didcomm,
+            enabled: config.crypto.own_pq_hybrid_didcomm(),
         })
 }
 

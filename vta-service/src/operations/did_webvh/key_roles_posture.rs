@@ -1,0 +1,884 @@
+//! `vta/dids/posture/set/1.0` under the did:webvh profile: move an identity to
+//! a cryptographic posture — `classical`, `hybrid` or `pq` — as one version
+//! (`vta/dids/_shared/0.5` CONVENTIONS §21.7). Preview, then apply, over the
+//! shared key-role log append (`key_role_append`), as `vta/dids/keys/add` is.
+//!
+//! The plan is `vta_key_roles::posture::plan`, pure: which keys each role
+//! mints, carries and retires, the DIDComm `accept` lists and the
+//! declaration. This module mints what it names (held `pending` in the plan,
+//! CONVENTIONS §6), renders the next document
+//! (`vta_key_roles::posture::render_change`) and stores the preview.
+//!
+//! What it does not do yet, refused rather than half-done:
+//!
+//! - **The VTA's own identity.** Its keys are the running VTA's: a change of
+//!   them goes through the own-identity path (`own_raise`), which is to gain
+//!   `own_raise::apply_own_role_change` for a posture change. Until then the
+//!   own identity is refused with [`OWN_IDENTITY_POSTURE_REFUSAL`], the plan
+//!   attached for display (`details.change`) — never as an input: the
+//!   own-identity path recomputes the plan from the document it holds.
+//! - **A level-1 identity** asked for `hybrid` or `pq` (conformance item 3):
+//!   the raise is `vta/dids/upgrade`'s machinery, whose signing door admits the
+//!   level-1 key only for an upgrade plan (`keys::sign`, `role_keys::
+//!   is_raise_plan`). Refused with `postureUnsupported`, naming the raise to
+//!   run first.
+//! - **`mlkem768x25519`** and **the operational ML-DSA-65 key**: see
+//!   `vta_key_roles::posture`.
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use vta_key_roles::KeyRoleRefusal;
+use vta_key_roles::plan::{
+    DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
+    requires_bound_step_up,
+};
+use vta_key_roles::posture::{
+    CryptoPosture, OWN_IDENTITY_CLASSICAL, POSTURE_UNSUPPORTED, PlanOptions, PostureRefusal,
+    RoleKeyChange,
+};
+use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyRequest};
+use vta_key_roles::{RoleKey, registry};
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+
+use super::key_role_append::{
+    self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
+    commitment_of, committed_update_key, read_head, refuse_in_flight,
+};
+use super::key_roles::{APPLY_LEASE_SECS, derived_protection, role_key_view};
+use crate::auth::AuthClaims;
+use crate::error::AppError;
+use crate::operations::dids::plans::{PlanStore, PreviewError};
+use crate::operations::dids::role_keys::{MintError, bindings_for, mint_pending};
+use crate::operations::dids::{self, DidStores};
+use crate::webvh_store;
+
+/// The audit action of every posture change and its refusals (conformance
+/// item 9).
+pub const DID_POSTURE_SET_ACTION: &str = "did.posture.set";
+
+const CHANNEL: &str = "trust-task";
+
+const NOT_FOUND: &str = "vta/dids:notFound";
+const VERSION_CONFLICT: &str = "vta/dids:versionConflict";
+const PREVIEW_STALE: &str = "vta/dids:previewStale";
+const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
+
+/// The refusal of a posture change of the VTA's own identity, naming the path
+/// that is to carry it.
+pub(crate) const OWN_IDENTITY_POSTURE_REFUSAL: &str = "the VTA's own identity changes posture \
+     only through the own-identity path, which re-keys the running VTA with the document it \
+     publishes; that path (own_raise::apply_own_role_change) is not in this build yet, so the \
+     own identity's posture is set with [crypto] posture and its keys are changed with \
+     vta/dids/upgrade/1.3 or vta/dids/keys/add (ML-KEM-1024) until it is. Nothing was minted";
+
+/// The outcome of a posture request.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRolePosture {
+    /// A preview; `held` when the request asked to apply and the plan needs
+    /// its bound step-up first.
+    Previewed { response: Value, held: bool },
+    /// The plan named by `previewId` waits for its bound step-up.
+    AwaitingStepUp(Box<Plan>),
+    /// Applied (or, for a posture already held, nothing to publish).
+    Applied(Value),
+}
+
+/// Why a posture request did nothing.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum KeyRolePostureError {
+    /// A `vta/dids` family code.
+    Refused {
+        code: &'static str,
+        message: String,
+        details: Option<Value>,
+    },
+    /// `permissionDenied`.
+    Denied(String),
+    /// The VTA's own identity: its plan, for display only.
+    OwnIdentity { message: String, change: Value },
+    /// Anything else.
+    App(AppError),
+}
+
+impl From<AppError> for KeyRolePostureError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl From<KeyRoleRefusal> for KeyRolePostureError {
+    fn from(r: KeyRoleRefusal) -> Self {
+        Self::Refused {
+            code: r.code(),
+            message: r.to_string(),
+            details: r.details(),
+        }
+    }
+}
+
+impl From<RoleKeyRefusal> for KeyRolePostureError {
+    fn from(r: RoleKeyRefusal) -> Self {
+        refused(r.code(), r.to_string())
+    }
+}
+
+impl From<MintError> for KeyRolePostureError {
+    fn from(e: MintError) -> Self {
+        match e {
+            MintError::Refused(r) => r.into(),
+            MintError::Store(e) => Self::App(e),
+        }
+    }
+}
+
+impl From<vta_key_roles::RenderError> for KeyRolePostureError {
+    fn from(e: vta_key_roles::RenderError) -> Self {
+        match e.code() {
+            Some(code) => refused(code, e.to_string()),
+            None => Self::App(AppError::Internal(e.to_string())),
+        }
+    }
+}
+
+impl From<PostureRefusal> for KeyRolePostureError {
+    fn from(e: PostureRefusal) -> Self {
+        let details = match &e {
+            PostureRefusal::Unsupported { missing, .. } => Some(json!({ "missing": missing })),
+            _ => None,
+        };
+        match e.code() {
+            Some(code) => Self::Refused {
+                code,
+                message: e.to_string(),
+                details,
+            },
+            None => Self::App(AppError::Validation(e.to_string())),
+        }
+    }
+}
+
+fn refused(code: &'static str, message: impl Into<String>) -> KeyRolePostureError {
+    KeyRolePostureError::Refused {
+        code,
+        message: message.into(),
+        details: None,
+    }
+}
+
+fn not_found(did: &str) -> KeyRolePostureError {
+    refused(
+        NOT_FOUND,
+        format!("no identity {did} is held here that you may change"),
+    )
+}
+
+fn in_progress(why: impl Into<String>) -> KeyRolePostureError {
+    refused(ROTATION_IN_PROGRESS, why)
+}
+
+struct Request<'a> {
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+    posture: CryptoPosture,
+    attestation_key_type: Option<KeyType>,
+    label: Option<String>,
+    dry_run: bool,
+    preview_id: Option<&'a str>,
+    expected_version_id: Option<&'a str>,
+}
+
+fn read_request<'a>(
+    raw: &'a Value,
+    type_uri: &'a str,
+    did: &'a str,
+) -> Result<Request<'a>, KeyRolePostureError> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str);
+    let posture: CryptoPosture = s("posture")
+        .ok_or_else(|| AppError::Validation("posture: classical, hybrid or pq".into()))?
+        .parse()
+        .map_err(AppError::Validation)?;
+    let attestation_key_type = match raw.get("attestationKeyType") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value::<KeyType>(v.clone())
+                .map_err(|e| AppError::Validation(format!("attestationKeyType: {e}")))?,
+        ),
+    };
+    Ok(Request {
+        raw,
+        type_uri,
+        did,
+        posture,
+        attestation_key_type,
+        label: s("label").map(str::to_string),
+        dry_run: raw.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
+        preview_id: s("previewId"),
+        expected_version_id: s("expectedVersionId"),
+    })
+}
+
+/// `vta/dids/posture/set/1.0`, audited as [`DID_POSTURE_SET_ACTION`] —
+/// refusals included.
+pub async fn set_posture(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    raw: &Value,
+) -> Result<KeyRolePosture, KeyRolePostureError> {
+    let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
+    let posture = raw.get("posture").and_then(Value::as_str).unwrap_or("");
+    let outcome = set(deps, stores, auth, type_uri, did, raw).await;
+    let (result, detail) = match &outcome {
+        Ok(KeyRolePosture::Applied(r)) => (
+            "success",
+            format!(
+                "posture={posture} previewId={} newVersionId={}",
+                raw.get("previewId").and_then(Value::as_str).unwrap_or(""),
+                r["newVersionId"].as_str().unwrap_or("")
+            ),
+        ),
+        Ok(KeyRolePosture::Previewed { held: true, .. } | KeyRolePosture::AwaitingStepUp(_)) => (
+            "pending",
+            format!("posture={posture} held for the plan-bound step-up"),
+        ),
+        Ok(KeyRolePosture::Previewed { response, .. }) => (
+            "success",
+            format!(
+                "posture={posture} preview={}",
+                response["preview"]["previewId"].as_str().unwrap_or("")
+            ),
+        ),
+        Err(KeyRolePostureError::Refused { code, .. }) => {
+            ("denied", format!("posture={posture} code={code}"))
+        }
+        Err(KeyRolePostureError::Denied(_)) => {
+            ("denied", format!("posture={posture} code=permissionDenied"))
+        }
+        Err(KeyRolePostureError::OwnIdentity { .. }) => (
+            "denied",
+            format!("posture={posture} the VTA's own identity"),
+        ),
+        Err(KeyRolePostureError::App(e)) => ("failure", format!("posture={posture} error={e}")),
+    };
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        DID_POSTURE_SET_ACTION,
+        &auth.did,
+        Some(did),
+        result,
+        Some(CHANNEL),
+        None,
+        Some(&detail),
+    )
+    .await;
+    outcome
+}
+
+// Turning the switch on means replacing the refusal below with the proof check.
+const _: () = assert!(
+    !vti_common::config::PQ_POSTURE_AVAILABLE,
+    "PQ_POSTURE_AVAILABLE is on: replace refuse_unless_pq_protected (and create 1.5's \
+     pqRequired) with the verifying ML-DSA proof check"
+);
+
+/// `vta/dids:pqRequired` (CONVENTIONS §21.5): under `[crypto] posture =
+/// "pq"` a request must carry a verifying ML-DSA proof. Defence in depth only:
+/// such a config is refused at load while
+/// [`vti_common::config::PQ_POSTURE_AVAILABLE`] is off, and this build
+/// verifies no ML-DSA proof on a Trust Task, so a `pq` setting that reached
+/// here anyway refuses rather than serving on a classical proof alone.
+pub(crate) fn refuse_unless_pq_protected(
+    config: &crate::config::AppConfig,
+) -> Result<(), KeyRolePostureError> {
+    if config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq) {
+        return Err(refused(
+            vta_key_roles::posture::PQ_REQUIRED,
+            "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA proof: \
+             this build verifies none on a Trust Task yet, so it changes no identity's posture \
+             while [crypto] posture = \"pq\". Set [crypto] posture = \"hybrid\" to make the \
+             change",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the VTA's own identity reaches a `pq` identity: its document
+/// speaks the hybrid DIDComm envelope (`ownIdentityClassical`, §21.5).
+///
+/// TODO(crypto-posture): read the own identity's posture with the shared
+/// classifier (`affinidi-did-common`'s `crypto_posture`, §21.1 item 4) once
+/// the TDK publishes it, and enforce the own posture on inbound traffic there.
+async fn own_identity_reaches_pq(deps: &AppendDeps<'_>) -> Result<bool, AppError> {
+    let Some(own) = deps.config.vta_did.as_deref() else {
+        return Ok(false);
+    };
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, own).await? else {
+        return Ok(false);
+    };
+    Ok(read_head(deps.webvh_ks, &log_did)
+        .await?
+        .is_some_and(|head| vta_key_roles::posture::reaches_pq_hybrid(&head.document)))
+}
+
+async fn set(
+    deps: &AppendDeps<'_>,
+    stores: DidStores<'_>,
+    auth: &AuthClaims,
+    type_uri: &str,
+    did: &str,
+    raw: &Value,
+) -> Result<KeyRolePosture, KeyRolePostureError> {
+    let Some(summary) = dids::get(stores, auth, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(context_id) = summary.context_id.clone() else {
+        return Err(not_found(did));
+    };
+    // Every posture change can mint or retire `attestation` keys and moves
+    // the update authority: a super-admin's.
+    if !auth.is_super_admin() {
+        return Err(KeyRolePostureError::Denied(format!(
+            "setting the cryptographic posture of {did} needs the super-admin role"
+        )));
+    }
+    let request = read_request(raw, type_uri, did)?;
+    refuse_unless_pq_protected(deps.config)?;
+    if summary.method == "webs" {
+        return Err(refused(
+            POSTURE_UNSUPPORTED,
+            format!(
+                "{did} is a did:webs identity, whose key event log this VTA does not yet change \
+                 by posture; its posture stays as created"
+            ),
+        ));
+    }
+    if request.posture.is_post_quantum() {
+        vta_key_roles::require_eligible(summary.method)?;
+    }
+    if !matches!(summary.method, "webvh" | "scid:vh") {
+        return Err(KeyRoleRefusal::MethodNotEligible {
+            method: summary.method.to_string(),
+            missing: None,
+        }
+        .into());
+    }
+    if request.posture == CryptoPosture::Pq && !own_identity_reaches_pq(deps).await? {
+        return Err(refused(
+            OWN_IDENTITY_CLASSICAL,
+            format!(
+                "{did} would accept only the post-quantum DIDComm envelope, and this VTA's own \
+                 identity does not speak it, so the VTA could no longer reach {did}. Give the \
+                 VTA's own identity an ML-KEM-1024 key-agreement key \
+                 (`pnm did-mgmt dids keys add --role messaging --key-type mlkem1024` on it) with \
+                 [crypto] posture = \"hybrid\" first, or set `hybrid` here"
+            ),
+        ));
+    }
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, did).await? else {
+        return Err(not_found(did));
+    };
+    let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
+        return Err(not_found(did));
+    };
+    let opts = PlanOptions::new(
+        request.attestation_key_type,
+        !head.next_key_hashes.is_empty(),
+    );
+    let change =
+        vta_key_roles::posture::plan(&head.document, &head.version_id, request.posture, &opts)?;
+
+    if super::key_roles_rotate::is_own_identity(deps, did, &log_did).await? {
+        return Err(KeyRolePostureError::OwnIdentity {
+            message: OWN_IDENTITY_POSTURE_REFUSAL.into(),
+            change: serde_json::to_value(&change)
+                .map_err(|e| AppError::Internal(format!("serialise the plan: {e}")))?,
+        });
+    }
+    if change.raise_to.is_some() {
+        return Err(KeyRolePostureError::Refused {
+            code: POSTURE_UNSUPPORTED,
+            message: format!(
+                "{did} is a single-key (level-1) identity, and `{}` needs key roles. This VTA \
+                 does not yet raise it within a posture change: raise it to level 2 \
+                 first with `dids upgrade` (`vta/dids/upgrade/1.3`, `previousKeys: keep`), then \
+                 set the posture again",
+                request.posture
+            ),
+            details: Some(json!({ "missing": ["key assurance level 2"] })),
+        });
+    }
+
+    if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
+        return apply(deps, auth, &request, &head, preview_id, &change).await;
+    }
+    if let Some(expected) = request.expected_version_id
+        && expected != head.version_id
+    {
+        return Err(refused(
+            VERSION_CONFLICT,
+            format!(
+                "{did} is at {}, not {expected}; read it again and preview the change again",
+                head.version_id
+            ),
+        ));
+    }
+    let response = preview(
+        deps,
+        auth,
+        &request,
+        &head,
+        &context_id,
+        summary.method,
+        &change,
+    )
+    .await?;
+    Ok(KeyRolePosture::Previewed {
+        held: !request.dry_run && !change.is_empty() && step_up(&change),
+        response,
+    })
+}
+
+/// Whether the change's plan is held for a bound step-up: as any of the
+/// roles it changes would be (CONVENTIONS §6.5).
+fn step_up(change: &RoleKeyChange) -> bool {
+    change
+        .roles
+        .iter()
+        .filter(|r| !r.mint.is_empty() || !r.retire.is_empty())
+        .any(|r| {
+            requires_bound_step_up(
+                KeyChange::AddRotateRetire(r.role),
+                KeyAssuranceLevel::RoleSeparated,
+            )
+        })
+        || !change.accept.is_empty()
+            && requires_bound_step_up(
+                KeyChange::AddRotateRetire(IdentityKeyRole::Messaging),
+                KeyAssuranceLevel::RoleSeparated,
+            )
+}
+
+fn rfc3339(secs: i64) -> String {
+    DateTime::<Utc>::from_timestamp(secs, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn digest(request: &Request<'_>) -> Result<String, KeyRolePostureError> {
+    request_digest(request.type_uri, request.raw)
+        .map_err(|e| AppError::Internal(format!("request digest: {e}")).into())
+}
+
+/// The warnings of the preview (conformance items 4, 5, 7).
+fn warnings(
+    request: &Request<'_>,
+    change: &RoleKeyChange,
+    head: &IdentityHead,
+) -> Vec<&'static str> {
+    let mut out = vec!["noWitnesses", "roleKeysInBackups"];
+    if head.record.server_id == "serverless" {
+        out.push("selfPublish");
+    }
+    if change
+        .mints()
+        .any(|(_, k)| matches!(k.key_type, KeyType::Mldsa65 | KeyType::Mldsa87))
+    {
+        out.push("draftSuite");
+    }
+    if change.retirements().next().is_some() {
+        out.push("keysRetiredForGood");
+    }
+    if request.posture == CryptoPosture::Pq && change.from != CryptoPosture::Pq {
+        out.push("classicalPeersCutOff");
+    }
+    if change.mints().next().is_some()
+        || change.retirements().next().is_some()
+        || !change.accept.is_empty()
+    {
+        out.push("cachedDocumentsSendClassical");
+    }
+    out
+}
+
+/// The change ops of the preview (`IdentityChange`).
+fn changes(
+    did: &str,
+    change: &RoleKeyChange,
+    minted: &[PendingKey],
+    committed: Option<&str>,
+    commitment: Option<&str>,
+) -> Result<Vec<Value>, KeyRolePostureError> {
+    let mut out = Vec::new();
+    for (role, k) in change.retirements() {
+        out.push(json!({
+            "op": "retireKey",
+            "role": role,
+            "keyType": k.key_type,
+            "verificationMethod": k.verification_method,
+            "publicKeyMultibase": k.public_key_multibase,
+        }));
+    }
+    for k in minted.iter().filter(|k| k.slot != KeySlot::Successor) {
+        let relationship = registry::registration_by_name(&k.role)
+            .and_then(|r| r.relationship_name())
+            .ok_or_else(|| AppError::Internal(format!("role `{}` has no relationship", k.role)))?;
+        out.push(json!({
+            "op": "addKey",
+            "role": k.role,
+            "keyType": k.key_type,
+            "publicKeyMultibase": k.public_key_multibase,
+            "verificationMethod": format!("{did}#{}", k.fragment()?),
+            "relationships": [relationship],
+        }));
+    }
+    for a in &change.accept {
+        out.push(json!({
+            "op": "setServiceAccept",
+            "role": IdentityKeyRole::Messaging,
+            "service": a.service,
+            "accept": a.accept,
+        }));
+    }
+    if let (Some(committed), Some(commitment)) = (committed, commitment) {
+        out.push(json!({
+            "op": "rotateUpdateKey",
+            "role": IdentityKeyRole::Update,
+            "keyType": "ed25519",
+            "publicKeyMultibase": committed,
+        }));
+        out.push(json!({
+            "op": "commitUpdateKey",
+            "role": IdentityKeyRole::Update,
+            "keyType": "ed25519",
+            "commitment": commitment,
+        }));
+    }
+    if change.declaration != change.declared_before {
+        let mut op = json!({ "op": "declareCryptoPosture", "role": IdentityKeyRole::Update });
+        if let Some(p) = change.declaration {
+            op["cryptoPosture"] = json!(p.as_str());
+        }
+        out.push(op);
+    }
+    Ok(out)
+}
+
+/// The posture the identity declares after `change`, as the response's
+/// `posture` states it.
+fn declared_after(change: &RoleKeyChange) -> &'static str {
+    change
+        .declaration
+        .unwrap_or(CryptoPosture::Classical)
+        .as_str()
+}
+
+async fn preview(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    context_id: &str,
+    method: &str,
+    change: &RoleKeyChange,
+) -> Result<Value, KeyRolePostureError> {
+    let did = &head.record.did;
+    let level = KeyAssuranceLevel::RoleSeparated;
+    let now = Utc::now().timestamp();
+    let preview_id = new_preview_id();
+    let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
+    // Conformance item 8: a posture already held previews no change, and
+    // nothing is minted or stored for it.
+    if change.is_empty() {
+        return Ok(json!({
+            "did": request.did,
+            "posture": declared_after(change),
+            "outcome": "preview",
+            "preview": {
+                "previewId": preview_id,
+                "method": method,
+                "expiresAt": rfc3339(expires_at),
+                "baseVersionId": head.version_id,
+                "assuranceLevel": level.number(),
+                "changes": [],
+                "document": head.document,
+                "updateKeyRotates": false,
+                "warnings": [],
+            },
+            "keys": [],
+        }));
+    }
+    let plans = PlanStore::new(deps.plans_ks);
+    refuse_in_flight(&plans, did, &auth.did, None)
+        .await
+        .map_err(in_progress)?;
+    let committed = committed_update_key(deps.keys_ks, head).await?;
+    let mut requests: Vec<RoleKeyRequest> = change
+        .mints()
+        .map(|(role, k)| RoleKeyRequest {
+            role,
+            key_type: k.key_type,
+            slot: KeySlot::Current,
+        })
+        .collect();
+    requests.push(RoleKeyRequest {
+        role: IdentityKeyRole::Update,
+        key_type: KeyType::Ed25519,
+        slot: KeySlot::Successor,
+    });
+    let mut minted = mint_pending(
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        auth,
+        context_id,
+        level,
+        &requests,
+    )
+    .await?;
+    for k in minted.iter_mut().filter(|k| k.slot != KeySlot::Successor) {
+        k.label = request.label.clone();
+    }
+    let successor = minted
+        .iter()
+        .find(|k| k.slot == KeySlot::Successor)
+        .cloned()
+        .ok_or_else(|| AppError::Internal("no successor was minted".into()))?;
+    let mut role_keys = Vec::new();
+    for k in minted.iter().filter(|k| k.slot != KeySlot::Successor) {
+        let role = registry::registration_by_name(&k.role)
+            .map(|r| r.role())
+            .ok_or_else(|| AppError::Internal(format!("unregistered role `{}`", k.role)))?;
+        role_keys.push(RoleKey {
+            role,
+            key_type: k.key_type,
+            public_key: k.raw_public_key()?,
+        });
+    }
+    let document = vta_key_roles::posture::render_change(&head.document, change, &role_keys)?;
+    let commitment = commitment_of(&successor.public_key_multibase)?;
+    let protection = derived_protection(deps.config);
+
+    let mut keys = Vec::new();
+    for k in &minted {
+        keys.push(role_key_view(
+            did,
+            k,
+            level,
+            false,
+            &commitment,
+            protection,
+        )?);
+    }
+    let response = json!({
+        "did": request.did,
+        "posture": declared_after(change),
+        "outcome": "preview",
+        "preview": {
+            "previewId": preview_id,
+            "method": method,
+            "expiresAt": rfc3339(expires_at),
+            "baseVersionId": head.version_id,
+            "assuranceLevel": level.number(),
+            "changes": changes(did, change, &minted, Some(&committed.public_key), Some(&commitment))?,
+            "document": document,
+            "updateKeyRotates": true,
+            "warnings": warnings(request, change, head),
+        },
+        "keys": keys,
+    });
+
+    let mut identity_keys: Vec<String> = bindings_for(deps.keys_ks, did)
+        .await?
+        .into_iter()
+        .filter_map(|(_, r)| r.map(|r| r.public_key))
+        .collect();
+    identity_keys.extend(minted.iter().map(|k| k.public_key_multibase.clone()));
+    let mut roles: Vec<IdentityKeyRole> = change
+        .roles
+        .iter()
+        .filter(|r| !r.mint.is_empty() || !r.retire.is_empty())
+        .map(|r| r.role)
+        .collect();
+    if !change.accept.is_empty() && !roles.contains(&IdentityKeyRole::Messaging) {
+        roles.push(IdentityKeyRole::Messaging);
+    }
+    roles.push(IdentityKeyRole::Update);
+    let draft = PlanDraft {
+        type_uri: request.type_uri.to_string(),
+        subject: PlanSubject::Identity { did: did.clone() },
+        caller: auth.did.clone(),
+        roles,
+        assurance_level: level,
+        request_digest: digest(request)?,
+        base_version_id: Some(head.version_id.clone()),
+        identity_keys,
+        preview: response["preview"].clone(),
+        pending_keys: minted,
+    };
+    match plans
+        .preview_with_id(draft, preview_id.clone(), None, now, DEFAULT_PLAN_TTL_SECS)
+        .await
+    {
+        Ok(_) => {}
+        Err(PreviewError::RotationInProgress) => {
+            return Err(in_progress(format!(
+                "an earlier change of yours to {did} is being applied; wait for it to finish"
+            )));
+        }
+        Err(PreviewError::Store(e)) => return Err(e.into()),
+        Err(PreviewError::RevocationPending) => {
+            return Err(AppError::Conflict(
+                "a revocation for compromise of a key of this identity awaits its step-up; \
+                 approve it, or let it lapse, then preview this change again"
+                    .into(),
+            )
+            .into());
+        }
+        Err(PreviewError::Outstanding) => {
+            return Err(AppError::Internal(
+                "a preview that supersedes was refused as one that does not".into(),
+            )
+            .into());
+        }
+    }
+    vta_audit::record_with_detail_best_effort(
+        deps.audit,
+        super::key_roles_update::DID_KEYS_PREVIEW_ACTION,
+        &auth.did,
+        Some(did),
+        "success",
+        Some(CHANNEL),
+        Some(context_id),
+        Some(&format!(
+            "task={} previewId={preview_id} baseVersionId={} posture={} mints={} retires={} \
+             reveals={} commits={commitment}",
+            vta_key_roles::plan::bare(request.type_uri),
+            head.version_id,
+            request.posture,
+            change.mints().count(),
+            change.retirements().count(),
+            committed.public_key
+        )),
+    )
+    .await;
+    Ok(response)
+}
+
+async fn apply(
+    deps: &AppendDeps<'_>,
+    auth: &AuthClaims,
+    request: &Request<'_>,
+    head: &IdentityHead,
+    preview_id: &str,
+    change: &RoleKeyChange,
+) -> Result<KeyRolePosture, KeyRolePostureError> {
+    // Conformance item 8: nothing to do publishes nothing.
+    if change.is_empty() {
+        return Ok(KeyRolePosture::Applied(json!({
+            "did": request.did,
+            "posture": declared_after(change),
+            "outcome": "applied",
+            "newVersionId": head.version_id,
+            "keys": [],
+        })));
+    }
+    let level = KeyAssuranceLevel::RoleSeparated;
+    let digest = digest(request)?;
+    // Again at apply, before anything is signed: a record of the material
+    // the plan retires that the identity does not hold refuses the change.
+    if let Some(plan) = PlanStore::new(deps.plans_ks).get(preview_id).await? {
+        let scope = crate::operations::dids::role_keys::plan_removal_scope(
+            deps.keys_ks,
+            &plan,
+            &head.record.did,
+        )
+        .await?;
+        if let Some(refusal) = scope.refusal(&head.record.did) {
+            return Err(refusal.into());
+        }
+    }
+    let args = ApplyArgs {
+        type_uri: request.type_uri,
+        did: request.did,
+        preview_id,
+        request_digest: &digest,
+        head_version_id: &head.version_id,
+        step_up: step_up(change),
+        authority: key_role_append::EntryAuthority::RoleKey,
+    };
+    let entry = |plan: &Plan| match plan.preview.get("document") {
+        Some(doc) if doc.is_object() => Ok(EntryChange {
+            document: Some(doc.clone()),
+        }),
+        _ => Err(AppError::Internal(
+            "the plan holds no document to publish".into(),
+        )),
+    };
+    let (plan, appended) =
+        match key_role_append::claim_and_append(deps, auth, args, entry, CHANNEL).await {
+            Ok(ApplyOutcome::AwaitingStepUp(plan)) => {
+                return Ok(KeyRolePosture::AwaitingStepUp(plan));
+            }
+            Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
+            Err(e) => return Err(apply_error(e, request.did)),
+        };
+    let did = &appended.entry.did;
+    let protection = derived_protection(deps.config);
+    let commitment = appended.entry.successor_commitment.clone();
+    let mut keys = plan
+        .pending_keys
+        .iter()
+        .filter(|k| k.slot != KeySlot::Successor)
+        .map(|k| role_key_view(did, k, level, true, &commitment, protection))
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in &mut keys {
+        key["publishedInVersionId"] = json!(appended.entry.version_id);
+    }
+    let posture = plan
+        .preview
+        .get("document")
+        .and_then(vta_key_roles::posture::declared_posture)
+        .unwrap_or(CryptoPosture::Classical);
+    tracing::info!(
+        did = %request.did,
+        version = %appended.entry.version_id,
+        posture = %request.posture,
+        "an identity's cryptographic posture changed"
+    );
+    Ok(KeyRolePosture::Applied(json!({
+        "did": request.did,
+        "posture": posture.as_str(),
+        "outcome": "applied",
+        "newVersionId": appended.entry.version_id,
+        "publication": key_role_append::publication(&appended),
+        "keys": keys,
+    })))
+}
+
+fn apply_error(e: ApplyError, did: &str) -> KeyRolePostureError {
+    match e {
+        ApplyError::Stale(reason) => refused(PREVIEW_STALE, reason.message()),
+        ApplyError::Declined => {
+            KeyRolePostureError::Denied("the step-up bound to this preview was declined".into())
+        }
+        ApplyError::BeingApplied => in_progress(format!(
+            "this change to {did} is being applied; if that was interrupted, send this same \
+             request again after {APPLY_LEASE_SECS} seconds"
+        )),
+        ApplyError::InFlight(why) => in_progress(why),
+        ApplyError::Unconfirmed(_) => AppError::Conflict(format!(
+            "the hosting service did not confirm the new version of {did}; nothing more is \
+             changed until it does. Send this same request again after {APPLY_LEASE_SECS} \
+             seconds to resume"
+        ))
+        .into(),
+        ApplyError::PreviewMismatch(why) => refused(PREVIEW_STALE, why),
+        ApplyError::App(e) => e.into(),
+    }
+}
