@@ -976,3 +976,45 @@ async fn an_instrument_whose_owner_is_gone_pays_nothing() {
         codes::INSTRUMENT_NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn a_credential_already_charged_is_never_revoked_and_its_budget_never_returned() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    let reference = crate::model::PaymentReference::new("order-1").unwrap();
+    // The seller holds the payment for review, then charges the credential
+    // without telling the VTA.
+    world.seller.review_next();
+    let held = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(held["wait"], "sellerReview");
+    assert!(world.rail.charge(&reference));
+
+    let ask = wire(json!({"instrumentId": id, "reference": "order-1"}));
+    let answer = world
+        .payments
+        .revoke_credential(&owner(), &ask, now())
+        .await
+        .unwrap();
+    let answer = json_of(&answer);
+    // Not failed, not settled: the seller has yet to acknowledge it.
+    assert_eq!(answer["payment"]["state"], "unknown", "{answer:#}");
+    assert_eq!(answer["settled"], false);
+    let usage = world
+        .payments
+        .usage(
+            &owner(),
+            &wire(json!({"instrumentId": id, "currency": "USD"})),
+            now(),
+        )
+        .await
+        .unwrap();
+    // The budget stays held while the charge may stand.
+    assert_eq!(json_of(&usage)["day"]["amountUsed"], 1_250);
+
+    // Asking again changes nothing: charged at the provider and not yet
+    // acknowledged by the seller is waited on, never released.
+    let again = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(again["payment"]["state"], "unknown", "{again:#}");
+    assert_eq!(again["next"], "tryLater");
+}

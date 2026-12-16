@@ -39,6 +39,11 @@ Rules to keep:
 - **A hold is released only when no credential can still be charged**: none
   was minted, or the rail says revoked or expired. A failure with a live
   credential goes through `resolve`, never straight to `Failed`.
+- **An owner's revocation asks the rail first.** `engine::revoke_credential`
+  fails a payment only when the rail revoked a usable credential or says it
+  is already revoked or expired. A charged credential goes to `resolve`; no
+  credential at the rail yet means doubt, never failure, because a request
+  in flight may be about to mint one.
 - **The rail and the credential's expiry are fixed before minting**
   (`choose_rail`), so every repeat is the same mint request. Never choose
   another rail for a payment that may already have a credential.

@@ -21,6 +21,20 @@ digest = "sha256:4c6ca524eead7244ca102280ca3c7438e1120e4f4d919a5a48e271232786614
 
 [[task]]
 source = "affinidi"
+slug = "payments/credentials/list"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/credentials/list/0.1"
+digest = "sha256:d7b4c085b01b490062fdb439a38e38d60f93ec904d523136fd4e37fb3b72e700"
+
+[[task]]
+source = "affinidi"
+slug = "payments/credentials/revoke"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/credentials/revoke/0.1"
+digest = "sha256:f6acae4a83a1d3a1fd31b53d2355ecca0e9c0b7382d61af52096f5157ff6da70"
+
+[[task]]
+source = "affinidi"
 slug = "payments/freeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1"

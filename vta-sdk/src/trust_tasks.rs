@@ -5665,6 +5665,18 @@ pub const TASK_PAYMENTS_PROVIDERS_STATUS_0_1: &str = spec_uri!(
     vti_specs::affinidi::payments::providers::status::v0_1::Payload,
     "https://trust-tasks.affinidi.com/spec/payments/providers/status/0.1"
 );
+/// `payments/credentials/list/0.1`.
+pub const TASK_PAYMENTS_CREDENTIALS_LIST_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::credentials::list::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/credentials/list/0.1"
+);
+/// `payments/credentials/revoke/0.1`.
+pub const TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::credentials::revoke::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/credentials/revoke/0.1"
+);
 
 /// Every `payments/*` URI in this module.
 pub const PAYMENTS_URIS: &[&str] = &[
@@ -5693,6 +5705,8 @@ pub const PAYMENTS_URIS: &[&str] = &[
     TASK_PAYMENTS_RETENTION_SET_0_1,
     TASK_PAYMENTS_RETENTION_GET_0_1,
     TASK_PAYMENTS_PROVIDERS_STATUS_0_1,
+    TASK_PAYMENTS_CREDENTIALS_LIST_0_1,
+    TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1,
 ];
 
 /// Every URI registered in this module — handy for the dispatcher's
@@ -6361,6 +6375,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PAYMENTS_RETENTION_SET_0_1,
     TASK_PAYMENTS_RETENTION_GET_0_1,
     TASK_PAYMENTS_PROVIDERS_STATUS_0_1,
+    TASK_PAYMENTS_CREDENTIALS_LIST_0_1,
+    TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -6455,7 +6471,7 @@ mod tests {
 
     #[test]
     fn payments_uris_are_catalogued_payments_tasks() {
-        assert_eq!(PAYMENTS_URIS.len(), 25);
+        assert_eq!(PAYMENTS_URIS.len(), 27);
         for uri in PAYMENTS_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(uri.starts_with(PAYMENTS_SPEC_PREFIX), "{uri}");

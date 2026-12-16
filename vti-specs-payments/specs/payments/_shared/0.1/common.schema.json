@@ -704,6 +704,34 @@
           "description": "Whether its provider asks the owner to confirm each payment itself."
         }
       }
+    },
+    "LiveCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "state",
+        "rail"
+      ],
+      "description": "A payment for which a credential may exist and whose outcome is not settled. It names the payment, never the credential: no token or token identifier is carried.",
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/PaymentReference"
+        },
+        "state": {
+          "$ref": "#/$defs/PaymentState"
+        },
+        "rail": {
+          "$ref": "#/$defs/RailId"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Instant",
+          "description": "When the credential stops being usable by itself."
+        },
+        "amount": {
+          "$ref": "#/$defs/Money"
+        }
+      }
     }
   }
 }

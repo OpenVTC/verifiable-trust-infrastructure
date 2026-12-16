@@ -50,9 +50,10 @@ growing an allowlist.
     guard.
     Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments::tests) | test(conformance)'`.
-  - Open: `credentials/{list,revoke}`: the owner's way to see and stop a
-    credential that is live, which matters for a payment whose outcome is
-    unknown (`cancel` refuses those).
+  - Done as well: `credentials/{list,revoke}`: the owner sees the payments
+    that may have a usable credential and stops one. The rail decides
+    whether the charge or the revocation came first
+    (`engine::revoke_credential`).
   - Not planned as tasks: `providers/configure` (a rail is set up in
     `[payments]` and an external account, which a task cannot change in a way
     that survives a restart in an enclave) and `credentials/request` (it

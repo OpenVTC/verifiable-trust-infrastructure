@@ -453,6 +453,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_RETENTION_SET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_RETENTION_GET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_PROVIDERS_STATUS_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_CREDENTIALS_LIST_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
@@ -4839,6 +4841,13 @@ dispatch_table! {
     #[cfg(feature = "payments")]
     payments::uris::PROVIDERS_STATUS => payments::handle_providers_status
         [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::CREDENTIALS_LIST => payments::handle_credentials_list
+        [ None Metadata false ],
+    // Ends a payment whose credential is still usable: it cannot be undone.
+    #[cfg(feature = "payments")]
+    payments::uris::CREDENTIALS_REVOKE => payments::handle_credentials_revoke
+        [ Destructive Metadata false ],
     // Standing rules (HCP 6.3): governance, the Management Client's only.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1 => hcp::handle_rules_set

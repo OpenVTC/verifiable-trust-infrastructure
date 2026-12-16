@@ -1024,3 +1024,97 @@ async fn the_rails_and_whether_each_is_ready_are_read_by_a_party_that_may_use_pa
     let out = handle_providers_status(&state, &claims(other, Role::Admin), ask()).await;
     assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
 }
+
+// ── Credentials ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_owner_revokes_the_credential_of_a_payment_the_seller_is_still_reviewing() {
+    let (state, _dir) = world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let id = enrolled(&state).await;
+    let mandate = json!({"instrumentId": id, "agent": AGENT, "terms": {
+        "kind": "open", "notAfter": "2099-01-01T00:00:00Z",
+        "policy": limits(), "sellers": {"kind": "anyVerified"},
+    }});
+    ok(&handle_mandates_create(&state, &owner, doc(uris::MANDATES_CREATE, mandate)).await);
+    let pay = |reference: &str| {
+        let payload = json!({
+            "reference": reference, "instrumentId": id, "context": "home", "target": TARGET,
+        });
+        doc(uris::PAY, payload)
+    };
+    let on = |reference: &str| json!({"instrumentId": id, "reference": reference});
+    let list = || doc(uris::CREDENTIALS_LIST, json!({"instrumentId": id}));
+    let revoke = |reference: &str| doc(uris::CREDENTIALS_REVOKE, on(reference));
+    let usage = || {
+        let payload = json!({"instrumentId": id, "currency": "USD"});
+        doc(uris::BUDGET_USAGE, payload)
+    };
+
+    // The seller takes the credential and holds the payment for review.
+    state
+        .payments
+        .simulated_seller
+        .as_ref()
+        .unwrap()
+        .review_next();
+    let held = ok(&handle_pay(&state, &agent, pay("order-1")).await);
+    assert_eq!(held["payment"]["state"], "submitted", "{held:#}");
+    assert_eq!(held["wait"], "sellerReview");
+    // Cancel refuses it: a credential exists.
+    let out = handle_cancel(&state, &owner, doc(uris::CANCEL, on("order-1"))).await;
+    assert_eq!(code(&out), "payments:notCancellable", "{:#}", body(&out));
+    let used = ok(&handle_budget_usage(&state, &owner, usage()).await);
+    assert_eq!(used["day"]["amountUsed"], 1_250);
+
+    // The owner sees it, with no credential or token in the answer.
+    let live = ok(&handle_credentials_list(&state, &owner, list()).await);
+    let entries = live["credentials"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{live:#}");
+    assert_eq!(entries[0]["reference"], "order-1");
+    assert_eq!(
+        entries[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["amount", "expiresAt", "rail", "reference", "state"]
+    );
+    // The agent neither lists nor revokes.
+    let out = handle_credentials_list(&state, &agent, list()).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+    let out = handle_credentials_revoke(&state, &agent, revoke("order-1")).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    // The owner revokes: the payment fails and the budget comes back.
+    let revoked = ok(&handle_credentials_revoke(&state, &owner, revoke("order-1")).await);
+    assert_eq!(revoked["payment"]["state"], "failed", "{revoked:#}");
+    assert_eq!(revoked["settled"], true);
+    let used = ok(&handle_budget_usage(&state, &owner, usage()).await);
+    assert_eq!(used["day"]["amountUsed"], 0, "{used:#}");
+    let live = ok(&handle_credentials_list(&state, &owner, list()).await);
+    assert!(live["credentials"].as_array().unwrap().is_empty());
+    // Again changes nothing, and the agent's next request finds it ended.
+    let again = ok(&handle_credentials_revoke(&state, &owner, revoke("order-1")).await);
+    assert_eq!(again["payment"]["state"], "failed");
+    let after = ok(&handle_pay(&state, &agent, pay("order-1")).await);
+    assert_eq!(after["payment"]["state"], "failed");
+    assert_eq!(after["next"], "ended");
+
+    // A paid payment is answered as it stands; one never paid for has none.
+    let paid = ok(&handle_pay(&state, &agent, pay("order-2")).await);
+    assert_eq!(paid["payment"]["state"], "captured");
+    let kept = ok(&handle_credentials_revoke(&state, &owner, revoke("order-2")).await);
+    assert_eq!(kept["payment"]["state"], "captured");
+    assert_eq!(kept["settled"], true);
+    let out = handle_credentials_revoke(&state, &owner, revoke("order-9")).await;
+    assert_eq!(code(&out), "payments:paymentNotFound", "{:#}", body(&out));
+}
+
+#[tokio::test]
+async fn a_payment_still_waiting_for_its_owner_has_no_credential_to_revoke() {
+    let (state, _dir, id, _request) = waiting_world().await;
+    let waiting = pay(&state, &id).await;
+    let reference = waiting["payment"]["reference"].as_str().unwrap();
+    let ask = json!({"instrumentId": id, "reference": reference});
+    let owner = claims(&did_for_seed(OWNER_SEED).0, Role::Admin);
+    let out = handle_credentials_revoke(&state, &owner, doc(uris::CREDENTIALS_REVOKE, ask)).await;
+    assert_eq!(code(&out), "payments:noCredential", "{:#}", body(&out));
+}

@@ -191,6 +191,8 @@ pub mod codes {
     pub const NOT_APPROVABLE: &str = "payments:notApprovable";
     /// The ledger changed under the request too many times.
     pub const BUSY: &str = "payments:busy";
+    /// The payment has not reached the point where a credential may exist.
+    pub const NO_CREDENTIAL: &str = "payments:noCredential";
 }
 
 /// The `payments.*` audit actions. No other module names one.
@@ -221,6 +223,8 @@ pub mod actions {
     pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
     /// A frozen instrument was put back into use by its owner.
     pub const INSTRUMENT_UNFREEZE: &str = "payments.instrument.unfreeze";
+    /// The owner asked for a payment's credential to be revoked.
+    pub const CREDENTIAL_REVOKE: &str = "payments.credential.revoke";
     /// The owner replaced an instrument's retention.
     pub const RETENTION_SET: &str = "payments.retention.set";
     /// A pass removed receipt documents past an instrument's retention.
@@ -252,6 +256,7 @@ pub mod actions {
         PAYMENT_FLAG,
         RETENTION_SET,
         RETENTION_SWEEP,
+        CREDENTIAL_REVOKE,
     ];
 }
 
@@ -1596,6 +1601,121 @@ impl Payments {
             self.stores.put_instrument(&record).await?;
         }
         to_wire(json!({ "retention": record.retention }))
+    }
+
+    /// `payments/credentials/list`: the owner's payments for which a
+    /// credential may exist and whose outcome is not settled. Names
+    /// payments, never a credential.
+    pub async fn list_credentials(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::credentials::list::v0_1::Payload,
+    ) -> Result<wire::credentials::list::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let record = self.visible(caller, id, None).await?;
+        if record.instrument.owner != caller.did {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let credentials: Vec<Value> = self
+            .stores
+            .payments(id)
+            .await?
+            .iter()
+            .filter(|payment| {
+                matches!(
+                    payment.state,
+                    PaymentState::Submitted | PaymentState::Unknown
+                )
+            })
+            .filter_map(|payment| {
+                let route = payment.route.as_ref()?;
+                let mut wire = json!({
+                    "reference": payment.reference,
+                    "state": state_to_wire(payment.state),
+                    "rail": route.rail.as_str(),
+                });
+                if let Some(at) = payment.credential_expires_at {
+                    wire["expiresAt"] = json!(at);
+                }
+                if let Some(quote) = &payment.quote {
+                    wire["amount"] = json!(quote.amount);
+                }
+                Some(wire)
+            })
+            .take(200)
+            .collect();
+        to_wire(json!({ "credentials": credentials }))
+    }
+
+    /// `payments/credentials/revoke`: the owner stops the credential of a
+    /// payment whose outcome is not settled. The rail decides which came
+    /// first, the charge or the revocation.
+    pub async fn revoke_credential(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::credentials::revoke::v0_1::Payload,
+        now: DateTime<Utc>,
+    ) -> Result<wire::credentials::revoke::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::CREDENTIAL_REVOKE;
+        self.owned(caller, id, caller.capabilities.pay, action)
+            .await?;
+        let reference = PaymentReference::new(text(&payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        let settled = |payment: &PaymentRecord| {
+            payment.state.is_final()
+                || matches!(
+                    payment.state,
+                    PaymentState::Captured | PaymentState::Refunded
+                )
+        };
+        let answer = |payment: &PaymentRecord| {
+            to_wire(json!({
+                "payment": payment_to_wire(payment),
+                "settled": settled(payment),
+            }))
+        };
+        let rails: Vec<&dyn Rail> = self.rails.iter().map(AsRef::as_ref).collect();
+        let env = Env {
+            checkout: self.checkout.as_ref(),
+            rails: &rails,
+            mode: self.mode,
+            config: self.config,
+        };
+        let mut recorded = false;
+        for _ in 0..=MAX_CONTENTION {
+            let read = self.stores.ledger(id).await?;
+            let Some(mut payment) = self.stores.payment(id, &reference).await? else {
+                return Err(ServiceError::Declared(codes::PAYMENT_NOT_FOUND));
+            };
+            match payment.state {
+                PaymentState::Submitted | PaymentState::Unknown => {}
+                PaymentState::Requested | PaymentState::AwaitingApproval | PaymentState::Held => {
+                    return Err(ServiceError::Declared(codes::NO_CREDENTIAL));
+                }
+                _ => return answer(&payment),
+            }
+            // Recorded before the rail is asked to revoke anything.
+            if !recorded {
+                let detail = json!({
+                    "reference": reference,
+                    "state": state_to_wire(payment.state),
+                });
+                self.audit(caller, action, id, "success", detail).await?;
+                recorded = true;
+            }
+            let mut ledger = read.ledger.clone();
+            engine::revoke_credential(&mut payment, &mut ledger, &env, now).await;
+            if self.stores.commit(&read, &ledger, &payment).await? {
+                return answer(&payment);
+            }
+        }
+        Err(ServiceError::Declared(codes::BUSY))
     }
 
     /// `payments/providers/status`: the rails this VTA is set up with and

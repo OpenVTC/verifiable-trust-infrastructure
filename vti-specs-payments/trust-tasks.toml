@@ -12,6 +12,8 @@ path = "registry"
 [tasks]
 "affinidi:payments/budget/usage" = "0.1"
 "affinidi:payments/cancel" = "0.1"
+"affinidi:payments/credentials/list" = "0.1"
+"affinidi:payments/credentials/revoke" = "0.1"
 "affinidi:payments/freeze" = "0.1"
 "affinidi:payments/instruments/delete" = "0.1"
 "affinidi:payments/instruments/enrol" = "0.1"

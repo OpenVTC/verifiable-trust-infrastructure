@@ -494,6 +494,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("payments/retention/set", Risk::Destructive),
     ("payments/retention/get", Risk::ReadOnly),
     ("payments/providers/status", Risk::ReadOnly),
+    ("payments/credentials/list", Risk::ReadOnly),
+    // Ends a payment for good where its credential was still usable.
+    ("payments/credentials/revoke", Risk::Destructive),
     ("payments/instruments/enrol", Risk::Mutating),
     ("payments/instruments/suspend", Risk::Mutating),
     ("payments/instruments/resume", Risk::Mutating),
@@ -1708,6 +1711,8 @@ mod tests {
             "retention/set",
             "retention/get",
             "providers/status",
+            "credentials/list",
+            "credentials/revoke",
         ] {
             let slug = format!("payments/{task}");
             assert!(

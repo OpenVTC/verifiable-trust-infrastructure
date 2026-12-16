@@ -732,6 +732,91 @@ async fn resolve(
     }
 }
 
+/// The owner stops a payment's credential (`payments/credentials/revoke`).
+///
+/// For a payment that is submitted or whose outcome is unknown; any other is
+/// left as it is. The rail is asked where the credential stands and its
+/// answer alone decides: a usable credential is revoked and the payment
+/// fails, releasing its hold; a charged one is never revoked, and goes to
+/// the unknown-outcome path to be recorded as paid. Where the rail holds no
+/// credential yet the payment is only put in doubt, never failed here: a
+/// request still in flight may be about to mint one, and the next step looks
+/// again.
+pub async fn revoke_credential(
+    record: &mut PaymentRecord,
+    ledger: &mut Ledger,
+    env: &Env<'_>,
+    now: DateTime<Utc>,
+) -> Step {
+    if !matches!(
+        record.state,
+        PaymentState::Submitted | PaymentState::Unknown
+    ) {
+        return Step::Ended;
+    }
+    let Some(rail) = record
+        .route
+        .as_ref()
+        .and_then(|chosen| rail_for(env, chosen))
+    else {
+        return Step::TryLater(Wait::RailUnavailable);
+    };
+    let request = match (&record.route, &record.quote, record.credential_expires_at) {
+        (Some(chosen), Some(quote), Some(expires_at)) => Some(MintRequest {
+            key: record.reference.clone(),
+            provider_reference: chosen.provider_reference.clone(),
+            amount: quote.amount.clone(),
+            seller: quote.seller.provider_account.clone(),
+            expires_at,
+        }),
+        _ => None,
+    };
+    let looked_up = match &request {
+        Some(request) => rail.lookup_request(request).await,
+        None => rail.lookup(&record.reference).await,
+    };
+    let Ok(found) = looked_up else {
+        return Step::TryLater(Wait::RailUnavailable);
+    };
+    let unknown = |record: &mut PaymentRecord| {
+        if record.state == PaymentState::Submitted {
+            record.become_state(PaymentState::Unknown, now);
+        }
+    };
+    let Some(found) = found else {
+        record.denial.get_or_insert(Denial::Cancelled);
+        unknown(record);
+        return Step::TryLater(Wait::OutcomeUnknown);
+    };
+    record.credential.get_or_insert(found.credential.clone());
+    match found.state {
+        // Charged: the payment was made. Nothing is revoked.
+        ProviderState::Used { .. } => {
+            unknown(record);
+            resolve(record, ledger, env, now).await
+        }
+        ProviderState::Active => match rail.revoke(&found.credential).await {
+            Ok(RevokeOutcome::Revoked) => {
+                record.denial.get_or_insert(Denial::Cancelled);
+                unknown(record);
+                fail(record, ledger, now)
+            }
+            // It changed under us: the next request reads it again.
+            Ok(_) => {
+                unknown(record);
+                Step::TryLater(Wait::OutcomeUnknown)
+            }
+            Err(_) => Step::TryLater(Wait::RailUnavailable),
+        },
+        // Revoked or expired already: no credential can still be charged.
+        _ => {
+            record.denial.get_or_insert(Denial::Cancelled);
+            unknown(record);
+            fail(record, ledger, now)
+        }
+    }
+}
+
 /// Ends an unknown payment as failed. Called only once no credential can
 /// still be charged.
 fn fail(record: &mut PaymentRecord, ledger: &mut Ledger, now: DateTime<Utc>) -> Step {

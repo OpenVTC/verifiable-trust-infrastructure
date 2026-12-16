@@ -48,6 +48,8 @@ pub(super) mod uris {
     pub(crate) const RETENTION_SET: &str = t::TASK_PAYMENTS_RETENTION_SET_0_1;
     pub(crate) const RETENTION_GET: &str = t::TASK_PAYMENTS_RETENTION_GET_0_1;
     pub(crate) const PROVIDERS_STATUS: &str = t::TASK_PAYMENTS_PROVIDERS_STATUS_0_1;
+    pub(crate) const CREDENTIALS_LIST: &str = t::TASK_PAYMENTS_CREDENTIALS_LIST_0_1;
+    pub(crate) const CREDENTIALS_REVOKE: &str = t::TASK_PAYMENTS_CREDENTIALS_REVOKE_0_1;
 }
 
 /// The payment capabilities `auth` holds. Each is additive, so each is read
@@ -164,6 +166,13 @@ handler!(
 handler!(handle_transactions_flag, transactions::flag, flag);
 handler!(handle_retention_set, retention::set, set_retention);
 handler!(handle_retention_get, retention::get, get_retention);
+handler!(handle_credentials_list, credentials::list, list_credentials);
+handler!(
+    handle_credentials_revoke,
+    credentials::revoke,
+    revoke_credential,
+    chrono::Utc::now()
+);
 handler!(handle_providers_status, providers::status, provider_status);
 handler!(
     handle_transactions_export,

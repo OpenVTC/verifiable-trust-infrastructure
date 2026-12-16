@@ -89,7 +89,7 @@ any of them, an administrator's included.
 | `payment-instrument-read` | see instruments it owns or may use (brand, last four digits, state), their limits and usage, and its own mandates |
 | `payment-instrument-manage` | enrol an instrument, and suspend, resume, unfreeze, move or delete one **it owns**; freeze one it may see |
 | `payment-policy-manage` | set the limits and the retention of an instrument it owns |
-| `payment-pay` | give and revoke mandates on an instrument it owns, deny a waiting payment, and keep a note or a flag on one of its payments |
+| `payment-pay` | give and revoke mandates on an instrument it owns, deny a waiting payment, revoke the credential of a payment in flight, and keep a note or a flag on one of its payments |
 | `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own; freeze a card it may use |
 | `payment-history-read` | read every payment on an instrument it may see |
 | `payment-history-export` | take a copy of the payments, histories and receipts of a card it owns, or of one it may see and holds `payment-history-read` for |
@@ -188,6 +188,16 @@ The owner can also decide without a device prompt, with
   an agent. A flag is not a dispute; a dispute is raised with the card's
   issuer or the provider, and the export is what the owner takes there. The
   audit trail records that a note was set, not what it says.
+- **Stopping a payment that is in flight** (`payments/credentials/list`,
+  `payments/credentials/revoke`): once a payment token has been issued,
+  `payments/cancel` refuses the payment. The owner can list such payments
+  (seller not yet answered, or still reviewing) and revoke one. The provider
+  decides which came first. If the token was still unused it is revoked, the
+  payment fails and its budget comes back. If the seller already charged it,
+  nothing is revoked and the budget stays spent or held until the seller
+  confirms; the answer then says `settled: false` and the owner asks again.
+  The list never shows a token. Only the owner (`payment-pay`) can revoke;
+  through `vta-mcp` it is classed destructive.
 - **Provider status** (`payments/providers/status`): which payment rails
   this VTA is set up with and whether each is ready now, for anyone holding
   `payment-instrument-read`. For a rail that is not ready it says why (for

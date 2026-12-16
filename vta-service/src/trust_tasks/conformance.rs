@@ -9657,6 +9657,30 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<w::providers::status::v0_1::Response>,
             ),
         ),
+        (
+            p::CREDENTIALS_LIST,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::credentials::list::v0_1::Payload>,
+                validates::<w::credentials::list::v0_1::Payload>,
+            ),
+            (
+                json!({"credentials": [{"reference": "order-1", "state": "unknown", "rail": "org.openvtc.payments.simulated", "expiresAt": "2026-12-15T12:32:58Z", "amount": {"amount": 1250, "currency": "USD"}}]}),
+                parses::<w::credentials::list::v0_1::Response>,
+            ),
+        ),
+        (
+            p::CREDENTIALS_REVOKE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1"}),
+                parses::<w::credentials::revoke::v0_1::Payload>,
+                validates::<w::credentials::revoke::v0_1::Payload>,
+            ),
+            (
+                json!({"payment": {"agent": "did:key:z6MkPaymentsAgentExample", "amount": {"amount": 1250, "currency": "USD"}, "context": "home", "description": "one forecast", "instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "mandateId": "eafb9d784704402fa34df83636c99045", "reference": "order-1", "requestedAt": "2026-12-15T12:22:58Z", "seller": {"did": "did:example:simulated-seller", "displayName": "Simulated Seller", "id": "simulated-seller", "verified": true}, "state": "failed", "target": "https://seller.example/forecast", "unattended": true, "updatedAt": "2026-12-15T12:22:58Z"}, "settled": true}),
+                parses::<w::credentials::revoke::v0_1::Response>,
+            ),
+        ),
     ]
 }
 
