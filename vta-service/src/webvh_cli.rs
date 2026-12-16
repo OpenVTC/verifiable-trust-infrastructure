@@ -729,6 +729,7 @@ pub async fn run_edit_did(
         // Offline: the daemon's configuration is not this command's to read;
         // an explicit `pqHybridDidcomm: true` is refused.
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
 
     let auth = cli_super_admin();

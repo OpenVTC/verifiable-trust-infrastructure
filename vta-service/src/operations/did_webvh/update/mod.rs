@@ -2615,22 +2615,6 @@ mod pre_rotation_e2e_tests {
         );
     }
 
-    /// Rotate a DID whose document carries an Ed25519 signing method, an
-    /// X25519 key-agreement method and an ML-DSA-44 method, referenced from
-    /// all five relationships including `capabilityInvocation` and
-    /// `capabilityDelegation`, one of them non-exportable.
-    ///
-    /// Holds every property the rotation used to break:
-    /// - each replacement key has its method's algorithm (VTI-KEY-012) — the
-    ///   old code minted Ed25519 for all three;
-    /// - method ids are preserved, so every relationship still resolves —
-    ///   the old code renumbered and left the capability relationships stale;
-    /// - each new key has an active record the VTA can sign with, and the
-    ///   replaced record is kept, retired, under the version it was current
-    ///   at (VTI-KEY-042) — the old code wrote no records at all;
-    /// - a non-exportable key's replacement is non-exportable;
-    /// - pre-rotation is honoured and advanced (VTI-KEY-043), and the chain
-    ///   validates (VTI-KEY-041) with the SCID unchanged (VTI-KEY-040).
     /// `vta/webvh/dids/update/1.4` on a real DID (keys/_shared/0.4 CONVENTIONS
     /// §7): an X-Wing key is never listed — `true` is `xwingKeyNotOffered`, a
     /// document carrying one this VTA did not mint is `sealingKeyNotHeld`, and
@@ -2689,6 +2673,7 @@ mod pre_rotation_e2e_tests {
         sleep(VERSION_TIME_GAP).await;
         let err = update(UpdateDidWebvhOptions {
             document: Some(with_xwing.clone()),
+            refuse_unasked_xwing: true,
             ..Default::default()
         })
         .await
@@ -2699,13 +2684,37 @@ mod pre_rotation_e2e_tests {
         );
         // `false` with the same document removes it, which leaves the head.
         let err = update(UpdateDidWebvhOptions {
-            document: Some(with_xwing),
+            document: Some(with_xwing.clone()),
             xwing_key_agreement: Some(false),
             ..Default::default()
         })
         .await
         .expect_err("removing it from the head leaves the document unchanged");
         assert!(matches!(err, UpdateDidWebvhError::NoChange(_)), "{err:?}");
+
+        // An update this VTA makes on its own initiative — revoking a passkey,
+        // a service change — sends a document built from the head, which
+        // carries whatever X-Wing method the head lists, and does not ask. It
+        // must go through, with every X-Wing method removed, never be refused.
+        let mut internal = with_xwing;
+        internal["alsoKnownAs"] = json!(["https://example.com/internal-change"]);
+        sleep(VERSION_TIME_GAP).await;
+        update(UpdateDidWebvhOptions {
+            document: Some(internal),
+            ..Default::default()
+        })
+        .await
+        .expect("an internal update is never held up by an X-Wing method");
+        let head = head_state(&ts, &did).await;
+        assert!(
+            !crate::operations::did_webvh::publishes_xwing_key_agreement(&head),
+            "the X-Wing method is removed: {head}"
+        );
+        assert_eq!(
+            head["alsoKnownAs"],
+            json!(["https://example.com/internal-change"]),
+            "and the update itself is published"
+        );
         assert_chain_validates(&ts, &did).await;
     }
 
@@ -2796,6 +2805,7 @@ mod pre_rotation_e2e_tests {
                 document: Some(with_didcomm_service(created.clone())),
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: not_own(true),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -2875,6 +2885,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: not_own(true),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -2896,6 +2907,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 pq_hybrid_didcomm: Some(true),
                 own_pq_hybrid: not_own(false),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -2961,6 +2973,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(false),
                 own_pq_hybrid: not_own(false),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -3006,6 +3019,7 @@ mod pre_rotation_e2e_tests {
         let opts = || UpdateDidWebvhOptions {
             ml_kem_1024_key_agreement: Some(true),
             own_pq_hybrid: not_own(false),
+            refuse_unasked_xwing: false,
             ..Default::default()
         };
         let plan = plan_did_webvh_update(&deps, &auth, &scid, opts())
@@ -3064,6 +3078,7 @@ mod pre_rotation_e2e_tests {
                     document: Some(doc.clone()),
                     ml_kem_1024_key_agreement: list,
                     own_pq_hybrid: not_own(true),
+                    refuse_unasked_xwing: false,
                     ..Default::default()
                 },
                 None,
@@ -3126,6 +3141,7 @@ mod pre_rotation_e2e_tests {
                 ml_kem_1024_key_agreement: Some(true),
                 pq_hybrid_didcomm: Some(true),
                 own_pq_hybrid: None,
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -3399,6 +3415,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: own(),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             Some(&did),
@@ -3512,6 +3529,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(false),
                 own_pq_hybrid: own(),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             Some(&did),

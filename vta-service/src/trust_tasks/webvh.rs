@@ -454,6 +454,7 @@ pub(super) async fn handle_dids_update(
         Err(resp) => return reject_with(&doc, resp),
     };
     options.own_pq_hybrid = own_pq_hybrid(state).await;
+    options.refuse_unasked_xwing = v1_4;
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
         None => {
@@ -963,6 +964,7 @@ pub(crate) fn update_body_to_options(
         ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
         pq_hybrid_didcomm: body.pq_hybrid_didcomm,
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     })
 }
 

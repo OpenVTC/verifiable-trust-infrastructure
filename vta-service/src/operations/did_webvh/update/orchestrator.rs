@@ -1222,13 +1222,25 @@ async fn run_update(
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
-    // 4g. What the entry may still list without being asked (update 1.4 X-Wing
-    //     item 4): no X-Wing key at all — this VTA mints none, so one is the
-    //     derived key of 1.2 and 1.3 (`derivedXWingKey`) or a key it did not
-    //     mint (`sealingKeyNotHeld`).
+    // 4g. What the entry may still list without being asked: no X-Wing key at
+    //     all — this VTA mints none, so one is the derived key of 1.2 and 1.3
+    //     or a key it did not mint. A caller's 1.4 request is refused
+    //     (`derivedXWingKey` / `sealingKeyNotHeld`, 1.4 X-Wing item 4) so it
+    //     decides; every other update removes them, as a rotation does, so an
+    //     update this VTA must make — withdrawing a compromised passkey above
+    //     all — is never held up by a key it no longer publishes.
     if opts.xwing_key_agreement.is_none() {
         let resulting = new_doc.as_ref().unwrap_or(&prior_document);
-        super::xwing::check_listed(resulting, &record.did, &custody).await?;
+        if opts.refuse_unasked_xwing {
+            super::xwing::check_listed(resulting, &record.did, &custody).await?;
+        } else if super::xwing::publishes_xwing(resulting) {
+            let supplied = new_doc.is_some();
+            let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+            super::xwing::remove_all(&mut doc, &record.did);
+            new_doc = (supplied || doc != prior_document)
+                .then(|| validate_document_for_update(doc, &record.did))
+                .transpose()?;
+        }
     }
     // A presented did:scid identity keeps its alias, whichever way the request
     // would drop it — `scidAlsoKnownAs: false`, or a `document` without it,

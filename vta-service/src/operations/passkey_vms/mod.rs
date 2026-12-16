@@ -366,6 +366,7 @@ pub async fn finish_enrollment(
         ml_kem_1024_key_agreement: None,
         pq_hybrid_didcomm: None,
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
     let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
 
@@ -724,6 +725,7 @@ pub async fn revoke_passkey(
         ml_kem_1024_key_agreement: None,
         pq_hybrid_didcomm: None,
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
     update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
     if let Err(e) = passkey_vms_ks.remove(attestation_key(&vm_id)).await {

@@ -419,6 +419,7 @@ pub async fn rotate_did_webvh_keys(
             ml_kem_1024_key_agreement: None,
             pq_hybrid_didcomm: None,
             own_pq_hybrid: None,
+            refuse_unasked_xwing: false,
         },
         vta_did,
         channel,
