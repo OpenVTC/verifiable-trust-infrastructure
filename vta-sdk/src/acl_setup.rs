@@ -359,10 +359,9 @@ pub async fn try_set_client_acl_over_tsp(
         let doc = build_account_update_document(atm, client_did, mediator_did)
             .await
             .map_err(|e| AclSetupError::Failed(e.to_string()))?;
-        atm.tsp()
-            .send(profile, mediator_did, &doc)
-            .await
-            .map_err(|e| AclSetupError::Failed(e.to_string()))
+        // Kept on one line: the TSP binding census finds this send by its text.
+        let sent = atm.tsp().send(profile, mediator_did, &doc).await;
+        sent.map_err(|e| AclSetupError::Failed(e.to_string()))
     };
     tokio::time::timeout(ACL_TIMEOUT, send)
         .await
