@@ -210,7 +210,7 @@ fn retired_material_of(secret: &Secret) -> RetiredMaterial {
 }
 
 /// Retire `secret`'s material for good ([`RETIRED_OWN_SECRETS`]).
-fn retire_own_material(secret: &Secret) {
+pub(crate) fn retire_own_material(secret: &Secret) {
     retired_own().insert(retired_material_of(secret));
 }
 
@@ -786,6 +786,7 @@ pub trait OwnSecretHolders: Send + Sync {
 /// with a `src`, the ML-KEM-1024 keys included). One value, swapped whole
 /// ([`LiveOwnKeys`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OwnKeyIds {
     /// The authentication key's method id: every Trust Task reply, request
     /// and push this VTA signs, its audit checkpoints, its DIDComm sender.
@@ -1056,6 +1057,30 @@ pub async fn replace_own_secrets(
     ended
 }
 
+/// End every live session authenticated with this VTA's own keys, under
+/// [`OWN_SECRETS_LOCK`], with nothing replaced: for a caller that took the
+/// replaced keys out with [`replace_own_secrets`] asking no end because a
+/// switch to changed ids was to follow and end it once
+/// ([`switch_own_keys`]), when none did (`own_key_switch`). `true` when a
+/// session was ended. Never call while holding [`OWN_SECRETS_LOCK`].
+pub async fn end_own_sessions(holders: &dyn OwnSecretHolders) -> bool {
+    let _serialised = OWN_SECRETS_LOCK.lock().await;
+    #[cfg(test)]
+    let ended = ENDING_UNDER_THE_LOCK
+        .scope((), holders.end_sessions())
+        .await;
+    #[cfg(not(test))]
+    let ended = holders.end_sessions().await;
+    if ended {
+        tracing::warn!(
+            security_alert = true,
+            "this VTA's own keys were replaced: its mediator session, authenticated by a replaced \
+             key, was ended and reconnects with the keys held now"
+        );
+    }
+    ended
+}
+
 /// What a switch to changed own key ids installs ([`switch_own_keys`]): the
 /// ids the VTA signs and decrypts as from now on, and every secret they name,
 /// under its live id ([`self_secret_ids`]) — the authentication and
@@ -1072,6 +1097,7 @@ pub struct OwnKeySwitch {
 
 /// What [`switch_own_keys`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SwitchedOwnKeys {
     /// The ids the VTA held before and no longer holds anything under.
     pub retired: Vec<String>,
@@ -1084,6 +1110,7 @@ pub struct SwitchedOwnKeys {
 
 /// Why [`switch_own_keys`] did nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SwitchRefused {
     /// The holders are no running VTA's: there are no live ids to switch.
     NoLiveKeys,
@@ -1092,6 +1119,10 @@ pub enum SwitchRefused {
     /// the keys held stay (the caller alerts; a restart loads what the
     /// document lists).
     Incomplete(String),
+    /// One of the new keys is material already retired
+    /// ([`RETIRED_OWN_SECRETS`]): a retired key is never brought back, under
+    /// any id (VTI-KEY-125). Names the id it was offered under.
+    Retired(String),
 }
 
 impl std::fmt::Display for SwitchRefused {
@@ -1099,6 +1130,7 @@ impl std::fmt::Display for SwitchRefused {
         match self {
             Self::NoLiveKeys => f.write_str("no running VTA's live key ids are held here"),
             Self::Incomplete(why) => write!(f, "the new keys are incomplete: {why}"),
+            Self::Retired(id) => write!(f, "the key offered as {id} is retired"),
         }
     }
 }
@@ -1156,6 +1188,12 @@ pub async fn switch_own_keys(
         if !next.secrets.iter().any(|s| &s.id == id) {
             return Err(SwitchRefused::Incomplete(format!("no secret for {id}")));
         }
+    }
+    // Retired material is never reinstalled: not by a switch whose document
+    // still lists it, and not by a retry after a failed one, which took it
+    // out of every holder (`own_key_switch`).
+    if let Some(retired) = next.secrets.iter().find(|s| own_secret_retired(s)) {
+        return Err(SwitchRefused::Retired(retired.id.clone()));
     }
     let _serialised = OWN_SECRETS_LOCK.lock().await;
     let before = live.snapshot();

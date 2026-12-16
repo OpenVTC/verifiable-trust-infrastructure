@@ -211,8 +211,16 @@ When adding a flow, add it here and a line to the root index.
   old material retired for good (`RETIRED_OWN_SECRETS`: `own_secret`, the
   gated SDK resolver and `sign_as_authentication` refuse it, so a copy a
   request in flight took fails cleanly), old ids out of every holder, session
-  ended. A failed switch still takes out every key the document no longer
-  lists. Never clear `RETIRED_OWN_SECRETS`.
+  ended (once: the swap before it asks no end of its own, #3340 L2). The
+  document is read with no fallback (`self_keys::self_keys_strict`) — after a
+  raise `#key-0`/`#key-1` are the retired keys — so a failed switch retires
+  and takes out every key the document does not provably list (all of them
+  when it cannot be read), ends the session, and leaves the switch owed
+  (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
+  rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
+  `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
+  refuses retired material, so no retry brings an old key back. Never clear
+  `RETIRED_OWN_SECRETS`.
   The startup queue recovery runs inside `supervise`, past the own-rotation
   gate, and never while the keys are refused (`startup_recovery_may_run`);
   the first connect attempt claims it whether or not it ran

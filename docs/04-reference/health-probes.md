@@ -8,7 +8,7 @@ on every host the service is reached on.
 | Route | Answers | Fails when | Use it for |
 |---|---|---|---|
 | `GET /livez` | `200 {"status":"ok"}` | `503 {"status":"storePoisoned"}` once the store is poisoned | Kubernetes `livenessProbe` |
-| `GET /readyz` | `200 {"status":"ready","storage":"ok"}` | `503 {"status":"notReady","storage":"unavailable"}` while the store is unavailable | Kubernetes `readinessProbe`, load-balancer target health |
+| `GET /readyz` | `200 {"status":"ready","storage":"ok"}` (the VTA adds `"ownKeys":"ok"`) | `503 {"status":"notReady","storage":"unavailable"}` while the store is unavailable; on the VTA also `503` with `"ownKeys":"unavailable"` while a switch to its own changed key ids is owed | Kubernetes `readinessProbe`, load-balancer target health |
 | `GET /health` | `200 {"status":"ok"}` (the VTC adds `version` and `vtc_did`) | never | existing monitors; unchanged |
 
 ## What each one checks
@@ -49,6 +49,18 @@ or proxy gets the instance drained instead of holding the probe open. One
 result answers for one second: however many callers probe, the store is
 checked at most once a second. The cause of a failure is logged (`readiness:
 store check failed`) and never put in the body.
+
+**The VTA's `/readyz` also checks its own keys.** When its own DID's
+authentication or key-agreement key moves to a new id (a level-1 → level-2
+raise, a did:webs role rotation), the running VTA switches to the keys its
+published document lists, in process. A switch that fails takes every key the
+document does not list out of service and leaves the switch owed: `ownKeys` is
+`unavailable` and `/readyz` answers `503`, because the VTA cannot sign or
+decrypt as itself with those keys. The VTA retries the switch with capped
+backoff (5 s doubling to 5 minutes, twelve retries), and `/readyz` answers
+`200` again as soon as one succeeds. After the last retry it stays `503`, with
+a `security_alert` in the log, until a restart loads the keys the document
+lists. `/livez` is unaffected.
 
 **`/readyz` does not check the mediator.** DIDComm and TSP have their own
 reconnect supervisor ([Mediator connection](../02-vta/mediator-connection.md)),

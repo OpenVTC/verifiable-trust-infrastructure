@@ -1778,6 +1778,11 @@ pub async fn run_with(
         #[cfg(feature = "webvh")]
         spawn_own_rotation_retry(app_state.clone(), shutdown_rx.clone());
 
+        // A switch to this VTA's changed own key ids that failed is retried
+        // in process, bounded, from the document as it then reads; `/readyz`
+        // answers 503 while one is owed (#3340 review, L1).
+        spawn_own_key_switch_retry(app_state.clone(), shutdown_rx.clone());
+
         // A change to a key-role identity whose request stopped while it was
         // being applied is finished by the service once the apply lease has
         // passed — its own signed entry published again, nothing signed — or
@@ -4175,11 +4180,62 @@ fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = crate::operations::did_webvh::retry_pending_own_rotation(
                 crate::operations::did_webvh::OwnRotationRetry::DAEMON,
                 CancellationToken::new(),
-                crate::operations::did_webvh::any_own_rotation_pending,
+                // While a switch to the ids a completion published is owed,
+                // its own retry is the one owner; the rotation completes
+                // (and its pending mark clears) once it has switched.
+                || {
+                    crate::operations::did_webvh::any_own_rotation_pending()
+                        && !crate::operations::own_key_switch::any_switch_owed()
+                },
                 || async { complete_pending_own_rotation(&state).await },
             ) => {}
         }
     });
+}
+
+/// The background retry of a failed switch to this VTA's changed own key ids
+/// (#3340 review, L1): idle unless
+/// [`any_switch_owed`](crate::operations::own_key_switch::any_switch_owed).
+fn spawn_own_key_switch_retry(state: AppState, mut stop: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = crate::operations::own_key_switch::retry_owed_switch(
+                crate::operations::own_key_switch::SwitchRetry::DAEMON,
+                CancellationToken::new(),
+                || async { state.config.read().await.vta_did.clone() },
+                |did| {
+                    let state = state.clone();
+                    async move {
+                        crate::operations::own_key_switch::switch_to_own_document(
+                            &did,
+                            &own_key_stores(&state),
+                            &state,
+                            "own-key-switch-retry",
+                        )
+                        .await
+                    }
+                },
+            ) => {}
+        }
+    });
+}
+
+/// Where the running VTA's own keys are read from, for a switch to changed
+/// own key ids (`own_key_switch`).
+fn own_key_stores(state: &AppState) -> crate::operations::own_key_switch::OwnKeyStores<'_> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    crate::operations::own_key_switch::OwnKeyStores {
+        keys_ks: &state.keys_ks,
+        contexts_ks: &state.contexts_ks,
+        webvh_ks,
+        webs_ks: Some(&state.webs_ks),
+        engine: &state.key_engine,
+        audit: &state.audit_sink,
+    }
 }
 
 /// How often the mediator supervisor re-checks a connect held off by a

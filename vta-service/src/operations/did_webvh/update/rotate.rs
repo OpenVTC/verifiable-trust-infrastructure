@@ -1504,6 +1504,23 @@ fn own_scid_refused(vta_did: &str, why: &str) -> OwnCompletionFailed {
     }
 }
 
+/// Nothing is left to complete, but a switch to the ids the completion
+/// published failed and is owed (`own_key_switch::switch_owed`): the rotation
+/// stays pending and its refusal stands until the switch's own retry
+/// succeeds (#3340 review, S1). Never cleared here.
+fn refuse_while_switch_owed(vta_did: &str) -> Result<(), OwnCompletionFailed> {
+    if crate::operations::own_key_switch::switch_owed(vta_did) {
+        return Err(OwnCompletionFailed {
+            error: UpdateDidWebvhError::Conflict(format!(
+                "this VTA's switch to the keys its own DID {vta_did} lists is still owed"
+            )),
+            held: HeldKeys::Unknown,
+            refused_now: None,
+        });
+    }
+    Ok(())
+}
+
 async fn try_complete_own_rotation(
     deps: &super::super::WebvhDeps<'_>,
     vta_did: &str,
@@ -1577,6 +1594,7 @@ async fn try_complete_own_rotation(
                 "its did:webvh log's DID record is missing",
             ));
         }
+        refuse_while_switch_owed(vta_did)?;
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     };
@@ -1621,6 +1639,7 @@ async fn try_complete_own_rotation(
         .await
         .map_err(|e| persistence("read staged rotations", e))?;
     if staged.is_empty() {
+        refuse_while_switch_owed(vta_did)?;
         set_own_rotation_pending(vta_did, false);
         return Ok(Vec::new());
     }
@@ -1812,27 +1831,51 @@ async fn try_complete_own_rotation(
         )
         .await,
     );
-    crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, end_session)
-        .await;
+    // A running VTA's holders are switched below, which ends the session
+    // once whichever way it goes: the swap asks no end of its own then, so a
+    // raise ends the session once, not twice (#3340 review, L2).
+    let switch_follows = holders.live_keys().is_some();
+    crate::operations::own_identity::replace_own_secrets(
+        holders,
+        &retired,
+        &secrets,
+        end_session && !switch_follows,
+    )
+    .await;
     // The entry is confirmed published: if it moved the VTA's authentication
     // or key-agreement key to a new id (a raise binding its roles to new
     // keys, VTI-KEY-147, VTI-KEY-150), the running VTA switches to the keys
     // it lists now, in process (`own_key_switch`). An entry keeping the ids
     // switches nothing: the swap above replaced them in place.
-    crate::operations::own_key_switch::switch_to_own_document_logged(
-        vta_did,
-        &crate::operations::own_key_switch::OwnKeyStores {
-            keys_ks: deps.keys_ks,
-            contexts_ks: deps.contexts_ks,
-            webvh_ks: Some(deps.webvh_ks),
-            webs_ks: deps.webs_ks,
-            engine: deps.key_engine,
-            audit: deps.audit,
-        },
-        holders,
-        "own-rotation",
-    )
-    .await;
+    if switch_follows
+        && let Err(e) = crate::operations::own_key_switch::switch_after_replace(
+            vta_did,
+            &crate::operations::own_key_switch::OwnKeyStores {
+                keys_ks: deps.keys_ks,
+                contexts_ks: deps.contexts_ks,
+                webvh_ks: Some(deps.webvh_ks),
+                webs_ks: deps.webs_ks,
+                engine: deps.key_engine,
+                audit: deps.audit,
+            },
+            holders,
+            "own-rotation",
+            end_session,
+        )
+        .await
+    {
+        // The rotation stays pending, and its refusal stands: the keys the
+        // document does not list are out, and the switch is owed
+        // (`own_key_switch::retry_owed_switch`; #3340 review, S1).
+        return Err(OwnCompletionFailed {
+            error: UpdateDidWebvhError::Conflict(format!(
+                "a rotation of this VTA's own DID {vta_did} is published, and the switch to \
+                 the keys it lists failed: {e}"
+            )),
+            held: HeldKeys::Unknown,
+            refused_now: None,
+        });
+    }
     set_own_rotation_pending(vta_did, false);
     tracing::warn!(
         did = %vta_did,

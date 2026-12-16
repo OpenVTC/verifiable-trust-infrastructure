@@ -5135,6 +5135,34 @@ mod pre_rotation_e2e_tests {
     /// opening. The background retry completes it once the published
     /// document can be read, with no reconnect and no update of the DID.
     #[tokio::test]
+    async fn a_pending_own_rotation_stays_pending_while_its_switch_is_owed() {
+        // #3340 review, S1: the completion published the rotation and the
+        // switch to the ids it lists failed. Nothing is staged any more, but
+        // the rotation stays pending, and its refusal stands, until the
+        // switch's own retry succeeds; never cleared by the completion.
+        let ctx_id = "ctx-rotate-self-switch-owed";
+        let (ts, seed_store) = setup(ctx_id).await;
+        let cfg = ts_app_config(&ts);
+        let auth = admin_auth();
+        let resolver = build_resolver().await;
+        let bridge = dummy_bridge();
+        let (did, _) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 0).await;
+        let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
+        let (shared, _t) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+        super::set_own_rotation_pending(&did, true);
+        crate::operations::own_key_switch::mark_owed(&did);
+        super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared.clone()], false)
+            .await
+            .expect_err("the switch is owed");
+        assert!(super::own_rotation_pending(&did), "still pending");
+        crate::operations::own_key_switch::clear_owed(&did);
+        super::rotate::complete_own_rotation_checked(&deps, &did, &vec![shared], false)
+            .await
+            .expect("nothing left to complete");
+        assert!(!super::own_rotation_pending(&did));
+    }
+
+    #[tokio::test]
     async fn a_pending_own_rotation_is_completed_in_the_background() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let ctx_id = "ctx-rotate-self-background";

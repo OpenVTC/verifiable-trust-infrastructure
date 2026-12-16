@@ -844,9 +844,11 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
             assert!(live.get_secret(id).await.is_some(), "{id} not held");
         }
     }
-    assert!(
-        holders.ended.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "the session the replaced keys authenticated is ended"
+    // #3340 review, L2: ended once, by the switch, not also by the drop.
+    assert_eq!(
+        holders.ended.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the session the replaced keys authenticated is ended, once"
     );
 
     // Signed with the live key, a document verifies against the document
@@ -923,6 +925,140 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
         )
         .await
     );
+}
+
+/// #3340 review, S1 (VTI-KEY-125): the VTA's own document cannot be read
+/// when the switch after a published rotation runs. No convention stands in
+/// for it: every key the VTA held is retired and leaves every holder, so the
+/// old keys are refused at every door — `own_secret`, the messaging SDK's
+/// gated resolver, `sign_as_authentication` (a copy a request in flight took
+/// included) — even put back under their ids; the session is ended once; and
+/// the switch is owed, which `/readyz` reports. Once the document reads, a
+/// retry switches to the new keys, readiness clears, and the old keys stay
+/// refused.
+#[tokio::test]
+async fn an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused_everywhere() {
+    use crate::operations::{own_identity, own_key_switch};
+    use affinidi_did_webs::key_roles::KeyRole;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    f.config.vta_did = Some(created.did.clone());
+    let holders = f.boot_live_holders(&created.did).await;
+    let before = holders.live.snapshot();
+    let mut old_secrets = Vec::new();
+    for id in &before.held {
+        old_secrets.push(holders.resolvers[0].get_secret(id).await.expect("held"));
+    }
+    let old_signing = before.signing.clone().unwrap();
+
+    crate::operations::key_custody::test_hooks::fail("own-document", &created.did);
+    let mut deps = f.deps();
+    deps.identity_secrets = Some(&holders);
+    let rotated = rotate_did_webs_role_keys(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Operational, KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("the rotation is published and committed");
+
+    // Nothing held: no key the document does not provably list stays.
+    assert!(own_key_switch::switch_owed(&created.did));
+    assert!(own_key_switch::any_switch_owed(), "/readyz answers 503");
+    assert!(
+        holders.live.snapshot().held.is_empty(),
+        "{:?}",
+        holders.live
+    );
+    assert_eq!(
+        holders.ended.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the session is ended once"
+    );
+    for live in &holders.resolvers {
+        for id in &before.held {
+            assert!(live.get_secret(id).await.is_none(), "{id} still held");
+        }
+    }
+    let request = || {
+        json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://example.org/t/0.1#request",
+            "issuer": created.did,
+            "recipient": "did:example:peer",
+            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "payload": {},
+        })
+    };
+    // Every old key refused at every door, even put back under its id.
+    for old in &old_secrets {
+        assert!(
+            own_identity::own_secret_retired(old),
+            "{} not retired",
+            old.id
+        );
+        holders.resolvers[0].insert(old.clone()).await;
+    }
+    let sdk = own_identity::gated_sdk_resolver(holders.resolvers[0].clone()).await;
+    for old in &old_secrets {
+        assert!(sdk.get_secret(&old.id).await.is_none(), "{}", old.id);
+        assert!(
+            own_identity::own_secret(&holders.resolvers[0], &old.id)
+                .await
+                .is_err(),
+            "{}",
+            old.id
+        );
+    }
+    let in_flight = old_secrets.iter().find(|s| s.id == old_signing).unwrap();
+    let mut doc = request();
+    assert!(
+        !crate::trust_tasks::sign_as_authentication(
+            in_flight,
+            &mut doc,
+            vti_common::trust_task::envelope::EnvelopeRole::Request
+        )
+        .await
+    );
+    assert!(doc.get("proof").is_none());
+    for old in &old_secrets {
+        holders.resolvers[0].remove_secret(&old.id).await;
+    }
+
+    // The document reads again: a retry switches to the new keys.
+    let switched = own_key_switch::switch_to_own_document(
+        &created.did,
+        &f.own_stores(),
+        &holders,
+        "own-key-switch-retry",
+    )
+    .await
+    .expect("the retry switches")
+    .expect("a switch was owed");
+    assert!(switched.ids_changed);
+    assert!(!own_key_switch::switch_owed(&created.did), "ready again");
+    let now = holders.live.snapshot();
+    assert_eq!(
+        now.signing.as_deref(),
+        Some(rotated.operational_key_id.as_str())
+    );
+    for live in &holders.resolvers {
+        for id in &now.held {
+            assert!(live.get_secret(id).await.is_some(), "{id} not held");
+        }
+        for id in &before.held {
+            assert!(live.get_secret(id).await.is_none(), "{id} resurrected");
+        }
+    }
+    for old in &old_secrets {
+        assert!(own_identity::own_secret_retired(old));
+    }
 }
 
 /// A crash between the publish and the switch: the rotation committed with

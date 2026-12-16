@@ -17,6 +17,22 @@
 //! (`rotate::try_complete_own_rotation`) after its entry is confirmed
 //! published, and the did:webs role rotation after its event is published and
 //! committed.
+//!
+//! What the document lists is read with no fallback
+//! (`self_keys::self_keys_strict`): after a raise the did:webvh convention
+//! (`#key-0`, `#key-1`) names the retired level-1 keys, so a document that
+//! cannot be read lists nothing, never those. A switch that fails takes out
+//! every key held that the document does not provably list (all of them when
+//! it cannot be read), ends the session, and leaves the switch **owed**
+//! ([`switch_owed`]): `GET /readyz` answers `503` while it is
+//! (`routes::health`), a pending own rotation stays pending, and
+//! [`retry_owed_switch`] tries again with capped backoff, a bounded number of
+//! times, from the document as it then reads. A retry never brings back a
+//! retired key: `own_identity::switch_own_keys` refuses retired material.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use vti_common::store::KeyspaceHandle;
 
@@ -36,13 +52,75 @@ pub struct OwnKeyStores<'a> {
     pub audit: &'a vta_audit::SharedAuditSink,
 }
 
+/// A switch to changed own key ids that failed and is still owed, and how
+/// many retries it has had ([`retry_owed_switch`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct Owed {
+    failed_retries: u32,
+    gave_up: bool,
+}
+
+/// The switches owed, keyed by `own_identity::own_identity_key`. Process
+/// state, as the keys held are: a restart loads what the document lists.
+static SWITCHES_OWED: LazyLock<Mutex<HashMap<String, Owed>>> = LazyLock::new(Default::default);
+
+fn owed() -> std::sync::MutexGuard<'static, HashMap<String, Owed>> {
+    SWITCHES_OWED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether a switch of `did`, this VTA's own, failed and is still owed: its
+/// keys stay out of every holder, and a pending own rotation stays pending,
+/// until one succeeds.
+pub fn switch_owed(did: &str) -> bool {
+    owed().contains_key(&own_identity::own_identity_key(did))
+}
+
+/// Whether any switch is owed: the readiness signal (`GET /readyz` answers
+/// `503`), which turns back once one succeeds (R6.2).
+pub fn any_switch_owed() -> bool {
+    !owed().is_empty()
+}
+
+/// Whether a switch of `did` is owed and still retried.
+fn switch_retried(did: &str) -> bool {
+    owed()
+        .get(&own_identity::own_identity_key(did))
+        .is_some_and(|o| !o.gave_up)
+}
+
+pub(crate) fn mark_owed(did: &str) {
+    owed()
+        .entry(own_identity::own_identity_key(did))
+        .or_default();
+}
+
+pub(crate) fn clear_owed(did: &str) {
+    owed().remove(&own_identity::own_identity_key(did));
+}
+
+/// Count a failed retry of `did`'s owed switch; `true` when that was the
+/// last one `max` allows.
+fn note_failed_retry(did: &str, max: u32) -> bool {
+    let mut owed = owed();
+    let Some(entry) = owed.get_mut(&own_identity::own_identity_key(did)) else {
+        return false;
+    };
+    entry.failed_retries += 1;
+    if entry.failed_retries >= max && !entry.gave_up {
+        entry.gave_up = true;
+        return true;
+    }
+    false
+}
+
 /// The keys the VTA's own stored document lists now, with their secrets under
 /// their live ids, as boot loads them: the authentication key and the
 /// key-agreement key, each an active record derived through key custody's
 /// record door and checked against the public key it publishes, and every
 /// ML-KEM-1024 key-agreement key through the one loader
 /// (`server::load_own_ml_kem_secrets`). A did:key cannot change its ids and
-/// is refused.
+/// is refused. A document that cannot be read, or lists no usable key, is an
+/// error: unlike boot, no convention stands in for it.
 pub async fn load_own_live_keys(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
@@ -51,7 +129,8 @@ pub async fn load_own_live_keys(
     if vta_did.starts_with("did:key:") {
         return Err("a did:key's key ids never change".into());
     }
-    let self_keys = crate::self_keys::self_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
+    let (self_keys, ml_kem) =
+        crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks).await?;
     let Some(ka_key) = self_keys.key_agreement.clone() else {
         return Err("the document lists no key-agreement key".into());
     };
@@ -106,19 +185,32 @@ pub async fn load_own_live_keys(
             secrets.push(s);
         }
     }
-    let ml_kem = crate::self_keys::ml_kem_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
-    secrets.extend(
-        crate::server::load_own_ml_kem_secrets(
-            vta_did,
-            &ml_kem,
-            stores.contexts_ks,
-            stores.keys_ks,
-            stores.engine,
-            stores.audit,
-            channel,
-        )
-        .await,
-    );
+    // An ML-KEM-1024 key a failed switch retired stays retired: left out, so
+    // the authentication and key-agreement keys still switch, and it opens
+    // nothing until a restart loads it (VTI-KEY-125). A retired authentication
+    // or key-agreement key is refused by `switch_own_keys` instead.
+    for secret in crate::server::load_own_ml_kem_secrets(
+        vta_did,
+        &ml_kem,
+        stores.contexts_ks,
+        stores.keys_ks,
+        stores.engine,
+        stores.audit,
+        channel,
+    )
+    .await
+    {
+        if own_identity::own_secret_retired(&secret) {
+            tracing::warn!(
+                security_alert = true,
+                key_id = %secret.id,
+                "an ML-KEM-1024 key this VTA's own document lists was retired by a failed switch; \
+                 it is not loaded again before a restart"
+            );
+            continue;
+        }
+        secrets.push(secret);
+    }
     let ids = OwnKeyIds::new(
         Some(self_keys.authentication.vm_id.clone()),
         Some(ka_key.vm_id.clone()),
@@ -128,16 +220,19 @@ pub async fn load_own_live_keys(
 }
 
 /// Switch the running VTA to the keys its own stored document lists, when
-/// their ids differ from the live ones (`Ok(None)` when they do not, or the
+/// their ids differ from the live ones or a failed switch is owed
+/// ([`switch_owed`]). `Ok(None)` when there is nothing to switch, or the
 /// holders are no running VTA's: an in-place rotation keeps its ids and is
-/// swapped by `own_identity::replace_own_secrets`). Run only once the host
+/// swapped by `own_identity::replace_own_secrets`. Run only once the host
 /// serves that document (R2.1).
 ///
-/// On an error it fails closed: every key held under an id the document no
-/// longer lists leaves every holder (and the session it authenticated ends),
-/// as a key the document replaced is used for nothing (VTI-KEY-125); the
-/// keys it still lists stay. The caller alerts, and a restart loads the new
-/// keys.
+/// The document is read with no fallback (`self_keys::self_keys_strict`). On
+/// an error it fails closed: every key held that the document does not
+/// provably list is retired and leaves every holder — every key held, when
+/// the document cannot be read or lists no usable key, since after a raise
+/// the conventional ids are the retired level-1 keys (VTI-KEY-125) — the
+/// session ends, and the switch is owed until one succeeds
+/// ([`retry_owed_switch`]).
 pub async fn switch_to_own_document(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
@@ -151,59 +246,206 @@ pub async fn switch_to_own_document(
         return Ok(None);
     }
     // What the document lists, read before anything is derived: whether the
-    // ids changed at all.
-    let listed = crate::self_keys::self_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
+    // ids changed at all. Nothing is provably listed when it cannot be read.
+    let (listed, ml_kem) =
+        match crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                take_out_unlisted(holders, &live, &BTreeSet::new()).await;
+                mark_owed(vta_did);
+                return Err(e);
+            }
+        };
+    // Only the authentication and key-agreement ids are compared. ML-KEM-1024
+    // ids are left out on purpose: no signer, session or sender id is named
+    // by them, and a change to them alone — a key `keys/add` or
+    // `vta/webvh/dids/update/1.3` added, or one rotated in place — is
+    // installed where it happens (`rotate::install_own_ml_kem`, the own
+    // completion's promotion), through the one loader
+    // (`server::load_own_ml_kem_secrets`). A switch, when one runs, loads
+    // them with the rest.
     let now = live.snapshot();
     let listed_ka = listed.key_agreement.as_ref().map(|k| k.vm_id.clone());
-    if now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
+    if !switch_owed(vta_did)
+        && now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
         && now.key_agreement == listed_ka
     {
         return Ok(None);
     }
     let refused = match load_own_live_keys(vta_did, stores, channel).await {
         Ok(next) => match own_identity::switch_own_keys(holders, next).await {
-            Ok(switched) => return Ok(Some(switched)),
+            Ok(switched) => {
+                clear_owed(vta_did);
+                return Ok(Some(switched));
+            }
             Err(e) => e.to_string(),
         },
         Err(e) => e,
     };
-    let ml_kem = crate::self_keys::ml_kem_keys(vta_did, stores.webvh_ks, stores.webs_ks).await;
-    let still_listed: std::collections::BTreeSet<String> = std::iter::once(&listed.authentication)
+    let still_listed: BTreeSet<String> = std::iter::once(&listed.authentication)
         .chain(listed.key_agreement.as_ref())
         .chain(&ml_kem)
         .flat_map(|k| own_identity::self_secret_ids(vta_did, k.fragment()))
         .collect();
-    let unlisted: Vec<String> = now
-        .held
-        .iter()
-        .filter(|id| !still_listed.contains(*id))
-        .cloned()
-        .collect();
-    own_identity::replace_own_secrets(holders, &unlisted, &[], true).await;
+    take_out_unlisted(holders, &live, &still_listed).await;
+    mark_owed(vta_did);
     Err(refused)
 }
 
-/// [`switch_to_own_document`], logging the outcome: a failure is a
-/// `security_alert` naming the restart that loads the new keys.
-pub async fn switch_to_own_document_logged(
+/// Retire every key held under an id not in `listed` and take it out of
+/// every holder, then make sure the session is ended: a caller that took
+/// replaced keys out asking no end, because this switch was to end it, is
+/// owed that end whatever was left to take out.
+async fn take_out_unlisted(
+    holders: &dyn OwnSecretHolders,
+    live: &own_identity::LiveOwnKeys,
+    listed: &BTreeSet<String>,
+) {
+    let unlisted: Vec<String> = live
+        .snapshot()
+        .held
+        .iter()
+        .filter(|id| !listed.contains(*id))
+        .cloned()
+        .collect();
+    if !own_identity::replace_own_secrets(holders, &unlisted, &[], true).await {
+        own_identity::end_own_sessions(holders).await;
+    }
+}
+
+/// [`switch_to_own_document`] after the caller took the keys a published
+/// change replaced out of every holder (`own_identity::replace_own_secrets`)
+/// asking no session end, as this switch follows (`session_end_owed`: they
+/// included a key a session authenticates or decrypts with). The session is
+/// then ended exactly once, whichever way the switch goes: by the switch, by
+/// its failure, or here when there was nothing to switch. A failure is a
+/// `security_alert`.
+pub async fn switch_after_replace(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
     holders: &dyn OwnSecretHolders,
     channel: &str,
-) -> Option<SwitchedOwnKeys> {
-    match switch_to_own_document(vta_did, stores, holders, channel).await {
-        Ok(switched) => switched,
-        Err(e) => {
+    session_end_owed: bool,
+) -> Result<Option<SwitchedOwnKeys>, String> {
+    let outcome = switch_to_own_document(vta_did, stores, holders, channel).await;
+    match &outcome {
+        Ok(Some(switched)) if switched.session_ended => {}
+        Ok(_) => {
+            if session_end_owed {
+                own_identity::end_own_sessions(holders).await;
+            }
+        }
+        // The failure ended it.
+        Err(e) => tracing::error!(
+            security_alert = true,
+            did = %vta_did,
+            error = %e,
+            "this VTA's own key ids changed and it could not switch to the new keys in \
+             process; every key its document does not list was retired and taken out of its \
+             live secrets, its session was ended, and it is not ready until a retry of the \
+             switch succeeds (or a restart loads the new keys)"
+        ),
+    }
+    outcome
+}
+
+/// Pacing of [`retry_owed_switch`].
+#[derive(Debug, Clone, Copy)]
+pub struct SwitchRetry {
+    /// How often an owed switch is looked for while there is none.
+    pub idle: Duration,
+    /// The first wait before a retry; doubled after each failure.
+    pub first: Duration,
+    /// The longest wait between retries.
+    pub cap: Duration,
+    /// Failed retries after which the switch is given up: it stays owed (not
+    /// ready, its keys out) until a restart.
+    pub max_retries: u32,
+}
+
+impl SwitchRetry {
+    /// The daemon's: a retry within seconds, at most every five minutes,
+    /// given up after twelve (about forty minutes).
+    pub const DAEMON: Self = Self {
+        idle: Duration::from_secs(5),
+        first: Duration::from_secs(5),
+        cap: Duration::from_secs(300),
+        max_retries: 12,
+    };
+}
+
+/// While a switch of the VTA's own DID (`vta_did()`) is owed and not given
+/// up, run `attempt` (a [`switch_to_own_document`] from the document as it
+/// reads then) with capped exponential backoff, at most
+/// `policy.max_retries` failed times; the last raises one `security_alert`.
+/// The one retry owner of an owed switch: a pending own rotation's retry
+/// waits while one is owed. A retry never brings back a retired key
+/// (`own_identity::switch_own_keys` refuses retired material). Returns when
+/// `shutdown` is cancelled.
+pub async fn retry_owed_switch<D, DF, F, Fut>(
+    policy: SwitchRetry,
+    shutdown: tokio_util::sync::CancellationToken,
+    vta_did: D,
+    mut attempt: F,
+) where
+    D: Fn() -> DF,
+    DF: std::future::Future<Output = Option<String>>,
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<SwitchedOwnKeys>, String>>,
+{
+    let mut wait = policy.first;
+    loop {
+        let did = if any_switch_owed() {
+            vta_did().await
+        } else {
+            None
+        };
+        let Some(did) = did.filter(|d| switch_retried(d)) else {
+            wait = policy.first;
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(policy.idle) => continue,
+            }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        if !switch_retried(&did) {
+            continue;
+        }
+        let outcome = attempt(did.clone()).await;
+        if !switch_owed(&did) {
+            tracing::warn!(
+                security_alert = true,
+                did = %did,
+                "a retry switched this VTA to the keys its own document lists: it is ready again"
+            );
+            wait = policy.first;
+            continue;
+        }
+        let error = match outcome {
+            Err(e) => e,
+            Ok(_) => "no running VTA's keys were reached".to_string(),
+        };
+        if note_failed_retry(&did, policy.max_retries) {
             tracing::error!(
                 security_alert = true,
-                did = %vta_did,
-                error = %e,
-                "this VTA's own key ids changed and it could not switch to the new keys in \
-                 process; the replaced keys were taken out of its live secrets, so it signs and \
-                 decrypts as itself with none of them, and a restart loads the new ones"
+                did = %did,
+                error = %error,
+                retries = policy.max_retries,
+                "this VTA could not switch to the keys its own document lists and has stopped \
+                 retrying: it holds none of its own keys and is not ready; restart it once its \
+                 document reads"
             );
-            None
+        } else {
+            tracing::warn!(
+                did = %did,
+                error = %error,
+                "a retry of this VTA's switch to its own document's keys failed; retrying"
+            );
         }
+        wait = (wait * 2).min(policy.cap);
     }
 }
 
@@ -419,5 +661,120 @@ mod tests {
             own_identity::switch_own_keys(&vec![resolver], next).await,
             Err(own_identity::SwitchRefused::NoLiveKeys)
         );
+    }
+
+    /// Retired material is never switched back in, under any id: a retry
+    /// after a failed switch cannot re-enable an old key (#3340 review, S1).
+    #[tokio::test]
+    async fn a_switch_never_reinstalls_retired_material() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let did = state.config.read().await.vta_did.clone().unwrap();
+        let (mut next, signing) = new_keys(&did);
+        own_identity::retire_own_material(&signing);
+        let before = state.own_keys.snapshot();
+        next.secrets[0].id = signing.id.clone();
+        assert_eq!(
+            own_identity::switch_own_keys(&state, next).await,
+            Err(own_identity::SwitchRefused::Retired(signing.id.clone()))
+        );
+        assert_eq!(state.own_keys.snapshot(), before);
+    }
+
+    fn retry_policy(max_retries: u32) -> super::SwitchRetry {
+        super::SwitchRetry {
+            idle: std::time::Duration::from_millis(10),
+            first: std::time::Duration::from_millis(20),
+            cap: std::time::Duration::from_millis(80),
+            max_retries,
+        }
+    }
+
+    /// Wait until `done`, checking every 10 ms, at most `ticks` times.
+    async fn until(ticks: u64, done: impl Fn() -> bool) {
+        for _ in 0..ticks {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(done(), "not within {ticks} ticks");
+    }
+
+    /// #3340 review, L1: an owed switch is retried with capped exponential
+    /// backoff until one succeeds; then the owed mark (the readiness signal)
+    /// clears and nothing more is tried.
+    #[tokio::test]
+    async fn an_owed_switch_is_retried_with_backoff_until_it_succeeds() {
+        let did = format!("did:webvh:retry-{}.example", uuid::Uuid::new_v4().simple());
+        super::mark_owed(&did);
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn({
+            let (did, attempts) = (did.clone(), attempts.clone());
+            super::retry_owed_switch(
+                retry_policy(12),
+                shutdown.clone(),
+                move || {
+                    let did = did.clone();
+                    async move { Some(did) }
+                },
+                move |d| {
+                    let attempts = attempts.clone();
+                    async move {
+                        if attempts.fetch_add(1, Ordering::SeqCst) == 2 {
+                            super::clear_owed(&d);
+                            Ok(Some(Default::default()))
+                        } else {
+                            Err("the document cannot be read".into())
+                        }
+                    }
+                },
+            )
+        });
+        until(500, || !super::switch_owed(&did)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        // 20 ms, then 40 ms, then 80 ms.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(140));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "nothing more is tried");
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    /// #3340 review, L1: the retry is bounded. After the last failure the
+    /// switch is given up but stays owed — not ready, its keys out — until a
+    /// restart.
+    #[tokio::test]
+    async fn an_owed_switch_is_given_up_after_its_last_retry() {
+        let did = format!("did:webvh:giveup-{}.example", uuid::Uuid::new_v4().simple());
+        super::mark_owed(&did);
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn({
+            let (did, attempts) = (did.clone(), attempts.clone());
+            super::retry_owed_switch(
+                retry_policy(3),
+                shutdown.clone(),
+                move || {
+                    let did = did.clone();
+                    async move { Some(did) }
+                },
+                move |_| {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err("the document cannot be read".into())
+                    }
+                },
+            )
+        });
+        until(1000, || !super::switch_retried(&did)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(super::switch_owed(&did), "still owed: not ready");
+        shutdown.cancel();
+        task.await.unwrap();
+        super::clear_owed(&did);
     }
 }

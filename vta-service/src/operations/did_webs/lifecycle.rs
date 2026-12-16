@@ -1114,9 +1114,24 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
     if own_identity && !out_of_use.is_empty() {
         drop_own_live_keys_then(deps, &record.did, &out_of_use, session_keys, switch_follows).await;
     }
-    let record = commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await?;
+    // With a switch following, the keys were taken out asking no session end:
+    // the switch ends it, once, whichever way it goes (#3340 review, L2).
+    // A commit that fails leaves no switch to do it, so it is ended here.
+    let session_end_owed = switch_follows && !out_of_use.is_empty() && session_keys;
+    let record = match commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await {
+        Ok(record) => record,
+        Err(e) => {
+            if session_end_owed && let Some(holders) = deps.identity_secrets {
+                crate::operations::own_identity::end_own_sessions(holders).await;
+            }
+            return Err(e);
+        }
+    };
     if switch_follows && let Some(holders) = deps.identity_secrets {
-        crate::operations::own_key_switch::switch_to_own_document_logged(
+        // A failure is alerted, takes out every key the document does not
+        // list, and leaves the switch owed (`own_key_switch`): the rotation
+        // itself is published and committed, so it is answered as done.
+        let _ = crate::operations::own_key_switch::switch_after_replace(
             &record.did,
             &crate::operations::own_key_switch::OwnKeyStores {
                 keys_ks: deps.keys_ks,
@@ -1128,6 +1143,7 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             },
             holders,
             channel,
+            session_end_owed,
         )
         .await;
     }
@@ -1188,18 +1204,13 @@ async fn drop_own_live_keys_then(
     switch_follows: bool,
 ) {
     if switch_follows && let Some(holders) = deps.identity_secrets {
-        let ended = crate::operations::own_identity::replace_own_secrets(
-            holders,
-            out_of_use,
-            &[],
-            session_keys,
-        )
-        .await;
+        // No session end asked here: the switch that follows ends it once
+        // (#3340 review, L2).
+        crate::operations::own_identity::replace_own_secrets(holders, out_of_use, &[], false).await;
         tracing::warn!(
             security_alert = true,
             did = %did,
             retired = ?out_of_use,
-            session_ended = ended,
             "this VTA's own role keys were rotated and published; the replaced keys were taken \
              out of its live secrets, and it switches to the new keys once the rotation commits"
         );

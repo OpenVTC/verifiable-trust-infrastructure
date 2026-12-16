@@ -102,10 +102,16 @@ the live ids (`AppState::own_keys`) are swapped whole under the same lock, the
 replaced keys leave every holder and their material is refused for good, and
 the session is ended. The connect that follows reads the new ids from one
 snapshot and reconnects on the one socket the DID is allowed, with the new keys
-— no restart. Where the switch cannot load the new keys, the replaced ones are
-still taken out, so the connect refuses to start without a key
-(`own_identity::session_secrets`) and keeps retrying at the capped backoff
-until a restart loads them, with a `security_alert` on every attempt. Frames
+— no restart. The switch reads the stored document with no fallback: where it
+cannot be read, or the new keys cannot be loaded, every key the document does
+not provably list (every key held, for a document that cannot be read) is
+retired and taken out, the session is ended, and the switch is owed. `/readyz`
+answers `503` while it is, and the VTA retries the switch from the document as
+it then reads (5 s doubling to 5 minutes, twelve retries; a retry never
+reinstalls a retired key). Meanwhile the connect refuses to start without a
+key (`own_identity::session_secrets`) and keeps retrying at the capped backoff,
+with a `security_alert` on every attempt, until a retry switches or a restart
+loads the keys. Frames
 sent to the new key meanwhile wait at the mediator — unless
 `drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
 that loads the key deletes them first.
