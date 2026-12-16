@@ -7,9 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
 use predicate_credential_system::{pcreds::CredentialRequest, sigma::FSProof};
 use rand::{CryptoRng, RngCore};
+use std::time::SystemTime;
 use vta_sdk::protocols::vetting::VettingRequirements;
 
 use crate::{
@@ -383,14 +383,14 @@ impl Vtc {
     ///
     /// # Errors
     /// [`ProtoError::BadChallenge`], and those of [`Verifier::submit`].
-    pub fn submit(&mut self, sub: &Submission, now: DateTime<Utc>) -> Result<Decision, ProtoError> {
+    pub fn submit(&mut self, sub: &Submission, now: SystemTime) -> Result<Decision, ProtoError> {
         if !self.challenges.remove(&sub.challenge) {
             return Err(ProtoError::BadChallenge);
         }
         self.verifier.submit(sub, now)
     }
 
-    pub fn evaluate(&self, id_text: &str, now: DateTime<Utc>) -> Decision {
+    pub fn evaluate(&self, id_text: &str, now: SystemTime) -> Decision {
         self.verifier.evaluate(id_text, now)
     }
 

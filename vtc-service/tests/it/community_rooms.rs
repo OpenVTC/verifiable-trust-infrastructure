@@ -225,7 +225,7 @@ impl FakeVta {
     /// Sign the room's next list withdrawing `subject`, as the room, and put it in force at
     /// the community (the room's host). Returns the list, its head and the `revokedAt`.
     async fn withdraw(&self, room_id: &str, subject: &str) -> (Value, Value, String) {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         self.withdraw_entries(
             room_id,
             vec![vti_rooms::revocation::Entry::Subject {
@@ -244,7 +244,7 @@ impl FakeVta {
         &self,
         room_id: &str,
         entries: Vec<vti_rooms::revocation::Entry>,
-        now: chrono::DateTime<Utc>,
+        now: std::time::SystemTime,
     ) -> (Value, Value, String) {
         use vti_rooms::revocation::{HeldList, RevocationList, held, next_unsigned, store};
         let room = self.room_key(room_id);
@@ -283,7 +283,7 @@ impl FakeVta {
             OWNER_REVOKE => {
                 use vti_rooms::revocation::Entry;
                 let room = p["roomId"].as_str().unwrap();
-                let now = Utc::now();
+                let now = vti_rooms::clock::now();
                 let entries: Vec<Entry> = p["withdraw"]
                     .as_array()
                     .unwrap()

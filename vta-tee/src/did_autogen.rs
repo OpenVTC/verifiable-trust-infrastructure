@@ -317,7 +317,7 @@ pub async fn maybe_generate_vta_did(
     // Update context with the new DID
     let mut ctx = ctx;
     ctx.did = Some(final_did.clone());
-    ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+    ctx.updated_at = affinidi_time::now();
     contexts::store_context(&contexts_ks, &ctx)
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -623,15 +623,14 @@ mod tests {
             "the log entry must carry the versionTime the config set"
         );
 
-        let entry_time = chrono::DateTime::<chrono::Utc>::from(entry_time).fixed_offset();
-        let now = chrono::Utc::now().fixed_offset();
+        let now = affinidi_time::now();
         assert!(
             entry_time <= now,
-            "genesis must not be future-dated, got {entry_time} against now={now}"
+            "genesis must not be future-dated, got {entry_time:?} against now={now:?}"
         );
         assert!(
-            entry_time > now - chrono::Duration::seconds(5),
-            "genesis should be essentially now, not backdated, got {entry_time} against now={now}"
+            entry_time > now - std::time::Duration::from_secs(5),
+            "genesis should be essentially now, not backdated, got {entry_time:?} against now={now:?}"
         );
     }
 
@@ -643,7 +642,7 @@ mod tests {
     /// end to end rather than one half at a time.
     ///
     /// Deliberately **not** `start_paused`: the final assertion checks against
-    /// the real wall clock (`chrono::Utc::now`), which a paused tokio clock
+    /// the real wall clock (`affinidi_time::now`), which a paused tokio clock
     /// does not advance — `next_version_time` would then return a target a
     /// virtual second ahead of a real clock that never actually moved, and
     /// this test would fail on exactly the property it means to prove.
@@ -667,23 +666,19 @@ mod tests {
             .get_version_time();
 
         let update_time = next_version_time(Some(genesis_time)).await;
-        let (update_time, genesis_time) = (
-            chrono::DateTime::<chrono::Utc>::from(update_time).fixed_offset(),
-            chrono::DateTime::<chrono::Utc>::from(genesis_time).fixed_offset(),
-        );
 
         assert!(
             update_time > genesis_time,
             "first update must be strictly after genesis: \
-             update={update_time}, genesis={genesis_time}"
+             update={update_time:?}, genesis={genesis_time:?}"
         );
         assert_ne!(
-            update_time.timestamp(),
-            genesis_time.timestamp(),
+            affinidi_time::unix_seconds(update_time),
+            affinidi_time::unix_seconds(genesis_time),
             "must differ after did:webvh's second-granularity truncation"
         );
         assert!(
-            update_time <= chrono::Utc::now().fixed_offset(),
+            update_time <= affinidi_time::now(),
             "first update must not be future-dated"
         );
     }

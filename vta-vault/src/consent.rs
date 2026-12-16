@@ -49,9 +49,9 @@
 use affinidi_data_integrity::{
     DataIntegrityProof, SignOptions, VerifyOptions, crypto_suites::CryptoSuite,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -365,7 +365,7 @@ pub struct ConsentGrant<'a> {
     pub claims: Vec<String>,
     /// Expiry of the consent (`dct:valid`). After this instant the record
     /// authorizes nothing.
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: SystemTime,
 }
 
 /// Build, sign, and store a consent record on the holder's authorization.
@@ -406,7 +406,7 @@ pub async fn create(
         ));
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
     let mut record = ConsentRecord {
@@ -476,7 +476,7 @@ pub async fn withdraw(
 
     record.status.push(ConsentStatusEvent {
         event_type: ConsentStatusType::ConsentWithdrawn,
-        date: rfc3339(Utc::now()),
+        date: rfc3339(SystemTime::now()),
     });
     record.sign_with(holder_key).await?;
     record.verify_proof()?;
@@ -533,7 +533,7 @@ pub fn authorizes(
     credential_id: &str,
     verifier_did: &str,
     requested_claims: &[String],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> bool {
     // 1. Bound to this credential. Consent is per-credential (§13): the record
     //    only authorizes disclosing the credential it was captured for.
@@ -548,11 +548,7 @@ pub fn authorizes(
 
     // 3. Unexpired. A non-parseable validity is treated as expired
     //    (default-deny) rather than authorizing.
-    let valid_until = match record
-        .process
-        .storage_condition
-        .valid
-        .parse::<DateTime<Utc>>()
+    let valid_until = match crate::time_fmt::parse_rfc3339(&record.process.storage_condition.valid)
     {
         Ok(t) => t,
         Err(_) => return false,
@@ -577,8 +573,8 @@ pub fn authorizes(
 
 /// RFC-3339 with second precision and a `Z` suffix — the timestamp shape used
 /// throughout the credential plane.
-fn rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(dt: SystemTime) -> String {
+    crate::time_fmt::rfc3339_secs(dt)
 }
 
 #[cfg(test)]
@@ -586,7 +582,7 @@ mod tests {
     use super::*;
     use affinidi_crypto::did_key as did_key_helpers;
     use affinidi_secrets_resolver::secrets::Secret;
-    use chrono::Duration;
+    use std::time::Duration;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -647,7 +643,7 @@ mod tests {
             &holder,
             "did:web:acme-verifier.example",
             vec!["givenName".into()],
-            Utc::now() + Duration::hours(1),
+            SystemTime::now() + Duration::from_secs(3600),
         );
         let rec = create(&vault, &g, &key)
             .await
@@ -670,7 +666,7 @@ mod tests {
             &holder,
             "did:web:acme-verifier.example",
             vec!["givenName".into()],
-            Utc::now() + Duration::hours(1),
+            SystemTime::now() + Duration::from_secs(3600),
         );
         let mut rec = create(&vault, &g, &key).await.unwrap();
         rec.proof["cryptosuite"] = serde_json::json!("eddsa-jcs-2022");
@@ -682,7 +678,7 @@ mod tests {
         holder: &'a str,
         verifier: &'a str,
         claims: Vec<String>,
-        valid_until: DateTime<Utc>,
+        valid_until: SystemTime,
     ) -> ConsentGrant<'a> {
         ConsentGrant {
             holder: HolderIdentity::Subject(holder),
@@ -699,7 +695,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([1u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let valid_until = Utc::now() + Duration::hours(1);
+        let valid_until = SystemTime::now() + Duration::from_secs(3600);
 
         let g = grant(
             &holder,
@@ -753,8 +749,8 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([2u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
-        let valid_until = now + Duration::hours(1);
+        let now = SystemTime::now();
+        let valid_until = now + Duration::from_secs(3600);
 
         let g = grant(
             &holder,
@@ -823,8 +819,8 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([9u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
-        let valid_until = now + Duration::hours(1);
+        let now = SystemTime::now();
+        let valid_until = now + Duration::from_secs(3600);
 
         let g = ConsentGrant {
             holder: HolderIdentity::Subject(&holder),
@@ -866,7 +862,7 @@ mod tests {
             verifier_did: "did:web:acme-verifier.example",
             purpose: "join",
             claims: vec!["givenName".into()],
-            valid_until: Utc::now() + Duration::hours(1),
+            valid_until: SystemTime::now() + Duration::from_secs(3600),
         };
         let err = create(&vault, &g, &key).await.unwrap_err();
         assert!(
@@ -881,7 +877,7 @@ mod tests {
         let (holder, key) = holder_identity([3u8; 32]);
         let verifier = "did:web:acme-verifier.example";
         // Valid window already closed.
-        let valid_until = Utc::now() - Duration::minutes(1);
+        let valid_until = SystemTime::now() - Duration::from_secs(60);
 
         let g = grant(&holder, verifier, vec!["givenName".into()], valid_until);
         let rec = create(&vault, &g, &key).await.unwrap();
@@ -893,7 +889,7 @@ mod tests {
                 "cred-under-test",
                 verifier,
                 &["givenName".into()],
-                Utc::now()
+                SystemTime::now()
             ),
             "an expired record must authorize nothing"
         );
@@ -904,8 +900,8 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([4u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
-        let valid_until = now + Duration::hours(1);
+        let now = SystemTime::now();
+        let valid_until = now + Duration::from_secs(3600);
 
         let g = grant(&holder, verifier, vec!["givenName".into()], valid_until);
         let rec = create(&vault, &g, &key).await.unwrap();
@@ -971,7 +967,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([5u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let valid_until = Utc::now() + Duration::hours(1);
+        let valid_until = SystemTime::now() + Duration::from_secs(3600);
 
         let g = grant(&holder, verifier, vec!["givenName".into()], valid_until);
         let mut rec = create(&vault, &g, &key).await.unwrap();
@@ -1000,7 +996,7 @@ mod tests {
         let (holder, _holder_key) = holder_identity([6u8; 32]);
         let (_attacker_did, attacker_key) = holder_identity([7u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let valid_until = Utc::now() + Duration::hours(1);
+        let valid_until = SystemTime::now() + Duration::from_secs(3600);
 
         // Hand-build a record claiming `holder` as dataSubject, sign with the
         // attacker key.
@@ -1023,7 +1019,7 @@ mod tests {
             },
             status: vec![ConsentStatusEvent {
                 event_type: ConsentStatusType::ConsentGiven,
-                date: rfc3339(Utc::now()),
+                date: rfc3339(SystemTime::now()),
             }],
             proof: Value::Null,
         };
@@ -1041,7 +1037,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder, key) = holder_identity([8u8; 32]);
         let verifier = "did:web:acme-verifier.example";
-        let valid_until = Utc::now() + Duration::hours(1);
+        let valid_until = SystemTime::now() + Duration::from_secs(3600);
 
         let a = create(
             &vault,

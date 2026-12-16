@@ -1807,6 +1807,9 @@ async fn main() {
                         false,
                         // Nor purpose flags: `None` grants `any`.
                         None,
+                        // Nor attestation grants (`pnm acl create
+                        // --attestation-grant`).
+                        Vec::new(),
                     )
                     .await
                 }
@@ -1841,6 +1844,8 @@ async fn main() {
                     // `None` (neither flag) leaves any narrowing as it is.
                     capabilities,
                     // Purposes are left unchanged.
+                    None,
+                    // Attestation grants are left unchanged.
                     None,
                     reason.as_deref(),
                 )

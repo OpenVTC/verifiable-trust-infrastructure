@@ -24,8 +24,8 @@
 //!   §9.3);
 //! - and the document after the change ([`revoke_key`]).
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
@@ -176,14 +176,14 @@ pub fn check_members(role: IdentityKeyRole, m: Members) -> Result<(), RevokeErro
 
 /// §9.2: `compromised_since` no later than `issued_at`.
 pub fn check_compromise_time(
-    compromised_since: DateTime<Utc>,
-    issued_at: DateTime<Utc>,
+    compromised_since: SystemTime,
+    issued_at: SystemTime,
 ) -> Result<(), RevokeError> {
     if compromised_since > issued_at {
         return Err(RevokeError::CompromiseTimeInFuture(format!(
             "compromisedSince {} is later than the request's issuedAt {}",
-            compromised_since.to_rfc3339(),
-            issued_at.to_rfc3339()
+            crate::time_fmt::rfc3339_offset(compromised_since),
+            crate::time_fmt::rfc3339_offset(issued_at)
         )));
     }
     Ok(())
@@ -251,7 +251,7 @@ pub fn needs_replacement(requested: bool, remaining: usize) -> bool {
 pub fn revoke_key(
     document: &Value,
     vm: &str,
-    compromised_since: DateTime<Utc>,
+    compromised_since: SystemTime,
     retire: Option<&str>,
     replacement: Option<RoleKey>,
 ) -> Result<Value, RevokeError> {

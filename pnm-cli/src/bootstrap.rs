@@ -686,19 +686,44 @@ fn config_report_request(
     Ok(serde_json::to_string(&doc)?)
 }
 
-/// The report from the VTA's `#response` document. The wire type denies
-/// unknown fields, so a refusal or any other shape fails here.
+/// The report from the VTA's `#response` document, read as the generated
+/// `vta/attestation/config-report/0.1` response (so a refusal or any other
+/// shape fails here) and handed to the SDK's verifier form. The task carries
+/// `generatedAt` as an RFC 3339 `date-time`, where the verifier form (the
+/// REST-era report) holds Unix seconds; both treat it as informational.
 fn parse_config_report(
     bytes: &[u8],
 ) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    use vta_sdk::specs::vta::attestation::config_report::v0_1 as spec;
+
     let mut doc: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("config attestation: not a Trust Task document: {e}"))?;
     let payload = doc
         .get_mut("payload")
         .map(serde_json::Value::take)
         .ok_or("config attestation: the response has no payload")?;
-    serde_json::from_value(payload)
-        .map_err(|e| format!("config attestation: the payload is not a config report: {e}").into())
+    let response: spec::Response = serde_json::from_value(payload)
+        .map_err(|e| format!("config attestation: the payload is not a config report: {e}"))?;
+    let wire = serde_json::to_value(&response)?;
+    let field = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        wire.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("config attestation: the report has no `{name}`").into())
+    };
+    let generated_at = chrono::DateTime::parse_from_rfc3339(&field("generatedAt")?)
+        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?
+        .timestamp();
+    Ok(vta_sdk::attestation_report::ConfigAttestationReport {
+        config_digest_sha384: field("configDigestSha384")?,
+        config_view: field("configView")?,
+        nonce: field("nonce")?,
+        tee_type: field("teeType")?,
+        evidence: field("evidence")?,
+        // Informational only (freshness is the signed nonce); a pre-1970
+        // stamp is no reason to refuse a report that verifies.
+        generated_at: u64::try_from(generated_at).unwrap_or(0),
+    })
 }
 
 /// VTI-B034: before anything is claimed, check that the enclave sealed its
@@ -1901,17 +1926,25 @@ mod tests {
 
     #[test]
     fn config_report_parsing_fails_closed() {
+        // What the VTA sends (vta-service `handle_config_report`): the
+        // schema's patterns, and `generatedAt` as an RFC 3339 date-time.
         let report = serde_json::json!({
-            "configDigestSha384": "AAAA",
+            "configDigestSha384": "A".repeat(64),
             "configView": "e30=",
-            "nonce": "00",
+            "nonce": "0".repeat(64),
             "teeType": "nitro",
             "evidence": "AAAA",
-            "generatedAt": 0
+            "generatedAt": "2026-12-16T17:01:52Z"
         });
         let ok = serde_json::json!({ "type": "x#response", "payload": report });
-        super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        let parsed = super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.generated_at, 1_797_440_512);
+        assert_eq!(parsed.tee_type, "nitro");
+        assert_eq!(parsed.config_view, "e30=");
+        let mut unix_seconds = report.clone();
+        unix_seconds["generatedAt"] = serde_json::json!(0);
         for bad in [
+            serde_json::json!({ "type": "x#response", "payload": unix_seconds }),
             serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
             serde_json::json!({ "type": "x#response" }),
             serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
@@ -1947,12 +1980,12 @@ mod tests {
                 let body = serde_json::json!({
                     "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
                     "payload": {
-                        "configDigestSha384": "AAAA",
+                        "configDigestSha384": "A".repeat(64),
                         "configView": "e30=",
-                        "nonce": "00",
+                        "nonce": "0".repeat(64),
                         "teeType": "nitro",
                         "evidence": "AAAA",
-                        "generatedAt": 0
+                        "generatedAt": "2026-12-16T17:01:52Z"
                     }
                 })
                 .to_string();

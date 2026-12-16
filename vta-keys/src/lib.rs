@@ -11,7 +11,6 @@ pub mod seeds;
 pub mod wrapping;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use multibase::Base;
 use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
@@ -62,7 +61,7 @@ pub async fn save_key_record(
     seed_id: Option<u32>,
     purpose: KeyPurpose,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = KeyRecord {
         owner: None,
         owner_handle: None,
@@ -80,8 +79,8 @@ pub async fn save_key_record(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: Some(purpose),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     keys_ks.insert(store_key(key_id), &record).await?;
     Ok(())

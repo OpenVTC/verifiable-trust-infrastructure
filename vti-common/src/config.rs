@@ -583,8 +583,45 @@ pub struct CryptoPolicyConfig {
     /// behind one. Takes effect on the VTA's next own-DID update, never by an
     /// automatic republication. A VTA whose own DID has no ML-KEM-1024 key is
     /// unaffected.
+    ///
+    /// **Superseded by [`posture`](Self::posture)**, which sets it: `false`
+    /// is read as `posture = "classical"` for the own DID, with a warning at
+    /// boot. It never affected identities other than the VTA's own.
     #[serde(default = "pq_hybrid_didcomm_default", skip_serializing_if = "is_true")]
     pub pq_hybrid_didcomm: bool,
+    /// VTA only: the cryptographic posture (`vta/dids/_shared/0.5`
+    /// CONVENTIONS §21) of the VTA's own DID, and the posture a new service
+    /// identity is created in when `vta/dids/create` names none. Absent: the
+    /// own DID advertises the hybrid DIDComm profile as
+    /// `pq_hybrid_didcomm` says (on by default), and new identities are
+    /// `classical` — what this VTA did before postures. `pq` raises the
+    /// sealed-transfer floor to 3 ([`Self::sealed_transfer_floor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture: Option<CryptoPostureSetting>,
+}
+
+/// `[crypto] posture` (`vta/dids/_shared/0.5` CONVENTIONS §21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum CryptoPostureSetting {
+    /// Classical algorithms only.
+    Classical,
+    /// Post-quantum keys beside the classical ones.
+    Hybrid,
+    /// Post-quantum only toward peers: the hybrid DIDComm envelope alone.
+    Pq,
+}
+
+impl CryptoPostureSetting {
+    /// The wire name (`classical`, `hybrid`, `pq`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classical => "classical",
+            Self::Hybrid => "hybrid",
+            Self::Pq => "pq",
+        }
+    }
 }
 
 fn pq_hybrid_didcomm_default() -> bool {
@@ -601,17 +638,48 @@ impl Default for CryptoPolicyConfig {
             retired_cryptosuites: Vec::new(),
             min_sealed_transfer_version: None,
             pq_hybrid_didcomm: pq_hybrid_didcomm_default(),
+            posture: None,
         }
     }
 }
 
+/// Whether `[crypto] posture = "pq"` may be configured: the one switch that
+/// turns it on. A `pq` VTA accepts only requests carrying a verifying ML-DSA
+/// proof (CONVENTIONS §21.5), and nothing verifies one on a Trust Task until
+/// Trust Task proof sets land (trust-tasks framework #57, then the libraries
+/// and vta-sdk). Until then `pq` is refused at load, so a config value cannot
+/// lock an operator out of their own VTA.
+pub const PQ_POSTURE_AVAILABLE: bool = false;
+
+/// Why `posture = "pq"` is refused while [`PQ_POSTURE_AVAILABLE`] is off.
+const PQ_POSTURE_UNAVAILABLE: &str = "[crypto] posture = \"pq\" is not available yet: a pq VTA \
+     accepts only requests proven with ML-DSA, which needs Trust Task proof sets (trust-tasks \
+     framework #57, then the libraries and vta-sdk). Use posture = \"hybrid\" meanwhile: it \
+     publishes the same post-quantum keys and keeps classical clients working";
+
 impl CryptoPolicyConfig {
+    /// Refuse a posture this build cannot serve (`pq` while
+    /// [`PQ_POSTURE_AVAILABLE`] is off). Checked when the config is loaded
+    /// and again by [`Self::apply`], before anything is served.
+    pub fn check_posture(&self) -> Result<(), crate::error::AppError> {
+        if self.posture == Some(CryptoPostureSetting::Pq) && !PQ_POSTURE_AVAILABLE {
+            return Err(crate::error::AppError::Config(
+                PQ_POSTURE_UNAVAILABLE.into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Apply the policy to this process
     /// ([`vta_sdk::data_integrity_suites::retire`]). Called once at boot,
     /// before anything verifies; an invalid list is `AppError::Config`, so a
     /// node never starts accepting a suite its operator tried to retire.
     pub fn apply(&self) -> Result<(), crate::error::AppError> {
+        self.check_posture()?;
         let floor = self.sealed_transfer_floor()?;
+        for warning in self.posture_warnings() {
+            tracing::warn!("{warning}");
+        }
         vta_sdk::data_integrity_suites::retire(&self.retired_cryptosuites).map_err(|e| {
             crate::error::AppError::Config(format!("[crypto] retired_cryptosuites: {e}"))
         })?;
@@ -636,15 +704,69 @@ impl CryptoPolicyConfig {
         Ok(())
     }
 
-    /// `min_sealed_transfer_version`, checked: 1 to 3.
-    fn sealed_transfer_floor(&self) -> Result<Option<u8>, crate::error::AppError> {
-        match self.min_sealed_transfer_version {
-            None => Ok(None),
-            Some(v @ 1..=3) => Ok(Some(v)),
-            Some(v) => Err(crate::error::AppError::Config(format!(
-                "[crypto] min_sealed_transfer_version must be 1, 2 or 3, not {v}"
-            ))),
+    /// Whether the VTA's own DID advertises the hybrid DIDComm profile
+    /// (`did_webvh::pq_accept`): as `posture` says when it is set, else as
+    /// `pq_hybrid_didcomm` does.
+    pub fn own_pq_hybrid_didcomm(&self) -> bool {
+        match self.posture {
+            Some(CryptoPostureSetting::Classical) => false,
+            Some(_) => true,
+            None => self.pq_hybrid_didcomm,
         }
+    }
+
+    /// The posture a new service identity is created in when the request
+    /// names none: `posture`, else `classical`.
+    pub fn new_identity_posture(&self) -> CryptoPostureSetting {
+        self.posture.unwrap_or(CryptoPostureSetting::Classical)
+    }
+
+    /// The floor `posture` implies: 3 under `pq`, which holds no X25519 or
+    /// X-Wing transfer (CONVENTIONS §21.5), else none.
+    fn derived_sealed_transfer_floor(&self) -> Option<u8> {
+        (self.posture == Some(CryptoPostureSetting::Pq)).then_some(3)
+    }
+
+    /// The sealed-transfer floor in force: `min_sealed_transfer_version`,
+    /// checked (1 to 3), raised to what `posture` derives. An explicit value
+    /// may only raise the derived one.
+    pub fn sealed_transfer_floor(&self) -> Result<Option<u8>, crate::error::AppError> {
+        let explicit = match self.min_sealed_transfer_version {
+            None => None,
+            Some(v @ 1..=3) => Some(v),
+            Some(v) => {
+                return Err(crate::error::AppError::Config(format!(
+                    "[crypto] min_sealed_transfer_version must be 1, 2 or 3, not {v}"
+                )));
+            }
+        };
+        match (explicit, self.derived_sealed_transfer_floor()) {
+            (Some(v), Some(d)) if v < d => Err(crate::error::AppError::Config(format!(
+                "[crypto] min_sealed_transfer_version = {v} is below the floor {d} that \
+                 posture = \"pq\" requires; remove min_sealed_transfer_version (it is derived) \
+                 or set it to {d}"
+            ))),
+            (e, d) => Ok(e.max(d)),
+        }
+    }
+
+    /// What the operator should hear about the posture settings at boot.
+    pub fn posture_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.pq_hybrid_didcomm {
+            out.push(match self.posture {
+                None => "[crypto] pq_hybrid_didcomm is superseded by [crypto] posture: \
+                         pq_hybrid_didcomm = false is read as posture = \"classical\" for this \
+                         VTA's own DID. Replace it with posture = \"classical\""
+                    .to_string(),
+                Some(p) => format!(
+                    "[crypto] pq_hybrid_didcomm = false is ignored: [crypto] posture = \"{}\" \
+                     is set and decides. Remove pq_hybrid_didcomm",
+                    p.as_str()
+                ),
+            });
+        }
+        out
     }
 }
 
@@ -955,6 +1077,81 @@ mod tests {
         assert!(floor(Some(0)).is_err());
         let err = floor(Some(4)).unwrap_err().to_string();
         assert!(err.contains("1, 2 or 3"), "{err}");
+    }
+
+    /// `[crypto] posture`: absent keeps what this VTA did before postures —
+    /// the own DID as `pq_hybrid_didcomm` says, new identities classical.
+    #[test]
+    fn an_absent_posture_keeps_todays_behaviour() {
+        let c: CryptoPolicyConfig = toml::from_str("").unwrap();
+        assert_eq!(c.posture, None);
+        assert!(c.own_pq_hybrid_didcomm());
+        assert_eq!(c.new_identity_posture(), CryptoPostureSetting::Classical);
+        assert_eq!(c.sealed_transfer_floor().unwrap(), None);
+        assert!(c.posture_warnings().is_empty());
+    }
+
+    #[test]
+    fn the_old_setting_is_read_as_classical_with_a_warning() {
+        let c: CryptoPolicyConfig = toml::from_str("pq_hybrid_didcomm = false").unwrap();
+        assert!(!c.own_pq_hybrid_didcomm());
+        let w = c.posture_warnings();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("posture = \"classical\""), "{w:?}");
+        // posture decides when both are set.
+        let c: CryptoPolicyConfig =
+            toml::from_str("pq_hybrid_didcomm = false\nposture = \"hybrid\"").unwrap();
+        assert!(c.own_pq_hybrid_didcomm());
+        assert!(c.posture_warnings()[0].contains("ignored"));
+    }
+
+    #[test]
+    fn pq_derives_floor_three_and_an_explicit_floor_only_raises_it() {
+        let c = |toml_src: &str| toml::from_str::<CryptoPolicyConfig>(toml_src).unwrap();
+        assert_eq!(
+            c("posture = \"pq\"").sealed_transfer_floor().unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            c("posture = \"hybrid\"").sealed_transfer_floor().unwrap(),
+            None
+        );
+        assert_eq!(
+            c("posture = \"hybrid\"\nmin_sealed_transfer_version = 2")
+                .sealed_transfer_floor()
+                .unwrap(),
+            Some(2)
+        );
+        let err = c("posture = \"pq\"\nmin_sealed_transfer_version = 2")
+            .sealed_transfer_floor()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only") || err.contains("below"), "{err}");
+        assert_eq!(
+            c("posture = \"pq\"").new_identity_posture(),
+            CryptoPostureSetting::Pq
+        );
+    }
+
+    /// `pq` needs Trust Task proof sets; until [`PQ_POSTURE_AVAILABLE`] it is
+    /// refused at load, naming `hybrid`, rather than served and then refusing
+    /// every request.
+    #[test]
+    fn pq_is_refused_at_load_until_proof_sets_land() {
+        let c: CryptoPolicyConfig = toml::from_str("posture = \"pq\"").unwrap();
+        if PQ_POSTURE_AVAILABLE {
+            assert!(c.check_posture().is_ok());
+        } else {
+            let err = c.check_posture().unwrap_err().to_string();
+            assert!(err.contains("proof sets"), "{err}");
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+            // Boot refuses it too, before anything is applied.
+            assert_eq!(c.apply().unwrap_err().to_string(), err);
+        }
+        for ok in ["", "posture = \"classical\"", "posture = \"hybrid\""] {
+            let c: CryptoPolicyConfig = toml::from_str(ok).unwrap();
+            assert!(c.check_posture().is_ok(), "{ok}");
+        }
     }
 
     /// `AuthConfig`'s Debug impl MUST NOT print the JWT signing key —

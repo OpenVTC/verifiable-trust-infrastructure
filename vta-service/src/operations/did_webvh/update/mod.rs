@@ -598,7 +598,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: Utc::now().into(),
                 retired_at: None,
             },
         )
@@ -848,7 +848,7 @@ mod pre_rotation_e2e_tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: Utc::now().into(),
                 retired_at: None,
             },
         )

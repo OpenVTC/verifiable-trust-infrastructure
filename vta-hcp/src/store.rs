@@ -53,7 +53,7 @@ use crate::model::{
     NoticeId, NoticeRecord, RemovalNoticeDelivery, RuleId, RuleRecord, TokenRecord, Tombstone,
 };
 use crate::token::TokenHash;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 /// The one row holding the person's context sources.
 const CONTEXT_SOURCES_KEY: &str = "ctxsrc:setting";
@@ -119,14 +119,15 @@ fn erased_key(id: &EntryId) -> String {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ErasedRow {
     id: EntryId,
-    at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    at: SystemTime,
 }
 
 impl ErasedRow {
     fn now(id: &EntryId) -> Self {
         Self {
             id: id.clone(),
-            at: Utc::now(),
+            at: crate::clock::now(),
         }
     }
 }
@@ -339,15 +340,15 @@ pub type AuditStep<'a> =
 /// The HCP keyspace handles.
 #[derive(Clone)]
 pub struct HcpStores {
-    grants: KeyspaceHandle,
-    clients: KeyspaceHandle,
-    tokens: KeyspaceHandle,
+    pub(crate) grants: KeyspaceHandle,
+    pub(crate) clients: KeyspaceHandle,
+    pub(crate) tokens: KeyspaceHandle,
     tombstones: KeyspaceHandle,
-    holds: KeyspaceHandle,
+    pub(crate) holds: KeyspaceHandle,
     entries: KeyspaceHandle,
     directives: KeyspaceHandle,
     notices: KeyspaceHandle,
-    audit_index: KeyspaceHandle,
+    pub(crate) audit_index: KeyspaceHandle,
     settings: KeyspaceHandle,
     /// The one store, where installed: every entry read and write goes
     /// through it instead of `hcp_entries`.
@@ -543,24 +544,29 @@ impl HcpStores {
     /// (`issued:<grantId>`, beside the grant and backed up with it, outside
     /// the `grant:` prefix): a persistent grant's renewal horizon runs from
     /// it. `None` until the first renewal.
-    pub async fn last_renewed(&self, id: &GrantId) -> Result<Option<DateTime<Utc>>, HcpError> {
-        Ok(self.grants.get(renewed_key(id)).await?)
+    pub async fn last_renewed(&self, id: &GrantId) -> Result<Option<SystemTime>, HcpError> {
+        // Stored as a bare RFC 3339 string, as chrono's serde wrote it.
+        let Some(text) = self.grants.get::<String>(renewed_key(id)).await? else {
+            return Ok(None);
+        };
+        crate::clock::parse(&text)
+            .map(Some)
+            .ok_or_else(|| HcpError::Internal(format!("corrupt {} row", renewed_key(id))))
     }
 
     /// Record that a token was issued under `id` by a renewal at `at`.
-    pub async fn record_renewal(&self, id: &GrantId, at: DateTime<Utc>) -> Result<(), HcpError> {
-        Ok(self.grants.insert(renewed_key(id), &at).await?)
+    pub async fn record_renewal(&self, id: &GrantId, at: SystemTime) -> Result<(), HcpError> {
+        Ok(self
+            .grants
+            .insert(renewed_key(id), &crate::clock::rfc3339(at))
+            .await?)
     }
 
     /// Every grant, newest first (for the summary and the audit read).
     pub async fn grants(&self) -> Result<Vec<GrantRecord>, HcpError> {
         let mut all: Vec<GrantRecord> = all_under(&self.grants, "grant:").await?;
         // By instant, as written in any offset.
-        all.sort_by_key(|a| {
-            std::cmp::Reverse(chrono::DateTime::<chrono::Utc>::from(
-                a.grant.issued_at.0.system_time(),
-            ))
-        });
+        all.sort_by_key(|a| std::cmp::Reverse(a.grant.issued_at.0.system_time()));
         Ok(all)
     }
 
@@ -1250,7 +1256,7 @@ mod value_named_ids {
         // The old format: a bare timestamp, the id only in the key.
         h.stores
             .entries
-            .insert(erased_key(&id), &Utc::now())
+            .insert(erased_key(&id), &crate::clock::rfc3339(crate::clock::now()))
             .await
             .unwrap();
         assert_eq!(h.stores.erased_ids().await.unwrap(), vec![id.clone()]);
@@ -1324,5 +1330,41 @@ mod value_named_ids {
             h.stores.consent_holds().await.unwrap(),
             vec![("d-old".to_owned(), key)]
         );
+    }
+
+    /// An `erased:` marker and an `issued:` renewal row as chrono's serde
+    /// wrote them still read, and are written the same.
+    #[tokio::test]
+    async fn erased_and_renewal_rows_read_and_write_as_chrono_wrote_them() {
+        let json = r#"{"id":"urn:uuid:e","at":"2026-12-16T09:30:15.123456789Z"}"#;
+        let row: ErasedRow = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&row).unwrap(), json);
+
+        let h = Harness::new();
+        let id = GrantId::new("urn:uuid:g");
+        let chrono_written = "2026-12-16T09:30:15.500Z";
+        h.stores
+            .grants
+            .insert(renewed_key(&id), &chrono_written)
+            .await
+            .unwrap();
+        let at = h.stores.last_renewed(&id).await.unwrap().unwrap();
+        assert_eq!(at, crate::clock::parse(chrono_written).unwrap());
+        h.stores.record_renewal(&id, at).await.unwrap();
+        let raw = h
+            .stores
+            .grants
+            .get_raw(renewed_key(&id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw, format!("\"{chrono_written}\"").into_bytes());
+        // A row that is not an instant is corrupt, never a renewal.
+        h.stores
+            .grants
+            .insert(renewed_key(&id), &"yesterday")
+            .await
+            .unwrap();
+        assert!(h.stores.last_renewed(&id).await.is_err());
     }
 }

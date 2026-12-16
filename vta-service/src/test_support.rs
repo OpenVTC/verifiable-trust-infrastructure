@@ -515,7 +515,7 @@ async fn provision_vta_signing_identity(
             id: 0,
             seed_hex: None,
             seed_enc: None,
-            created_at: now,
+            created_at: now.into(),
             retired_at: None,
         },
     )

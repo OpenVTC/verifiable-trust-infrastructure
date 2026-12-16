@@ -1,7 +1,6 @@
 //! The public projection of `vta/dids/keys/list` (CONVENTIONS §8, §11), named
 //! by the requirement each test holds.
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use vta_sdk::key_assurance::RecoveryCommitment;
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
@@ -238,7 +237,7 @@ fn a_retired_key_is_listed_only_when_asked_conventions_8() {
 
 #[test]
 fn a_revoked_key_the_document_lists_is_always_included_keys_list_item_4() {
-    let since = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let since = affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap();
     let v1 = level2(1, &[]);
     let v2 = level2(
         2,
@@ -308,7 +307,7 @@ fn rotations_read_from_the_history_conventions_11() {
     let revoked = RevokedKey {
         key_type: KeyType::Ed25519,
         public_key: vec![1; 32],
-        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap(),
     };
     keys[0] = key(IdentityKeyRole::Attestation, KeyType::Ed25519, 2);
     let replaced = render(&base(), &keys, &[revoked], &Assurance::RoleSeparated).unwrap();
@@ -585,7 +584,7 @@ fn a_planned_rotation_ends_where_the_history_shows_it_conventions_6_4() {
         &[RevokedKey {
             key_type: KeyType::Ed25519,
             public_key: vec![3; 32],
-            compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            compromised_since: affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap(),
         }],
         &Assurance::RoleSeparated,
     )
@@ -842,7 +841,7 @@ fn an_ended_rotation_is_read_from_its_record_as_one_change() {
         &[RevokedKey {
             key_type: KeyType::Ed25519,
             public_key: vec![3; 32],
-            compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            compromised_since: affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap(),
         }],
         &Assurance::RoleSeparated,
     )

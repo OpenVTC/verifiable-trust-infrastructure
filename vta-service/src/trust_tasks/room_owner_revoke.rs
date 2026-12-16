@@ -299,15 +299,18 @@ fn withdrawal(w: &Value, revoked_at: chrono::DateTime<chrono::Utc>) -> Result<En
     Ok(match w.get("kind").and_then(Value::as_str) {
         Some("credential") => Entry::Credential {
             credential_id: text("credentialId")?,
-            revoked_at,
-            until,
+            revoked_at: revoked_at.into(),
+            until: until.map(Into::into),
         },
         Some("subject") => Entry::Subject {
             subject: text("subject")?,
-            revoked_at,
-            until,
+            revoked_at: revoked_at.into(),
+            until: until.map(Into::into),
         },
-        Some("room") => Entry::Room { revoked_at, until },
+        Some("room") => Entry::Room {
+            revoked_at: revoked_at.into(),
+            until: until.map(Into::into),
+        },
         _ => return Err(AppError::Validation("a withdrawal of no known kind".into())),
     })
 }

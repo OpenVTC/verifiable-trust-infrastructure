@@ -47,7 +47,6 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,7 +97,9 @@ pub struct AnchorBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageMeta {
     pub restore_id: String,
-    pub staged_at: DateTime<Utc>,
+    /// Stored (inside the sealed stage) as chrono's serde form: RFC 3339, `Z`.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub staged_at: std::time::SystemTime,
     /// DID of the super-admin who committed the import.
     pub staged_by: String,
     /// The kind of deployment the restore was staged on — and must be applied
@@ -331,6 +332,20 @@ mod tests {
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
+    /// A stage's facts as chrono's serde sealed them (RFC 3339 with `Z`)
+    /// read back and write back byte for byte, so a restore staged before
+    /// the move off chrono still applies.
+    #[test]
+    fn stage_meta_keeps_the_form_chrono_stored() {
+        let row = r#"{"restore_id":"r-1","staged_at":"2026-05-12T00:00:00.250Z","staged_by":"did:key:z6Mk","target_environment":"hardened","cross_identity":false,"moved":false}"#;
+        let meta: StageMeta = serde_json::from_str(row).unwrap();
+        assert_eq!(
+            meta.staged_at,
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_778_544_000_250)
+        );
+        assert_eq!(serde_json::to_string(&meta).unwrap(), row);
+    }
+
     fn store() -> (Store, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&StoreConfig {
@@ -382,7 +397,7 @@ mod tests {
     fn meta(id: &str) -> StageMeta {
         StageMeta {
             restore_id: id.into(),
-            staged_at: Utc::now(),
+            staged_at: affinidi_time::now(),
             staged_by: "did:example:admin".into(),
             target_environment: BackupEnvironment::Tee,
             cross_identity: false,

@@ -1,6 +1,5 @@
 pub use vta_sdk::contexts::ContextRecord;
 
-use chrono::Utc;
 use vta_sdk::context_path::parent_path;
 use vta_sdk::context_policy::ContextPolicy;
 
@@ -75,7 +74,10 @@ pub async fn enforce_daily_quota(
     op_class: &str,
     limit: u64,
 ) -> Result<(), AppError> {
-    let day = Utc::now().format("%Y-%m-%d");
+    // A clock past year 9999 has no `YYYY-MM-DD` day; refuse rather than
+    // count it under some other key.
+    let day = vta_sdk::tt_time::utc_date(affinidi_time::now())
+        .map_err(|e| AppError::Internal(format!("daily quota day: {e}")))?;
     let key = format!("quota:{context_id}:{op_class}:{day}");
     let slot = vti_common::store::counter::allocate_u32(ks, &key).await?;
     if u64::from(slot) >= limit {
@@ -293,7 +295,7 @@ pub async fn create_context(
     let (index, base_path) = allocate_context_index(contexts_ks, CONTEXT_KEY_BASE, "ctx_counter")
         .await
         .map_err(|e| format!("{e}"))?;
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = ContextRecord {
         id: id.to_string(),
         name: name.to_string(),
@@ -302,8 +304,8 @@ pub async fn create_context(
         parent: None,
         base_path,
         index,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
         context_policy: None,
     };
     if !store_new_context(contexts_ks, &record)

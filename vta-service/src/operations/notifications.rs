@@ -235,7 +235,7 @@ pub async fn standing_of(
     let usable = |c: &crate::vault::model::StoredCredential| {
         c.is_active()
             && !matches!(
-                c.effective_status(Utc::now()),
+                c.effective_status(std::time::SystemTime::now()),
                 CredentialStatus::Revoked | CredentialStatus::Expired
             )
             && c.context_id.as_deref().is_none_or(|ctx| ctx == context)
@@ -293,7 +293,7 @@ pub async fn relationship_in(
     let usable = |c: &crate::vault::model::StoredCredential| {
         c.is_active()
             && !matches!(
-                c.effective_status(Utc::now()),
+                c.effective_status(std::time::SystemTime::now()),
                 CredentialStatus::Revoked | CredentialStatus::Expired
             )
             && c.context_id.as_deref() == Some(context)

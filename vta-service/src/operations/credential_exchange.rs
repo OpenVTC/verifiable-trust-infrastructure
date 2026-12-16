@@ -120,7 +120,7 @@ async fn store_issued_credential(
                 compact.as_bytes(),
                 vault::IssuerKey::Resolver(&resolver),
                 source,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await
         }
@@ -142,7 +142,7 @@ async fn store_issued_credential(
                     &body,
                     vault::IssuerKey::PublicKey(&issuer_pub),
                     source,
-                    now,
+                    std::time::SystemTime::from(now),
                 )
                 .await
             }
@@ -172,7 +172,7 @@ async fn store_issued_credential(
                 &body,
                 vault::IssuerKey::Resolver(&resolver),
                 source,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await
         }
@@ -654,7 +654,7 @@ async fn present_single(
                 verifier_aud,
                 iat_unix,
                 status_resolver,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await?;
             Ok(Value::String(compact))
@@ -670,7 +670,7 @@ async fn present_single(
                 nonce,
                 verifier_aud,
                 status_resolver,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await?;
             Ok(serde_json::from_str(&vp).unwrap_or(Value::String(vp)))
@@ -920,7 +920,7 @@ async fn present_matched_set(
                     verifier_did,
                     purpose: &query.purpose,
                     claims,
-                    valid_until,
+                    valid_until: std::time::SystemTime::from(valid_until),
                 },
                 &keys.signer,
             )
@@ -964,7 +964,7 @@ async fn present_matched_set(
                     verifier_did,
                     purpose: &query.purpose,
                     claims,
-                    valid_until,
+                    valid_until: std::time::SystemTime::from(valid_until),
                 },
                 &keys.signer,
             )
@@ -1791,7 +1791,7 @@ async fn present_named(
             verifier_did: audience,
             purpose: purpose.unwrap_or("vault/credentials/present"),
             claims: claims.to_vec(),
-            valid_until: now + chrono::Duration::minutes(5),
+            valid_until: std::time::SystemTime::from(now + chrono::Duration::minutes(5)),
         },
         &keys.signer,
     )
@@ -2662,7 +2662,7 @@ mod tests {
                 verifier_did: verifier,
                 purpose: "join the Acme community",
                 claims: vec!["givenName".into()],
-                valid_until: now + chrono::Duration::hours(1),
+                valid_until: std::time::SystemTime::from(now + chrono::Duration::hours(1)),
             },
             &consent_key,
         )
@@ -2760,7 +2760,7 @@ mod tests {
                 verifier_did: verifier,
                 purpose: "join the Acme community",
                 claims: vec!["givenName".into()],
-                valid_until: now + chrono::Duration::hours(1),
+                valid_until: std::time::SystemTime::from(now + chrono::Duration::hours(1)),
             },
             &holder_secret,
         )

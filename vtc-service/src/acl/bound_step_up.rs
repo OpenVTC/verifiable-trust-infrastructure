@@ -1230,7 +1230,8 @@ pub async fn approve(
                     bound_to: pending.bound_to.clone(),
                     credential_id: cred_id_hex,
                     expires_at: DateTime::<Utc>::from_timestamp(expires_at as i64, 0)
-                        .unwrap_or_default(),
+                        .unwrap_or_default()
+                        .into(),
                 }),
             )
             .await?;
@@ -1327,7 +1328,7 @@ pub async fn approve_with_statement(
                     bound_to: pending.bound_to.clone(),
                     evidence_kind: EVIDENCE_APPROVER_SIGNED.into(),
                     approver_did: approver_did.clone(),
-                    expires_at: ts(expires_at),
+                    expires_at: ts(expires_at).into(),
                 }),
             )
             .await?;

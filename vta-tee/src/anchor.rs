@@ -188,9 +188,19 @@ impl AnchorCounter for DynamoAnchorCounter {
     }
 }
 
-/// RFC-3339 UTC timestamp for the `updated_at` bookkeeping attribute.
+/// RFC-3339 UTC timestamp for the `updated_at` bookkeeping attribute, in the
+/// form chrono's `to_rfc3339()` wrote it (`+00:00`, as many fractional digits
+/// as needed), so existing items and new ones read alike.
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    let now = affinidi_time::now();
+    match affinidi_time::format_rfc3339(now) {
+        Ok(text) => match text.strip_suffix('Z') {
+            Some(base) => format!("{base}+00:00"),
+            None => text,
+        },
+        // A clock past year 9999: bookkeeping only, never a reason to fail.
+        Err(_) => format!("{now:?}"),
+    }
 }
 
 #[cfg(test)]

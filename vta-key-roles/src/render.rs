@@ -19,10 +19,10 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use multibase::Base;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::key_assurance::{KeyAssuranceLevel, RecoveryCommitment};
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
@@ -72,7 +72,7 @@ pub struct RevokedKey {
     /// The raw public key, as for [`RoleKey::public_key`].
     pub public_key: Vec<u8>,
     /// `compromisedSince`, published as `revoked`.
-    pub compromised_since: DateTime<Utc>,
+    pub compromised_since: SystemTime,
 }
 
 /// The level to declare (VTI-KEY-197). Level 1 binds no role, so there is no
@@ -130,6 +130,10 @@ pub enum RenderError {
     /// and revoked (VTI-KEY-071).
     #[error("a public key appears more than once")]
     KeyReused,
+    /// A revoked key's `compromisedSince` that RFC 3339 cannot state (a year
+    /// outside 0000–9999).
+    #[error("a revoked key's compromise time is out of RFC 3339's range")]
+    RevokedTimeOutOfRange,
     /// No key in any role that is a verification method.
     #[error("no role key to render")]
     NoKeys,
@@ -275,8 +279,11 @@ fn with_terms(context: Option<&Value>) -> Value {
         Some(other) => vec![other.clone()],
     };
     entries.retain(|e| {
-        !e.as_object()
-            .is_some_and(|o| o.contains_key("keyRoles") || o.contains_key("keyAssurance"))
+        !e.as_object().is_some_and(|o| {
+            o.contains_key("keyRoles")
+                || o.contains_key("keyAssurance")
+                || o.contains_key("cryptoPosture")
+        })
     });
     if !entries.iter().any(|e| e.as_str() == Some(MULTIKEY_CONTEXT)) {
         entries.push(json!(MULTIKEY_CONTEXT));
@@ -433,7 +440,8 @@ pub fn render(
             "type": "Multikey",
             "controller": did,
             "publicKeyMultibase": pkmb,
-            "revoked": key.compromised_since.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "revoked": crate::time_fmt::rfc3339_secs(key.compromised_since)
+                .ok_or(RenderError::RevokedTimeOutOfRange)?,
         }));
     }
 
@@ -446,7 +454,21 @@ pub fn render(
     }
 
     let key_assurance = key_assurance_value(assurance)?;
-    let context = with_terms(doc.get("@context"));
+    let mut context = with_terms(doc.get("@context"));
+    // A declared posture's term sits beside the key-role terms (CONVENTIONS
+    // §21.1); only a document declaring one carries it, so every other
+    // document renders as it did.
+    if doc.contains_key("cryptoPosture")
+        && let Some(terms) = context
+            .as_array_mut()
+            .and_then(|a| a.last_mut())
+            .and_then(Value::as_object_mut)
+    {
+        terms.insert(
+            "cryptoPosture".into(),
+            crate::posture::crypto_posture_term(),
+        );
+    }
     doc.insert("@context".into(), context);
     doc.insert("verificationMethod".into(), Value::Array(methods));
     for rel in RELATIONSHIPS {

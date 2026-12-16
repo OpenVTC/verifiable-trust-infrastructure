@@ -22,7 +22,6 @@
 //! generated response type of each task, so a response that drifted from its
 //! schema fails here rather than at a consumer.
 
-use chrono::Utc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -406,7 +405,7 @@ pub(super) async fn handle_create(
         return invalid(e.member, e.why);
     }
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let rec = AccountRecord {
         id: id.clone(),
         label: req.label.to_string(),
@@ -519,7 +518,7 @@ pub(super) async fn handle_update(
             rec.provider_setup_required = true;
         }
     }
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(&doc, e);
     }
@@ -627,7 +626,7 @@ pub(super) async fn handle_secret_set(
     let print = fingerprint::of(&key, bundle.secret.as_bytes());
     drop(bundle);
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let _guard = store::write_lock().await;
     let mut rec = match load_for_manage(state, &doc, &context, &id, t::error_codes::NOT_FOUND).await
     {
@@ -761,7 +760,7 @@ pub(super) async fn handle_bindings_grant(
     if let Err(why) = scope::validate_ceiling(rec.model(), binding.scope_ceiling.as_ref()) {
         return reject_declared(&doc, t::error_codes::CEILING_NOT_APPLICABLE, why);
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     binding.granted_at = Some(now);
     // One binding per consumer: a grant replaces, never adds a second.
     rec.bindings.retain(|b| b.consumer != binding.consumer);
@@ -816,7 +815,7 @@ pub(super) async fn handle_bindings_revoke(
             format!("account {id} has no binding for {consumer}"),
         );
     }
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(&doc, e);
     }
@@ -878,7 +877,7 @@ pub(super) async fn handle_probe(
             &rec,
             secret.as_deref().map(String::as_str),
             vta_external::driver::probe_client(),
-            Utc::now(),
+            affinidi_time::now(),
         )
         .await;
     drop(secret);
@@ -898,7 +897,7 @@ pub(super) async fn handle_probe(
         if ok && complete {
             rec.provider_setup_required = false;
         }
-        rec.updated_at = Utc::now();
+        rec.updated_at = affinidi_time::now();
         if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
             return app_error_to_reject(&doc, e);
         }
@@ -1026,7 +1025,7 @@ async fn transition<R: DeserializeOwned + Serialize>(
         return resp;
     }
     rec.state = to;
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(doc, e);
     }
@@ -1189,7 +1188,7 @@ pub(super) async fn handle_delete(
     {
         return app_error_to_reject(&doc, e);
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     audit(
         state,
         "external.account.delete",
@@ -1627,7 +1626,7 @@ pub(super) async fn handle_issue(
         Ok(s) => s,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let issued = match (&requested_scope, batch_req) {
         (Some(scope), _) => {
             d.issue(IssueRequest {

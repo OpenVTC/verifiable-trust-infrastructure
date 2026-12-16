@@ -51,8 +51,8 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
@@ -412,7 +412,7 @@ pub async fn revise_0_3(
 struct Written<R> {
     response: R,
     categories: Vec<String>,
-    until: DateTime<Utc>,
+    until: SystemTime,
 }
 
 async fn revise_at(

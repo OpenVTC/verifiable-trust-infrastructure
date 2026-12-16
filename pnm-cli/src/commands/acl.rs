@@ -29,6 +29,7 @@ pub(crate) async fn run(
             allowed_keys,
             capabilities,
             purposes,
+            attestation_grants,
         } => match resolve_expires_at(expires.as_deref()) {
             Ok(expires_at) => {
                 let purposes = match acl::purposes_from_flags(purposes, false) {
@@ -50,6 +51,7 @@ pub(crate) async fn run(
                     capabilities,
                     handoff,
                     purposes,
+                    attestation_grants,
                 )
                 .await
             }
@@ -71,6 +73,8 @@ pub(crate) async fn run(
             capabilities_all,
             purposes,
             purposes_any,
+            attestation_grants,
+            clear_attestation_grants,
             reason,
         } => {
             let purposes = acl::purposes_from_flags(purposes, purposes_any)?;
@@ -79,6 +83,8 @@ pub(crate) async fn run(
             let allowed_keys =
                 acl::allowed_keys_from_flags(allowed_keys, allowed_keys_unrestricted);
             let capabilities = acl::capabilities_from_flags(capabilities, capabilities_all);
+            let attestation_grants =
+                acl::attestation_grants_from_flags(attestation_grants, clear_attestation_grants)?;
             acl::cmd_acl_update(
                 client,
                 &did,
@@ -91,6 +97,7 @@ pub(crate) async fn run(
                 allowed_keys,
                 capabilities,
                 purposes,
+                attestation_grants,
                 reason.as_deref(),
             )
             .await

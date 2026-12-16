@@ -650,7 +650,7 @@ pub async fn issue_invite(
             subject: subject.clone(),
             invited_by: Some(admin_did.to_string()),
             credential_id: None,
-            expires_at: Some(epoch_to_utc(expires_at)),
+            expires_at: Some(epoch_to_utc(expires_at).into()),
         },
     )
     .await?;

@@ -15,6 +15,7 @@ pub mod key_roles;
 pub mod key_roles_add;
 pub mod key_roles_auto_retire;
 pub mod key_roles_list;
+pub mod key_roles_posture;
 pub mod key_roles_retire;
 pub mod key_roles_revoke;
 pub mod key_roles_rotate;
@@ -3743,7 +3744,7 @@ mod reserved_template_vars_tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: Utc::now(),
+                    created_at: Utc::now().into(),
                     retired_at: None,
                 },
             )

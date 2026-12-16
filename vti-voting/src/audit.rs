@@ -304,8 +304,7 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
     let at = |e: &Value| {
         e["occurredAt"]
             .as_str()
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
     };
     let mut opened = false;
     let mut key = false;
@@ -337,11 +336,7 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
                 if opened || closing {
                     return Err(bad("voting opened twice, or after it ended"));
                 }
-                if at(e).is_none_or(|t| {
-                    t < chrono::DateTime::<chrono::Utc>::from(
-                        manifest.voting_opens_at.system_time(),
-                    )
-                }) {
+                if at(e).is_none_or(|t| t < manifest.voting_opens_at.system_time()) {
                     return Err(bad("voting opened before votingOpensAt"));
                 }
                 opened = true;
@@ -359,11 +354,7 @@ fn check_order(manifest: &Manifest, entries: &[Value]) -> Result<usize, AuditFai
                     return Err(bad("closed early where the manifest allows no early close"));
                 }
                 if kind == "closed"
-                    && at(e).is_none_or(|t| {
-                        t < chrono::DateTime::<chrono::Utc>::from(
-                            manifest.voting_closes_at.system_time(),
-                        )
-                    })
+                    && at(e).is_none_or(|t| t < manifest.voting_closes_at.system_time())
                 {
                     return Err(bad("closed before votingClosesAt"));
                 }

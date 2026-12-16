@@ -2,7 +2,7 @@
 //! proof is bound to. Both sides encode them with the same code; the VTC rebuilds them from
 //! the public data it receives and never takes context bytes from the prover.
 
-use chrono::NaiveDate;
+use affinidi_time::Rfc3339Date;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vta_sdk::protocols::vetting::{VettingMethod, VettingRelationship};
@@ -25,9 +25,10 @@ pub struct StatementMeta {
     pub identity_commitment: String,
     pub card_digest_multibase: String,
     /// Day granularity only: an exact time would let the VTC line statements up with vetter
-    /// activity (§6).
-    pub valid_from: NaiveDate,
-    pub valid_until: NaiveDate,
+    /// activity (§6). `YYYY-MM-DD`, kept as the text it was given: these bytes are bound
+    /// into `ctx_j`.
+    pub valid_from: Rfc3339Date,
+    pub valid_until: Rfc3339Date,
     /// The token spent on this attestation (§5.1 step 3): binds the serial into `ctx_j`, so a
     /// token cannot move to another attestation.
     pub token_label: String,
@@ -91,4 +92,32 @@ pub fn id_binding(
         h.update(part.as_bytes());
     }
     hex::encode(h.finalize())
+}
+
+#[cfg(test)]
+mod stored_forms {
+    use super::*;
+
+    /// `validFrom` / `validUntil` stay `YYYY-MM-DD` strings (the form chrono's `NaiveDate`
+    /// wrote), so a statement written before reads back and re-encodes byte for byte, and the
+    /// `ctx_j` bytes bound into its attestation are unchanged.
+    #[test]
+    fn statement_meta_dates_keep_their_wire_form() {
+        let stored = r#"{"community":"did:example:c","requirementsDigest":"d","method":"inPerson","claimsVerified":["name.legal"],"livenessConfirmed":true,"declaredRelationship":"none","identityCommitment":"zC","cardDigestMultibase":"zD","validFrom":"2026-09-20","validUntil":"2027-01-18","tokenLabel":"t","tokenSerial":"1"}"#;
+        let meta: StatementMeta = serde_json::from_str(stored).unwrap();
+        assert_eq!(serde_json::to_string(&meta).unwrap(), stored);
+        assert_eq!(meta.valid_from.as_str(), "2026-09-20");
+        let ctx = meta.context_bytes().unwrap();
+        let jcs_text = std::str::from_utf8(&ctx[b"openvtc/hidden-vetting/statement/0.1\0".len()..])
+            .unwrap()
+            .to_string();
+        assert!(jcs_text.contains(r#""validFrom":"2026-09-20","validUntil":"2027-01-18""#));
+        // Never the tuple form a bare `time::Date` would serialize as.
+        assert!(
+            serde_json::from_str::<StatementMeta>(
+                &stored.replace(r#""validFrom":"2026-09-20""#, r#""validFrom":[2026,263]"#)
+            )
+            .is_err()
+        );
+    }
 }

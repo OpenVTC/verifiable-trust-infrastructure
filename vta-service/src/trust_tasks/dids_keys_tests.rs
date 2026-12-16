@@ -183,6 +183,7 @@ impl H {
     }
 }
 
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conforms(r: &Value) {
     serde_json::from_value::<spec::Response>(r.clone())
         .unwrap_or_else(|e| panic!("not a vta/dids/keys/list/1.2 response: {e}\n{r:#}"));

@@ -917,6 +917,27 @@ const ADVANCED_MODE_FIELDS: [&str; 4] = [
     "ka_key_id",
 ];
 
+/// Why a `create_webvh` identity is at level 1, for setup's notice: every
+/// advanced-mode field that is set, in [`ADVANCED_MODE_FIELDS`] order (`set`
+/// lines up with it), else the explicit level. `ka_key_id` is named with the
+/// rest, though it never stands alone here: `validate_inputs` refuses it
+/// without `signing_key_id`.
+fn level_one_cause(set: [bool; 4]) -> String {
+    let names: Vec<&str> = ADVANCED_MODE_FIELDS
+        .iter()
+        .zip(set)
+        .filter_map(|(name, set)| set.then_some(*name))
+        .collect();
+    match names.as_slice() {
+        [] => "key_assurance_level = 1".to_string(),
+        [one] => format!("{one} is set, and an advanced mode is level 1 only"),
+        many => format!(
+            "{} are set, and an advanced mode is level 1 only",
+            many.join(" and ")
+        ),
+    }
+}
+
 /// Whether a `create_webvh` table that leaves `key_assurance_level` out sets
 /// an advanced mode, so the level it gets is 1, not the default 2.
 fn unset_level_means_one(vta_did: &toml::Table) -> bool {
@@ -992,7 +1013,7 @@ fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
             let stated = if level.is_some() {
                 "key_assurance_level = 2"
             } else {
-                "key assurance level 2, the default when key_assurance_level is left out,"
+                "key assurance level 2 (the default when key_assurance_level is left out)"
             };
             Err(format!(
                 "vta_did: {} has no effect at {stated}: a level-2 identity is not portable \
@@ -1259,7 +1280,7 @@ pub async fn apply_inputs(
         id: 0,
         seed_hex: None,
         seed_enc: None,
-        created_at: Utc::now(),
+        created_at: Utc::now().into(),
         retired_at: None,
     };
     save_seed_record(&keys_ks, &initial_seed_record).await?;
@@ -1484,7 +1505,7 @@ pub async fn apply_inputs(
                     inputs.public_url.as_deref(),
                     messaging.as_ref().map(|m| m.mediator_did.as_str()),
                     didcomm,
-                    didcomm && wizard_config.crypto.pq_hybrid_didcomm,
+                    didcomm && wizard_config.crypto.own_pq_hybrid_didcomm(),
                 );
                 let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
                 create_vta_did_webvh_level2(
@@ -1504,17 +1525,12 @@ pub async fn apply_inputs(
                 )
                 .await?
             } else {
-                let because = [
-                    (did_document_file.is_some(), "did_document_file"),
-                    (did_log_file.is_some(), "did_log_file"),
-                    (signing_key_id.is_some(), "signing_key_id"),
-                ]
-                .into_iter()
-                .find_map(|(set, name)| set.then_some(name))
-                .map_or_else(
-                    || "key_assurance_level = 1".to_string(),
-                    |name| format!("{name} is set, and an advanced mode is level 1 only"),
-                );
+                let because = level_one_cause([
+                    did_document_file.is_some(),
+                    did_log_file.is_some(),
+                    signing_key_id.is_some(),
+                    ka_key_id.is_some(),
+                ]);
                 say!(
                     ui,
                     "\n  The VTA's own did:webvh is at key assurance level 1 (one key signs and \
@@ -3051,7 +3067,8 @@ async fn seed_initial_admin(
     if let Some(existing) = seal::get_seal(&acl_ks).await? {
         return Err(format!(
             "VTA is already sealed (by {} on {}); cannot seed admin during setup",
-            existing.sealed_by, existing.sealed_at
+            existing.sealed_by,
+            vta_sdk::tt_time::display_utc(existing.sealed_at)
         )
         .into());
     }
@@ -3489,6 +3506,7 @@ mod tests {
             .expect("read seed record")
             .expect("generation 0 must exist after setup")
             .created_at
+            .into()
     }
 
     /// S6: setup makes a did:webs VTA — a key-role identity in the `vta`
@@ -3892,6 +3910,68 @@ mod tests {
             err.contains("portable = true and pre_rotation_count = 2")
                 && err.contains("remove portable and pre_rotation_count to get level 2"),
             "{err}"
+        );
+    }
+
+    /// The refusal reads as a sentence whether the level is stated or the
+    /// default: no stray comma before the colon (#3349 review nit).
+    #[test]
+    fn the_level_two_refusal_reads_exactly() {
+        let unset = parse_setup_inputs(
+            "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+             portable = true\n",
+        )
+        .expect_err("unset level");
+        assert_eq!(
+            unset,
+            "vta_did: portable = true has no effect at key assurance level 2 (the default \
+             when key_assurance_level is left out): a level-2 identity is not portable and \
+             commits exactly one successor update key. Either add `key_assurance_level = 1` \
+             to keep a portable single-key identity, or remove portable to get level 2."
+        );
+        let stated = parse_setup_inputs(
+            "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+             key_assurance_level = 2\npre_rotation_count = 3\n",
+        )
+        .expect_err("stated level");
+        assert_eq!(
+            stated,
+            "vta_did: pre_rotation_count = 3 has no effect at key_assurance_level = 2: a \
+             level-2 identity is not portable and commits exactly one successor update key. \
+             Either add `key_assurance_level = 1` to keep a single-key identity with that \
+             many pre-rotated successor keys, or remove pre_rotation_count to get level 2."
+        );
+    }
+
+    /// Setup's level-1 notice names every advanced-mode field that is set,
+    /// `ka_key_id` included (#3349 review nit). `ka_key_id` alone never gets
+    /// this far — `validate_inputs` refuses it without `signing_key_id` — so
+    /// in practice it is named beside `signing_key_id`.
+    #[test]
+    fn the_level_one_cause_names_every_advanced_mode_field_set() {
+        assert_eq!(
+            level_one_cause([false, false, false, false]),
+            "key_assurance_level = 1"
+        );
+        assert_eq!(
+            level_one_cause([true, false, false, false]),
+            "did_document_file is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, true, false, false]),
+            "did_log_file is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, true, false]),
+            "signing_key_id is set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, true, true]),
+            "signing_key_id and ka_key_id are set, and an advanced mode is level 1 only"
+        );
+        assert_eq!(
+            level_one_cause([false, false, false, true]),
+            "ka_key_id is set, and an advanced mode is level 1 only"
         );
     }
 

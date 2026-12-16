@@ -621,7 +621,7 @@ fn external_record() -> vta_external::model::AccountRecord {
         public_material: None,
         secret: Some(SecretInfo {
             fingerprint: vta_external::fingerprint::of(&[7; 32], b"secret"),
-            set_at: dt(),
+            set_at: dt().into(),
             seed_id: 0,
         }),
         bindings: vec![Binding {
@@ -634,12 +634,12 @@ fn external_record() -> vta_external::model::AccountRecord {
             max_ttl_seconds: 900,
             rate_per_minute: 60,
             source_cidrs: vec![],
-            granted_at: Some(dt()),
+            granted_at: Some(dt().into()),
         }],
         provider_setup_required: false,
         last_probe: None,
-        created_at: dt(),
-        updated_at: dt(),
+        created_at: dt().into(),
+        updated_at: dt().into(),
     }
 }
 
@@ -8139,6 +8139,120 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ──
+    //
+    // `vta/dids/create/1.5` (1.4 with `posture`) and `vta/dids/posture/set/1.0`,
+    // in the shapes `operations::did_webvh::key_roles` and `key_roles_posture`
+    // build them (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_5,
+            checked!(
+                specs::vta::dids::create::v1_5::Payload,
+                specs::vta::dids::create::v1_5::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vta-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "posture": "hybrid",
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [{
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "state": "active",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                        "publishedInVersionId": "1-QmEntry",
+                    }],
+                })
+            ),
+        ));
+        let request = json!({
+            "did": DID,
+            "posture": "hybrid",
+            "attestationKeyType": "mldsa44",
+            "expectedVersionId": "2-QmEntry",
+            "previewId": "pv_0123456789abcdef0123456789abcdef",
+        });
+        let preview = json!({
+            "did": DID,
+            "posture": "classical",
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-16T12:00:00Z",
+                "baseVersionId": "2-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                    },
+                    {
+                        "op": "setServiceAccept",
+                        "role": "messaging",
+                        "service": "#didcomm",
+                        "accept": ["didcomm/v2", "didcomm/v2;env=pq-hybrid"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups", "cachedDocumentsSendClassical"],
+            },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "pending",
+                "publicKeyMultibase": "z2SyKem",
+                "verificationMethod": format!("{DID}#zQmKem"),
+                "relationships": ["keyAgreement"],
+            }],
+        });
+        // The applied answer is parsed into the same generated type by the
+        // handler on the way out (`dids_posture_tests`).
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            checked!(
+                specs::vta::dids::posture::set::v1_0::Payload,
+                specs::vta::dids::posture::set::v1_0::Response,
+                request,
+                preview
+            ),
+        ));
+    }
+
     // ─── vta/dids/keys/rotate/1.1 and 1.2: a role rotated (step 9) ─
     //
     // The applied responses — the `update` authority moved (1.1) and an
@@ -9368,7 +9482,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         "record": { "provenance": { "source": "person-input" } },
     });
     let cats = vec!["preferences".to_string()];
-    let until = fixtures::use_until(now, None);
+    let until = fixtures::use_until(std::time::SystemTime::from(now), None);
     let grant = json!({
         "grantId": fixtures::GRANT_ID,
         "subject": { "id": "urn:vti:hcp:subject:00" },
@@ -9667,7 +9781,15 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::entries::query::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::query_response("ref-1", &cats, until, now).expect("query fixture")),
+                to_v(
+                    fixtures::query_response(
+                        "ref-1",
+                        &cats,
+                        until,
+                        std::time::SystemTime::from(now),
+                    )
+                    .expect("query fixture"),
+                ),
                 parses::<hcp::entries::query::v0_1::Response>,
             ),
         ),
@@ -9718,7 +9840,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::audit::read::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::audit_response(&policy, now).expect("audit fixture")),
+                to_v(
+                    fixtures::audit_response(&policy, std::time::SystemTime::from(now))
+                        .expect("audit fixture"),
+                ),
                 parses::<hcp::audit::read::v0_1::Response>,
             ),
         ),
@@ -9730,7 +9855,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::disclosures::summary::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::summary_response(&policy, now).expect("summary fixture")),
+                to_v(
+                    fixtures::summary_response(&policy, std::time::SystemTime::from(now))
+                        .expect("summary fixture"),
+                ),
                 parses::<hcp::disclosures::summary::v0_1::Response>,
             ),
         ),
@@ -9743,8 +9871,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
             (
                 {
-                    let mut v =
-                        to_v(fixtures::summary_response(&policy, now).expect("summary fixture"));
+                    let mut v = to_v(
+                        fixtures::summary_response(&policy, std::time::SystemTime::from(now))
+                            .expect("summary fixture"),
+                    );
                     v["clients"][0]["grants"][0] = json!({
                         "grantId": v["clients"][0]["grants"][0]["grantId"].clone(),
                         "status": "revoked",

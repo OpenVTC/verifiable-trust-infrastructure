@@ -444,7 +444,7 @@ async fn hold_fetched(
             key.clone(),
             fetched.version,
             asked_by,
-            Utc::now(),
+            std::time::SystemTime::now(),
         ))
         .await?;
     let policy = live_policy(state).await;
@@ -529,15 +529,16 @@ pub(crate) async fn deliver_due(state: &AppState) {
     };
     // A push whose own first attempt may still be queueing is never doubled
     // (as for a revocation notice).
-    let settle = chrono::TimeDelta::from_std(vta_hcp::policy::NOTICE_REQUEUE_AFTER)
-        .unwrap_or(chrono::TimeDelta::minutes(1));
-    let now = Utc::now();
+    let settle = vta_hcp::policy::NOTICE_REQUEUE_AFTER;
+    let now = std::time::SystemTime::now();
     for row in rows.into_iter().filter(FetchedRequest::owed) {
         if row.push_thread().is_some_and(|t| in_flight.contains(t)) {
             continue;
         }
         if let FetchedDelivery::Pushing { first_at, .. } = &row.delivery
-            && now < *first_at + settle
+            && first_at
+                .checked_add(settle)
+                .is_none_or(|settled| now < settled)
         {
             continue;
         }
@@ -555,7 +556,7 @@ async fn deliver(state: &AppState, read: vta_hcp::store::Read<FetchedRequest>) {
     let row = read.record.clone();
     let first_at = match &row.delivery {
         FetchedDelivery::Pushing { first_at, .. } => {
-            if Utc::now() >= *first_at + chrono_window(state) {
+            if window_end(state, *first_at).is_some_and(|end| std::time::SystemTime::now() >= end) {
                 end(state, &read).await;
                 return;
             }
@@ -609,7 +610,7 @@ async fn deliver(state: &AppState, read: vta_hcp::store::Read<FetchedRequest>) {
                 }
             };
             let mut pushing = row.clone();
-            let first_at = first_at.unwrap_or_else(Utc::now);
+            let first_at = first_at.unwrap_or_else(std::time::SystemTime::now);
             pushing.delivery = FetchedDelivery::Pushing {
                 thread: thread.clone(),
                 grant_id,
@@ -621,9 +622,11 @@ async fn deliver(state: &AppState, read: vta_hcp::store::Read<FetchedRequest>) {
                 // never sent.
                 _ => return,
             }
-            let deliver_by = (first_at + chrono_window(state) - Utc::now())
-                .to_std()
-                .unwrap_or(Duration::ZERO);
+            let deliver_by =
+                window_end(state, first_at).map_or(state.hcp.policy.resubmit_window, |end| {
+                    end.duration_since(std::time::SystemTime::now())
+                        .unwrap_or(Duration::ZERO)
+                });
             if let Err(e) = push(state, &row, &thread, response, deliver_by).await {
                 // Pushed again by `deliver_due` on the next sweep.
                 tracing::warn!(error = %e, "a fetched grant's push not queued");
@@ -655,9 +658,9 @@ async fn end(state: &AppState, read: &vta_hcp::store::Read<FetchedRequest>) {
 
 /// The hour of retries (`hcp/grants/issued`, Delivery rule 3): the
 /// resubmission window after approval.
-fn chrono_window(state: &AppState) -> chrono::TimeDelta {
-    chrono::TimeDelta::from_std(state.hcp.policy.resubmit_window)
-        .unwrap_or(chrono::TimeDelta::hours(1))
+/// `None` past the clock's range: the window never ends.
+fn window_end(state: &AppState, first_at: std::time::SystemTime) -> Option<std::time::SystemTime> {
+    first_at.checked_add(state.hcp.policy.resubmit_window)
 }
 
 /// The site, as the request's proven issuer, resubmitting on its thread.
@@ -785,7 +788,7 @@ pub(crate) async fn still_owed(state: &AppState, document: &Value) -> Option<boo
     Some(match by_thread(state, thread).await {
         Some(read) => match &read.record.delivery {
             FetchedDelivery::Pushing { first_at, .. } => {
-                Utc::now() < *first_at + chrono_window(state)
+                window_end(state, *first_at).is_none_or(|end| std::time::SystemTime::now() < end)
             }
             _ => false,
         },
@@ -893,7 +896,7 @@ pub(crate) async fn handle_issued_answer(
     acked.delivery = FetchedDelivery::Acknowledged {
         thread: thread.to_owned(),
         grant_id: GrantId::new(grant_id.as_str()),
-        at: Utc::now(),
+        at: std::time::SystemTime::now(),
     };
     if let Err(e) = state.hcp.stores.replace_fetched(&read, &acked).await {
         tracing::warn!(error = %e, "a grant acknowledgement not recorded");
@@ -950,7 +953,7 @@ pub(crate) async fn error(state: &AppState, sender: &str, doc: &Value) -> bool {
     let mut refused = read.record.clone();
     refused.delivery = FetchedDelivery::Refused {
         thread: thread.to_owned(),
-        at: Utc::now(),
+        at: std::time::SystemTime::now(),
     };
     if let Err(e) = state.hcp.stores.replace_fetched(&read, &refused).await {
         tracing::warn!(error = %e, "a grant push refusal not recorded");

@@ -500,7 +500,7 @@ fn ctx<'a>(
         &*state.hcp.keys,
         policy,
         origin,
-        Utc::now(),
+        std::time::SystemTime::now(),
     )
     // VC Evidence (HCP 14): credentials are verified through the VTA's own
     // DID resolver and status-list resolver.
@@ -790,6 +790,7 @@ async fn consent_status(
             .ok()
             .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
             .unwrap_or_else(Utc::now);
+        let decided_at = std::time::SystemTime::from(decided_at);
         let evidence = ConsentEvidence {
             modality: vta_hcp::request::TASK_CONSENT_MODALITY.to_owned(),
             acr: None,
@@ -1028,7 +1029,8 @@ async fn raise_consent(
         .ok_or(HcpError::Malformed("a grant request carries a threadId"))?;
     let approver = management_client(state).await?;
     let now = now_secs();
-    let expires_at = u64::try_from(ask.expires_at.timestamp()).unwrap_or(now);
+    let expires_at =
+        u64::try_from(chrono::DateTime::<Utc>::from(ask.expires_at).timestamp()).unwrap_or(now);
     // 256 bits: the replay nonce and the wire digest's salt.
     let challenge = format!(
         "{}{}",
@@ -1088,7 +1090,8 @@ async fn raise_consent(
         let ext = ask.elect_by.map(|t| {
             serde_json::json!({
                 "vnd.trusttasks.hcp-carriage": {
-                    "electBy": t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "electBy": chrono::DateTime::<Utc>::from(t)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 }
             })
         });
@@ -1381,7 +1384,12 @@ async fn grants_request_at(
             {
                 return refuse(state, &ctx, &doc, e).await;
             }
-            held_next_step(&doc, retry_after, elect_by, version)
+            held_next_step(
+                &doc,
+                retry_after,
+                elect_by.map(chrono::DateTime::<Utc>::from),
+                version,
+            )
         }
         Ok(_) => to_wire(
             &doc,
@@ -1777,7 +1785,7 @@ async fn send_notice(
     let Some(vta_did) = state.config.read().await.vta_did.clone() else {
         return Err("no VTA DID".into());
     };
-    let deliver_by = (plan.gives_up_at - Utc::now())
+    let deliver_by = (chrono::DateTime::<Utc>::from(plan.gives_up_at) - Utc::now())
         .to_std()
         .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
@@ -1790,7 +1798,8 @@ async fn send_notice(
         "payload": {
             "noticeId": plan.notice_id.as_str(),
             "grantId": plan.grant_id.as_str(),
-            "revokedAt": plan.revoked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "revokedAt": chrono::DateTime::<Utc>::from(plan.revoked_at)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         },
     });
     if !super::sign_outbound_request(state, &mut doc).await {
@@ -1823,17 +1832,18 @@ pub(crate) async fn requeue_notices(state: &AppState) {
                 return;
             }
         };
-    let unsent = match vta_hcp::notify::unsent(&state.hcp.stores, Utc::now(), |n| {
-        in_flight.contains(n.as_str())
-    })
-    .await
-    {
-        Ok(unsent) => unsent,
-        Err(e) => {
-            tracing::warn!(error = %e, "hcp notices not read; none re-queued");
-            return;
-        }
-    };
+    let unsent =
+        match vta_hcp::notify::unsent(&state.hcp.stores, std::time::SystemTime::now(), |n| {
+            in_flight.contains(n.as_str())
+        })
+        .await
+        {
+            Ok(unsent) => unsent,
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp notices not read; none re-queued");
+                return;
+            }
+        };
     for plan in unsent {
         match send_notice(state, &plan).await {
             Ok(push) => tracing::info!(
@@ -1876,7 +1886,9 @@ pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> boo
     let Some(notice) = notice_of(document) else {
         return true;
     };
-    match vta_hcp::notify::still_owed(&state.hcp.stores, &notice, Utc::now()).await {
+    match vta_hcp::notify::still_owed(&state.hcp.stores, &notice, std::time::SystemTime::now())
+        .await
+    {
         Ok(owed) => owed,
         Err(e) => {
             // A store fault is not an answer: keep the notice going.
@@ -1889,7 +1901,9 @@ pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> boo
 /// Count an attempt at a revocation notice as it is signed.
 pub(crate) async fn notice_attempted(state: &AppState, document: &Value) {
     if let Some(notice) = notice_of(document)
-        && let Err(e) = vta_hcp::notify::attempted(&state.hcp.stores, &notice, Utc::now()).await
+        && let Err(e) =
+            vta_hcp::notify::attempted(&state.hcp.stores, &notice, std::time::SystemTime::now())
+                .await
     {
         tracing::warn!(notice = %notice, error = %e, "hcp notice attempt not counted");
     }
@@ -2388,16 +2402,13 @@ fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::Set
     let compromised_since = match p.get("compromisedSince").and_then(Value::as_str) {
         Some(t) => Some(
             chrono::DateTime::parse_from_rfc3339(t)
-                .map_err(|_| HcpError::Malformed("compromisedSince is an RFC 3339 instant"))?
-                .with_timezone(&Utc),
+                .map(std::time::SystemTime::from)
+                .map_err(|_| HcpError::Malformed("compromisedSince is an RFC 3339 instant"))?,
         ),
         None => None,
     };
-    let mut req = SetRequest::new(action, Vid::new(did)).issued_at(
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
-    );
+    let mut req = SetRequest::new(action, Vid::new(did))
+        .issued_at(doc.issued_at.as_ref().map(|t| t.system_time()));
     req.replace = p.get("replace").and_then(Value::as_bool);
     req.compromised = p.get("compromised").and_then(Value::as_bool);
     req.compromised_since = compromised_since;

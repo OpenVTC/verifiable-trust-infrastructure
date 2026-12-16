@@ -250,7 +250,10 @@ async fn two_hidden_vetters_and_an_applicant_get_admitted_with_every_key_in_the_
     let proof = ok(&out)["hiddenVetting"].clone();
     let wire: SubmissionWire = serde_json::from_value(proof).unwrap();
     let decision = vtc
-        .submit(&wire.to_submission().unwrap(), chrono::Utc::now())
+        .submit(
+            &wire.to_submission().unwrap(),
+            std::time::SystemTime::from(chrono::Utc::now()),
+        )
         .expect("the community verifies the proof");
     assert!(
         decision.evaluation.satisfied(),

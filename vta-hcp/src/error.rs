@@ -328,7 +328,7 @@ pub enum HcpError {
     #[error("a removal of that Management Client key is already pending")]
     ManagementClientRemovalPending {
         /// When the pending removal takes effect.
-        effective_at: chrono::DateTime<chrono::Utc>,
+        effective_at: std::time::SystemTime,
     },
 
     /// Too many removals pending at once →
@@ -778,7 +778,7 @@ impl HcpError {
                 Some(serde_json::json!({ "maxKeys": max_keys }))
             }
             Self::ManagementClientRemovalPending { effective_at } => Some(serde_json::json!({
-                "effectiveAt": effective_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "effectiveAt": crate::clock::secs(*effective_at),
             })),
             Self::ManagementClientTooManyPendingRemovals {
                 max_pending_removals,

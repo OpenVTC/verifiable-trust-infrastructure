@@ -71,7 +71,7 @@ pub(crate) async fn manage_own(
     let keys = crate::self_keys::ml_kem_keys_of(vta_did, log_did, document);
     let resolver = deps.didcomm_bridge.signer_resolver();
     let on = own_profile_on(
-        deps.config.crypto.pq_hybrid_didcomm,
+        deps.config.crypto.own_pq_hybrid_didcomm(),
         &keys,
         adding,
         resolver.as_ref(),

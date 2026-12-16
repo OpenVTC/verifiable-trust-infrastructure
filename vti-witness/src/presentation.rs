@@ -66,9 +66,9 @@
 //! here is written or logged: the presentation is dropped when the caller
 //! returns (the spec's Retention section).
 
-use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredential, DTGCredentialType};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, verify_proof_set};
 
 use crate::witness::WitnessPolicy;
@@ -110,7 +110,7 @@ pub async fn verify(
     expected: &Expected<'_>,
     policy: &WitnessPolicy,
     resolver: &(dyn PurposeVmResolver + '_),
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, String> {
     let submitter = expected.submitter;
 
@@ -204,7 +204,7 @@ async fn verified_credentials<'v>(
     counts: impl Fn(&DTGCredential) -> bool,
     policy: &WitnessPolicy,
     resolver: &(dyn PurposeVmResolver + '_),
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<(&'v Value, DTGCredential)>, String> {
     let credentials: Vec<&Value> = match presentation.get("verifiableCredential") {
         Some(Value::Array(items)) => items.iter().collect(),
@@ -272,7 +272,7 @@ async fn verify_member_link(
     expected: &Expected<'_>,
     policy: &WitnessPolicy,
     resolver: &(dyn PurposeVmResolver + '_),
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), String> {
     if !has_type(member_vp, "VerifiablePresentation") {
         return Err("the member presentation is not a VerifiablePresentation".into());
@@ -357,6 +357,9 @@ fn issuer_of(vc: &Value) -> Option<&str> {
     }
 }
 
-fn in_window(vc: &DTGCredential, now: DateTime<Utc>) -> bool {
-    vc.valid_from() <= now && vc.valid_until().is_none_or(|until| now < until)
+fn in_window(vc: &DTGCredential, now: SystemTime) -> bool {
+    crate::time::from_dtg(vc.valid_from()) <= now
+        && vc
+            .valid_until()
+            .is_none_or(|until| now < crate::time::from_dtg(until))
 }

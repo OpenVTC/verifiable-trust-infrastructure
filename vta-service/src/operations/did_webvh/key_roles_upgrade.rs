@@ -997,7 +997,7 @@ async fn preview(
                         p.key_type,
                         &p.public_key_multibase,
                     )?,
-                    compromised_since: at,
+                    compromised_since: std::time::SystemTime::from(at),
                 })
             })
             .collect::<Result<_, vta_key_roles::RenderError>>()?,

@@ -518,8 +518,8 @@ async fn revoke(
     )?;
     // §9.2, *Conformance* item 2: never later than the request.
     check_compromise_time(
-        request.compromised_since,
-        issued_at.unwrap_or_else(Utc::now),
+        std::time::SystemTime::from(request.compromised_since),
+        std::time::SystemTime::from(issued_at.unwrap_or_else(Utc::now)),
     )?;
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
@@ -1133,7 +1133,7 @@ async fn preview(
             let document = revoke_key(
                 &head.document,
                 &key.verification_method,
-                compromised,
+                std::time::SystemTime::from(compromised),
                 retire.as_ref().map(|r| r.verification_method.as_str()),
                 added,
             )?;

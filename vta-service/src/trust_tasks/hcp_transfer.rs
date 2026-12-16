@@ -276,7 +276,7 @@ async fn token_until(state: &AppState, presented: Option<&str>) -> Option<DateTi
         .await
         .ok()
         .flatten()
-        .map(|row| row.expires_at)
+        .map(|row| DateTime::<Utc>::from(row.expires_at))
 }
 
 /// The entry ids an export document names: its entries and their versions.
