@@ -76,10 +76,9 @@ context = "mediator"
 url     = "https://mediator.example.com"
 
 [vta_did]
-kind               = "create_webvh"
-url                = "https://trust.example.com/dids/vta"
-portable           = true
-pre_rotation_count = 2
+kind = "create_webvh"
+url  = "https://trust.example.com/dids/vta"
+# key assurance level 2 by default; see "Key assurance level" below
 ```
 
 A complete annotated reference is at
@@ -242,7 +241,7 @@ secret_key  = "seed"       # optional; default "seed"
 |---|---|---|
 | `"skip"` | — | No VTA DID — the VTA has no signing identity. **The daemon refuses to boot in this state** (see note below). |
 | `"existing"` | `did` | You already have a VTA DID. |
-| `"create_webvh"` | `url`, `portable` (default `true`), `pre_rotation_count` (default `1`), `key_assurance_level` (default `1`) | Mint a new did:webvh in "simple mode". |
+| `"create_webvh"` | `url`, `key_assurance_level` (default `2`), `portable` (default `true`, level 1 only), `pre_rotation_count` (default `1`) | Mint a new did:webvh in "simple mode". |
 | `"create_webs"` | `server_did`, `domain`, `path` (optional), `server_id` (default `vta-host`) | Mint a new **did:webs** (alpha): a key-role identity on a did-hosting server, published at first boot. Needs `[dids] webs_enabled = true`. |
 
 `create_webs` mints the VTA's did:webs offline and registers the hosting
@@ -256,31 +255,50 @@ peer; see [did:webs DIDs](did-webs.md).
 `create_webvh` writes the DID's `did.jsonl` to
 `<data_dir>/did-logs/<label>-did.jsonl` for re-publishing or audit.
 
-`key_assurance_level = 2` mints the VTA's own identity at key assurance
-level 2 (VTI-KEY-196) instead of level 1: the `vta-key-roles` layout
-(attestation Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 —
-plus ML-KEM-1024 when DIDComm is enabled — and a pre-rotated update key),
-`keyAssurance` declared in the document, the did:scid:vh alias, and the
-services this file enables (TSP > DIDComm > REST). `portable = true` and a
-`pre_rotation_count` other than 1 are refused with it (a level-2 identity is
-not portable and commits exactly one successor update key), and level 2
-cannot be combined with the advanced modes. The default stays `1`. Before
-choosing `2`:
+### Key assurance level
 
-- **Consumers need the proof-set SDK** (#3328). The VTA's credentials and
-  provisioning bundles carry a proof set (`eddsa-jcs-2022` +
-  `mldsa44-jcs-2024`); an older SDK refuses them.
+A new VTA's own did:webvh is minted at key assurance level 2 (VTI-KEY-196)
+by default: the `vta-key-roles` layout (attestation Ed25519 + ML-DSA-44,
+operational Ed25519, messaging X25519 — plus ML-KEM-1024 when DIDComm is
+enabled — and a pre-rotated update key), `keyAssurance` declared in the
+document, the did:scid:vh alias, and the services this file enables (TSP >
+DIDComm > REST). Setup warns, and does not refuse:
+
+- **Peers need vta-sdk 0.112.0 or later** (#3328). The VTA's credentials and
+  attestations carry an ML-DSA-44 + Ed25519 proof set (`mldsa44-jcs-2024` +
+  `eddsa-jcs-2022`); an older SDK refuses them. The VTA's mediator must run
+  such an SDK too.
 - **Provisioning needs a super-admin.** The authorization credential in a
   provisioning bundle is signed through the VTA's attestation door
   (`vta/dids/attest`), which needs `sign-attestation` for the VTA's own
   identity.
 
+`key_assurance_level = 1` is the opt-out: one key (`#key-0`) signs and
+updates the log and `#key-1` agrees keys, the layout every SDK verifies.
+Level 1 is also what a file gets that leaves `key_assurance_level` out but
+sets an advanced mode (`did_document_file`, `did_log_file`, `signing_key_id`,
+`ka_key_id`), which cannot be level 2; setup says which level it minted and
+which setting chose it. An explicit `key_assurance_level = 2` beside an
+advanced mode is refused (a level-2 identity takes its keys and document from
+the template).
+
+`portable = true` and a `pre_rotation_count` other than 1 belong to level 1
+too (a level-2 identity is not portable and commits exactly one successor
+update key), but they do not choose it: beside an unset or explicit level 2
+setup refuses the file and names both fixes — add `key_assurance_level = 1`
+to keep a portable or multi-successor single-key identity, or remove the
+setting to get level 2. A file written before level 2 became the default
+therefore has to say which it wants; it never changes level silently.
+
 ```toml
 [vta_did]
 kind                = "create_webvh"
 url                 = "https://trust.example.com/dids/vta"
-key_assurance_level = 2
+key_assurance_level = 1   # opt out: the single-key layout older peers verify
 ```
+
+The enclave's first boot (`[tee.kms]` DID autogeneration) still mints level
+1; raise it afterwards with `vta/dids/upgrade/1.3`.
 
 A `did:key` VTA (`create_did_key`) is always level 1: setup refuses
 `key_assurance_level`, or any other field, beside `kind = "create_did_key"`

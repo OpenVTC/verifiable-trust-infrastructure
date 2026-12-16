@@ -113,9 +113,16 @@ When adding a flow, add it here and a line to the root index.
 - **Seed**: 24-word BIP-39 mnemonic, stored via `affinidi-secrets-resolver`
   backend (OS keyring by default; AWS/GCP/Azure via feature flags).
 - **Docs**: `docs/02-vta/cold-start.md`, `docs/02-vta/non-interactive-setup.md`.
-- **A level-2 did:webvh VTA** (`create_webvh` with `key_assurance_level = 2`,
-  or the wizard's simple-mode choice; default 1 until the proof-set SDK ships,
-  PQC decision D): setup mints the own identity through the key-role creation
+- **A level-2 did:webvh VTA** (`create_webvh`; the default for a new VTA
+  since 2026-12-16, by the user's decision, superseding PQC decision D for new
+  installs — `key_assurance_level = 1` or the wizard's Level 1 opts out, and a
+  `--from` file that leaves the level out but sets an advanced mode keeps
+  level 1, read off the raw TOML in `parse_setup_inputs`, and an explicit 2
+  with one is refused; `portable = true` or `pre_rotation_count != 1` at an
+  unset or explicit level 2 is refused naming both fixes, never a fallback,
+  in `parse_setup_inputs` and in `validate_inputs` for code-built inputs. Setup
+  warns, never refuses, that peers and the mediator need vta-sdk 0.112.0
+  (#3328) for the proof sets): setup mints the own identity through the key-role creation
   path (`did_webvh::key_roles::create_own_identity`, the `vta-key-roles`
   layout, ML-KEM-1024 in `messaging` when DIDComm is on, pre-rotation on),
   marks it raised before the commit, and skips the network path's step-up on
