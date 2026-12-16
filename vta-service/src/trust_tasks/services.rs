@@ -81,12 +81,13 @@ async fn live_didcomm_prover(
         let config = state.config.read().await;
         config.vta_did.clone()?
     };
+    let own_ids = state.own_keys.snapshot();
     crate::messaging::live_prover::try_build_from_parts(
         &state.didcomm_bridge,
         &vta_did,
         state.secrets_resolver.as_ref()?,
-        state.signing_vm_id.as_ref()?,
-        state.ka_vm_id.as_ref()?,
+        own_ids.signing.as_ref()?,
+        own_ids.key_agreement.as_ref()?,
     )
     .await
 }
@@ -120,12 +121,16 @@ async fn run_first_enable_handshake(
         .secrets_resolver
         .as_ref()
         .ok_or_else(|| missing("secrets resolver"))?;
-    let signing_vm_id = state
-        .signing_vm_id
+    // One snapshot of the live ids; a switch to changed ids before the lock
+    // below is taken leaves these naming keys no longer held, and the
+    // handshake then fails for want of them rather than use a retired one.
+    let own_ids = state.own_keys.snapshot();
+    let signing_vm_id = own_ids
+        .signing
         .as_ref()
         .ok_or_else(|| missing("signing verification method"))?;
-    let ka_vm_id = state
-        .ka_vm_id
+    let ka_vm_id = own_ids
+        .key_agreement
         .as_ref()
         .ok_or_else(|| missing("key-agreement verification method"))?;
     let vta_did = state

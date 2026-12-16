@@ -524,7 +524,10 @@ async fn livez_and_readyz_answer_without_auth() {
     assert_eq!(body, json!({"status": "ok"}));
     let (status, body) = app.request(get("/readyz")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"status": "ready", "storage": "ok"}));
+    assert_eq!(
+        body,
+        json!({"status": "ready", "storage": "ok", "ownKeys": "ok"})
+    );
 }
 
 /// `GET /health/details` is gone: the report is two Trust Tasks now.

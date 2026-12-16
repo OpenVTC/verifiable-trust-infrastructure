@@ -168,6 +168,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/bootstrap.rs",
+            // The owed own-key switch's retry loads the VTA's own keys as
+            // boot does (`own_key_stores`, #3340 review, L1).
+            "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/calendar.rs",
             "vta-service/src/trust_tasks/calendar_agenda.rs",
@@ -304,6 +307,9 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
+            // The owed own-key switch's retry loads the VTA's own keys as
+            // boot does (`own_key_stores`, #3340 review, L1).
+            "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/contexts.rs",
             "vta-service/src/trust_tasks/cred_vault.rs",

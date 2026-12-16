@@ -1289,27 +1289,44 @@ in `retry_safety`.
   with each of its two caller-timed network stages capped at 20 s in code
   (`handshakeTimeoutSeconds` has no maximum in the pinned schema); with the
   mediator's resolution, the fixed 10 s ACL setup and the bounded teardown the
-  hold is about 55-60 s at worst. Until the restart loads the new keys, the VTA signs, encrypts
-  and decrypts nothing as itself with them: a reply it cannot sign names
-  itself as such, a checkpoint is skipped, a DIDComm or TSP send fails
-  closed — rather than use a retired key
+  hold is about 55-60 s at worst. Taking the replaced messaging key out of
+  the VTA's own holders also stops it decrypting what was already sent to
+  it, which VTI-KEY-122 would permit: those frames stay queued without a key.
+  That is availability given up, not a rule broken.
+  **The switch to the new ids** (PQC step 9 slice C): the running VTA's own
+  ids are one value, `AppState::own_keys` (`own_identity::LiveOwnKeys`),
+  shared by the reply signer, the bridge's document signer, the audit
+  checkpoint, the live prover and the mediator connect, each of which reads
+  one snapshot per operation. Once the event is published and committed, a
+  running VTA loads the keys its stored document now lists — exactly as boot
+  does, through key custody and the one ML-KEM-1024 loader
+  (`own_key_switch::load_own_live_keys`) — and `own_identity::switch_own_keys`
+  installs them under `OWN_SECRETS_LOCK`: new secrets in, the ids swapped
+  whole, the old material retired for good (`RETIRED_OWN_SECRETS`, checked by
+  `own_secret`, the gated SDK resolver and `sign_as_authentication`, so a copy
+  a request in flight took fails cleanly), the old ids out of every holder,
+  the session ended (it reconnects on the one socket with the new keys). No
+  restart (`rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process`).
+  The document is read with no fallback (`self_keys::self_keys_strict`): a
+  switch that cannot read it retires every key held and leaves the switch
+  owed — not ready, retried with bounded backoff — rather than keep the
+  conventional `#key-0`/`#key-1`, which after a raise are the retired keys
+  (`an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused_everywhere`).
+  A crash between the publish and the switch recovers at boot, which reads
+  the same document (`a_boot_after_an_own_rotation_loads_the_new_ids_and_not_the_old`).
+  Only a caller with no running VTA (offline, `identity_secrets` without live
+  ids) still drops the replaced keys and asks for a restart
   (`rotating_this_vtas_own_role_keys_asks_for_a_restart`, for each role).
-  `ka_vm_id` still names the old messaging id, which now resolves to no
-  secret in either holder, so authcrypt is refused until the restart.
-  Taking the replaced messaging key out of the VTA's own holders also stops
-  it decrypting what was already sent to it, which VTI-KEY-122 would permit:
-  those frames stay queued without a key, after the restart too. That is
-  availability given up, not a rule broken. A hot swap, as
-  the legacy webvh rotation does, would need the new ids carried into
-  `signing_vm_id` and the bridge's signer, which a restart does.
   **Before any of these refusals is lifted**, `self_keys` must pick the key the schedule makes active, and the
   internal signer doors must call the schedule half of the use gate (they
-  now do: `require_key_in_force`), and the VTA's own DIDComm / TSP identity,
-  which loads its secrets once at boot, must reload them at a switch and at a
-  retirement. Today a retirement of its own keys comes only from the own-identity
-  rotations that predate key roles (`did:webs`'s `rotate_role_keys`, which
-  answers `own_identity` so the caller restarts); a restart loads only keys in
-  force, because boot derives them through `derive_record_key`.
+  now do: `require_key_in_force`), and the VTA's own DIDComm / TSP identity
+  must reload its secrets at a switch and at a retirement — which
+  `own_key_switch::switch_to_own_document` now does, hooked into the own
+  completion of a webvh / did:scid entry (`rotate::try_complete_own_rotation`)
+  and the did:webs role rotation; the raise and the retire/revoke doors keep
+  their refusals (`OWN_IDENTITY_UPGRADE_REFUSAL`, `OWN_IDENTITY_REFUSAL`) until
+  they call it. A restart loads only keys in force, because boot derives them
+  through `derive_record_key`.
 - **Recorded, not changed:**
   - *No upper bound on `activatesAt` / `overlapUntil`, and no abort before
     step 10.* The specification sets only a lower bound. One approved request

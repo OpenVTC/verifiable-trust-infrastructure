@@ -199,6 +199,28 @@ When adding a flow, add it here and a line to the root index.
   built by `gated_sdk_resolver_audited`); `own_secret_census` fails on an
   ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`,
   however rustfmt splits the chain across lines.
+  **Changed own key ids** switch in process (VTI-KEY-125, VTI-KEY-147,
+  VTI-KEY-150): the ids the VTA signs and decrypts under are one value,
+  `AppState::own_keys` (`own_identity::LiveOwnKeys`), shared with the bridge's
+  document signer, the audit checkpoint and the connect — never copy an id
+  out of it into a field, and read one `snapshot()` per operation.
+  `own_key_switch::switch_to_own_document` (after the host serves the new
+  document: the own completion and the did:webs role rotation) loads the keys
+  the stored document lists as boot does and `own_identity::switch_own_keys`
+  installs them under `OWN_SECRETS_LOCK` — new secrets in, ids swapped whole,
+  old material retired for good (`RETIRED_OWN_SECRETS`: `own_secret`, the
+  gated SDK resolver and `sign_as_authentication` refuse it, so a copy a
+  request in flight took fails cleanly), old ids out of every holder, session
+  ended (once: the swap before it asks no end of its own, #3340 L2). The
+  document is read with no fallback (`self_keys::self_keys_strict`) — after a
+  raise `#key-0`/`#key-1` are the retired keys — so a failed switch retires
+  and takes out every key the document does not provably list (all of them
+  when it cannot be read), ends the session, and leaves the switch owed
+  (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
+  rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
+  `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
+  refuses retired material, so no retry brings an old key back. Never clear
+  `RETIRED_OWN_SECRETS`.
   The startup queue recovery runs inside `supervise`, past the own-rotation
   gate, and never while the keys are refused (`startup_recovery_may_run`);
   the first connect attempt claims it whether or not it ran

@@ -217,6 +217,40 @@ pub async fn self_keys(
     SelfKeys::from_ids(vta_did, &key_record_did, &ids)
 }
 
+/// [`self_keys`] and [`ml_kem_keys`] read only from the VTA's own stored
+/// document, with **no fallback**: an unreadable or unparseable document is
+/// an error, never the did:webvh convention (`#key-0`, `#key-1`). For a
+/// switch to changed own key ids (`own_key_switch`): after a raise the
+/// conventional ids are the retired level-1 keys, so a fallback would keep
+/// them live (VTI-KEY-125). Boot keeps the fallback, for a level-1 VTA whose
+/// document is not held locally.
+pub async fn self_keys_strict(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Result<(SelfKeys, Vec<SelfKey>), String> {
+    if vta_did.starts_with("did:key:") {
+        return Ok((SelfKeys::did_key(vta_did), Vec::new()));
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let document = own_document(&key_record_did, webvh_ks, webs_ks).await;
+    #[cfg(test)]
+    let document =
+        if crate::operations::key_custody::test_hooks::should_fail("own-document", vta_did) {
+            None
+        } else {
+            document
+        };
+    let document =
+        document.ok_or_else(|| format!("the own document of {key_record_did} cannot be read"))?;
+    let ids = NodeKeyIds::from_document(&key_record_did, &document)
+        .map_err(|e| format!("the own document of {key_record_did} lists no usable key: {e}"))?;
+    Ok((
+        SelfKeys::from_ids(vta_did, &key_record_did, &ids),
+        ml_kem_keys_of(vta_did, &key_record_did, &document),
+    ))
+}
+
 /// The ML-KEM-1024 key-agreement keys of the VTA's own document, which open the
 /// hybrid post-quantum DIDComm envelope (`didcomm/v2;env=pq-hybrid`), named as
 /// [`SelfKeys::from_ids`] names the others: the record under the DID the
