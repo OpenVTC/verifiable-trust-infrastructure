@@ -2,6 +2,93 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.4.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.3.1...vta-signing-v0.4.0) — 2026-12-16
+
+
+### Added
+
+- **vta**: Keys/sign-http-message — RFC 9421 HTTP message signatures from a VTA-held key ([#3341](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3341))
+
+Serves keys/sign-http-message/0.1 (trustoverip/dtgwg-trust-tasks-tf#1574,
+  pinned from its branch until it merges): an RFC 9421 HTTP message signature
+  over a request or response, from an Ed25519 (`ed25519`) or P-256
+  (`ecdsa-p256-sha256`) key that never leaves the VTA. These are the only two
+  key types this VTA holds that the HTTP Signature Algorithms registry names.
+  There is no P-384 key type, and ML-DSA has no registered algorithm, so any
+  other key is refused as keyTypeUnsupported.
+
+  The task is constrained, not opaque (VTI-VTA-004/005/007). The producer sends
+  each covered component's identifier and its canonicalised value. The VTA:
+
+  - checks each component: its name, the message type, its parameters,
+    duplicates and the form of its value;
+  - requires `@authority` or `@target-uri` to be covered, otherwise
+    originNotCovered;
+  - writes `created` from its own clock, and writes `expires`, `alg` and
+    `keyid` itself (by default `keyid` is the key's DID URL);
+  - builds the signature base itself, and signs it as ProtocolDefined through
+    the audited chokepoint.
+
+  Content is covered only through `content-digest` (RFC 9530). The audit row
+  names the algorithm, origin, component names, tag, `created` and the SHA-256
+  of the base, and never a component's value (VTI-VTA-006).
+
+  - vta-signing: `http_sig` (prepare / finish / sign / verify). It reproduces
+    RFC 9421 B.2.6 and the specification's example byte for byte, and verifies
+    B.2.4. FormatRefusal gains ComponentInvalid { index, reason } and
+    OriginNotCovered. FormatRefusal is exhaustive on purpose, so this is
+    breaking.
+  - vti-common / vta-sdk: new Capability::SignHttpMessage (`sign-http-message`,
+    upstream `signHttpMessage`). Every role that derives `sign` derives it, and
+    it is a persona-signing capability. `sign` is not accepted in its place,
+    as with sign-jws.
+  - vta-sdk: TASK_KEYS_SIGN_HTTP_MESSAGE_0_1 (classified ReadOnly),
+    protocols::key_management::sign_http_message, and
+    VtaClient::sign_http_message / sign_http_message_with.
+  - vta-service: the operation, the handler with its declared refusal codes
+    (componentInvalid carries `details.index`), dispatch, key-name and
+    vocabulary lists, and conformance.
+  - vti-mcp-common: keys/sign-http-message is Sensitive.
+  - vti-specs-core: pins keys/sign-http-message/0.1 and re-pins device/list/0.3
+    and device/register/0.2, whose shared Capability enum now registers
+    signHttpMessage (appended), so a device listing publishes it rather than
+    carrying it under ext. The re-pin also brings in trust-tasks-tf #1571's
+    signAttestation, which is now published instead of being carried under
+    ext.
+
+- **vta-signing**: Data Integrity proof sets, one assertionMethod proof per attestation key (VTI-KEY-103) ([#3326](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3326))
+
+* feat(vta-signing): Data Integrity proof sets, one assertionMethod proof per attestation key (VTI-KEY-103)
+
+  A node may sign an attestation artefact with every attestation key, an
+  Ed25519 key and its ML-DSA-44 sibling alike, as a proof set
+  (VTI-KEY-103). vta-signing made single proofs only.
+
+  - di::prepare_proof_set builds one proof configuration and its hash data
+    per ProofSetMember (suite, verification method). Every proof is
+    assertionMethod (PROOF_SET_PURPOSE) and carries one created. Each is
+    made over the document without proof and has no previousProof, so it
+    is exactly the proof prepare_document makes for its key alone, and it
+    keeps its suite's proofValue base.
+  - It refuses, signing nothing: a document that already carries a proof
+    (ProofPresent: a set is made whole, never added to), an empty set, a
+    verification method named twice, and a document RFC 8785 cannot
+    canonicalise.
+  - di::finish_proof_set writes proof as an array, one signature per
+    member. di::sign_proof_set does all three in one call, each suite
+    decided by its key.
+
+  The code is pure and uses only the four suites the crate already
+  implements. FormatRefusal is unchanged. Nothing in the VTA emits a set
+  yet: its attestation signing waits for the upstream Trust Task
+  (VTI-VTA-009).
+
+  vta-sdk's proof-set verifier is tested against these sets. Both suites
+  verify under VTI-KEY-222, either proof stripped is refused, and the set
+  verifies in either order.
+
+
+
 ## [0.3.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-signing-v0.3.0...vta-signing-v0.3.1) — 2026-12-15
 
 

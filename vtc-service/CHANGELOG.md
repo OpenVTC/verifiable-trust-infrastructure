@@ -2,6 +2,71 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.51.0...vtc-service-v0.52.0) — 2026-12-16
+
+
+### Added
+
+- **sealed-transfer**: Trust Tasks carry the v3 ML-KEM-1024 recipient key ([#3327](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3327))
+
+The follow-ups to sealed transfer v3 (#3270, trust-tasks-tf #1558): every
+  Trust Task that names a sealed-transfer recipient now carries an ML-KEM-1024
+  key at its new version, so v3 is reachable end to end.
+
+  - provision/integration/0.5: the holder's VP carries `mlKem1024Key` under its
+    proof; the VTA seals v3 to it, and the holder refuses any other version. A
+    VP naming both `kemKey` and `mlKem1024Key` is refused.
+  - vta/attestation/mnemonic-export/1.3: a request may carry `mlKem1024Key`
+    (at most one KEM key); the seed is sealed v3 to it.
+  - keys/import-wrapping-key/0.3: the wrapping key publishes `mlKem1024Key`
+    beside `kemKey`; the custodian opens v1, v2 and v3. Producers seal v3 when
+    it is present (`Recipient::for_published_key`), and the DidSigned v3
+    assertion binds the wrapping key's ML-KEM key.
+  - vtc/storage/credentials/recipient/0.4: the community publishes an
+    ML-KEM-1024 key derived from its signing seed and opens v3 blocks; `cnm`
+    asks 0.4, then 0.3, then 0.2.
+  - `RequestedSuite::V3`, and v3 in `open_bundle_by_version`.
+  - `--suite v1|v2|v3` on `vta`/`pnm bootstrap provision-request` and
+    `bootstrap request` (`cnm` too); `ProvisionRequestBuilder::sealed_transfer_v3`.
+    Requests stay v2 by default: v3 is opt-in.
+  - `[crypto] min_sealed_transfer_version = 3` is accepted, with a boot warning
+    naming what it refuses (every external credential among them: no DID
+    publishes an ML-KEM-1024 key to seal to).
+  - Docs: the floor (security model, post-quantum design note), the suite
+    choice in provision-integration, and the VTC note on storage credentials:
+    the floor that matters for a `vta` config is the community's VTA's, which
+    at 2 refuses a community whose DID publishes no X-Wing key.
+
+
+
+### Fixed
+
+- **vtc**: Require a complete membership to publish a VRC ([#3338](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3338))
+
+DTG Credentials §Edge Verifiability counts a VRC as a DTG edge only when
+  its issuer's membership in a community the verifier accepts is complete:
+  the community's grant and the member's acknowledgement (member-issued
+  VMC), bound to that grant, both in force. The publish path checked only
+  that the member was current, so a member who never sent their
+  acknowledgement could publish edges the community then counted as DTG
+  edges — in the connections graph's `complete` and in the edges
+  personhood's witness statements bind to.
+
+  The check is now the host's, before `relationships.rego`, so no policy
+  can widen it. It applies on both routes the specification recognises
+  (trustoverip/dtgwg-cred-spec#95): attributed edges (by disclosure) and
+  pairwise edges (by linkage to the verifier — the document signed under
+  the membership DID plus the `pop` signed by the relationship DID). Only
+  the publisher's own half is asked: each half of an edge is evaluated
+  independently.
+
+  A current member with no bound acknowledgement, or a pair outside its
+  validity window, is refused `MembershipIncomplete`, naming the fix
+  (`vtc/members/vmc/0.1`). `authenticated_member.membership_complete` is
+  added to the policy input. Edges already stored are left as they are.
+
+
+
 ## [0.51.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.50.0...vtc-service-v0.51.0) — 2026-12-15
 
 
