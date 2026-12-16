@@ -25,13 +25,14 @@ use zeroize::Zeroizing;
 use crate::auth;
 use crate::config;
 
-/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical] [--no-admin-grant]`
+/// `pnm bootstrap request --out <PATH> [--label <NAME>] [--classical | --suite <v1|v2|v3>] [--no-admin-grant]`
 pub async fn run_request(
     out: PathBuf,
     label: Option<String>,
-    classical: bool,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     admin_grant: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let classical = suite == vta_cli_common::sealed_consumer::SuiteArg::V1;
     let config_dir = config::config_dir()?;
     // `bootstrap open --out` takes a context admin grant up, so say so,
     // signed by the request key (`BootstrapRequest::accepts`).
@@ -43,7 +44,7 @@ pub async fn run_request(
     let created = vta_cli_common::sealed_consumer::create_bootstrap_request_accepting(
         &config_dir,
         label,
-        classical,
+        suite.requested(),
         accepts,
     )?;
     let json = serde_json::to_string_pretty(&created.request)?;
@@ -54,14 +55,7 @@ pub async fn run_request(
     println!("  Bundle-Id:  {}", created.bundle_id_hex);
     println!("  Client DID: {}", created.request.client_did);
     println!("  Seed saved: {}", created.secret_path.display());
-    println!(
-        "  Suite:      {}",
-        if classical {
-            "version 1 (X25519 only, not post-quantum)"
-        } else {
-            "version 2 (X-Wing, post-quantum)"
-        }
-    );
+    println!("  Suite:      {}", suite.describe());
     println!();
     if classical {
         println!("Hand the Client DID and Bundle-Id to the producer.");
@@ -97,6 +91,7 @@ pub async fn run_provision_request(
     context_hint: Option<String>,
     admin_template: Option<String>,
     validity_hours: f64,
+    suite: vta_cli_common::sealed_consumer::SuiteArg,
     label: Option<String>,
     out: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -111,7 +106,9 @@ pub async fn run_provision_request(
     // Positive and finite (checked above); `as` saturates a value too large.
     let validity = std::time::Duration::from_secs((validity_hours * 3600.0) as u64);
 
-    let mut builder = ProvisionRequestBuilder::new(template).validity(validity);
+    let mut builder = ProvisionRequestBuilder::new(template)
+        .validity(validity)
+        .sealed_transfer_suite(suite.requested());
     for raw in &vars {
         let (k, v) = parse_var(raw)?;
         builder = builder.var(k, v);

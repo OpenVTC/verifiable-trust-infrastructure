@@ -11,8 +11,22 @@
 //!   someone else — an app, an agent, a community, a client collecting for a
 //!   persona — which may not hold the ML-KEM private key (a role key is
 //!   VTA-custodied and normally never released). The VTA never adds the profile
-//!   to such a DID; a caller that does hold the key states it itself, with
-//!   `didcomm_service_post_quantum` as the template's `SERVICE_DIDCOMM`.
+//!   to such a DID of its own accord; a caller that does hold the key states it
+//!   itself, with `didcomm_service_post_quantum` as the template's
+//!   `SERVICE_DIDCOMM`.
+//!
+//!   **The one exception, on request:** `vta/webvh/dids/update/1.3` with
+//!   `pqHybridDidcomm: true` on a DID that is not the VTA's own. The caller
+//!   vouches that whoever receives that DID's DIDComm can open the envelope —
+//!   the case it exists for is a mediator whose DID this VTA manages, which
+//!   fetches the ML-KEM-1024 key from the VTA (`vta/contexts/secrets`) at its
+//!   next refresh. The VTA honours only the explicit flag, never adds it by
+//!   itself, requires an ML-KEM-1024 key-agreement key it holds and a
+//!   `DIDCommMessaging` service, and audits the vouching
+//!   (`did.webvh.pq_hybrid_vouched`, naming the service endpoints). A mediator
+//!   before 0.64 refuses `ECDH-1PU+MLKEM1024` forwards, so the caller vouches
+//!   for the mediators on the route too. On the own DID, 1.3 does not override
+//!   this module: `true` while the setting is off is refused naming it.
 //! - **Managed on the own DID.** On every entry this module sees for it, the
 //!   profile is present exactly when `[crypto] pq_hybrid_didcomm` is on, the
 //!   document lists at least one ML-KEM-1024 key in `keyAgreement`, and the
@@ -25,11 +39,12 @@
 //!   one gains it — sending the current document is enough). Turning the
 //!   setting on publishes nothing by itself.
 //!
-//! Why the setting, off by default: a mediator before 0.64 reads a forwarded
+//! Why the setting (on by default): a mediator before 0.64 reads a forwarded
 //! envelope's `alg` before storing it for a local recipient and refuses
 //! `ECDH-1PU+MLKEM1024+A256KW` (its `affinidi-messaging-didcomm` 0.17.2 knows
 //! only the 768 authcrypt `alg`), so authcrypt to the VTA would fail at its own
-//! mediator. See `docs/05-design-notes/post-quantum-vta.md` §6.4.
+//! mediator. A VTA behind such a mediator sets it to `false`. See
+//! `docs/05-design-notes/post-quantum-vta.md` §6.4.
 
 use serde_json::Value;
 
@@ -54,28 +69,48 @@ pub(crate) async fn manage_own(
         return Ok(false);
     };
     let keys = crate::self_keys::ml_kem_keys_of(vta_did, log_did, document);
-    let mut on = deps.config.crypto.pq_hybrid_didcomm && !keys.is_empty();
-    if on {
-        let resolver = deps.didcomm_bridge.signer_resolver();
-        for key in &keys {
-            if adding == Some(key.fragment()) {
-                continue;
-            }
-            let held = match &resolver {
-                Some(r) => crate::operations::own_identity::own_secret(r, &key.vm_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some(),
-                None => false,
-            };
-            if !held {
-                on = false;
-                break;
-            }
+    let resolver = deps.didcomm_bridge.signer_resolver();
+    let on = own_profile_on(
+        deps.config.crypto.pq_hybrid_didcomm,
+        &keys,
+        adding,
+        resolver.as_ref(),
+    )
+    .await;
+    Ok(vta_sdk::did_templates::set_pq_hybrid_accept(document, on))
+}
+
+/// The rule itself: whether the own DID advertises the profile, given
+/// `[crypto] pq_hybrid_didcomm` (`enabled`), the ML-KEM-1024 key-agreement keys
+/// its next document lists (`keys`), the fragment of one this entry adds and
+/// installs when it applies (`adding`), and the resolver its secrets are read
+/// from. Shared by [`manage_own`] and `vta/webvh/dids/update/1.3`.
+pub(crate) async fn own_profile_on(
+    enabled: bool,
+    keys: &[crate::self_keys::SelfKey],
+    adding: Option<&str>,
+    resolver: Option<&affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+) -> bool {
+    if !enabled || keys.is_empty() {
+        return false;
+    }
+    for key in keys {
+        if adding == Some(key.fragment()) {
+            continue;
+        }
+        let held = match resolver {
+            Some(r) => crate::operations::own_identity::own_secret(r, &key.vm_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
+        };
+        if !held {
+            return false;
         }
     }
-    Ok(vta_sdk::did_templates::set_pq_hybrid_accept(document, on))
+    true
 }
 
 /// After an entry that added the ML-KEM-1024 key `public_key` to the VTA's own
@@ -115,6 +150,7 @@ pub(crate) async fn install_added(deps: &AppendDeps<'_>, did: &str, public_key: 
         deps.keys_ks,
         deps.key_engine,
         deps.audit,
+        "boot",
     )
     .await;
     if secrets.is_empty() {

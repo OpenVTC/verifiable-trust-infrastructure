@@ -2,6 +2,55 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.83.0...vta-cli-common-v0.84.0) — 2026-12-15
+
+
+### Added
+
+- **sdk**: Open a sealed bundle with the suite its own request asked for ([#3322](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3322))
+
+#3184 made sign_ephemeral() ask for sealed transfer v2 by default, but each
+  consumer still chose open_bundle (v1 only) or open_bundle_v2 by hand, and a
+  consumer that kept open_bundle failed with "unsupported version: 2".
+
+  - RequestedSuite (V1 / V2, non_exhaustive, persisted as "v1" / "v2") names
+    the suite a consumer's request asked for, so it can be kept beside the
+    32-byte seed between phases.
+  - open_requested_bundle(seed, suite, ..) derives the X25519 or X-Wing secret
+    from the seed and opens with that suite. A v2 request still refuses a v1
+    bundle (Downgrade, post-quantum design note 5.3).
+  - requested_suite() on both BootstrapRequest types and on
+    SignedEphemeralRequest, and SignedEphemeralRequest::open_bundle, which
+    checks the bundle id and then opens by the request's suite.
+  - open_bundle / open_bundle_with_policy now refuse a v2 bundle with
+    SealedTransferError::PostQuantumBundle. The message says the bundle is
+    version 2, that its request asked for post-quantum sealing, and how to open
+    it. The enum is non_exhaustive, so the variant is additive.
+  - sealed_consumer (pnm, cnm, vta bootstrap) and provision_client open
+    through the helper.
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+
+
 ## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.82.0...vta-cli-common-v0.83.0) — 2026-12-14
 
 

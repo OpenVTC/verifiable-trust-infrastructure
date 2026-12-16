@@ -474,9 +474,16 @@ version names the suite — a key is never placed by its length — and
 `open_bundle_v3` refuses every other version. A producer can refuse older
 suites outright: `[crypto] min_sealed_transfer_version = 2` makes
 `seal_payload_to` refuse a v1 recipient instead of sealing to it, on the
-daemon and in the offline `vta bootstrap` commands alike. `3` is refused at
-boot until a Trust Task carries a v3 key: until then it would refuse every
-recipient.
+daemon and in the offline `vta bootstrap` commands alike. `3` is accepted
+with a boot warning listing what it refuses
+([security model](../01-concepts/security-model.md)). The Trust Tasks that carry a v3 key are `provision/integration/0.5`
+and `vta/attestation/mnemonic-export/1.3` (the consumer's `mlKem1024Key`),
+`keys/import-wrapping-key/0.3` and `vtc/storage/credentials/recipient/0.4`
+(the custodian's or community's). Requests stay v2 by default; v3 is opt-in
+(`--suite v3`, `ProvisionRequestBuilder::sealed_transfer_v3`), while a
+producer given both keys seals v3. No DID publishes an ML-KEM-1024
+key-agreement key for sealing yet, so `external/credentials/issue` stays
+X-Wing at best.
 
 ### 5.4 Key import
 
@@ -905,16 +912,21 @@ Every format introduced here is versioned so a CNSA 2.0 move is additive:
   internal serialization error (HTTP 500). The record itself is untouched and
   reads again once the newer binary is back. The published DID document still
   lists the key, and the older binary cannot open a message encrypted to it.
-- **Retire and revoke cannot name it yet.** `vta/dids/keys/retire/1.2` and
+- **Retire and revoke: 1.3.** `vta/dids/keys/retire/1.2` and
   `vta/dids/keys/revoke/1.2` speak `_shared` 0.3, which has no `mlkem1024`, so
-  a request that would retire or revoke an ML-KEM-1024 key (or, for revoke,
-  mint one as the replacement) is refused with `vta/dids:unsupportedKeyType`
-  (CONVENTIONS §14 item 6) rather than answered. Until a follow-up adds
-  versions that can name it, replace or remove the key with
-  `vta/dids/keys/rotate/1.3` or `vta/dids/update/1.3`. For the same reason
-  rotate 1.3 refuses `autoRetire: false` on a rotation that mints or replaces
-  an ML-KEM-1024 key (`vta/dids:notApplicableToRole`): the predecessor would
-  wait for a retire request that cannot be sent.
+  a request to either that would retire or revoke an ML-KEM-1024 key (or, for
+  revoke, mint one as the replacement) is refused with
+  `vta/dids:unsupportedKeyType` (CONVENTIONS §14 item 6) rather than answered.
+  `vta/dids/keys/retire/1.3` and `vta/dids/keys/revoke/1.3` speak `_shared`
+  0.4 and take one: a rotation with `autoRetire: false` is completed or
+  aborted with retire 1.3, and a compromised ML-KEM key is revoked with revoke
+  1.3, whose replacement is an ML-KEM key of the same or a higher parameter
+  set (here always `mlkem1024`; an `x25519` key is never replaced by an
+  ML-KEM one, nor the reverse; CONVENTIONS §14 item 7). Rotate 1.3 no longer
+  refuses `autoRetire: false` for an ML-KEM rotation. When the change removes
+  the identity's last ML-KEM key, the `didcomm/v2;env=pq-hybrid` entry leaves
+  the DIDComm service's `accept` list in the same log entry (§14 item 8), so a
+  sender never follows it to a key that is gone.
 
 #### 9.1.1 Advertising the hybrid DIDComm profile (`didcomm/v2;env=pq-hybrid`)
 
@@ -934,8 +946,21 @@ can open that envelope, so the VTA makes the promise only where it is true
   profile to such a DID; a holder that does have the key asks for it itself
   (`didcomm_service_post_quantum` as the template's `SERVICE_DIDCOMM`, or its
   own `vta/dids/update`), and what a caller supplies is published as given.
+  **One exception, asked for by name:** `vta/webvh/dids/update/1.3` with
+  `pqHybridDidcomm: true` on a level-1 did:webvh that is not the VTA's own.
+  It exists for a mediator whose DID the VTA manages: the mediator receives
+  with keys it fetches from the VTA (`vta/contexts/secrets`, refreshed
+  hourly), so the VTA-minted ML-KEM-1024 key (`mlKem1024KeyAgreement: true`)
+  does reach the receiver. The VTA honours only the explicit flag, needs an
+  ML-KEM-1024 key-agreement key it holds and a `DIDCommMessaging` service, and
+  audits that the caller vouched for the receivers
+  (`did.webvh.pq_hybrid_vouched`). The caller also vouches for every mediator
+  on the route: one before 0.64 refuses `ECDH-1PU+MLKEM1024` forwards.
 - **Managed on the own DID.** On every `vta/dids/keys/add` and
-  `vta/dids/update` entry of the VTA's own key-role identity, the profile is
+  `vta/dids/update` entry of the VTA's own key-role identity — and every
+  `vta/webvh/dids/update` entry of its level-1 did:webvh that changes the
+  document (1.3's explicit `pqHybridDidcomm: true` is refused naming the
+  setting while it is off) — the profile is
   present exactly when `[crypto] pq_hybrid_didcomm` is on, the document lists
   an ML-KEM-1024 key in `keyAgreement`, and the VTA holds every such key's
   secret; otherwise it is taken away. Plain `didcomm/v2` always stays, so a
@@ -947,7 +972,9 @@ can open that envelope, so the VTA makes the promise only where it is true
   — optional, unlike the signing and X25519 keys). A `keys/add` of an ML-KEM
   key to the own identity installs it into every holder when it applies
   (`pq_accept::install_added`), so the entry that publishes the profile is
-  answered at once. A key that fails to load is left out and the profile is
+  answered at once. A key `vta/webvh/dids/update/1.3` mints, or a rotation's
+  successor, is loaded by the own-DID completion once its entry is published
+  (`rotate::try_complete_own_rotation`), through the same loader. A key that fails to load is left out and the profile is
   not advertised for it.
 - **No automatic republication.** Turning the setting on publishes nothing.
   The own identity gains the profile in an entry the operator asked for: the
@@ -955,15 +982,18 @@ can open that envelope, so the VTA makes the promise only where it is true
   (added before this change, or while the setting was off) — the next
   `vta/dids/update`; sending the current document back is enough, since the
   profile moving makes it a change.
-- **Why the setting, off by default.** The VTA's mediator relays the inner
+- **Why the setting (on by default since mediator 0.64).** The VTA's mediator relays the inner
   envelope, but before storing a forward for a *local* recipient a 0.63
   mediator reads its header (`MetaEnvelope::new`, for the anonymous-receive
   check). Its `affinidi-messaging-didcomm` 0.17.2 knows the 768 authcrypt
   `alg` only, so `ECDH-1PU+MLKEM1024+A256KW` reads as an unsupported authcrypt
   and the forward is refused (`message.envelope.read`); an anoncrypt 1024
-  envelope passes. Authcrypt is the VTA's traffic, so turn
-  `pq_hybrid_didcomm` on only once the VTA's mediator is 0.64 or later (0.17.3,
-  which knows the 1024 `alg`s). A remote next hop is relayed without being read.
+  envelope passes. Authcrypt is the VTA's traffic, so `pq_hybrid_didcomm`
+  needs the VTA's mediator to be 0.64 or later (0.17.3, which knows the 1024
+  `alg`s). It was off by default until mediator 0.64 shipped and is on by
+  default now; a VTA still behind an older mediator sets
+  `[crypto] pq_hybrid_didcomm = false`. A remote next hop is relayed without
+  being read.
 
 **Compatibility.** A sender without the `post-quantum` feature, or an older
 SDK, ignores the profile and packs classical DIDComm to the X25519 key, which
@@ -1089,6 +1119,135 @@ interleaved because D4 pulls them forward.
    SHOULD and no post-quantum proof VTI makes with it yet.
 9. Raise the VTA's own identity to level 2 with post-quantum keys; sign with
    both (§6.5); then the templates for VTCs and integrations.
+   *Slice 4, as built:* every attestation signing goes through one door,
+   `vta/dids/attest/0.1` (trustoverip/dtgwg-trust-tasks-tf#1568;
+   `operations::did_attest`, the handler `trust_tasks::dids_attest`). It
+   resolves the identity among those the caller reaches (`vta/dids:notFound`,
+   then `notKeyRoleIdentity`), authorizes by the `sign-attestation`
+   capability of Appendix C.2 (dtgwg-vti-spec#189), parses the document in the
+   specification's order (`notAttestationArtefact` with its `reason`,
+   `proofPresent`, `issuerMismatch`, RFC 8785), signs it with every active
+   attestation key through the audited chokepoint
+   (`keys::sign_attestation_bytes`, `KeyUse::AttestationArtefact`) and
+   `vta_signing::di`'s proof set — all or nothing, `proof` an object for one
+   key — and writes the durable record (`issued_credentials` ▸ `attest:`: who,
+   held by role or by whose grant, the originating task, the document's digest
+   and identifiers, never the document) and a `did.attest` audit row before it
+   answers. `sign-attestation` is implied by `administrator` within its act
+   scope (for the VTA's own identity only by unrestricted act scope), held by
+   an `application` entry only by a grant qualified by one identity's DID
+   (`AclEntry::attestation_grants`, `acl/grant|update/0.3`, `pnm acl ...
+   --capabilities sign-attestation@<did>`), refused unqualified or on any other
+   role; a grant for the VTA's own identity counts only while its writer's
+   stored entry is an unrestricted administrator that itself holds
+   `sign-attestation` (`did_attest::may_confer_own_identity`), checked when
+   written and again at each use — a writer with no stored entry is refused at
+   write, since its grant could never be honoured — and no grant makes an
+   identity reachable. `vta/credentials/issue` and
+   provisioning's `VtaAuthorizationCredential` sign through the same door
+   when the VTA's own identity has an `attestation` role (level 2 or 3), from
+   their caller: provisioning is refused before anything is minted unless the
+   caller holds `sign-attestation` for it (in practice a super-admin, since
+   provisioning takes an administrator and C.2 grants only `application`
+   entries), with the corrected command in the error. At level 1 nothing
+   changes (VTI-KEY-195). The internal loaders refuse an `attestation` key as
+   they refuse an `update` key (`key_custody::require_internally_loadable`),
+   and `tests/it/attestation_door_census.rs` fails on any other use of the
+   VTA's attestation keys. A `did:webs` key-role identity's `attestation` and
+   `operational` keys get custodian bindings as a `did:webvh` one's do
+   (`did_webs::bindings`), each only when the key's public key is the one the
+   identity's own document publishes under that id — so the general doors
+   refuse its attestation key too and the door admits only a bound key.
+   Unbound never means usable: at mint and role-key rotation the binding is
+   written before the key's record, and nothing is recorded if it fails; at
+   boot, for one minted before, a key that cannot be bound (or an identity
+   whose document cannot be derived) gets a refusing binding that every gate
+   reads as "used for nothing", and only the VTA's own identity being
+   unbindable stops boot. A key that is revoked or retired is never bound
+   back into a role, and `keys/revoke` revokes a key whose binding names no
+   identity. A role-key rotation is staged in the record, and the keys it
+   replaces are held out of force by `retire_pending` marks, both before its
+   publish. So a failure from the publish on leaves them refused at every
+   door and at the boot that would reload them from the held stream. The
+   next write commits the staged rotation; for the VTA's own identity, the
+   next boot commits it before loading its keys and publishes it again. A
+   host's refusal withdraws the rotation and lifts the marks only when the
+   host then serves a stream without the event (a lost reply would make a
+   redelivery's refusal look the same). If the host serves the event, or
+   the read fails, both stay, as they do for a publish whose fate is
+   unknown.
+   (A setup- or enclave-minted `did:webs` VTA identity is key-role, so before
+   the bindings its attestation key was signable through
+   `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
+   bound yet.
+   *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
+   `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
+   in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only
+   version whose `_shared/0.4` names the ML-KEM-1024 key the raise carries.
+   The layout is the `vta-key-roles` template's (VTI-KEY-196: attestation
+   Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519, a level-2
+   update key); a caller's other `layout` is refused. Every ML-KEM-1024 key
+   the document lists is carried into `messaging` with its recorded
+   derivation path, under a key-derived id (VTI-KEY-150), its level-1 id
+   retired. The append (`key_role_append::apply_for`) adds, for the own
+   identity only: the raise marker (`webvh_store::mark_own_raised`, row
+   `own_raised:<log DID>`, never removed) before anything is held; then, with
+   the `retire_pending` marks of `#key-0` (unless kept), `#key-1` and
+   `#sealed-transfer-0` written before the entry is held, the raise **in
+   flight** from the publish (`own_identity::begin_own_raise`): every key held
+   for the identity is refused at every door `own_keys_refused` guards
+   (`own_secret`, the messaging SDK's resolver — DIDComm unpack and pack,
+   mediator authentication — and the connect), the live session is ended, and
+   `/readyz` answers 503. The publish is the one ask the refusal allows
+   (`asking_the_host`); its read-back, and every later look at the host, is
+   the log the host serves publicly at the DID's URL, read unsigned as a
+   resolver reads it and compared whole with the base log and the base log
+   plus the entry — never a `did/info` signed by a level-1 key the served
+   document may no longer list. It is refused to start while an own rotation
+   is pending or a switch is owed. The commit's activation batch revokes
+   the level-1 records with the level-2 keys' role bindings (attestation,
+   operational, messaging, update). Then #3340's switch, forced
+   (`own_raise::switch_in`): the running VTA signs Trust Task replies with the
+   new operational key and issues with a proof set; the level-1 material is
+   retired for good. A switch that fails takes what it held out of every
+   holder but **withdraws** rather than retires what it has not proved
+   unlisted (`own_identity::withdraw_own_secrets`): the carried ML-KEM-1024
+   key, and `#key-0` under `previousKeys: keep`, are listed under new ids, and
+   the retry installs them; material a successful strict read proves unlisted
+   is retired for good (`retire_withdrawn_unlisted`). The periodic pass
+   compares ids only after a successful read, so a transient read error on a
+   healthy raised VTA changes nothing. A raise left in flight — a publish the
+   host did not confirm, a crash between publish and commit, a switch that
+   never ran — is settled by `own_raise::spawn`'s supervisor from the host's
+   public log: served, it is committed and switched; the base still served,
+   the read is recorded beside the plan and the same entry is published
+   again, with capped backoff, stopping with a `security_alert` on a declared
+   refusal or after twelve failures. It is never withdrawn automatically
+   (R1.1). The operator's way out of one the host will never take is `vta
+   key-roles plans discard`, which for an own raise needs a recorded read of
+   the host serving exactly the pre-raise log, the discard quiescence after
+   the last attempt, and only then lifts the level-1 records' retirement marks
+   (#3337's L-F rule); the withdrawn raise stays quarantined, a boot holds the
+   keys refused until a read shows the base, and a raise that lands after all
+   is taken back into flight, committed and switched in, which retires the
+   level-1 keys (`own_raise::settle_withdrawn`). The generic reconciler leaves
+   a held or withdrawn own raise alone (it would commit without the
+   switch). `vta/dids/keys/add` refuses the own identity but an ML-KEM-1024
+   key (`OWN_IDENTITY_ADD_REFUSAL`). At boot, once the marker is set, a document that cannot be
+   read strictly refuses the start whatever `allow_degraded` says
+   (`own_raise::refuse_boot_if_unreadable`) and `self_keys` serves no key
+   rather than the level-1 convention; a held own raise is in flight again
+   (`own_raise::held_at_boot`) before the own keys load. The preview carries
+   what the spec's `PreviewWarning` cannot name under
+   `ext["org.openvtc.own-identity-raise"]`: consumers need the SDK that
+   verifies proof sets (#3328, decision D), level-2 provisioning needs
+   `sign-attestation` (a super-admin), what changes in the document, and that
+   the keys are refused from the publish to the switch. Not yet: a `pnm`
+   command for `vta/dids/upgrade` (no client surface for it exists). Known
+   limits: a raise held in flight at boot because the plan store could not be
+   read, found later with nothing held and a level-1 document, keeps the keys
+   refused until a restart; and a host advertising only TSP or DIDComm cannot
+   take the raise, whose publish goes over HTTPS with the session ended.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).
 
 ## 11. Open questions

@@ -99,12 +99,38 @@ pub enum UpdateDidWebvhError {
     #[error("scidAliasRequired: {0}")]
     ScidAliasRequired(String),
 
-    /// A `scidAlsoKnownAs` update whose resulting document and parameters equal
+    /// A `scidAlsoKnownAs`, `xwingKeyAgreement`, `mlKem1024KeyAgreement` or
+    /// `pqHybridDidcomm` update whose resulting document and parameters equal
     /// the latest entry's. Nothing is published and the update key is not
     /// rotated. `vta/webvh/dids/update/1.1` answers with its declared
     /// `noChange`.
     #[error("noChange: {0}")]
     NoChange(String),
+
+    /// `xwingKeyAgreement: true`, but the document does not list exactly one
+    /// X25519 key-agreement method whose secret this VTA holds, so there is no
+    /// key to derive the X-Wing key from. Nothing is published.
+    /// `vta/webvh/dids/update/1.2` answers with its declared
+    /// `xwingKeyUnavailable`.
+    #[error("xwingKeyUnavailable: {0}")]
+    XwingKeyUnavailable(String),
+
+    /// The resulting document would list an ML-KEM-1024 key-agreement method
+    /// whose decapsulation key this VTA does not hold — supplied in
+    /// `document`, or already listed when `mlKem1024KeyAgreement` is `true`.
+    /// A caller never chooses the key a sender encapsulates to. Nothing is
+    /// published. `vta/webvh/dids/update/1.3` answers with its declared
+    /// `mlKemKeyNotHeld`.
+    #[error("mlKemKeyNotHeld: {0}")]
+    MlKemKeyNotHeld(String),
+
+    /// `pqHybridDidcomm: true`, but the resulting document lists no ML-KEM
+    /// key-agreement method whose decapsulation key this VTA holds, or no
+    /// `DIDCommMessaging` service whose `accept` list names `didcomm/v2`.
+    /// Nothing is published. `vta/webvh/dids/update/1.3` answers with its
+    /// declared `pqHybridKeyUnavailable`.
+    #[error("pqHybridKeyUnavailable: {0}")]
+    PqHybridKeyUnavailable(String),
 
     /// The DID is a key-role identity, whose history only the key-role log
     /// append writes (`vta/dids/*`; VTI-KEY-113, VTI-KEY-180). Refused on
@@ -181,7 +207,11 @@ impl From<UpdateDidWebvhError> for AppError {
             // Kept as the variant's own text: the declared code leads it, so an
             // operator on a path that cannot answer with the code (a 1.0
             // request, a consent dry-run) still reads which refusal it was.
-            e @ (UpdateDidWebvhError::ScidAliasRequired(_) | UpdateDidWebvhError::NoChange(_)) => {
+            e @ (UpdateDidWebvhError::ScidAliasRequired(_)
+            | UpdateDidWebvhError::NoChange(_)
+            | UpdateDidWebvhError::XwingKeyUnavailable(_)
+            | UpdateDidWebvhError::MlKemKeyNotHeld(_)
+            | UpdateDidWebvhError::PqHybridKeyUnavailable(_)) => {
                 AppError::Validation(e.to_string())
             }
             UpdateDidWebvhError::Library(msg)

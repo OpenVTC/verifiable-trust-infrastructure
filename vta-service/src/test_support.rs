@@ -74,6 +74,9 @@ pub struct TestStore {
     /// `did:webs` records ([`crate::webs_store`]).
     pub webs_ks: KeyspaceHandle,
     pub sealed_nonces_ks: KeyspaceHandle,
+    /// Issued credentials and attestation records
+    /// (`operations::did_attest`).
+    pub issued_credentials_ks: KeyspaceHandle,
     /// Persisted drain set for the runtime service-management
     /// surface. Required by `disable_didcomm` / `update_didcomm` /
     /// rollback ops.
@@ -127,6 +130,9 @@ pub async fn open_test_store() -> TestStore {
         sealed_nonces_ks: store
             .keyspace(crate::keyspaces::SEALED_NONCES)
             .expect("nonces ks"),
+        issued_credentials_ks: store
+            .keyspace(crate::keyspaces::ISSUED_CREDENTIALS)
+            .expect("issued credentials ks"),
         drains_ks: store.keyspace(crate::keyspaces::DRAINS).expect("drains ks"),
         snapshot_ks: store
             .keyspace(crate::operations::protocol::snapshot::KEYSPACE_NAME)
@@ -199,6 +205,8 @@ pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
+        internal_ks: ts.internal_ks.clone(),
+        issued_credentials_ks: ts.issued_credentials_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -635,6 +643,8 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
         webvh_ks: ts.webvh_ks.clone(),
         webs_ks: ts.webs_ks.clone(),
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
+        internal_ks: ts.internal_ks.clone(),
+        issued_credentials_ks: ts.issued_credentials_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -1681,9 +1691,13 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
         secrets_resolver: transport.secrets_resolver,
         // Un-gated with the field: the spine signs every success response with
         // it, so a build without didcomm still needs it populated.
-        signing_vm_id: transport.signing_vm_id,
-        #[cfg(feature = "didcomm")]
-        ka_vm_id: transport.ka_vm_id,
+        own_keys: crate::operations::own_identity::LiveOwnKeys::new(
+            crate::operations::own_identity::OwnKeyIds::new(
+                transport.signing_vm_id,
+                transport.ka_vm_id,
+                [],
+            ),
+        ),
         #[cfg(feature = "didcomm")]
         didcomm_bridge: Arc::new(DIDCommBridge::placeholder()),
         #[cfg(feature = "tsp")]
@@ -1730,10 +1744,12 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     // As `server::build_app_state` does: the bridge signs what this VTA sends a
     // peer (a DID hosting service, among others) with its own key.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    if let (Some(resolver), Some(vm_id)) = (&state.secrets_resolver, &state.signing_vm_id) {
+    if let Some(resolver) = &state.secrets_resolver
+        && state.own_keys.signing_vm_id().is_some()
+    {
         state
             .didcomm_bridge
-            .set_document_signer(resolver.clone(), vm_id.clone());
+            .set_live_document_signer(resolver.clone(), state.own_keys.clone());
     }
 
     let state_for_ctx = state.clone();

@@ -2,6 +2,67 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.23.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.22.0...vta-test-support-v0.23.0) — 2026-12-15
+
+
+### Fixed
+
+- **key-roles**: A did:scid VTA's own rotation is remote-first and completed in-process (VTI-KEY-125) ([#3298](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3298))
+
+* fix(key-roles): a did:scid VTA's own rotation is remote-first and completed in-process (VTI-KEY-125)
+
+  A did:scid VTA is configured as its did:scid; its records and log are
+  named under the did:webvh log that carries the same SCID, and its live
+  secrets are held under the did:scid's method ids.
+
+  rotate_did_webvh_keys, the update's completion and the boot recovery
+  compared the configured DID with the record's DID as strings, which
+  never matched. As a result, the rotation was taken for another DID's.
+  Its successors were swapped at the commit, before any publish, into the
+  log's ids, which nothing signs under, so the replaced keys stayed live.
+  An unconfirmed rotation was also promoted at boot unheld. #3292 made the
+  completion refuse such a rotation until a restart.
+
+  All three sites now compare own_identity_key. The completion is run as
+  the configured DID: it finds the log, then locks it. It reads the log's
+  published marker, staging records and published document under the
+  log's DID, and signs as the did:scid.
+
+  The swap and the completion map the log's method ids to the ids the VTA
+  holds, through own_identity::live_secret_ids and as_live_secrets.
+  self_secret_ids moved there from server.rs. With this mapping, the
+  session end, the push re-issue and every gate reach the keys the
+  signers read. The "stays refused until restart" fallback is removed.
+
+  OWN_PUSH_REISSUE_DUE is keyed by identity. The named-material cache is
+  keyed by the new KeyspaceHandle::cache_scope as well as the ticket, so
+  two stores in one process never share a scan.
+
+  The stub webvh host verifies a did:scid issuer against the log it
+  serves, read under the did:scid. The new tests cover:
+  - the hosted rotation, followed by an update the successor signs;
+  - a lost reply: the refused key signs nothing, then the rotation is
+    completed in-process;
+  - a failed boot recovery, then completion in-process;
+  - the id mapping and the identity-keyed re-issue.
+
+- **vta**: Contexts/update sets only a DID the context holds ([#3293](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3293))
+
+* fix(vta)!: contexts/update sets only a DID the context holds
+
+  `vta/contexts/update-did/1.2` refuses an administrator's DID that the VTA
+  does not hold in that context, or whose class may not be the context's
+  identity (VTI-KEY-193). `vta/contexts/update/1.0` still stored any `did`
+  it was sent, so `pnm contexts update <id> --did` bypassed that rule.
+
+  A `did` sent through `contexts/update` now passes the same check
+  (`require_held_identity`, shared with update-did). A refused request
+  changes nothing, its other fields included. 1.0 declares only `notFound`,
+  so the refusals are sent as the standard `malformedRequest` and
+  `taskFailed` codes, with update-did's wording.
+
+
+
 ## [0.22.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.21.0...vta-test-support-v0.22.0) — 2026-12-14
 
 

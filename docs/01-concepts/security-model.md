@@ -443,13 +443,24 @@ The same section sets the lowest sealed-transfer suite the node seals to:
 
 ```toml
 [crypto]
-min_sealed_transfer_version = 2   # 1 X25519, 2 X-Wing (the strictest today)
+min_sealed_transfer_version = 2   # 1 X25519, 2 X-Wing, 3 ML-KEM-1024
 ```
 
 A recipient that offers only an older suite is refused rather than sealed to,
-by the node and by its offline `vta bootstrap` commands. `3` (ML-KEM-1024)
-stops the node from starting until a Trust Task carries a v3 key, since it
-would refuse every recipient; so does a value outside 1–3.
+by the node and by its offline `vta bootstrap` commands. A value outside 1–3
+stops the node from starting.
+
+`3` is accepted, with a warning at boot naming what it refuses, because few
+recipients give an ML-KEM-1024 key yet. Only requests that ask for v3 are
+served: `provision/integration/0.5` and bootstrap requests made with
+`--suite v3`, and `vta/attestation/mnemonic-export/1.3` carrying
+`mlKem1024Key`. Every `external/credentials/issue` is refused, since no DID
+publishes an ML-KEM-1024 key to seal to, and that includes the short-lived
+storage credentials a community's `vta` storage configs need. What
+administrators seal to the node (`keys/import-wrapping-key/0.3`, a community's
+`vtc/storage/credentials/recipient/0.4`) is opened at any version; the floor
+governs sealing only. Requests default to v2, so set 3 only once the
+consumers you serve ask for v3.
 
 ## Deployment Security Checklist
 

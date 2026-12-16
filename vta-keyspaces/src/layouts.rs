@@ -608,6 +608,16 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"scid:",
             segments: &[Segment::hidden_rest()],
         },
+        // `own_raised:<log DID>`: this VTA's own identity was raised to key
+        // roles (`vta/dids/upgrade`, VTI-KEY-147). Written before the raise
+        // is published and never removed: once it exists, the VTA reads its
+        // own document strictly at boot and never falls back to the level-1
+        // convention (`#key-0`, `#key-1`).
+        Family {
+            name: "own_raised",
+            head: b"own_raised:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 
@@ -814,6 +824,13 @@ pub const ISSUED_CREDENTIALS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "cred",
             head: b"cred:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `attest:<record id>`: the record of one `vta/dids/attest` signing
+        // (VTI-VTA-006, VTI-VTA-009), never the artefact itself.
+        Family {
+            name: "attest",
+            head: b"attest:",
             segments: &[Segment::hidden_rest()],
         },
     ],

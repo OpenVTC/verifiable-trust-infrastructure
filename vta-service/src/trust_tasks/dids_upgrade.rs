@@ -132,6 +132,16 @@ pub(super) async fn handle_upgrade(
             hold_for_step_up(state, &doc, &plan, &reason).await
         }
         Ok(KeyRoleUpgrade::Applied(response)) => {
+            // This VTA's own identity, raised: the running VTA switches to
+            // the level-2 keys before it answers, and the level-1 material is
+            // retired for good (VTI-KEY-125, VTI-KEY-147; `own_raise`).
+            let vta_did = state.config.read().await.vta_did.clone();
+            if let Some(vta_did) = vta_did
+                && crate::operations::own_identity::own_raise_in_flight(&vta_did)
+            {
+                crate::operations::did_webvh::own_raise::switch_in(state, &vta_did, "trust-task")
+                    .await;
+            }
             // The raise retired the level-1 keys: a collected session of the
             // identity drops them now, not at the collector's next pass.
             state.collection.kick();
@@ -158,6 +168,19 @@ pub(super) async fn handle_upgrade(
         }
         Err(KeyRoleUpgradeError::Denied(reason)) => {
             reject_with(&doc, RejectReason::PermissionDenied { reason })
+        }
+        Err(KeyRoleUpgradeError::Unconfirmed(message)) => {
+            // The VTA's own raise, published and not confirmed: its keys stay
+            // refused, and the supervisor settles it now rather than at its
+            // next pass (`own_raise`).
+            crate::operations::did_webvh::own_raise::kick();
+            app_error_to_reject(
+                &doc,
+                AppError::Conflict(format!(
+                    "{message}. This VTA's keys are refused until the host serves the raise; \
+                     it settles it in the background, and /readyz answers 503 until then"
+                )),
+            )
         }
         Err(KeyRoleUpgradeError::App(e)) => app_error_to_reject(&doc, e),
     }

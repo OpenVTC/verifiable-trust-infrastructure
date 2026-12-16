@@ -1806,6 +1806,10 @@ mod tests {
             "pcsVoter",
             "pcsTrustee",
             "credentialPresent",
+            "signHttpMessage",
+            // Registered by `device/_shared` (trust-tasks-tf #1571) alongside
+            // `signHttpMessage` (#1574); before, it was carried under `ext`.
+            "signAttestation",
         ] {
             assert!(
                 p.contains(&cap.to_string()),

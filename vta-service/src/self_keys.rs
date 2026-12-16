@@ -187,6 +187,10 @@ pub async fn self_keys(
         return SelfKeys::did_key(vta_did);
     }
     let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    // Once its own identity is raised to key roles, no convention stands in
+    // for the document: `#key-0` and `#key-1` are the retired level-1 keys
+    // (VTI-KEY-125). Serve no key rather than those (#3340 review, note (c)).
+    let raised = own_identity_raised(&key_record_did, webvh_ks).await;
     let ids = match own_document(&key_record_did, webvh_ks, webs_ks).await {
         Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
             Ok(ids) => ids,
@@ -203,6 +207,14 @@ pub async fn self_keys(
                 );
                 return SelfKeys::unusable(vta_did, &key_record_did);
             }
+            Err(e) if raised => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own identity was raised to key roles but its document gives no \
+                     usable key; the VTA signs, decrypts and asserts with no key until it does"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
+            }
             Err(e) => {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
@@ -212,9 +224,76 @@ pub async fn self_keys(
                 NodeKeyIds::conventional(&key_record_did)
             }
         },
+        None if raised => {
+            tracing::error!(
+                did = %key_record_did, security_alert = true,
+                "this VTA's own identity was raised to key roles but its document cannot be \
+                 read; the VTA signs, decrypts and asserts with no key until it can"
+            );
+            return SelfKeys::unusable(vta_did, &key_record_did);
+        }
         None => NodeKeyIds::conventional(&key_record_did),
     };
     SelfKeys::from_ids(vta_did, &key_record_did, &ids)
+}
+
+/// Whether this VTA's own identity, whose records are named under
+/// `key_record_did`, was raised to key roles (`webvh_store::own_raised`,
+/// written before the raise is published). A marker that cannot be read is
+/// taken as set: the strict reading is the one that fails closed.
+pub async fn own_identity_raised(key_record_did: &str, webvh_ks: Option<&KeyspaceHandle>) -> bool {
+    #[cfg(feature = "webvh")]
+    if let Some(ks) = webvh_ks {
+        return match crate::webvh_store::own_raised(ks, key_record_did).await {
+            Ok(raised) => raised,
+            Err(e) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "whether this VTA's own identity was raised cannot be read; its document is \
+                     read strictly"
+                );
+                true
+            }
+        };
+    }
+    let _ = (key_record_did, webvh_ks);
+    false
+}
+
+/// [`self_keys`] and [`ml_kem_keys`] read only from the VTA's own stored
+/// document, with **no fallback**: an unreadable or unparseable document is
+/// an error, never the did:webvh convention (`#key-0`, `#key-1`). For a
+/// switch to changed own key ids (`own_key_switch`): after a raise the
+/// conventional ids are the retired level-1 keys, so a fallback would keep
+/// them live (VTI-KEY-125). Boot keeps the fallback, for a level-1 VTA whose
+/// document is not held locally — until its identity is raised
+/// ([`own_identity_raised`]): then boot reads strictly too, and refuses to
+/// start on a document it cannot read (`did_webvh::own_raise`).
+pub async fn self_keys_strict(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Result<(SelfKeys, Vec<SelfKey>), String> {
+    if vta_did.starts_with("did:key:") {
+        return Ok((SelfKeys::did_key(vta_did), Vec::new()));
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let document = own_document(&key_record_did, webvh_ks, webs_ks).await;
+    #[cfg(test)]
+    let document =
+        if crate::operations::key_custody::test_hooks::should_fail("own-document", vta_did) {
+            None
+        } else {
+            document
+        };
+    let document =
+        document.ok_or_else(|| format!("the own document of {key_record_did} cannot be read"))?;
+    let ids = NodeKeyIds::from_document(&key_record_did, &document)
+        .map_err(|e| format!("the own document of {key_record_did} lists no usable key: {e}"))?;
+    Ok((
+        SelfKeys::from_ids(vta_did, &key_record_did, &ids),
+        ml_kem_keys_of(vta_did, &key_record_did, &document),
+    ))
 }
 
 /// The ML-KEM-1024 key-agreement keys of the VTA's own document, which open the
@@ -455,6 +534,7 @@ pub(crate) mod tests {
             template: None,
             published: true,
             staged: None,
+            staged_roles: None,
             deactivated: false,
             slot_removed: false,
             created_at: now.clone(),

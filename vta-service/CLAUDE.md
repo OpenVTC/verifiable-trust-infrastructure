@@ -199,6 +199,59 @@ When adding a flow, add it here and a line to the root index.
   built by `gated_sdk_resolver_audited`); `own_secret_census` fails on an
   ungated `with_secrets_resolver` or an unlisted `secrets_resolver().insert`,
   however rustfmt splits the chain across lines.
+  **Changed own key ids** switch in process (VTI-KEY-125, VTI-KEY-147,
+  VTI-KEY-150): the ids the VTA signs and decrypts under are one value,
+  `AppState::own_keys` (`own_identity::LiveOwnKeys`), shared with the bridge's
+  document signer, the audit checkpoint and the connect — never copy an id
+  out of it into a field, and read one `snapshot()` per operation.
+  `own_key_switch::switch_to_own_document` (after the host serves the new
+  document: the own completion and the did:webs role rotation) loads the keys
+  the stored document lists as boot does and `own_identity::switch_own_keys`
+  installs them under `OWN_SECRETS_LOCK` — new secrets in, ids swapped whole,
+  old material retired for good (`RETIRED_OWN_SECRETS`: `own_secret`, the
+  gated SDK resolver and `sign_as_authentication` refuse it, so a copy a
+  request in flight took fails cleanly), old ids out of every holder, session
+  ended (once: the swap before it asks no end of its own, #3340 L2). The
+  document is read with no fallback (`self_keys::self_keys_strict`) — after a
+  raise `#key-0`/`#key-1` are the retired keys — so a failed switch takes
+  out every key held under an id the document does not list (all of them
+  when it cannot be read; withdrawn, retired only where a successful strict
+  read proves the material unlisted), ends the session, and leaves the switch owed
+  (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
+  rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
+  `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
+  refuses retired material, so no retry brings an old key back. Never clear
+  `RETIRED_OWN_SECRETS`.
+  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` only,
+  VTI-KEY-147; `did_webvh::own_raise`): the raise marker
+  (`webvh_store::mark_own_raised`) is written before anything is held and
+  never removed — once set, boot refuses to start on an own document it
+  cannot read strictly (`own_raise::refuse_boot_if_unreadable`) and
+  `self_keys` serves no key rather than `#key-0`/`#key-1`. From the publish
+  the raise is in flight (`own_identity::begin_own_raise`, a set of its own,
+  never cleared by an own rotation's completion): `own_keys_refused` is true,
+  the session is ended, `/readyz` is 503, and only the publish asks the host
+  (`asking_the_host`). Every read of the host for it — the read-back
+  included — is the public log at the DID's URL, unsigned, compared whole
+  (`own_raise::read_host_log`); never a `did/info` signed by a level-1 key.
+  It leaves flight through `own_raise::switch_in` (forced switch after the
+  commit), or, for a withdrawn raise at boot, once a read shows the base. A
+  held own raise is published again while the base is served, with capped
+  backoff and a stop on a declared refusal, and never withdrawn
+  automatically: only `vta key-roles plans discard`, on a recorded read of
+  the host serving exactly the pre-raise log, withdraws it and lifts the
+  level-1 marks (`key_role_reconcile::own_raise_withdrawable`); a withdrawn
+  raise that lands is taken back into flight and switched in
+  (`own_raise::settle_withdrawn`). The generic reconciler skips both
+  (`is_held_own_raise`); never let another path commit or adopt an own raise
+  without the switch. Not started while an own rotation is pending or a
+  switch is owed; `vta/dids/keys/add` refuses the own identity but ML-KEM.
+  A failed switch **withdraws** what it takes out
+  (`own_identity::withdraw_own_secrets`, refused like retired material but
+  installable again by a switch whose strict read lists it) and retires for
+  good only what a successful strict read proves unlisted; the periodic pass
+  (`own_key_switch::switch_if_listed_ids_changed`) changes nothing on a read
+  error while no switch is owed.
   The startup queue recovery runs inside `supervise`, past the own-rotation
   gate, and never while the keys are refused (`startup_recovery_may_run`);
   the first connect attempt claims it whether or not it ran
@@ -518,6 +571,12 @@ When adding a flow, add it here and a line to the root index.
   opener is refused it by name. Never add a provision wire member for the
   method; a spec change goes to dtgwg-trust-tasks-tf first. Tests inject the
   host through `WebsHostSource` (`provision_integration_with`).
+- **At level 2/3 the caller signs the credential**: when the VTA's own DID has
+  an `attestation` role, the `VtaAuthorizationCredential` is signed through
+  `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
+  VTA's own identity (a super-admin, in practice); refused before minting,
+  with `pnm acl update <did> --capabilities-all` in the error. Level 1 is
+  unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
   `ai-agent-peer`) gets its administrator entry written with the admin role less
   every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,
@@ -709,7 +768,8 @@ When adding a flow, add it here and a line to the root index.
   `keys/list/0.5`, `create/0.4`, `import/0.5`, `show/0.4`,
   `set-exportability/0.4`, `export-secret/0.4`; `vta/dids/` `create/1.4`,
   `keys/list/1.2`, `keys/add/1.4`, `update/1.3`, `keys/rotate/1.3`,
-  `upgrade/1.3`; and `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
+  `keys/retire/1.3`, `keys/revoke/1.3`, `upgrade/1.3`; and
+  `vta/did-templates/*` 3.4 name `mlkem1024`. An ML-KEM key
   only agrees keys: the `messaging` role and a second (non-`ka`) template
   key-agreement slot admit it, it never signs, and it is derived from the full
   64-byte seed under `ml-kem-1024-key-derivation`
@@ -717,15 +777,58 @@ When adding a flow, add it here and a line to the root index.
   with `didcomm_service_post_quantum` (`accept` `didcomm/v2;env=pq-hybrid`).
   The VTA adds that profile itself **only to its own DID**
   (`did_webvh::pq_accept`, on `keys/add` and `update` entries): exactly when
-  `[crypto] pq_hybrid_didcomm` is on (off by default — a mediator before 0.64
-  refuses to forward an `ECDH-1PU+MLKEM1024` envelope to a local recipient),
+  `[crypto] pq_hybrid_didcomm` is on (on by default; set it to `false` behind a
+  mediator before 0.64, which refuses to forward an `ECDH-1PU+MLKEM1024`
+  envelope to a local recipient),
   the document lists an ML-KEM-1024 key-agreement key and the VTA holds every
   such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
-  a `keys/add` applies). Never add it to a DID whose DIDComm someone else
-  receives, and never republish to add it (post-quantum design note §9.1.1).
+  a `keys/add` applies; on a `vta/webvh/dids/update/1.3` entry or a rotation,
+  when the own completion promotes the key — the same loader, never a second
+  one, never a direct TDK insert). Never add it of the VTA's own accord to a
+  DID whose DIDComm someone else receives, and never republish to add it
+  (post-quantum design note §9.1.1). **The one exception**:
+  `vta/webvh/dids/update/1.3` with an explicit `pqHybridDidcomm: true` on a
+  DID that is not the VTA's own — a VTA-managed mediator, which receives with
+  the ML-KEM-1024 key it fetches from the VTA (`vta/contexts/secrets`). Only
+  the explicit flag, only with a held ML-KEM key and a `DIDCommMessaging` service,
+  and audited as the caller vouching for the receivers
+  (`did.webvh.pq_hybrid_vouched`); a mediator before 0.64 refuses
+  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.3 does not override the
+  rule: `true` while the setting is off is refused naming it. A key 1.3 mints
+  is staged inert and promoted only once its entry is published.
+  A retirement or revocation that removes its last ML-KEM key drops that
+  `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
+  CONVENTIONS 0.4 §14 item 8).
+- **HTTP message signatures** (`keys/sign-http-message/0.1`): an RFC 9421
+  signature from an Ed25519 or P-256 key; any other key is
+  `keyTypeUnsupported`. The VTA checks every covered component, requires
+  `@authority` or `@target-uri` (`originNotCovered`), writes `created`,
+  `expires`, `alg` and `keyid` itself and builds the base with
+  `vta_signing::http_sig`, signed as `ProtocolDefined`. Never accept a
+  caller-built base or a caller-chosen `alg` or `created`: either makes the
+  narrow grant a general oracle. Gated on `sign-http-message` **only**. The
+  audit row names components, never their values.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.
+- **Attestation artefacts** (`vta/dids/attest/0.1`, VTI-VTA-009, Appendix C.2):
+  an `attestation` key signs only through `operations::did_attest` — resolve
+  among the identities the caller reaches, authorize by `sign-attestation`,
+  parse in the spec's order, sign with **every** active attestation key
+  (`keys::sign_attestation_bytes`, `KeyUse::AttestationArtefact`) into one proof
+  set, record (`issued_credentials` ▸ `attest:`, never the document) and audit
+  `did.attest` before answering. `sign-attestation` comes from `administrator`
+  within its act scope (the VTA's own identity: unrestricted only), or from a
+  DID-qualified grant on an `application` entry (`AclEntry::attestation_grants`);
+  an own-identity grant is written only from, and counts only while, a stored
+  unrestricted admin entry that itself holds `sign-attestation` (`did_attest::may_confer_own_identity`),
+  re-checked at every use. At level 2/3, `credentials/issue` and provisioning's
+  authorization credential go through it from their caller
+  (`vta_keys::require_attestation_authority` refuses before anything is
+  minted). The internal loaders refuse an `attestation` key
+  (`key_custody::require_internally_loadable`), and
+  `tests/it/attestation_door_census.rs` pins every other use of the VTA's
+  attestation keys — never add a signer that loads one.
 - **No row, no signature** (VTI-VTA-006): the success row of every signing
   door — `sign_payload_recorded` and `record_delegated_signature` — is written
   with `audit::record_with_detail_or_withhold` before the signature is

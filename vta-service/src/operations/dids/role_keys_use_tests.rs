@@ -295,3 +295,59 @@ async fn vti_vta_009_messaging_never_loads_attestation_or_update_keys() {
         );
     }
 }
+
+/// VTI-KEY-113, VTI-VTA-009: the VTA's internal-authority loaders
+/// (`get_key_secret_internal`, `get_key_signer_internal`) refuse a key bound
+/// to `update` or `attestation`, each refusal audited: an `update` key signs
+/// only its own identity's history, through the history signer, and an
+/// `attestation` key only its identity's attestation artefacts, through
+/// `vta/dids/attest`. Every other role loads (whatever else a loader refuses,
+/// an algorithm the signer does not sign with, is not a key-role refusal).
+/// Inverts #3330's tripwire, which pinned an attestation key as still loading
+/// until the attestation door existed.
+#[tokio::test]
+async fn vti_key_113_vti_vta_009_the_internal_loaders_refuse_update_and_attestation_keys() {
+    use crate::operations::internal_authority::InternalAuthority;
+    let h = H::new().await;
+    let (pending, ids) = published(&h).await;
+    assert!(pending.iter().any(|k| k.role == "update"));
+    for (key, id) in pending.iter().zip(&ids) {
+        let before = refusals(&h);
+        let secret = crate::operations::keys::get_key_secret_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            InternalAuthority::for_tests("vti-key-113"),
+            id,
+            "test",
+        )
+        .await
+        .map(|_| ());
+        let signer = crate::operations::keys::get_key_signer_internal(
+            &h.keys_ks,
+            &h.imported_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            InternalAuthority::for_tests("vti-key-113"),
+            id,
+            "test",
+        )
+        .await
+        .map(|_| ());
+        for (door, outcome) in [("secret", &secret), ("signer", &signer)] {
+            let refused = outcome.as_ref().is_err_and(is_key_role_refusal);
+            assert_eq!(
+                refused,
+                key.role == "update" || key.role == "attestation",
+                "{door} loader, {} key: {outcome:?}",
+                key.role
+            );
+        }
+        if key.role == "update" || key.role == "attestation" {
+            assert_eq!(refusals(&h), before + 2, "both refusals are audited");
+        }
+    }
+}

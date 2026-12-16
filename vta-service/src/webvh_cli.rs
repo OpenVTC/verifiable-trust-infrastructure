@@ -723,6 +723,12 @@ pub async fn run_edit_did(
         label: body.label,
         expected_version_id: body.expected_version_id,
         scid_also_known_as: body.scid_also_known_as,
+        xwing_key_agreement: body.xwing_key_agreement,
+        ml_kem_1024_key_agreement: body.ml_kem_1024_key_agreement,
+        pq_hybrid_didcomm: body.pq_hybrid_didcomm,
+        // Offline: the daemon's configuration is not this command's to read;
+        // an explicit `pqHybridDidcomm: true` is refused.
+        own_pq_hybrid: None,
     };
 
     let auth = cli_super_admin();

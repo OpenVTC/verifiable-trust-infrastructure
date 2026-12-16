@@ -909,24 +909,26 @@ async fn run_update(
             record.did
         )));
     }
+    let custody = super::xwing::Custody {
+        context_id: &record.context_id,
+        contexts_ks,
+        keys_ks,
+        engine: key_engine,
+        audit,
+        actor: &auth.did,
+        channel,
+    };
     // An X-Wing key-agreement method in the document must be the key this
-    // VTA's X25519 key-agreement secret derives, never one the caller chose
-    // (keys/_shared/0.2 CONVENTIONS §7). A rotation's document passes: its
-    // X25519 key is not the one the record holds yet, and the rotation
-    // derived the X-Wing key from the new one itself.
-    if let Some(doc) = &new_doc {
-        super::xwing::check_caller_document(
-            doc,
-            &record.did,
-            &record.context_id,
-            contexts_ks,
-            keys_ks,
-            key_engine,
-            audit,
-            &auth.did,
-            channel,
-        )
-        .await?;
+    // VTA's X25519 key-agreement secret derives, never one the caller chose,
+    // listed after the X25519 key (keys/_shared/0.2 CONVENTIONS §7; update 1.2
+    // item 4). A rotation's document passes the key check: its X25519 key is
+    // not the one the record holds yet, and the rotation derived the X-Wing
+    // key from the new one itself. With `xwingKeyAgreement` set, step 4d
+    // replaces or removes such a method instead (items 2 and 3).
+    if let Some(doc) = &new_doc
+        && opts.xwing_key_agreement.is_none()
+    {
+        super::xwing::check_caller_document(doc, &record.did, &custody).await?;
     }
     if let Some(ref w) = opts.witnesses {
         validate_witnesses(w, did_resolver).await?;
@@ -1164,6 +1166,73 @@ async fn run_update(
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
+    // 4d. The X-Wing key-agreement key (`vta/webvh/dids/update/1.2`,
+    //     keys/_shared/0.2 CONVENTIONS §7). Applied like the alias, to the
+    //     document the alias step left: a change goes through `new_doc` and so
+    //     rotates the update key; a request leaving the document as it is sets
+    //     none.
+    if let Some(list) = opts.xwing_key_agreement {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        super::xwing::apply(&mut doc, &record.did, list, &custody).await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    }
+    // 4e. The ML-KEM-1024 key-agreement key (`vta/webvh/dids/update/1.3`,
+    //     keys/_shared/0.4 CONVENTIONS §8), applied as the X-Wing key is. A
+    //     minted key's method carries a placeholder until step 7 allocates its
+    //     path. Without the option, a supplied document may still list one only
+    //     if this VTA holds it (update 1.3 item 4, `mlKemKeyNotHeld`).
+    let mut ml_kem = super::ml_kem::Applied::default();
+    if let Some(list) = opts.ml_kem_1024_key_agreement {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        ml_kem = super::ml_kem::apply(&mut doc, &record.did, list, &custody).await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    } else if let Some(doc) = &new_doc {
+        super::ml_kem::check_caller_document(doc, &prior_document, &record.did, &custody).await?;
+    }
+    // 4f. The hybrid post-quantum DIDComm profile (`pqHybridDidcomm`; on this
+    //     VTA's own DID, `did_webvh::pq_accept`'s rule).
+    let own_log = match &opts.own_pq_hybrid {
+        Some(own) => super::rotate::is_own_log(webvh_ks, &own.vta_did, &record.did)
+            .await
+            .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+        None => false,
+    };
+    let signer_resolver = deps.didcomm_bridge.signer_resolver();
+    let receiver = match &opts.own_pq_hybrid {
+        None => super::ml_kem::Receiver::Unknown,
+        Some(own) if own_log => super::ml_kem::Receiver::Own {
+            vta_did: &own.vta_did,
+            log_did: &record.did,
+            enabled: own.enabled,
+            resolver: signer_resolver.as_ref(),
+        },
+        Some(_) => super::ml_kem::Receiver::Other,
+    };
+    if opts.pq_hybrid_didcomm.is_some() || own_log {
+        let supplied = new_doc.is_some();
+        let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
+        let mint = ml_kem.mint.clone();
+        super::ml_kem::apply_pq_hybrid(
+            &mut doc,
+            &record.did,
+            opts.pq_hybrid_didcomm,
+            receiver,
+            supplied,
+            mint.as_deref(),
+            &custody,
+            &mut ml_kem,
+        )
+        .await?;
+        new_doc = (supplied || doc != prior_document)
+            .then(|| validate_document_for_update(doc, &record.did))
+            .transpose()?;
+    }
     // A presented did:scid identity keeps its alias, whichever way the request
     // would drop it — `scidAlsoKnownAs: false`, or a `document` without it,
     // with or without `scidAlsoKnownAs` (update 1.1 item 4).
@@ -1183,10 +1252,14 @@ async fn run_update(
             )));
         }
     }
-    // An alias request that would publish an entry identical to the latest —
-    // same document, same parameters — publishes nothing and rotates nothing
-    // (update 1.1 item 5).
-    if opts.scid_also_known_as.is_some() {
+    // An alias, X-Wing, ML-KEM or profile request that would publish an entry
+    // identical to the latest — same document, same parameters — publishes
+    // nothing and rotates nothing (update 1.1 item 5, 1.2 item 5, 1.3 item 5).
+    if opts.scid_also_known_as.is_some()
+        || opts.xwing_key_agreement.is_some()
+        || opts.ml_kem_1024_key_agreement.is_some()
+        || opts.pq_hybrid_didcomm.is_some()
+    {
         let document_unchanged = new_doc.as_ref().is_none_or(|d| *d == prior_document);
         let witnesses_unchanged = opts.witnesses.as_ref().is_none_or(|w| {
             serde_json::to_value(w).ok()
@@ -1209,15 +1282,29 @@ async fn run_update(
             && ttl_unchanged
             && pre_rotation_unchanged
         {
+            let states = |set: Option<bool>, what: &str| {
+                set.map(|on| format!("{} {what}", if on { "lists" } else { "omits" }))
+            };
+            let already = [
+                states(opts.scid_also_known_as, "its did:scid alias"),
+                states(opts.xwing_key_agreement, "the derived X-Wing key"),
+                states(
+                    opts.ml_kem_1024_key_agreement,
+                    "an ML-KEM-1024 key-agreement key",
+                ),
+                states(
+                    opts.pq_hybrid_didcomm,
+                    "the hybrid post-quantum DIDComm profile",
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and ");
             return Err(UpdateDidWebvhError::NoChange(format!(
-                "{} already {} its did:scid alias and nothing else would change; nothing was \
-                 published and the update key was not rotated",
+                "{} already {already} and nothing else would change; nothing was published \
+                 and the update key was not rotated",
                 record.did,
-                if opts.scid_also_known_as == Some(true) {
-                    "lists"
-                } else {
-                    "omits"
-                }
             )));
         }
     }
@@ -1266,10 +1353,14 @@ async fn run_update(
         // Its own log exactly (`rotate::is_own_log`), completed as the
         // configured DID it signs as: a did:scid VTA's log is the did:webvh
         // its `ScidIdentity` names.
-        if let Some(own_did) = vta_did
-            && super::rotate::is_own_log(webvh_ks, own_did, &record.did)
+        let reconciling_own = match vta_did {
+            Some(own_did) => super::rotate::is_own_log(webvh_ks, own_did, &record.did)
                 .await
-                .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?
+                .map_err(|e| UpdateDidWebvhError::Persistence(format!("own log: {e}")))?,
+            None => false,
+        };
+        if let Some(own_did) = vta_did
+            && reconciling_own
         {
             super::rotate::complete_own_rotation(deps, own_did, &**deps.didcomm_bridge, true)
                 .await?;
@@ -1315,6 +1406,13 @@ async fn run_update(
                 .map_err(|e| {
                     UpdateDidWebvhError::Persistence(format!("set_published_version: {e}"))
                 })?;
+            // A key an earlier update minted for this DID, published only now,
+            // comes into force (this VTA's own DID: by the completion above).
+            if !reconciling_own {
+                super::rotate::promote_staged(keys_ks, webvh_ks, &record.did)
+                    .await
+                    .map_err(|e| UpdateDidWebvhError::Persistence(format!("promote: {e}")))?;
+            }
         }
     }
 
@@ -1387,19 +1485,59 @@ async fn run_update(
     // human was deciding — the allocation fails rather than installing keys the
     // approver never saw. Allocating the auth and pre-rotation keys separately, as
     // this once did, left a window for exactly that between the two calls.
-    let derived_all = match mode {
-        Mode::Plan => peek_webvh_keys(keys_ks, key_engine, &context.base_path, total_keys).await?,
+    //
+    // A minted ML-KEM-1024 key (step 4e) takes one more path, the block's last,
+    // so the plan peeks the path the execution allocates.
+    let block = total_keys
+        .checked_add(u32::from(ml_kem.mint.is_some()))
+        .ok_or_else(|| {
+            UpdateDidWebvhError::InvalidParameter(format!(
+                "preRotationCount {pre_rotation_count} is out of range"
+            ))
+        })?;
+    let mut derived_all = match mode {
+        Mode::Plan => peek_webvh_keys(keys_ks, key_engine, &context.base_path, block).await?,
         Mode::Execute => {
             super::keys::derive_webvh_keys_block(
                 keys_ks,
                 key_engine,
                 &context.base_path,
-                total_keys,
+                block,
                 Some(path_counter_pin),
             )
             .await?
         }
     };
+    // The minted key: (method id, path, seed, public key).
+    let mut minted: Option<(String, String, u32, String)> = None;
+    if let Some(vm_id) = ml_kem.mint.clone() {
+        let slot = derived_all.pop().ok_or_else(|| {
+            UpdateDidWebvhError::Persistence("no path was derived for the ML-KEM-1024 key".into())
+        })?;
+        // `vta_keys`' `ml-kem-1024-key-derivation` at that path: the
+        // derivation `create` uses for a template's `mlkem1024` slot.
+        let public_key = key_engine
+            .public_key_at(
+                keys_ks,
+                slot.seed_id,
+                &slot.derivation_path,
+                &vta_sdk::keys::KeyType::MlKem1024,
+            )
+            .await
+            .map_err(|e| {
+                UpdateDidWebvhError::Persistence(format!("derive the ML-KEM-1024 key: {e}"))
+            })?;
+        if let Some(doc) = new_doc.as_mut() {
+            super::ml_kem::fill_minted(doc, &record.did, &vm_id, &public_key);
+        }
+        minted = Some((vm_id, slot.derivation_path, slot.seed_id, public_key));
+    }
+    if new_doc.as_ref().is_some_and(super::ml_kem::has_pending) {
+        return Err(UpdateDidWebvhError::InvalidDocument(format!(
+            "the next document of {} lists an ML-KEM-1024 method with no key",
+            record.did
+        )));
+    }
     let (auth_slice, pre_slice) = derived_all.split_at(auth_count as usize);
     let (derived_auth, derived_pre_rotation) = (auth_slice.to_vec(), pre_slice.to_vec());
 
@@ -1612,6 +1750,31 @@ async fn run_update(
 
     // 12. Persist new log + new key handles + updated record.
     let new_log_jsonl = state_to_jsonl(result.state())?;
+    // A minted ML-KEM-1024 key's record, inert until the entry is published
+    // (`ml_kem` module docs): written before the commit point, so a crash
+    // after it leaves the path recorded, and removed if the entry is not
+    // committed.
+    let staged_ml_kem = match &minted {
+        Some((vm_id, path, seed_id, public_key)) => {
+            let staging = super::rotate::staging_id(vm_id, &uuid::Uuid::new_v4());
+            let staged = super::ml_kem::staged_record(
+                &staging,
+                vm_id,
+                path,
+                public_key,
+                &record.context_id,
+                *seed_id,
+            );
+            keys_ks
+                .insert(crate::keys::store_key(&staging), &staged)
+                .await
+                .map_err(|e| {
+                    UpdateDidWebvhError::Persistence(format!("stage the ML-KEM-1024 key: {e}"))
+                })?;
+            Some(staging)
+        }
+        None => None,
+    };
     // The commit point: from here the new entry is the DID's local head, and
     // an error below no longer means nothing happened. The write and the
     // caller's `on_commit` run in their own task (see [`OnCommit`]).
@@ -1637,6 +1800,15 @@ async fn run_update(
     match write.await {
         Ok(Ok(())) => *commit = Commit::Committed,
         Ok(Err((e, reached))) => {
+            if matches!(reached, Commit::NotCommitted)
+                && let Some(staging) = &staged_ml_kem
+                && let Err(rm) = keys_ks.remove(crate::keys::store_key(staging)).await
+            {
+                tracing::warn!(
+                    staging, error = %rm,
+                    "an uncommitted update's ML-KEM-1024 staging record was not removed;                      the boot recovery removes it"
+                );
+            }
             *commit = reached;
             return Err(e);
         }
@@ -1741,6 +1913,43 @@ async fn run_update(
         .await
         .map_err(|e| UpdateDidWebvhError::Persistence(format!("store_did: {e}")))?;
 
+    // The configured DID this entry's log is the own log of, if it is.
+    let own_did = opts
+        .own_pq_hybrid
+        .as_ref()
+        .filter(|_| own_log)
+        .map(|o| o.vta_did.clone());
+    // Removed ML-KEM-1024 keys are retired under the version that last listed
+    // them, and on this VTA's own DID taken out of its live secrets.
+    if !ml_kem.removed.is_empty() {
+        super::ml_kem::retire_removed(
+            keys_ks,
+            &ml_kem.removed,
+            &prior_version_id,
+            &record.context_id,
+        )
+        .await?;
+        if let Some(own) = &own_did {
+            let (retired, _) =
+                crate::operations::own_identity::as_live_secrets(own, &ml_kem.removed, Vec::new());
+            crate::operations::own_identity::replace_own_secrets(
+                &**deps.didcomm_bridge,
+                &retired,
+                &[],
+                false,
+            )
+            .await;
+        }
+    }
+    // A minted key on this VTA's own DID is promoted, and loaded, by the own
+    // completion once the host has the entry; until then it is pending, so a
+    // publish that fails is finished by the background retry or the boot.
+    if minted.is_some()
+        && let Some(own) = &own_did
+    {
+        super::rotate::set_own_rotation_pending(own, true);
+    }
+
     // 13. Publish the new log to the hosting server for non-serverless
     //     DIDs, as a signed `did/register/0.1` Trust Task.
     //
@@ -1814,6 +2023,50 @@ async fn run_update(
             .map_err(|e| UpdateDidWebvhError::Persistence(format!("set_published_version: {e}")))?;
     }
 
+    // The entry is published (or no host serves the DID): a minted
+    // ML-KEM-1024 key comes into force. A failure here leaves the staging
+    // record for the next update, the background retry (own DID) or the boot.
+    if minted.is_some() {
+        let promoted = match &own_did {
+            Some(own) => {
+                super::rotate::complete_own_rotation(deps, own, &**deps.didcomm_bridge, true)
+                    .await
+                    .map(|_| ())
+            }
+            None => super::rotate::promote_staged(keys_ks, webvh_ks, &record.did)
+                .await
+                .map(|_| ())
+                .map_err(|e| UpdateDidWebvhError::Persistence(e.to_string())),
+        };
+        if let Err(e) = promoted {
+            tracing::warn!(
+                did = %record.did,
+                error = %e,
+                "the minted ML-KEM-1024 key is published but not yet in force; it is promoted \
+                 by the next update of the DID or at boot"
+            );
+        }
+    }
+
+    // The caller vouched for whoever receives this DID's DIDComm (update 1.3,
+    // "Who receives"; `did_webvh::pq_accept`'s one exception).
+    if let Some(receivers) = &ml_kem.vouched_receivers {
+        vta_audit::record_with_detail_best_effort(
+            audit,
+            "did.webvh.pq_hybrid_vouched",
+            &auth.did,
+            Some(&record.did),
+            "success",
+            Some(channel),
+            Some(&record.context_id),
+            Some(&format!(
+                "the caller vouched that the receivers of this DID's DIDComm hold its \
+                 ML-KEM-1024 key and accept the hybrid envelope; service endpoints: [{receivers}]"
+            )),
+        )
+        .await;
+    }
+
     // 14. Audit emission. Best-effort — a missing audit row should
     //     not undo a successful update, so we log+swallow on error.
     let resource = format!(
@@ -1870,6 +2123,10 @@ async fn run_update(
         // without these members.
         scid_also_known_as: None,
         scid_did_url: None,
+        xwing_key_agreement: None,
+        ml_kem_1024_key_agreement: None,
+        ml_kem_1024_verification_method: None,
+        pq_hybrid_didcomm: None,
     }))
 }
 

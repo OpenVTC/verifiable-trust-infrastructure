@@ -2,6 +2,72 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.78.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.77.0...cnm-cli-v0.78.0) — 2026-12-15
+
+
+### Added
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+
+
+### Fixed
+
+- **vta-sdk**: Own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082) ([#3308](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3308))
+
+* fix(vta-sdk)!: own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082)
+
+  A key-role identity's sealed-transfer producer assertion was signed with
+  its attestation key: NodeKeyIds::from_document mapped `sealed_transfer`
+  to `keyRoles.attestation[0]`. The assertion tells the bundle's one
+  recipient which node sealed it and asserts no decision about anyone's
+  membership, standing, authority or status, so under VTI-KEY-082 it is
+  operational material, and VTI-VTA-009 forbids an attestation key from
+  signing anything but attestation artefacts. This reached running VTAs:
+  a did:webs VTA's own identity is minted with key roles, and its role keys
+  carry no custodian record, so no key-use gate noticed.
+
+  - vta-sdk `node_keys`: a key-role document maps `sealed_transfer` to its
+    `operational` key (the authentication key), lists every
+    `keyRoles.attestation` key in document order in the new
+    `NodeKeyIds::attestation` (the ML-DSA-44 sibling included; VTI-KEY-080,
+    VTI-KEY-103), and refuses, with the new `NodeKeyError::NoOperationalKey`,
+    a key-role document whose only authentication candidate is an
+    attestation key, rather than authenticating and sealing with it
+    (VTI-KEY-081). Both types are `#[non_exhaustive]`.
+  - vta-key-roles: `KeyUse::OperationalMaterial { did }`, served only by
+    `did`'s own `operational` key; attestation, update and messaging keys
+    are refused it.
+  - vta-service: `SelfKeys` gains `attestation` (every attestation key) and
+    `is_attestation`; `is_own_record` covers them. The producer-assertion
+    signer goes through the new `key_custody::require_own_operational_key`
+    before its key is loaded: a key the own document binds to
+    `attestation` is refused whether or not a custodian record binds it,
+    and a bound key is held to `KeyUse::OperationalMaterial`. Refusals are
+    audited as `key.role_use_refused` with `security_alert`.
+  - vtc-service: a key-role VTC bundle's ids mirror the document the same
+    way.
+
+
+
 ## [0.77.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.76.0...cnm-cli-v0.77.0) — 2026-12-14
 
 

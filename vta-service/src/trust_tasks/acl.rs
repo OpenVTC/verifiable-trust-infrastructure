@@ -350,6 +350,7 @@ pub(super) async fn handle_create(
         )
         .await
     } else {
+        let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
         operations::acl_v0_3::grant(
             &state.acl_ks,
             &state.audit_sink,
@@ -358,6 +359,7 @@ pub(super) async fn handle_create(
             auth,
             entry,
             purposes,
+            Some(&writer),
             TRANSPORT_TRUST_TASK,
         )
         .await
@@ -427,12 +429,14 @@ pub(super) async fn handle_update(
         Ok(r) => r,
         Err(e) => return refuse(&doc, e, update_codes()),
     };
+    let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
     let body = operations::acl_v0_3::update(
         &state.acl_ks,
         &state.audit_sink,
         &state.contexts_ks,
         auth,
         req,
+        Some(&writer),
         TRANSPORT_TRUST_TASK,
     )
     .await;

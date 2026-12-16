@@ -149,6 +149,8 @@ pub const RELAYS_ONWARD: &[&str] = &[
     trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+    trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
     trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     trust_tasks::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,
     // Agent names live on the hosting server, so every verb is a round trip —
@@ -214,6 +216,7 @@ pub const RELAYS_ONWARD: &[&str] = &[
     // server-managed path as `dids/create`.
     trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
     trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
+    trust_tasks::TASK_PROVISION_INTEGRATION_0_5,
 ];
 
 /// Whether the VTA may answer `type_uri` by waiting on a third party.

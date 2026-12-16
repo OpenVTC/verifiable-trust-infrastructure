@@ -458,6 +458,16 @@ pub async fn resolve_orphaned_marks(
         // claim at a time: the first whose plan is gone; the others stand.
         let mut orphan = None;
         for owner in mark.owners() {
+            // A did:webs role-key rotation's claim is resolved by its staged
+            // rotation (committed or discarded), never here: this reconciler
+            // reads only did:webvh heads, and would retire a key whose
+            // rotation the host refused (VTI-KEY-125).
+            if owner
+                .preview_id
+                .starts_with(crate::operations::dids::role_keys::WEBS_ROLE_ROTATION_PREFIX)
+            {
+                continue;
+            }
             if !plan_exists(&plans, &owner.preview_id).await? {
                 orphan = Some(owner);
                 break;
@@ -602,6 +612,12 @@ pub async fn reconcile_stalled(
         }
     }
     for plan in plans.stalled(clock(), APPLY_LEASE_SECS).await? {
+        // A held raise of this VTA's own identity is settled by `own_raise`,
+        // which switches the running VTA to its keys as it commits: a commit
+        // here would leave it signing with the retired level-1 keys.
+        if super::own_raise::is_held_own_raise(deps, &plan).await {
+            continue;
+        }
         match reconcile_one(deps, &plan.preview_id, clock).await {
             Ok(Some(r)) => out.push((plan.preview_id, r)),
             Ok(None) => {}
@@ -886,7 +902,7 @@ async fn settle(
 }
 
 /// Commit the entry locally, activate the plan's keys and spend it.
-async fn complete(
+pub(super) async fn complete(
     deps: &AppendDeps<'_>,
     plans: &PlanStore<'_>,
     claimed: ClaimedPlan,
@@ -1158,6 +1174,11 @@ pub(crate) async fn settle_quarantined(
         },
     };
     let head = read_head(deps.webvh_ks, &did).await?;
+    // A discarded raise of this VTA's own identity that lands late is adopted
+    // by `own_raise`, which takes the keys out of use first and switches the
+    // running VTA to the level-2 keys after: adopted here, the level-1 keys
+    // would stay in use until the switch (#3342 review, S2).
+    let own_raise = super::own_raise::is_held_own_raise(deps, plan).await;
     let superseded = match (&head, &entry) {
         // Nothing to fork, or nothing signed.
         (None, _) | (_, None) => true,
@@ -1175,7 +1196,8 @@ pub(crate) async fn settle_quarantined(
             } else {
                 // Landed late? Adopt it rather than leave the identity
                 // committed to a successor nobody holds.
-                if let Ok(Some(served)) = host_head(deps, &head.record).await
+                if !own_raise
+                    && let Ok(Some(served)) = host_head(deps, &head.record).await
                     && served == entry.version_id
                     && host_serves(
                         deps,
@@ -1190,10 +1212,11 @@ pub(crate) async fn settle_quarantined(
             }
         }
     };
-    if head
-        .as_ref()
-        .zip(entry.as_ref())
-        .is_some_and(|(h, e)| h.version_id == e.version_id)
+    if !own_raise
+        && head
+            .as_ref()
+            .zip(entry.as_ref())
+            .is_some_and(|(h, e)| h.version_id == e.version_id)
     {
         // Committed here after all: adopt it so its keys are activated.
         return adopt(deps, &plans, plan, &did, clock).await;
@@ -1315,6 +1338,27 @@ async fn restore_set_aside(
     }
 }
 
+/// Take the quarantined raise `listed` of this VTA's own identity, whose
+/// entry its host serves after all, back into the held plans, claimed as of
+/// long ago so `own_raise::settle` takes it over at once and commits it
+/// (`own_raise`, which has taken the keys out of use and switches after).
+/// Under the identity's update lock, judged as the row reads then. `false`
+/// when it is no longer quarantined as listed.
+pub(super) async fn unquarantine_own_raise(
+    deps: &AppendDeps<'_>,
+    listed: &Plan,
+) -> Result<bool, AppError> {
+    let PlanSubject::Identity { did } = &listed.subject else {
+        return Ok(false);
+    };
+    let _guard = DID_UPDATE_LOCKS.acquire(did).await;
+    let plans = PlanStore::new(deps.plans_ks);
+    let Some(plan) = plans.get_quarantined(&listed.preview_id).await? else {
+        return Ok(false);
+    };
+    plans.adopt(&plan, 0).await
+}
+
 /// Bring a quarantined plan back and complete it: its entry is served.
 async fn adopt(
     deps: &AppendDeps<'_>,
@@ -1383,6 +1427,12 @@ pub enum DiscardRefusal {
          compromise does not wait for this (VTI-KEY-182)"
     )]
     NoHostEvidence(String),
+    #[error(
+        "this is a raise of the VTA's own identity, withdrawn only on a recorded read of its \
+         host's public log serving exactly the raise's base version: {0}. Start the VTA and let \
+         it read the host; the level-1 keys stay out of force until then"
+    )]
+    OwnRaiseServed(String),
 }
 
 /// Whether `plan` may be discarded at `now`, given the identity's local head
@@ -1517,6 +1567,10 @@ pub enum Discarded {
     Quarantined(Box<Plan>),
     /// The identity is gone: its keys destroyed and the plan dropped.
     Destroyed(Box<Plan>),
+    /// A raise of this VTA's own identity, withdrawn on a recorded read of
+    /// its host serving the pre-raise log: quarantined with its keys, and the
+    /// level-1 records' retirement marks lifted (#3342 review, S2).
+    OwnRaiseWithdrawn(Box<Plan>),
 }
 
 /// Discard the stalled plan `preview_id` — the operator escape (see the
@@ -1546,7 +1600,18 @@ pub async fn discard(
     let _guard = DID_UPDATE_LOCKS.acquire(&did).await;
     let head = read_head(stores.webvh_ks, &did).await?;
     let obs = plans.observation(preview_id).await?;
-    if let Err(refusal) = discardable(&plan, head.as_ref(), &obs, now, identity_missing) {
+    // A raise of this VTA's own identity is withdrawn only on a recorded read
+    // of the host serving the pre-raise log (#3342 review, S2; #3337 L-F):
+    // otherwise its plan, its marks and the level-1 keys' refusal all stay.
+    let own_raise = head.is_some() && is_own_raise_plan(stores.webvh_ks, &plan, &did).await?;
+    let gate = discardable(&plan, head.as_ref(), &obs, now, identity_missing).and_then(|()| {
+        if own_raise {
+            own_raise_withdrawable(&plan, &obs)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(refusal) = gate {
         vta_audit::record_with_detail_best_effort(
             stores.audit,
             DISCARD_ACTION,
@@ -1636,8 +1701,63 @@ pub async fn discard(
         plans.forget_observation(preview_id).await?;
         return Ok(Discarded::Destroyed(Box::new(plan)));
     }
+    if own_raise {
+        // Withdrawn on the evidence the gate above required: the level-1
+        // records are the identity's again.
+        crate::operations::dids::role_keys::clear_pending_retirements(stores.keys_ks, preview_id)
+            .await?;
+        warn!(
+            security_alert = true,
+            did = %did,
+            preview_id,
+            "a raise of this VTA's own identity was withdrawn: its host was read serving the \
+             pre-raise log, so its level-1 keys are in force again; if the host serves the \
+             raise after all, the VTA adopts it through its switch, which retires them"
+        );
+        plans.forget_observation(preview_id).await?;
+        return Ok(Discarded::OwnRaiseWithdrawn(Box::new(plan)));
+    }
     plans.forget_observation(preview_id).await?;
     Ok(Discarded::Quarantined(Box::new(plan)))
+}
+
+/// Whether `plan` raises this VTA's own identity `did`: the raise marker names
+/// it (`webvh_store::own_raise_plan`).
+async fn is_own_raise_plan(
+    webvh_ks: &KeyspaceHandle,
+    plan: &Plan,
+    did: &str,
+) -> Result<bool, AppError> {
+    Ok(crate::operations::dids::role_keys::is_raise_plan(plan)
+        && crate::webvh_store::own_raise_plan(webvh_ks, did)
+            .await?
+            .as_deref()
+            == Some(plan.preview_id.as_str()))
+}
+
+/// Whether what was recorded of the host shows it serving the log the raise
+/// `plan` would have extended, and not the raise: the head it serves publicly
+/// is exactly the entry's base version (`own_raise::settle` records the read).
+/// A plan that signed nothing published nothing. Pure.
+pub fn own_raise_withdrawable(plan: &Plan, obs: &Observation) -> Result<(), DiscardRefusal> {
+    let Some(prepared) = &plan.prepared else {
+        return Ok(());
+    };
+    let Ok(entry) = serde_json::from_value::<PreparedEntry>(prepared.clone()) else {
+        return Err(DiscardRefusal::OwnRaiseServed(
+            "its held entry cannot be read".into(),
+        ));
+    };
+    match &obs.host_version_id {
+        Some(served) if *served == entry.base_version_id && *served != entry.version_id => Ok(()),
+        Some(served) => Err(DiscardRefusal::OwnRaiseServed(format!(
+            "the host was last read serving {served}, not the raise's base {}",
+            entry.base_version_id
+        ))),
+        None => Err(DiscardRefusal::OwnRaiseServed(
+            "no read of the host's public log is recorded".into(),
+        )),
+    }
 }
 
 /// What [`prepare_for_compromise`] established of the host, before the

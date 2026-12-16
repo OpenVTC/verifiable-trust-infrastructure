@@ -1,4 +1,4 @@
-//! `vta/dids/keys/retire/1.1` and `1.2` under the did:webvh profile
+//! `vta/dids/keys/retire/1.1`, `1.2` and `1.3` under the did:webvh profile
 //! (key-roles plan, step 10; `vta/dids/keys/retire/1.2`, *Conformance*;
 //! CONVENTIONS §6, §7, §8, §9.1, §10.2, §10.3, §12).
 //!
@@ -219,17 +219,28 @@ fn conflict(why: impl Into<String>) -> KeyRoleRetireError {
 /// `vta/dids/keys/retire` 1.1 and 1.2 speak `vta/dids/_shared` 0.2 and 0.3,
 /// whose `KeyType` has no `mlkem1024`: the response cannot name such a key, so
 /// retiring one is refused rather than answered — with `vta/dids:unsupportedKeyType`, as
-/// CONVENTIONS §14 item 6 (`_shared` 0.4) requires, not a conflict.
+/// CONVENTIONS §14 item 6 (`_shared` 0.4) requires, not a conflict. 1.3 speaks
+/// 0.4 and takes one ([`names_ml_kem`]).
 fn refuse_mlkem1024(key: &str, key_type: KeyType) -> Result<(), KeyRoleRetireError> {
     if key_type == KeyType::Mlkem1024 {
         return Err(refused(
             vta_key_roles::UNSUPPORTED_KEY_TYPE,
             format!(
-                "{key} is an mlkem1024 key, which vta/dids/keys/retire/1.1 and 1.2 cannot name"
+                "{key} is an mlkem1024 key, which vta/dids/keys/retire/1.1 and 1.2 cannot name; \
+                 send vta/dids/keys/retire/1.3"
             ),
         ));
     }
     Ok(())
+}
+
+/// Whether a retirement may name an ML-KEM key: one sent as
+/// `vta/dids/keys/retire/1.3`, whose `_shared` 0.4 can, or one the VTA makes
+/// itself at the end of an `autoRetire` overlap ([`Mode::Scheduled`]), which
+/// has no wire to name it on.
+fn names_ml_kem(type_uri: &str, mode: Mode) -> bool {
+    matches!(mode, Mode::Scheduled)
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3
 }
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
@@ -268,7 +279,7 @@ impl Mode {
 /// The audit channel of a retirement the VTA made on schedule.
 pub(crate) const SCHEDULED_CHANNEL: &str = "scheduled";
 
-/// `vta/dids/keys/retire/1.1` or `1.2` for `auth`. `raw` has already been
+/// `vta/dids/keys/retire/1.1`, `1.2` or `1.3` for `auth`. `raw` has already been
 /// read against the task's schema.
 pub async fn retire_key_role_key(
     deps: &AppendDeps<'_>,
@@ -808,7 +819,9 @@ async fn retire(
             key.verification_method
         )));
     }
-    refuse_mlkem1024(&key.verification_method, key.key_type)?;
+    if !names_ml_kem(type_uri, request.mode) {
+        refuse_mlkem1024(&key.verification_method, key.key_type)?;
+    }
     // The precondition holds for every request but a resume, whose entry may
     // already have moved the head (R2.1).
     if resuming.is_none()

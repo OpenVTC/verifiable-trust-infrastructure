@@ -18,13 +18,15 @@ use serde_json::{Value, json};
 use vta_cli_common::render::{BOLD, DIM, RESET, bin_name, is_json_output, print_json};
 use vta_sdk::sealed_transfer::{
     AssertionProof, InMemoryNonceStore, ProducerAssertion, Recipient, SealedPayloadV1,
-    StorageCredentialPayload, XWingPublicKey, armor, bundle_digest_multibase, seal_payload_to,
+    StorageCredentialPayload, armor, bundle_digest_multibase, seal_payload_to,
 };
 use vta_sdk::session::TransportChoice;
 use vtc_client::git_ns::task_error;
 use vtc_client::{HolderKey, VtcClient, VtcError};
 use vti_specs::vtc::storage::configs::{get::v0_2 as get, list::v0_2 as list};
-use vti_specs::vtc::storage::credentials::recipient::{v0_2 as recipient_v0_2, v0_3 as recipient};
+use vti_specs::vtc::storage::credentials::recipient::{
+    v0_2 as recipient_v0_2, v0_3 as recipient_v0_3, v0_4 as recipient,
+};
 use vti_specs::vtc::storage::credentials::set::v0_3 as set;
 
 use crate::git::{send_change, signing_key, terminal_safe};
@@ -36,7 +38,11 @@ const LIST: &str = <list::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const GET: &str = <get::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const SET: &str = <set::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const RECIPIENT: &str = <recipient::Payload as trust_tasks_rs::Payload>::TYPE_URI;
-/// Asked of a community that does not serve 0.3 yet: the same answer, with
+/// Asked of a community that does not serve 0.4 yet: the same answer without
+/// `mlKem1024Key`.
+#[allow(deprecated)] // 0.3, superseded by 0.4; asked only where 0.4 is not served
+const RECIPIENT_0_3: &str = <recipient_v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// Asked of a community that does not serve 0.3 yet: 0.3's answer, with
 /// `verificationMethod` bounded at 1,200 characters.
 #[allow(deprecated)] // 0.2, superseded by 0.3; asked only where 0.3 is not served
 const RECIPIENT_0_2: &str = <recipient_v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
@@ -186,12 +192,12 @@ async fn community_signing_key(did: &str) -> CliResult<[u8; 32]> {
     community_ed25519(did, &doc)
 }
 
-/// Whom to seal a credential to: the community's X-Wing `kemKey` under the
-/// post-quantum sealed transfer v2 when it publishes one
-/// (`vtc/storage/credentials/recipient/0.3`, else `0.2`), otherwise its X25519
-/// key under v1.
+/// Whom to seal a credential to: the community's ML-KEM-1024 `mlKem1024Key`
+/// under the post-quantum sealed transfer v3 when it publishes one
+/// (`vtc/storage/credentials/recipient/0.4`), else its X-Wing `kemKey` under v2
+/// (`0.4`, `0.3` or `0.2`), otherwise its X25519 key under v1.
 ///
-/// The `kemKey` is believed exactly as far as the `recipientKey` beside it: the
+/// The KEM keys are believed exactly as far as the `recipientKey` beside them: the
 /// answer must be the community's own (authenticated transport, or a proof that
 /// verifies as its DID over HTTPS), and its `recipientKey` must be the key the
 /// community's resolved DID document publishes — the one this command sealed to
@@ -228,30 +234,30 @@ async fn community_recipient(
         )
         .into());
     }
-    match answer["kemKey"].as_str() {
-        Some(kem) => Ok(Recipient::XWing(XWingPublicKey::from_wire(kem)?)),
-        None => Ok(Recipient::X25519(
-            vta_sdk::didcomm_light::ed25519_pub_to_x25519_pub(&published)?,
-        )),
-    }
+    // The ML-KEM-1024 key first, then X-Wing, then X25519; a published key
+    // that does not decode is refused, never sealed with another suite.
+    Ok(Recipient::for_published_key(
+        &expected,
+        answer["kemKey"].as_str(),
+        answer["mlKem1024Key"].as_str(),
+    )?)
 }
 
-/// `vtc/storage/credentials/recipient/0.3`, or `0.2` from a community that
-/// does not serve 0.3 (`unsupportedType`); the two answer alike.
+/// `vtc/storage/credentials/recipient/0.4`, else `0.3`, else `0.2` from a
+/// community that does not serve the newer (`unsupportedType`); each answers
+/// as the one before it plus what it adds.
 async fn ask_recipient(client: &VtcClient, key: &HolderKey) -> Result<Value, VtcError> {
-    let doc = client.git_ns_sign(RECIPIENT, &json!({}), key).await?;
-    match client
-        .git_ns_send_signed_authenticated(RECIPIENT, &doc)
-        .await
-    {
-        Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {
-            let doc = client.git_ns_sign(RECIPIENT_0_2, &json!({}), key).await?;
-            client
-                .git_ns_send_signed_authenticated(RECIPIENT_0_2, &doc)
-                .await
+    for uri in [RECIPIENT, RECIPIENT_0_3] {
+        let doc = client.git_ns_sign(uri, &json!({}), key).await?;
+        match client.git_ns_send_signed_authenticated(uri, &doc).await {
+            Err(VtcError::Http { body, .. }) if body.contains("unsupportedType") => {}
+            other => return other,
         }
-        other => other,
     }
+    let doc = client.git_ns_sign(RECIPIENT_0_2, &json!({}), key).await?;
+    client
+        .git_ns_send_signed_authenticated(RECIPIENT_0_2, &doc)
+        .await
 }
 
 /// The Ed25519 public key of the signing key `doc`, the community's own

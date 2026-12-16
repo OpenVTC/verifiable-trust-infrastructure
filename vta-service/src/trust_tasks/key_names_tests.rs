@@ -1031,3 +1031,121 @@ async fn keys_rename_0_1_keeps_malformed_request_for_a_did_documents_key() {
     .await;
     assert_eq!(code(&out), Some("malformedRequest"), "{out}");
 }
+
+/// `keys/sign-http-message/0.1` end to end at the handler: an Ed25519 key's
+/// answer is the generated response (the base ends with its
+/// `@signature-params` line), and each declared refusal reaches the wire under
+/// its own code — `componentInvalid` with the component's index.
+#[tokio::test]
+async fn sign_http_message_answers_and_refuses_under_its_declared_codes() {
+    let (state, _dir) = build_signing_test_app_state().await;
+    let admin = super_admin(ALICE);
+    for (name, key_type) in [("agent-ed", "ed25519"), ("pq-http", "mldsa44")] {
+        let created = body(
+            &keys::handle_create(
+                &state,
+                &admin,
+                doc(
+                    vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_2,
+                    json!({
+                        "keyId": name,
+                        "keyType": key_type,
+                        "derivationPath": format!("m/26'/2'/0'/{}'", next_index()),
+                    }),
+                ),
+            )
+            .await,
+        );
+        assert!(code(&created).is_none(), "{created}");
+    }
+    let sign = |key: &'static str, components: Value| {
+        let state = &state;
+        let admin = &admin;
+        async move {
+            body(
+                &keys::handle_sign_http_message(
+                    state,
+                    admin,
+                    doc(
+                        vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+                        json!({
+                            "keyId": key,
+                            "messageType": "request",
+                            "components": components,
+                            "lifetime": 60,
+                        }),
+                    ),
+                )
+                .await,
+            )
+        }
+    };
+    let origin = json!([
+        { "component": "@method", "value": "GET" },
+        { "component": "@authority", "value": "example.com" },
+    ]);
+
+    let signed = sign("agent-ed", origin.clone()).await;
+    assert!(code(&signed).is_none(), "{signed}");
+    assert_eq!(signed["payload"]["algorithm"], "ed25519");
+    assert_eq!(signed["payload"]["keyId"], "agent-ed");
+    let base = signed["payload"]["signatureBase"].as_str().unwrap();
+    assert!(
+        base.starts_with("\"@method\": GET\n\"@authority\": example.com\n\"@signature-params\": "),
+        "{base}"
+    );
+    assert!(
+        signed["payload"]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("sig1=:"),
+        "{signed}"
+    );
+
+    let refused = sign("pq-http", origin).await;
+    assert_eq!(
+        code(&refused),
+        Some("keys/sign-http-message:keyTypeUnsupported"),
+        "{refused}"
+    );
+
+    let refused = sign(
+        "agent-ed",
+        json!([{ "component": "@method", "value": "GET" }]),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        Some("keys/sign-http-message:originNotCovered"),
+        "{refused}"
+    );
+
+    let refused = sign(
+        "agent-ed",
+        json!([
+            { "component": "@authority", "value": "example.com" },
+            { "component": "@authority", "value": "example.com" },
+        ]),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        Some("keys/sign-http-message:componentInvalid"),
+        "{refused}"
+    );
+    assert_eq!(refused["payload"]["details"]["index"], 1, "{refused}");
+
+    // A revoked key signs nothing.
+    let revoked = revoke(&state, &admin, "agent-ed", None).await;
+    assert!(code(&revoked).is_none(), "{revoked}");
+    let refused = sign(
+        "agent-ed",
+        json!([{ "component": "@authority", "value": "example.com" }]),
+    )
+    .await;
+    assert_eq!(
+        code(&refused),
+        Some("keys/sign-http-message:failedPrecondition"),
+        "{refused}"
+    );
+}

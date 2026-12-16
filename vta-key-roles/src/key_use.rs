@@ -34,7 +34,8 @@ use crate::role_keys::RoleBinding;
 pub enum KeyUse<'a> {
     /// A signature a caller drives: the generic oracle (`keys/sign`) and the
     /// formats built around a caller's request (`keys/sign-jws`,
-    /// `keys/sign-csr`, `keys/sign-sshsig`, `keys/sign-document`), a holder's
+    /// `keys/sign-csr`, `keys/sign-sshsig`, `keys/sign-document`,
+    /// `keys/sign-http-message`), a holder's
     /// presentation, a room's credential. None of these parses its input as an
     /// attestation artefact of the key's identity, so none may use an
     /// `attestation` key (VTI-VTA-009), and none is a history entry.
@@ -55,8 +56,8 @@ pub enum KeyUse<'a> {
         did: &'a str,
     },
     /// An attestation artefact of `did`, parsed as one by the operation that
-    /// signs it (VTI-VTA-009). No door uses this yet: the operation is the
-    /// open VTI-VTA-009 row of the specification's Appendix F.
+    /// signs it (VTI-VTA-009): the one door is `vta/dids/attest/0.1`, which
+    /// every artefact the VTA issues as a key-role identity goes through.
     AttestationArtefact {
         /// The identity the artefact is issued as.
         did: &'a str,

@@ -244,6 +244,7 @@ pub(crate) async fn seal_password(
     Ok(vta_sdk::sealed_transfer::seal_calendar_credential(
         &wrapping.wrapping_key,
         wrapping.kem_key.as_deref().map(String::as_str),
+        wrapping.ml_kem1024_key.as_deref().map(String::as_str),
         endpoint,
         username,
         password,
@@ -266,6 +267,7 @@ pub(crate) async fn seal_ics_address(
     Ok(vta_sdk::sealed_transfer::seal_calendar_ics_address(
         &wrapping.wrapping_key,
         wrapping.kem_key.as_deref().map(String::as_str),
+        wrapping.ml_kem1024_key.as_deref().map(String::as_str),
         address,
     )
     .await?)

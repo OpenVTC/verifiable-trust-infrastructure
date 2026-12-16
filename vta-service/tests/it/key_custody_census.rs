@@ -200,6 +200,62 @@ fn every_allowed_entry_states_a_reason() {
     }
 }
 
+/// VTI-KEY-113, VTI-VTA-009: both internal-authority loaders pass
+/// `key_custody::require_internally_loadable`, and that gate refuses an
+/// `update` and an `attestation` key. An `update` key signs only its
+/// identity's history, through the history signer; an `attestation` key only
+/// attestation artefacts, through `vta/dids/attest`. A loader that handed
+/// either out would let the VTA sign as that role by any path.
+#[test]
+fn vti_key_113_vti_vta_009_the_internal_loaders_refuse_update_and_attestation_keys() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let read = |rel: &str| std::fs::read_to_string(workspace.join(rel)).unwrap();
+    let secret = read("vta-service/src/operations/keys/secret.rs");
+    for loader in ["get_key_secret_internal", "get_key_signer_internal"] {
+        let body = function_body(&secret, &format!("pub async fn {loader}"))
+            .unwrap_or_else(|| panic!("{loader} is not in keys/secret.rs"));
+        assert!(
+            count_calls(body, "require_internally_loadable(") == 1,
+            "{loader} must pass key_custody::require_internally_loadable (VTI-KEY-113)"
+        );
+    }
+    let custody = read("vta-service/src/operations/key_custody.rs");
+    let gate = function_body(&custody, "pub async fn require_internally_loadable")
+        .expect("key_custody::require_internally_loadable");
+    assert!(
+        gate.contains("IdentityKeyRole::Update"),
+        "require_internally_loadable must refuse the update role"
+    );
+    assert!(
+        gate.contains("IdentityKeyRole::Attestation"),
+        "require_internally_loadable must refuse the attestation role (VTI-VTA-009)"
+    );
+}
+
+/// The text of the function whose signature starts with `signature`, from it
+/// to the brace closing its body.
+fn function_body<'a>(text: &'a str, signature: &str) -> Option<&'a str> {
+    let start = text.find(signature)?;
+    let open = start + text[start..].find(") -> ")?;
+    let open = open + text[open..].find('{')?;
+    let mut depth = 0i32;
+    for (i, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..open + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Source with `#[cfg(test)]` modules removed. Test code builds roots from
 /// fixed seeds all the time, and none of it ships.
 fn production_part(text: &str) -> String {

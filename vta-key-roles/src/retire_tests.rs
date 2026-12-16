@@ -200,3 +200,70 @@ fn a_role_left_with_no_key_in_use_is_would_empty_role() {
     );
     assert!(would_empty(IdentityKeyRole::Operational, 1).is_ok());
 }
+
+fn with_pq_service(mut doc: Value) -> Value {
+    doc["service"] = json!([{
+        "id": format!("{DID}#didcomm"),
+        "type": "DIDCommMessaging",
+        "serviceEndpoint": [{
+            "uri": "did:webvh:QmMediator:mediator.example",
+            "accept": ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT],
+        }],
+    }]);
+    doc
+}
+
+fn ml_kem(fill: u8) -> RoleKey {
+    RoleKey {
+        role: IdentityKeyRole::Messaging,
+        key_type: KeyType::Mlkem1024,
+        public_key: vec![fill; 1568],
+    }
+}
+
+/// CONVENTIONS 0.4 §14 item 8: retiring the identity's last ML-KEM key takes
+/// the post-quantum `accept` profile off the DIDComm service in the same
+/// document; plain `didcomm/v2` stays.
+#[test]
+fn retiring_the_last_ml_kem_key_drops_the_pq_accept_profile() {
+    let kem = ml_kem(9);
+    let doc = with_pq_service(rendered(&[
+        key(IdentityKeyRole::Attestation, KeyType::Ed25519, 1),
+        key(IdentityKeyRole::Operational, KeyType::Ed25519, 2),
+        key(IdentityKeyRole::Messaging, KeyType::X25519, 3),
+        kem.clone(),
+    ]));
+    let after = retire_key(&doc, &vm_of(&kem)).unwrap();
+    assert!(!after["keyAgreement"].to_string().contains(&vm_of(&kem)));
+    assert!(
+        !after["verificationMethod"]
+            .to_string()
+            .contains(&vm_of(&kem))
+    );
+    assert_eq!(
+        after["service"][0]["serviceEndpoint"][0]["accept"],
+        json!(["didcomm/v2"])
+    );
+    // The next change re-renders the published document to itself.
+    let x = key(IdentityKeyRole::Messaging, KeyType::X25519, 3);
+    assert!(retire_key(&after, &vm_of(&x)).is_ok());
+}
+
+/// Another ML-KEM key still bound keeps the profile, and retiring a
+/// classical key never touches it.
+#[test]
+fn the_pq_accept_profile_stays_while_an_ml_kem_key_remains() {
+    let (a, b) = (ml_kem(9), ml_kem(10));
+    let x = key(IdentityKeyRole::Messaging, KeyType::X25519, 3);
+    let doc = with_pq_service(rendered(&[
+        key(IdentityKeyRole::Attestation, KeyType::Ed25519, 1),
+        key(IdentityKeyRole::Operational, KeyType::Ed25519, 2),
+        x.clone(),
+        a.clone(),
+        b,
+    ]));
+    let after = retire_key(&doc, &vm_of(&a)).unwrap();
+    assert_eq!(after["service"], doc["service"]);
+    let after = retire_key(&doc, &vm_of(&x)).unwrap();
+    assert_eq!(after["service"], doc["service"]);
+}

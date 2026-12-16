@@ -398,22 +398,21 @@ pub struct AppState {
     /// status (the pre-live behaviour).
     pub status_list_resolver: Option<Arc<dyn crate::vault::status::StatusListResolver>>,
     pub secrets_resolver: Option<Arc<ThreadedSecretsResolver>>,
-    /// Verification-method id for the VTA's signing key (e.g.
-    /// `{did}#key-0`). Populated by `init_auth`. Needed by the
-    /// live mediator-handshake prover to fetch the corresponding
-    /// secret out of [`Self::secrets_resolver`].
+    /// The method ids the VTA signs, authenticates and decrypts as itself
+    /// under — its authentication key (e.g. `{did}#key-0`, or a key-role
+    /// identity's `operational` key) and its key-agreement key — read from
+    /// [`Self::secrets_resolver`]. Populated by `init_auth`, and shared by
+    /// every clone of this state and by the bridge, so a switch to changed
+    /// ids (`own_identity::switch_own_keys`: a raise, a role rotation;
+    /// VTI-KEY-147, VTI-KEY-150) reaches every reader at once, with no
+    /// restart. Read one snapshot per operation.
     ///
-    /// **Not feature-gated**, unlike its key-agreement sibling below, because
-    /// the Trust-Task spine signs every success response with it and
-    /// conformance must not depend on which transports were compiled in. A
-    /// `--no-default-features --features rest` build answers the same
-    /// specifications as a full one, and those specifications require a proof
-    /// on the response (SPEC §7.3 item 7).
-    pub signing_vm_id: Option<String>,
-    /// Verification-method id for the VTA's key-agreement key
-    /// (e.g. `{did}#key-1`). Populated by `init_auth`.
-    #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    pub ka_vm_id: Option<String>,
+    /// **Not feature-gated**: the Trust-Task spine signs every success
+    /// response with the signing key, and conformance must not depend on which
+    /// transports were compiled in. A `--no-default-features --features rest`
+    /// build answers the same specifications as a full one, and those
+    /// specifications require a proof on the response (SPEC §7.3 item 7).
+    pub own_keys: crate::operations::own_identity::LiveOwnKeys,
     /// Outbound seam over the mediator socket. Present for either transport —
     /// the service it holds multiplexes DIDComm and TSP.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -800,6 +799,36 @@ pub async fn build_app_state(
         }
     }
 
+    // A role-key rotation of this VTA's own did:webs left staged by a failure
+    // after its publish: its replaced keys are held out of force, so the keys
+    // loaded below would be the held stream's and refused. Committed here,
+    // before they load, and published again by the first boot's publish —
+    // never the replaced keys brought back (VTI-KEY-125, VTI-VTA-009). A
+    // failure stops boot: the VTA would come up as an identity it cannot act
+    // as.
+    #[cfg(feature = "webs")]
+    match crate::operations::did_webs::commit_own_staged_role_rotation(
+        &keys_ks,
+        &webs_ks,
+        config.vta_did.as_deref(),
+    )
+    .await
+    {
+        Ok(false) => {}
+        Ok(true) => warn!(
+            did = config.vta_did.as_deref().unwrap_or_default(),
+            "committed a role-key rotation of this VTA's own did:webs that a failure left \
+             staged; its replaced keys are revoked, and its key event stream is published again \
+             before messaging starts"
+        ),
+        Err(e) => {
+            return Err(AppError::Internal(format!(
+                "a staged role-key rotation of this VTA's own did:webs could not be committed: \
+                 {e}"
+            )));
+        }
+    }
+
     // A staged did:webs rotation is finished by publishing it again, which
     // needs its host: the next write to the DID does that before anything
     // else (vta/webs/dids, CONVENTIONS §6). Say which are waiting.
@@ -836,6 +865,24 @@ pub async fn build_app_state(
             engine: key_engine.clone(),
         },
     )?;
+
+    // A raise of this VTA's own identity to key roles (VTI-KEY-147,
+    // `did_webvh::own_raise`): once marked, a document that cannot be read
+    // strictly refuses the start, whatever `allow_degraded` says — never the
+    // level-1 keys the raise retired (VTI-KEY-125); and a raise held with a
+    // signed entry is in flight again, its keys refused at every door until
+    // the supervisor settles it.
+    #[cfg(feature = "webvh")]
+    if let Some(vta_did) = config.vta_did.as_deref() {
+        crate::operations::did_webvh::own_raise::refuse_boot_if_unreadable(
+            vta_did,
+            Some(&webvh_ks),
+            Some(&webs_ks),
+        )
+        .await?;
+        crate::operations::did_webvh::own_raise::held_at_boot(&dids_plans_ks, &webvh_ks, vta_did)
+            .await;
+    }
 
     let auth = init_auth(
         &config,
@@ -982,9 +1029,13 @@ pub async fn build_app_state(
         did_resolver: auth.did_resolver.clone(),
         status_list_resolver: crate::vault::status::default_status_resolver(auth.did_resolver),
         secrets_resolver: auth.secrets_resolver,
-        signing_vm_id: auth.signing_vm_id,
-        #[cfg(any(feature = "didcomm", feature = "tsp"))]
-        ka_vm_id: auth.ka_vm_id,
+        own_keys: crate::operations::own_identity::LiveOwnKeys::new(
+            crate::operations::own_identity::OwnKeyIds::new(
+                auth.signing_vm_id,
+                auth.ka_vm_id,
+                auth.held_ids,
+            ),
+        ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         didcomm_bridge: parts
             .didcomm_bridge
@@ -1018,11 +1069,15 @@ pub async fn build_app_state(
         #[cfg(feature = "rest")]
         metrics_handle: parts.metrics_handle,
     };
+    // The bridge signs under the live ids, so a switch to changed ids
+    // reaches its document signer with everything else.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    if let (Some(resolver), Some(vm_id)) = (&state.secrets_resolver, &state.signing_vm_id) {
+    if let Some(resolver) = &state.secrets_resolver
+        && state.own_keys.signing_vm_id().is_some()
+    {
         state
             .didcomm_bridge
-            .set_document_signer(resolver.clone(), vm_id.clone());
+            .set_live_document_signer(resolver.clone(), state.own_keys.clone());
     }
     Ok(state)
 }
@@ -1576,6 +1631,24 @@ pub async fn run_with(
             .await?
         };
 
+        // Every held did:webs key-role identity's role keys bound to their
+        // roles before anything is served, so its `attestation` key signs only
+        // through `vta/dids/attest` (VTI-VTA-009). Mint binds them; this binds
+        // those minted before it did, and one whose mint died between the
+        // record and the bindings (R2.1). A key it cannot bind is refused
+        // for every use; the VTA's own identity unbindable, or a store
+        // failure, stops boot.
+        #[cfg(feature = "webs")]
+        {
+            let own_did = app_state.config.read().await.vta_did.clone();
+            crate::operations::did_webs::bindings::bind_held_role_keys(
+                &app_state.keys_ks,
+                &app_state.webs_ks,
+                own_did.as_deref(),
+            )
+            .await?;
+        }
+
         // A did:webs VTA minted by setup is published here, at its first boot:
         // registered at its host on its own authority, before messaging starts
         // and its readiness gate waits for the DID to resolve.
@@ -1740,6 +1813,18 @@ pub async fn run_with(
         // at the next reconnect, update or restart (#3284 third review, M2).
         #[cfg(feature = "webvh")]
         spawn_own_rotation_retry(app_state.clone(), shutdown_rx.clone());
+
+        // A switch to this VTA's changed own key ids that failed is retried
+        // in process, bounded, from the document as it then reads; `/readyz`
+        // answers 503 while one is owed (#3340 review, L1).
+        spawn_own_key_switch_retry(app_state.clone(), shutdown_rx.clone());
+
+        // A raise of this VTA's own identity left in flight — its publish
+        // unconfirmed, or held at boot — is settled in the background and the
+        // VTA switched to the level-2 keys once the host serves it
+        // (`operations::did_webvh::own_raise`, VTI-KEY-147).
+        #[cfg(feature = "webvh")]
+        crate::operations::did_webvh::own_raise::spawn(app_state.clone(), shutdown_rx.clone());
 
         // A change to a key-role identity whose request stopped while it was
         // being applied is finished by the service once the apply lease has
@@ -3286,13 +3371,11 @@ struct AuthInit {
     jwt_keys: Option<Arc<JwtKeys>>,
     atm: Option<ATM>,
     /// Signing verification method ID (e.g. `{did}#key-0` or `{did}#{ed_pub_mb}`).
-    /// Consumed only by the DIDComm secret-collection path; cfg-gated to
-    /// keep non-didcomm builds warning-free.
-    #[cfg_attr(not(feature = "didcomm"), allow(dead_code))]
     signing_vm_id: Option<String>,
     /// Key-agreement verification method ID (e.g. `{did}#key-1` or `{did}#{x_pub_mb}`).
-    #[cfg_attr(not(feature = "didcomm"), allow(dead_code))]
     ka_vm_id: Option<String>,
+    /// Every id an own secret was inserted under (`OwnKeyIds::held`).
+    held_ids: Vec<String>,
 }
 
 impl AuthInit {
@@ -3304,6 +3387,7 @@ impl AuthInit {
             atm: None,
             signing_vm_id: None,
             ka_vm_id: None,
+            held_ids: Vec::new(),
         }
     }
 }
@@ -3528,6 +3612,9 @@ async fn init_auth(
     // Track verification-method IDs so DIDComm consumers use the right fragment.
     let mut signing_vm_id: Option<String> = None;
     let mut ka_vm_id: Option<String> = None;
+    // Every id an own secret is inserted under, for the live ids a switch
+    // later retires (`own_identity::OwnKeyIds::held`).
+    let mut held_ids: Vec<String> = Vec::new();
 
     if vta_did.starts_with("did:key:") {
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
@@ -3625,6 +3712,7 @@ async fn init_auth(
                     signing_key.fragment(),
                 ) {
                     let mut secret = signing_secret.clone();
+                    held_ids.push(id.clone());
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
                 }
@@ -3659,6 +3747,7 @@ async fn init_auth(
                     crate::operations::own_identity::self_secret_ids(&vta_did, ka_key.fragment())
                 {
                     let mut secret = ka_secret.clone();
+                    held_ids.push(id.clone());
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
                 }
@@ -3679,9 +3768,11 @@ async fn init_auth(
             keys_ks,
             engine,
             audit_sink,
+            "boot",
         )
         .await
         {
+            held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
     }
@@ -3713,6 +3804,7 @@ async fn init_auth(
                     secrets_resolver: Some(Arc::new(secrets_resolver)),
                     signing_vm_id,
                     ka_vm_id,
+                    held_ids,
                     ..AuthInit::empty()
                 };
             }
@@ -3726,6 +3818,7 @@ async fn init_auth(
                 secrets_resolver: Some(Arc::new(secrets_resolver)),
                 signing_vm_id,
                 ka_vm_id,
+                held_ids,
                 ..AuthInit::empty()
             };
         }
@@ -3798,6 +3891,7 @@ async fn init_auth(
         atm,
         signing_vm_id,
         ka_vm_id,
+        held_ids,
     }
 }
 
@@ -3985,6 +4079,18 @@ async fn publish_own_webs_identity(state: &AppState) {
     match crate::operations::did_webs::publish_own_identity(&state.webs_ks, &vta_did, &host).await {
         Ok(true) => info!(did = %vta_did, "published this VTA's did:webs at its host"),
         Ok(false) => {}
+        // After this boot committed a staged role-key rotation
+        // (`commit_own_staged_role_rotation`), the identity is registered
+        // already: what failed is the republish, not a self-registration.
+        Err(e) if crate::operations::did_webs::own_rotation_republish() => error!(
+            security_alert = true,
+            did = %vta_did,
+            server = %server.did,
+            error = %e,
+            "could not publish this VTA's committed did:webs key event stream again; the host \
+             is unreachable or refused it, so it may still serve the stream before the rotation, \
+             whose replaced keys this VTA no longer uses. Retried at the next boot"
+        ),
         Err(e) => error!(
             did = %vta_did,
             server = %server.did,
@@ -4004,7 +4110,7 @@ async fn publish_own_webs_identity(state: &AppState) {
 ///
 /// Returns `(signing_path, ka_path, seed_id)` where `ka_path` is `None` for
 /// `did:key` and `seed_id` comes from the signing key record.
-async fn find_vta_key_records(
+pub(crate) async fn find_vta_key_records(
     self_keys: &crate::self_keys::SelfKeys,
     keys_ks: &KeyspaceHandle,
 ) -> Result<(KeyRecord, Option<KeyRecord>), AppError> {
@@ -4117,11 +4223,64 @@ fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = crate::operations::did_webvh::retry_pending_own_rotation(
                 crate::operations::did_webvh::OwnRotationRetry::DAEMON,
                 CancellationToken::new(),
-                crate::operations::did_webvh::any_own_rotation_pending,
+                // While a switch to the ids a completion published is owed,
+                // its own retry is the one owner; the rotation completes
+                // (and its pending mark clears) once it has switched.
+                || {
+                    crate::operations::did_webvh::any_own_rotation_pending()
+                        && !crate::operations::own_key_switch::any_switch_owed()
+                },
                 || async { complete_pending_own_rotation(&state).await },
             ) => {}
         }
     });
+}
+
+/// The background retry of a failed switch to this VTA's changed own key ids
+/// (#3340 review, L1): idle unless
+/// [`any_switch_owed`](crate::operations::own_key_switch::any_switch_owed).
+fn spawn_own_key_switch_retry(state: AppState, mut stop: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = crate::operations::own_key_switch::retry_owed_switch(
+                crate::operations::own_key_switch::SwitchRetry::DAEMON,
+                CancellationToken::new(),
+                || async { state.config.read().await.vta_did.clone() },
+                |did| {
+                    let state = state.clone();
+                    async move {
+                        crate::operations::own_key_switch::switch_to_own_document(
+                            &did,
+                            &own_key_stores(&state),
+                            &state,
+                            "own-key-switch-retry",
+                        )
+                        .await
+                    }
+                },
+            ) => {}
+        }
+    });
+}
+
+/// Where the running VTA's own keys are read from, for a switch to changed
+/// own key ids (`own_key_switch`).
+pub(crate) fn own_key_stores(
+    state: &AppState,
+) -> crate::operations::own_key_switch::OwnKeyStores<'_> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    crate::operations::own_key_switch::OwnKeyStores {
+        keys_ks: &state.keys_ks,
+        contexts_ks: &state.contexts_ks,
+        webvh_ks,
+        webs_ks: Some(&state.webs_ks),
+        engine: &state.key_engine,
+        audit: &state.audit_sink,
+    }
 }
 
 /// How often the mediator supervisor re-checks a connect held off by a
@@ -4130,17 +4289,20 @@ fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
 const OWN_ROTATION_GATE_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Who a custody refusal of the VTA's own identity keys is audited against.
-const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
+pub(crate) const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 
-/// The VTA loads only active records as its own identity: a revoked record
-/// (retired by a rotation, or revoked outright) or a rotation's inert staging
-/// record must never become the key it signs or decrypts with.
 /// The secrets of this VTA's own ML-KEM-1024 key-agreement keys (`keys`, from
 /// `self_keys::ml_kem_keys`), each derived through key custody's record door
 /// under the ids its other own secrets take (`own_identity::self_secret_ids`).
 /// A key that is missing, inactive, of another type or refused is left out
 /// with a warning: the VTA then does not hold it, and does not advertise the
 /// hybrid profile for it.
+///
+/// The one place an own ML-KEM-1024 secret is loaded: at boot, when a
+/// `keys/add` applies, and when the completion of an own-DID entry promotes
+/// one (`vta/webvh/dids/update/1.3`'s minted key, or a rotation's successor —
+/// `rotate::try_complete_own_rotation`). `channel` names the caller in the
+/// custody audit row.
 pub(crate) async fn load_own_ml_kem_secrets(
     vta_did: &str,
     keys: &[crate::self_keys::SelfKey],
@@ -4148,6 +4310,7 @@ pub(crate) async fn load_own_ml_kem_secrets(
     keys_ks: &KeyspaceHandle,
     engine: &crate::keys::engine::KeyEngine,
     audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
 ) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
     let mut out = Vec::new();
     for key in keys {
@@ -4175,7 +4338,7 @@ pub(crate) async fn load_own_ml_kem_secrets(
             audit_sink,
             VTA_IDENTITY_ACTOR,
             &record,
-            "boot",
+            channel,
         )
         .await
         .and_then(|k| k.ml_kem_1024_secret())
@@ -4211,6 +4374,9 @@ pub(crate) async fn load_own_ml_kem_secrets(
     out
 }
 
+/// The VTA loads only active records as its own identity: a revoked record
+/// (retired by a rotation, or revoked outright) or a rotation's inert staging
+/// record must never become the key it signs or decrypts with.
 fn require_active(record: &KeyRecord) -> Result<(), AppError> {
     if record.status != vta_sdk::keys::KeyStatus::Active {
         return Err(AppError::Forbidden(format!(
@@ -4385,7 +4551,7 @@ impl MessagingConnect {
                     self.run_startup_recovery().await;
                 }
                 match self.connect_once().await {
-                    Ok((messaging, end)) => {
+                    Ok((messaging, end, copied_ids)) => {
                         info!("DIDComm messaging started");
                         let session_started = tokio::time::Instant::now();
 
@@ -4425,13 +4591,15 @@ impl MessagingConnect {
                         // also stops its authentication and empties its copy
                         // of this VTA's keys, so no holder of it acts as this
                         // VTA again (S2b, L7).
-                        let own_key_ids: Vec<&str> = [
-                            self.app_state.signing_vm_id.as_deref(),
-                            self.app_state.ka_vm_id.as_deref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                        // The ids the session copied at its connect, and the
+                        // ids held now: after a switch to changed ids the two
+                        // differ, and the session's copy holds the old ones.
+                        let mut own_key_ids: Vec<String> = copied_ids;
+                        own_key_ids.extend(self.app_state.own_keys.snapshot().held.iter().cloned());
+                        own_key_ids.sort();
+                        own_key_ids.dedup();
+                        let own_key_ids: Vec<&str> =
+                            own_key_ids.iter().map(String::as_str).collect();
                         // Its outbox loops first, so none spends a queued
                         // send's attempts on the dead session or races the
                         // next one's (third review, S4); the entries stay
@@ -4595,6 +4763,8 @@ impl MessagingConnect {
         (
             Arc<crate::messaging::service::VtaMessaging>,
             tokio_util::sync::CancellationToken,
+            // The own key ids the session copied, for its teardown.
+            Vec<String>,
         ),
         String,
     > {
@@ -4616,15 +4786,17 @@ impl MessagingConnect {
             .lock()
             .await;
 
-        // Collect secrets using the VM IDs from init_auth (correct for both
-        // did:key and did:webvh — avoids hardcoding #key-0/#key-1 fragments).
-        // One named but no longer held was retired by a rotation of this
-        // VTA's own keys with no successor loaded: no session until the
-        // restart loads it (key-roles step 10d).
+        // Collect secrets under the live ids, one snapshot taken under the
+        // lock a switch to changed ids holds (`own_identity::switch_own_keys`):
+        // the session is built with the ids before a switch or after it, and a
+        // switch that follows ends it. One named but no longer held was
+        // retired by a rotation of this VTA's own keys with no successor
+        // loaded: no session until the restart loads it (key-roles step 10d).
+        let own_ids = app_state.own_keys.snapshot();
         let mut secrets = crate::operations::own_identity::session_secrets(
             &**sr,
-            app_state.signing_vm_id.as_deref(),
-            app_state.ka_vm_id.as_deref(),
+            own_ids.signing.as_deref(),
+            own_ids.key_agreement.as_deref(),
         )
         .await?;
         // The ML-KEM-1024 key-agreement keys that open a hybrid post-quantum
@@ -4676,13 +4848,10 @@ impl MessagingConnect {
         {
             use affinidi_tdk::secrets_resolver::SecretsResolver as _;
             let session = messaging.atm.get_tdk().secrets_resolver();
-            for id in [
-                app_state.signing_vm_id.as_deref(),
-                app_state.ka_vm_id.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(ml_kem_ids.iter().map(String::as_str))
+            for id in [own_ids.signing.as_deref(), own_ids.key_agreement.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(ml_kem_ids.iter().map(String::as_str))
             {
                 if sr.get_secret(id).await.is_none() && session.get_secret(id).await.is_some() {
                     session.remove_secret(id).await;
@@ -4708,7 +4877,12 @@ impl MessagingConnect {
             })
             .await;
 
-        Ok((messaging, end))
+        let mut copied: Vec<String> = [own_ids.signing.clone(), own_ids.key_agreement.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        copied.extend(ml_kem_ids);
+        Ok((messaging, end, copied))
     }
 }
 

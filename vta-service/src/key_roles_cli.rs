@@ -142,6 +142,14 @@ pub async fn run_discard(
              the identity has moved past that version, they are destroyed.",
             plan.pending_keys.len()
         ),
+        Discarded::OwnRaiseWithdrawn(plan) => println!(
+            "Discarded {preview_id}, a raise of this VTA's own identity: its host was read \
+             serving the pre-raise log, so the level-1 keys are in force again and the VTA \
+             starts on them. Its {} pending key(s) are quarantined: if the host serves the raise \
+             after all, the VTA adopts it and switches to the level-2 keys, retiring the level-1 \
+             keys.",
+            plan.pending_keys.len()
+        ),
         _ => {}
     }
     Ok(())

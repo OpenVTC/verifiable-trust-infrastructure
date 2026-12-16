@@ -362,6 +362,10 @@ pub async fn finish_enrollment(
         label: Some(format!("enroll passkey VM {fragment}")),
         expected_version_id: None,
         scid_also_known_as: None,
+        xwing_key_agreement: None,
+        ml_kem_1024_key_agreement: None,
+        pq_hybrid_didcomm: None,
+        own_pq_hybrid: None,
     };
     let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
 
@@ -716,6 +720,10 @@ pub async fn revoke_passkey(
         label: Some(format!("revoke passkey VM {fragment}")),
         expected_version_id: None,
         scid_also_known_as: None,
+        xwing_key_agreement: None,
+        ml_kem_1024_key_agreement: None,
+        pq_hybrid_didcomm: None,
+        own_pq_hybrid: None,
     };
     update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
     if let Err(e) = passkey_vms_ks.remove(attestation_key(&vm_id)).await {

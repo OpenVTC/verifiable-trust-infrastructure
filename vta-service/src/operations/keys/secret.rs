@@ -612,6 +612,18 @@ pub async fn get_key_secret_internal(
         channel,
     )
     .await?;
+    // Nor an `update` key, which signs only entries in its identity's history
+    // through the history signer (VTI-KEY-113), nor an `attestation` key,
+    // which signs only attestation artefacts through `vta/dids/attest`
+    // (VTI-VTA-009): a process that loaded either here could sign as it.
+    crate::operations::key_custody::require_internally_loadable(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
 
     let (public_key_multibase, private_key_multibase) = match record.origin {
         // Unreachable: the early return above refuses internal keys. Kept as a
@@ -803,6 +815,16 @@ pub async fn get_key_signer_internal<'a>(
     // As for `get_key_secret_internal`: a key out of force signs nothing,
     // the VTA's own identity included (VTI-KEY-122, VTI-KEY-125).
     crate::operations::key_custody::require_key_in_force(
+        keys_ks,
+        audit,
+        &authority.audit_actor(),
+        key_id,
+        channel,
+    )
+    .await?;
+    // Nor an `update` key (VTI-KEY-113) or an `attestation` key
+    // (VTI-VTA-009): each signs only through its own door.
+    crate::operations::key_custody::require_internally_loadable(
         keys_ks,
         audit,
         &authority.audit_actor(),

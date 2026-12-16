@@ -22,6 +22,11 @@ use super::hpke::{XWING_PUBLIC_KEY_LEN, XWingPublicKey};
 /// The verification-method `type` (§7.1).
 pub const XWING_KEY_AGREEMENT_TYPE: &str = "XWingKeyAgreementKey2026";
 
+/// The IRI VTI defines [`XWING_KEY_AGREEMENT_TYPE`] as. A document listing an
+/// X-Wing method defines the term in its own `@context` (§7.1), as
+/// `{"XWingKeyAgreementKey2026": "<this IRI>"}`.
+pub const XWING_KEY_AGREEMENT_TERM_IRI: &str = "https://w3id.org/vti#XWingKeyAgreementKey2026";
+
 /// An X-Wing key-agreement method that failed the checks of §7.2.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("X-Wing key-agreement method {id}: {reason}")]

@@ -8,7 +8,12 @@
 //!
 //! ## Issuer key
 //!
-//! The VTA issues as its own DID. The issuer signing key is `{vta_did}#key-0`
+//! The VTA issues as its own DID. A key-role VTA (level 2 or 3) signs through
+//! `operations::did_attest`, the one door an `attestation` key signs through
+//! (VTI-VTA-009): the caller must itself hold `sign-attestation` for the VTA's
+//! own identity, and the artefact is parsed, signed with every active
+//! attestation key and recorded there. At level 1 the issuer signing key is
+//! `{vta_did}#key-0`
 //! — the same VC-issuance key the provision-integration flow uses
 //! (`operations::provision_integration::vta_keys::load_vta_vc_issuance_signer`).
 //! It's held in custody through [`crate::operations::keys::get_key_signer_internal`]
@@ -90,7 +95,9 @@ pub struct IssueParams<'a> {
 /// step-up gate, the capability check, and the audit record.
 pub async fn issue_credential(
     state: &AppState,
+    auth: &crate::auth::AuthClaims,
     params: IssueParams<'_>,
+    origin_id: Option<&str>,
 ) -> Result<IssuedCredentialRecord, AppError> {
     // Validate claims up front: a VC with no subject claims is almost certainly
     // an operator error, and `deny_unknown_fields` already rejected typos.
@@ -113,8 +120,6 @@ pub async fn issue_credential(
         state.config.read().await.vta_did.clone().ok_or_else(|| {
             AppError::Internal("VTA DID not configured; cannot issue".to_string())
         })?;
-
-    let issuer = load_vta_issuer_signer(state, &vta_did, "credentials-issue").await?;
 
     let now = Utc::now();
     let expires = now + Duration::seconds(params.validity_seconds as i64);
@@ -141,6 +146,51 @@ pub async fn issue_credential(
         "credentialSubject": Value::Object(subject),
     });
 
+    // A key-role VTA signs through its attestation door, from this caller,
+    // which must itself hold `sign-attestation` for the VTA's own identity
+    // (vta/dids/attest/0.1, *The VTA's own identity*; VTI-VTA-009): parsed,
+    // signed with every active attestation key, and recorded. At level 1 the
+    // identity has no `attestation` role and the task does not apply
+    // (VTI-KEY-195), so the signing key signs as before.
+    let deps = crate::operations::did_attest::AttestDeps::from_state(state).await;
+    if crate::operations::did_attest::is_key_role_identity(&deps, &vta_did).await {
+        let Value::Object(document) = vc else {
+            unreachable!("the credential is built as an object");
+        };
+        let attested = crate::operations::did_attest::attest(
+            &deps,
+            auth,
+            &vta_did,
+            vti_specs::vta::dids::attest::v0_1::ArtefactKind::Credential,
+            document,
+            Some(crate::operations::did_attest::Originating {
+                task: vta_sdk::trust_tasks::TASK_VTA_CREDENTIALS_ISSUE_0_2,
+                id: origin_id,
+            }),
+            "credentials-issue",
+        )
+        .await
+        .map_err(|r| match r {
+            // The operator's way past it: `credentials/issue` is already
+            // super-admin only, so the caller's own entry has been narrowed past
+            // `sign-attestation`.
+            crate::operations::did_attest::AttestRefusal::NotFound
+            | crate::operations::did_attest::AttestRefusal::PermissionDenied(_) => {
+                AppError::Forbidden(format!(
+                    "this VTA's own identity ({vta_did}) is at key assurance level 2 or 3, so \
+                     issuing a credential as it needs sign-attestation for it \
+                     (vta/dids/attest/0.1, VTI-VTA-009), which {} does not hold. Have a \
+                     super-admin restore the capability: `pnm acl update {} \
+                     --capabilities-all`",
+                    auth.did, auth.did
+                ))
+            }
+            other => other.into_app_error(),
+        })?;
+        return store_issued(state, id, params.holder, attested.document, now, expires).await;
+    }
+
+    let issuer = load_vta_issuer_signer(state, &vta_did, "credentials-issue").await?;
     // Sign with the VTA issuer key (eddsa-jcs-2022, assertionMethod) — same
     // suite/purpose as `vault::consent` and the provision-integration issuer.
     let proof = DataIntegrityProof::sign(
@@ -158,16 +208,27 @@ pub async fn issue_credential(
             .map_err(|e| AppError::Internal(format!("serialize issued-credential proof: {e}")))?,
     );
 
+    store_issued(state, id, params.holder, vc, now, expires).await
+}
+
+/// Store a signed credential as issued.
+async fn store_issued(
+    state: &AppState,
+    id: String,
+    holder: &str,
+    credential: Value,
+    now: DateTime<Utc>,
+    expires: DateTime<Utc>,
+) -> Result<IssuedCredentialRecord, AppError> {
     let record = IssuedCredentialRecord {
-        id: id.clone(),
-        holder: params.holder.to_string(),
-        credential: vc,
+        id,
+        holder: holder.to_string(),
+        credential,
         issued_at: rfc3339(now),
         expires_at: rfc3339(expires),
         revoked_at: None,
         revocation_reason: None,
     };
-
     store_put(&state.issued_credentials_ks, &record).await?;
     Ok(record)
 }

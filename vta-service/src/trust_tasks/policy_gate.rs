@@ -159,10 +159,22 @@ async fn task_subject(
 /// row is the same handler and class belongs here; the
 /// `extended_versions_share_handler_class_and_plan` test pins the class and
 /// the dry-run.
-pub(crate) const GATED_AS: &[(&str, &str)] = &[(
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
-)];
+/// A chain is followed: 1.3 extends 1.2, which extends 1.1, which extends 1.0,
+/// so a rule naming any of them gates 1.3.
+pub(crate) const GATED_AS: &[(&str, &str)] = &[
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+    ),
+];
 
 /// The version `type_uri` extends and is gated as, if any (see [`GATED_AS`]).
 pub(crate) fn gated_as(type_uri: &str) -> Option<&'static str> {
@@ -184,8 +196,9 @@ fn strictness(d: Disposition) -> u8 {
 }
 
 /// [`policy::decide`], with a version in [`GATED_AS`] also decided as the
-/// version it extends, the stricter answer winning (ties keep the answer for
-/// the URI actually requested).
+/// version it extends — and that one as the version it extends, down the
+/// chain — the stricter answer winning (ties keep the answer for the URI
+/// actually requested).
 pub(crate) fn decide_with_extended(
     policies: &[(i32, policy::CompiledPolicy)],
     input: &policy::PolicyInput,
@@ -196,7 +209,7 @@ pub(crate) fn decide_with_extended(
     };
     let mut as_extended = input.clone();
     as_extended.request.type_uri = extended.to_string();
-    let inherited = policy::decide(policies, &as_extended);
+    let inherited = decide_with_extended(policies, &as_extended);
     if strictness(inherited.decision) > strictness(own.decision) {
         inherited
     } else {
@@ -386,12 +399,13 @@ async fn decide(
 /// revocation for compromise (`vta/dids/keys/revoke/*`; CONVENTIONS §6.5, "a
 /// quorum MUST NOT be required"; *Conformance* item 6). Each is held for its
 /// plan-bound step-up by its own handler, whatever the policy says.
-#[allow(deprecated)] // 1.1 is still served
+#[allow(deprecated)] // 1.1 and 1.2 are still served
 pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
     matches!(
         type_uri,
         vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
             | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+            | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
     )
 }
 
@@ -1885,6 +1899,7 @@ mod tests {
         for uri in [
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
         ] {
             let d = doc(uri);
             if let Some(o) = policy_gate(&state, &auth, uri, &d, &mut Vec::new()).await {
@@ -2090,6 +2105,14 @@ mod tests {
         assert_eq!(
             gated_as(&format!("{UPDATE_1_1}#response")),
             Some(UPDATE_1_0)
+        );
+        assert_eq!(
+            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2),
+            Some(UPDATE_1_1)
+        );
+        assert_eq!(
+            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3),
+            Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2)
         );
         assert_eq!(gated_as(UPDATE_1_0), None);
         assert_eq!(gated_as(UNGATED_URI), None);

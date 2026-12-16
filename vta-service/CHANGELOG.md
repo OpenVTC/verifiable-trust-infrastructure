@@ -2,6 +2,331 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.104.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.103.0...vta-service-v0.104.0) — 2026-12-15
+
+
+### Added
+
+- **key-roles**: A durable record per planned rotation, so keys/list states an ended rotation as one change ([#3323](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3323))
+
+* feat(key-roles): a durable record per planned rotation, so keys/list states an ended rotation as one change
+
+  Key-roles plan step 10f, the open item of #3290's review. Once a planned
+  rotation had ended its schedule rows were mostly gone and its plan deleted,
+  so keys/list showed the retired key and its successor as two records (the
+  phase-1 addition and the retirement), and with the start missing from the
+  log endedAt was only an upper bound (L5).
+
+  The VTA now keeps a KeyRotationRecord per rotation in the backed-up keys
+  keyspace (rotation_record:<did>|<rotationId>, declared in KEYS_LAYOUT),
+  written in the activation batch of its phase-1 entry and closed in the
+  activation batch of the entry that ends it, compare-and-set, after the
+  entry is durable (R2.1): retirement by request, auto-retire, abort and
+  compromise revocation (VTI-KEY-182) all pass through that batch. The cause
+  follows KeyChangeState's definitions, including #3290's S1.
+
+  keys/list (custody) reads a rotation from its record where there is one:
+  startedAt, endedAt and endedInVersionId exact, and the retirement it names
+  as its end not listed beside it. A compromise stays its own record
+  (VTI-KEY-120). A rotation with no record (a VTA from before this) is read
+  as before. The pinned vta/dids/keys/list KeyChangeRecord has no member for
+  why a rotation ended beyond completed/aborted, so the end cause stays
+  internal until the specification adds one.
+
+  Additive in vta-key-roles: rotation_record (non_exhaustive types),
+  listing::planned_rotations_recorded, PlannedRotation::absorbs and its
+  started_at.
+
+- **vta-sdk**: Sealed transfer v3 over ML-KEM-1024 ([#3270](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3270))
+
+Adds sealed transfer v3: recipients over pure ML-KEM-1024 HPKE (KEM 0x0042), HKDF-SHA384 and AES-256-GCM, info `vta-sealed-transfer/v3`. v3 openers refuse v1/v2 bundles and vice versa.
+
+  New `[crypto_policy] min_sealed_transfer_version` floor, checked before the bundle id is consumed and applied by the offline producers too; `3` is refused at boot until a Trust Task carries a v3 key. Golden vectors in `vta-sdk/tests/fixtures/sealed_transfer_v3.json`.
+
+- **dids**: Advertise the hybrid post-quantum DIDComm profile on the VTA's own DID ([#3311](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3311))
+
+The VTA's own DID now advertises `didcomm/v2;env=pq-hybrid` (keeping
+  `didcomm/v2`) exactly when it is safe: `[crypto] pq_hybrid_didcomm` is on,
+  the document lists an ML-KEM-1024 key in keyAgreement, and the VTA holds
+  every such key's secret. It is managed on every `vta/dids/keys/add` and
+  `vta/dids/update` entry of the own key-role identity and never added to a
+  DID whose DIDComm someone else receives. Nothing is republished
+  automatically: an identity already carrying an ML-KEM key gains the profile
+  at its next update.
+
+  Boot loads the own ML-KEM-1024 key-agreement secrets through key custody
+  (`load_own_ml_kem_secrets`, `RecordKey::ml_kem_1024_secret`) and the
+  messaging session copies them as optional secrets; a `keys/add` of one to
+  the own identity installs it into every holder when it applies. The
+  key-role `vta/dids/update` now publishes the plan's own document, as
+  `keys/add` does.
+
+  `pq_hybrid_didcomm` defaults to off: a 0.63 mediator reads a forwarded
+  envelope's header before storing it for a local recipient and rejects
+  `ECDH-1PU+MLKEM1024+A256KW` (its didcomm 0.17.2 knows only the 768
+  authcrypt alg). Turn it on once the VTA's mediator is 0.64 or later.
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+- **key-roles**: Keys/list history states a planned rotation from its schedules (VTI-KEY-122, step 10e) ([#3290](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3290))
+
+* feat(key-roles): keys/list history states a planned rotation from its schedules (VTI-KEY-122, step 10e)
+
+  `vta/dids/keys/list` with `includeHistory` read every change from the
+  verified history alone, so a planned rotation's phase-1 entry read as an
+  `addition` and its retirement as a separate change. The custody projection
+  now states each planned rotation the identity's `role_schedule:` rows still
+  describe as one `KeyChangeRecord` (`kind: planned`, `staged` before the
+  switch, `overlapping` from it, or `completed` / `aborted` where the history
+  shows it ended), with its version, cache horizon, switch, overlap end,
+  `autoRetire`, initiator and keys, in place of that phase-1 addition. The
+  public projection is unchanged (CONVENTIONS §11: no deadlines, no
+  staged / retiring distinction, no initiator).
+
+  Only recorded data is stated: no `startedAt`, `endedAt`, `reason` or
+  `approvals`, which nothing keeps. A rotation whose schedules have been
+  removed (they end with it) is still read from the history alone: nothing
+  the VTA stores links its predecessor to its successor once the plan and
+  the schedules are spent. The design note records the durable change
+  record that would be needed.
+
+
+
+### Fixed
+
+- **rooms**: Keep an unreadable revocation-list delivery record, audited once, never dropped ([#3319](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3319))
+- **rooms**: Owner request-key refusals and the redelivery sweeper (VTI-KEY-081) ([#3318](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3318))
+
+* fix(rooms): an owner that can sign no request is noAuthority, and the sweeper parks its delivery (VTI-KEY-081)
+
+  Follow-up to the security review of #3316.
+
+  A persona whose DID document lists no key this agent holds under
+  authentication can sign no rooms/* request (VTI-KEY-081). HostCall now
+  keeps that case apart (HostCallError::NoRequestKey,
+  room_act::held_authentication_key):
+
+  - The owner tasks (rooms/owner/group/{add,remove,renew},
+    rooms/owner/revoke) answer it with their declared noAuthority,
+    naming authentication. Before, they answered a generic
+    permissionDenied. Every served version declares the code, and a test
+    checks it through vti_specs::schema_index::error_codes_for.
+  - The redelivery sweeper answers Attempt::Unsignable instead of
+    pending("no admin grant"). It sends nothing, keeps the record (the
+    host still lacks the list), logs the real cause at warn, and parks it
+    at the backoff cap at once rather than retrying on the climb.
+    deliver_after_registration logs the same cause.
+
+- **vta-service**: Reserved template variables cannot be supplied by the caller ([#3310](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3310))
+
+When the VTA creates a DID from a template it fills in the DID, the keys it
+  mints (`SIGNING_KEY_MB`, `KA_KEY_MB`, their `_JWK` forms and every key slot's
+  `{SLOT}_KEY_MB` / `{SLOT}_KEY_JWK`) and its own values (`VTA_DID`, `VTA_URL`,
+  `CONTEXT_ID`, `CONTEXT_DID`, `NOW`). A template cannot declare any of these,
+  so no template needs a caller to supply one.
+
+  A did:webvh create and the provision-integration did:key mint now refuse a
+  request whose template variables name one of them, with a validation error
+  naming the variables, before any key is minted. The caller's variables are
+  also merged first on every create path (did:webvh, did:key, did:webs), so the
+  server's values are always the ones rendered. did:webs and key-role creation
+  already refused such names as undeclared variables; their order changes only.
+
+  The read-only template render operations are unchanged: they mint nothing,
+  and their callers supply `DID` and the key placeholders themselves.
+
+- **rooms**: Persona and group owners sign rooms/* requests for authentication (VTI-KEY-081) ([#3316](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3316))
+
+A rooms/* Trust Task request is the signer's operational material
+  (VTI-KEY-081, purpose_for_document_type), and a host checks the key
+  against the purpose the proof declares (VTI-KEY-022). Persona and group
+  room owners signed theirs with the persona's assertionMethod key, for
+  assertionMethod. That verified only because a persona's one key is
+  listed under both relationships. A key-role persona lists its
+  operational key under authentication alone.
+
+  owner_signing_key's persona arm (rooms/owner/register -> rooms/create)
+  now takes the key the persona's document lists under authentication.
+  The group owner's HostCall resolves that key once, before anything is
+  built, and signs every rooms/epoch/mint, rooms/info and
+  rooms/revocations/* request with it, for authentication. The
+  assertionMethod key still signs the presentation leaves. A persona
+  listing no held key under authentication is refused. It is never
+  signed for under another purpose. send_room_task now signs for
+  authentication too.
+
+  Hosts (room-host, vtc-service, vti-rooms-host) verify through
+  verify_core, which accepts any purpose the signer lists the key under,
+  so existing personas keep verifying with the same key.
+
+- **vta-sdk**: Own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082) ([#3308](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3308))
+
+* fix(vta-sdk)!: own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082)
+
+  A key-role identity's sealed-transfer producer assertion was signed with
+  its attestation key: NodeKeyIds::from_document mapped `sealed_transfer`
+  to `keyRoles.attestation[0]`. The assertion tells the bundle's one
+  recipient which node sealed it and asserts no decision about anyone's
+  membership, standing, authority or status, so under VTI-KEY-082 it is
+  operational material, and VTI-VTA-009 forbids an attestation key from
+  signing anything but attestation artefacts. This reached running VTAs:
+  a did:webs VTA's own identity is minted with key roles, and its role keys
+  carry no custodian record, so no key-use gate noticed.
+
+  - vta-sdk `node_keys`: a key-role document maps `sealed_transfer` to its
+    `operational` key (the authentication key), lists every
+    `keyRoles.attestation` key in document order in the new
+    `NodeKeyIds::attestation` (the ML-DSA-44 sibling included; VTI-KEY-080,
+    VTI-KEY-103), and refuses, with the new `NodeKeyError::NoOperationalKey`,
+    a key-role document whose only authentication candidate is an
+    attestation key, rather than authenticating and sealing with it
+    (VTI-KEY-081). Both types are `#[non_exhaustive]`.
+  - vta-key-roles: `KeyUse::OperationalMaterial { did }`, served only by
+    `did`'s own `operational` key; attestation, update and messaging keys
+    are refused it.
+  - vta-service: `SelfKeys` gains `attestation` (every attestation key) and
+    `is_attestation`; `is_own_record` covers them. The producer-assertion
+    signer goes through the new `key_custody::require_own_operational_key`
+    before its key is loaded: a key the own document binds to
+    `attestation` is refused whether or not a custodian record binds it,
+    and a bound key is held to `KeyUse::OperationalMaterial`. Refusals are
+    audited as `key.role_use_refused` with `security_alert`.
+  - vtc-service: a key-role VTC bundle's ids mirror the document the same
+    way.
+
+- **vta-service**: Alert on the SDK resolver's Terminate; census reads strings and block comments ([#3307](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3307))
+
+Two nits from the security review of #3306.
+
+  The gated SDK secrets resolver logged the messaging SDK's Terminate at
+  debug. Nothing in vta-service shuts down AppState.atm, the one ATM whose
+  TDK holds that resolver, while the process lives, so a Terminate mid-life
+  is unexpected, and every later SDK read (unpack, authcrypt pack, mediator
+  authentication) would fail closed silently. It is now logged at warn with
+  security_alert = true and, when a sink is given, audited as
+  own_identity.sdk_resolver_stopped, like a panic or a cancellation. Only
+  every handle being dropped stays quiet.
+
+  own_secret_census's count_calls cut each line at `//`, which also
+  truncated a "https://..." string literal and hid a call later on the
+  line, and it left /* */ block comments in. Comments are now stripped by a
+  scanner that reads string, raw-string and char literals as literals and
+  drops nested block comments; a self-test covers each shape.
+
+- **vta-service**: Own-key gate lows from the #3298 review ([#3306](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3306))
+
+- The startup queue recovery is now claimed by the first connect attempt,
+    whether or not it runs then (claim_startup_recovery). A recovery that is
+    held back can no longer run before a later reconnect and delete traffic
+    queued for a VTA that had been live.
+  - If the task behind gated_sdk_resolver ends other than by the SDK's
+    Terminate, it raises a security_alert. When the resolver is built with
+    the new gated_sdk_resolver_audited, it is also audited as
+    own_identity.sdk_resolver_stopped. AppState.atm passes the service's
+    audit sink. gated_sdk_resolver keeps its signature.
+  - own_secret_census matches calls with whitespace removed, so a chain that
+    rustfmt splits across lines is counted. The allowlist counts are
+    unchanged.
+
+- **key-roles**: A did:scid VTA's own rotation is remote-first and completed in-process (VTI-KEY-125) ([#3298](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3298))
+
+* fix(key-roles): a did:scid VTA's own rotation is remote-first and completed in-process (VTI-KEY-125)
+
+  A did:scid VTA is configured as its did:scid; its records and log are
+  named under the did:webvh log that carries the same SCID, and its live
+  secrets are held under the did:scid's method ids.
+
+  rotate_did_webvh_keys, the update's completion and the boot recovery
+  compared the configured DID with the record's DID as strings, which
+  never matched. As a result, the rotation was taken for another DID's.
+  Its successors were swapped at the commit, before any publish, into the
+  log's ids, which nothing signs under, so the replaced keys stayed live.
+  An unconfirmed rotation was also promoted at boot unheld. #3292 made the
+  completion refuse such a rotation until a restart.
+
+  All three sites now compare own_identity_key. The completion is run as
+  the configured DID: it finds the log, then locks it. It reads the log's
+  published marker, staging records and published document under the
+  log's DID, and signs as the did:scid.
+
+  The swap and the completion map the log's method ids to the ids the VTA
+  holds, through own_identity::live_secret_ids and as_live_secrets.
+  self_secret_ids moved there from server.rs. With this mapping, the
+  session end, the push re-issue and every gate reach the keys the
+  signers read. The "stays refused until restart" fallback is removed.
+
+  OWN_PUSH_REISSUE_DUE is keyed by identity. The named-material cache is
+  keyed by the new KeyspaceHandle::cache_scope as well as the ticket, so
+  two stores in one process never share a scan.
+
+  The stub webvh host verifies a did:scid issuer against the log it
+  serves, read under the did:scid. The new tests cover:
+  - the hosted rotation, followed by an update the successor signs;
+  - a lost reply: the refused key signs nothing, then the rotation is
+    completed in-process;
+  - a failed boot recovery, then completion in-process;
+  - the id mapping and the identity-keyed re-issue.
+
+- **vta**: Contexts/update sets only a DID the context holds ([#3293](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3293))
+
+* fix(vta)!: contexts/update sets only a DID the context holds
+
+  `vta/contexts/update-did/1.2` refuses an administrator's DID that the VTA
+  does not hold in that context, or whose class may not be the context's
+  identity (VTI-KEY-193). `vta/contexts/update/1.0` still stored any `did`
+  it was sent, so `pnm contexts update <id> --did` bypassed that rule.
+
+  A `did` sent through `contexts/update` now passes the same check
+  (`require_held_identity`, shared with update-did). A refused request
+  changes nothing, its other fields included. 1.0 declares only `notFound`,
+  so the refusals are sent as the standard `malformedRequest` and
+  `taskFailed` codes, with update-did's wording.
+
+- **key-roles**: A failed boot recovery refuses every own key record until the completion reads (VTI-KEY-125) ([#3292](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3292))
+
+* fix(key-roles): a failed boot recovery refuses every own key record until the completion reads (VTI-KEY-125)
+
+  When a boot cannot read its staged rotations, a rotation of the VTA's own
+  DID may be held, and it was treated as pending with its keys refused. But
+  no material was recorded on that path, so only the resolver's door was
+  closed. The key store's door refuses by material and so refused nothing.
+  The REST listener serves from boot, before the background completion's
+  first attempt (about a second later). In that window a possibly retired
+  own key could still sign through the store: issued credentials, the
+  authorization VC, the sealed-transfer producer assertion.
+
+  Now that boot refuses every key record named under the VTA's DID (and,
+  for a did:scid, under the did:webvh log its records are named under) at
+  the store's door, until the first completion attempt reads the staged
+  rotations. With nothing staged, the refusal clears with the pending
+  rotation, as before. With a rotation staged, the refusal narrows to the
+  keys it replaces (own_identity::narrow_presumed_own_refusal), the refusal
+  a boot that read them presumes, so the successors load and the rotation
+  completes. Another DID's keys are never touched.
+
+  The boot's failure branch moves into did_webvh::own_recovery_failed so a
+  test can reach it.
+
+
+
 ## [0.103.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.102.0...vta-service-v0.103.0) — 2026-12-14
 
 

@@ -747,6 +747,102 @@ mod tests {
         );
     }
 
+    /// A mediator whose DID this VTA manages receives the hybrid post-quantum
+    /// envelope with the ML-KEM-1024 key `vta/webvh/dids/update/1.3` minted
+    /// for it, so `vta/contexts/secrets` must carry that key — once it is in
+    /// force, and never while it is a staged (unpublished) record.
+    #[tokio::test]
+    async fn the_mediator_did_bundle_carries_its_ml_kem_1024_key_once_in_force() {
+        use crate::keys::{KeyRecord, store_key};
+        use vta_sdk::keys::{KeyOrigin, KeyStatus, KeyType};
+
+        let env = open_env().await;
+        let did = seed_context_with_keys(&env, "med-ctx").await;
+        let rec = crate::contexts::get_context(&env.contexts_ks, "med-ctx")
+            .await
+            .unwrap()
+            .unwrap();
+        let path = crate::keys::paths::allocate_path(&env.keys_ks, &rec.base_path)
+            .await
+            .unwrap();
+        let vm_id = format!("{did}#mlkem1024-0");
+        let staged_id = format!("{vm_id}@rotating-00000000-0000-0000-0000-000000000000");
+        let now = std::time::SystemTime::now();
+        let record = |key_id: &str, status: KeyStatus| KeyRecord {
+            owner: None,
+            owner_handle: None,
+            exportable: None,
+            key_id: key_id.to_string(),
+            derivation_path: path.clone(),
+            key_type: KeyType::MlKem1024,
+            status,
+            public_key: "zPlaceholderNotUnderTest".into(),
+            label: Some(vm_id.clone()),
+            context_id: Some("med-ctx".into()),
+            seed_id: None,
+            origin: KeyOrigin::Derived,
+            purpose: Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod),
+            created_at: now,
+            updated_at: now,
+        };
+        let kids = |bundle: &vta_sdk::did_secrets::DidSecretsBundle| {
+            let mut kids: Vec<String> = bundle.secrets.iter().map(|s| s.key_id.clone()).collect();
+            kids.sort_unstable();
+            kids
+        };
+
+        // Staged: committed, not yet published — not exported.
+        env.keys_ks
+            .insert(
+                store_key(&staged_id),
+                &record(&staged_id, KeyStatus::Revoked),
+            )
+            .await
+            .unwrap();
+        let bundle = build_did_secrets_bundle(
+            &deps_of(&env),
+            &super_admin(),
+            "med-ctx",
+            ExportChannel::Local("test"),
+        )
+        .await
+        .expect("bundle builds");
+        assert!(
+            !kids(&bundle).iter().any(|k| k.contains("mlkem1024")),
+            "a staged key is not in force: {:?}",
+            kids(&bundle)
+        );
+
+        // Promoted: exported under its method id, as an ML-KEM-1024 secret.
+        env.keys_ks.remove(store_key(&staged_id)).await.unwrap();
+        env.keys_ks
+            .insert(store_key(&vm_id), &record(&vm_id, KeyStatus::Active))
+            .await
+            .unwrap();
+        let bundle = build_did_secrets_bundle(
+            &deps_of(&env),
+            &super_admin(),
+            "med-ctx",
+            ExportChannel::Local("test"),
+        )
+        .await
+        .expect("bundle builds");
+        assert_eq!(
+            kids(&bundle),
+            vec![
+                format!("{did}#key-0"),
+                format!("{did}#key-1"),
+                vm_id.clone()
+            ],
+        );
+        let ml_kem = bundle
+            .secrets
+            .iter()
+            .find(|s| s.key_id == vm_id)
+            .expect("the ML-KEM-1024 key");
+        assert_eq!(ml_kem.key_type, KeyType::MlKem1024);
+    }
+
     // ---------------------------------------------------------------------
     // `get_context_secrets` — the Trust Task path.
     //

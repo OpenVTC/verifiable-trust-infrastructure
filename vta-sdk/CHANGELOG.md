@@ -2,6 +2,176 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.111.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.110.0...vta-sdk-v0.111.0) — 2026-12-15
+
+
+### Added
+
+- **vta-sdk**: Sealed transfer v3 over ML-KEM-1024 ([#3270](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3270))
+
+Adds sealed transfer v3: recipients over pure ML-KEM-1024 HPKE (KEM 0x0042), HKDF-SHA384 and AES-256-GCM, info `vta-sealed-transfer/v3`. v3 openers refuse v1/v2 bundles and vice versa.
+
+  New `[crypto_policy] min_sealed_transfer_version` floor, checked before the bundle id is consumed and applied by the offline producers too; `3` is refused at boot until a Trust Task carries a v3 key. Golden vectors in `vta-sdk/tests/fixtures/sealed_transfer_v3.json`.
+
+- **sdk**: Open a sealed bundle with the suite its own request asked for ([#3322](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3322))
+
+#3184 made sign_ephemeral() ask for sealed transfer v2 by default, but each
+  consumer still chose open_bundle (v1 only) or open_bundle_v2 by hand, and a
+  consumer that kept open_bundle failed with "unsupported version: 2".
+
+  - RequestedSuite (V1 / V2, non_exhaustive, persisted as "v1" / "v2") names
+    the suite a consumer's request asked for, so it can be kept beside the
+    32-byte seed between phases.
+  - open_requested_bundle(seed, suite, ..) derives the X25519 or X-Wing secret
+    from the seed and opens with that suite. A v2 request still refuses a v1
+    bundle (Downgrade, post-quantum design note 5.3).
+  - requested_suite() on both BootstrapRequest types and on
+    SignedEphemeralRequest, and SignedEphemeralRequest::open_bundle, which
+    checks the bundle id and then opens by the request's suite.
+  - open_bundle / open_bundle_with_policy now refuse a v2 bundle with
+    SealedTransferError::PostQuantumBundle. The message says the bundle is
+    version 2, that its request asked for post-quantum sealing, and how to open
+    it. The enum is non_exhaustive, so the variant is additive.
+  - sealed_consumer (pnm, cnm, vta bootstrap) and provision_client open
+    through the helper.
+
+- **dids**: Advertise the hybrid post-quantum DIDComm profile on the VTA's own DID ([#3311](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3311))
+
+The VTA's own DID now advertises `didcomm/v2;env=pq-hybrid` (keeping
+  `didcomm/v2`) exactly when it is safe: `[crypto] pq_hybrid_didcomm` is on,
+  the document lists an ML-KEM-1024 key in keyAgreement, and the VTA holds
+  every such key's secret. It is managed on every `vta/dids/keys/add` and
+  `vta/dids/update` entry of the own key-role identity and never added to a
+  DID whose DIDComm someone else receives. Nothing is republished
+  automatically: an identity already carrying an ML-KEM key gains the profile
+  at its next update.
+
+  Boot loads the own ML-KEM-1024 key-agreement secrets through key custody
+  (`load_own_ml_kem_secrets`, `RecordKey::ml_kem_1024_secret`) and the
+  messaging session copies them as optional secrets; a `keys/add` of one to
+  the own identity installs it into every holder when it applies. The
+  key-role `vta/dids/update` now publishes the plan's own document, as
+  `keys/add` does.
+
+  `pq_hybrid_didcomm` defaults to off: a 0.63 mediator reads a forwarded
+  envelope's header before storing it for a local recipient and rejects
+  `ECDH-1PU+MLKEM1024+A256KW` (its didcomm 0.17.2 knows only the 768
+  authcrypt alg). Turn it on once the VTA's mediator is 0.64 or later.
+
+- **keys**: ML-KEM-1024 key-agreement keys ([#3265](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3265))
+
+* feat(keys)!: ML-KEM-1024 key-agreement keys
+
+  Add KeyType::MlKem1024 (FIPS 203), derived from the full 64-byte HMAC-SHA512
+  output under `ml-kem-1024-key-derivation`. An ML-KEM key only agrees keys:
+  the messaging role admits it beside X25519, a second (non-`ka`) template
+  key-agreement slot may name it, and it never signs.
+
+  Pin the Trust Task versions over keys/_shared/0.4 (keys list/0.5,
+  create/0.4, import/0.5, show/0.4, set-exportability/0.4, export-secret/0.4;
+  vta/dids create/1.4, keys/list/1.2, keys/add/1.4, update/1.3,
+  keys/rotate/1.3, upgrade/1.3; vta/did-templates 3.4). Earlier versions
+  leave such a key out, answer it absent or refuse it. The SDK client asks
+  the newest version first and falls back. Add `didcomm_service_post_quantum`
+  for the `didcomm/v2;env=pq-hybrid` accept profile, and `--key-type
+  mlkem1024` to the CLIs.
+
+  affinidi-tdk-rs is patched to a git rev until its ML-KEM-1024 release.
+
+- **vta-sdk**: Make the vti-specs spec families optional features ([#3296](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3296))
+
+A consumer of any part of vta-sdk compiled all six generated vti-specs
+  crates. Those are the largest units in the graph (rustc peaks at about
+  8.5 GB on vti-specs-vtc, 6.5 GB on vti-specs-core, 6 GB on vti-specs-vta),
+  and trust-registry's CI ran out of memory on 16 GB runners because of it.
+
+
+
+### Changed
+
+- **vta-sdk**: Read HTTP-dates with affinidi-time 0.1.2 ([#3294](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3294))
+
+* refactor(vta-sdk): read HTTP-dates with affinidi-time 0.1.2
+
+
+
+### Fixed
+
+- **sealed-transfer**: Never default a missing suite to v1; say what a v2 bundle is ([#3324](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3324))
+
+Follow-ups to the security review of #3322.
+
+  - Document on RequestedSuite, open_requested_bundle,
+    SignedEphemeralRequest::requested_suite and in the sealed-bootstrap
+    design note what to do when no suite was persisted beside the seed:
+    never default to V1, which reopens the downgrade. The suite may be
+    recovered only from the signed request, after its proof verifies, its
+    holder is the seed's did:key and any kemKey equals the seed's X-Wing
+    key; otherwise the open is refused.
+  - open_bundle_by_version with no X-Wing secret now refuses a v2 bundle
+    as PostQuantumBundle, as the v1 opener does, instead of
+    UnsupportedVersion(2). Both are refusals; nothing fails open.
+  - The PostQuantumBundle message now says the bundle is sealed with the
+    post-quantum suite (version 2), not that the request asked for it:
+    that was wrong for published-key recipients, which made no request,
+    and for a consumer that asked for v1.
+  - Pin that an unknown persisted suite name ("v3") fails to deserialise,
+    so no fallback to V1 is added later.
+
+- **vta-sdk,vta-signing**: ML-DSA did:keys use the #vm verification method (did-key-spec#78) ([#3315](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3315))
+
+w3c-ccg/did-key-spec#78 gives an ML-DSA (and SLH-DSA) did:key the
+  base64url header and the fixed #vm verification method. The TDK
+  releases that implement it (affinidi-encoding 0.2.4, affinidi-did-common
+  0.6.5, affinidi-data-integrity 0.11.1, didwebvh-rs 0.10.2) refuse a
+  base58btc ML-DSA did:key, so:
+
+  - vta-signing PublicKey::to_did_key writes ML-DSA in base64url; new
+    to_did_key_vm and did_key_vm name the method (#vm for u, #<key id>
+    otherwise); did_key_methods uses them.
+  - vta-sdk did_key_to_vm and JwsKey::did_key follow the same rule.
+    JwsKey::from_did_key reads an ML-DSA key in base64url, and still in
+    base58btc, which is how a VTA stores the keys it minted.
+  - check_did_key_method accepts the fragment did:key fixes for the key
+    type (the legacy #<key id> of a PQ key included) and nothing else.
+
+- **vta-sdk**: Own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082) ([#3308](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3308))
+
+* fix(vta-sdk)!: own keys by role: sealed transfer on the operational key, every attestation key listed (VTI-VTA-009, VTI-KEY-082)
+
+  A key-role identity's sealed-transfer producer assertion was signed with
+  its attestation key: NodeKeyIds::from_document mapped `sealed_transfer`
+  to `keyRoles.attestation[0]`. The assertion tells the bundle's one
+  recipient which node sealed it and asserts no decision about anyone's
+  membership, standing, authority or status, so under VTI-KEY-082 it is
+  operational material, and VTI-VTA-009 forbids an attestation key from
+  signing anything but attestation artefacts. This reached running VTAs:
+  a did:webs VTA's own identity is minted with key roles, and its role keys
+  carry no custodian record, so no key-use gate noticed.
+
+  - vta-sdk `node_keys`: a key-role document maps `sealed_transfer` to its
+    `operational` key (the authentication key), lists every
+    `keyRoles.attestation` key in document order in the new
+    `NodeKeyIds::attestation` (the ML-DSA-44 sibling included; VTI-KEY-080,
+    VTI-KEY-103), and refuses, with the new `NodeKeyError::NoOperationalKey`,
+    a key-role document whose only authentication candidate is an
+    attestation key, rather than authenticating and sealing with it
+    (VTI-KEY-081). Both types are `#[non_exhaustive]`.
+  - vta-key-roles: `KeyUse::OperationalMaterial { did }`, served only by
+    `did`'s own `operational` key; attestation, update and messaging keys
+    are refused it.
+  - vta-service: `SelfKeys` gains `attestation` (every attestation key) and
+    `is_attestation`; `is_own_record` covers them. The producer-assertion
+    signer goes through the new `key_custody::require_own_operational_key`
+    before its key is loaded: a key the own document binds to
+    `attestation` is refused whether or not a custodian record binds it,
+    and a bound key is held to `KeyUse::OperationalMaterial`. Refusals are
+    audited as `key.role_use_refused` with `security_alert`.
+  - vtc-service: a key-role VTC bundle's ids mirror the document the same
+    way.
+
+
+
 ## [0.110.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.109.0...vta-sdk-v0.110.0) — 2026-12-14
 
 

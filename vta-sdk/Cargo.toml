@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.110.0"
+version = "0.111.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -350,7 +350,7 @@ affinidi-openid4vp = { workspace = true }
 affinidi-openid4vci = { workspace = true }
 # The signing core: the framing, SSHSIG statement and header rules a producer and
 # the signer must agree on, defined once.
-vta-signing = { path = "../vta-signing", version = "0.3" }
+vta-signing = { path = "../vta-signing", version = "0.3.1" }
 base64 = { workspace = true }
 multibase = { workspace = true }
 dirs = { workspace = true, optional = true }
@@ -412,7 +412,7 @@ didwebvh-rs = { workspace = true, optional = true }
 trust-tasks-rs = { workspace = true }
 # The families are this crate's `specs-*` features; none is on unless one is
 # asked for (the default asks for all of them).
-vti-specs = { path = "../vti-specs", version = "0.30", default-features = false }
+vti-specs = { path = "../vti-specs", version = "0.31", default-features = false }
 # The TSP binding (`tsp` feature). Carries `ENVELOPE_TYPE` — the payload wrapper
 # every Trust-Task TSP frame must use — so `tsp_binding` takes the URI from the
 # crate that defines the binding rather than writing it out locally. A binding

@@ -93,11 +93,29 @@ connect holds from copying the secrets to installing its session
 its inbound loop (`DIDCommBridge::end_session`). The supervisor tears it down as
 above — the old socket is stopped before any new one opens — and reconnects with
 the keys held then: the successors for the legacy `webvh/dids/rotate-keys` of
-the VTA's own `did:webvh`, which installs them under the same ids. A `did:webs`
-rotation loads no successor until the restart, so the connect refuses to start
-without the key (`own_identity::session_secrets`) and keeps retrying at the
-capped backoff until the restart, with a `security_alert` on every attempt.
-Frames sent to the new key meanwhile wait at the mediator — unless
+the VTA's own `did:webvh`, which installs them under the same ids. A rotation
+that changes the ids — a `did:webs` role rotation, or an own-DID entry that
+moves the authentication or key-agreement key to a new id — switches the
+running VTA to the new keys once the host serves them
+(`own_key_switch::switch_to_own_document` → `own_identity::switch_own_keys`):
+the live ids (`AppState::own_keys`) are swapped whole under the same lock, the
+replaced keys leave every holder and their material is refused for good, and
+the session is ended. The connect that follows reads the new ids from one
+snapshot and reconnects on the one socket the DID is allowed, with the new keys
+— no restart. The switch reads the stored document with no fallback: where it
+cannot be read, or the new keys cannot be loaded, every key held under an id
+the document does not list (every key held, for a document that cannot be
+read) is taken out of use, the session is ended, and the switch is owed. What
+is taken out is retired for good only where a successful read proves the
+document no longer lists its material; a key the document lists under a new id
+(a raise carries its ML-KEM-1024 key so) is installed by the retry. `/readyz`
+answers `503` while the switch is owed, and the VTA retries it from the
+document as it then reads (5 s doubling to 5 minutes, twelve retries; a retry
+never reinstalls a retired key). Meanwhile the connect refuses to start without a
+key (`own_identity::session_secrets`) and keeps retrying at the capped backoff,
+with a `security_alert` on every attempt, until a retry switches or a restart
+loads the keys. Frames
+sent to the new key meanwhile wait at the mediator — unless
 `drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
 that loads the key deletes them first.
 
@@ -255,6 +273,24 @@ Send a rotation of the VTA's own keys over REST (`pnm --transport rest`): one
 sent over DIDComm or TSP is answered on the session the rotation ends, so its
 reply is lost and the caller sees a timeout although the rotation committed.
 Both tasks are keyed, so sending it again is safe.
+
+Raising the VTA's own identity to key assurance level 2
+(`vta/dids/upgrade/1.3`, VTI-KEY-147) ends the session too, earlier: from the
+moment the raise is published the host may serve a document that no longer
+lists the level-1 keys, so every key the VTA holds for its identity is refused
+at every door — the session's included, and the connect — until the VTA has
+switched to the level-2 keys, in process, once the host serves the raise.
+While the raise is in flight the VTA does not connect and `/readyz` answers
+503. A raise whose publish the host did not confirm, or that a restart
+interrupted, is settled in the background from the log the host serves
+publicly, and the VTA connects with its level-2 keys once it is. One the host
+will never take is withdrawn only by `vta key-roles plans discard`, once the
+VTA has recorded the host serving the pre-raise log; the VTA then connects
+with its level-1 keys again. The raise is published over HTTPS, so a host that
+offers only TSP or DIDComm cannot take it. Once raised, a VTA whose own
+document cannot be read refuses to start rather than fall back to `#key-0` and
+`#key-1`, which the raise retired. Send the raise over REST: one sent over
+DIDComm or TSP is answered on the session it ends.
 
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed

@@ -457,6 +457,59 @@ impl VtaClient {
         .await
     }
 
+    /// `keys/sign-http-message/0.1` — an RFC 9421 HTTP message signature over
+    /// `components` of a `message_type` message, valid for `lifetime_secs`
+    /// seconds, made by a key that never leaves the VTA.
+    ///
+    /// Each component carries its value already canonicalised (RFC 9421
+    /// §2.1, §2.2); one must be `@authority` or `@target-uri`, and a message
+    /// with content should cover its `content-digest` (RFC 9530). The VTA
+    /// writes `created`, `expires`, `alg` and `keyid` (the key's DID URL), so
+    /// add the answer's `signature_input` and `signature` to the message as
+    /// they are — and verify them first with
+    /// [`crate::protocols::key_management::sign_http_message::verify`].
+    /// For a label, `keyid`, nonce or tag, build the request with
+    /// [`crate::protocols::key_management::sign_http_message::payload`] and
+    /// send it with [`Self::sign_http_message_with`].
+    ///
+    /// Needs the `sign-http-message` capability; `sign` does not confer it.
+    pub async fn sign_http_message<'a>(
+        &self,
+        key: impl Into<KeyRef<'a>>,
+        message_type: crate::protocols::key_management::sign_http_message::MessageType,
+        components: &[crate::protocols::key_management::sign_http_message::Component],
+        lifetime_secs: u64,
+    ) -> Result<
+        crate::protocols::key_management::sign_http_message::SignHttpMessageResponse,
+        VtaError,
+    > {
+        let payload = crate::protocols::key_management::sign_http_message::payload(
+            key.into(),
+            message_type,
+            components,
+            lifetime_secs,
+        )
+        .map_err(|e| VtaError::Validation(format!("keys/sign-http-message request: {e}")))?;
+        self.sign_http_message_with(payload).await
+    }
+
+    /// `keys/sign-http-message/0.1` with a request built by the caller.
+    pub async fn sign_http_message_with(
+        &self,
+        payload: crate::protocols::key_management::sign_http_message::SignHttpMessagePayload,
+    ) -> Result<
+        crate::protocols::key_management::sign_http_message::SignHttpMessageResponse,
+        VtaError,
+    > {
+        self.rpc_tt(
+            trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+            serde_json::to_value(payload)
+                .map_err(|e| VtaError::Protocol(format!("encode keys/sign-http-message: {e}")))?,
+            30,
+        )
+        .await
+    }
+
     /// `keys/sign-document/0.5` — a Data Integrity proof over `document` from a
     /// key that never leaves the VTA, made as the DID the document names in
     /// `issuer` or `controller`, under the suite the key decides:
@@ -727,8 +780,14 @@ impl VtaClient {
                     .into(),
             ));
         }
-        self.rpc_tt(
-            trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+        // 0.3 (`mlKem1024Key`), else 0.2 from a VTA that predates it: the
+        // request is the same empty object, and 0.2's answer is 0.3's without
+        // the member, so one response type reads both.
+        self.rpc_tt_newest(
+            &[
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+                trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+            ],
             serde_json::json!({}),
             30,
         )

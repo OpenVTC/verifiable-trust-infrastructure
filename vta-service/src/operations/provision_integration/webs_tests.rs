@@ -114,6 +114,8 @@ async fn provision(
         deps,
         &super_admin_claims(),
         ProvisionIntegrationParams {
+            origin_id: None,
+            origin_task: None,
             request,
             context: "nodes".into(),
             admin_scope: AdminScope::Context,

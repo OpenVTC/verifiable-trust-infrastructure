@@ -639,11 +639,6 @@ pub async fn mark_pending_retirements(
     if !compromise {
         refuse_late_abort(keys_ks, plan, did, marked_at).await?;
     }
-    let ours = MarkOwner {
-        preview_id: plan.preview_id.clone(),
-        did: did.to_string(),
-        marked_at: Some(marked_at),
-    };
     for record in &compromised {
         alert_foreign(
             record,
@@ -657,6 +652,33 @@ pub async fn mark_pending_retirements(
         .map(|(_, _, r)| r.key_id.as_str())
         .chain(compromised.iter().map(|r| r.key_id.as_str()))
         .collect();
+    mark_keys_pending_retirement(keys_ks, &plan.preview_id, did, &ids, marked_at).await
+}
+
+/// The `previewId` prefix of the marks a `did:webs` role-key rotation writes
+/// (`did_webs::lifecycle::rotate_did_webs_role_keys`): the rotation staged in
+/// the identity's record owns them, and its commit or its discard resolves
+/// them — never the orphaned-mark reconciler, which knows only `did:webvh`
+/// plans (VTI-KEY-125).
+pub const WEBS_ROLE_ROTATION_PREFIX: &str = "did:webs-role-rotation:";
+
+/// Hold each of `ids` out of force for `preview_id`, an entry that removes it
+/// from `did`, as of `marked_at` (see [`RETIRE_PENDING_PREFIX`]).
+///
+/// # Errors
+/// A store failure, or the marks changing under three attempts in a row.
+pub async fn mark_keys_pending_retirement(
+    keys_ks: &KeyspaceHandle,
+    preview_id: &str,
+    did: &str,
+    ids: &[&str],
+    marked_at: i64,
+) -> Result<(), AppError> {
+    let ours = MarkOwner {
+        preview_id: preview_id.to_string(),
+        did: did.to_string(),
+        marked_at: Some(marked_at),
+    };
     // Each mark is written compare-and-set: absent, it is this plan's; held
     // by another plan, this plan's claim joins it, never replacing it (#3279
     // re-review, R7); already this plan's (a resumed apply), it stands, its
@@ -665,7 +687,7 @@ pub async fn mark_pending_retirements(
     const ATTEMPTS: usize = 3;
     for _ in 0..ATTEMPTS {
         let mut batch = Batch::new();
-        for id in &ids {
+        for id in ids {
             let key = retire_pending_key(id);
             match keys_ks.get_raw(key.clone()).await? {
                 None => {
@@ -2005,12 +2027,15 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
 }
 
 /// Whether `plan` raises a level-1 identity (`vta/dids/upgrade`), whose entry
-/// is signed by the level-1 update key's one admission.
-#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+/// is signed by the level-1 update key's one admission. Every served
+/// version: 1.3 was left out when it was added, so a stopped 1.3 raise was
+/// released rather than set aside, and a held own raise went unrecognised.
+#[cfg(feature = "webvh")] // the reconciler's `settle` and `own_raise`
 pub(crate) fn is_raise_plan(plan: &Plan) -> bool {
     let task = vta_key_roles::plan::bare(&plan.type_uri);
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
 }
 
 /// Whether `plan` is a revocation for compromise: its change revokes a key

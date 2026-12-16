@@ -320,7 +320,10 @@ fn the_builtins_as_section_9_2_reads_them_today() {
         ("vtc-host-classical", None),
         (
             "vtc-host",
-            Some((NotRepresentableReason::KeyAlgorithm, &["/keys/pq-signing"])),
+            Some((
+                NotRepresentableReason::KeyAlgorithm,
+                &["/keys/pq-ka", "/keys/pq-signing"],
+            )),
         ),
         (
             "swiyu-verifier",
@@ -371,7 +374,7 @@ fn the_builtins_as_section_9_2_reads_them_today() {
 /// A did:webs VTC (VTI-KEY-001, level 1 per VTI-KEY-146): `vtc-host-classical`
 /// maps onto exactly the designations a VTC needs — every vtc-host service,
 /// ids reduced to fragments, the messaging transports when supplied — and
-/// `vtc-host` itself stays refused for its post-quantum slot, by the key rule,
+/// `vtc-host` itself stays refused for its post-quantum slots, by the key rule,
 /// before anything renders.
 #[test]
 fn vti_key_001_a_did_webs_vtc_is_shaped_by_vtc_host_classical() {
@@ -417,7 +420,7 @@ fn vti_key_001_a_did_webs_vtc_is_shaped_by_vtc_host_classical() {
     let full = load_embedded("vtc-host").unwrap();
     let refused = check_key_shape(&full).expect_err("a second signing slot");
     assert_eq!(refused.reason, NotRepresentableReason::KeyAlgorithm);
-    assert_eq!(refused.members, ["/keys/pq-signing"]);
+    assert_eq!(refused.members, ["/keys/pq-ka", "/keys/pq-signing"]);
     assert!(refused.message.contains("did:webvh"), "{}", refused.message);
 }
 

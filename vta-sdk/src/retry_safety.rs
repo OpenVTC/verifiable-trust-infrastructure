@@ -204,6 +204,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // 0.2 adds an X-Wing key pair beside the wrapping key: as inert, and as
     // short-lived.
     (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2, RetrySafe),
+    // 0.3 adds an ML-KEM-1024 key pair the same way.
+    (trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3, RetrySafe),
     (trust_tasks::TASK_KEYS_SHOW_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SHOW_0_3, ReadOnly),
@@ -248,6 +250,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_2, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_JWS_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_1, ReadOnly),
+    // The same components build the same base apart from `created`, which the
+    // VTA writes; a retry yields another valid signature over the same
+    // components. Nothing durable beyond the audit row.
+    (trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_CSR_0_2, ReadOnly),
     // The same document and proof configuration hash to the same bytes, and
     // Ed25519 signs them the same way; with `created` left to the VTA a retry
@@ -393,6 +399,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // secret bundle. Remediation-plan F3.
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_3, KeyedSecret),
     (trust_tasks::TASK_PROVISION_INTEGRATION_0_4, KeyedSecret),
+    (trust_tasks::TASK_PROVISION_INTEGRATION_0_5, KeyedSecret),
     // ── WebVH servers ───────────────────────────────────────────────────
     (trust_tasks::TASK_WEBVH_SERVERS_LIST_1_0, ReadOnly),
     (trust_tasks::TASK_WEBVH_SERVERS_REGISTER_1_0, Keyed),
@@ -422,6 +429,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A read of the identity's log and custodian records; changes nothing.
     (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2, ReadOnly),
+    // Every request signs again and records again (vta/dids/attest/0.1, *A
+    // repeated request*): a second execution leaves a second record.
+    (trust_tasks::TASK_VTA_DIDS_ATTEST_0_1, Keyed),
     // As create: a preview writes only a plan (a repeat supersedes it, and the
     // sweep destroys the first plan's successor key), and an apply spends its
     // plan, so a repeat cannot append a second entry: it resumes the same one
@@ -457,12 +467,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3, Keyed),
     // As keys/retire: a preview writes only a plan, and an apply spends it, so
     // a repeat cannot revoke twice — it resumes the same entry or is refused
     // `previewStale` (a key already revoked is `keyNotFound`). Keyed, so a
     // lost reply is replayed with the new `versionId` (public material only).
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3, Keyed),
@@ -483,6 +495,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Each update appends a log entry; two updates append two.
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, Keyed),
     // ── did:webs DIDs ───────────────────────────────────────────────────
     // Every create incepts a new AID: a retried one is a second DID.
@@ -575,6 +589,10 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     ),
     (
         trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+        KeyedSecret,
+    ),
+    (
+        trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
         KeyedSecret,
     ),
     // A status read over the export window: no durable effect, no secret in

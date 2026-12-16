@@ -593,6 +593,7 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/retire/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded by 1.3, still served
 pub const TASK_VTA_DIDS_KEYS_RETIRE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::retire::v1_2::Payload,
@@ -613,6 +614,7 @@ pub const TASK_VTA_DIDS_KEYS_REVOKE_1_1: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/revoke/1.2` — as 1.1 over `vta/dids/_shared/0.3`,
 /// whose `KeyType` adds `mldsa87`.
+#[allow(deprecated)] // superseded by 1.3, still served
 pub const TASK_VTA_DIDS_KEYS_REVOKE_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::revoke::v1_2::Payload,
@@ -659,6 +661,16 @@ pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
     "https://trusttasks.org/spec/vta/dids/keys/list/1.2"
 );
 
+/// `spec/vta/dids/attest/0.1` — sign an attestation artefact (a verifiable
+/// credential or a status list credential) as a key-role identity the VTA
+/// holds, with every active `attestation` key, as one proof set (VTI-VTA-009,
+/// VTI-KEY-103). Gated on `sign-attestation` (Appendix C.2).
+pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::attest::v0_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/attest/0.1"
+);
+
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
     vta,
@@ -679,6 +691,23 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_3::Payload,
     "https://trusttasks.org/spec/vta/dids/keys/rotate/1.3"
+);
+
+/// `spec/vta/dids/keys/retire/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
+/// `mlkem1024` key may be retired, completing or aborting its rotation.
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.3"
+);
+
+/// `spec/vta/dids/keys/revoke/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
+/// `mlkem1024` key may be revoked, and its replacement is an ML-KEM key of
+/// the same or a higher parameter set (CONVENTIONS §14 item 7).
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.3"
 );
 
 /// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
@@ -909,6 +938,20 @@ pub const TASK_KEYS_SIGN_JWS_0_3: &str = spec_uri!(
     "https://trusttasks.org/spec/keys/sign-jws/0.3"
 );
 
+/// `keys/sign-http-message/0.1` — an RFC 9421 HTTP message signature from a
+/// key the VTA holds. The VTA checks every covered component, writes
+/// `created`, `expires`, `alg` and `keyid` itself and builds the signature
+/// base, so the result verifies as an HTTP message signature and as nothing
+/// else.
+/// Payload: [`crate::protocols::key_management::sign_http_message::SignHttpMessagePayload`].
+/// Auth: write, plus the `sign-http-message` capability (`sign` is not
+/// accepted).
+pub const TASK_KEYS_SIGN_HTTP_MESSAGE_0_1: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_http_message::v0_1::Payload,
+    "https://trusttasks.org/spec/keys/sign-http-message/0.1"
+);
+
 /// `keys/sign-document/0.3` — `keys/sign-document/0.2`, and an ML-DSA-87 key
 /// signs as `mldsa87-jcs-2024` (ML-DSA-87 over JCS hash data with SHA-512,
 /// `proofValue` base58btc). A signer DID over the 2,048 characters `signerDid`
@@ -1077,10 +1120,22 @@ pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_1: &str = spec_uri!(
 /// response alone. A client seals to it under the post-quantum sealed transfer
 /// v2; the VTA opens a bundle of either version with the one key pair's
 /// private halves.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_2: &str = spec_uri!(
     core,
     vti_specs::keys::import_wrapping_key::v0_2::Payload,
     "https://trusttasks.org/spec/keys/import-wrapping-key/0.2"
+);
+
+/// `spec/keys/import-wrapping-key/0.3` — [`TASK_KEYS_IMPORT_WRAPPING_KEY_0_2`]
+/// plus `mlKem1024Key`, an ML-KEM-1024 key generated with the wrapping key for
+/// this response alone. A client seals to it under the post-quantum sealed
+/// transfer v3; the VTA opens a bundle of any version with the one entry's
+/// private halves.
+pub const TASK_KEYS_IMPORT_WRAPPING_KEY_0_3: &str = spec_uri!(
+    core,
+    vti_specs::keys::import_wrapping_key::v0_3::Payload,
+    "https://trusttasks.org/spec/keys/import-wrapping-key/0.3"
 );
 
 /// `spec/vta/keys/rename/1.0` — rename a key's identifier.
@@ -2932,10 +2987,23 @@ pub const TASK_PROVISION_INTEGRATION_0_3: &str =
 /// seals the bundle to it under the post-quantum sealed transfer v2 and the
 /// holder refuses a v1 bundle, so a relay cannot downgrade the seal. Served
 /// beside 0.3, whose response is the same shape.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_PROVISION_INTEGRATION_0_4: &str = spec_uri!(
     core,
     vti_specs::provision::integration::v0_4::Payload,
     "https://trusttasks.org/spec/provision/integration/0.4"
+);
+
+/// `provision/integration/0.5` — 0.4 plus the holder's `mlKem1024Key` inside
+/// the `BootstrapRequest` VP, covered by its proof. When it is present the VTA
+/// seals the bundle to it under the post-quantum sealed transfer v3
+/// (ML-KEM-1024) and the holder refuses a v1 or v2 bundle. A VP carrying both
+/// `kemKey` and `mlKem1024Key` is refused. Served beside 0.3 and 0.4, whose
+/// response is the same shape.
+pub const TASK_PROVISION_INTEGRATION_0_5: &str = spec_uri!(
+    core,
+    vti_specs::provision::integration::v0_5::Payload,
+    "https://trusttasks.org/spec/provision/integration/0.5"
 );
 
 // ─── WebVH-DID-lifecycle slice (spec/vta/webvh/*) ────────────────────────
@@ -3048,6 +3116,29 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_0: &str =
 /// Admin role on the DID's context.
 pub const TASK_WEBVH_DIDS_UPDATE_1_1: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/update/1.1";
+
+/// `spec/vta/webvh/dids/update/1.2` — `update/1.1` plus `xwingKeyAgreement`:
+/// list (`true`) or remove (`false`) the `XWingKeyAgreementKey2026` method
+/// derived from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
+/// CONVENTIONS §7), the VTA deriving the key. The response reports
+/// `xwingKeyAgreement`. 1.2 extends 1.1 and is served by the same handler,
+/// gated alike. Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_2: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
+
+/// `spec/vta/webvh/dids/update/1.3` — `update/1.2` plus
+/// `mlKem1024KeyAgreement` (list an ML-KEM-1024 key-agreement key the VTA
+/// mints and holds, `keys/_shared/0.4` CONVENTIONS §8, or remove every one)
+/// and `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), in a new
+/// entry of the same log. The response reports `mlKem1024KeyAgreement`,
+/// `mlKem1024VerificationMethod` and `pqHybridDidcomm`. 1.3 extends 1.2 and is
+/// served by the same handler, gated alike. Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_3: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
 
 /// `spec/vta/webvh/dids/rotate-keys/1.0` — rotate every
 /// verificationMethod's key bytes on a DID and apply the
@@ -3535,10 +3626,21 @@ pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_1: &str =
 /// `spec/vta/attestation/mnemonic-export/1.2` — 1.1 plus the requester's
 /// `kemKey`: the mnemonic is sealed to it under the post-quantum sealed
 /// transfer v2, and the requester refuses a v1 answer.
+#[allow(deprecated)] // superseded, still served
 pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::attestation::mnemonic_export::v1_2::Payload,
     "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.2"
+);
+
+/// `spec/vta/attestation/mnemonic-export/1.3` — 1.2 plus the requester's
+/// `mlKem1024Key`: the mnemonic is sealed to it under the post-quantum sealed
+/// transfer v3, and the requester refuses a v1 or v2 answer. A request carries
+/// at most one of `kemKey` and `mlKem1024Key`.
+pub const TASK_ATTESTATION_MNEMONIC_EXPORT_1_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::attestation::mnemonic_export::v1_3::Payload,
+    "https://trusttasks.org/spec/vta/attestation/mnemonic-export/1.3"
 );
 
 // ─── Consent slice (spec/consent/*) ──────────────────────────────────────
@@ -5641,9 +5743,12 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPGRADE_1_2,
     TASK_VTA_DIDS_CREATE_1_4,
     TASK_VTA_DIDS_KEYS_LIST_1_2,
+    TASK_VTA_DIDS_ATTEST_0_1,
     TASK_VTA_DIDS_UPDATE_1_3,
     TASK_VTA_DIDS_KEYS_ADD_1_4,
     TASK_VTA_DIDS_KEYS_ROTATE_1_3,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+    TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
@@ -5654,6 +5759,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_IMPORT_0_1,
     TASK_KEYS_IMPORT_WRAPPING_KEY_0_1,
     TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+    TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
     TASK_KEYS_SHOW_0_1,
     TASK_KEYS_RENAME_0_1,
     TASK_KEYS_REVOKE_0_1,
@@ -5697,6 +5803,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_IMPORT_0_5,
     TASK_KEYS_SET_EXPORTABILITY_0_4,
     TASK_KEYS_EXPORT_SECRET_0_4,
+    TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
     // Seeds slice
     TASK_SEEDS_LIST_1_0,
     TASK_SEEDS_ROTATE_1_0,
@@ -5770,6 +5877,7 @@ pub const ALL_URIS: &[&str] = &[
     // Provision-integration (feature-gated: webvh)
     TASK_PROVISION_INTEGRATION_0_3,
     TASK_PROVISION_INTEGRATION_0_4,
+    TASK_PROVISION_INTEGRATION_0_5,
     // WebVH-DID-lifecycle slice (feature-gated: webvh)
     TASK_WEBVH_SERVERS_LIST_1_0,
     TASK_WEBVH_SERVERS_REGISTER_1_0,
@@ -5782,6 +5890,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_DELETE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_1,
+    TASK_WEBVH_DIDS_UPDATE_1_2,
+    TASK_WEBVH_DIDS_UPDATE_1_3,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,
@@ -5839,6 +5949,7 @@ pub const ALL_URIS: &[&str] = &[
     // … and the authenticated, end-to-end-only mnemonic export
     TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
     TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+    TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
     // … and its super-admin-only status read
     TASK_ATTESTATION_MNEMONIC_STATUS_0_2,
     // Consent slice

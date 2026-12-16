@@ -109,6 +109,10 @@ mod vault_sign_audit_tests;
 pub use did_resolve::ResolveRateLimiter;
 mod did_templates;
 mod dids;
+// Every build: the one door an attestation key signs through (VTI-VTA-009),
+// for a did:webs identity in a build without did:webvh too, and the door
+// level-2+ issuance goes through.
+mod dids_attest;
 #[cfg(feature = "webvh")]
 mod dids_create;
 #[cfg(feature = "webvh")]
@@ -293,10 +297,12 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     // Provision-integration — requires `webvh`.
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_3,
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4,
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5,
     // The attestation slice — requires `tee`: the mnemonic export and the
     // three public reads.
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2,
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_REPORT_0_1,
     vta_sdk::trust_tasks::TASK_ATTESTATION_CONFIG_REPORT_0_1,
@@ -312,6 +318,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
@@ -1143,19 +1151,19 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
     let is_success = outcome.status.is_success();
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         return outcome;
     };
     // A retired own key signs no reply, and no refusal of one either (#3284
     // fifth review, L18): the caller is told why, unsigned, as it is when the
     // key is not resident.
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
             return if is_success {
-                cannot_sign(vm_id, "its signing key is not resident")
+                cannot_sign(&vm_id, "its signing key is not resident")
             } else {
                 outcome
             };
@@ -1164,7 +1172,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             tracing::error!(%vm_id, "{refused}");
             return if is_success {
                 cannot_sign(
-                    vm_id,
+                    &vm_id,
                     "its key is retired: a rotation of its DID is published and not yet completed",
                 )
             } else {
@@ -1181,7 +1189,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
         },
         None if is_success => {
             tracing::error!(%vm_id, "the signature would not attach");
-            let refusal = cannot_sign(vm_id, "its signature would not attach");
+            let refusal = cannot_sign(&vm_id, "its signature would not attach");
             // The refusal itself is signed where it can be.
             match attach_proof(&secret, &refusal.body).await {
                 Some(body) => TrustTaskOutcome {
@@ -1278,12 +1286,12 @@ pub(crate) async fn attach_proof_in_place(
 pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json::Value) -> bool {
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         tracing::warn!("no signing key configured; an outbound request cannot be signed");
         return false;
     };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
@@ -1305,12 +1313,12 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
 pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_json::Value) -> bool {
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         tracing::warn!("no signing key configured; an outbound response cannot be signed");
         return false;
     };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
@@ -1346,8 +1354,8 @@ pub(crate) async fn load_operational_secret(
     }
     if let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
-    ) && let Some(secret) = crate::operations::own_identity::own_secret(&**resolver, vm_id)
+        state.own_keys.signing_vm_id(),
+    ) && let Some(secret) = crate::operations::own_identity::own_secret(&**resolver, &vm_id)
         .await
         .map_err(refused)?
     {
@@ -1379,6 +1387,18 @@ pub(crate) async fn sign_as_authentication(
             ?role,
             "{}",
             crate::operations::own_identity::own_key_refused_message(signer_did)
+        );
+        return false;
+    }
+    // A copy of a key a switch to changed ids retired, taken by a request in
+    // flight across the switch, signs nothing: the request fails cleanly
+    // rather than sign with a refused key (VTI-KEY-125).
+    if crate::operations::own_identity::own_secret_retired(secret) {
+        tracing::error!(
+            did = %signer_did,
+            ?role,
+            "{}",
+            crate::operations::own_identity::own_key_retired_message(&secret.id)
         );
         return false;
     }
@@ -3237,6 +3257,8 @@ dispatch_table! {
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2 => keys::handle_import_wrapping_key
         [ None Metadata false ],
+    vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3 => keys::handle_import_wrapping_key
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_1 => keys::handle_get
         [ None Metadata false ],
     // The same task under owner namespaces (VTI-B084).
@@ -3305,6 +3327,9 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_2 => attestation::handle_mnemonic_export
         [ Mutating Secret false ],
     #[cfg(feature = "tee")]
+    vta_sdk::trust_tasks::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3 => attestation::handle_mnemonic_export
+        [ Mutating Secret false ],
+    #[cfg(feature = "tee")]
     vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1 => attestation::handle_status
         [ None Metadata false ],
     #[cfg(feature = "tee")]
@@ -3352,6 +3377,9 @@ dispatch_table! {
         [ None None true ],
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_2 => keys::handle_sign_csr
+        [ None None true ],
+    // An RFC 9421 HTTP message signature, the base built by the VTA.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1 => keys::handle_sign_http_message
         [ None None true ],
     // sideEffects none, discloses none, actsAsSubject — the proof is the
     // signer DID's own assertion.
@@ -4367,6 +4395,12 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_4
         => provision_integration::handle_request
         [ Mutating Secret false ],
+    // 0.5: 0.4 plus the holder's `mlKem1024Key` (sealed transfer v3). The
+    // response is 0.3's, so it is served from the same handler.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_PROVISION_INTEGRATION_0_5
+        => provision_integration::handle_request
+        [ Mutating Secret false ],
     // ─── WebVH-DID-lifecycle slice (feature-gated: webvh) ────────
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_SERVERS_LIST_1_0 => webvh::handle_servers_list
@@ -4442,6 +4476,11 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_LIST_1_2 => dids_keys::handle_keys_list
         [ None Metadata false ],
+    // An attestation artefact signed as a key-role identity, with every active
+    // `attestation` key (VTI-VTA-009): the one door an attestation key signs
+    // through. Mutating (the signing record), acting as the subject.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1 => dids_attest::handle_attest
+        [ Mutating None true ],
     // A key-role identity's non-key members (key-roles plan, step 8b): one
     // did:webvh log entry, which also moves the update key to its committed
     // successor — the specification's `destructive`, as the level-1 update
@@ -4517,6 +4556,14 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ROTATE_1_3 => dids_keys_rotate::handle_keys_rotate
         [ Destructive None false ],
+    // Over `vta/dids/_shared/0.4`: an `mlkem1024` key may be retired or
+    // revoked, which 1.1 and 1.2 refuse (`vta/dids:unsupportedKeyType`).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3 => dids_keys_retire::handle_keys_retire
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],
@@ -4543,6 +4590,18 @@ dispatch_table! {
     // update key exactly as 1.0's `document` does.
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1 => webvh::handle_dids_update
+        [ Destructive None false ],
+    // 1.2 extends 1.1 (`xwingKeyAgreement`), the same handler, class and —
+    // down the `gated_as` chain — approval rules. Listing or removing the
+    // X-Wing key is a document change and rotates the update key.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2 => webvh::handle_dids_update
+        [ Destructive None false ],
+    // 1.3 extends 1.2 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`), the same
+    // handler, class and — down the `gated_as` chain — approval rules. Each is
+    // a document change and rotates the update key.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3 => webvh::handle_dids_update
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys
@@ -5208,7 +5267,7 @@ mod tests {
         // explicitly — this fixture ships one, which is worth knowing rather
         // than relying on.
         state.secrets_resolver = None;
-        state.signing_vm_id = None;
+        state.own_keys = Default::default();
         let unsigned = super::sign_response(&state, outcome()).await;
         let doc: Value = serde_json::from_slice(&unsigned.body).expect("parses");
         assert!(doc.get("proof").is_none());
@@ -5223,7 +5282,9 @@ mod tests {
         let (resolver, _task) = ThreadedSecretsResolver::new(None).await;
         resolver.insert(secret).await;
         state.secrets_resolver = Some(std::sync::Arc::new(resolver));
-        state.signing_vm_id = Some(vm_id.clone());
+        state.own_keys = crate::operations::own_identity::LiveOwnKeys::new(
+            crate::operations::own_identity::OwnKeyIds::new(Some(vm_id.clone()), None, []),
+        );
 
         let signed = super::sign_response(&state, outcome()).await;
         let doc: Value = serde_json::from_slice(&signed.body).expect("parses");

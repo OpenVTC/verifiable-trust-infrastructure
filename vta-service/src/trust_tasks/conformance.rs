@@ -260,8 +260,8 @@ enum Conformance {
     ///
     /// **There are currently none, and that is the goal state rather than
     /// evidence the variant is surplus.** It is constructed only while a defect
-    /// is outstanding — the last entry was `persona/attribute/list`, whose
-    /// schema contradiction is fixed in trust-tasks-rs 0.17.10 — and the point
+    /// is outstanding — the last entry was `provision/integration/0.5`, whose
+    /// `not.required` pair trust-tasks-build 0.4.1 no longer drops — and the point
     /// of keeping it is that recording drift stays as easy as papering over it.
     /// A table with nowhere to say "this one does not round-trip, here is why"
     /// invites a fixture edited until it passes, which reports a
@@ -312,6 +312,13 @@ const TS: &str = "2026-07-29T00:00:00Z";
 #[allow(dead_code)] // feature-gated witnesses read it
 fn kem_key() -> String {
     "A".repeat(1622)
+}
+
+/// An `mlKem1024Key` of the shape the schemas pin: 1568 bytes, base64url
+/// without padding (2091 characters). Shape only.
+#[allow(dead_code)] // feature-gated witnesses read it
+fn ml_kem_1024_key() -> String {
+    "A".repeat(2091)
 }
 
 fn dt() -> chrono::DateTime<chrono::Utc> {
@@ -1370,6 +1377,22 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 })
             ),
         ),
+        // 0.3: plus the ML-KEM-1024 key generated with the wrapping key.
+        (
+            uris::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+            checked!(
+                specs::keys::import_wrapping_key::v0_3::Payload,
+                specs::keys::import_wrapping_key::v0_3::Response,
+                json!({}),
+                json!({
+                    "wrappingKey": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+                    "kemKey": kem_key(),
+                    "mlKem1024Key": ml_kem_1024_key(),
+                    "keyId": "5f2c0a9e-1b7d-4c3e-8f6a-2d9b0e4c7a18",
+                    "expiresAt": "2026-09-27T09:11:00Z"
+                })
+            ),
+        ),
         // ─── health + restore ────────────────────────────────────
         (
             uris::TASK_VTA_HEALTH_DETAILS_0_1,
@@ -1649,6 +1672,37 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "keyId": "eudi-access-p256",
                     "csr": "-----BEGIN CERTIFICATE REQUEST-----\nMIIBAA==\n-----END CERTIFICATE REQUEST-----\n",
                     "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
+                })
+            ),
+        ),
+        // The specification's worked example (RFC 9421 B.2.6's key and message).
+        (
+            uris::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+            checked!(
+                specs::keys::sign_http_message::v0_1::Payload,
+                specs::keys::sign_http_message::v0_1::Response,
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "keyOwner": OWNER_DID,
+                    "messageType": "request",
+                    "components": [
+                        { "component": "@method", "value": "POST" },
+                        { "component": "@authority", "value": "example.com" },
+                        { "component": "@path", "value": "/foo" },
+                        { "component": "content-digest", "value": "sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:" }
+                    ],
+                    "lifetime": 300,
+                    "tag": "web-bot-auth"
+                }),
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "algorithm": "ed25519",
+                    "label": "sig1",
+                    "signatureInput": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\");created=1618884473;expires=1618884773;alg=\"ed25519\";keyid=\"test-key\";tag=\"web-bot-auth\"",
+                    "signature": "sig1=:98p0K1J7WYdawr7CsBD16MKb+QgPGpGBDzxDT79IVoBBVp6H22E2d8pBwXQkwFBuz2wU+4ml8ZiNxfBB7n8TAA==:",
+                    "signatureBase": "\"@method\": POST\n\"@signature-params\": ()",
+                    "createdAt": "2021-04-20T02:07:53Z",
+                    "expiresAt": "2021-04-20T02:12:53Z"
                 })
             ),
         ),
@@ -7755,6 +7809,46 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ));
         t.push((
+            uris::TASK_VTA_DIDS_ATTEST_0_1,
+            checked!(
+                specs::vta::dids::attest::v0_1::Payload,
+                specs::vta::dids::attest::v0_1::Response,
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                    },
+                }),
+                json!({
+                    "did": DID,
+                    "kind": "credential",
+                    "document": {
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "issuer": DID,
+                        "credentialSubject": { "id": "did:key:z6MkHolder" },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "proofPurpose": "assertionMethod",
+                            "verificationMethod": format!("{DID}#attest-0"),
+                            "created": "2026-12-15T09:00:00Z",
+                            "proofValue": "z3xyz",
+                        },
+                    },
+                    "proofs": [{
+                        "verificationMethod": format!("{DID}#attest-0"),
+                        "cryptosuite": "eddsa-jcs-2022",
+                    }],
+                    "created": "2026-12-15T09:00:00Z",
+                })
+            ),
+        ));
+        t.push((
             uris::TASK_VTA_DIDS_KEYS_LIST_1_2,
             checked!(
                 specs::vta::dids::keys::list::v1_2::Payload,
@@ -8272,6 +8366,38 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 applied
             ),
         ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key retired.
+        let mlkem_request = json!({
+            "did": DID,
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "role": "messaging",
+            "expectedVersionId": "3-QmEntry",
+        });
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "retired",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "relationships": [],
+                "removedInVersionId": "4-QmEntry",
+                "custody": custody("zMlkemOld"),
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+            checked!(
+                specs::vta::dids::keys::retire::v1_3::Payload,
+                specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
+            ),
+        ));
     }
 
     // ─── vta/dids/keys/revoke/1.1 and 1.2: a key revoked (step 10c) ─
@@ -8390,6 +8516,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::vta::dids::keys::revoke::v1_2::Response,
                 request,
                 applied
+            ),
+        ));
+        // 1.3 speaks `_shared/0.4`: an ML-KEM-1024 messaging key revoked and
+        // replaced by another (CONVENTIONS §14 item 7).
+        let mlkem_request = json!({
+            "did": DID,
+            "role": "messaging",
+            "verificationMethod": format!("{DID}#zMlkemOld"),
+            "compromisedSince": "2026-12-13T00:00:00Z",
+            "replacement": { "keyType": "mlkem1024" },
+        });
+        let mut mlkem_active = custody(false);
+        mlkem_active["keyId"] = json!(format!("{DID}#zMlkemNew"));
+        let mlkem_applied = json!({
+            "did": DID,
+            "outcome": "applied",
+            "newVersionId": "4-QmEntry",
+            "publication": { "selfPublish": false },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "revoked",
+                "publicKeyMultibase": "zMlkemOld",
+                "verificationMethod": format!("{DID}#zMlkemOld"),
+                "compromisedSince": "2026-12-13T00:00:00Z",
+                "relationships": [],
+                "custody": custody(false),
+            }, {
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "active",
+                "publicKeyMultibase": "zMlkemNew",
+                "verificationMethod": format!("{DID}#zMlkemNew"),
+                "relationships": ["keyAgreement"],
+                "publishedInVersionId": "4-QmEntry",
+                "custody": mlkem_active,
+            }],
+        });
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_3::Payload,
+                specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request,
+                mlkem_applied
             ),
         ));
     }
@@ -8726,7 +8897,28 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::provision::integration::v0_4::Payload,
                 specs::provision::integration::v0_4::Response,
-                request_0_4,
+                request_0_4.clone(),
+                response.clone()
+            ),
+        ));
+        // 0.5 is 0.4 with `mlKem1024Key` in the VP in place of `kemKey`.
+        let mut request_0_5 = request.clone();
+        request_0_5["request"]["mlKem1024Key"] = json!(
+            vta_sdk::sealed_transfer::derive_mlkem1024_keypair(&[9u8; 32])
+                .1
+                .to_wire()
+        );
+        serde_json::from_value::<prov::ProvisionIntegrationRequest>(request_0_5.clone())
+            .expect("a 0.5 request parses into ProvisionIntegrationRequest");
+        // What the spine checks on arrival — the schema itself — accepts it.
+        validates::<specs::provision::integration::v0_5::Payload>(&request_0_5)
+            .expect("a 0.5 request satisfies its schema");
+        t.push((
+            uris::TASK_PROVISION_INTEGRATION_0_5,
+            checked!(
+                specs::provision::integration::v0_5::Payload,
+                specs::provision::integration::v0_5::Response,
+                request_0_5,
                 response.clone()
             ),
         ));
@@ -8774,6 +8966,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 json!({
                     "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
                     "kemKey": kem_key(),
+                    "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
+                    "label": "first boot",
+                }),
+                to_v(MnemonicExportResultBody {
+                    bundle: "-----BEGIN VTA SEALED BUNDLE-----".into(),
+                    digest: "0".repeat(64),
+                    window_remaining_seconds: 42,
+                })
+            ),
+        ));
+        // 1.3: 1.2 plus the requester's `mlKem1024Key`, sealed v3 to.
+        t.push((
+            uris::TASK_ATTESTATION_MNEMONIC_EXPORT_1_3,
+            checked!(
+                specs::vta::attestation::mnemonic_export::v1_3::Payload,
+                specs::vta::attestation::mnemonic_export::v1_3::Response,
+                json!({
+                    "clientDid": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                    "mlKem1024Key": ml_kem_1024_key(),
                     "nonce": "AAAAAAAAAAAAAAAAAAAAAA",
                     "label": "first boot",
                 }),
@@ -8905,6 +9116,10 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     serverless: false,
                     scid_also_known_as: None,
                     scid_did_url: None,
+                    xwing_key_agreement: None,
+                    ml_kem_1024_key_agreement: None,
+                    ml_kem_1024_verification_method: None,
+                    pq_hybrid_didcomm: None,
                 })
             ),
         ));
@@ -8934,6 +9149,79 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     serverless: false,
                     scid_also_known_as: Some(true),
                     scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: None,
+                    ml_kem_1024_key_agreement: None,
+                    ml_kem_1024_verification_method: None,
+                    pq_hybrid_didcomm: None,
+                })
+            ),
+        ));
+        // 1.2: the X-Wing key asked for by name, and the member a 1.2 response
+        // always reports beside 1.1's.
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_2,
+            checked!(
+                specs::vta::webvh::dids::update::v1_2::Payload,
+                specs::vta::webvh::dids::update::v1_2::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(true),
+                    ml_kem_1024_key_agreement: None,
+                    ml_kem_1024_verification_method: None,
+                    pq_hybrid_didcomm: None,
+                })
+            ),
+        ));
+        // 1.3: the ML-KEM-1024 key and the hybrid profile asked for by name, and
+        // the members a 1.3 response always reports beside 1.2's.
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_3,
+            checked!(
+                specs::vta::webvh::dids::update::v1_3::Payload,
+                specs::vta::webvh::dids::update::v1_3::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        ml_kem_1024_key_agreement: Some(true),
+                        pq_hybrid_didcomm: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(false),
+                    ml_kem_1024_key_agreement: Some(true),
+                    ml_kem_1024_verification_method: Some(
+                        "did:webvh:scid:vta.example#mlkem1024-0".into()
+                    ),
+                    pq_hybrid_didcomm: Some(true),
                 })
             ),
         ));

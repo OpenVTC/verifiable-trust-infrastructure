@@ -173,15 +173,23 @@ DIDComm or TSP key.
   "keyAgreement": ["{DID}#key-1", "{DID}#key-2"] }
 ```
 
+List the X25519 method **first** under `keyAgreement`. DIDComm stacks skip a
+method they cannot read, but TDK's TSP resolver takes the first method whose
+multibase decodes as an X25519 multikey, and an X-Wing key, having no multicodec
+prefix, could be read as one if it came first. A document that lists the type
+also defines it in `@context`, as `vtc-host` does:
+`{ "XWingKeyAgreementKey2026": "https://w3id.org/vti#XWingKeyAgreementKey2026" }`.
+
 Nothing is minted for the slot: its key is derived from the `ka` slot's X25519
 secret (`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`), so
 whoever holds that secret holds the X-Wing one too and no new secret is stored
 or delivered. Validation therefore requires an `x25519` slot named `ka`, refuses
 `xwing` beside another algorithm, on the `ka` slot itself or under any purpose
-but `keyAgreement`, and allows one such slot. **It is opt-in: no built-in
-template declares one**, because a second `keyAgreement` method of a type a
-DIDComm or TSP stack does not know has not been shown harmless to every peer
-that resolves the document.
+but `keyAgreement`, and allows one such slot. It is opt-in, per template; of
+the built-ins **only `vtc-host` declares one** (`pq-ka`, `#key-3`), because a
+community is what a VTA seals short-lived storage credentials to. TDK's DIDComm
+key negotiation and TSP resolver were checked against that document
+(`a_vtc_host_community_publishes_xwing_and_peers_still_find_its_x25519_key`).
 
 ### Caller-supplied
 
@@ -389,14 +397,21 @@ template without explicit scope is **context → global → builtin**:
     holds it; the group's DID issues its members' membership credentials under
     an authorization credential the community issues it.
   - `vtc-host-classical` — `vtc-host` without its post-quantum `pq-signing`
-    slot: one Ed25519 signing key and one X25519 key agreement key, with every
+    and `pq-ka` slots (and the X-Wing term in `@context`): one Ed25519 signing
+    key and one X25519 key agreement key, with every
     `vtc-host` variable and service. Derived from `vtc-host` when it is loaded,
     not a second file, so the two cannot drift. It is what `vtc setup` names for
     a did:webs VTC, because a level-1 did:webs holds one signing key and
     CONVENTIONS.md 0.2 §9.2 refuses `vtc-host`'s second signing slot rather than
     letting the VTA drop it ([did:webs DIDs](did-webs.md#a-vtc-as-a-didwebs)).
   - `vtc-host` — Verifiable Trust Community (VTC) service identity. Mints
-    the did:webvh under which a `vtc-service` binary operates and advertises
+    the did:webvh under which a `vtc-service` binary operates, with an
+    ML-DSA-44 second signing key and an X-Wing key-agreement key (`pq-ka`,
+    derived from the X25519 secret; see above) that a VTA seals the community's
+    storage credentials to under sealed transfer v2. **Mint it only at a VTA
+    that serves `external/credentials/issue/0.4`**: a community whose DID
+    publishes an X-Wing key refuses a v1 answer, which is all an older VTA
+    (Fig) gives. It advertises
     its REST endpoint plus a placeholder URL for the BitstringStatusList
     credentials (populated in Phase 2 of the VTC MVP). Messaging
     transports (`SERVICE_TSP`, `SERVICE_DIDCOMM`) are advertised only when
@@ -620,6 +635,33 @@ other role gains a post-quantum key: `messaging` keys are X25519 only and the
 verification-method fragment is the SHA2-256 multihash of the key rather than
 its ~1 770-character multibase, which would make an unusable DID URL; it is
 still derived from the key alone (VTI-KEY-150).
+
+### Signing as a key-role identity (`vta/dids/attest/0.1`)
+
+An `attestation` key signs nothing but an attestation artefact of its own
+identity — a W3C VC 2.0 credential or a Bitstring Status List credential whose
+`issuer` is that identity — and only through `vta/dids/attest/0.1`
+(VTI-VTA-009). No other door loads it: the signing oracle, the internal
+loaders and messaging all refuse it. The VTA parses the document, signs it
+with every active attestation key (a proof set), records the signing and
+returns the document unchanged with its `proof`. `VtaClient::attest` sends it.
+
+The caller needs `sign-attestation` for the identity (Appendix C.2):
+
+- an `administrator` holds it by its role for the identities its act scope
+  reaches — for the VTA's own identity only with unrestricted act scope;
+- an `application` entry holds it only by a grant qualified by one
+  identity's DID, written with `acl/grant/0.3` or `acl/update/0.3`
+  (`pnm acl create ... --role application --capabilities
+  sign,sign-attestation@did:webvh:...`). An unqualified grant is refused, and
+  a grant does not make the identity reachable: the entry's act scope must
+  still reach it. A grant for the VTA's own identity is written only by an
+  administrator with unrestricted act scope, and counts only while that
+  writer still is one.
+
+At level 2 or 3, `vta/credentials/issue` and provisioning sign the VTA's
+own credentials through this door too (`provision-integration.md`,
+precondition 5).
 
 ## Tips
 

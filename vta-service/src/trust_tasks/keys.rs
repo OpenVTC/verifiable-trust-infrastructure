@@ -770,6 +770,24 @@ fn protocol_sign_refusal(
             format!("the signer DID does not list the key under {purpose}"),
             Some(serde_json::json!({ "proofPurpose": purpose })),
         ),
+        R::Format(F::ComponentInvalid { index, reason }) => super::helpers::reject_with_code(
+            doc,
+            declared_code(
+                codes
+                    .http_message
+                    .map_or(codes.invalid_argument, |h| h.component_invalid),
+            ),
+            format!("covered component {index}: {reason}"),
+            Some(serde_json::json!({ "index": index })),
+        ),
+        R::Format(F::OriginNotCovered) => reject_declared(
+            doc,
+            codes
+                .http_message
+                .map_or(codes.invalid_argument, |h| h.origin_not_covered),
+            "no covered component is @authority or @target-uri, so the signature would name no origin"
+                .to_string(),
+        ),
         // A key bound to a role this task may not use (VTI-VTA-009,
         // VTI-KEY-113): `keys/sign-document` names "bound to a protocol other
         // than" this one as `failedPrecondition`, and the other signing tasks
@@ -811,6 +829,14 @@ struct ProtocolSignCodes {
     payload_invalid: Option<trust_tasks_rs::DeclaredErrorCode>,
     subject_invalid: Option<trust_tasks_rs::DeclaredErrorCode>,
     document: Option<DocumentSignCodes>,
+    http_message: Option<HttpMessageSignCodes>,
+}
+
+/// The codes only `keys/sign-http-message` declares.
+#[derive(Clone, Copy)]
+struct HttpMessageSignCodes {
+    component_invalid: trust_tasks_rs::DeclaredErrorCode,
+    origin_not_covered: trust_tasks_rs::DeclaredErrorCode,
 }
 
 fn declared_code(code: trust_tasks_rs::DeclaredErrorCode) -> trust_tasks_rs::TrustTaskCode {
@@ -915,6 +941,122 @@ pub(super) async fn handle_sign_jws(
                 payload_invalid: Some(error_codes::PAYLOAD_INVALID),
                 subject_invalid: None,
                 document: None,
+                http_message: None,
+            },
+        ),
+    }
+}
+
+/// Handler for `keys/sign-http-message/0.1` — an RFC 9421 HTTP message
+/// signature from a key that never leaves the VTA. Parsed into the generated
+/// payload, answered with the generated response; every declared refusal is
+/// rendered with its code.
+pub(super) async fn handle_sign_http_message(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vta_sdk::protocols::key_management::sign_http_message::{
+        SignHttpMessageAlgorithm, SignHttpMessageResponse, component, error_codes, message_type,
+    };
+
+    if let Err(e) = auth.require_write() {
+        return app_error_to_reject(&doc, e);
+    }
+    let req: vta_sdk::specs::keys::sign_http_message::v0_1::Payload = match parse_payload(&doc) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let Some(kind) = message_type(req.message_type) else {
+        return reject_declared(
+            &doc,
+            error_codes::INVALID_ARGUMENT,
+            format!("unsupported messageType {}", req.message_type),
+        );
+    };
+    let components: Vec<_> = req.components.iter().map(component).collect();
+    let request = operations::keys::HttpMessageRequest {
+        named_key_id: named.wire.as_str(),
+        message_type: kind,
+        components: &components,
+        lifetime_secs: req.lifetime.get(),
+        label: req.label.as_str(),
+        keyid: req.keyid.as_ref().map(|k| k.as_str()),
+        nonce: req.nonce.as_ref().map(|n| n.as_str()),
+        tag: req.tag.as_ref().map(|t| t.as_str()),
+    };
+    let signed = operations::keys::sign_http_message(
+        &state.keys_ks,
+        &state.imported_ks,
+        &state.internal_ks,
+        &state.contexts_ks,
+        &state.acl_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        auth,
+        &named.storage,
+        &request,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await;
+    match signed {
+        Ok(signed) => {
+            let response = (|| {
+                let instant = |secs: u64| {
+                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                SignHttpMessageResponse::try_from(
+                    SignHttpMessageResponse::builder()
+                        .key_id(named.wire.as_str())
+                        .algorithm(
+                            signed
+                                .algorithm
+                                .parse::<SignHttpMessageAlgorithm>()
+                                .map_err(|e| e.to_string())?,
+                        )
+                        .label(req.label.as_str())
+                        .signature_input(signed.signed.signature_input)
+                        .signature(signed.signed.signature)
+                        .signature_base(signed.signed.signature_base)
+                        .created_at(instant(signed.created)?)
+                        .expires_at(instant(signed.expires)?),
+                )
+                .map_err(|e| e.to_string())
+            })();
+            match response {
+                Ok(r) => success_response(&doc, r),
+                Err(e) => reject_with(
+                    &doc,
+                    RejectReason::InternalError {
+                        reason: format!("keys/sign-http-message response: {e}"),
+                    },
+                ),
+            }
+        }
+        Err(refusal) => protocol_sign_refusal(
+            &doc,
+            &named,
+            refusal,
+            ProtocolSignCodes {
+                not_found: error_codes::NOT_FOUND,
+                invalid_argument: error_codes::INVALID_ARGUMENT,
+                failed_precondition: error_codes::FAILED_PRECONDITION,
+                key_type_unsupported: error_codes::KEY_TYPE_UNSUPPORTED,
+                header_member_forbidden: None,
+                payload_invalid: None,
+                subject_invalid: None,
+                document: None,
+                http_message: Some(HttpMessageSignCodes {
+                    component_invalid: error_codes::COMPONENT_INVALID,
+                    origin_not_covered: error_codes::ORIGIN_NOT_COVERED,
+                }),
             },
         ),
     }
@@ -991,6 +1133,7 @@ pub(super) async fn handle_sign_csr(
                 payload_invalid: None,
                 subject_invalid: Some(error_codes::SUBJECT_INVALID),
                 document: None,
+                http_message: None,
             },
         ),
     }
@@ -1135,6 +1278,7 @@ pub(super) async fn handle_sign_document(
                     issuer_mismatch: error_codes::ISSUER_MISMATCH,
                     purpose_not_authorized: error_codes::PURPOSE_NOT_AUTHORIZED,
                 }),
+                http_message: None,
             },
         ),
     }
@@ -1240,16 +1384,19 @@ pub(super) async fn handle_import_wrapping_key(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use vti_specs::keys::import_wrapping_key::v0_2 as spec;
+    use vti_specs::keys::import_wrapping_key::v0_3 as spec;
     if let Err(e) = auth.require_admin() {
         return app_error_to_reject(&doc, e);
     }
-    // 0.2 is 0.1 plus `kemKey` in the response; the request is the same empty
-    // object, so one payload type reads both.
+    // 0.2 is 0.1 plus `kemKey` in the response, 0.3 is 0.2 plus
+    // `mlKem1024Key`; the request is the same empty object, so one payload
+    // type reads all three.
     if let Err(resp) = parse_payload::<spec::Payload>(&doc) {
         return resp;
     }
-    let v0_2 = doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2;
+    let uri = doc.type_uri.to_string();
+    let v0_3 = uri == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3;
+    let v0_2 = uri == vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2;
     let key = state.wrapping_cache.generate().await;
     let mut body = serde_json::json!({
         "wrappingKey": key.public_did,
@@ -1259,13 +1406,22 @@ pub(super) async fn handle_import_wrapping_key(
     // The X-Wing key generated with the wrapping key: a 0.2 producer seals the
     // post-quantum v2 to it. 0.1's response is closed, so it is left out there
     // — the cache opens a v1 bundle to the same entry either way.
-    if v0_2 {
+    if v0_2 || v0_3 {
         body["kemKey"] = serde_json::json!(key.kem_key);
     }
-    // Through the generated type, so the `did:key:z6Mk…` and `kemKey`
-    // patterns are checked on the way out.
-    let checked = if v0_2 {
+    // The ML-KEM-1024 key, likewise: a 0.3 producer seals the post-quantum v3
+    // to it, and the cache opens that to the same entry.
+    if v0_3 {
+        body["mlKem1024Key"] = serde_json::json!(key.ml_kem_1024_key);
+    }
+    // Through the generated type, so the `did:key:z6Mk…`, `kemKey` and
+    // `mlKem1024Key` patterns are checked on the way out.
+    let checked = if v0_3 {
         serde_json::from_value::<spec::Response>(body).map(|r| success_response(&doc, r))
+    } else if v0_2 {
+        #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+        serde_json::from_value::<vti_specs::keys::import_wrapping_key::v0_2::Response>(body)
+            .map(|r| success_response(&doc, r))
     } else {
         #[allow(deprecated)] // 0.1, superseded by 0.2, still served
         serde_json::from_value::<vti_specs::keys::import_wrapping_key::v0_1::Response>(body)
@@ -1768,71 +1924,84 @@ mod import_wrapping_key_tests {
         );
     }
 
-    /// keys/import-wrapping-key/0.2 + keys/import/0.3: the answer carries a
-    /// `kemKey` (0.1's does not), and a key sealed under the post-quantum v2 to
-    /// it imports over HTTPS — the whole v2 round trip.
+    /// keys/import-wrapping-key/0.2 and 0.3 + keys/import/0.3: 0.2's answer
+    /// carries a `kemKey` (0.1's does not), 0.3's an `mlKem1024Key` beside it
+    /// (0.2's does not), and a key sealed to each under its post-quantum suite
+    /// imports over HTTPS — the whole v2 and v3 round trips.
     #[tokio::test]
-    async fn a_key_sealed_v2_to_the_wrapping_kem_key_imports() {
+    async fn a_key_sealed_to_the_wrapping_kem_keys_imports() {
         use base64::Engine as _;
         use vta_sdk::sealed_transfer::{
             AssertionProof, InMemoryNonceStore, ProducerAssertion, RawPrivateKey, Recipient,
-            SealedPayloadV1, VERSION_V2, armor, seal_payload_to,
+            SealedPayloadV1, VERSION_V2, VERSION_V3, armor, seal_payload_to,
         };
         let (state, _dir) = build_signing_test_app_state().await;
         let v0_1 = ask(&state, 0x68, Role::Admin).await;
         assert!(v0_1["payload"].get("kemKey").is_none(), "{v0_1}");
 
-        let answer = ask_task(
-            &state,
-            0x68,
-            Role::Admin,
-            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
-            json!({}),
-        )
-        .await;
-        assert!(
-            answer["proof"].is_object(),
-            "the answer is signed: {answer}"
-        );
-        let recipient = Recipient::for_published_key(
-            answer["payload"]["wrappingKey"].as_str().expect("{answer}"),
-            answer["payload"]["kemKey"].as_str(),
-        )
-        .unwrap();
-        assert!(matches!(recipient, Recipient::XWing(_)), "{answer}");
-        let bundle = seal_payload_to(
-            &recipient,
-            [8u8; 16],
-            ProducerAssertion {
-                producer_did: "did:key:z6MkProducer".into(),
-                proof: AssertionProof::PinnedOnly,
-            },
-            &SealedPayloadV1::RawPrivateKey(RawPrivateKey {
-                key_type: "ed25519".into(),
-                key_bytes_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode([0x44u8; 32]),
-            }),
-            &InMemoryNonceStore::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bundle.version, VERSION_V2);
-        let imported = ask_task(
-            &state,
-            0x68,
-            Role::Admin,
-            vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
-            json!({
-                "keyType": "ed25519",
-                "privateKeySealed": armor::encode(&bundle),
-                "label": "pq-imported",
-            }),
-        )
-        .await;
-        assert_eq!(
-            imported["payload"]["key"]["origin"], "imported",
-            "{imported}"
-        );
+        for (n, (uri, version)) in [
+            (
+                vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_2,
+                VERSION_V2,
+            ),
+            (
+                vta_sdk::trust_tasks::TASK_KEYS_IMPORT_WRAPPING_KEY_0_3,
+                VERSION_V3,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let answer = ask_task(&state, 0x68, Role::Admin, uri, json!({})).await;
+            assert!(
+                answer["proof"].is_object(),
+                "the answer is signed: {answer}"
+            );
+            assert_eq!(
+                answer["payload"].get("mlKem1024Key").is_some(),
+                version == VERSION_V3,
+                "{answer}"
+            );
+            let recipient = Recipient::for_published_key(
+                answer["payload"]["wrappingKey"].as_str().expect("{answer}"),
+                answer["payload"]["kemKey"].as_str(),
+                answer["payload"]["mlKem1024Key"].as_str(),
+            )
+            .unwrap();
+            let bundle = seal_payload_to(
+                &recipient,
+                [8u8 + n as u8; 16],
+                ProducerAssertion {
+                    producer_did: "did:key:z6MkProducer".into(),
+                    proof: AssertionProof::PinnedOnly,
+                },
+                &SealedPayloadV1::RawPrivateKey(RawPrivateKey {
+                    key_type: "ed25519".into(),
+                    key_bytes_b64: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode([0x44u8 + n as u8; 32]),
+                }),
+                &InMemoryNonceStore::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(bundle.version, version);
+            let imported = ask_task(
+                &state,
+                0x68,
+                Role::Admin,
+                vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_3,
+                json!({
+                    "keyType": "ed25519",
+                    "privateKeySealed": armor::encode(&bundle),
+                    "label": format!("pq-imported-{n}"),
+                }),
+            )
+            .await;
+            assert_eq!(
+                imported["payload"]["key"]["origin"], "imported",
+                "{imported}"
+            );
+        }
     }
 
     /// keys/import/0.3 has no `privateKeyJwe` carrier: a request naming one is

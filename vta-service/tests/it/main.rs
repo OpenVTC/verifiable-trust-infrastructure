@@ -20,6 +20,7 @@ mod api_integration;
 mod app_state_single_construction;
 mod approvals_breakglass_cli;
 mod atm_profile_mediator_census;
+mod attestation_door_census;
 mod audit_sink;
 mod auth_authcrypt_sender_binding;
 mod auth_flow;

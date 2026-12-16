@@ -84,6 +84,24 @@ struct BridgeInner {
     end: Option<tokio_util::sync::CancellationToken>,
 }
 
+/// Which method id the bridge's document signer signs under.
+#[derive(Clone)]
+enum SignerIds {
+    /// One id, for the bridge's life: the offline CLI's, a test's.
+    Fixed(String),
+    /// The running VTA's live own key ids, read at each signature.
+    Live(crate::operations::own_identity::LiveOwnKeys),
+}
+
+impl SignerIds {
+    fn signing_vm_id(&self) -> Option<String> {
+        match self {
+            Self::Fixed(id) => Some(id.clone()),
+            Self::Live(live) => live.signing_vm_id(),
+        }
+    }
+}
+
 /// Outbound DIDComm adapter over the reliable-messaging delivery layer.
 ///
 /// **D2 P2a cut-over**: this used to wrap the
@@ -116,13 +134,16 @@ pub struct DIDCommBridge {
     /// (R1.3: never hold a lock across an await), which is also why this is a
     /// `std` lock rather than a `tokio` one.
     inner: RwLock<Option<Arc<BridgeInner>>>,
-    /// The VTA's operational signing key (resolver + verification-method id),
-    /// used to sign Trust Task documents this VTA originates to a peer
-    /// ([`Self::sign_outbound_request`]). Set once at state construction.
+    /// The VTA's operational signing key (resolver + the live own key ids,
+    /// whose `signing` id names it), used to sign Trust Task documents this
+    /// VTA originates to a peer ([`Self::sign_outbound_request`]). Set at
+    /// state construction; the ids are the running VTA's own
+    /// (`AppState::own_keys`), so a switch to changed ids reaches this signer
+    /// with every other (`own_identity::switch_own_keys`).
     signer: RwLock<
         Option<(
             Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
-            String,
+            SignerIds,
         )>,
     >,
     /// The primary transport id (e.g. `"vta-main"`). Retained for parity with
@@ -348,12 +369,44 @@ impl DIDCommBridge {
 
     /// Install the VTA's operational signing key for
     /// [`Self::sign_outbound_request`].
+    ///
+    /// A fixed method id: the offline CLI's signer, and a test's. The running
+    /// VTA installs its live ids instead ([`Self::set_live_document_signer`]).
     pub fn set_document_signer(
         &self,
         resolver: Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
         signing_vm_id: String,
     ) {
-        *self.signer.write().unwrap_or_else(|p| p.into_inner()) = Some((resolver, signing_vm_id));
+        *self.signer.write().unwrap_or_else(|p| p.into_inner()) =
+            Some((resolver, SignerIds::Fixed(signing_vm_id)));
+    }
+
+    /// Install the running VTA's operational signing key for
+    /// [`Self::sign_outbound_request`], under its live own key ids
+    /// (`AppState::own_keys`): each signature reads the `signing` id at the
+    /// moment it signs, so a switch to changed ids
+    /// (`own_identity::switch_own_keys`) reaches this signer at once.
+    pub fn set_live_document_signer(
+        &self,
+        resolver: Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+        live: crate::operations::own_identity::LiveOwnKeys,
+    ) {
+        *self.signer.write().unwrap_or_else(|p| p.into_inner()) =
+            Some((resolver, SignerIds::Live(live)));
+    }
+
+    /// The running VTA's live own key ids, when its signer was installed
+    /// with them ([`Self::set_live_document_signer`]).
+    pub fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+        match self
+            .signer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            Some((_, SignerIds::Live(live))) => Some(live.clone()),
+            _ => None,
+        }
     }
 
     /// Sign a Trust Task document this VTA originates to a peer — with its
@@ -368,7 +421,8 @@ impl DIDCommBridge {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let Some((resolver, vm_id)) = signer else {
+        // One read of the ids, for this signature.
+        let Some((resolver, Some(vm_id))) = signer.map(|(r, ids)| (r, ids.signing_vm_id())) else {
             tracing::warn!("no signing key installed; an outbound request cannot be signed");
             return false;
         };

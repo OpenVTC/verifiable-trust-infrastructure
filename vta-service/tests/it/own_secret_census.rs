@@ -35,8 +35,11 @@ use std::path::{Path, PathBuf};
 const ALLOWED: &[(&str, usize, &str)] = &[
     (
         "vta-service/src/operations/own_identity.rs",
-        1,
-        "own_secret itself: the door, refusing a retired own key before it reads",
+        2,
+        "own_secret itself: the door, refusing a retired own key before it reads; and \
+         held_secret, which reads a key a replacement or a switch is about to take out of the \
+         holders only to retire its material (RETIRED_OWN_SECRETS) — nothing is signed with \
+         what it reads",
     ),
     (
         "vta-service/src/server.rs",
@@ -227,6 +230,70 @@ fn the_store_loaders_refuse_the_material_refused() {
         gate.contains("own_refused_material("),
         "require_key_in_force must refuse the own material refused"
     );
+}
+
+/// The VTA's own ML-KEM-1024 secrets load from one place
+/// (`server::load_own_ml_kem_secrets`, through key custody's record door):
+/// at boot, when a `keys/add` applies, and when the own-DID completion
+/// promotes a key — the one `vta/webvh/dids/update/1.3` minted, or a
+/// rotation's successor. Nothing else derives one, and the update path never
+/// puts one into a resolver itself.
+#[test]
+fn the_own_ml_kem_keys_load_from_one_place() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mut loaders = Vec::new();
+    let mut derivers = Vec::new();
+    for file in rust_files(&workspace.join("vta-service/src")) {
+        let rel = file
+            .strip_prefix(workspace)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = production_part(&std::fs::read_to_string(&file).unwrap());
+        if count_calls(&text, "fnload_own_ml_kem_secrets(") > 0 {
+            loaders.push(rel.clone());
+        }
+        if count_calls(&text, ".ml_kem_1024_secret()") > 0 {
+            derivers.push(rel);
+        }
+    }
+    assert_eq!(loaders, ["vta-service/src/server.rs"], "one loader");
+    assert_eq!(
+        derivers,
+        ["vta-service/src/server.rs"],
+        "an own ML-KEM-1024 secret is derived only by the loader"
+    );
+    let read = |rel: &str| std::fs::read_to_string(workspace.join(rel)).unwrap();
+    let server = read("vta-service/src/server.rs");
+    let loader = function_body(&server, "load_own_ml_kem_secrets").expect("the loader");
+    assert!(loader.contains("derive_record_key("), "through key custody");
+    assert!(loader.contains("require_active("), "active records only");
+    let rotate = read("vta-service/src/operations/did_webvh/update/rotate.rs");
+    let completion =
+        function_body(&rotate, "try_complete_own_rotation").expect("the own completion");
+    assert!(
+        completion.contains("load_own_ml_kem_secrets("),
+        "the completion loads a promoted ML-KEM-1024 key through the loader"
+    );
+    for rel in [
+        "vta-service/src/operations/did_webvh/update/ml_kem.rs",
+        "vta-service/src/operations/did_webvh/update/orchestrator.rs",
+    ] {
+        let text = production_part(&read(rel));
+        for pattern in [
+            ".insert(secret",
+            "secrets_resolver().insert(",
+            "load_own_ml_kem_secrets(",
+        ] {
+            assert_eq!(
+                count_calls(&text, pattern),
+                0,
+                "{rel} must leave the key's loading to the own completion ({pattern})"
+            );
+        }
+    }
 }
 
 /// The text of `fn name`'s body: from its signature to the brace closing it.
